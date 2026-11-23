@@ -81,6 +81,24 @@ pub(crate) fn meta_of(id: ProviderId) -> &'static ProviderMeta {
 ///
 /// With no provider feature enabled the enum has no variants; it still compiles, and
 /// [`AnyProvider::from_json`] returns [`Error::NotCompiled`] for every ID.
+///
+/// # One client per account
+///
+/// An application builds one client for each account it has stored and keeps it, for example in
+/// an `Arc`, for as long as the account's settings and credentials stay the same. It does not
+/// build one for every call. What a client has learned and what it still owes lives in the
+/// client, and a new one starts without it. Depending on the provider that is:
+///
+/// - the zone identifiers it looked up, which a new client looks up again;
+/// - the access token it exchanged its credentials for, which a new client obtains again, with
+///   one more request to the identity service;
+/// - the spacing of its requests (`min_request_interval_ms` of Beget, EdgeCenter, nic.ru and
+///   reg.ru): two clients of one account are not spaced against each other;
+/// - at OVHcloud, the record of the writes that no refresh has published yet: a new client does
+///   not know that a refresh is owed.
+///
+/// The per-name locks are not among them. They belong to the [`Context`], so two clients built
+/// from one context still take their turns on a name.
 #[derive(Debug)]
 #[non_exhaustive]
 // A client is built once and lives as long as the application uses the account; boxing the larger
@@ -225,6 +243,11 @@ impl AnyProvider {
     ///
     /// This is exactly: deserialize both objects, call the client's `new`. An ID whose feature is
     /// off is [`Error::NotCompiled`]. No error quotes a configured value.
+    ///
+    /// Call it once for a stored account and keep the client while the account's settings and
+    /// credentials stay the same: the zone identifiers a client looked up, its access token, the
+    /// spacing of its requests and OVHcloud's record of unpublished writes live in the client
+    /// ([`AnyProvider`], "One client per account").
     // With no provider compiled in, every arm returns `NotCompiled` and the arguments are unused.
     // With every provider compiled in, no arm falls through and the final `NotCompiled` is
     // unreachable.

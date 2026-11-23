@@ -67,6 +67,9 @@ pub struct NicruConfig {
     #[serde(default = "default_scope")]
     pub scope: String,
     /// Minimum time between two requests, in milliseconds: 0 to 60000, default 500.
+    ///
+    /// The spacing applies to the requests of this client only: two clients of one account, in
+    /// one process or in several, are not spaced against each other.
     #[serde(default = "default_min_request_interval_ms")]
     pub min_request_interval_ms: u64,
     /// DNS hosting API endpoint; default `https://api.nic.ru/dns-master`.

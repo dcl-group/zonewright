@@ -37,6 +37,11 @@ All notable changes to this crate are recorded in this file. The format follows
   Inspector: `Inspector::wait` keeps the name-server list it started with, a list is reused for
   `InspectorConfig::ns_cache_ttl`, and `WaitOptions::ignore_unaskable_name_servers` says what that
   means for a server a resolver reported without an address.
+- Documentation: the README, `AnyProvider` and `AnyProvider::from_json` say to build one client per
+  stored account and keep it. The zone identifiers a client looked up, its access token, the spacing
+  of its requests and OVHcloud's record of writes not yet published live in the client, and a new
+  client starts without them. `min_request_interval_ms` of Beget, EdgeCenter, nic.ru and reg.ru says
+  that it spaces the requests of one client only.
 
 ### Fixed
 

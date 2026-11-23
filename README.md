@@ -122,7 +122,8 @@ use secrecy::SecretString;
 use zonewright::{AnyProvider, Context, Error, ProviderId};
 
 // `id`, `settings` and `credentials` are what the application stored for one account,
-// for example "cloudflare", "{}" and {"api_token": "..."}.
+// for example "cloudflare", "{}" and {"api_token": "..."}. Called once per account: the
+// application keeps the client it returns, for example in an `Arc`.
 fn client_of_account(
     id: &str,
     settings: &str,
@@ -144,6 +145,15 @@ parses in any build, whatever features are enabled. The credentials are passed a
 holding the JSON text, so a secret is never held in a plain string on its way to the client.
 `ProviderId::meta` describes the settings and credentials fields of a provider, for an application
 that builds its account form from them.
+
+Build one client per stored account and keep it for as long as the account's settings and
+credentials stay the same; do not build one for every call. A client holds what it has learned: the
+zone identifiers it looked up, the access token it obtained, the spacing of its requests
+(`min_request_interval_ms` of Beget, EdgeCenter, nic.ru and reg.ru) and, at OVHcloud, the record of
+writes that no refresh has published yet. A new client looks the zones up and obtains a token again,
+is not spaced against the requests of another client of the same account, and does not know of a
+refresh an earlier client owed. The per-name locks belong to the `Context`, so clients built from
+one context still take their turns on a name.
 
 `Error::kind` returns an `ErrorKind` with a stable snake_case identifier (`ErrorKind::as_str`) that
 an application can map to its own error codes. `ErrorKind::ALL` lists every kind, so that a test of

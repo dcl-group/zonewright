@@ -58,6 +58,9 @@ pub struct BegetConfig {
     pub ttl: RrsetTtl,
     /// Minimum time between two requests, in milliseconds: 0 to 60000, default 1000. The API
     /// allows 60 requests a minute per user.
+    ///
+    /// The spacing applies to the requests of this client only: two clients of one account, in
+    /// one process or in several, are not spaced against each other.
     #[serde(default = "default_interval")]
     pub min_request_interval_ms: u64,
     /// API endpoint; default `https://api.beget.com/api`.
