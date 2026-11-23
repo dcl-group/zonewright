@@ -441,11 +441,14 @@ impl Api {
                 if !response.is_success() {
                     return Err(self.refusal(&response));
                 }
-                let body: Value =
+                let mut body: Value =
                     response.json("the provider's listing is not in the expected form")?;
+                // The list is taken out of the parsed answer, not copied; the fields read
+                // below are other members of it.
                 let items: Vec<T> = body
-                    .get(key)
-                    .and_then(|list| serde_json::from_value(list.clone()).ok())
+                    .get_mut(key)
+                    .map(Value::take)
+                    .and_then(|list| serde_json::from_value(list).ok())
                     .ok_or_else(|| protocol("the provider's listing lacks its list of items"))?;
                 let total = body
                     .get("meta")

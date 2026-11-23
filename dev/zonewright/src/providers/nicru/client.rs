@@ -255,7 +255,7 @@ impl Nicru {
     /// the zone while it has staged changes.
     async fn relist_after_failure(&self, zone: &DomainName) {
         if let Ok(zones) = self.api.zones().await
-            && let Lookup::Found(found) = lookup(zones, zone)
+            && let Lookup::Found(found) = lookup(&zones, zone)
         {
             if found.has_changes {
                 self.confirm(zone);
@@ -340,7 +340,7 @@ impl Nicru {
     /// later operations refuse the zone while it has staged changes.
     pub(super) async fn discard_own(&self, zone: &DomainName, service: &str) -> Result<(), Error> {
         let zones = self.api.zones().await?;
-        let Lookup::Found(found) = lookup(zones, zone) else {
+        let Lookup::Found(found) = lookup(&zones, zone) else {
             return Ok(());
         };
         if !found.has_changes {
@@ -377,7 +377,7 @@ impl Nicru {
             return Ok(false);
         }
         let zones = self.api.zones().await?;
-        let Lookup::Found(found) = lookup(zones, zone) else {
+        let Lookup::Found(found) = lookup(&zones, zone) else {
             return Ok(false);
         };
         if !found.has_changes {
@@ -393,7 +393,7 @@ impl Nicru {
     /// `Error::Rejected`.
     pub(super) async fn resolve_zone(&self, zone: &DomainName) -> Result<Zone, Error> {
         let zones = self.api.zones().await?;
-        match lookup(zones, zone) {
+        match lookup(&zones, zone) {
             Lookup::Found(found) => Ok(found),
             Lookup::Missing => Err(Error::zone_not_found(zone.clone())),
             Lookup::Secondary => Err(rejected(ZONE_SECONDARY)),
@@ -402,7 +402,7 @@ impl Nicru {
     }
 
     fn check_zone(&self, zones: &[Zone], zone: &DomainName) -> ZoneCheck {
-        match lookup(zones.to_vec(), zone) {
+        match lookup(zones, zone) {
             Lookup::Found(found) if found.has_changes => {
                 let detail = match self.mark_of(zone) {
                     Some(mark) if mark.confirmed => OWN_CHANGES,
@@ -432,16 +432,17 @@ enum Lookup {
 }
 
 /// The zone named `zone` among `zones`: the one of a DNS-master service. The listing covers
-/// every service of the contract, so a name can appear more than once.
-fn lookup(zones: Vec<Zone>, zone: &DomainName) -> Lookup {
-    let named: Vec<Zone> = zones
-        .into_iter()
+/// every service of the contract, so a name can appear more than once. Only the zone found is
+/// copied out of the listing.
+fn lookup(zones: &[Zone], zone: &DomainName) -> Lookup {
+    let mut named = zones
+        .iter()
         .filter(|z| z.name.as_ref() == Some(zone))
-        .collect();
-    let any = !named.is_empty();
-    let mut primary = named.into_iter().filter(|z| z.primary);
+        .peekable();
+    let any = named.peek().is_some();
+    let mut primary = named.filter(|z| z.primary);
     match (primary.next(), primary.next()) {
-        (Some(found), None) => Lookup::Found(found),
+        (Some(found), None) => Lookup::Found(found.clone()),
         (Some(_), Some(_)) => Lookup::Ambiguous,
         (None, _) if any => Lookup::Secondary,
         (None, _) => Lookup::Missing,
