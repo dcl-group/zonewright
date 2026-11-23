@@ -53,6 +53,9 @@ All notable changes to this crate are recorded in this file. The format follows
   texts leave it out, the settings struct shows it. The README says that a very short credential
   value, or login where a client registers one, also removes matching fragments of unrelated error
   text.
+- Documentation: on docs.rs every item behind a cargo feature is labeled with the feature it needs.
+  The manifest passes `--cfg docsrs` to the docs.rs build, which enables rustdoc's `doc_cfg`; builds
+  on a stable toolchain are not affected.
 
 ### Fixed
 

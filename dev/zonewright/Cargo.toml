@@ -12,6 +12,8 @@ categories = ["network-programming", "api-bindings"]
 
 [package.metadata.docs.rs]
 all-features = true
+# docs.rs builds with a nightly toolchain: `docsrs` turns on the feature labels (`lib.rs`).
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []
