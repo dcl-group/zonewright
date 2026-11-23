@@ -48,6 +48,9 @@ use super::config::{self, DigitalOceanConfig, DigitalOceanCredentials};
 ///
 /// A listing of records is read in full, page by page, before anything is written; the answer
 /// of a listing that ends before the total it states is `Error::Protocol`.
+///
+/// `check` reads the account (`GET /v2/account`), for which a custom-scoped token needs the
+/// `account:read` scope. No other operation reads the account.
 pub struct DigitalOcean {
     config: DigitalOceanConfig,
     /// The API.

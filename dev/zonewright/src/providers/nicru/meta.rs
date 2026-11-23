@@ -149,6 +149,11 @@ const RECORD_TYPES: &[RecordType] = &[
 /// commit that publishes all of them, and an operation that fails before its commit has its
 /// edits rolled back. `preconditions` is `ReadThenWrite`: neither the edits nor the commit carry
 /// a condition on the rrset as read.
+///
+/// `txt_values` is `PerValue` because no request names a value of another writer. Commit and
+/// rollback are zone-wide all the same: changes another writer stages between this client's
+/// check of the zone and its commit are published with its own, or discarded by its rollback
+/// (design section 11.3).
 const CAPABILITIES: Capabilities = Capabilities {
     list_zones: true,
     list_rrsets: true,

@@ -54,6 +54,11 @@ use super::config::{self, TimewebCloudConfig, TimewebCloudCredentials};
 /// missing records, changes TTLs in place and deletes the surplus records last, in several
 /// requests (`atomic_rrset_write` is false), and a writer outside this process that changes the
 /// rrset between the read and the writes is not detected (`Preconditions::ReadThenWrite`).
+///
+/// A TTL change of a record sends its type, its value (for MX also the priority) and the TTL,
+/// and nothing else. An A record can be bound to an App Platform application (`app_id` of the
+/// create call), which the listing does not return and this client never sends; whether the
+/// provider keeps that binding through a TTL change is not documented.
 pub struct TimewebCloud {
     config: TimewebCloudConfig,
     /// The API.

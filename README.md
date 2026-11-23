@@ -339,8 +339,12 @@ provider or `rfc2136` is enabled.
 
 Tokens, keys and passwords are held in `secrecy` wrappers and are not printed by `Debug` or
 `Display`. Credentials are passed in as `SecretString`. The text of an `Error` is redacted, and
-provider responses that echo a credential do not reach error text. The crate emits `tracing` events
-only (no `metrics` or `prometheus`) and installs no subscriber.
+provider responses that echo a credential do not reach error text. Every credential value a client
+holds, except private keys, which are never sent, is removed from error text wherever it occurs,
+whatever its length, and so is the account login at Beget, reg.ru and nic.ru and the key ID at
+Cloud.ru, which travel next to the secret. A very short value of such a field can therefore also
+remove matching fragments of unrelated text from an error, or have the whole message withheld. The
+crate emits `tracing` events only (no `metrics` or `prometheus`) and installs no subscriber.
 
 Each provider operation (`check`, `list_zones`, `add_txt_value` and the others) emits one `DEBUG`
 event with target `zonewright::operation` when it completes. The event names the provider, the

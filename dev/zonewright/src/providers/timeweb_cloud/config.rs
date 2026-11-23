@@ -36,7 +36,8 @@ pub struct TimewebCloudConfig {
     pub base_url: String,
     /// TTL of a new record: 60 to 86400 seconds, or `"provider_default"` (the default): no TTL
     /// is sent and the provider chooses. A missing key and `null` mean the provider's default,
-    /// as they always have.
+    /// as they always have. The range is the client's own, and the one a requested TTL is
+    /// checked against: the documentation states none.
     #[serde(deserialize_with = "ttl_or_provider_default")]
     pub ttl: RrsetTtl,
 }

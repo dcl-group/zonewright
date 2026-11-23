@@ -45,7 +45,9 @@ const LOGIN_MAX: usize = 255;
 
 /// Settings of the Beget client: the non-secret part of its configuration.
 ///
-/// The login is not secret, but the client treats it like the password in everything it prints.
+/// The login is not secret. The client keeps it out of its own `Debug` output and removes it
+/// from error texts as it removes the password. This struct is the application's own settings:
+/// its `Debug` shows the login, and it serializes it, as every settings struct does its fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -53,7 +55,8 @@ pub struct BegetConfig {
     /// The login of the Beget account.
     pub login: String,
     /// TTL of a new TXT value, in seconds: 60 to 86400, default 300. A value that joins an
-    /// existing TXT set takes the TTL of that set.
+    /// existing TXT set takes the TTL of that set. The range is the client's own, and the one a
+    /// requested TTL is checked against: the documentation states no TTL.
     #[serde(default = "default_ttl")]
     pub ttl: RrsetTtl,
     /// Minimum time between two requests, in milliseconds: 0 to 60000, default 1000. The API

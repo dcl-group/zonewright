@@ -50,6 +50,10 @@ use super::config::{self, PorkbunConfig, PorkbunCredentials};
 ///
 /// Every domain must be opted in to API access by the account holder; a domain that is not is
 /// reported by `check` as not usable, and every operation on it fails with `Error::Forbidden`.
+///
+/// A zone is read whole, in one answer, by every read of a name and by the record listing; a
+/// zone whose records do not fit the transport's 4 MiB limit cannot be used and fails with
+/// `Error::Protocol`.
 pub struct Porkbun {
     config: PorkbunConfig,
     /// The API.

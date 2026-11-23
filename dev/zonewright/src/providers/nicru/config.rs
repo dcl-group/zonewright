@@ -59,7 +59,8 @@ pub struct NicruConfig {
     /// The contract number used as the user name, for example `123/NIC-REG`.
     pub username: String,
     /// TTL of a new record: 30 to 86400 seconds, or `"provider_default"` for the zone's default
-    /// TTL (the record is staged without `<ttl>`). Default 30.
+    /// TTL (the record is staged without `<ttl>`). Default 30. The range is the client's own,
+    /// and the one a requested TTL is checked against: the documentation states no limit.
     #[serde(default = "default_ttl")]
     pub ttl: RrsetTtl,
     /// The OAuth scope requested for the token; default `.+:/dns-master/.+` (full access to

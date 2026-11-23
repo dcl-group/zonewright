@@ -130,6 +130,12 @@ pub struct Capabilities {
     /// in this crate, the flag says what a set replacement is at the provider's API.
     pub atomic_rrset_write: bool,
     /// How TTLs can be set.
+    ///
+    /// A bound is not always the provider's. Where the provider's documentation states no range,
+    /// or only one end of it, the client sets the bound itself, and a TTL outside it is refused
+    /// before any request although the provider might accept it. The provider's notes in
+    /// `PROVIDERS.md` in the repository and the rustdoc of the client's `ttl` setting say where
+    /// a range is the client's own.
     pub ttl: TtlSupport,
     /// Whether an rrset can have the provider's default TTL instead of an explicit one
     /// ([`RrsetTtl::ProviderDefault`](crate::RrsetTtl::ProviderDefault)), and whether a write can

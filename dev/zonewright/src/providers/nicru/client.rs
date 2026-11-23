@@ -67,17 +67,19 @@ const OWN_CHANGES: &str = "the zone has staged changes of this process that are 
 /// identifier, so a request never names a foreign value (`ValueGuarantee::PerValue`).
 ///
 /// Changes are staged until a commit, and a commit publishes every staged change of the zone,
-/// including changes staged by anyone else. The client therefore refuses a zone that has staged
-/// changes it did not make (`Error::Rejected`), holds a lock per zone in the [`Context`] for
-/// the whole read, edit and commit, and remembers in the context which zones may hold its own
-/// staged changes. When a commit or a rollback fails and a listing made right after it still
-/// shows staged changes, the next operation in the zone commits or rolls them back. When the
-/// outcome of an edit, a commit or a rollback stays unknown (the operation was dropped while the
-/// request was in flight, or the listing that should settle it failed too), the client cannot
-/// tell its staged changes from someone else's and refuses the zone while it has staged
-/// changes. Such a zone, and a zone left with this process's staged changes when the process
-/// ends, has to be committed or rolled back by hand, in the provider's control panel or with its
-/// API.
+/// including changes staged by anyone else; a rollback discards every staged change of the zone
+/// in the same way. Changes that a writer outside this process stages between the client's check
+/// of the zone and its commit are therefore published with the client's own, or discarded by
+/// its rollback. The client refuses a zone that has staged changes it did not make
+/// (`Error::Rejected`), holds a lock per zone in the [`Context`] for the whole read, edit and
+/// commit, and remembers in the context which zones may hold its own staged changes. When a
+/// commit or a rollback fails and a listing made right after it still shows staged changes, the
+/// next operation in the zone commits or rolls them back. When the outcome of an edit, a commit
+/// or a rollback stays unknown (the operation was dropped while the request was in flight, or
+/// the listing that should settle it failed too), the client cannot tell its staged changes
+/// from someone else's and refuses the zone while it has staged changes. Such a zone, and a
+/// zone left with this process's staged changes when the process ends, has to be committed or
+/// rolled back by hand, in the provider's control panel or with its API.
 ///
 /// The record-level operations stage every edit of one operation (records to create, the
 /// deletions of records to remove) and publish them with one commit, so the published rrset

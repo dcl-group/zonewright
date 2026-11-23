@@ -50,7 +50,8 @@ pub struct Yandex360Config {
     pub base_url: String,
     /// The numeric ID of the Yandex 360 organization. Required.
     pub org_id: String,
-    /// TTL of a new record, in seconds: 60 to 86400, default 300.
+    /// TTL of a new record, in seconds: 60 to 86400, default 300. The range is the client's own,
+    /// and the one a requested TTL is checked against: the documentation states none.
     #[serde(default = "default_ttl")]
     pub ttl: RrsetTtl,
 }

@@ -319,9 +319,9 @@ a whole rrset, which can hold values another writer added after the read: it is 
   (DigitalOcean), 300 rrsets and 100 zones (Route 53), 50 (Hetzner zones and rrsets, Cloudflare
   zones, Yandex 360 records), 10 (Yandex 360 domains). With 1000 pages the smallest of these still
   covers 10 000 entries. A client whose provider returns a whole zone in one response (VK Cloud's
-  zone and record listings, reg.ru, nic.ru) is bounded by the 4 MiB cap alone, and its rustdoc says
-  so. Raising either constant is not a breaking change. A zone beyond them fails to list with an
-  error that says why; it is never returned in part.
+  zone and record listings, reg.ru, nic.ru, Porkbun) is bounded by the 4 MiB cap alone, and its
+  rustdoc says so. Raising either constant is not a breaking change. A zone beyond them fails to
+  list with an error that says why; it is never returned in part.
 - Status mapping shared by all clients unless a client documents an exception: 401 → `Auth`, 403 →
   `Forbidden`, 429 → section 5.3, 5xx → `Transient`, other non-success → the client's classifier,
   which returns `Rejected`, `Conflict`, `ZoneNotFound` or `Protocol`. Providers that answer 200 with
@@ -388,6 +388,12 @@ holds. It is the only way to make a `Detail` from dynamic text.
   text the `Detail` shows and ends behind the first 64 KiB of the text: the head of that encoding
   stays at the end of the `Detail`. The defense for those cases is that request bodies and headers
   never enter error text at all; the scrubber covers what the provider sends back.
+- No minimum length: a registered value is searched for whatever its length. Besides the
+  credentials, four clients register the login they send next to the secret, which comes from the
+  settings: Beget (`login`), reg.ru and nic.ru (`username`), Cloud.ru (`key_id`). A very short value
+  therefore also matches fragments of unrelated text: they are replaced by `[redacted]`, the decoded
+  check can withhold the whole `Detail`, and a provider code that contains the value is dropped.
+  This over-redacts and never leaks; a minimum length would exempt a short secret.
 
 The same rules apply to `ZoneCheck::detail`.
 
