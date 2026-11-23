@@ -73,17 +73,22 @@ fn is_unsafe_char(c: char) -> bool {
 }
 
 /// Replaces unsafe characters by spaces and truncates to [`DETAIL_MAX_BYTES`] on a character
-/// boundary. The flag is true when the text was cut.
-fn bound(text: &str) -> (String, bool) {
+/// boundary.
+///
+/// The number is how many leading bytes of `text` the result was made from: all of them unless
+/// the text was cut. It can be larger than the result is long, because an unsafe character of
+/// two or three bytes becomes a one-byte space; whatever characters are unsafe, it is at most
+/// four bytes for each byte of the result.
+fn bound(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len().min(DETAIL_MAX_BYTES));
-    for c in text.chars() {
+    for (at, c) in text.char_indices() {
         let c = if is_unsafe_char(c) { ' ' } else { c };
         if out.len() + c.len_utf8() > DETAIL_MAX_BYTES {
-            return (out, true);
+            return (out, at);
         }
         out.push(c);
     }
-    (out, false)
+    (out, text.len())
 }
 
 #[cfg(feature = "__http")]
@@ -112,5 +117,20 @@ mod tests {
         assert_eq!(Detail::new(&"\u{1F600}".repeat(200)).as_str().len(), 512);
         assert_eq!(Detail::constant("fixed text").as_str(), "fixed text");
         assert_eq!(Detail::new(""), Detail::new(""));
+    }
+
+    #[test]
+    fn bound_reports_the_bytes_it_took() {
+        assert_eq!(bound(""), (String::new(), 0));
+        assert_eq!(bound("a\nb"), ("a b".to_owned(), 3));
+        // Cut: the bytes taken are those in front of the first character left out.
+        assert_eq!(bound(&"x".repeat(600)), ("x".repeat(512), 512));
+        assert_eq!(bound(&"€".repeat(200)), ("€".repeat(170), 510));
+        // An unsafe character of three or two bytes becomes one byte, so more bytes are taken
+        // than the result holds.
+        assert_eq!(bound(&"\u{2028}".repeat(600)), (" ".repeat(512), 1536));
+        assert_eq!(bound(&"\u{85}".repeat(600)), (" ".repeat(512), 1024));
+        let mixed = format!("{}tail", "\u{2028}".repeat(300));
+        assert_eq!(bound(&mixed), (format!("{}tail", " ".repeat(300)), 904));
     }
 }

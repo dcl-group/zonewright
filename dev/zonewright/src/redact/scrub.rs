@@ -25,12 +25,22 @@ pub(crate) const REDACTED: &str = "[redacted]";
 pub(crate) const WITHHELD: &str = "[redacted] (the provider's message was withheld: it quoted a credential in an encoding that cannot be removed in place)";
 
 /// Rounds of decoding applied to a text before the scrubber concludes it holds no secret.
-const DECODE_ROUNDS: usize = 3;
+const DECODE_ROUNDS: u32 = 3;
 
-/// Longest prefix of a scrubbed text that is decoded and searched again: what the [`Detail`]
-/// shows, plus room for the longest needle in the widest encoding met (12 bytes per byte), at
-/// most 64 KiB.
+/// The widest escape one of the [`DECODERS`] turns into a single byte: a character reference
+/// such as `&#x00000061;`. A percent escape is 3 bytes and a JSON `\uXXXX` escape is 6.
+const ESCAPE_MAX_BYTES: usize = 12;
+
+/// How far the encoding of one byte of a needle can reach in the text: the widest escape in
+/// each of the [`DECODE_ROUNDS`] rounds, 1728 bytes.
+const LOOKAHEAD_PER_BYTE: usize = ESCAPE_MAX_BYTES.pow(DECODE_ROUNDS);
+
+/// Longest prefix of a scrubbed text that is decoded and searched again (see [`window`]): 64 KiB.
 const DECODE_WINDOW_MAX: usize = 64 * 1024;
+
+// The part of a text a `Detail` is made from is always decoded whole: it is at most four bytes
+// of text for each byte of the `Detail`.
+const _: () = assert!(4 * DETAIL_MAX_BYTES <= DECODE_WINDOW_MAX);
 
 /// Identifies one source of secrets obtained at run time, such as one token cache or one signer
 /// of assertions. The scrubber keeps the current and the previous secret of every slot, so that
@@ -77,10 +87,22 @@ impl SecretSlot {
 ///    decoding (the five named entities, decimal and hexadecimal references), JSON string
 ///    unescaping — in every combination, up to three rounds deep. If any needle appears in any
 ///    decoded layer, the secret cannot be cut out in place, and the whole [`Detail`] becomes the
-///    constant [`WITHHELD`] text. Only the part of the text that can reach the `Detail` is
-///    decoded: its first 512 bytes plus 12 bytes for every byte of the longest needle, at most
-///    64 KiB. The work is therefore bounded by 84 decoded layers of at most 64 KiB, each
-///    searched for every needle.
+///    constant [`WITHHELD`] text.
+///
+///    What is decoded is a prefix of the text: the part the `Detail` is made from, and a
+///    look-ahead behind it for a secret whose encoding begins in that part and ends after the
+///    cut. The first is measured in bytes of the text, not of the `Detail`: a control or
+///    formatting character of two or three bytes becomes a one-byte space, so the 512 bytes of a
+///    `Detail` can come from up to 1536 bytes of text. The look-ahead is 1728 bytes for every
+///    byte of the longest needle: the widest escape a decoder reads is 12 bytes for one byte (a
+///    character reference such as `&#x00000061;`), and three rounds undo three such escapes
+///    nested. The whole prefix is at most 64 KiB, so the work is bounded by 84 decoded layers
+///    of at most 64 KiB, each searched for every needle. A secret found anywhere in the prefix
+///    withholds the `Detail`, also when the `Detail` would not have shown it.
+///
+///    The limit of the look-ahead: a secret whose encoding begins in the part the `Detail`
+///    shows and ends behind the first 64 KiB of the text is not found, and the head of that
+///    encoding stays at the end of the `Detail`.
 ///
 /// [`Scrubber::code`] applies a further check of its own, described there.
 ///
@@ -174,21 +196,23 @@ impl Scrubber {
 
     /// A [`Detail`] from text taken from a provider's answer.
     ///
-    /// Order: replace encoded needles; if a needle remains in a decoded layer of the part of the
-    /// text that can reach the `Detail`, return [`WITHHELD`]; otherwise replace unsafe characters
-    /// by spaces, then truncate to 512 bytes on a character boundary. When the text was cut, a
-    /// trailing fragment that is a prefix of any registered spelling is removed as well, so that
-    /// the head of a secret cut by the limit is not exposed.
+    /// Order: replace encoded needles; replace unsafe characters by spaces and truncate to 512
+    /// bytes on a character boundary; if a needle is found in a decoded layer of the part of the
+    /// text this used, or of the look-ahead behind it (see [`window`]), return [`WITHHELD`]
+    /// instead. When the text was cut, a trailing fragment that is a prefix of any registered
+    /// spelling is removed as well, so that the head of a secret cut by the limit is not
+    /// exposed.
     pub(crate) fn detail(&self, text: &str) -> Detail {
         self.with_needles(|needles| {
             let scrubbed = redact(text, needles);
+            // The decoded check covers the bytes of the text the `Detail` is made from, and the
+            // bounding step is what counts them: there is no second count that could differ.
+            let (mut out, taken) = bound(&scrubbed);
             let longest = needles.iter().map(|n| n.len()).max().unwrap_or(0);
-            let window = window(&scrubbed, longest);
-            if hidden_in_decoded(window, needles) {
+            if hidden_in_decoded(window(&scrubbed, taken, longest), needles) {
                 return Detail::constant(WITHHELD);
             }
-            let (mut out, truncated) = bound(&scrubbed);
-            if truncated {
+            if taken < scrubbed.len() {
                 strip_cut_prefix(&mut out, needles);
             }
             Detail(out.into_boxed_str())
@@ -256,11 +280,16 @@ impl Scrubber {
     }
 }
 
-/// The prefix of `text` that is decoded: [`DETAIL_MAX_BYTES`] plus 12 bytes per byte of the
-/// longest needle, at most [`DECODE_WINDOW_MAX`], on a character boundary.
-fn window(text: &str, longest_needle: usize) -> &str {
-    let want = DETAIL_MAX_BYTES
-        .saturating_add(longest_needle.saturating_mul(12))
+/// The prefix of `text` that is decoded, on a character boundary.
+///
+/// It holds the `taken` leading bytes the [`Detail`] is made from (see [`bound`]), so that
+/// everything the `Detail` shows has been decoded, and behind them [`LOOKAHEAD_PER_BYTE`] bytes
+/// per byte of the longest needle, so that an encoding of a needle that begins in the part taken
+/// is inside the prefix up to its end. The whole is at most [`DECODE_WINDOW_MAX`], which cuts
+/// the look-ahead only: the part taken is always shorter.
+fn window(text: &str, taken: usize, longest_needle: usize) -> &str {
+    let want = taken
+        .saturating_add(longest_needle.saturating_mul(LOOKAHEAD_PER_BYTE))
         .min(DECODE_WINDOW_MAX);
     if text.len() <= want {
         return text;
@@ -1094,6 +1123,107 @@ mod tests {
             scrubber.detail("a SECRET/token+1 b").as_str(),
             "a [redacted] b"
         );
+    }
+
+    /// Every byte of `s` as a lowercase `%xx` escape: a spelling no encoded needle covers.
+    fn percent_lower(s: &str) -> String {
+        s.bytes().map(|b| format!("%{b:02x}")).collect()
+    }
+
+    /// Every character of `s` as a hexadecimal character reference of twelve bytes, the widest
+    /// escape a decoder turns into one character.
+    fn wide_reference(s: &str) -> String {
+        s.chars()
+            .map(|c| format!("&#x{:08x};", u32::from(c)))
+            .collect()
+    }
+
+    /// An unsafe character of two or three bytes becomes a one-byte space, so a detail can be
+    /// made from up to three times its own length of such a text. All of it is decoded.
+    #[test]
+    fn the_decoded_check_covers_text_behind_multibyte_unsafe_characters() {
+        let secret = "0123456789abcdefghijABCDEFGHIJ0123456789";
+        let scrubber = Scrubber::new([secret]);
+        let encoded = percent_lower(secret);
+        assert_eq!(encoded.len(), 120);
+        // The control: with nothing in front, the encoded credential withholds the detail.
+        assert_eq!(scrubber.detail(&encoded).as_str(), WITHHELD);
+        // A line separator, two bidirectional formatting characters (three bytes each), a C1
+        // control and the Arabic letter mark (two bytes each).
+        for separator in ["\u{2028}", "\u{202e}", "\u{2069}", "\u{85}", "\u{61c}"] {
+            // The encoded credential is shown whole (up to 392 separators), ends exactly at the
+            // cut (392) or straddles it (up to 511).
+            for count in [1, 100, 300, 391, 392, 393, 450, 511] {
+                let text = format!("{}{encoded} tail", separator.repeat(count));
+                let detail = scrubber.detail(&text);
+                assert_eq!(detail.as_str(), WITHHELD, "{count} x {separator:?}");
+            }
+            // Nothing of it is shown: whatever the scrubber answers, no part of it is there.
+            let text = format!("{}{encoded} tail", separator.repeat(DETAIL_MAX_BYTES));
+            let detail = scrubber.detail(&text);
+            assert_bounded(&detail);
+            assert!(!detail.as_str().contains('%'), "{detail}");
+        }
+        // A text of the same shape without the credential is cleaned and kept.
+        let harmless = format!(
+            "{}{} tail",
+            "\u{2028}".repeat(300),
+            percent_lower("harmless")
+        );
+        assert_eq!(
+            scrubber.detail(&harmless).as_str(),
+            format!("{}{} tail", " ".repeat(300), percent_lower("harmless"))
+        );
+    }
+
+    /// A credential whose encoding begins in the part of the text the detail shows and ends
+    /// behind the cut is found, however wide the encoding is: up to twelve bytes for a byte in
+    /// each of the three rounds.
+    #[test]
+    fn the_decoded_check_reaches_the_end_of_an_encoding_that_straddles_the_cut() {
+        // The widest encoding the decoders undo: three rounds of twelve-byte references.
+        let secret = "k9Zq";
+        let scrubber = Scrubber::new([secret]);
+        let widest = wide_reference(&wide_reference(&wide_reference(secret)));
+        assert_eq!(widest.len(), secret.len() * LOOKAHEAD_PER_BYTE);
+        // Only its first byte is in the part the detail shows.
+        let text = format!("{}{widest}", "y".repeat(DETAIL_MAX_BYTES - 1));
+        assert_eq!(scrubber.detail(&text).as_str(), WITHHELD);
+        // The same behind three-byte unsafe characters.
+        let text = format!("{}{widest}", "\u{2028}".repeat(DETAIL_MAX_BYTES - 1));
+        assert_eq!(scrubber.detail(&text).as_str(), WITHHELD);
+
+        // The head of a credential in lowercase percent-hex, shown whole, and its last byte in
+        // an encoding of 432 bytes that the cut falls into.
+        let secret = "SECRET/token+1";
+        let scrubber = Scrubber::new([secret]);
+        let (head, last) = secret.split_at(secret.len() - 1);
+        let head = percent_lower(head);
+        let last = percent_lower(&wide_reference(&wide_reference(last)));
+        assert_eq!(last.len(), 432);
+        let fill = DETAIL_MAX_BYTES - head.len() - 10;
+        let text = format!("{}{head}{last} tail", "y".repeat(fill));
+        assert_eq!(scrubber.detail(&text).as_str(), WITHHELD);
+    }
+
+    /// The look-ahead of the decoded check rests on no decoder making one byte from more than
+    /// twelve.
+    #[test]
+    fn no_decoder_reads_an_escape_wider_than_the_look_ahead_assumes() {
+        assert_eq!(ESCAPE_MAX_BYTES, 12);
+        // Character references: twelve bytes at most, in either notation.
+        assert_eq!(entity_decode("&#x00000061;").as_deref(), Some("a"));
+        assert_eq!(entity_decode("&#000000097;").as_deref(), Some("a"));
+        assert_eq!(entity_decode("&#x000000061;"), None);
+        assert_eq!(entity_decode("&#0000000097;"), None);
+        // A JSON escape is six bytes for a character and twelve for a surrogate pair of four
+        // bytes; a percent escape is three bytes for a byte.
+        assert_eq!(json_unescape("\\u0061").as_deref(), Some("a"));
+        assert_eq!(
+            json_unescape("\\ud83d\\ude00").as_deref(),
+            Some("\u{1F600}")
+        );
+        assert_eq!(percent_decode_keep_plus("%61").as_deref(), Some("a"));
     }
 
     #[test]

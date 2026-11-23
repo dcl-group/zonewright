@@ -6,7 +6,18 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
-Nothing yet.
+### Fixed
+
+- Error details: a credential that a provider's answer quoted in an encoding the scrubber detects
+  only by decoding (lowercase percent-hex, character references, additional JSON escapes) was not
+  detected, and appeared in the `Detail` of the error, when the text in front of it held enough
+  control, line-separator or bidirectional formatting characters of two or three bytes. Each of them
+  becomes a one-byte space, so a `Detail` is made from up to 1536 bytes of text, and the check
+  decoded a prefix measured from 512. The check now decodes everything a `Detail` is made from, and
+  behind it 1728 bytes (12 before) per byte of the longest secret for an encoding that begins before
+  the cut and ends after it, within the same limit of 64 KiB. More messages are replaced by the
+  "withheld" text as a result: a credential in such an encoding anywhere in the decoded part
+  withholds the message.
 
 ## 0.2.3 - 2026-11-16
 

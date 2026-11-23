@@ -352,13 +352,23 @@ holds. It is the only way to make a `Detail` from dynamic text.
   the replacement above, the text is decoded — percent-decoding of either hex case with and without
   `+` for a space, XML entity decoding (named, decimal, hexadecimal), JSON string unescaping — in
   every combination, up to three rounds deep (at most 84 layers). If any needle appears in a decoded
-  layer, the whole `Detail` is replaced by a constant text that starts with `[redacted]`. Only the
-  part of the text that can reach the `Detail` is decoded: its first 512 bytes plus 12 bytes per
-  byte of the longest needle, at most 64 KiB, which bounds the work.
+  layer, the whole `Detail` is replaced by a constant text that starts with `[redacted]`. What is
+  decoded is a prefix of the text: the part the `Detail` is made from, and a look-ahead behind it
+  for a secret whose encoding begins in that part and ends after the cut. The part is counted in
+  bytes of the text, not of the `Detail`: a control or formatting character of two or three bytes
+  becomes a one-byte space, so the 512 bytes of a `Detail` can come from up to 1536 bytes of text,
+  and the count is taken from the step that builds the `Detail`. The look-ahead is 1728 bytes per
+  byte of the longest needle: the widest escape a decoder reads is 12 bytes for one byte (a
+  character reference such as `&#x00000061;`), and three rounds undo three such escapes nested. The
+  prefix is at most 64 KiB, which bounds the work. A secret found anywhere in it withholds the
+  `Detail`, also when the `Detail` would not have shown it: telling the two cases apart would take
+  the position of every decoded byte in the text, and the cost of not doing so is only a message
+  withheld.
 - Text from a JSON body: the client's message field where the body has a known shape; otherwise the
   decoded string values of the JSON document, never its raw text.
-- Order: replace encoded needles, check the decoded layers, then replace control characters by
-  spaces, then truncate to 512 bytes on a character boundary. Because truncation could otherwise
+- Order: replace encoded needles; replace control characters by spaces and truncate to 512 bytes on
+  a character boundary; check the decoded layers of the part of the text this used and of the
+  look-ahead, and withhold the whole text when a needle is found. Because truncation could otherwise
   expose the head of a secret cut by the limit, a trailing fragment that is a prefix of any
   registered spelling is removed as well.
 - Texts with special handling: Route 53 authentication errors can quote the canonical request, so
@@ -367,8 +377,10 @@ holds. It is the only way to make a `Detail` from dynamic text.
 - The scrubber holds its needles in zeroizing memory and has a `Debug` that prints nothing.
 - Limit, stated plainly: redaction is by substring, on the text and its decoded layers. A secret
   echoed in a transformation not listed above (base64, a hash, a partial value, more than three
-  layers of encoding) is not recognized. The defense for those cases is that request bodies and
-  headers never enter error text at all; the scrubber covers what the provider sends back.
+  layers of encoding) is not recognized. Neither is one whose encoding begins in the part of the
+  text the `Detail` shows and ends behind the first 64 KiB of the text: the head of that encoding
+  stays at the end of the `Detail`. The defense for those cases is that request bodies and headers
+  never enter error text at all; the scrubber covers what the provider sends back.
 
 The same rules apply to `ZoneCheck::detail`.
 
