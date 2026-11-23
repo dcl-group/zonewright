@@ -24,7 +24,7 @@ use crate::provider::{
     AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome, ZoneCheck,
     ZoneInfo, ZoneListing,
 };
-use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
+use crate::record::{RecordType, RrSet, RrsetTtl, Ttl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
 
@@ -56,6 +56,17 @@ pub struct DigitalOcean {
     pub(super) locks: NameLocks,
     /// TTL of a new record.
     pub(super) ttl: u32,
+}
+
+/// The TTL a create is sent with: the number chosen for the record, else `setting`, the client's
+/// `ttl`.
+///
+/// A create always carries a number. In the model this provider has no "no explicit TTL"
+/// (`provider_default_ttl` is `Absent`), so a record that joins a set whose TTL the read did not
+/// state takes the setting, as a record of a new set does (design section 3.6). The record
+/// path and the TXT path both send what this returns.
+pub(super) fn create_ttl(chosen: Option<Ttl>, setting: u32) -> u32 {
+    chosen.map_or(setting, Ttl::as_secs)
 }
 
 impl fmt::Debug for DigitalOcean {

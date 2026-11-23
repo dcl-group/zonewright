@@ -102,7 +102,7 @@ use crate::rrsets::{
 };
 
 use super::api::{Extra, NewRecord, Record, RecordPatch, Written, normalize_name};
-use super::client::DigitalOcean;
+use super::client::{DigitalOcean, create_ttl};
 
 /// How TXT data is read: quoted text as presentation format, anything else as the value
 /// (design section 11.2).
@@ -492,22 +492,21 @@ impl PerRecord for DigitalOcean {
         ttl: SetTtl,
     ) -> Result<(), Error> {
         let encoded = encode(rtype, data).ok_or_else(not_sendable)?;
-        let ttl = match ttl {
+        let chosen = match ttl {
             SetTtl::Requested(RrsetTtl::Explicit(ttl))
-            | SetTtl::Existing(Some(RrsetTtl::Explicit(ttl))) => Some(ttl.as_secs()),
-            // The set's TTL was not reported: the configured TTL, as for a new set. In the
-            // model this provider has no "no explicit TTL" (`provider_default_ttl` is `Absent`), so
-            // `None` is mapped to the client's `ttl` setting (design section 3.6).
+            | SetTtl::Existing(Some(RrsetTtl::Explicit(ttl))) => Some(ttl),
+            // A new set without a requested TTL, or a set whose TTL was not reported: no
+            // number is chosen, and `create_ttl` sends the client's `ttl` setting.
             SetTtl::Default
             | SetTtl::Requested(RrsetTtl::ProviderDefault)
-            | SetTtl::Existing(None | Some(RrsetTtl::ProviderDefault)) => Some(self.ttl),
+            | SetTtl::Existing(None | Some(RrsetTtl::ProviderDefault)) => None,
         };
         let type_name = rtype.to_string();
         let record = NewRecord {
             rtype: &type_name,
             name: name.as_str(),
             data: &encoded.data,
-            ttl,
+            ttl: Some(create_ttl(chosen, self.ttl)),
             extra: encoded.extra(),
         };
         match self.api.create_record(zone, &record).await? {

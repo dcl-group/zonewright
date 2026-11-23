@@ -7,8 +7,9 @@
 //! - read: `GET …/records?type=TXT&name=…`, every page, an exact name match on the client's
 //!   side, under no cached identifier: the domain's name is the key in every path;
 //! - create: `POST …/records`, sent once, with the zone-file name, the value and the TTL the
-//!   value layer chose (the rrset's as read when the name has TXT records, else the caller's or
-//!   the configured one);
+//!   value layer chose (the rrset's as read when the name has TXT records, else the caller's),
+//!   or the configured one when it chose none: for a new name without a requested TTL, and
+//!   for a name whose records the read reported without a TTL;
 //! - delete: `DELETE …/records/{id}`. An answer "not found" says that the record, or the whole
 //!   domain with it, is gone; a domain deleted and created again could hold the value under a
 //!   new identifier, so it counts as done only after a new read finds no record with the value.
@@ -22,12 +23,12 @@ use crate::id::ProviderId;
 use crate::locks::NameLocks;
 use crate::meta::Capabilities;
 use crate::name::DomainName;
-use crate::record::{RrsetTtl, Txt, TxtDialect};
+use crate::record::{RrsetTtl, Ttl, Txt, TxtDialect};
 use crate::redact::Detail;
 use crate::values::{PerRecord, PerRecordRead, TxtBase, TxtRecord, WriteTtl};
 
 use super::api::{Extra, NewRecord, TXT, Written, normalize_name};
-use super::client::DigitalOcean;
+use super::client::{DigitalOcean, create_ttl};
 
 /// How TXT data is read.
 const READ: TxtDialect = TxtDialect::Auto;
@@ -46,6 +47,18 @@ impl TxtBase for DigitalOcean {
 
     fn locks(&self) -> &NameLocks {
         &self.locks
+    }
+}
+
+/// The number the value layer chose for the record of a value being added, if it chose one.
+fn chosen_ttl(ttl: WriteTtl) -> Option<Ttl> {
+    match ttl {
+        WriteTtl::New(Some(RrsetTtl::Explicit(ttl)))
+        | WriteTtl::Existing(Some(RrsetTtl::Explicit(ttl))) => Some(ttl),
+        // A new name without a requested TTL, or a set whose TTL was not reported: no number
+        // is chosen, and `create_ttl` sends the client's `ttl` setting.
+        WriteTtl::New(None | Some(RrsetTtl::ProviderDefault))
+        | WriteTtl::Existing(None | Some(RrsetTtl::ProviderDefault)) => None,
     }
 }
 
@@ -92,18 +105,11 @@ impl PerRecord for DigitalOcean {
             detail: Detail::constant("the TXT value cannot be written in this dialect"),
             code: None,
         })?;
-        let ttl = match ttl {
-            WriteTtl::New(Some(RrsetTtl::Explicit(ttl)))
-            | WriteTtl::Existing(Some(RrsetTtl::Explicit(ttl))) => Some(ttl.as_secs()),
-            WriteTtl::New(None | Some(RrsetTtl::ProviderDefault)) => Some(self.ttl),
-            // The set's TTL was not reported: send none, so that the provider decides.
-            WriteTtl::Existing(None | Some(RrsetTtl::ProviderDefault)) => None,
-        };
         let record = NewRecord {
             rtype: TXT,
             name: name.as_str(),
             data: &data,
-            ttl,
+            ttl: Some(create_ttl(chosen_ttl(ttl), self.ttl)),
             extra: Extra::default(),
         };
         match self.api.create_record(zone, &record).await? {
@@ -139,6 +145,38 @@ impl PerRecord for DigitalOcean {
                     Ok(())
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chosen_ttl, create_ttl};
+    use crate::record::RrsetTtl;
+    use crate::values::WriteTtl;
+
+    /// The client's `ttl` setting in these tests.
+    const SETTING: u32 = 77;
+
+    fn sent(ttl: WriteTtl) -> u32 {
+        create_ttl(chosen_ttl(ttl), SETTING)
+    }
+
+    /// A create always carries a number: the one chosen for the record, and the client's `ttl`
+    /// setting where none was chosen, also for a value that joins a set whose TTL the read
+    /// did not state (design section 3.6).
+    #[test]
+    fn every_write_ttl_is_sent_as_a_number() {
+        let explicit = Some(RrsetTtl::from_secs(600).unwrap());
+        assert_eq!(sent(WriteTtl::New(explicit)), 600);
+        assert_eq!(sent(WriteTtl::Existing(explicit)), 600);
+        for nothing_chosen in [
+            WriteTtl::New(None),
+            WriteTtl::New(Some(RrsetTtl::ProviderDefault)),
+            WriteTtl::Existing(None),
+            WriteTtl::Existing(Some(RrsetTtl::ProviderDefault)),
+        ] {
+            assert_eq!(sent(nothing_chosen), SETTING, "{nothing_chosen:?}");
         }
     }
 }

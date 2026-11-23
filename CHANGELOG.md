@@ -54,6 +54,10 @@ All notable changes to this crate are recorded in this file. The format follows
   label in two (`é\.x.example.org.` was read as `xn--9ca.x.example.org.`), and any other escaped
   octet was mapped or rejected by IDNA. A label with only escapes, or with only non-ASCII
   characters, is read as before.
+- DigitalOcean: a TXT value added to a name whose TXT records the listing reports without a TTL is
+  created with the client's `ttl` setting, as a record that `set_rrset` adds to such a set is.
+  Before, that create carried no TTL, and the record got whatever the provider applies to a record
+  created without one.
 
 ## 0.2.3 - 2026-11-16
 

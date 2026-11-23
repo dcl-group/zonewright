@@ -901,10 +901,11 @@ async fn digitalocean_ttl_policy() {
     assert_eq!(ours.ttl, 600);
 }
 
-/// A record whose TTL the API does not state gets a create without a TTL when it joins an
-/// existing name, so the provider decides.
+/// A set whose TTL the API does not state reads with no TTL; a value added to it gets the
+/// configured `ttl`, as a record added at the record level does, since this provider has no
+/// "no explicit TTL" in the model (`provider_default_ttl` is `Absent`, design section 3.6).
 #[tokio::test]
-async fn digitalocean_unreported_ttl_is_not_invented() {
+async fn digitalocean_unreported_ttl_takes_the_setting() {
     let (mock, client) = setup().await;
     mock.faults().push(Fault::on("GET", RECORDS).respond(
         200,
@@ -912,7 +913,15 @@ async fn digitalocean_unreported_ttl_is_not_invented() {
     ));
     assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Appended);
     let post = mock.log().matching(Some("POST"), RECORDS).pop().unwrap();
-    assert!(post.body_json().unwrap().get("ttl").is_none());
+    let configured = DigitalOceanConfig::default()
+        .ttl
+        .explicit()
+        .map(|ttl| u64::from(ttl.as_secs()))
+        .unwrap();
+    assert_eq!(
+        post.body_json().unwrap().get("ttl"),
+        Some(&serde_json::json!(configured))
+    );
 }
 
 /// At the record level, an rrset whose TTL the API does not state reads with no TTL; a record
