@@ -171,6 +171,11 @@ mod crypto;
 #[cfg(all(feature = "platform-verifier", not(feature = "__http")))]
 use rustls_platform_verifier as _;
 
+// `__xml` without a provider that parses XML builds the dependency but has no code that uses it;
+// this keeps the same lint quiet in that build.
+#[cfg(all(feature = "__xml", not(any(feature = "nicru", feature = "route53"))))]
+use roxmltree as _;
+
 pub use context::{Context, ContextOptions, HttpProxy, TrustRoots};
 pub use error::{Error, ErrorKind, Operation, ProviderCode};
 pub use id::{ProviderId, UnknownProviderId};
