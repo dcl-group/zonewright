@@ -619,6 +619,9 @@ impl DnsMock {
     }
 
     /// Every query received so far, in order.
+    ///
+    /// The log has no bound: it grows for the life of the server until
+    /// [`DnsMock::clear_log`] empties it.
     pub fn log(&self) -> Vec<LoggedQuery> {
         self.state().log.clone()
     }
@@ -1450,6 +1453,9 @@ async fn serve_udp(socket: Arc<UdpSocket>, state: Arc<Mutex<State>>) {
     let mut buffer = vec![0u8; 65_535];
     loop {
         let Ok((len, source)) = socket.recv_from(&mut buffer).await else {
+            // A receive error says nothing about the next datagram, so the loop goes on; it
+            // waits briefly first instead of spinning on an error that stays.
+            tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         };
         let octets = buffer.get(..len).unwrap_or_default().to_vec();
@@ -1476,6 +1482,9 @@ async fn serve_udp(socket: Arc<UdpSocket>, state: Arc<Mutex<State>>) {
 async fn serve_tcp(listener: TcpListener, state: Arc<Mutex<State>>) {
     loop {
         let Ok((stream, source)) = listener.accept().await else {
+            // Loopback accept errors are transient (a reset before accept, a full descriptor
+            // table); wait briefly instead of spinning.
+            tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         };
         tokio::spawn(serve_connection(stream, source, state.clone()));

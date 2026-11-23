@@ -107,6 +107,11 @@ impl LoggedRequest {
 /// The shared, append-only log of the requests one server received, in arrival order.
 ///
 /// Cloning gives another handle to the same log.
+///
+/// The log has no bound: it grows for the life of the server and holds every request in full,
+/// body included, until [`RequestLog::clear`] or the mock's `reset` empties it. A test does not
+/// notice; a mock that is started once and serves requests for a long time should be reset or
+/// have its log cleared from time to time.
 #[derive(Clone, Debug, Default)]
 pub struct RequestLog(Arc<Mutex<Inner>>);
 

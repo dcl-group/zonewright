@@ -60,6 +60,14 @@ All notable changes to this crate are recorded in this file. The format follows
   created without one.
 - Porkbun: the text of the `Error::InvalidInput` that refuses a replacement changing only the
   priority of an MX or SRV value had two runs of 14 spaces in it. Its words are now one space apart.
+- `zonewright-mock`: a predicate given to `Fault::when` that panics no longer leaves the fault queue
+  unusable. Before, every later request to the mock and every later call on its `Faults` handle
+  panicked over the poisoned lock, which hid the first panic. The queue holds what it held before
+  the request.
+- `zonewright-mock`: `dns::DnsMock`, `proxy::ProxyServer`, `socks::SocksServer` and the TCP side of
+  the RFC 2136 mock wait 10 ms after a failed accept, and `dns::DnsMock` after a failed UDP receive,
+  before they try again, as the HTTP mocks do. Before, an error that stayed, such as a full
+  descriptor table, made the loop spin.
 
 ## 0.2.3 - 2026-11-16
 

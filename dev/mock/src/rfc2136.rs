@@ -846,6 +846,10 @@ impl Rfc2136Mock {
                     accepted = listener.accept() => {
                         if let Ok((stream, _)) = accepted {
                             tokio::spawn(serve(stream, accept_control.clone()));
+                        } else {
+                            // Loopback accept errors are transient (a reset before accept, a
+                            // full descriptor table); wait briefly instead of spinning.
+                            tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                     }
                 }

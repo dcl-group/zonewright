@@ -6,7 +6,7 @@
 //! code of their own.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -312,7 +312,11 @@ impl fmt::Debug for Faults {
 
 impl Faults {
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Fault>> {
-        self.0.lock().expect("fault queue poisoned")
+        // A predicate given to `Fault::when` runs under this lock and may panic, which poisons
+        // it. The queue is then as it was before the call: the predicates run before anything
+        // in it is changed. So the queue is used on, and later requests and the test's own
+        // calls do not panic over the first panic.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Appends `fault` to the queue.
@@ -398,7 +402,41 @@ fn status_line(status: u16) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::glob;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, Method};
+
+    use super::{Fault, Faults, glob};
+    use crate::log::LoggedRequest;
+
+    /// A predicate that panics takes down the request it was asked about and nothing else: the
+    /// queue still holds its faults, and it can be read, emptied and filled again.
+    #[test]
+    fn a_panicking_predicate_leaves_the_queue_usable() {
+        let faults = Faults::default();
+        faults.push(Fault::on("GET", "/x").when(|_| panic!("the predicate panics")));
+        let request = LoggedRequest::new(
+            Method::GET,
+            "/x".to_owned(),
+            None,
+            HeaderMap::new(),
+            Bytes::new(),
+        );
+        let taken = catch_unwind(AssertUnwindSafe(|| faults.take(&request).is_some()));
+        assert!(taken.is_err());
+
+        assert_eq!(faults.pending(), 1);
+        assert!(format!("{faults:?}").contains("Faults"));
+        faults.clear();
+        assert_eq!(faults.pending(), 0);
+        assert!(faults.take(&request).is_none());
+
+        faults.push(Fault::on("GET", "/x").respond(503, ""));
+        assert!(faults.take(&request).is_some());
+        assert_eq!(faults.pending(), 0);
+        assert!(faults.take(&request).is_none());
+    }
 
     #[test]
     fn glob_patterns() {

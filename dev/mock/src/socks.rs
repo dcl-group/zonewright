@@ -28,6 +28,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -107,7 +108,12 @@ impl SocksServer {
                 tokio::select! {
                     _ = &mut rx => return,
                     accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { continue };
+                        let Ok((stream, _)) = accepted else {
+                            // Loopback accept errors are transient (a reset before accept, a
+                            // full descriptor table); wait briefly instead of spinning.
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        };
                         accepting.connections.fetch_add(1, Ordering::SeqCst);
                         tokio::spawn(serve(stream, accepting.clone()));
                     }
