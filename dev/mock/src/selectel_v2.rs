@@ -1160,7 +1160,11 @@ async fn rrset_update(
         Ok(managed_by) => managed_by,
         Err(response) => return response,
     };
-    let Some((name, rtype, held)) = lock(&state)
+    // One guard from the lookup to the write: the records are checked against the rrset as it
+    // is when it is replaced, and an rrset removed by another request is "not found", never an
+    // update that is acknowledged and not applied.
+    let mut inner = lock(&state);
+    let Some((name, rtype, held)) = inner
         .rrsets
         .iter()
         .find(|r| r.id == rrset_id && r.zone_id == zone_id)
@@ -1189,14 +1193,18 @@ async fn rrset_update(
         Ok(comment) => comment,
         Err(response) => return response,
     };
-    let mut inner = lock(&state);
     let before = inner.published();
-    if let Some(rrset) = inner.rrsets.iter_mut().find(|r| r.id == rrset_id) {
-        rrset.ttl = ttl;
-        rrset.records = records;
-        rrset.comment = comment;
-        rrset.managed_by = managed_by;
-    }
+    let Some(rrset) = inner
+        .rrsets
+        .iter_mut()
+        .find(|r| r.id == rrset_id && r.zone_id == zone_id)
+    else {
+        return error(StatusCode::NOT_FOUND, "rrset not found", None);
+    };
+    rrset.ttl = ttl;
+    rrset.records = records;
+    rrset.comment = comment;
+    rrset.managed_by = managed_by;
     inner.report(&before, Origin::Api);
     StatusCode::NO_CONTENT.into_response()
 }

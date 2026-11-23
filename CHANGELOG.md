@@ -68,6 +68,13 @@ All notable changes to this crate are recorded in this file. The format follows
   the RFC 2136 mock wait 10 ms after a failed accept, and `dns::DnsMock` after a failed UDP receive,
   before they try again, as the HTTP mocks do. Before, an error that stayed, such as a full
   descriptor table, made the loop spin.
+- `zonewright-mock`: the Route 53 mock refuses an `UPSERT` of a CNAME at the zone apex with
+  `InvalidChangeBatch`, as it refuses a `CREATE` of one. Before, such an `UPSERT` was accepted when
+  the apex held no other record set.
+- `zonewright-mock`: the Selectel v2 mock looks up, checks and replaces the rrset of a `PATCH` under
+  one lock. Before, an rrset that another request deleted between the check and the write was
+  answered `204` for an update that was not applied, and one that another request changed was
+  checked against its earlier records.
 
 ## 0.2.3 - 2026-11-16
 

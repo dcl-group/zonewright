@@ -48,8 +48,10 @@
 //!   TLSA `certificate` must be non-empty hex; a request that sends `content` for CAA, SRV or
 //!   TLSA, a record type other than A, AAAA, CAA, CNAME, MX, NS, PTR, SRV, TLSA and TXT, a
 //!   `proxied: true` on a type other than A, AAAA and CNAME, a TTL other than `1` on a proxied
-//!   record, a second CNAME at a name, or a `PATCH` that names another type answers `400`, code
-//!   `9000`;
+//!   record, a second CNAME at a name, or a `PATCH` that names another type or a name other
+//!   than the record's answers `400`, code `9000` (the mock does not rename records; that
+//!   refusal is invented like the others and says nothing about what the API does with such
+//!   a `PATCH`);
 //! - the formatted `content` of a CAA record is `<flags> <tag> "<value>"`, of a TLSA record
 //!   `<usage> <selector> <matching type> <certificate>` (the SRV form, `<weight> <port>
 //!   <target>`, is the one of the provider's record type reference);

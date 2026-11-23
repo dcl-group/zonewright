@@ -1437,11 +1437,17 @@ async fn change_rrsets(
     if let Err(r) = verify(&state, &method, &uri, &headers, &body) {
         return r;
     }
-    let Some(zone) = lock(&state).zone(&id).cloned() else {
+    apply_batch(&state, &id, &body)
+}
+
+/// Checks the change batch in `body` and applies it to the hosted zone `id`: every change of
+/// it, or none.
+fn apply_batch(state: &Shared, id: &str, body: &[u8]) -> Response {
+    let Some(zone) = lock(state).zone(id).cloned() else {
         return no_zone();
     };
-    let text = String::from_utf8_lossy(&body).into_owned();
-    let Some(changes) = parse_batch(&id, &text) else {
+    let text = String::from_utf8_lossy(body).into_owned();
+    let Some(changes) = parse_batch(id, &text) else {
         return invalid_input("the change batch is not a valid document");
     };
     let records: usize = changes
@@ -1496,11 +1502,16 @@ async fn change_rrsets(
         if set.rtype == "NS" && set.name.starts_with("*.") {
             return invalid_batch("A wildcard cannot be used for NS records.");
         }
-        if set.rtype == "CNAME" && change.action == "CREATE" && set.name == zone.name {
+        // The rule is about the record set, not about the way it comes to exist: an `UPSERT`
+        // is refused as a `CREATE` is. A `DELETE` removes one, so it is let through.
+        if set.rtype == "CNAME"
+            && matches!(change.action.as_str(), "CREATE" | "UPSERT")
+            && set.name == zone.name
+        {
             return invalid_batch("RRSet of type CNAME is not permitted at apex.");
         }
     }
-    let mut inner = lock(&state);
+    let mut inner = lock(state);
     let mut next = inner.rrsets.clone();
     for change in &changes {
         let set = &change.rrset;
@@ -1638,6 +1649,64 @@ mod tests {
         assert!(!valid_txt("\"abc"));
         assert!(!valid_txt(&format!("\"{}\"", "x".repeat(256))));
         assert!(valid_txt(&format!("\"{}\"", "x".repeat(255))));
+    }
+
+    /// A change batch with one change of one value.
+    fn batch(action: &str, name: &str, rtype: &str, value: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\"?>\n<ChangeResourceRecordSetsRequest xmlns=\"{XMLNS}\">\
+             <ChangeBatch><Changes><Change><Action>{action}</Action><ResourceRecordSet>\
+             <Name>{name}</Name><Type>{rtype}</Type><TTL>300</TTL><ResourceRecords>\
+             <ResourceRecord><Value>{value}</Value></ResourceRecord></ResourceRecords>\
+             </ResourceRecordSet></Change></Changes></ChangeBatch>\
+             </ChangeResourceRecordSetsRequest>"
+        )
+    }
+
+    async fn status_and_body(response: Response) -> (StatusCode, String) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// A CNAME at the zone apex is refused whichever action brings it, `UPSERT` as `CREATE`,
+    /// also when the apex holds no other set that the CNAME would conflict with; nothing
+    /// changes. One that is there can be deleted, and a CNAME below the apex is accepted.
+    #[tokio::test]
+    async fn an_apex_cname_is_refused_for_create_and_upsert() {
+        const ZONE: &str = "ZEXAMPLE0000000001";
+        let state: Shared = Arc::new(Mutex::new(Inner::new(Seed::standard(), Changes::new())));
+        // No SOA and no NS set at the apex, so that only the rule about the apex can refuse.
+        lock(&state).rrsets.clear();
+        for action in ["CREATE", "UPSERT"] {
+            let body = batch(action, "example.org.", "CNAME", "target.example.net.");
+            let (status, text) = status_and_body(apply_batch(&state, ZONE, body.as_bytes())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{action}: {text}");
+            assert!(text.contains("InvalidChangeBatch"), "{action}: {text}");
+            assert!(
+                text.contains("RRSet of type CNAME is not permitted at apex."),
+                "{action}: {text}"
+            );
+            let inner = lock(&state);
+            assert!(inner.rrsets.is_empty(), "{action}: {:?}", inner.rrsets);
+            assert!(inner.batches.is_empty(), "{action}");
+        }
+
+        let below = batch("UPSERT", "www.example.org.", "CNAME", "target.example.net.");
+        let (status, text) = status_and_body(apply_batch(&state, ZONE, below.as_bytes())).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(lock(&state).rrsets.len(), 1);
+
+        // A CNAME that is at the apex anyway, as a test puts it there, can be deleted.
+        let mut at_apex = lock(&state).rrsets[0].clone();
+        at_apex.name = "example.org.".to_owned();
+        lock(&state).rrsets = vec![at_apex];
+        let delete = batch("DELETE", "example.org.", "CNAME", "target.example.net.");
+        let (status, text) = status_and_body(apply_batch(&state, ZONE, delete.as_bytes())).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(lock(&state).rrsets.is_empty());
     }
 
     #[test]
