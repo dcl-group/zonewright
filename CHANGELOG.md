@@ -15,6 +15,11 @@ All notable changes to this crate are recorded in this file. The format follows
   client keep using the cached token until it is due for renewal; before, they had to obtain a new
   one, and failed while the identity service could not be reached. A refusal of the credentials
   (`Error::Auth` or `Error::Forbidden`) discards the cached token as before.
+- `SkippedRrset::type_name` (and `SkippedRrset::new`): every character outside printable ASCII (0x21
+  to 0x7E) is replaced with U+FFFD before the name is cut to 32 characters. Before, control
+  characters were removed and everything else was kept, so a type name in a provider's answer could
+  carry bidirectional formatting, zero-width and whitespace characters into an application's log or
+  user interface.
 
 ### Fixed
 

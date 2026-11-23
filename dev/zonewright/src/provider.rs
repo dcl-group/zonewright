@@ -304,20 +304,30 @@ const TYPE_NAME_MAX_CHARS: usize = 32;
 pub struct SkippedRrset {
     /// The owner name.
     pub name: DomainName,
-    /// The type as the provider spells it, at most 32 characters, control characters removed.
+    /// The type as the provider spells it, at most 32 characters. Every character outside
+    /// printable ASCII (0x21 to 0x7E) is replaced with U+FFFD, so the text holds no control,
+    /// whitespace, bidirectional formatting or zero-width character.
     pub type_name: String,
     /// Why it was skipped.
     pub reason: SkipReason,
 }
 
 impl SkippedRrset {
-    /// An entry from its fields. `type_name` is cut to 32 characters after control characters
-    /// are removed.
+    /// An entry from its fields. Every character of `type_name` outside printable ASCII (0x21
+    /// to 0x7E) is replaced with U+FFFD, and the result is cut to 32 characters.
     #[must_use]
     pub fn new(name: DomainName, type_name: &str, reason: SkipReason) -> SkippedRrset {
         let type_name = type_name
             .chars()
-            .filter(|c| !c.is_control())
+            // The text comes from a provider's answer and ends up in an application's log or
+            // user interface: nothing invisible and nothing that reorders the text around it.
+            .map(|c| {
+                if c.is_ascii_graphic() {
+                    c
+                } else {
+                    char::REPLACEMENT_CHARACTER
+                }
+            })
             .take(TYPE_NAME_MAX_CHARS)
             .collect();
         SkippedRrset {
@@ -356,7 +366,30 @@ mod tests {
             SkipReason::UnknownType,
         );
         assert_eq!(s.type_name.chars().count(), 32);
-        assert!(s.type_name.starts_with("AB"));
+        assert!(s.type_name.starts_with("A\u{FFFD}BZ"));
+    }
+
+    #[test]
+    fn skipped_type_name_keeps_printable_ascii_only() {
+        let skipped = |type_name: &str| {
+            let name = DomainName::parse("x.example.org").unwrap();
+            SkippedRrset::new(name, type_name, SkipReason::UnknownType).type_name
+        };
+        // A registered mnemonic, a generic type and a provider's own kind are kept as they are.
+        for kept in ["TXT", "TYPE65534", "ALIAS", "x-custom_1.2", "!~"] {
+            assert_eq!(skipped(kept), kept);
+        }
+        // A right-to-left override, a zero-width space, a byte order mark, a no-break space, a
+        // space, a tab, a delete character and a letter outside ASCII.
+        assert_eq!(skipped("A\u{202E}B"), "A\u{FFFD}B");
+        assert_eq!(skipped("A\u{200B}B"), "A\u{FFFD}B");
+        assert_eq!(skipped("\u{FEFF}A"), "\u{FFFD}A");
+        assert_eq!(skipped("A\u{A0}B"), "A\u{FFFD}B");
+        assert_eq!(skipped("A B\tC\u{7F}"), "A\u{FFFD}B\u{FFFD}C\u{FFFD}");
+        assert_eq!(skipped("ТХТ"), "\u{FFFD}\u{FFFD}\u{FFFD}");
+        // One replacement per character, counted before the cut.
+        let long = skipped(&"\u{202E}".repeat(100));
+        assert_eq!(long, "\u{FFFD}".repeat(32));
     }
 
     #[test]
