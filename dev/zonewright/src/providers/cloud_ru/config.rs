@@ -58,6 +58,11 @@ pub struct CloudRuConfig {
     #[serde(default = "default_ttl")]
     pub ttl: RrsetTtl,
     /// Interval between two polls of an operation, in milliseconds: 250 to 60000, default 1000.
+    ///
+    /// An operation still running after 60 polls is `Error::Transient`, so the client waits for
+    /// one provider-side operation at most 59 intervals plus the time of the polls themselves:
+    /// 59 seconds with the default interval, 59 minutes with the largest. The write keeps the
+    /// lock of its name while it waits.
     #[serde(default = "default_poll_ms")]
     pub operation_poll_ms: u64,
     /// DNS API endpoint; default `https://dns.api.cloud.ru`.

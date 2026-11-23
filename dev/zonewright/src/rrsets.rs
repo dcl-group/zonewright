@@ -31,14 +31,16 @@
 //! never loses all its values: the intermediate states are "old values plus some new ones" and
 //! "all new values plus some old ones", never fewer published records than either end. If a
 //! request fails part-way the error is returned with the rrset holding such a mixture; repeating
-//! the call reads the mixture and sends only the remaining difference.
+//! the call reads the mixture and sends only the remaining difference. Dropping the future
+//! between two requests, or while one is in flight, leaves the same kind of mixture as an error
+//! at that point, and a repeat converges in the same way (design section 3.2).
 //!
 //! A singleton type never has two published records, not even for one request: the surplus
 //! records are deleted first. When exactly one value is to be created and the API can change a
 //! record in place ([`PerRecord::updates_in_place`]), the last surplus record is kept and changed
 //! to the new value instead of being deleted. Otherwise the order is deletes, enables, TTL
-//! changes, creates, and a failure between the deletes and the create leaves the name without the
-//! record until the call is repeated.
+//! changes, creates, and a failure or a dropped future between the deletes and the create leaves
+//! the name without the record until the call is repeated.
 //!
 //! A per-record provider can hold several published records of a singleton type at one name (a
 //! state the model cannot hold, so `get_rrset` answers `Error::Protocol` for it). `set_rrset`

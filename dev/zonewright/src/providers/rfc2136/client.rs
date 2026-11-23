@@ -49,7 +49,11 @@ use super::wire::{Builder, TYPE_SOA, rcode};
 /// CDNSKEY, ZONEMD and private types are listed as plain sets, even where a signer maintains
 /// them. One attempt of a transfer is bounded at 64 MiB on the wire, 100 000 messages,
 /// 256 MiB of records held once decoded, `request_timeout` per message and 20 times
-/// `request_timeout` as a whole; up to 3 attempts are made for a transient failure.
+/// `request_timeout` as a whole; up to 3 attempts are made for a transient failure, and an
+/// attempt that runs out of time is such a failure. One `list_rrsets` can therefore take up to
+/// 3 × (`connect_timeout` + 20 × `request_timeout`) plus less than 2 seconds of back-off
+/// between the attempts: 30 minutes 30 seconds, plus that back-off, with the default timeouts
+/// of [`ContextOptions`](crate::ContextOptions) (10 s and 30 s).
 ///
 /// When the server lets the key update but refuses its queries, the TXT value operations send
 /// their change without reading first and report `AddOutcome::Accepted` or

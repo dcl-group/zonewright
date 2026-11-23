@@ -339,6 +339,11 @@ impl Inspector {
     /// that many questions and takes at most `ceil(asked servers × distinct questions / 128) ×
     /// query_timeout`, so the call returns within discovery plus `options.timeout` plus one such
     /// round. Dropping the future cancels every query it started.
+    ///
+    /// The name servers are discovered once, before the first round, and the list is fixed for
+    /// the whole wait; with recursive discovery it can be a cached list up to
+    /// [`InspectorConfig::ns_cache_ttl`] old. A change of the zone's delegation made after that
+    /// list was discovered is not seen: the wait keeps asking the servers it started with.
     pub async fn wait(
         &self,
         zone: &DomainName,

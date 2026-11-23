@@ -65,6 +65,11 @@ pub struct Route53Config {
     pub ttl: RrsetTtl,
     /// Interval between two polls of a submitted change, in milliseconds: 250 to 60000, default
     /// 2000.
+    ///
+    /// A change still pending after 60 polls is `Error::Transient`, so the client waits for one
+    /// change at most 59 intervals plus the time of the polls themselves: 118 seconds with the
+    /// default interval, 59 minutes with the largest. The operation keeps the lock of its name
+    /// while it waits.
     #[serde(default = "default_change_poll_ms")]
     pub change_poll_ms: u64,
     /// API endpoint: scheme and host only; default `https://route53.amazonaws.com`.

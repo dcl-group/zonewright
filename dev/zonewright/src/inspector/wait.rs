@@ -52,6 +52,15 @@ pub struct WaitOptions {
     /// [`InspectorError::Timeout`], as it does with the option off.
     ///
     /// It has no effect on a static name-server list, every entry of which is asked.
+    ///
+    /// What "has no address" rests on: discovery takes the addresses of an NS name from the
+    /// first resolver that answers, and an answer that there is none counts. The discovered
+    /// list, such entries included, is reused for [`InspectorConfig::ns_cache_ttl`] (default
+    /// 300 s) and stays fixed for the whole wait. With the option on, one resolver's negative
+    /// answer, a stale one included, can therefore keep a name server out of the condition of
+    /// every wait on the zone until the cached list expires. Where that matters, leave the
+    /// option off, or set `ns_cache_ttl` to zero, which makes every wait discover the servers
+    /// anew.
     pub ignore_unaskable_name_servers: bool,
 }
 

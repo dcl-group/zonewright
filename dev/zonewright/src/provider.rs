@@ -88,6 +88,14 @@ pub trait Provider: Send + Sync {
     /// holds a CNAME (RFC 1034 section 3.6.2), is `Error::InvalidInput` where the client's read
     /// shows it; elsewhere the provider's own answer is returned
     /// (design section 3.4, `docs/design/03-semantics.md` in the repository).
+    ///
+    /// Where [`Capabilities::atomic_rrset_write`] is false, replacing an rrset can take several
+    /// requests, and [`SetOutcome::Replaced`] then stands for all of them. An error, or dropping
+    /// the future, part-way can leave the rrset with a mixture of the old and the new values,
+    /// and a name of a single-record type such as CNAME without its record. Repeating the call
+    /// reads what is there and sends only the remaining difference (design section 3.2,
+    /// `docs/design/03-semantics.md` in the repository, which also names the one client where a
+    /// repeat after a dropped future can be refused instead).
     fn set_rrset(
         &self,
         zone: &DomainName,
@@ -101,6 +109,11 @@ pub trait Provider: Send + Sync {
 
     /// Removes all published values of `name` and `rtype`, if `expect` holds. `Expect::Absent`
     /// is `Error::InvalidInput`.
+    ///
+    /// Where [`Capabilities::atomic_rrset_write`] is false, the removal can take several
+    /// requests. An error, or dropping the future, part-way can leave some of the values
+    /// published; repeating the call removes the rest (design section 3.2,
+    /// `docs/design/03-semantics.md` in the repository).
     fn delete_rrset(
         &self,
         zone: &DomainName,
@@ -160,12 +173,17 @@ pub enum Expect<'a> {
 }
 
 /// The result of a successful `set_rrset`.
+///
+/// An rrset exists when the provider holds at least one enabled (published) record of the name
+/// and type. A set that holds only disabled records, at a provider that has such records,
+/// counts as not existing: writing it reports [`SetOutcome::Created`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SetOutcome {
     /// The rrset did not exist and now does.
     Created,
-    /// The rrset existed and was changed.
+    /// The rrset existed and was changed. Where [`Capabilities::atomic_rrset_write`] is false
+    /// the change can have taken several requests.
     Replaced,
     /// The rrset was already as requested; nothing was written.
     Unchanged,
@@ -177,7 +195,8 @@ pub enum SetOutcome {
 pub enum DeleteOutcome {
     /// The rrset existed and was removed.
     Deleted,
-    /// The rrset did not exist; nothing was written.
+    /// The rrset did not exist; nothing was written. A set that holds only disabled records
+    /// counts as not existing (see [`SetOutcome`]), and those records stay.
     NotPresent,
 }
 
@@ -302,7 +321,9 @@ const TYPE_NAME_MAX_CHARS: usize = 32;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SkippedRrset {
-    /// The owner name.
+    /// The owner name. For [`SkipReason::UnsupportedName`], whose owner is not a valid name, the
+    /// zone's name: the owner the provider reported is not kept, so several such entries of one
+    /// type are equal.
     pub name: DomainName,
     /// The type as the provider spells it, at most 32 characters. Every character outside
     /// printable ASCII (0x21 to 0x7E) is replaced with U+FFFD, so the text holds no control,
@@ -347,7 +368,8 @@ pub enum SkipReason {
     /// Not a plain rrset: an alias to a provider resource, a routing-policy set and the like.
     NotPlainRecords,
     /// The owner name is not a valid `DomainName` (design section 2.1,
-    /// `docs/design/02-public-api.md` in the repository).
+    /// `docs/design/02-public-api.md` in the repository). [`SkippedRrset::name`] of such an entry
+    /// is the zone's name.
     UnsupportedName,
 }
 

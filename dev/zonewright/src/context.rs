@@ -135,6 +135,25 @@ impl Context {
 }
 
 /// Options of a [`Context`].
+///
+/// The struct is `#[non_exhaustive]`, so code outside the crate cannot build it with a struct
+/// expression, not even with `..ContextOptions::default()`. Start from the default value and
+/// assign the fields that differ:
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use zonewright::{Context, ContextOptions};
+///
+/// # fn main() -> Result<(), zonewright::Error> {
+/// let mut options = ContextOptions::default();
+/// options.user_agent_suffix = Some("example-app/1.0".to_owned());
+/// options.request_timeout = Duration::from_secs(20);
+/// let ctx = Context::new(options)?;
+/// # let _ = ctx;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ContextOptions {
@@ -142,8 +161,15 @@ pub struct ContextOptions {
     /// printable ASCII.
     pub user_agent_suffix: Option<String>,
     /// TCP and TLS connect timeout. Default 10 s.
+    ///
+    /// Any value above zero is accepted; zero is [`Error::Config`]. The crate sets no upper
+    /// bound, so how long a connection attempt may take is the application's choice.
     pub connect_timeout: Duration,
     /// Limit for one HTTP request from start to the end of the body. Default 30 s.
+    ///
+    /// Any value above zero is accepted; zero is [`Error::Config`]. The crate sets no upper
+    /// bound: how long one stalled request may take, and with it how long a write keeps the
+    /// lock of its name, is the application's choice.
     pub request_timeout: Duration,
     /// The certificate authorities trusted for HTTPS, to provider endpoints and to an `https://`
     /// proxy. Default [`TrustRoots::Mozilla`].

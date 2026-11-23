@@ -59,6 +59,12 @@ pub struct HetznerConfig {
     pub ttl: RrsetTtl,
     /// Interval between two polls of a running action, in milliseconds: 250 to 60000, default
     /// 1000.
+    ///
+    /// An action still running after 120 looks is `Error::Transient`, so the client waits for
+    /// one action at most 119 intervals plus the time of the looks themselves: 119 seconds with
+    /// the default interval, 119 minutes with the largest. The operation keeps the lock of its
+    /// name while it waits, and one that changes both the records and the TTL of an rrset waits
+    /// for two actions.
     pub action_poll_ms: u64,
 }
 

@@ -242,6 +242,14 @@ pub struct InspectorConfig {
     /// Limit for one question to one server, including a TCP retry. Default 3 s.
     pub query_timeout: Duration,
     /// How long a discovered server list is reused. Default 300 s. Zero disables the cache.
+    ///
+    /// The list is reused as a whole, the servers that are not asked
+    /// ([`NameServer::not_asked`](super::NameServer::not_asked)) included; a failed discovery is
+    /// not cached. [`Inspector::wait`](super::Inspector::wait) discovers the servers once,
+    /// when it starts, and keeps that list until it returns. A change of the zone's delegation
+    /// is therefore not seen by a wait that is running, nor by a call that starts while the
+    /// cached list is younger than this value. With zero every call discovers the servers anew;
+    /// a wait still keeps its list for its whole duration.
     pub ns_cache_ttl: Duration,
     /// Upper bound on the name servers (addresses) of one zone. Default 32.
     pub max_servers: usize,

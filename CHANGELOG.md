@@ -25,6 +25,18 @@ All notable changes to this crate are recorded in this file. The format follows
   the path of a private module (`zonewright::providers::acme_dns::client`); a subscriber that
   filters on that path has to name the new target. The crate documentation now lists the targets of
   the `WARN` events.
+- Documentation: the rustdoc now states what an application had to take from the design document.
+  `Provider::set_rrset` and `delete_rrset`: where `Capabilities::atomic_rrset_write` is false a
+  write is several requests, an error or a dropped future can leave a mixture of old and new values,
+  and a repeat converges. `SetOutcome` and `DeleteOutcome`: an rrset exists when it has at least one
+  enabled record. `SkippedRrset::name` is the zone's name for `SkipReason::UnsupportedName`.
+  `ContextOptions` has an example of setting options, and its timeouts say that they have no upper
+  bound. The polling intervals of Hetzner, Route 53, Google Cloud DNS, Yandex Cloud and Cloud.ru
+  state the longest wait for one provider-side operation (59 or 119 intervals), and the RFC 2136
+  client the longest duration of one `list_rrsets` (about 30 minutes with the default timeouts).
+  Inspector: `Inspector::wait` keeps the name-server list it started with, a list is reused for
+  `InspectorConfig::ns_cache_ttl`, and `WaitOptions::ignore_unaskable_name_servers` says what that
+  means for a server a resolver reported without an address.
 
 ### Fixed
 
