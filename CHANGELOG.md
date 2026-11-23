@@ -6,6 +6,16 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
+### Changed
+
+- Clients that exchange their credentials for a token (Selectel v2, VK Cloud, Yandex Cloud,
+  Cloud.ru, nic.ru, Google Cloud DNS, Azure DNS): `check` no longer discards the token the client
+  has cached when its own exchange fails for a reason other than a refusal of the credentials, or
+  when the check is canceled. `check` returns the same error as before, and operations on the same
+  client keep using the cached token until it is due for renewal; before, they had to obtain a new
+  one, and failed while the identity service could not be reached. A refusal of the credentials
+  (`Error::Auth` or `Error::Forbidden`) discards the cached token as before.
+
 ### Fixed
 
 - Error details: a credential that a provider's answer quoted in an encoding the scrubber detects

@@ -11,6 +11,12 @@
 //! number, and invalidation names the generation, so a late 401 for an old token does not
 //! discard a fresh one.
 //!
+//! A connection check forces a new exchange ([`TokenSource::renew`]). The token cached before
+//! it is replaced when the exchange succeeds and discarded when the exchange refuses the
+//! credentials; an exchange that fails in any other way, or is canceled, leaves it in place, so
+//! a check made while the identity service cannot be reached does not take a valid token away
+//! from the operations that use the same client.
+//!
 //! Time is `tokio::time`, so tests run the cache under a paused clock. Expiry timestamps are
 //! parsed with the private `jiff` dependency and turned into a lifetime immediately.
 
@@ -22,7 +28,7 @@ use secrecy::SecretString;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::redact::SecretSlot;
 
 /// Lifetime assumed for a token whose answer states none.
@@ -145,19 +151,38 @@ impl TokenSource {
     }
 
     /// A new token from `fetch`, even when a valid one is cached: for a connection check, which
-    /// must prove that the credentials are accepted now. The cached token is discarded before
-    /// the fetch, so a failed or canceled fetch leaves the source empty, and the next caller
-    /// fetches again. Concurrent callers of [`TokenSource::get`] wait for this fetch and use its
-    /// token.
+    /// must prove that the credentials are accepted now. The result is that of the fetch alone;
+    /// the cached token never answers for it.
+    ///
+    /// What becomes of the token cached before:
+    ///
+    /// - the fetch succeeds: the new token replaces it;
+    /// - the fetch fails with [`Error::Auth`] or [`Error::Forbidden`]: it is discarded, because
+    ///   the credentials it was issued for are no longer accepted, and the next caller fetches;
+    /// - the fetch fails in any other way (the identity service cannot be reached, answers with
+    ///   an error of its own or with something unreadable) or this future is dropped: it stays.
+    ///   Such a failure says nothing about the credentials, and discarding a valid token for it
+    ///   would make every operation on the client depend on an exchange that is failing right
+    ///   now. The token is used as if the check had not been made, until it is due for renewal.
+    ///
+    /// Concurrent callers of [`TokenSource::get`] wait for this fetch and use the token it
+    /// leaves in the source.
     pub(crate) async fn renew<F, Fut>(&self, fetch: F) -> Result<Lease, Error>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Token, Error>>,
     {
         let mut slot = self.slot.lock().await;
-        *slot = None;
-        let token = fetch().await?;
-        Ok(self.store(&mut slot, token))
+        // Dropping this future here releases the lock and leaves the slot as it was.
+        match fetch().await {
+            Ok(token) => Ok(self.store(&mut slot, token)),
+            Err(e) => {
+                if matches!(e.kind(), ErrorKind::Auth | ErrorKind::Forbidden) {
+                    *slot = None;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Stores a token just fetched under a new generation and returns its lease.
@@ -229,7 +254,6 @@ mod tests {
     use secrecy::ExposeSecret;
 
     use super::*;
-    use crate::error::ErrorKind;
 
     fn token(text: &str, lifetime: Option<Duration>) -> Token {
         Token::new(SecretString::from(text), lifetime)
@@ -294,27 +318,95 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_failed_or_cancelled_renew_leaves_the_source_empty() {
+    async fn a_renew_that_refuses_the_credentials_empties_the_source() {
+        for refusal in [Error::auth("refused"), Error::forbidden("refused")] {
+            let kind = refusal.kind();
+            let count = Arc::new(AtomicUsize::new(0));
+            let source = TokenSource::new(None);
+            source.get(|| counting(&count, None)).await.unwrap();
+            let e = source
+                .renew(|| async { Err::<Token, _>(refusal) })
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), kind);
+            // The token cached before was issued for credentials that are refused now: the
+            // next caller fetches.
+            let lease = source.get(|| counting(&count, None)).await.unwrap();
+            assert!(lease.fresh, "{kind:?}");
+            assert_eq!(lease.token.expose_secret(), "tok-2");
+            assert_eq!(lease.generation, 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_renew_that_fails_otherwise_keeps_the_cached_token() {
+        for failure in [
+            Error::transient("the identity service did not answer"),
+            Error::rate_limited(None),
+            Error::rejected(Some(400), "refused for another reason"),
+            Error::protocol("an answer that is not a token"),
+            Error::config("the certificate was refused"),
+        ] {
+            let kind = failure.kind();
+            let count = Arc::new(AtomicUsize::new(0));
+            let source = TokenSource::new(None);
+            source.get(|| counting(&count, None)).await.unwrap();
+            // The check itself fails with the error of the exchange.
+            let e = source
+                .renew(|| async { Err::<Token, _>(failure) })
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), kind);
+            // The failure says nothing about the credentials: the valid token stays in use.
+            let lease = source.get(|| counting(&count, None)).await.unwrap();
+            assert!(!lease.fresh, "{kind:?}");
+            assert_eq!(lease.token.expose_secret(), "tok-1");
+            assert_eq!(lease.generation, 1);
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            // It is still renewed when it is due.
+            tokio::time::advance(Duration::from_secs(50 * 60 + 1)).await;
+            let lease = source.get(|| counting(&count, None)).await.unwrap();
+            assert!(lease.fresh);
+            assert_eq!(lease.token.expose_secret(), "tok-2");
+        }
+        // A token that is due for renewal is not made any younger by a failed renew.
         let count = Arc::new(AtomicUsize::new(0));
         let source = TokenSource::new(None);
         source.get(|| counting(&count, None)).await.unwrap();
-        let e = source
-            .renew(|| async { Err::<Token, _>(Error::auth("refused")) })
+        tokio::time::advance(Duration::from_secs(50 * 60 + 1)).await;
+        source
+            .renew(|| async { Err::<Token, _>(Error::transient("no answer")) })
             .await
             .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Auth);
-        // The token cached before proves nothing now: the next caller fetches.
-        let lease = source.get(|| counting(&count, None)).await.unwrap();
-        assert!(lease.fresh);
-        assert_eq!(lease.token.expose_secret(), "tok-2");
-        // A renew dropped while it fetches stores nothing.
+        assert!(source.get(|| counting(&count, None)).await.unwrap().fresh);
+        // With an empty source there is nothing to keep.
+        let empty = TokenSource::new(None);
+        empty
+            .renew(|| async { Err::<Token, _>(Error::transient("no answer")) })
+            .await
+            .unwrap_err();
+        assert!(empty.get(|| counting(&count, None)).await.unwrap().fresh);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_renew_keeps_the_cached_token() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let source = TokenSource::new(None);
+        source.get(|| counting(&count, None)).await.unwrap();
+        // The renew is dropped while its fetch, already started, waits for the answer.
         let renew = source.renew(|| counting(&count, None));
         assert!(
             tokio::time::timeout(Duration::from_millis(10), renew)
                 .await
                 .is_err()
         );
-        assert!(source.get(|| counting(&count, None)).await.unwrap().fresh);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // Nothing was stored and nothing was discarded; the lock is free.
+        let lease = source.get(|| counting(&count, None)).await.unwrap();
+        assert!(!lease.fresh);
+        assert_eq!(lease.token.expose_secret(), "tok-1");
+        assert_eq!(lease.generation, 1);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]

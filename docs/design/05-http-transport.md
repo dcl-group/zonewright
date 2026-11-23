@@ -443,8 +443,13 @@ canary credentials, and asserts that the log is not empty and contains none of t
   (nic.ru's error 4097 in a `200` body) discards exactly the token that answer was sent with
   (`TokenSource::discard_rejected`: every response to a request with a cached token records the
   token's generation). A connection check forces a new exchange with `TokenSource::renew`, which
-  discards the cached token and fetches under the source's lock, so a cached token never stands in
-  for credentials that are no longer accepted.
+  fetches under the source's lock and returns the result of that fetch alone, so a cached token
+  never stands in for credentials that are no longer accepted. The token cached before is replaced
+  when the exchange succeeds and discarded when the exchange refuses the credentials (`Error::Auth`
+  or `Error::Forbidden`). It stays when the exchange fails in any other way or the check is
+  canceled: such a failure says nothing about the credentials, and discarding a valid token for it
+  would make a check during an outage of the identity service fail the operations of the same
+  client, which need no exchange while their token is valid.
 - `Keystone`: the OpenStack Identity v3 password exchange with project scope, shared by Selectel v2
   and VK Cloud. The request body, which carries the password, is built once into a zeroizing buffer;
   `401` is `Error::Auth`; so is `400`, and a `200` is accepted like the documented `201`: both are
