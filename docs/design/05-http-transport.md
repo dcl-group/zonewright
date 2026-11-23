@@ -214,8 +214,10 @@ numbers and tokens only; a URL returned by the provider is never requested.
   receives a copy, parses it with `aws-lc-rs` and drops that copy without wiping it.
 - Limit, stated plainly: the response side is not covered by these buffers. An issued token arrives
   in an answer's headers (`X-Subject-Token`) or body; the transport reads bodies into a buffer that
-  is wiped when dropped (allocated once when the length is declared), but the HTTP stack's own read
-  buffers and the `HeaderMap` of the answer are ordinary memory that is not wiped.
+  is wiped when dropped. The buffer is allocated once when the answer declares its length; a body
+  without a declared length makes it grow, and each growth leaves the previous allocation behind
+  unwiped. The HTTP stack's own read buffers and the `HeaderMap` of the answer are ordinary memory
+  that is not wiped either.
 
 ### 5.3 Retries
 
