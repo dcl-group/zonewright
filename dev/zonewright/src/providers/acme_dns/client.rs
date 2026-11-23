@@ -185,7 +185,10 @@ impl AcmeDns {
             return Ok(AddOutcome::Accepted);
         }
         if begin.displaced.is_some() {
+            // An explicit target, like every other event of the crate: without one the target
+            // is the path of this private module.
             tracing::warn!(
+                target: "zonewright::acme_dns",
                 provider = "acme_dns",
                 "acme-dns keeps two values per registration: this send displaces the oldest \
                  value this process sent for the name"

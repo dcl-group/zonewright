@@ -58,6 +58,13 @@
 //! `zonewright::http`: method, path without the query string, status, attempt, duration) and the
 //! RFC 2136 client one per DNS exchange (target `zonewright::rfc2136`). Request and response
 //! bodies and headers are never written to `tracing`, at any level.
+//!
+//! `WARN` events report conditions an operator should see and carry no request data. Each has a
+//! fixed target: `zonewright::http` (no system CA certificates are available; a provider issued a
+//! token with an implausibly short lifetime), `zonewright::rrsets` (a zone listing holds rrsets
+//! the record model cannot represent), `zonewright::acme_dns` (a send displaces the oldest value
+//! this process sent to an acme-dns server for the name) and `zonewright::inspector` (described
+//! in the `inspector` module).
 
 pub mod dns01;
 #[cfg(feature = "inspector")]

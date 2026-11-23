@@ -303,8 +303,8 @@ async fn acme_dns_no_secret_in_logs() {
     assert!(
         entries
             .iter()
-            .any(|e| e.level == tracing::Level::WARN && e.target.contains("acme_dns")),
-        "the displacing send logged no warning"
+            .any(|e| e.level == tracing::Level::WARN && e.target == "zonewright::acme_dns"),
+        "the displacing send logged no warning under the documented target"
     );
     texts.push(capture.text());
     for text in &texts {

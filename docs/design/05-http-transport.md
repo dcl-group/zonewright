@@ -420,10 +420,12 @@ host and port, never its credentials, to the `log` crate at `DEBUG`; the crate d
 `log` records.)
 
 `WARN` events exist for conditions an operator should see and carry no request data: no system CA
-certificates; acme-dns about to evict an older value; an inspector name server skipped by the
-address policy; a zone listing that holds rrsets the record model cannot represent (target
-`zonewright::rrsets`, fields `provider` and `skipped`); a token whose stated lifetime is implausibly
-short (field `lifetime_s`, section 5.7).
+certificates (target `zonewright::http`); acme-dns about to evict an older value (target
+`zonewright::acme_dns`, field `provider`); an inspector name server skipped by the address policy
+(target `zonewright::inspector`); a zone listing that holds rrsets the record model cannot represent
+(target `zonewright::rrsets`, fields `provider` and `skipped`); a token whose stated lifetime is
+implausibly short (target `zonewright::http`, field `lifetime_s`, section 5.7). Every event of the
+crate names its target explicitly, so no target is the path of a private module.
 
 A test installs a subscriber at `TRACE`, drives a client through success, 401 and 500 paths with
 canary credentials, and asserts that the log is not empty and contains none of the canaries (section

@@ -20,6 +20,11 @@ All notable changes to this crate are recorded in this file. The format follows
   characters were removed and everything else was kept, so a type name in a provider's answer could
   carry bidirectional formatting, zero-width and whitespace characters into an application's log or
   user interface.
+- acme-dns: the `WARN` event of a send that displaces the oldest value this process sent for the
+  name has the target `zonewright::acme_dns`. Before, it had no explicit target, so its target was
+  the path of a private module (`zonewright::providers::acme_dns::client`); a subscriber that
+  filters on that path has to name the new target. The crate documentation now lists the targets of
+  the `WARN` events.
 
 ### Fixed
 
