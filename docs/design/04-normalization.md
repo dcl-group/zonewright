@@ -44,7 +44,10 @@ One rule, used for provider text and for wire data alike:
 - Parsing text accepts `\DDD` (value at most 255) and `\X` for any other character `X`, in addition
   to literal characters. A `\` followed by one or two digits, or at the end, is `BadEscape`. Text
   with non-ASCII characters is first converted with IDNA to A-labels, since a U-label is a display
-  form of an A-label; if that conversion fails the parse fails.
+  form of an A-label; if that conversion fails the parse fails. The conversion is done label by
+  label, and a label that has both a literal non-ASCII character and an escape is `BadEscape`: an
+  escape stands for an octet, and IDNA would split the label at an escaped dot and map or reject any
+  other escaped octet.
 - `RecordData::parse` treats a name without a trailing dot as absolute, because that is how nearly
   every provider API spells an absolute name; `@` is rejected. `RecordData::parse_relative` applies
   zone-file semantics with an origin; clients use it for providers that return names relative to the

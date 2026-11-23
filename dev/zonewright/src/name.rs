@@ -40,7 +40,8 @@ pub enum NameError {
     /// Punycode.
     #[error("the domain name is not valid IDNA")]
     Idna,
-    /// A malformed `\DDD` escape or a trailing backslash ([`TargetName`] only).
+    /// A malformed `\DDD` escape, a trailing backslash, or a label that has both an escape and a
+    /// literal non-ASCII character ([`TargetName`] only).
     #[error("the domain name contains a malformed escape")]
     BadEscape,
 }
@@ -325,11 +326,16 @@ impl WireNameError {
 impl TargetName {
     /// Presentation format (RFC 1035 section 5.1) with the escapes `\DDD` and `\X`.
     /// A name without a trailing dot is taken as absolute. `@` is refused.
+    ///
+    /// A label with literal non-ASCII characters is converted with IDNA to an A-label. Such a
+    /// label cannot also hold an escape: an escape stands for an octet, which IDNA would map,
+    /// reject or, for a dot, split on, so the label is refused with [`NameError::BadEscape`].
     pub fn parse(s: &str) -> Result<TargetName, NameError> {
         Self::parse_text(s, None)
     }
 
     /// Zone-file semantics: "@" is `origin`; a name without a trailing dot is below `origin`.
+    /// Escapes and non-ASCII characters are read as in [`TargetName::parse`].
     pub fn from_relative(relative: &str, origin: &DomainName) -> Result<TargetName, NameError> {
         Self::parse_text(relative, Some(origin))
     }
@@ -434,10 +440,11 @@ impl TargetName {
             return Ok(TargetName::root());
         }
 
-        // (label octets, label contains raw non-ASCII characters)
-        let mut labels: Vec<(Vec<u8>, bool)> = Vec::new();
+        // (label octets, label contains raw non-ASCII characters, label contains an escape)
+        let mut labels: Vec<(Vec<u8>, bool, bool)> = Vec::new();
         let mut current: Vec<u8> = Vec::new();
         let mut unicode = false;
+        let mut escaped = false;
         let mut absolute = false;
         let bytes = s.as_bytes();
         let mut pos = 0usize;
@@ -446,6 +453,7 @@ impl TargetName {
                 b'\\' => {
                     let (octets, used) = parse_escape(s, pos)?;
                     current.extend_from_slice(&octets);
+                    escaped = true;
                     pos += used;
                     continue;
                 }
@@ -453,8 +461,9 @@ impl TargetName {
                     if current.is_empty() {
                         return Err(NameError::BadLabelLength);
                     }
-                    labels.push((std::mem::take(&mut current), unicode));
+                    labels.push((std::mem::take(&mut current), unicode, escaped));
                     unicode = false;
+                    escaped = false;
                     if pos + 1 == bytes.len() {
                         absolute = true;
                     }
@@ -470,12 +479,18 @@ impl TargetName {
             pos += 1;
         }
         if !current.is_empty() {
-            labels.push((current, unicode));
+            labels.push((current, unicode, escaped));
         }
 
         let mut out: Vec<Vec<u8>> = Vec::with_capacity(labels.len());
-        for (label, has_unicode) in labels {
+        for (label, has_unicode, has_escape) in labels {
             if has_unicode {
+                // An escape stands for an octet of the label. IDNA works on characters: it would
+                // split the label at an escaped dot and map or reject other escaped octets, so a
+                // label with both has no reading that keeps the escaped octets.
+                if has_escape {
+                    return Err(NameError::BadEscape);
+                }
                 // A U-label is a display form of an A-label.
                 let text = std::str::from_utf8(&label).map_err(|_| NameError::Idna)?;
                 let ascii = idna::domain_to_ascii(text).map_err(|_| NameError::Idna)?;

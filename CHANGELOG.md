@@ -34,6 +34,12 @@ All notable changes to this crate are recorded in this file. The format follows
   followed for 1000 pages, with every repeated entry held in memory, before the listing failed with
   the page limit. Route 53's listings are not changed: they still compare the next cursor with the
   current one only.
+- `TargetName::parse` and `TargetName::from_relative`: a label that has both a literal non-ASCII
+  character and an escape is refused with `NameError::BadEscape`. Before, the octets of the escapes
+  went through the IDNA conversion together with the rest of the label, so an escaped dot split the
+  label in two (`é\.x.example.org.` was read as `xn--9ca.x.example.org.`), and any other escaped
+  octet was mapped or rejected by IDNA. A label with only escapes, or with only non-ASCII
+  characters, is read as before.
 
 ## 0.2.3 - 2026-11-16
 

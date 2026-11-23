@@ -388,6 +388,35 @@ fn target_idna() {
 }
 
 #[test]
+fn target_refuses_a_label_with_non_ascii_text_and_an_escape() {
+    // IDNA would split the label at the escaped dot, or map or reject the escaped octet.
+    for bad in [
+        "é\\.x.example.org.",
+        "é\\032x.example.org.",
+        "\\065é.example.org",
+        "é\\x.example.org",
+        "é\\é.example.org",
+        "www.é\\.x",
+    ] {
+        assert_eq!(TargetName::parse(bad), Err(NameError::BadEscape), "{bad}");
+    }
+    let origin = dn("example.org");
+    assert_eq!(
+        TargetName::from_relative("é\\.x", &origin),
+        Err(NameError::BadEscape)
+    );
+
+    // Either one alone in a label is read as before, also when the two are in different labels
+    // of one name.
+    assert_eq!(tn("é.example.org.").as_str(), "xn--9ca.example.org.");
+    assert_eq!(tn("a\\.b.example.org.").as_str(), "a\\.b.example.org.");
+    assert_eq!(tn("a\\.b.é.org").as_str(), "a\\.b.xn--9ca.org.");
+    assert_eq!(tn("é.a\\.b.org").as_str(), "xn--9ca.a\\.b.org.");
+    // An escaped non-ASCII character is the octets of its UTF-8 encoding, not a U-label.
+    assert_eq!(tn("\\é.example.org").as_str(), "\\195\\169.example.org.");
+}
+
+#[test]
 fn target_lengths() {
     let label63 = "a".repeat(63);
     assert!(TargetName::parse(&format!("{label63}.example.org")).is_ok());
