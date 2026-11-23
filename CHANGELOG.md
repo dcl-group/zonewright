@@ -69,6 +69,12 @@ All notable changes to this crate are recorded in this file. The format follows
   the cut and ends after it, within the same limit of 64 KiB. More messages are replaced by the
   "withheld" text as a result: a credential in such an encoding anywhere in the decoded part
   withholds the message.
+- Error details: a credential that contains a space appeared in the `Detail` of an error when a
+  provider's answer quoted it with a control, line-separator or bidirectional formatting character
+  in the place of that space (a line break in a wrapped message, for example). No spelling of the
+  credential matched the text, and the cleaning step then turned the character into the space the
+  credential has. A credential that the cleaned text spells is now found, and the message is
+  replaced by the "withheld" text.
 - Listings read page by page: a next cursor (page number, offset or token) that repeats any earlier
   cursor of the same listing is `Error::Protocol` as soon as it is seen. Before, only a cursor equal
   to the current one was refused, and a provider answering with a circle of two or more cursors was

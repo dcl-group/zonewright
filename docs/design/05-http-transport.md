@@ -371,6 +371,10 @@ holds. It is the only way to make a `Detail` from dynamic text.
   `Detail`, also when the `Detail` would not have shown it: telling the two cases apart would take
   the position of every decoded byte in the text, and the cost of not doing so is only a message
   withheld.
+- Cleaning can spell a secret that was not in the text: a secret with a space in it, quoted with a
+  line break or another unsafe character in the place of that space, matches no needle until the
+  character becomes a space. After cleaning, the text between the markers is searched for the
+  needles once more, and a needle found there withholds the `Detail`.
 - Text from a JSON body: the client's message field where the body has a known shape; otherwise the
   decoded string values of the JSON document, never its raw text.
 - Order: replace encoded needles; replace control characters by spaces and truncate to 512 bytes on

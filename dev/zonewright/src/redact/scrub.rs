@@ -199,7 +199,8 @@ impl Scrubber {
     /// Order: replace encoded needles; replace unsafe characters by spaces and truncate to 512
     /// bytes on a character boundary; if a needle is found in a decoded layer of the part of the
     /// text this used, or of the look-ahead behind it (see [`window`]), return [`WITHHELD`]
-    /// instead. When the text was cut, a trailing fragment that is a prefix of any registered
+    /// instead. The same when the cleaned text holds a needle that the text did not: an unsafe
+    /// character stood where the secret has a space. When the text was cut, a trailing fragment that is a prefix of any registered
     /// spelling is removed as well, so that the head of a secret cut by the limit is not
     /// exposed.
     pub(crate) fn detail(&self, text: &str) -> Detail {
@@ -210,6 +211,13 @@ impl Scrubber {
             let (mut out, taken) = bound(&scrubbed);
             let longest = needles.iter().map(|n| n.len()).max().unwrap_or(0);
             if hidden_in_decoded(window(&scrubbed, taken, longest), needles) {
+                return Detail::constant(WITHHELD);
+            }
+            // Cleaning can spell a needle that was not in the text: a secret with a space in
+            // it, quoted with a line break or another unsafe character in the place of that
+            // space, is no needle until the character becomes a space. Every needle that was in
+            // the text is a marker by now, so one found between the markers was made here.
+            if formed_by_cleaning(&out, needles) {
                 return Detail::constant(WITHHELD);
             }
             if taken < scrubbed.len() {
@@ -703,6 +711,16 @@ fn clean(s: &str) -> Zeroizing<String> {
     out
 }
 
+/// True when `cleaned`, a redacted text after its unsafe characters became spaces, holds a
+/// needle outside the [`REDACTED`] markers.
+fn formed_by_cleaning(cleaned: &str, needles: &[&str]) -> bool {
+    cleaned.split(REDACTED).any(|piece| {
+        needles
+            .iter()
+            .any(|needle| !needle.is_empty() && piece.contains(needle))
+    })
+}
+
 /// Replaces every occurrence of every needle in `text` by [`REDACTED`]. Occurrences are found
 /// in the original text, overlapping ones included, and merged before replacement, so neither
 /// the order of the needles nor the inserted markers affect what is found.
@@ -920,6 +938,29 @@ mod tests {
             scrubber.scrub("a my-secret-value b secret"),
             "a [redacted] b [redacted]"
         );
+    }
+
+    #[test]
+    fn a_secret_spelled_by_cleaning_is_withheld() {
+        let scrubber = Scrubber::new(["SEC RET-0123456789"]);
+        // An unsafe character where the secret has a space: no needle matches the text, and
+        // cleaning would turn the character into that space.
+        for separator in ["\n", "\t", "\r", "\u{2028}", "\u{202E}", "\u{0085}"] {
+            let text = format!("error: SEC{separator}RET-0123456789 end");
+            let detail = scrubber.detail(&text);
+            assert_eq!(detail.as_str(), WITHHELD, "{separator:?}");
+        }
+        // The secret as it is spelled is replaced in place, as before, also next to text that
+        // cleaning changes.
+        let detail = scrubber.detail("error:\nSEC RET-0123456789 end");
+        assert_eq!(detail.as_str(), "error: [redacted] end");
+        // Cleaned text without the secret is kept.
+        let detail = scrubber.detail("error: SEC\nRET-9999 end");
+        assert_eq!(detail.as_str(), "error: SEC RET-9999 end");
+        // A secret that is part of the marker does not withhold a text for the marker alone.
+        let scrubber = Scrubber::new(["red", "tok-123"]);
+        let detail = scrubber.detail("the token tok-123 was refused");
+        assert_eq!(detail.as_str(), "the token [redacted] was refused");
     }
 
     #[test]
