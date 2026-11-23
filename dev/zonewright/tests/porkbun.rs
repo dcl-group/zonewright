@@ -2068,6 +2068,13 @@ async fn porkbun_priority_change_is_refused_before_a_write() {
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{set:?}: {e:?}");
         assert!(!e.is_retryable());
+        // The refusal reads as one sentence: its words are one space apart.
+        let text = e.to_string();
+        assert!(
+            text.contains("delete the rrset first to change only the priority of a value"),
+            "{text}"
+        );
+        assert!(!text.contains("  "), "{text}");
     }
     // Two new values that differ only in priority, at a name without the type.
     let twins = rr(

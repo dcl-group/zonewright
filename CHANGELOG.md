@@ -58,6 +58,8 @@ All notable changes to this crate are recorded in this file. The format follows
   created with the client's `ttl` setting, as a record that `set_rrset` adds to such a set is.
   Before, that create carried no TTL, and the record got whatever the provider applies to a record
   created without one.
+- Porkbun: the text of the `Error::InvalidInput` that refuses a replacement changing only the
+  priority of an MX or SRV value had two runs of 14 spaces in it. Its words are now one space apart.
 
 ## 0.2.3 - 2026-11-16
 

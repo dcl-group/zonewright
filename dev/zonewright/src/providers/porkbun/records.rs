@@ -339,7 +339,9 @@ fn identifier(record: &Stored<Handle>) -> Result<u64, Error> {
 fn same_content() -> Error {
     Error::InvalidInput {
         detail: Detail::constant(
-            "the provider refuses a second record with the same name, type and content, and the              priority of an MX or SRV value is not part of its content: delete the rrset first              to change only the priority of a value",
+            "the provider refuses a second record with the same name, type and content, and the \
+             priority of an MX or SRV value is not part of its content: delete the rrset first \
+             to change only the priority of a value",
         ),
         code: None,
     }
