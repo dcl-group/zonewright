@@ -725,8 +725,8 @@ mod tests {
 
     /// The number of looks at a running operation is bounded: an operation that never finishes
     /// ends the write with `Transient` after the last look, and the write is not repeated. The
-    /// bound of the client is `MAX_POLLS`; the test lowers it so that it does not wait 60
-    /// looks at the 250 ms floor.
+    /// bound of the client is `MAX_POLLS`, at the configured interval: the test checks that the
+    /// client was built with both, then lowers them so that it does not wait 60 looks.
     #[tokio::test]
     async fn an_operation_that_keeps_running_is_transient_after_the_last_look() {
         use std::time::Duration;
@@ -754,13 +754,18 @@ mod tests {
         );
         config.dns_url = mock.dns_url();
         config.iam_url = mock.iam_url();
-        config.operation_poll_ms = 250;
+        // Neither the default nor the floor, so that the interval can only come from here.
+        config.operation_poll_ms = 700;
         let credentials = crate::providers::cloud_ru::CloudRuCredentials::new(
             secrecy::SecretString::from("test-only-secret".to_owned()),
         );
         let mut client =
             crate::providers::cloud_ru::CloudRu::new(config, credentials, &ctx).unwrap();
         assert_eq!(super::MAX_POLLS, 60);
+        assert_eq!(
+            client.api.poller.bounds(),
+            (Duration::from_millis(700), super::MAX_POLLS)
+        );
         client.api.poller = Poller::new(Duration::from_millis(250), 3);
         let zone = DomainName::parse("example.org").unwrap();
         let name = DomainName::parse("_acme-challenge.example.org").unwrap();

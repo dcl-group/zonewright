@@ -54,6 +54,13 @@ impl Poller {
         }
     }
 
+    /// The interval and the largest number of looks, for the tests that check how a client
+    /// built its poller.
+    #[cfg(test)]
+    pub(crate) fn bounds(&self) -> (Duration, u32) {
+        (self.interval, self.max_polls)
+    }
+
     /// Runs `look` until the operation is done, failed, or the polls are used up.
     pub(crate) async fn run<T, F, Fut>(&self, mut look: F) -> Result<T, Error>
     where

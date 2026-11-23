@@ -359,8 +359,13 @@ pub(crate) fn default_message(body: &str) -> Option<String> {
 /// Longest text [`json_strings`] collects.
 const JSON_STRINGS_MAX: usize = 64 * 1024;
 
-/// The string values of a JSON body, decoded and joined with `; `, at most 64 KiB; arrays in
-/// order, object members in key order (`serde_json` keeps maps sorted). `None` when the body is not JSON or holds no non-empty string.
+/// The string values of a JSON body, decoded and joined with `; `, at most 64 KiB. `None` when
+/// the body is not JSON or holds no non-empty string.
+///
+/// The elements of an array are taken in their order. The members of an object are taken in the
+/// order of `serde_json`'s map, which is not a property of this crate: sorted by key, unless
+/// some crate in the build enables the `preserve_order` feature of `serde_json`, which makes it
+/// the order of the body. Nothing may depend on the order of members.
 pub(crate) fn json_strings(body: &[u8]) -> Option<String> {
     fn walk(value: &serde_json::Value, out: &mut String) {
         if out.len() >= JSON_STRINGS_MAX {
@@ -436,9 +441,20 @@ mod tests {
     }
 
     #[test]
-    fn json_strings_are_decoded_leaves_in_order() {
+    fn json_strings_are_decoded_leaves() {
         let body = br#"{"msg":"a\u002Bb","n":1,"list":["c",{"d":"e\u0022"}],"empty":""}"#;
-        assert_eq!(json_strings(body).as_deref(), Some("c; e\"; a+b"));
+        let joined = json_strings(body).unwrap();
+        // The order of an object's members is `serde_json`'s and may be either: compare as a
+        // set. The members hold no `; ` themselves.
+        let mut parts: Vec<&str> = joined.split("; ").collect();
+        parts.sort_unstable();
+        assert_eq!(parts, ["a+b", "c", "e\""]);
+        // The elements of an array keep their order, at every depth.
+        assert!(joined.find('c') < joined.find("e\""), "{joined}");
+        assert_eq!(
+            json_strings(br#"["z",["y","x"],"",1,"w"]"#).as_deref(),
+            Some("z; y; x; w")
+        );
         assert_eq!(json_strings(b"not json"), None);
         assert_eq!(json_strings(b"{\"n\":1}"), None);
     }

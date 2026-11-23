@@ -1297,8 +1297,8 @@ mod tests {
 
     /// The number of looks at a pending change is bounded: a change that stays `PENDING` ends
     /// the write with `Transient` after the last look, and the batch is not sent again. The
-    /// bound of the client is `MAX_POLLS`; the test lowers it so that it does not wait 60
-    /// looks at the 250 ms floor.
+    /// bound of the client is `MAX_POLLS`, at the configured interval: the test checks that the
+    /// client was built with both, then lowers them so that it does not wait 60 looks.
     #[tokio::test]
     async fn a_change_that_stays_pending_is_transient_after_the_last_look() {
         use std::time::Duration;
@@ -1322,12 +1322,17 @@ mod tests {
         let mut config =
             crate::providers::route53::Route53Config::new("AKIAZWTEST0000000001".into());
         config.base_url = mock.base_url();
-        config.change_poll_ms = 250;
+        // Neither the default nor the floor, so that the interval can only come from here.
+        config.change_poll_ms = 700;
         let credentials =
             crate::providers::route53::Route53Credentials::new(secrecy::SecretString::from(secret));
         let mut client =
             crate::providers::route53::Route53::new(config, credentials, &ctx).unwrap();
         assert_eq!(MAX_POLLS, 60);
+        assert_eq!(
+            client.api.poller.bounds(),
+            (Duration::from_millis(700), MAX_POLLS)
+        );
         client.api.poller = Poller::new(Duration::from_millis(250), 3);
         let zone = DomainName::parse("example.org").unwrap();
         let name = DomainName::parse("_acme-challenge.example.org").unwrap();

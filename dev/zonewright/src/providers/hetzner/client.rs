@@ -320,8 +320,8 @@ mod tests {
 
     /// The number of looks at a running action is bounded: an action that never finishes ends
     /// the operation with `Transient` after the last look, and the write is not repeated. The
-    /// bound of the client is [`ACTION_POLLS`]; the test lowers it so that it does not wait
-    /// minutes.
+    /// bound of the client is [`ACTION_POLLS`], at the configured interval: the test checks
+    /// that the client was built with both, then lowers them so that it does not wait minutes.
     #[tokio::test]
     async fn an_action_that_keeps_running_is_transient_after_the_last_look() {
         let mock = HetznerMock::start(Seed::standard()).await;
@@ -333,11 +333,17 @@ mod tests {
         .unwrap();
         let config = HetznerConfig {
             base_url: mock.base_url(),
+            // Neither the default nor the floor, so that the interval can only come from here.
+            action_poll_ms: 700,
             ..HetznerConfig::default()
         };
         let credentials = HetznerCredentials::new(SecretString::from("test-only-token".to_owned()));
         let mut client = Hetzner::new(config, credentials, &ctx).unwrap();
         assert_eq!(ACTION_POLLS, 120);
+        assert_eq!(
+            client.poller.bounds(),
+            (Duration::from_millis(700), ACTION_POLLS)
+        );
         client.poller = Poller::new(Duration::from_millis(250), 3);
         let zone = DomainName::parse("example.org").unwrap();
         let name = DomainName::parse("_acme-challenge.example.org").unwrap();

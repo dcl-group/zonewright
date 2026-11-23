@@ -768,8 +768,9 @@ mod tests {
     const CHANGES: &str = "/dns/v1/projects/*/managedZones/*/changes";
 
     /// A mock whose changes stay pending, with `visible` pending changes or not, and a client
-    /// whose bound on the looks is lowered to 3 (the client's own is `MAX_POLLS`, 120 looks at
-    /// the 250 ms floor would take half a minute).
+    /// whose bound on the looks is lowered to 3 (the client's own is `MAX_POLLS` at the
+    /// configured interval, which is checked first; 120 looks would take half a minute even at
+    /// the 250 ms floor).
     async fn stuck(visible: bool) -> (GoogleCloudMock, GoogleCloud) {
         let ctx = Context::new(ContextOptions {
             loopback_only: true,
@@ -782,12 +783,17 @@ mod tests {
         let mut config = GoogleCloudConfig::new("zw-test-project".into());
         config.dns_url = mock.dns_url();
         config.token_url = mock.token_url();
-        config.change_poll_ms = 250;
+        // Neither the default nor the floor, so that the interval can only come from here.
+        config.change_poll_ms = 700;
         let key = Seed::standard().key_file(&test_key().private_pem);
         let credentials =
             serde_json::from_value(serde_json::json!({ "service_account_key": key })).unwrap();
         let mut client = GoogleCloud::new(config, credentials, &ctx).unwrap();
         assert_eq!(super::MAX_POLLS, 120);
+        assert_eq!(
+            client.api.poller.bounds(),
+            (Duration::from_millis(700), super::MAX_POLLS)
+        );
         client.api.poller = Poller::new(Duration::from_millis(250), 3);
         (mock, client)
     }

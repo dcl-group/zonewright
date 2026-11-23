@@ -206,20 +206,33 @@ impl UrlBuilder {
     /// Appends a fixed path written in the client's source, such as `/zones`, `/v2/zones/` or
     /// `:upsertRecordSets`. It is appended as it is: it must start with `/` or `:` and contain
     /// only characters a path may carry unencoded (RFC 3986 `pchar` without `%`, and `/`).
+    ///
+    /// A literal with a dot segment (`.` or `..` between two `/`, or after the last one) is
+    /// refused as well: the URL parser resolves such a segment, and `..` would take the request
+    /// out of the path written here and, far enough, out of the endpoint's base path. A name
+    /// that merely contains dots, such as `/.well-known` or `/v1.2`, is not a dot segment.
     pub(crate) fn path(mut self, literal: &'static str) -> UrlBuilder {
         let usable = (literal.starts_with('/') || literal.starts_with(':'))
             && literal
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&b));
-        if usable {
-            self.path.push_str(literal);
-        } else {
+        let dot_segment = literal
+            .split('/')
+            .any(|piece| piece == "." || piece == "..");
+        if !usable {
             self.fail(Error::InvalidInput {
                 detail: Detail::constant(
                     "a fixed URL path contains a character that needs encoding",
                 ),
                 code: None,
             });
+        } else if dot_segment {
+            self.fail(Error::InvalidInput {
+                detail: Detail::constant("a fixed URL path contains a dot segment"),
+                code: None,
+            });
+        } else {
+            self.path.push_str(literal);
         }
         self
     }
@@ -408,9 +421,27 @@ mod tests {
             ep.url().path("/zones#x"),
             ep.url().path("/zones?x=1"),
             ep.url().path("/a b"),
+            // Dot segments in a fixed path: the URL parser would resolve them.
+            ep.url().path("/../v2"),
+            ep.url().path("/zones/.."),
+            ep.url().path("/zones/."),
+            ep.url().path("/a/./b"),
+            ep.url().path("/zones").id("abc").path("/../../admin"),
         ] {
             assert_eq!(builder.build().unwrap_err().kind(), ErrorKind::InvalidInput);
         }
+        // A fixed path whose names merely contain dots is kept as written, below the base path.
+        let dotted = ep.url().path("/.well-known/v1.2/..a/b..").build().unwrap();
+        assert_eq!(dotted.path(), "/v1/.well-known/v1.2/..a/b..");
+        // After an identifier, `:` continues its segment, which is then not a dot segment.
+        let action = ep
+            .url()
+            .path("/zones")
+            .id("abc")
+            .path(":..")
+            .build()
+            .unwrap();
+        assert_eq!(action.path(), "/v1/zones/abc:..");
         let action = ep
             .url()
             .path("/zones")
