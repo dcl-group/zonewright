@@ -193,23 +193,28 @@ fn parse_server(text: &str) -> Result<Server, Error> {
 }
 
 /// Decodes the base64 secret into memory that is wiped when the key drops.
+///
+/// No buffer on the way is left behind unwiped. The text without its whitespace and the decoder's
+/// output are each allocated once, at a size known up front, so neither grows and frees a copy,
+/// and both are wiped on every path, a failed decode included. The key is allocated at its exact
+/// length, so nothing reallocates it to drop spare capacity.
 fn decode_secret(secret: &SecretString) -> Result<SecretSlice<u8>, Error> {
-    let compact: Zeroizing<String> = Zeroizing::new(
-        secret
-            .expose_secret()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect(),
-    );
-    let mut decoded = Zeroizing::new(
-        base64::engine::general_purpose::STANDARD
-            .decode(compact.as_bytes())
-            .map_err(|_| config("secret must be base64"))?,
-    );
+    let text = secret.expose_secret();
+    // The text without whitespace is never longer than the text.
+    let mut compact = Zeroizing::new(String::with_capacity(text.len()));
+    compact.extend(text.chars().filter(|c| !c.is_whitespace()));
+    // `decoded_len_estimate` is never less than the decoded length; `decode_slice` refuses a
+    // shorter output.
+    let mut scratch = Zeroizing::new(vec![0u8; base64::decoded_len_estimate(compact.len())]);
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode_slice(compact.as_bytes(), &mut scratch)
+        .ok()
+        .and_then(|len| scratch.get(..len))
+        .ok_or_else(|| config("secret must be base64"))?;
     if decoded.len() < MIN_SECRET_LEN {
         return Err(config("secret must decode to at least 16 octets"));
     }
-    Ok(SecretSlice::from(std::mem::take(&mut *decoded)))
+    Ok(SecretSlice::from(Box::<[u8]>::from(decoded)))
 }
 
 /// Credentials of the RFC 2136 client: the secret part of its configuration.
@@ -327,5 +332,54 @@ mod tests {
         assert!(decode_secret(&short).is_err());
         let garbage = SecretString::from("not base64!".to_owned());
         assert!(decode_secret(&garbage).is_err());
+    }
+
+    /// What the decoder yields for each shape of input: the octets of the key, or the same
+    /// refusal as before.
+    #[test]
+    fn secret_decodes_to_the_same_octets() {
+        let decode = |text: &str| {
+            decode_secret(&SecretString::from(text.to_owned()))
+                .map(|key| key.expose_secret().to_vec())
+                .map_err(|e| e.to_string())
+        };
+        // 16 octets, two padding characters.
+        assert_eq!(
+            decode("MDEyMzQ1Njc4OWFiY2RlZg==").unwrap(),
+            b"0123456789abcdef"
+        );
+        // 17 octets, one padding character.
+        assert_eq!(
+            decode("MDEyMzQ1Njc4OWFiY2RlZmc=").unwrap(),
+            b"0123456789abcdefg"
+        );
+        // 18 octets need no padding; whitespace of every kind around and inside is dropped.
+        assert_eq!(
+            decode(" MDEyMzQ1\tNjc4OWFi\r\nY2RlZmdo\u{a0}\n").unwrap(),
+            b"0123456789abcdefgh"
+        );
+        // 32 octets that are not text, as `tsig-keygen` prints a key.
+        let octets: Vec<u8> = (0u8..32).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
+        let printed = base64::engine::general_purpose::STANDARD.encode(&octets);
+        assert_eq!(decode(&printed).unwrap(), octets);
+
+        // Refused as base64: a character outside the alphabet, padding left out, padding in
+        // excess, a character behind the padding, the URL-safe alphabet, one character.
+        for bad in [
+            "MDEyMzQ1Njc4OWFiY2RlZg!=",
+            "MDEyMzQ1Njc4OWFiY2RlZg",
+            "MDEyMzQ1Njc4OWFiY2RlZmdo=",
+            "MDEyMzQ1Njc4OWFiY2RlZg==MDEy",
+            "MDEyMzQ1Njc4OWFiY2Rl_-8=",
+            "M",
+        ] {
+            let e = decode(bad).unwrap_err();
+            assert!(e.contains("secret must be base64"), "{bad}: {e}");
+        }
+        // Refused as too short: 15 octets, and nothing at all.
+        for short in ["MDEyMzQ1Njc4OWFiY2Rl", "", " \n"] {
+            let e = decode(short).unwrap_err();
+            assert!(e.contains("at least 16 octets"), "{short:?}: {e}");
+        }
     }
 }
