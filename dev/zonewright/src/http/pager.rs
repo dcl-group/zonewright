@@ -1,8 +1,9 @@
 //! Page loops with a hard page limit (design section 5.4).
 //!
 //! A listing follows cursors, page numbers and tokens only; a URL returned by the provider is
-//! never requested. A listing that would need more than [`MAX_PAGES`] pages fails with
-//! `Error::Protocol` instead of being returned in part.
+//! never requested. A listing that would need more than [`MAX_PAGES`] pages, or whose next
+//! cursor is one it has already read from, fails with `Error::Protocol` instead of being
+//! returned in part.
 
 use std::future::Future;
 
@@ -25,8 +26,14 @@ pub(crate) struct Page<T, C> {
 ///
 /// `fetch` reads the page at a cursor. The cursor type is the provider's: a page number, an
 /// offset, a token, or a compound (Route 53's next name and type). The helpers below compute the
-/// next cursor for the styles in use. A next cursor equal to the current one is a provider that
-/// does not advance, and `Error::Protocol`.
+/// next cursor for the styles in use.
+///
+/// A next cursor equal to the current one is a provider that does not advance, and one equal to
+/// any cursor read from before, `first` included, is a provider that goes in a circle: both are
+/// `Error::Protocol` as soon as the cursor is seen, before the page is read a second time. The
+/// cursors of a sound listing never repeat: a page number or an offset grows, and a token names
+/// one position. The cursors read from are kept for the comparison, at most [`MAX_PAGES`] of
+/// them.
 pub(crate) async fn collect<T, C, F, Fut>(first: C, mut fetch: F) -> Result<Vec<T>, Error>
 where
     C: Clone + PartialEq,
@@ -35,6 +42,8 @@ where
 {
     let mut items = Vec::new();
     let mut cursor = first;
+    // The cursors of the pages read before the current one.
+    let mut earlier: Vec<C> = Vec::new();
     for _ in 0..MAX_PAGES {
         let page = fetch(cursor.clone()).await?;
         items.extend(page.items);
@@ -45,7 +54,14 @@ where
                     detail: Detail::constant("the provider's pagination did not advance"),
                 });
             }
-            Some(next) => cursor = next,
+            Some(next) if earlier.contains(&next) => {
+                return Err(Error::Protocol {
+                    detail: Detail::constant(
+                        "the provider's pagination returned to a page already read",
+                    ),
+                });
+            }
+            Some(next) => earlier.push(std::mem::replace(&mut cursor, next)),
         }
     }
     Err(Error::Protocol {
@@ -124,6 +140,60 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Transient);
+    }
+
+    /// The cursors each fetch was called with, and the error of a listing whose page at a cursor
+    /// names the next one by `next`.
+    async fn walk(first: &str, next: fn(&str) -> &'static str) -> (Vec<String>, Error) {
+        let calls = std::sync::Mutex::new(Vec::new());
+        let e = collect(first.to_owned(), |cursor| {
+            calls.lock().unwrap().push(cursor.clone());
+            async move {
+                Ok(Page {
+                    items: vec![cursor.clone()],
+                    next: Some(next(&cursor).to_owned()),
+                })
+            }
+        })
+        .await
+        .unwrap_err();
+        (calls.into_inner().unwrap(), e)
+    }
+
+    #[tokio::test]
+    async fn a_cursor_that_repeats_an_earlier_one_is_an_error() {
+        // A, B, then A again: the second page is the last one read.
+        let (calls, e) = walk("A", |cursor| if cursor == "A" { "B" } else { "A" }).await;
+        assert_eq!(e.kind(), ErrorKind::Protocol);
+        assert!(e.to_string().contains("already read"), "{e}");
+        assert_eq!(calls, ["A", "B"]);
+        // A circle that does not include the first page: A, B, C, D, then B again.
+        let (calls, e) = walk("A", |cursor| match cursor {
+            "A" => "B",
+            "B" => "C",
+            "C" => "D",
+            _ => "B",
+        })
+        .await;
+        assert_eq!(e.kind(), ErrorKind::Protocol);
+        assert!(e.to_string().contains("already read"), "{e}");
+        assert_eq!(calls, ["A", "B", "C", "D"]);
+        // A token listing starts without a token; an answer that names no token as the next
+        // cursor leads back to the first page.
+        let calls = AtomicU32::new(0);
+        let e = collect(None::<String>, |token| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Ok(Page::<u8, Option<String>> {
+                    items: Vec::new(),
+                    next: Some(token.is_none().then(|| "t".to_owned())),
+                })
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Protocol);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

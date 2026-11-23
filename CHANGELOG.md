@@ -28,6 +28,12 @@ All notable changes to this crate are recorded in this file. The format follows
   the cut and ends after it, within the same limit of 64 KiB. More messages are replaced by the
   "withheld" text as a result: a credential in such an encoding anywhere in the decoded part
   withholds the message.
+- Listings read page by page: a next cursor (page number, offset or token) that repeats any earlier
+  cursor of the same listing is `Error::Protocol` as soon as it is seen. Before, only a cursor equal
+  to the current one was refused, and a provider answering with a circle of two or more cursors was
+  followed for 1000 pages, with every repeated entry held in memory, before the listing failed with
+  the page limit. Route 53's listings are not changed: they still compare the next cursor with the
+  current one only.
 
 ## 0.2.3 - 2026-11-16
 

@@ -306,15 +306,20 @@ a whole rrset, which can hold values another writer added after the read: it is 
 - A response body is read up to 4 MiB; a larger one is `Error::Protocol` whose detail names the
   limit. The cap applies to error bodies too.
 - Listings read at most 1000 pages; reaching the page limit is `Error::Protocol` whose detail names
-  it. Page sizes are the documented maxima where a source states one, otherwise the documented
-  default (Cloudflare's record listing states a far larger maximum and uses the default): 1000
-  rrsets (Selectel v2), 1000 record sets (Yandex Cloud), 100 records (Cloudflare records, Cloud.ru,
-  Timeweb Cloud), 200 (DigitalOcean), 300 rrsets and 100 zones (Route 53), 50 (Hetzner zones and
-  rrsets, Cloudflare zones, Yandex 360 records), 10 (Yandex 360 domains). With 1000 pages the
-  smallest of these still covers 10 000 entries. A client whose provider returns a whole zone in one
-  response (VK Cloud's zone and record listings, reg.ru, nic.ru) is bounded by the 4 MiB cap alone,
-  and its rustdoc says so. Raising either constant is not a breaking change. A zone beyond them
-  fails to list with an error that says why; it is never returned in part.
+  it. A next cursor (page number, offset or token) equal to the current one is `Error::Protocol` at
+  once, and in the shared page loop so is one equal to any earlier cursor of the same listing: the
+  provider would lead the client in a circle, which the page limit alone ends only after a thousand
+  requests and as many pages of repeated entries held in memory. Route 53's listings have page loops
+  of their own, which compare the next cursor with the current one only. Page sizes are the
+  documented maxima where a source states one, otherwise the documented default (Cloudflare's record
+  listing states a far larger maximum and uses the default): 1000 rrsets (Selectel v2), 1000 record
+  sets (Yandex Cloud), 100 records (Cloudflare records, Cloud.ru, Timeweb Cloud), 200
+  (DigitalOcean), 300 rrsets and 100 zones (Route 53), 50 (Hetzner zones and rrsets, Cloudflare
+  zones, Yandex 360 records), 10 (Yandex 360 domains). With 1000 pages the smallest of these still
+  covers 10 000 entries. A client whose provider returns a whole zone in one response (VK Cloud's
+  zone and record listings, reg.ru, nic.ru) is bounded by the 4 MiB cap alone, and its rustdoc says
+  so. Raising either constant is not a breaking change. A zone beyond them fails to list with an
+  error that says why; it is never returned in part.
 - Status mapping shared by all clients unless a client documents an exception: 401 → `Auth`, 403 →
   `Forbidden`, 429 → section 5.3, 5xx → `Transient`, other non-success → the client's classifier,
   which returns `Rejected`, `Conflict`, `ZoneNotFound` or `Protocol`. Providers that answer 200 with
