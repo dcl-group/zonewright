@@ -601,7 +601,8 @@ fn layout(rtype: u16) -> Option<&'static [Field]> {
 /// The RDATA of an answer record without name compression: the octets as the server sent them,
 /// with every compressed name of the types in [`layout`] expanded, label octets unchanged. RDATA
 /// that does not fit its type's layout is returned as it is; the record model then carries it
-/// as non-canonical data.
+/// as non-canonical data. The vector returned has no spare capacity: a zone transfer holds one
+/// per record and counts its length against its bound on memory.
 pub(super) fn rdata_uncompressed(buf: &[u8], record: &Record) -> Result<Vec<u8>, ParseError> {
     let raw = buf
         .get(record.rdata.clone())
@@ -636,7 +637,13 @@ fn expand(buf: &[u8], rdata: Range<usize>, fields: &[Field]) -> Option<Vec<u8>> 
             }
         }
     }
-    (pos == end).then_some(out)
+    if pos != end {
+        return None;
+    }
+    // The buffer was sized for the longest name a pointer can expand to; a caller that keeps the
+    // result keeps what it counts, not up to `MAX_NAME` unused octets more.
+    out.shrink_to_fit();
+    Some(out)
 }
 
 /// Appends the name at `pos` uncompressed and returns the position after it within the RDATA
@@ -858,6 +865,46 @@ mod tests {
             rdata_uncompressed(&buf, &a).unwrap(),
             &buf[rdata_at..rdata_at + 4]
         );
+    }
+
+    /// A zone transfer holds one RDATA vector per record and counts its length, so the vector
+    /// must not carry the room the expansion was given for a name of full length.
+    #[test]
+    fn expanded_rdata_has_no_spare_capacity() {
+        // Header, question `www.example.org. A IN`, then RDATA of each kind.
+        let mut buf = vec![0u8; 12];
+        buf.extend_from_slice(b"\x03www\x07example\x03org\x00\x00\x01\x00\x01");
+        let record = |rtype: u16, rdata: Range<usize>| Record {
+            name: "www.example.org.".to_owned(),
+            rtype,
+            class: CLASS_IN,
+            ttl: 60,
+            start: rdata.start,
+            rdata,
+        };
+        let mut append = |octets: &[u8]| {
+            let at = buf.len();
+            buf.extend_from_slice(octets);
+            at..buf.len()
+        };
+        // A CNAME and an MX with a compressed name, an MX with a name written out, RDATA that
+        // does not fit its layout (kept as it is) and a type without names.
+        let cases = [
+            (
+                TYPE_CNAME,
+                append(&[0x04, b'h', b'o', b's', b't', 0xc0, 16]),
+                18,
+            ),
+            (15, append(&[0, 10, 0xc0, 12]), 19),
+            (15, append(b"\x00\x0a\x02mx\x00"), 6),
+            (TYPE_CNAME, append(&[0xc0, 0xff]), 2),
+            (1, append(&[192, 0, 2, 1]), 4),
+        ];
+        for (rtype, rdata, len) in cases {
+            let held = rdata_uncompressed(&buf, &record(rtype, rdata)).unwrap();
+            assert_eq!(held.len(), len, "type {rtype}");
+            assert_eq!(held.capacity(), held.len(), "type {rtype}");
+        }
     }
 
     #[test]

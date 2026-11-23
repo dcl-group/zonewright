@@ -44,6 +44,10 @@ All notable changes to this crate are recorded in this file. The format follows
   followed for 1000 pages, with every repeated entry held in memory, before the listing failed with
   the page limit. Route 53's listings are not changed: they still compare the next cursor with the
   current one only.
+- `rfc2136`: a record held during a zone transfer no longer keeps up to 255 unused octets next to
+  its data when its type has a domain name inside (NS, CNAME, SOA, MX, SRV and the like). The bound
+  of 256 MiB on the records one attempt holds counts the data, so a transfer of very many such
+  records could take several times that much memory before it reached the bound.
 - `TargetName::parse` and `TargetName::from_relative`: a label that has both a literal non-ASCII
   character and an escape is refused with `NameError::BadEscape`. Before, the octets of the escapes
   went through the IDNA conversion together with the rest of the label, so an escaped dot split the
