@@ -274,6 +274,28 @@ operation waited out, each cleanup with a budget of its own), so the assumptions
 and the three tests together stay under the limit of 100 writes per hour per domain only when run
 once an hour.
 
+Eleven questions wait for an observation of the live API: on 2026-11-24 the maintainer decided that
+the code stays as it is until each has been answered. Section 13.4 has every one in full, with the
+observation that answers it and the code the answer would change; this is the list of what a live
+run should establish beyond what the tests above assert. The tests do not ask these yet, and what
+items 37, 39 and 41 ask cannot be observed through the public API (a request no operation sends, or
+the body of an answer the client reads by its status), so they need a test inside the crate, like
+the two of the fourth kind above.
+
+| Question for the live API                                                                     | Provider                                                    | Item of 13.4 |
+| --------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | :----------: |
+| While a removal is pending, does a read show the state before or after it; can it still fail? | Hetzner, Route 53, Google Cloud DNS, Yandex Cloud, Cloud.ru |      40      |
+| Is a JWT accepted whose `iat` is ahead of the identity service's clock?                       | Yandex Cloud, Google Cloud DNS                              |      41      |
+| Does the zone's record listing hold the records of its subdomains?                            | Timeweb Cloud                                               |      18      |
+| The syntax of the listing `filter`, and whether the record listing takes one                  | Cloud.ru                                                    |      42      |
+| Does `zone/remove_record` match the given content exactly?                                    | reg.ru                                                      |      43      |
+| The `error.code` of a `404` for a missing zone and of one for a missing record set            | Azure DNS                                                   |      39      |
+| How far `X-Ovh-Timestamp` may be off, and the refusal of one that is                          | OVHcloud                                                    |      37      |
+| Do the domain and record routes need `sharing_id` for a domain of another organization?       | Gandi                                                       |      35      |
+| How the `name` filter of the record listing matches (exactness, letter case, the apex)        | DNSimple                                                    |      34      |
+| Is there a limit on the rate of requests, and how is it answered?                             | Gcore                                                       |      31      |
+| Is a quoted TXT string over 255 octets refused, and a content that one rrset holds twice?     | Selectel v2                                                 |      44      |
+
 A provider moves to "Verified against the live API" in `PROVIDERS.md`, and its `verified` flag turns
 true, only by the maintainer's commit after these tests passed.
 

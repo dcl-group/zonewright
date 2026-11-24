@@ -360,8 +360,9 @@ Every network call has a timeout, retries are bounded (section 5.3), and polling
   the last poll, or an accepted write whose answer cannot be read (no operation, change or action in
   the expected form, or a status the client does not know) is `Error::Transient`: the write was
   accepted and its outcome is unknown. Repeating the call is safe.
-- The operation returns only after the provider-side operation is done. It never waits for DNS
-  propagation.
+- The operation returns only after the provider-side operation is done, a removal included: whether
+  a removal could return on acceptance is open until a read during a pending change has been
+  observed (section 13.4, item 40). It never waits for DNS propagation.
 
 The worst-case duration of one operation is therefore a sum of bounded terms: lock wait, at most
 three attempts of each idempotent request at `request_timeout` each plus back-off, pacing delays

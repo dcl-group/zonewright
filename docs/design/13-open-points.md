@@ -17,6 +17,12 @@ default resolvers (item 4) and its refusal of private addresses by default (item
 settings keys, and the provider's own published client code as a source of API facts next to its
 documentation. The remaining items stay open until a live check or a concrete need settles them.
 
+On 2026-11-24 the maintainer decided on eleven questions that only the live API can answer: the code
+stays as it is until the answer has been observed, and each question is recorded here in the words a
+live run has to answer, with the code its answer would change. They are items 40 to 44 and the
+passages headed "Question of 2026-11-24" in items 18, 31, 34, 35, 37 and 39; section 12.5 lists the
+eleven together.
+
 Status of every point at a glance. Open points come first in the lists below, settled ones last; the
 numbers never change.
 
@@ -61,6 +67,11 @@ numbers never change.
 | 37   | Live check of the OVHcloud client             | Open: live run | OVHcloud                     |
 | 38   | Live check of the Google Cloud DNS client     | Open: live run | Google Cloud DNS             |
 | 39   | Live check of the Azure DNS client            | Open: live run | Azure DNS                    |
+| 40   | Waiting for an asynchronous removal           | Open: live run | several                      |
+| 41   | Clock allowance in a signed JWT               | Open: live run | Yandex Cloud, Google Cloud   |
+| 42   | Cloud.ru listing filter                       | Open: live run | Cloud.ru                     |
+| 43   | reg.ru removal matching                       | Open: live run | reg.ru                       |
+| 44   | Selectel v2 long TXT strings and duplicates   | Open: live run | Selectel v2                  |
 
 #### Open: needs a live run
 
@@ -91,7 +102,16 @@ names inside values; those stay open.
 
 **18.** **Timeweb Cloud subdomains.** Does a create at a name that is not yet a subdomain make one,
 and does the zone's listing show records of subdomains? If neither, `list_rrsets` can miss such a
-record. The client's `PATCH` assumes omitted fields are kept. A live run settles both.
+record. The client's `PATCH` assumes omitted fields are kept. A live run settles both. Question of
+2026-11-24: does `GET /v1/domains/{zone}/dns-records` list the records of the zone's subdomains as
+well, and does a record have the same identifier and the same name form there as in the listing of
+its subdomain? One record created at a generated name below the zone, then the zone's listing and
+that subdomain's listing, answer it. Until then every read asks for the domain, lists the zone and
+then lists each subdomain the domain states, because no source says that the zone's listing is
+complete (section 11.3). If it is, the listings of the subdomains can go and a read lists the zone
+once, whatever the number of its subdomains (`Api::zone_listings` in
+`src/providers/timeweb_cloud/api.rs`); `names.rs` decides the name form from all listings of one
+operation and changes with it (item 28).
 
 **19.** **VK Cloud in-place updates.** The documented update cannot change a TTL or the value of A,
 AAAA and SRV records, so the client deletes and creates instead. If a live run shows `PUT` can,
@@ -164,7 +184,13 @@ example; `total_amount` is the total count and the server's default page size is
 range, and that the plan's minimum is refused with 400; what Gcore answers to a create of an
 existing rrset; whether the auth word is case-sensitive (`APIKey` or `apikey`); writes to disabled
 or secondary zones; that dynamic rrsets are exactly those with non-empty pickers, filters or meta,
-and whether a plain rrset carries `filter_set_id`; how `*` in a path is treated.
+and whether a plain rrset carries `filter_set_id`; how `*` in a path is treated. Question of
+2026-11-24, for Gcore alone: does the API limit the rate of requests, and if it does, at what rate
+and with which answer (the status, and whether it states a wait)? No source the client cites states
+a limit for Gcore, and the client does not space its requests; EdgeCenter, which the same code
+serves, documents 4 requests per second and is spaced to it (section 11.3). A limit makes
+`min_request_interval_ms` a setting of Gcore as well (`src/providers/gcore/config.rs` and
+`client.rs`); until one is observed nothing is added, and a `429` is handled by the transport.
 
 **32.** **Live check of the EdgeCenter client.** `live_edgecenter_assumptions` (ignored) is the run.
 The assumptions are those of item 31, with these of its own: the shape of the zone answer (wrapped
@@ -192,7 +218,14 @@ article); that a record created without `regions` answers `["global"]` or `[]`; 
 only `ttl` or only `content` keeps the other members. Not covered: the `404` answers of update and
 delete, and the status a scoped token without write permission gets; whether a scoped token can call
 `whoami`; records of a secondary or inactive zone; the quota answer (`X-RateLimit-Reset`, no
-`Retry-After`; it needs 2400 requests in an hour).
+`Retry-After`; it needs 2400 requests in an hour). Question of 2026-11-24: how does the `name`
+filter of the record listing match? Three things are not documented: whether it is exact (next to it
+stands `name_like`), whether it regards letter case, and what selects the apex, whose name is `""`.
+Records at the apex, at a name, at a name that has it as a prefix and at one in another case, listed
+with the filter, answer it. Until then every read lists all records of the type in the zone and
+matches the name itself (section 11.3), so its cost grows with the zone. A filter that is exact for
+every name, or for every name but the apex, lets a read of one name ask for that name
+(`Api::records` in `src/providers/dnsimple/api.rs`); the comparison on the client's side stays.
 
 **35.** **Live check of the Gandi client.** `gandi_live_assumptions` (ignored;
 `ZONEWRIGHT_LIVE_GANDI_PREFIX`) is the run. Settled by it: a `PATCH` with `rrset_ttl` set to the
@@ -205,7 +238,13 @@ written; `*` in a path (`%2A`) addresses a wildcard owner; the default page size
 `Replaced` or `Conflict`, never `Rejected`. Not covered: whether record routes need `sharing_id` for
 another organization's domain, which token scopes are needed, the status of a refused body and of
 rate limiting, what the `PATCH` does with a duplicate add or an absent remove (the client fails
-safely under each reading the mock offers).
+safely under each reading the mock offers). Question of 2026-11-24, on the first of these: with the
+token of a user who is a member of another organization, do `GET /domains/{fqdn}` and the record
+routes below it answer for a domain of that organization without `sharing_id`, and with which status
+if they do not? The client sends `sharing_id` on the domain listing only, since the reference
+documents it for no other route (section 11.3). If the other routes need it, a domain that
+`list_zones` shows with the setting cannot be reached by `check` or by any read or write, and the
+setting has to travel on those requests too (`src/providers/gandi/api.rs`).
 
 **36.** **Live check of the Porkbun client.** `porkbun_live_assumptions` (ignored) is the run.
 Settled by it: the `GET` reads take the keys as the headers `X-API-Key` and `X-Secret-API-Key` and
@@ -237,7 +276,16 @@ and `null` mean on read and the served TTL of a record created with `0` or witho
 such records; whether a PUT without `ttl` leaves the TTL; whether SPF, DKIM and DMARC records are
 served as TXT; the status and `class` of an unknown zone and of the signature, key and timestamp
 failures; how long a refreshed zone takes to be served (60 s assumed); when a new record becomes
-readable (the client waits 7 s at most with the default `read_retry_ms`).
+readable (the client waits 7 s at most with the default `read_retry_ms`). Question of 2026-11-24, on
+the timestamp failure: how far may `X-Ovh-Timestamp` differ from the server's clock before a request
+is refused, and which status and `class` does that refusal carry? A request signed with a timestamp
+set back by a growing number of seconds answers both; no public operation sends one, so it is a test
+inside the crate (section 12.5). The client signs with a reading of `/auth/time` carried forward by
+a monotonic clock and reads the server's clock again after an hour (section 11.3); where that clock
+does not count the time a host was suspended, the timestamp lags by that time until the next
+reading, and no refusal brings the reading forward because none is known to name the timestamp. The
+answer decides whether a refusal with that `class` makes the client read the clock again, and
+whether an hour is short enough (`ensure_clock` and `CLOCK_MAX_AGE` in `src/providers/ovh/api.rs`).
 
 **38.** **Live check of the Google Cloud DNS client.** `google_cloud_live_assumptions`, the two
 `live_google_cloud_*` tests in `tests/google_cloud.rs` and `live_google_cloud_change_semantics` (in
@@ -277,7 +325,85 @@ zones); whether the service returns TXT strings with RFC 1035 escapes it applied
 record set can have an empty record list; national clouds (the China identity host is
 `login.partner.microsoftonline.cn` on the national-cloud page and `login.chinacloudapi.cn` in the Go
 SDK, and the scope for the US Government and China Resource Manager is not stated; both are
-settings, `login_url` and `scope`).
+settings, `login_url` and `scope`). Question of 2026-11-24: which `error.code` does the `404` to
+`GET …/{zone}/{type}/{name}` carry when the zone does not exist, and which when the zone exists and
+the record set does not? The body of each of the two answers settles it; the public API does not
+show the body of a `404` that the client reads as "no record set", so the two are requested inside
+the crate or by hand. The client reads only the status, which is the same for both, so every read
+that finds no record set is followed by a read of the zone (section 11.3): two requests where one
+would do, as for the first TXT value added at a name. If the codes differ, the read of the zone can
+be left out where the code proves that the zone exists (`Api::record_set` in
+`src/providers/azure_dns/api.rs` and `read_record_set` in `rrset.rs`); that read is also what
+answers a zone that is not public as not found.
+
+**40.** **Waiting for an asynchronous removal.** Hetzner, Route 53, Google Cloud DNS, Yandex Cloud
+and Cloud.ru complete a write through an operation the client polls, and the client waits for every
+write, the removal of a TXT value and the delete of an rrset included, while it holds the lock of
+the name (section 3.7). After a DNS-01 validation the application has no use for that wait, and at
+Route 53 it lasts until the change has reached every name server (`INSYNC`). Whether a removal may
+return as soon as the provider accepted it depends on what the API shows in the meantime, which no
+source states (for Google Cloud DNS the client's own documentation records that it is not
+documented). The question, for each of the five: while a change that removes a value is still
+pending, does a read of the rrset through the API show the state before the change or after it; and
+does a removal the API accepted ever end in an error? A removal followed by a read of the rrset at
+once and at every look until the operation is done, with each answer noted, settles it. If a read
+shows the new state from the moment of acceptance and an accepted removal does not fail, the wait
+can be left out for removals: the waits in `src/providers/route53/api.rs`, `hetzner/api.rs`,
+`google_cloud/api.rs`, `yandex_cloud/api.rs` and `cloud_ru/api.rs`, and the sentence of section 3.7
+that an operation returns only after the provider-side operation is done. If a read shows the old
+state, the wait stays: an add that follows the removal would find the removed value and answer
+`AlreadyPresent`.
+
+**41.** **Clock allowance in a signed JWT.** Yandex Cloud and Google Cloud DNS exchange a JWT that
+the client signs for an access token. Its `iat` is the host's current time and its `exp` is `iat`
+plus 3600 seconds, the longest lifetime both services document. On a host whose clock runs ahead of
+the service's, `iat` lies in the service's future. The question: does the identity service
+(`POST /iam/v1/tokens` at Yandex Cloud, the token endpoint at Google) accept a JWT whose `iat` is a
+few seconds ahead of its clock, and one whose `iat` is a minute ahead, and what does it answer when
+it refuses? No public operation sends such a JWT, so the run is a test inside the crate, like the
+two of section 12.5. If such a JWT is refused, the clients need an allowance: `iat` set back while
+`exp` stays within 3600 seconds of it (`Signer::jwt` in `src/providers/yandex_cloud/api.rs` and
+`src/providers/google_cloud/api.rs`). No refusal has been observed, and setting `iat` back changes
+what the services are sent, so nothing changes before one is.
+
+**42.** **Cloud.ru listing filter.** The zone listing (`GET /v1/publicZonesSole`) takes a `filter`
+parameter, a CEL expression whose syntax for this API is not documented, so the client does not send
+it; for the record listing (`GET /v1/publicRecordsSole`) the client knows no selection but the
+required `publicZoneId`. Every read of a name therefore lists all records of the zone, and every
+write does so twice, because the design reads the record again immediately before a write (section
+3.5). The question: which expression selects the zone of one name; does the record listing take a
+`filter` as well, and which expression then selects the records of one name and type; does a filter
+match exactly; and what does the API answer to an expression it cannot read (an error, or the
+unfiltered listing)? Until the syntax has been observed the cost stays, and it grows with the zone
+(`PROVIDERS.md`). With it, `Api::zones` and `Api::records` in `src/providers/cloud_ru/api.rs` send
+the filter; the check that every listed record belongs to the zone asked for, and the comparison of
+name and type on the client's side, stay.
+
+**43.** **reg.ru removal matching.** A removal sends `zone/remove_record` with the `content` the
+listing returned, and then reads the zone again to see that this record is gone. The documentation
+says only that without `content` every record of the type at the name is marked for deletion (9.18);
+it does not say how a given `content` is compared. The question: does `zone/remove_record` remove
+only the records whose content equals the given text, or also records that match it more loosely (a
+content it is a part of, one that differs in letter case or in white space around it)? Two TXT
+records at one generated name, the content of one a beginning of the other's, and a third that
+differs from the first in case only; one removal of the first; then the listing. If the match is
+exact, nothing changes. If it is looser, a removal can take another writer's value with it, and the
+client needs a check, after the removal, that the other records read before are still listed, or a
+refusal before it when a record at the name would match as well (`delete` in
+`src/providers/regru/txt.rs` and the removal in `records.rs`); which of the two depends on the rule
+observed. Such a check can only report the loss, not prevent it, and fails falsely when another
+writer removes its own value at that moment, so it is not added on a guess.
+
+**44.** **Selectel v2 long TXT strings and duplicates.** The client writes a TXT value longer than
+255 octets as several quoted strings of at most 255 octets each in one record's `content`, and an
+rrset it is given holds each value once, so it does not write one content twice. The mock accepts a
+single quoted string of any length and equal contents in one write, so it would not notice a client
+that stopped doing either; making it refuse them would be an answer nobody has seen the API give.
+The question: what does the API answer to a create or an update whose TXT `content` is one quoted
+string of more than 255 octets, and to one whose `records` hold the same content twice: a refusal
+(with which status and text), or success, and what does the rrset then read back as? The answer goes
+into the mock as observed behavior (`validate_records` in `dev/mock/src/selectel_v2.rs`); the client
+changes only if the answer contradicts what it does today.
 
 #### Open: needs the maintainer's decision
 
