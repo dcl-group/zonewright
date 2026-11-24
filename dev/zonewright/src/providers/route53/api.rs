@@ -33,6 +33,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -44,7 +45,7 @@ use zeroize::Zeroizing;
 use crate::crypto::sigv4;
 use crate::error::Error;
 use crate::http::encode::{self, xml_escape};
-use crate::http::pager::MAX_PAGES;
+use crate::http::pager::{self, Page};
 use crate::http::request::sensitive_value;
 use crate::http::url::UrlBuilder;
 use crate::http::{
@@ -540,27 +541,21 @@ impl Api {
         Ok(ZonePage { zones, next })
     }
 
-    /// Every hosted zone, all pages (at most [`MAX_PAGES`]).
+    /// Every hosted zone, all pages, through the shared page loop: at most
+    /// [`pager::MAX_PAGES`], and a next page the listing has already been at is
+    /// `Error::Protocol`.
     pub(super) async fn all_zones(&self) -> Result<Vec<HostedZone>, Error> {
-        let mut zones = Vec::new();
-        let mut cursor: Option<(String, String)> = None;
-        for _ in 0..MAX_PAGES {
+        pager::collect(None::<(String, String)>, |cursor| async move {
             let page = match &cursor {
                 None => self.zones_page(None, None).await?,
                 Some((name, id)) => self.zones_page(Some(name), Some(id)).await?,
             };
-            zones.extend(page.zones);
-            match page.next {
-                None => return Ok(zones),
-                Some(next) if cursor.as_ref() == Some(&next) => {
-                    return Err(protocol("the provider's pagination did not advance"));
-                }
-                Some(next) => cursor = Some(next),
-            }
-        }
-        Err(protocol(
-            "the listing has more than 1000 pages, the limit of the client",
-        ))
+            Ok(Page {
+                items: page.zones,
+                next: page.next.map(Some),
+            })
+        })
+        .await
     }
 
     /// The hosted zone `id`, or `None` when the API does not know it (`404`).
@@ -734,29 +729,38 @@ impl Api {
         Ok(Attempt::Done(RrsetPage { sets, next }))
     }
 
-    /// Every rrset of zone `zone_id`, all pages (at most [`MAX_PAGES`]), or `Stale` when the
-    /// API does not know the zone. A page that does not advance, or a listing longer than the
-    /// limit, is `Error::Protocol`, never a shorter list (design section 3.4).
+    /// Every rrset of zone `zone_id`, all pages, or `Stale` when the API does not know the
+    /// zone. The pages are read by the shared page loop: a next page the listing has already
+    /// been at, or a listing longer than [`pager::MAX_PAGES`], is `Error::Protocol`, never a
+    /// shorter list (design section 3.4).
     pub(super) async fn all_rrsets(&self, zone_id: &str) -> Result<Attempt<Vec<Listed>>, Error> {
-        let mut sets = Vec::new();
-        let mut cursor: Option<Cursor> = None;
-        for _ in 0..MAX_PAGES {
-            let page = match self.rrset_page(zone_id, cursor.as_ref()).await? {
-                Attempt::Done(page) => page,
-                Attempt::Stale => return Ok(Attempt::Stale),
-            };
-            sets.extend(page.sets);
-            match page.next {
-                None => return Ok(Attempt::Done(sets)),
-                Some(next) if cursor.as_ref() == Some(&next) => {
-                    return Err(protocol("the provider's pagination did not advance"));
-                }
-                Some(next) => cursor = Some(next),
+        // The page loop knows pages and errors. A zone the API does not know is neither: it
+        // ends the listing as a last page would, and this flag says what it was.
+        let stale = AtomicBool::new(false);
+        let sets = pager::collect(None::<Cursor>, |cursor| {
+            let stale = &stale;
+            async move {
+                Ok(match self.rrset_page(zone_id, cursor.as_ref()).await? {
+                    Attempt::Done(page) => Page {
+                        items: page.sets,
+                        next: page.next.map(Some),
+                    },
+                    Attempt::Stale => {
+                        stale.store(true, Ordering::Relaxed);
+                        Page {
+                            items: Vec::new(),
+                            next: None,
+                        }
+                    }
+                })
             }
-        }
-        Err(protocol(
-            "the listing has more than 1000 pages, the limit of the client",
-        ))
+        })
+        .await?;
+        Ok(if stale.load(Ordering::Relaxed) {
+            Attempt::Stale
+        } else {
+            Attempt::Done(sets)
+        })
     }
 
     /// Submits a change batch and waits until it is `INSYNC`. Sent once: a change is not

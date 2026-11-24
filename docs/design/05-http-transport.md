@@ -378,20 +378,20 @@ a whole rrset, which can hold values another writer added after the read: it is 
   (`HttpBuilder::rate_limit`, `not_rate_limit`) read the body and are not asked about an answer that
   has none.
 - Listings read at most 1000 pages; reaching the page limit is `Error::Protocol` whose detail names
-  it. A next cursor (page number, offset or token) equal to the current one is `Error::Protocol` at
-  once, and in the shared page loop so is one equal to any earlier cursor of the same listing: the
-  provider would lead the client in a circle, which the page limit alone ends only after a thousand
-  requests and as many pages of repeated entries held in memory. Route 53's listings have page loops
-  of their own, which compare the next cursor with the current one only. Page sizes are the
-  documented maxima where a source states one, otherwise the documented default (Cloudflare's record
-  listing states a far larger maximum and uses the default): 1000 rrsets (Selectel v2), 1000 record
-  sets (Yandex Cloud), 100 records (Cloudflare records, Cloud.ru, Timeweb Cloud), 200
-  (DigitalOcean), 300 rrsets and 100 zones (Route 53), 50 (Hetzner zones and rrsets, Cloudflare
-  zones, Yandex 360 records), 10 (Yandex 360 domains). With 1000 pages the smallest of these still
-  covers 10 000 entries. A client whose provider returns a whole zone in one response (VK Cloud's
-  zone and record listings, reg.ru, nic.ru, Porkbun) is bounded by the 4 MiB cap alone, and its
-  rustdoc says so. Raising either constant is not a breaking change. A zone beyond them fails to
-  list with an error that says why; it is never returned in part.
+  it. A next cursor (page number, offset, token, or Route 53's next name with its type or zone
+  identifier) equal to the current one is `Error::Protocol` at once, and so is one equal to any
+  earlier cursor of the same listing: the provider would lead the client in a circle, which the page
+  limit alone ends only after a thousand requests and as many pages of repeated entries held in
+  memory. Every listing of every client is read by the one shared page loop, so there is one place
+  for these checks. Page sizes are the documented maxima where a source states one, otherwise the
+  documented default (Cloudflare's record listing states a far larger maximum and uses the default):
+  1000 rrsets (Selectel v2), 1000 record sets (Yandex Cloud), 100 records (Cloudflare records,
+  Cloud.ru, Timeweb Cloud), 200 (DigitalOcean), 300 rrsets and 100 zones (Route 53), 50 (Hetzner
+  zones and rrsets, Cloudflare zones, Yandex 360 records), 10 (Yandex 360 domains). With 1000 pages
+  the smallest of these still covers 10 000 entries. A client whose provider returns a whole zone in
+  one response (VK Cloud's zone and record listings, reg.ru, nic.ru, Porkbun) is bounded by the 4
+  MiB cap alone, and its rustdoc says so. Raising either constant is not a breaking change. A zone
+  beyond them fails to list with an error that says why; it is never returned in part.
 - Status mapping shared by all clients unless a client documents an exception: 401 → `Auth`, 403 →
   `Forbidden`, 429 → section 5.3, 5xx → `Transient`, other non-success → the client's classifier,
   which returns `Rejected`, `Conflict`, `ZoneNotFound` or `Protocol`. Providers that answer 200 with
@@ -548,10 +548,13 @@ canary credentials, and asserts that the log is not empty and contains none of t
 - `Poller`: the bounded polling of section 3.7. A look that fails with `RateLimited` or `Transient`
   is followed by another while looks remain; a client's look therefore reports a status it cannot
   read as the end of the polling (`PollStep::Failed`), not as a failed look.
-- `pager::collect`: one page loop over a cursor the client defines (page number, offset, token),
-  with the hard limit `MAX_PAGES` = 1000 and `Error::Protocol` for a cursor that does not advance;
-  the helpers `next_page_of_total` and `next_token` compute the common cursors. Route 53, whose
-  cursor is a next name and type, runs its own loop on the same limit.
+- `pager::collect`: the one page loop, over a cursor the client defines (page number, offset, token,
+  Route 53's next name with its type or zone identifier), with the hard limit `MAX_PAGES` = 1000 and
+  `Error::Protocol` for a cursor that does not advance or that repeats an earlier one; the helpers
+  `next_page_of_total` and `next_token` compute the common cursors. A fetch that has to end a
+  listing for a reason that is neither a last page nor an error returns a last page and keeps the
+  reason beside the loop: Route 53's rrset listing does so for a zone the API no longer knows, and
+  its lookup of the zones of one name ends at the first zone with another name.
 - `ZoneCache`: section 3.8. Only the read phase is repeated after a stale identifier: the cache runs
   the client's read and returns the identifier it ended with, and the client performs its write
   afterwards, outside the cache, so a write never runs twice. A write answered "not found" evicts

@@ -9,6 +9,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::context::Context;
 use crate::error::Error;
+use crate::http::pager::{self, Page};
 use crate::http::{Http, ZoneCache};
 use crate::id::ProviderId;
 use crate::locks::NameLocks;
@@ -147,13 +148,14 @@ impl Route53 {
             }
         }
         let start = zone.without_dot();
-        let mut found: Vec<String> = Vec::new();
-        let mut cursor: Option<(String, String)> = None;
-        for _ in 0..crate::http::pager::MAX_PAGES {
+        // The shared page loop: a next page the listing has already been at, or a listing
+        // longer than its page limit, is `Error::Protocol`.
+        let listed = pager::collect(None::<(String, String)>, |cursor| async move {
             let page = match &cursor {
                 None => self.api.zones_page(Some(start), None).await?,
                 Some((name, id)) => self.api.zones_page(Some(name), Some(id)).await?,
             };
+            let mut ids = Vec::new();
             let mut past = false;
             for hz in page.zones {
                 if hz.name.as_ref() != Some(zone) {
@@ -161,34 +163,26 @@ impl Route53 {
                     past = true;
                     break;
                 }
-                if !hz.private && !found.contains(&hz.id) {
-                    found.push(hz.id);
+                if !hz.private {
+                    ids.push(hz.id);
                 }
             }
-            match page.next {
-                Some(next) if !past => {
-                    if cursor.as_ref() == Some(&next) {
-                        return Err(Error::Protocol {
-                            detail: Detail::constant("the provider's pagination did not advance"),
-                            maybe_applied: false,
-                        });
-                    }
-                    cursor = Some(next);
-                }
-                _ => {
-                    return Ok(match found.pop() {
-                        None => Lookup::Missing,
-                        Some(id) if found.is_empty() => Lookup::Found(id),
-                        Some(_) => Lookup::Unusable(AMBIGUOUS),
-                    });
-                }
+            Ok(Page {
+                items: ids,
+                next: if past { None } else { page.next.map(Some) },
+            })
+        })
+        .await?;
+        let mut found: Vec<String> = Vec::new();
+        for id in listed {
+            if !found.contains(&id) {
+                found.push(id);
             }
         }
-        Err(Error::Protocol {
-            detail: Detail::constant(
-                "the listing has more than 1000 pages, the limit of the client",
-            ),
-            maybe_applied: false,
+        Ok(match found.pop() {
+            None => Lookup::Missing,
+            Some(id) if found.is_empty() => Lookup::Found(id),
+            Some(_) => Lookup::Unusable(AMBIGUOUS),
         })
     }
 

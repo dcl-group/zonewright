@@ -20,13 +20,13 @@ use zonewright::{
     Operation, Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl,
     SetOutcome, SkipReason, Ttl, Txt,
 };
-use zonewright_mock::Fault;
 use zonewright_mock::axum::http::{Method, StatusCode};
 use zonewright_mock::axum::response::IntoResponse as _;
 use zonewright_mock::echo::{EchoServer, Echoed, Render};
 use zonewright_mock::route53::{
     Route53Mock, Seed, SeedZone, XMLNS, error_body, invalid_change_batch_body,
 };
+use zonewright_mock::{Fault, LoggedRequest};
 
 use common::echo::{
     CANARY_KEY, CANARY_PASSWORD, CANARY_TOKEN, LogCapture, REDACTED, assert_clean, dialects,
@@ -2967,6 +2967,120 @@ async fn route53_truncated_rrset_listing_is_protocol() {
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
     assert_eq!(writes(&mock), 0);
+}
+
+/// True for a request whose query string holds `part`.
+fn query_has(part: &'static str) -> impl Fn(&LoggedRequest) -> bool + Send + Sync + 'static {
+    move |request| request.query.as_deref().is_some_and(|q| q.contains(part))
+}
+
+/// True for a request whose query string does not hold `part`: the first page of a listing.
+fn query_lacks(part: &'static str) -> impl Fn(&LoggedRequest) -> bool + Send + Sync + 'static {
+    move |request| !request.query.as_deref().is_some_and(|q| q.contains(part))
+}
+
+/// One page of a hosted zone listing that holds zone `id` with `name` and continues at
+/// `next_id`.
+fn zone_page_to(name: &str, id: &str, next_name: &str, next_id: &str) -> String {
+    format!(
+        "<ListHostedZonesByNameResponse xmlns=\"{XMLNS}\"><HostedZones><HostedZone>\
+         <Id>/hostedzone/{id}</Id><Name>{name}</Name><Config><PrivateZone>false</PrivateZone>\
+         </Config></HostedZone></HostedZones><IsTruncated>true</IsTruncated>\
+         <NextDNSName>{next_name}</NextDNSName><NextHostedZoneId>{next_id}</NextHostedZoneId>\
+         </ListHostedZonesByNameResponse>"
+    )
+}
+
+/// A listing whose pages lead in a circle (the first page to B, B to C, C back to B) is an
+/// error at the page that names a place the listing has been at, for each of the three
+/// listings of the client: the hosted zones, the zones of one name, and the rrsets of a zone.
+/// The next place always differs from the current one, so only the comparison with every
+/// earlier place ends it; the page limit would end it after a thousand requests.
+#[tokio::test]
+async fn route53_listing_that_goes_in_a_circle_is_protocol() {
+    let circle = |e: &Error| {
+        assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+        assert!(e.to_string().contains("already read"), "{e}");
+    };
+
+    // Every hosted zone.
+    let (mock, client) = setup().await;
+    for (first, body) in [
+        (None, zone_page_to("a.example.", "ZA", "b.example.", "ZB")),
+        (
+            Some("hostedzoneid=ZB"),
+            zone_page_to("b.example.", "ZB", "c.example.", "ZC"),
+        ),
+        (
+            Some("hostedzoneid=ZC"),
+            zone_page_to("c.example.", "ZC", "b.example.", "ZB"),
+        ),
+    ] {
+        let fault = Fault::on("GET", ZONES).always().respond(200, body);
+        mock.faults().push(match first {
+            None => fault.when(query_lacks("hostedzoneid=")),
+            Some(part) => fault.when(query_has(part)),
+        });
+    }
+    circle(&client.list_zones().await.unwrap_err());
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 3);
+
+    // The zones of one name: every page holds a zone with the name, so the lookup goes on.
+    let (mock, client) = setup().await;
+    for (first, body) in [
+        (
+            None,
+            zone_page_to("example.org.", "ZA", "example.org.", "ZB"),
+        ),
+        (
+            Some("hostedzoneid=ZB"),
+            zone_page_to("example.org.", "ZB", "example.org.", "ZC"),
+        ),
+        (
+            Some("hostedzoneid=ZC"),
+            zone_page_to("example.org.", "ZC", "example.org.", "ZB"),
+        ),
+    ] {
+        let fault = Fault::on("GET", ZONES).always().respond(200, body);
+        mock.faults().push(match first {
+            None => fault.when(query_lacks("hostedzoneid=")),
+            Some(part) => fault.when(query_has(part)),
+        });
+    }
+    circle(&client.check(&[zone()]).await.unwrap_err());
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 3);
+
+    // The rrsets of a zone.
+    let (mock, client) = setup().await;
+    let page_to = |own: &str, next: &str| {
+        format!(
+            "<ListResourceRecordSetsResponse xmlns=\"{XMLNS}\"><ResourceRecordSets>\
+             <ResourceRecordSet><Name>{own}</Name><Type>A</Type><TTL>60</TTL><ResourceRecords>\
+             <ResourceRecord><Value>192.0.2.1</Value></ResourceRecord></ResourceRecords>\
+             </ResourceRecordSet></ResourceRecordSets><IsTruncated>true</IsTruncated>\
+             <NextRecordName>{next}</NextRecordName><NextRecordType>A</NextRecordType>\
+             </ListResourceRecordSetsResponse>"
+        )
+    };
+    for (first, body) in [
+        (None, page_to("a.example.org.", "b.example.org.")),
+        (
+            Some("name=b.example.org"),
+            page_to("b.example.org.", "c.example.org."),
+        ),
+        (
+            Some("name=c.example.org"),
+            page_to("c.example.org.", "b.example.org."),
+        ),
+    ] {
+        let fault = Fault::on("GET", RRSETS).always().respond(200, body);
+        mock.faults().push(match first {
+            None => fault.when(query_lacks("name=")),
+            Some(part) => fault.when(query_has(part)),
+        });
+    }
+    circle(&client.list_rrsets(&zone()).await.unwrap_err());
+    assert_eq!(mock.log().count(Some("GET"), RRSETS), 3);
 }
 
 /// Records at other names and of other types at the same name are untouched by every

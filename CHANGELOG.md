@@ -122,8 +122,8 @@ All notable changes to this crate are recorded in this file. The format follows
   cursor of the same listing is `Error::Protocol` as soon as it is seen. Before, only a cursor equal
   to the current one was refused, and a provider answering with a circle of two or more cursors was
   followed for 1000 pages, with every repeated entry held in memory, before the listing failed with
-  the page limit. Route 53's listings are not changed: they still compare the next cursor with the
-  current one only.
+  the page limit. This holds for every listing of every client, Route 53's three included (its
+  hosted zones, the zones of one name, the rrsets of a zone).
 - `rfc2136`: a record held during a zone transfer no longer keeps up to 255 unused octets next to
   its data when its type has a domain name inside (NS, CNAME, SOA, MX, SRV and the like). The bound
   of 256 MiB on the records one attempt holds counts the data, so a transfer of very many such
