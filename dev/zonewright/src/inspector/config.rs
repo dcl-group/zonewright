@@ -250,6 +250,12 @@ pub struct InspectorConfig {
     /// Address families of discovered name servers to query. Default: [`IpFamilies::V4`].
     pub ip_families: IpFamilies,
     /// Limit for one question to one server, including a TCP retry. Default 3 s.
+    ///
+    /// A question that has no answer when half of this time has passed is sent once more,
+    /// without EDNS, and an answer to either datagram is taken: a lost datagram, or a server
+    /// that drops queries with EDNS without answering, costs half of the timeout and not a
+    /// question without an answer. A server that takes longer than half of the timeout to
+    /// answer is therefore sent the question twice.
     pub query_timeout: Duration,
     /// How long a discovered server list is reused. Default 300 s. Zero disables the cache.
     ///

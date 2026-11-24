@@ -1,22 +1,28 @@
-//! The query transport (design section 8.4): one question to one server over UDP, with a TCP
-//! retry on truncation and a retry without EDNS on `FORMERR`.
+//! The query transport (design section 8.4): one question to one server over UDP, sent a second
+//! time without EDNS when no answer has come by half of the query timeout or when the server
+//! answers `FORMERR`, and repeated over TCP on truncation.
 //!
 //! `hickory-proto` is used only to encode the query and to decode the answer. Everything that
 //! makes the observation exact is done here: a new socket per question, acceptance of a
-//! datagram only from the queried address with the query's ID and question, the size limits,
-//! and the conversion of the answer into a [`Reply`] that holds this crate's own values.
+//! datagram only from the queried address with the ID of a query that is out and its question,
+//! the size limits, and the conversion of the answer into a [`Reply`] that holds this crate's
+//! own values.
 //!
 //! The transport sits behind the private [`Transport`] trait, so that discovery,
 //! classification, quorum and the wait loop can be unit-tested with a table-driven
-//! implementation and tokio's paused clock.
+//! implementation and tokio's paused clock. The sockets sit behind the private [`Wire`] trait
+//! in turn, so that the rules of this module (when a datagram is sent again, which answers
+//! count) are unit-tested with scripted datagrams on the same clock.
 
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, RecordType as WireType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+use tokio::time::Instant;
 
 use super::answer::convert_record;
 use crate::record::RecordData;
@@ -27,6 +33,10 @@ pub(crate) const EDNS_PAYLOAD: u16 = 1232;
 
 /// The largest UDP answer accepted, in octets.
 pub(crate) const MAX_UDP_MESSAGE: usize = 4096;
+
+/// The part of the query timeout a question waits for the answer to its first datagram before
+/// it is sent again: one half. The second datagram then has the other half for its answer.
+pub(crate) const RESEND_AFTER_DIVISOR: u32 = 2;
 
 /// One question as the transport sends it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -99,7 +109,7 @@ pub(crate) fn bounded(text: &str) -> String {
 /// The caller bounds the call with the query timeout; dropping the future closes every socket
 /// it opened.
 pub(crate) trait Transport: Send + Sync {
-    /// One question to `server`, retries on `FORMERR` and truncation included.
+    /// One question to `server`, the second datagram and the TCP retry included.
     fn exchange(
         &self,
         server: SocketAddr,
@@ -107,27 +117,264 @@ pub(crate) trait Transport: Send + Sync {
     ) -> impl Future<Output = Result<Reply, Failure>> + Send;
 }
 
-/// The transport over real UDP and TCP sockets.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct NetTransport;
+/// What the transport sends its octets over: sockets, or a script in the unit tests.
+pub(crate) trait Wire: Send + Sync {
+    /// A UDP socket for one question.
+    type Socket: Datagrams;
 
-impl Transport for NetTransport {
+    /// A new UDP socket for datagrams to `server`.
+    fn udp(&self, server: SocketAddr)
+    -> impl Future<Output = Result<Self::Socket, Failure>> + Send;
+
+    /// One query over a new TCP connection to `server`: the octets of the answer, without the
+    /// length prefix.
+    fn tcp(
+        &self,
+        server: SocketAddr,
+        query: &[u8],
+    ) -> impl Future<Output = Result<Vec<u8>, Failure>> + Send;
+}
+
+/// The UDP socket of one question.
+pub(crate) trait Datagrams: Send + Sync {
+    /// Sends one datagram to the server.
+    fn transmit(&self, octets: &[u8]) -> impl Future<Output = Result<(), Failure>> + Send;
+
+    /// The next datagram that arrives: its length in `buffer` and its source. The future can
+    /// be dropped at any point without losing a datagram: it is raced against the moment the
+    /// question is sent again.
+    fn receive(
+        &self,
+        buffer: &mut [u8],
+    ) -> impl Future<Output = Result<(usize, SocketAddr), Failure>> + Send;
+}
+
+/// The transport over UDP and TCP: the rules of design section 8.4, over real sockets unless a
+/// test gives another [`Wire`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NetTransport<W = Sockets> {
+    wire: W,
+    /// How long the first datagram of a question waits for its answer before the question is
+    /// sent again.
+    resend_after: Duration,
+}
+
+impl NetTransport {
+    /// The transport over real sockets, for questions the caller bounds with `query_timeout`.
+    pub(crate) fn new(query_timeout: Duration) -> NetTransport {
+        NetTransport::over(Sockets, query_timeout)
+    }
+}
+
+impl<W: Wire> NetTransport<W> {
+    /// The transport over `wire`, for questions the caller bounds with `query_timeout`.
+    pub(crate) fn over(wire: W, query_timeout: Duration) -> NetTransport<W> {
+        NetTransport {
+            wire,
+            resend_after: query_timeout / RESEND_AFTER_DIVISOR,
+        }
+    }
+
+    /// The UDP part of one question, over one socket that is closed when this returns: the
+    /// answer and the query it answers.
+    ///
+    /// The question is sent with EDNS. It is sent a second time, without EDNS and with an ID
+    /// of its own, when the server answers the first datagram with `FORMERR` or when
+    /// `resend_after` has passed without an answer, whichever comes first; there is no third
+    /// datagram. An answer to either datagram is the answer, with one exception: a `FORMERR`
+    /// to the first one only says that the server does not take EDNS, so the answer to the
+    /// second one is waited for, and nothing more is accepted for the first.
+    ///
+    /// A datagram counts only from the queried address, with the ID of a query that is out
+    /// and with the question; everything else is ignored, and the caller's timeout ends the
+    /// wait.
+    async fn udp(
+        &self,
+        server: SocketAddr,
+        name: &Name,
+        ask: &Ask,
+    ) -> Result<(Udp, Sent), Failure> {
+        let socket = self.wire.udp(server).await?;
+        let first = encode_query(name, ask, true, None)?;
+        socket.transmit(&first.octets).await?;
+        // An instant that cannot be represented is one the query timeout ends first.
+        let resend_at = Instant::now().checked_add(self.resend_after);
+        // False once the first datagram is answered with FORMERR.
+        let mut first_open = true;
+        let mut second: Option<Sent> = None;
+        // One octet more than accepted, so that an oversized datagram is recognized as such.
+        let mut buffer = vec![0u8; MAX_UDP_MESSAGE + 1];
+        loop {
+            let arrived = match (&second, resend_at) {
+                (None, Some(at)) => tokio::time::timeout_at(at, socket.receive(&mut buffer))
+                    .await
+                    .ok(),
+                _ => Some(socket.receive(&mut buffer).await),
+            };
+            let Some(arrived) = arrived else {
+                // No answer in the first part of the time: a lost datagram, or a server or
+                // a path that drops queries with EDNS without a word.
+                let query = encode_query(name, ask, false, Some(first.id))?;
+                socket.transmit(&query.octets).await?;
+                second = Some(query);
+                continue;
+            };
+            let (len, from) = arrived?;
+            if from != server {
+                continue;
+            }
+            let octets = buffer.get(..len).unwrap_or_default();
+            let id = raw_id(octets);
+            let to_second = second.as_ref().is_some_and(|query| id == Some(query.id));
+            let to_first = !to_second && first_open && id == Some(first.id);
+            if !to_first && !to_second {
+                continue;
+            }
+            if len > MAX_UDP_MESSAGE {
+                return Err(Failure::malformed(
+                    "the UDP answer is larger than 4096 octets",
+                ));
+            }
+            let outcome = match Message::from_vec(octets) {
+                Ok(message) if !answers(&message, ask) => continue,
+                Ok(message)
+                    if to_first && message.metadata.response_code == ResponseCode::FormErr =>
+                {
+                    first_open = false;
+                    if second.is_none() {
+                        let query = encode_query(name, ask, false, Some(first.id))?;
+                        socket.transmit(&query.octets).await?;
+                        second = Some(query);
+                    }
+                    continue;
+                }
+                Ok(message) => Udp::Answer(Received {
+                    message,
+                    raw: octets.to_vec(),
+                }),
+                Err(_)
+                    if octets
+                        .get(2)
+                        .is_some_and(|f| f & (FLAG_QR | FLAG_TC) == FLAG_QR | FLAG_TC) =>
+                {
+                    Udp::Truncated
+                }
+                Err(_) => return Err(Failure::malformed("the answer could not be decoded")),
+            };
+            let query = match second {
+                Some(second) if to_second => second,
+                _ => first,
+            };
+            return Ok((outcome, query));
+        }
+    }
+
+    /// The question over a new TCP connection, with the query whose UDP answer was truncated
+    /// (RFC 1035 section 4.2.2: two-octet length prefix).
+    async fn tcp(&self, server: SocketAddr, query: &Sent, ask: &Ask) -> Result<Received, Failure> {
+        let raw = self.wire.tcp(server, &query.octets).await?;
+        let message = Message::from_vec(&raw)
+            .map_err(|_| Failure::malformed("the answer could not be decoded"))?;
+        if message.metadata.id != query.id || !answers(&message, ask) {
+            return Err(Failure::malformed(
+                "the TCP answer does not match the question",
+            ));
+        }
+        // There is no larger transport to retry on: a truncated TCP answer is incomplete, and
+        // an incomplete rrset must not be read as the whole one.
+        if message.metadata.truncation {
+            return Err(Failure::malformed("the TCP answer is truncated"));
+        }
+        Ok(Received { message, raw })
+    }
+}
+
+impl<W: Wire> Transport for NetTransport<W> {
     async fn exchange(&self, server: SocketAddr, ask: &Ask) -> Result<Reply, Failure> {
         let name = wire_to_name(&ask.name)?;
-        let (mut query, mut id) = encode_query(&name, ask, true)?;
-        let mut answer = udp(server, &query, id, ask).await?;
-        if let Udp::Answer(received) = &answer
-            && received.message.metadata.response_code == ResponseCode::FormErr
-        {
-            (query, id) = encode_query(&name, ask, false)?;
-            answer = udp(server, &query, id, ask).await?;
-        }
+        let (answer, query) = self.udp(server, &name, ask).await?;
         let answer = match answer {
             Udp::Answer(received) if !received.message.metadata.truncation => received,
-            Udp::Answer(_) | Udp::Truncated => tcp(server, &query, id, ask).await?,
+            // A truncated answer to the datagram without EDNS is cut at 512 octets; TCP has
+            // room for the whole rrset either way, and the server is asked there in the form
+            // it answered.
+            Udp::Answer(_) | Udp::Truncated => self.tcp(server, &query, ask).await?,
         };
         reply_from(&answer)
     }
+}
+
+/// Real UDP and TCP sockets.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Sockets;
+
+impl Wire for Sockets {
+    type Socket = UdpSocket;
+
+    /// A new socket bound to the wildcard address, with a port the operating system chooses,
+    /// and connected to `server`.
+    async fn udp(&self, server: SocketAddr) -> Result<UdpSocket, Failure> {
+        let bind: SocketAddr = if server.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let socket = UdpSocket::bind(bind)
+            .await
+            .map_err(|err| Failure::network("UDP bind failed", &err))?;
+        socket
+            .connect(server)
+            .await
+            .map_err(|err| Failure::network("UDP connect failed", &err))?;
+        Ok(socket)
+    }
+
+    async fn tcp(&self, server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, Failure> {
+        let len =
+            u16::try_from(query.len()).map_err(|_| Failure::malformed("the query is too long"))?;
+        let mut out = Vec::with_capacity(query.len() + 2);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(query);
+        let mut stream = TcpStream::connect(server)
+            .await
+            .map_err(|err| Failure::network("TCP connect failed", &err))?;
+        stream
+            .write_all(&out)
+            .await
+            .map_err(|err| Failure::network("TCP send failed", &err))?;
+        let mut prefix = [0u8; 2];
+        stream
+            .read_exact(&mut prefix)
+            .await
+            .map_err(|err| Failure::network("TCP receive failed", &err))?;
+        let mut raw = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
+        stream
+            .read_exact(&mut raw)
+            .await
+            .map_err(|err| Failure::network("TCP receive failed", &err))?;
+        Ok(raw)
+    }
+}
+
+impl Datagrams for UdpSocket {
+    async fn transmit(&self, octets: &[u8]) -> Result<(), Failure> {
+        self.send(octets)
+            .await
+            .map(|_| ())
+            .map_err(|err| Failure::network("UDP send failed", &err))
+    }
+
+    async fn receive(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), Failure> {
+        self.recv_from(buffer)
+            .await
+            .map_err(|err| Failure::network("UDP receive failed", &err))
+    }
+}
+
+/// One query as it was sent.
+struct Sent {
+    octets: Vec<u8>,
+    id: u16,
 }
 
 /// A decoded answer and the octets it was decoded from.
@@ -136,11 +383,11 @@ struct Received {
     raw: Vec<u8>,
 }
 
-/// What one UDP exchange produced.
+/// What the UDP part of a question produced.
 enum Udp {
     /// An answer to the question.
     Answer(Received),
-    /// A response with the query's ID and the TC flag that could not be decoded: a server may
+    /// A response with a query's ID and the TC flag that could not be decoded: a server may
     /// cut a message anywhere when it truncates (RFC 2181 section 9). The question goes to TCP,
     /// where the answer is checked in full.
     Truncated,
@@ -150,12 +397,15 @@ enum Udp {
 const FLAG_QR: u8 = 0x80;
 const FLAG_TC: u8 = 0x02;
 
-/// Builds the query message; returns its octets and its ID.
+/// Builds the query message.
 ///
 /// The ID is the one `Message::query` assigns: 16 bits from the `rand` crate's thread-local
 /// generator, which is a cryptographically strong generator seeded from the operating system.
-fn encode_query(name: &Name, ask: &Ask, edns: bool) -> Result<(Vec<u8>, u16), Failure> {
+/// `other` is the ID of the question's earlier query, from which this one has to differ: the
+/// two are out on one socket, and the ID is what tells their answers apart.
+fn encode_query(name: &Name, ask: &Ask, edns: bool, other: Option<u16>) -> Result<Sent, Failure> {
     let mut message = Message::query();
+    message.metadata.id = distinct_id(message.metadata.id, other);
     message.metadata.recursion_desired = ask.recursion;
     message.add_query(Query::query(name.clone(), WireType::from(ask.rtype)));
     if edns {
@@ -167,7 +417,12 @@ fn encode_query(name: &Name, ask: &Ask, edns: bool) -> Result<(Vec<u8>, u16), Fa
     let octets = message
         .to_vec()
         .map_err(|_| Failure::malformed("the query could not be encoded"))?;
-    Ok((octets, id))
+    Ok(Sent { octets, id })
+}
+
+/// `drawn`, or its complement when `drawn` is the ID `other` already uses (one draw in 65536).
+fn distinct_id(drawn: u16, other: Option<u16>) -> u16 {
+    if other == Some(drawn) { !drawn } else { drawn }
 }
 
 /// A `hickory` name from uncompressed wire form.
@@ -216,21 +471,21 @@ fn raw_id(octets: &[u8]) -> Option<u16> {
     }
 }
 
-/// True when the message answers the query: a response to a standard query with the query's ID
-/// and question (name compared case-insensitively, type, class IN). An error answer without a
-/// question section is accepted too: some servers answer `FORMERR` and `REFUSED` that way, and
-/// such an answer carries no data that could be mistaken for the zone's. So is a truncated
-/// answer without a question section: a server may cut a message anywhere when it truncates
-/// (RFC 2181 section 9), and over UDP it only sends the question to TCP, where the answer is
-/// checked in full; over TCP a truncated answer fails the question anyway.
-fn matches(message: &Message, id: u16, ask: &Ask) -> bool {
+/// True when the message answers the question: a response to a standard query with the
+/// question (name compared case-insensitively, type, class IN). The caller has matched the ID
+/// with a query that is out. An error answer without a question section is accepted too: some
+/// servers answer `FORMERR` and `REFUSED` that way, and such an answer carries no data that
+/// could be mistaken for the zone's. So is a truncated answer without a question section: a
+/// server may cut a message anywhere when it truncates (RFC 2181 section 9), and over UDP it
+/// only sends the question to TCP, where the answer is checked in full; over TCP a truncated
+/// answer fails the question anyway.
+fn answers(message: &Message, ask: &Ask) -> bool {
     let headless_allowed = message.metadata.truncation
         || !matches!(
             message.metadata.response_code,
             ResponseCode::NoError | ResponseCode::NXDomain
         );
-    message.metadata.id == id
-        && message.metadata.message_type == MessageType::Response
+    message.metadata.message_type == MessageType::Response
         && message.metadata.op_code == OpCode::Query
         && match message.queries.as_slice() {
             [query] => {
@@ -241,109 +496,6 @@ fn matches(message: &Message, id: u16, ask: &Ask) -> bool {
             [] => headless_allowed,
             _ => false,
         }
-}
-
-/// One exchange over a new UDP socket bound to the wildcard address and connected to `server`.
-/// Datagrams from another address, with another ID or another question are ignored; the
-/// caller's timeout ends the wait.
-async fn udp(server: SocketAddr, query: &[u8], id: u16, ask: &Ask) -> Result<Udp, Failure> {
-    let bind: SocketAddr = if server.is_ipv4() {
-        (Ipv4Addr::UNSPECIFIED, 0).into()
-    } else {
-        (Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-    let socket = UdpSocket::bind(bind)
-        .await
-        .map_err(|err| Failure::network("UDP bind failed", &err))?;
-    socket
-        .connect(server)
-        .await
-        .map_err(|err| Failure::network("UDP connect failed", &err))?;
-    socket
-        .send(query)
-        .await
-        .map_err(|err| Failure::network("UDP send failed", &err))?;
-    // One octet more than accepted, so that an oversized datagram is recognized as such.
-    let mut buffer = vec![0u8; MAX_UDP_MESSAGE + 1];
-    loop {
-        let (len, from) = socket
-            .recv_from(&mut buffer)
-            .await
-            .map_err(|err| Failure::network("UDP receive failed", &err))?;
-        if from != server {
-            continue;
-        }
-        let octets = buffer.get(..len).unwrap_or_default();
-        let ours = raw_id(octets) == Some(id);
-        if len > MAX_UDP_MESSAGE {
-            if ours {
-                return Err(Failure::malformed(
-                    "the UDP answer is larger than 4096 octets",
-                ));
-            }
-            continue;
-        }
-        match Message::from_vec(octets) {
-            Ok(message) if matches(&message, id, ask) => {
-                return Ok(Udp::Answer(Received {
-                    message,
-                    raw: octets.to_vec(),
-                }));
-            }
-            Ok(_) => continue,
-            Err(_)
-                if ours
-                    && octets
-                        .get(2)
-                        .is_some_and(|f| f & (FLAG_QR | FLAG_TC) == FLAG_QR | FLAG_TC) =>
-            {
-                return Ok(Udp::Truncated);
-            }
-            Err(_) if ours => {
-                return Err(Failure::malformed("the answer could not be decoded"));
-            }
-            Err(_) => continue,
-        }
-    }
-}
-
-/// One exchange over a new TCP connection (RFC 1035 section 4.2.2: two-octet length prefix).
-async fn tcp(server: SocketAddr, query: &[u8], id: u16, ask: &Ask) -> Result<Received, Failure> {
-    let len =
-        u16::try_from(query.len()).map_err(|_| Failure::malformed("the query is too long"))?;
-    let mut out = Vec::with_capacity(query.len() + 2);
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(query);
-    let mut stream = TcpStream::connect(server)
-        .await
-        .map_err(|err| Failure::network("TCP connect failed", &err))?;
-    stream
-        .write_all(&out)
-        .await
-        .map_err(|err| Failure::network("TCP send failed", &err))?;
-    let mut prefix = [0u8; 2];
-    stream
-        .read_exact(&mut prefix)
-        .await
-        .map_err(|err| Failure::network("TCP receive failed", &err))?;
-    let mut raw = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
-    stream
-        .read_exact(&mut raw)
-        .await
-        .map_err(|err| Failure::network("TCP receive failed", &err))?;
-    let message = Message::from_vec(&raw)
-        .map_err(|_| Failure::malformed("the answer could not be decoded"))?;
-    if !matches(&message, id, ask) {
-        return Err(Failure::malformed(
-            "the TCP answer does not match the question",
-        ));
-    }
-    // There is no larger transport to retry on: a truncated TCP answer is incomplete, and an
-    // incomplete rrset must not be read as the whole one.
-    if message.metadata.truncation {
-        return Err(Failure::malformed("the TCP answer is truncated"));
-    }
-    Ok(Received { message, raw })
 }
 
 /// Converts a decoded answer into a [`Reply`].
@@ -439,7 +591,504 @@ fn skip_name(message: &[u8], mut pos: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use hickory_proto::rr::rdata::TXT;
+    use hickory_proto::rr::{RData, Record};
+
     use super::*;
+    use crate::inspector::answer::Mode;
+    use crate::inspector::testing::{addr, wire};
+    use crate::inspector::{Answer, Engine, InspectorConfig, NameServer, NsDiscovery};
+
+    /// A datagram on its way to the client: how long after the query that caused it, its
+    /// octets and its source.
+    type Back = (Duration, Vec<u8>, SocketAddr);
+
+    /// One message the scripted server received.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Seen {
+        /// When, from the start of the script.
+        at: Duration,
+        tcp: bool,
+        id: u16,
+        edns: bool,
+    }
+
+    /// What the scripted server sends back for a datagram: called with every query of the
+    /// socket so far, the new one last.
+    type OnDatagram = Box<dyn Fn(&[Message]) -> Vec<Back> + Send + Sync>;
+
+    /// The octets the scripted server answers a query with over TCP.
+    type OnStream = Box<dyn Fn(&Message) -> Vec<u8> + Send + Sync>;
+
+    /// A scripted server behind the [`Wire`], on tokio's clock.
+    struct Script {
+        udp: OnDatagram,
+        tcp: OnStream,
+        started: Instant,
+        seen: Mutex<Vec<Seen>>,
+    }
+
+    impl Script {
+        fn new(udp: impl Fn(&[Message]) -> Vec<Back> + Send + Sync + 'static) -> Arc<Script> {
+            Script::with_tcp(udp, |query| records(query, "tcp"))
+        }
+
+        fn with_tcp(
+            udp: impl Fn(&[Message]) -> Vec<Back> + Send + Sync + 'static,
+            tcp: impl Fn(&Message) -> Vec<u8> + Send + Sync + 'static,
+        ) -> Arc<Script> {
+            Arc::new(Script {
+                udp: Box::new(udp),
+                tcp: Box::new(tcp),
+                started: Instant::now(),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn note(&self, query: &Message, tcp: bool) {
+            self.seen.lock().unwrap().push(Seen {
+                at: self.started.elapsed(),
+                tcp,
+                id: query.metadata.id,
+                edns: query.edns.is_some(),
+            });
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        /// When each message arrived, whether over TCP and whether with EDNS.
+        fn trace(&self) -> Vec<(Duration, bool, bool)> {
+            self.seen()
+                .iter()
+                .map(|seen| (seen.at, seen.tcp, seen.edns))
+                .collect()
+        }
+    }
+
+    struct ScriptedSocket {
+        script: Arc<Script>,
+        queries: Mutex<Vec<Message>>,
+        inbox: Mutex<Vec<(Instant, Vec<u8>, SocketAddr)>>,
+    }
+
+    impl Wire for Arc<Script> {
+        type Socket = ScriptedSocket;
+
+        async fn udp(&self, _server: SocketAddr) -> Result<ScriptedSocket, Failure> {
+            Ok(ScriptedSocket {
+                script: Arc::clone(self),
+                queries: Mutex::new(Vec::new()),
+                inbox: Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn tcp(&self, _server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, Failure> {
+            let query = Message::from_vec(query).unwrap();
+            self.note(&query, true);
+            Ok((self.tcp)(&query))
+        }
+    }
+
+    impl Datagrams for ScriptedSocket {
+        async fn transmit(&self, octets: &[u8]) -> Result<(), Failure> {
+            let query = Message::from_vec(octets).unwrap();
+            self.script.note(&query, false);
+            let mut queries = self.queries.lock().unwrap();
+            queries.push(query);
+            let now = Instant::now();
+            let mut inbox = self.inbox.lock().unwrap();
+            for (after, octets, from) in (self.script.udp)(&queries) {
+                inbox.push((now + after, octets, from));
+            }
+            Ok(())
+        }
+
+        async fn receive(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), Failure> {
+            loop {
+                let next = self.inbox.lock().unwrap().iter().map(|(at, ..)| *at).min();
+                let Some(at) = next else {
+                    return std::future::pending().await;
+                };
+                // Dropped here, nothing is lost: the datagram is taken only once it is due.
+                tokio::time::sleep_until(at).await;
+                let mut inbox = self.inbox.lock().unwrap();
+                if let Some(position) = inbox.iter().position(|(due, ..)| *due == at) {
+                    let (_, octets, from) = inbox.remove(position);
+                    let len = octets.len().min(buffer.len());
+                    buffer[..len].copy_from_slice(&octets[..len]);
+                    return Ok((len, from));
+                }
+            }
+        }
+    }
+
+    const NAME: &str = "_acme-challenge.example.org";
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    const HALF: Duration = Duration::from_millis(1500);
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    fn server() -> SocketAddr {
+        addr(53)
+    }
+
+    /// A response to `query` with its ID and question.
+    fn response(query: &Message, rcode: ResponseCode) -> Message {
+        let mut message = Message::response(query.metadata.id, OpCode::Query);
+        message.metadata.authoritative = true;
+        message.metadata.response_code = rcode;
+        message.add_queries(query.queries.clone());
+        message
+    }
+
+    /// An authoritative answer to `query` with one TXT record holding `value`.
+    fn records(query: &Message, value: &str) -> Vec<u8> {
+        let mut message = response(query, ResponseCode::NoError);
+        message.add_answer(Record::from_rdata(
+            query.queries[0].name.clone(),
+            60,
+            RData::TXT(TXT::new(vec![value.to_owned()])),
+        ));
+        message.to_vec().unwrap()
+    }
+
+    /// A `FORMERR` to `query` without a question section, as a server without EDNS sends it.
+    fn formerr(query: &Message) -> Vec<u8> {
+        Message::error_msg(query.metadata.id, OpCode::Query, ResponseCode::FormErr)
+            .to_vec()
+            .unwrap()
+    }
+
+    /// An empty answer to `query` with the TC flag.
+    fn truncated(query: &Message) -> Vec<u8> {
+        let mut message = response(query, ResponseCode::NoError);
+        message.metadata.truncation = true;
+        message.to_vec().unwrap()
+    }
+
+    fn back(after: Duration, octets: Vec<u8>) -> Back {
+        (after, octets, server())
+    }
+
+    /// One question through an engine over the script, as `query_server` asks it: the answer
+    /// and how long it took.
+    async fn ask(script: &Arc<Script>) -> (Answer, Duration) {
+        let config = InspectorConfig {
+            discovery: NsDiscovery::Static(vec![NameServer::new(None, server())]),
+            query_timeout: TIMEOUT,
+            ..InspectorConfig::default()
+        };
+        let transport = NetTransport::over(Arc::clone(script), config.query_timeout);
+        let engine = Engine::new(config, transport).unwrap();
+        let ask = Ask {
+            name: wire(NAME),
+            rtype: 16,
+            recursion: false,
+        };
+        let started = Instant::now();
+        let answer = engine
+            .ask(server(), &ask, Mode::Server { require_aa: true })
+            .await;
+        (answer, started.elapsed())
+    }
+
+    fn values(answer: &Answer) -> Vec<String> {
+        match answer {
+            Answer::Records { records, .. } => records
+                .iter()
+                .map(|data| data.as_str().to_owned())
+                .collect(),
+            other => panic!("expected records, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_in_the_first_half_of_the_timeout_takes_one_datagram() {
+        let script = Script::new(|queries| vec![back(ms(1499), records(&queries[0], "v"))]);
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(values(&answer), ["\"v\""]);
+        assert_eq!(elapsed, ms(1499));
+        assert_eq!(script.trace(), [(ms(0), false, true)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_without_an_answer_is_sent_again_without_edns_at_half_of_the_timeout() {
+        // A server, or a path to it, that drops queries with EDNS without a word; a first
+        // datagram that is lost looks the same from here.
+        let script = Script::new(|queries| match queries.last() {
+            Some(query) if query.edns.is_none() => vec![back(ms(100), records(query, "v"))],
+            _ => Vec::new(),
+        });
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(values(&answer), ["\"v\""]);
+        assert_eq!(elapsed, HALF + ms(100));
+        assert_eq!(script.trace(), [(ms(0), false, true), (HALF, false, false)]);
+        let seen = script.seen();
+        assert_ne!(seen[0].id, seen[1].id, "each datagram has an ID of its own");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_to_the_first_datagram_still_counts() {
+        let script = Script::new(|queries| match queries {
+            [first] => vec![back(ms(2000), records(first, "late"))],
+            _ => Vec::new(),
+        });
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(values(&answer), ["\"late\""]);
+        assert_eq!(elapsed, ms(2000));
+        assert_eq!(script.trace(), [(ms(0), false, true), (HALF, false, false)]);
+
+        // Whichever answer arrives first is the answer.
+        let script = Script::new(|queries| match queries {
+            [first] => vec![back(ms(2000), records(first, "first"))],
+            [.., second] => vec![back(ms(100), records(second, "second"))],
+            [] => Vec::new(),
+        });
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(values(&answer), ["\"second\""]);
+        assert_eq!(elapsed, HALF + ms(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_datagrams_without_an_answer_are_a_timeout_and_there_is_no_third() {
+        let script = Script::new(|_| Vec::new());
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(answer, Answer::Timeout);
+        assert_eq!(elapsed, TIMEOUT);
+        assert_eq!(script.trace(), [(ms(0), false, true), (HALF, false, false)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn formerr_sends_the_second_datagram_at_once_and_half_time_sends_no_third() {
+        let script = Script::new(|queries| match queries {
+            [first] => vec![back(ms(100), formerr(first))],
+            // Answered well after half of the timeout.
+            [.., second] => vec![back(ms(2500), records(second, "v"))],
+            [] => Vec::new(),
+        });
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(values(&answer), ["\"v\""]);
+        assert_eq!(elapsed, ms(2600));
+        assert_eq!(
+            script.trace(),
+            [(ms(0), false, true), (ms(100), false, false)]
+        );
+
+        // A server that answers FORMERR also without EDNS: that is the answer.
+        let script =
+            Script::new(|queries| vec![back(ms(100), formerr(&queries[queries.len() - 1]))]);
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(answer, Answer::Failed("response code 1".to_owned()));
+        assert_eq!(elapsed, ms(200));
+        assert_eq!(script.seen().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_formerr_to_the_first_datagram_after_the_second_is_out_is_not_the_answer() {
+        // The FORMERR arrives at 2.0 s, the answer to the second datagram at 2.5 s. Between
+        // them something answers with the ID of the first datagram, which is closed by then.
+        let script = Script::new(|queries| match queries {
+            [first] => vec![
+                back(ms(2000), formerr(first)),
+                back(ms(2200), records(first, "not-accepted")),
+            ],
+            [.., second] => vec![back(ms(1000), records(second, "v"))],
+            [] => Vec::new(),
+        });
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(values(&answer), ["\"v\""]);
+        assert_eq!(elapsed, ms(2500));
+        assert_eq!(script.trace(), [(ms(0), false, true), (HALF, false, false)]);
+
+        // Without an answer to the second datagram the question times out: the FORMERR to
+        // the first one said only that the server does not take EDNS.
+        let script = Script::new(|queries| match queries {
+            [first] => vec![back(ms(2000), formerr(first))],
+            _ => Vec::new(),
+        });
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(answer, Answer::Timeout);
+        assert_eq!(elapsed, TIMEOUT);
+        assert_eq!(script.seen().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_truncated_answer_goes_to_tcp_with_the_query_it_answered() {
+        // To the first datagram: the query with EDNS goes to TCP.
+        let script = Script::new(|queries| vec![back(ms(100), truncated(&queries[0]))]);
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(values(&answer), ["\"tcp\""]);
+        assert_eq!(elapsed, ms(100));
+        let seen = script.seen();
+        assert_eq!(
+            script.trace(),
+            [(ms(0), false, true), (ms(100), true, true)]
+        );
+        assert_eq!(seen[0].id, seen[1].id);
+
+        // To the second datagram, whose answer is cut at 512 octets for want of EDNS: the
+        // query without EDNS goes to TCP, with the ID of the second datagram.
+        let script = Script::new(|queries| match queries {
+            [_, second] => vec![back(ms(100), truncated(second))],
+            _ => Vec::new(),
+        });
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(values(&answer), ["\"tcp\""]);
+        assert_eq!(elapsed, HALF + ms(100));
+        let seen = script.seen();
+        assert_eq!(
+            script.trace(),
+            [
+                (ms(0), false, true),
+                (HALF, false, false),
+                (HALF + ms(100), true, false)
+            ]
+        );
+        assert_ne!(seen[0].id, seen[1].id);
+        assert_eq!(seen[1].id, seen[2].id);
+
+        // A truncated message that does not decode, with the ID of the second datagram.
+        let script = Script::new(|queries| match queries {
+            [_, second] => {
+                let mut octets = truncated(second);
+                octets.truncate(14);
+                vec![back(ms(100), octets)]
+            }
+            _ => Vec::new(),
+        });
+        let (answer, _) = ask(&script).await;
+        assert_eq!(values(&answer), ["\"tcp\""]);
+        assert_eq!(script.seen()[2].id, script.seen()[1].id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tcp_answer_must_carry_the_id_and_the_question_of_its_query() {
+        let script = Script::with_tcp(
+            |queries| vec![back(ms(100), truncated(&queries[0]))],
+            |query| {
+                let mut other = query.clone();
+                other.metadata.id = !query.metadata.id;
+                records(&other, "other-id")
+            },
+        );
+        let (answer, _) = ask(&script).await;
+        assert_eq!(
+            answer,
+            Answer::Failed("the TCP answer does not match the question".to_owned())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn datagrams_that_answer_neither_query_are_ignored() {
+        let other_question = |query: &Message| {
+            let mut other = query.clone();
+            other.queries[0].name = Name::from_ascii("other.example.org.").unwrap();
+            records(&other, "other-question")
+        };
+        let other_id = |queries: &[Message]| {
+            // An ID that neither datagram of the question has.
+            let mut other = queries[queries.len() - 1].clone();
+            other.metadata.id = (0..=u16::MAX)
+                .find(|id| queries.iter().all(|query| query.metadata.id != *id))
+                .unwrap();
+            records(&other, "other-id")
+        };
+        let junk = move |queries: &[Message]| {
+            let query = &queries[queries.len() - 1];
+            vec![
+                (ms(100), records(query, "other-source"), addr(54)),
+                back(ms(200), other_question(query)),
+                back(ms(300), other_id(queries)),
+            ]
+        };
+        // Nothing but such datagrams, after either query: a timeout, after two datagrams.
+        let script = Script::new(junk);
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(answer, Answer::Timeout);
+        assert_eq!(elapsed, TIMEOUT);
+        assert_eq!(script.seen().len(), 2);
+
+        // The answer that follows them is taken.
+        let script = Script::new(move |queries| {
+            let mut sent = junk(queries);
+            if let [_, second] = queries {
+                sent.push(back(ms(400), records(second, "v")));
+            }
+            sent
+        });
+        let (answer, elapsed) = ask(&script).await;
+        assert_eq!(values(&answer), ["\"v\""]);
+        assert_eq!(elapsed, HALF + ms(400));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_datagram_with_the_id_of_either_query_fails_the_question() {
+        let broken = |query: &Message| {
+            let mut octets = records(query, "v");
+            octets.truncate(20);
+            octets
+        };
+        let oversized = |query: &Message| {
+            let mut octets = records(query, "v");
+            octets.resize(MAX_UDP_MESSAGE + 400, 0);
+            octets
+        };
+        // (which query the datagram names, the datagram, the failure)
+        type Case = (usize, fn(&Message) -> Vec<u8>, &'static str);
+        let cases: [Case; 4] = [
+            (0, broken, "the answer could not be decoded"),
+            (1, broken, "the answer could not be decoded"),
+            (0, oversized, "the UDP answer is larger than 4096 octets"),
+            (1, oversized, "the UDP answer is larger than 4096 octets"),
+        ];
+        for (which, datagram, failure) in cases {
+            // Sent when the second datagram arrives, so that both queries are out.
+            let script = Script::new(move |queries| match queries {
+                [_, _] => vec![back(ms(100), datagram(&queries[which]))],
+                _ => Vec::new(),
+            });
+            let (answer, elapsed) = ask(&script).await;
+            assert_eq!(answer, Answer::Failed(failure.to_owned()), "query {which}");
+            assert_eq!(elapsed, HALF + ms(100));
+        }
+    }
+
+    #[test]
+    fn the_second_query_never_has_the_id_of_the_first() {
+        assert_eq!(distinct_id(7, None), 7);
+        assert_eq!(distinct_id(7, Some(8)), 7);
+        assert_eq!(distinct_id(7, Some(7)), !7);
+        assert_eq!(distinct_id(0, Some(0)), u16::MAX);
+        let name = Name::from_ascii("example.org.").unwrap();
+        let ask = Ask {
+            name: wire("example.org"),
+            rtype: 16,
+            recursion: false,
+        };
+        for _ in 0..2000 {
+            let first = encode_query(&name, &ask, true, None).unwrap();
+            let second = encode_query(&name, &ask, false, Some(first.id)).unwrap();
+            assert_ne!(first.id, second.id);
+            assert_eq!(raw_id(&second.octets), Some(second.id));
+            assert!(Message::from_vec(&first.octets).unwrap().edns.is_some());
+            assert!(Message::from_vec(&second.octets).unwrap().edns.is_none());
+        }
+    }
+
+    #[test]
+    fn the_second_datagram_goes_out_at_half_of_the_query_timeout() {
+        assert_eq!(RESEND_AFTER_DIVISOR, 2);
+        let transport = NetTransport::new(Duration::from_secs(3));
+        assert_eq!(transport.resend_after, Duration::from_millis(1500));
+        let transport = NetTransport::new(Duration::MAX);
+        assert_eq!(transport.resend_after, Duration::MAX / 2);
+    }
 
     #[test]
     fn names_convert_both_ways_and_lowercase() {

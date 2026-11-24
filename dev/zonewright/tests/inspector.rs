@@ -356,8 +356,11 @@ async fn formerr_to_an_edns_query_is_repeated_once_without_edns() {
         .query_server(mock.addr(), &question(CHALLENGE, RecordType::TXT))
         .await;
     assert_eq!(records(&answer), &[txt("v")]);
-    let edns: Vec<bool> = mock.log().iter().map(|q| q.edns).collect();
+    let log = mock.log();
+    let edns: Vec<bool> = log.iter().map(|q| q.edns).collect();
     assert_eq!(edns, vec![true, false]);
+    assert_ne!(log[0].id, log[1].id, "the repeat has an ID of its own");
+    assert_eq!(log[0].source, log[1].source, "one socket per question");
 
     // A server that answers FORMERR also without EDNS is not asked a third time.
     mock.clear_log();
@@ -367,6 +370,66 @@ async fn formerr_to_an_edns_query_is_repeated_once_without_edns() {
         .await;
     assert_eq!(answer, Answer::Failed("response code 1".to_owned()));
     assert_eq!(mock.log().len(), 2);
+}
+
+/// A question that has no answer when half of the query timeout has passed is sent once more,
+/// without EDNS, from the same socket and with an ID of its own.
+#[tokio::test]
+async fn a_question_whose_datagram_is_dropped_is_sent_again_without_edns() {
+    let mock = authoritative().await;
+    mock.add(CHALLENGE, TYPE_TXT, 60, Data::txt(&[b"v"]));
+    let timeout = Duration::from_millis(600);
+    let inspector = Inspector::new(static_config(&[mock.addr()], timeout)).unwrap();
+    let q = question(CHALLENGE, RecordType::TXT);
+
+    // The first datagram is dropped, the second answered.
+    mock.push(Fault::new(Action::Drop).proto(Proto::Udp));
+    let started = Instant::now();
+    let answer = inspector.query_server(mock.addr(), &q).await;
+    let elapsed = started.elapsed();
+    assert_eq!(records(&answer), &[txt("v")]);
+    assert!(elapsed >= timeout / 2, "sent again too early: {elapsed:?}");
+    let log = mock.log();
+    assert_eq!(
+        log.iter().map(|q| (q.proto, q.edns)).collect::<Vec<_>>(),
+        vec![(Proto::Udp, true), (Proto::Udp, false)]
+    );
+    assert_ne!(
+        log[0].id, log[1].id,
+        "the second datagram has an ID of its own"
+    );
+    assert_eq!(log[0].source, log[1].source, "one socket per question");
+
+    // The answer to the second datagram is truncated: the question goes to TCP in the form
+    // the server answered, without EDNS and with the ID of the second datagram.
+    mock.clear_log();
+    mock.push(Fault::new(Action::Drop).proto(Proto::Udp));
+    mock.push(Fault::new(Action::Truncate).proto(Proto::Udp));
+    let answer = inspector.query_server(mock.addr(), &q).await;
+    assert_eq!(records(&answer), &[txt("v")]);
+    let log = mock.log();
+    assert_eq!(
+        log.iter().map(|q| (q.proto, q.edns)).collect::<Vec<_>>(),
+        vec![(Proto::Udp, true), (Proto::Udp, false), (Proto::Tcp, false)]
+    );
+    assert_eq!(log[1].id, log[2].id);
+
+    // A server that answers nothing is sent two datagrams and no third, and the question
+    // still ends at the query timeout.
+    mock.clear_log();
+    mock.set_silent(true);
+    let started = Instant::now();
+    let answer = inspector.query_server(mock.addr(), &q).await;
+    let elapsed = started.elapsed();
+    assert_eq!(answer, Answer::Timeout);
+    assert!(elapsed >= timeout && elapsed < timeout * 3, "{elapsed:?}");
+    assert_eq!(
+        mock.log()
+            .iter()
+            .map(|q| (q.proto, q.edns))
+            .collect::<Vec<_>>(),
+        vec![(Proto::Udp, true), (Proto::Udp, false)]
+    );
 }
 
 #[tokio::test]
@@ -392,11 +455,15 @@ async fn spoofed_datagrams_are_ignored() {
         Action::WrongQuestion { then_answer: false },
         Action::OtherSource { then_answer: false },
     ] {
-        mock.push(Fault::new(spoof.clone()).proto(Proto::Udp));
+        // Both datagrams of the question meet the fault: the second one is sent when half of
+        // the query timeout has passed without an acceptable answer.
+        mock.clear_log();
+        mock.push(Fault::new(spoof.clone()).proto(Proto::Udp).times(2));
         let started = Instant::now();
         let answer = inspector.query_server(mock.addr(), &q).await;
         assert_eq!(answer, Answer::Timeout, "{spoof:?} alone");
         assert!(started.elapsed() < Duration::from_millis(1500));
+        assert_eq!(mock.log().len(), 2, "{spoof:?} alone");
     }
 }
 
@@ -1732,15 +1799,19 @@ async fn answers_with_another_qr_opcode_type_or_class_are_ignored() {
         assert_eq!(records(&answer), &[txt("v")], "{change:?} then the answer");
     }
     for change in &changes {
+        // For both datagrams of the question.
+        mock.clear_log();
         mock.push(
             Fault::new(Action::Altered {
                 change: change.clone(),
                 then_answer: false,
             })
-            .proto(Proto::Udp),
+            .proto(Proto::Udp)
+            .times(2),
         );
         let answer = inspector.query_server(mock.addr(), &q).await;
         assert_eq!(answer, Answer::Timeout, "{change:?} alone");
+        assert_eq!(mock.log().len(), 2, "{change:?} alone");
     }
 }
 

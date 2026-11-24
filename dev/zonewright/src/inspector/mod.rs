@@ -17,10 +17,12 @@
 //! code that parses provider text, so a value a provider client returned compares directly with
 //! the value a server answered.
 //!
-//! Queries go out over UDP with EDNS (1232 octets), are repeated without EDNS after `FORMERR`
-//! and over TCP after truncation, each question on a new socket with an unpredictable ID. The
-//! inspector does not validate DNSSEC and does not use DNS over TLS or HTTPS. It needs a `tokio`
-//! runtime with the I/O and time drivers enabled.
+//! Queries go out over UDP with EDNS (1232 octets), each question on a new socket with an
+//! unpredictable ID. A question is sent a second time, without EDNS, when the server answers
+//! `FORMERR` or when half of [`InspectorConfig::query_timeout`] has passed without an answer,
+//! and is repeated over TCP after truncation. The inspector does not validate DNSSEC and does
+//! not use DNS over TLS or HTTPS. It needs a `tokio` runtime with the I/O and time drivers
+//! enabled.
 //!
 //! Events go to the `tracing` target `zonewright::inspector`: one `DEBUG` event per question
 //! with the server address, the record type, the recursion flag, the kind of answer and the
@@ -399,8 +401,9 @@ impl Inspector {
     ///
     /// No socket is opened here.
     pub fn new(config: InspectorConfig) -> Result<Inspector, InspectorError> {
+        let transport = NetTransport::new(config.query_timeout);
         Ok(Inspector {
-            engine: Engine::new(config, NetTransport)?,
+            engine: Engine::new(config, transport)?,
         })
     }
 

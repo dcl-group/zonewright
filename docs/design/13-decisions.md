@@ -434,5 +434,19 @@ Added later:
     local resolver and the internal name server the lists exist for; refusing the limited broadcast
     address and the reserved blocks as well, which nobody types by accident and which the three
     checks do not need.
+91. **A question is sent a second time over UDP, without EDNS, at half of `query_timeout`.** Decided
+    by the maintainer on 2026-11-24. Section 8.4. One datagram per question made a lost datagram,
+    and a server or firewall that drops queries with EDNS without answering, a `Timeout` after the
+    whole `query_timeout`; only `wait` asked again. The second datagram is the one the `FORMERR`
+    rule already sent, now also sent on silence, so a question stays at most three network exchanges
+    and every bound of section 8.8 holds as before. It has no EDNS because that is the one cause of
+    silence a second datagram can do something about; the price is that an rrset between 512 and
+    1232 octets takes a TCP exchange when its first datagram was lost. It leaves from the same
+    socket: a second socket would be a second descriptor for each of up to 128 questions in flight,
+    and guessing one of two IDs on one port is as hard as guessing one of two port and ID pairs.
+    Rejected: a setting for the moment or the number of datagrams, which nobody has asked for and
+    which would make the bounds of a round depend on it; more datagrams with a growing pause, which
+    is load on servers the application does not run; taking a `FORMERR` that arrives after the
+    second datagram for the answer, which would report a server that only lacks EDNS as failed.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

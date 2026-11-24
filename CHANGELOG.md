@@ -76,6 +76,19 @@ All notable changes to this crate are recorded in this file. The format follows
   host itself, so a configuration that named a resolver on the same host that way worked; it has to
   name `127.0.0.1` or `::1` instead. `Inspector::query_server` takes its address per call and is
   unchanged.
+- Inspector: a question that has no answer when half of `InspectorConfig::query_timeout` has passed
+  is sent once more, without EDNS, and an answer to either datagram is taken. Before, a question was
+  one UDP datagram: a datagram lost on the way, or a server (or a firewall in front of it) that
+  drops queries with EDNS without answering, cost the whole `query_timeout` and was reported as
+  `Answer::Timeout`. `Inspector::wait` asked again in its next round; `observe`, `query_server`,
+  `query_recursive`, the discovery of name servers and the CNAME lookup did not. The question as a
+  whole is bounded by `query_timeout` as before and is still at most three network exchanges: a
+  `FORMERR` answer to the first datagram sends the second one at once, as before, and then none
+  follows at half time. What an application or the operator of a name server can observe: a server
+  that takes longer than half of `query_timeout` to answer receives the question twice; the second
+  datagram, also the one after `FORMERR`, leaves from the same socket as the first, with an ID of
+  its own, where the repeat after `FORMERR` used a new socket; and a truncated answer to the
+  datagram without EDNS, which is cut at 512 octets, is fetched over TCP with that query.
 
 - `Error::Transient` and `Error::Protocol` have a new field, `maybe_applied: bool`. Both variants
   are `#[non_exhaustive]`, so a pattern that names them already ends in `..` and keeps compiling.

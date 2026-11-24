@@ -198,18 +198,40 @@ address that cannot be asked is an `Answer::Failed` or an `Answer::Timeout` ther
   when the truncated UDP message cannot be decoded (a datagram with the query's ID and the QR and TC
   flags). A TCP answer with the TC flag is a failed query: it is incomplete and there is no larger
   transport. A `FORMERR` answer to a query with EDNS is repeated once without EDNS.
+- A question is sent at most twice over UDP. The second datagram carries no EDNS and an ID of its
+  own, and goes out when the server answers the first one with `FORMERR` or when half of
+  `query_timeout` has passed without an acceptable answer, whichever comes first; there is no third
+  datagram, also not at half time after a `FORMERR`. The half-time datagram covers a datagram lost
+  on the way and a server, or a firewall in front of it, that drops queries with EDNS without
+  answering. Either used to cost the whole `query_timeout` and end in `Timeout`, which `wait`
+  repaired in its next round and `observe`, `query_server`, `query_recursive`, discovery and the
+  CNAME lookup did not. Once the second datagram is out, an acceptable answer to either datagram is
+  the answer, whichever arrives first: a late answer to the first one is as good as any. One answer
+  is not: a `FORMERR` to the first datagram says only that the server does not take EDNS, so it
+  closes the first query (nothing more is accepted for its ID) and the answer to the second one is
+  waited for. A truncated answer sends to TCP the query it answers, with that query's ID: for the
+  second datagram that is the query without EDNS, whose answer over UDP is cut at 512 octets; TCP
+  has room for the whole rrset in either form, and the server is asked in the form it answered.
 - Every question uses a new UDP socket, bound to the wildcard address with a port chosen by the
-  operating system and connected to the server, and closed when the question is answered or times
-  out. Sockets are not pooled or reused, so neither a source port nor an ID is shared between
-  questions. A TCP retry likewise opens its own connection.
+  operating system and connected to the server, and closed when the question is answered, goes to
+  TCP or times out. Both datagrams of a question leave from that socket. Sockets are not pooled or
+  reused, so neither a source port nor an ID is shared between questions. A TCP retry opens its own
+  connection, after the UDP socket is closed.
 - Message IDs are the ones `hickory-proto` assigns to a new query: 16 bits from the `rand` crate's
   thread-local generator, a cryptographically strong generator seeded from the operating system.
-  `fastrand` is not used for anything an off-path attacker would have to guess.
-- A UDP datagram is accepted only from the queried address and only if its ID and question match the
-  query (name compared case-insensitively); others are ignored until the timeout. A decodable answer
-  with the query's ID and the TC flag but without a question section is accepted too: over UDP it
-  only sends the question to TCP, where the answer is checked in full.
-- `query_timeout` bounds the whole question to one server, all of the above included.
+  `fastrand` is not used for anything an off-path attacker would have to guess. The ID of the second
+  datagram is drawn the same way and differs from the first one's (in the one draw in 65536 that
+  repeats it, the complement is used): on one socket the ID is what tells the two answers apart.
+- A UDP datagram is accepted only from the queried address and only if it carries the ID of a query
+  of the question that is open and the question (name compared case-insensitively); others are
+  ignored until the timeout. A decodable answer with such an ID and the TC flag but without a
+  question section is accepted too: over UDP it only sends the question to TCP, where the answer is
+  checked in full. While both queries are open, in the second half of the timeout at most, two IDs
+  are accepted on the one port; that doubles what a sender off the path has to hit by chance, as it
+  does for any resolver that sends a question again.
+- `query_timeout` bounds the whole question to one server, all of the above included. The moment of
+  the second datagram is a fixed half of it (`RESEND_AFTER_DIVISOR` in `exchange.rs`), not a
+  setting: the second datagram then has as long for its answer as the first one had alone.
 - To a name server: recursion not desired. The answer is classified as follows. Response code
   REFUSED or SERVFAIL: the variant of that name. Any other code than NOERROR and NXDOMAIN: `Failed`.
   AA not set: `NotAuthoritative`. Records of the asked type owned by the asked name: `Records`, or
@@ -307,25 +329,25 @@ written at; it is reported as a lookup error.
 
 ### 8.8 Bounds
 
-| Bound                                       | Value                                                                                     |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| NS names of one zone                        | 16                                                                                        |
-| Addresses per NS name and family            | 8                                                                                         |
-| Servers per zone, those not asked included  | `max_servers`, default 32                                                                 |
-| Time for one discovery                      | `discovery_timeout`, default 10 s                                                         |
-| Concurrent address lookups during discovery | 8                                                                                         |
-| Expectations or questions per call          | `max_questions`, default 32, at most 256                                                  |
-| Questions per round                         | asked servers × questions ≤ `max_questions_per_round`, default 1024, at most 8192         |
-| Network exchanges per round                 | at most 3 × `max_questions_per_round`                                                     |
-| Time for one round                          | at most `ceil(max_questions_per_round / 128) × query_timeout`; 24 s with the defaults     |
-| Questions of a round in flight at once      | 128                                                                                       |
-| Pause between rounds                        | `interval` ≥ 1 s, ± up to 50 % jitter                                                     |
-| Network exchanges per question              | 3 (UDP, UDP without EDNS, TCP)                                                            |
-| Sockets per question                        | a new UDP socket per UDP exchange (at most 2), one new TCP connection, one open at a time |
-| Time per question                           | `query_timeout`, default 3 s                                                              |
-| CNAME links (in an answer, in a chain)      | 8, with loop detection                                                                    |
-| Message size                                | 4096 octets UDP, 65535 TCP                                                                |
-| Cached zones                                | 256                                                                                       |
+| Bound                                       | Value                                                                                  |
+| ------------------------------------------- | -------------------------------------------------------------------------------------- |
+| NS names of one zone                        | 16                                                                                     |
+| Addresses per NS name and family            | 8                                                                                      |
+| Servers per zone, those not asked included  | `max_servers`, default 32                                                              |
+| Time for one discovery                      | `discovery_timeout`, default 10 s                                                      |
+| Concurrent address lookups during discovery | 8                                                                                      |
+| Expectations or questions per call          | `max_questions`, default 32, at most 256                                               |
+| Questions per round                         | asked servers × questions ≤ `max_questions_per_round`, default 1024, at most 8192      |
+| Network exchanges per round                 | at most 3 × `max_questions_per_round`                                                  |
+| Time for one round                          | at most `ceil(max_questions_per_round / 128) × query_timeout`; 24 s with the defaults  |
+| Questions of a round in flight at once      | 128                                                                                    |
+| Pause between rounds                        | `interval` ≥ 1 s, ± up to 50 % jitter                                                  |
+| Network exchanges per question              | 3 (a datagram with EDNS, one without, one TCP exchange)                                |
+| Sockets per question                        | one new UDP socket for both datagrams, then one new TCP connection; one open at a time |
+| Time per question                           | `query_timeout`, default 3 s                                                           |
+| CNAME links (in an answer, in a chain)      | 8, with loop detection                                                                 |
+| Message size                                | 4096 octets UDP, 65535 TCP                                                             |
+| Cached zones                                | 256                                                                                    |
 
 The two question limits are settings (decided by the maintainer on 2026-11-15, for an application
 that waits for about a hundred names of one zone in one call). The per-round limit is a setting of
@@ -344,8 +366,8 @@ Points this section left open, as implemented:
   FORMERR answer to an EDNS query could never trigger the retry without EDNS. The same holds for a
   NOERROR answer with the TC flag, which otherwise would end in a timeout instead of the TCP retry.
 - A UDP reply that cannot be decoded or exceeds the size bound is a failed query when it carries the
-  query's ID and is ignored otherwise. A TCP reply that does not match the query, and a failed TCP
-  retry after a truncated UDP answer, are failed queries.
+  ID of a query of the question that is open, and is ignored otherwise. A TCP reply that does not
+  match the query, and a failed TCP retry after a truncated UDP answer, are failed queries.
 - The address policy of section 8.3, step 4, is the implementation's reading of the IANA registries
   as updated 2025-10-09.
 - The wait timeout counts from the first round of queries, after discovery; discovery has its own
@@ -383,7 +405,12 @@ Testing without the network:
   a message or a classified failure). Unit tests of discovery, classification, quorum and the wait
   loop use a table-driven implementation and tokio's paused clock, so a "five minute" wait runs
   instantly and deterministically.
+- The sockets sit behind a second private trait (open a UDP socket, send and receive a datagram, one
+  exchange over TCP). Unit tests of the transport's own rules (when the second datagram goes out,
+  which answers count, which query goes to TCP) use a scripted server on the same paused clock, so
+  "the answer to the first datagram arrives 500 ms after the second was sent" is exact.
 - Integration tests use the mock crate's DNS server (section 12.1) on loopback over real UDP and
-  TCP: truncation and TCP retry, `FORMERR` without EDNS, wrong-ID datagrams, silent servers, lame
-  servers, lagging servers, CNAME answers. They reach it through `NsDiscovery::Static` and through
-  `resolvers`, both of which accept loopback addresses because the application supplies them.
+  TCP: truncation and TCP retry, `FORMERR` without EDNS, a dropped datagram and the second one,
+  wrong-ID datagrams, silent servers, lame servers, lagging servers, CNAME answers. They reach it
+  through `NsDiscovery::Static` and through `resolvers`, both of which accept loopback addresses
+  because the application supplies them.
