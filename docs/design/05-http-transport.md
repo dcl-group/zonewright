@@ -451,6 +451,39 @@ holds. It is the only way to make a `Detail` from dynamic text.
   `Detail`, also when the `Detail` would not have shown it: telling the two cases apart would take
   the position of every decoded byte in the text, and the cost of not doing so is only a message
   withheld.
+- An encoding that outruns the decoded prefix is found by its head (decided by the maintainer on
+  2026-11-24; before, it was a stated limit). The 64 KiB end the look-ahead before its full length
+  for any secret longer than about 37 bytes, so in a text longer than 64 KiB the encoding of a
+  secret can begin in the part the `Detail` shows and end behind the prefix; no layer of the prefix
+  then holds the secret whole, and the beginning of the encoding stood at the end of the `Detail`.
+  In that case, and only when the text goes on behind the prefix, the prefix and each of its decoded
+  layers are also searched at their end: the `Detail` is withheld when one of them ends with the
+  first bytes of a needle, at least `(prefix − part shown) / 1728 − 1` of them (35 or more),
+  followed by at most 33 other bytes. The search is one pass over the end of each layer for each
+  needle, so the bound on the work stands. A message is withheld by this rule without quoting a
+  secret only when the first 64 KiB of a text, decoded, end in 35 or more bytes with which a
+  registered secret begins. Rejected: withholding whenever the cut of the `Detail` falls inside an
+  escape, which misses an encoding whose shown part ends in characters quoted as they are; decoding
+  the whole look-ahead, which for a token of 2 KiB is 3.4 MiB in each of 84 layers; withholding
+  every text longer than the prefix whose secret has a cut look-ahead, which is every long error
+  body of a client with a token. The argument that the search finds every such encoding:
+  - Each decoder reads its input from left to right in steps. A step begins at a character, is
+    decided by at most 12 bytes from there, consumes no more than those, and writes one character
+    that is not longer than what it consumed.
+  - A decoder therefore treats a prefix of a text as it treats the whole text, except in the steps
+    that begin in the last 11 bytes of the prefix. What it makes of the prefix is a beginning of
+    what it makes of the whole text, followed by at most 11 bytes of its own. After three rounds a
+    layer of the prefix is a beginning of the same layer of the whole text followed by at most 33
+    bytes, and that beginning is made from all of the prefix except at most 11 + 11 × 12 + 11 × 144
+    = 1727 bytes at its end.
+  - A step writes at least one byte for at most 12 it consumes, so three rounds make at least one
+    byte of every 1728 bytes of text that follow one another.
+  - Take a secret that stands in a layer of the whole text, made from text that begins in the part
+    shown and ends behind the prefix. If the same layer of the prefix holds it whole, the search of
+    the layers finds it. Otherwise the beginning the two layers share ends inside the secret and
+    holds what the text between the beginning of the encoding and the last 1727 bytes of the prefix
+    makes: more than `(prefix − part shown) / 1728 − 1` bytes, all of them the first bytes of the
+    secret. The layer of the prefix ends with them and at most 33 bytes more.
 - Cleaning can spell a secret that was not in the text: a secret with a space in it, quoted with a
   line break or another unsafe character in the place of that space, matches no needle until the
   character becomes a space. After cleaning, the text between the markers is searched for the
@@ -459,19 +492,18 @@ holds. It is the only way to make a `Detail` from dynamic text.
   decoded string values of the JSON document, never its raw text.
 - Order: replace encoded needles; replace control characters by spaces and truncate to 512 bytes on
   a character boundary; check the decoded layers of the part of the text this used and of the
-  look-ahead, and withhold the whole text when a needle is found. Because truncation could otherwise
-  expose the head of a secret cut by the limit, a trailing fragment that is a prefix of any
-  registered spelling is removed as well.
+  look-ahead, and withhold the whole text when a needle is found, or when the look-ahead was cut and
+  a layer ends in the head of a needle. Because truncation could otherwise expose the head of a
+  secret cut by the limit, a trailing fragment that is a prefix of any registered spelling is
+  removed as well.
 - Texts with special handling: Route 53 authentication errors can quote the canonical request, so
   only the first sentence of the message is used, and the scrubber runs over the whole body before
   parsing.
 - The scrubber holds its needles in zeroizing memory and has a `Debug` that prints nothing.
 - Limit, stated plainly: redaction is by substring, on the text and its decoded layers. A secret
   echoed in a transformation not listed above (base64, a hash, a partial value, more than three
-  layers of encoding) is not recognized. Neither is one whose encoding begins in the part of the
-  text the `Detail` shows and ends behind the first 64 KiB of the text: the head of that encoding
-  stays at the end of the `Detail`. The defense for those cases is that request bodies and headers
-  never enter error text at all; the scrubber covers what the provider sends back.
+  layers of encoding) is not recognized. The defense for those cases is that request bodies and
+  headers never enter error text at all; the scrubber covers what the provider sends back.
 - No minimum length: a registered value is searched for whatever its length. Besides the
   credentials, four clients register the login they send next to the secret, which comes from the
   settings: Beget (`login`), reg.ru and nic.ru (`username`), Cloud.ru (`key_id`). A very short value

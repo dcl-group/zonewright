@@ -75,12 +75,13 @@ In every provider's test file, a compile-time check that its client type and its
 implement neither `Display` nor `Serialize`.
 
 Once for the crate: unit tests of the scrubber (every spelling, every decoded dialect, the truncated
-tail, run-time tokens per slot, its `Debug`); the transport's secret tests over every dialect and
-every credential position (bearer, custom header, form body, JSON body, query), which also require
-the message to be kept, with the canaries cut out in place, wherever the echo uses a spelling the
-scrubber knows exactly; a test that a redirect is not followed and that the address it points to
-receives no connection, with and without a client certificate (`src/http/tests.rs`); a source scan
-for `bearer_auth` and `basic_auth` (`tests/transport.rs`).
+tail, an encoding that outruns the decoded part, run-time tokens per slot, its `Debug`); the
+transport's secret tests over every dialect and every credential position (bearer, custom header,
+form body, JSON body, query), which also require the message to be kept, with the canaries cut out
+in place, wherever the echo uses a spelling the scrubber knows exactly; a test that a redirect is
+not followed and that the address it points to receives no connection, with and without a client
+certificate (`src/http/tests.rs`); a source scan for `bearer_auth` and `basic_auth`
+(`tests/transport.rs`).
 
 ### 12.3 Invariant tests
 

@@ -309,5 +309,14 @@ Added later:
     5.6. The operation event is the one record of a call at the level of operations; a call the
     application gave up on may have sent its write, and it left no such record. `canceled` is a
     value of `outcome` outside the error kinds, which a subscriber that maps outcomes has to know.
+78. **An encoded secret that outruns the decoded part of an error text is found by its head.**
+    Decided by the maintainer on 2026-11-24. Section 5.5. The decoded check reads at most 64 KiB,
+    which for any secret longer than about 37 bytes is less than its widest encoding; an encoding
+    that began in the part a `Detail` shows and ended behind those 64 KiB was a stated limit, and
+    its beginning stood in the `Detail`. Where the limit cuts the look-ahead, the end of every
+    decoded layer is now searched for the first bytes of a secret, and the message is withheld on a
+    find; section 5.5 has the argument that no such encoding escapes, and the bound on the work is
+    unchanged. Rejected: a check of whether the cut falls inside an escape, which is not complete,
+    and decoding the whole look-ahead, which is megabytes in each of 84 layers.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

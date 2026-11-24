@@ -138,6 +138,16 @@ All notable changes to this crate are recorded in this file. The format follows
   credential matched the text, and the cleaning step then turned the character into the space the
   credential has. A credential that the cleaned text spells is now found, and the message is
   replaced by the "withheld" text.
+- Error details: a credential whose encoding began in the part of a provider's answer that the
+  `Detail` shows and ended behind the first 64 KiB of the answer was not detected, and the beginning
+  of the encoding stood at the end of the `Detail`. That takes an answer longer than 64 KiB and an
+  encoding the scrubber detects only by decoding: a credential of 21 KiB in lowercase percent-hex,
+  or a shorter one, down to 38 bytes, in escapes nested two or three deep. Where the text goes on
+  behind the decoded part, the end of that part and of each of its decoded layers is now searched
+  for the first bytes of a credential, 35 or more of them, and the message is replaced by the
+  "withheld" text on a find. The limit that the documentation stated for this case is gone. A
+  message is withheld by this rule without quoting a credential only when the first 64 KiB of an
+  answer end in 35 or more bytes with which a registered credential begins.
 - Listings read page by page: a next cursor (page number, offset or token) that repeats any earlier
   cursor of the same listing is `Error::Protocol` as soon as it is seen. Before, only a cursor equal
   to the current one was refused, and a provider answering with a circle of two or more cursors was

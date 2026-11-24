@@ -38,9 +38,25 @@ const LOOKAHEAD_PER_BYTE: usize = ESCAPE_MAX_BYTES.pow(DECODE_ROUNDS);
 /// Longest prefix of a scrubbed text that is decoded and searched again (see [`window`]): 64 KiB.
 const DECODE_WINDOW_MAX: usize = 64 * 1024;
 
-// The part of a text a `Detail` is made from is always decoded whole: it is at most four bytes
-// of text for each byte of the `Detail`.
-const _: () = assert!(4 * DETAIL_MAX_BYTES <= DECODE_WINDOW_MAX);
+/// The most bytes of text a [`Detail`] is made from: four for each of its bytes (see [`bound`]).
+const TAKEN_MAX: usize = 4 * DETAIL_MAX_BYTES;
+
+/// How many bytes at the end of a decoded layer of a prefix of a text can differ from the same
+/// layer of the whole text: each of the [`DECODE_ROUNDS`] rounds adds at most the bytes of an
+/// escape that the end of the prefix cut, one less than [`ESCAPE_MAX_BYTES`]. 33 bytes; the
+/// argument is on [`ends_in_needle_head`].
+const CUT_TAIL_MAX: usize = (ESCAPE_MAX_BYTES - 1) * 3;
+
+const _: () = assert!(DECODE_ROUNDS == 3);
+
+// The part of a text a `Detail` is made from is always decoded whole.
+const _: () = assert!(TAKEN_MAX <= DECODE_WINDOW_MAX);
+
+// Where the limit cuts the look-ahead, the head of a needle that the decoded check takes for a
+// credential whose encoding goes on behind the prefix is never empty: an empty head would be found
+// at the end of every text. The prefix is at most 3 bytes shorter than the limit, for a character
+// boundary.
+const _: () = assert!((DECODE_WINDOW_MAX - 3 - TAKEN_MAX) / LOOKAHEAD_PER_BYTE >= 2);
 
 /// Identifies one source of secrets obtained at run time, such as one token cache or one signer
 /// of assertions. The scrubber keeps the current and the previous secret of every slot, so that
@@ -100,9 +116,15 @@ impl SecretSlot {
 ///    of at most 64 KiB, each searched for every needle. A secret found anywhere in the prefix
 ///    withholds the `Detail`, also when the `Detail` would not have shown it.
 ///
-///    The limit of the look-ahead: a secret whose encoding begins in the part the `Detail`
-///    shows and ends behind the first 64 KiB of the text is not found, and the head of that
-///    encoding stays at the end of the `Detail`.
+///    Where the 64 KiB end the look-ahead before its full length and the text goes on, the
+///    encoding of a secret can begin in the part the `Detail` shows and end behind the prefix.
+///    It is found by its head. The prefix and each of its decoded layers are then also searched
+///    at their end for the beginning of a needle: the `Detail` is withheld when one of them
+///    ends with the first bytes of a needle, at least 35 of them, followed by at most 33 other
+///    bytes. Every encoding that begins in the part shown and is not decoded to its end leaves
+///    such a head ([`ends_in_needle_head`] has the argument), so no part of it reaches a
+///    `Detail`. A text is withheld by this rule without quoting a secret only when the first
+///    64 KiB of it, decoded, end in 35 or more bytes with which a registered secret begins.
 ///
 /// [`Scrubber::code`] applies a further check of its own, described there.
 ///
@@ -199,10 +221,11 @@ impl Scrubber {
     /// Order: replace encoded needles; replace unsafe characters by spaces and truncate to 512
     /// bytes on a character boundary; if a needle is found in a decoded layer of the part of the
     /// text this used, or of the look-ahead behind it (see [`window`]), return [`WITHHELD`]
-    /// instead. The same when the cleaned text holds a needle that the text did not: an unsafe
-    /// character stood where the secret has a space. When the text was cut, a trailing fragment that is a prefix of any registered
-    /// spelling is removed as well, so that the head of a secret cut by the limit is not
-    /// exposed.
+    /// instead, and the same if the look-ahead was cut and ends in the head of a needle. The
+    /// same when the cleaned text holds a needle that the text did not: an unsafe character
+    /// stood where the secret has a space. When the text was cut, a trailing fragment that is a
+    /// prefix of any registered spelling is removed as well, so that the head of a secret cut by
+    /// the limit is not exposed.
     pub(crate) fn detail(&self, text: &str) -> Detail {
         self.with_needles(|needles| {
             let scrubbed = redact(text, needles);
@@ -210,7 +233,7 @@ impl Scrubber {
             // bounding step is what counts them: there is no second count that could differ.
             let (mut out, taken) = bound(&scrubbed);
             let longest = needles.iter().map(|n| n.len()).max().unwrap_or(0);
-            if hidden_in_decoded(window(&scrubbed, taken, longest), needles) {
+            if hidden_in_decoded(&window(&scrubbed, taken, longest), needles) {
                 return Detail::constant(WITHHELD);
             }
             // Cleaning can spell a needle that was not in the text: a secret with a space in
@@ -288,25 +311,45 @@ impl Scrubber {
     }
 }
 
+/// The part of a scrubbed text that the decoded check reads (see [`window`]).
+struct Window<'a> {
+    /// The prefix of the text that is decoded.
+    text: &'a str,
+    /// Set when [`DECODE_WINDOW_MAX`], and not the end of the text, ended the look-ahead before
+    /// its full length: the shortest head of a needle that stands for a credential whose
+    /// encoding goes on behind the prefix (see [`ends_in_needle_head`]).
+    cut_head: Option<usize>,
+}
+
 /// The prefix of `text` that is decoded, on a character boundary.
 ///
 /// It holds the `taken` leading bytes the [`Detail`] is made from (see [`bound`]), so that
 /// everything the `Detail` shows has been decoded, and behind them [`LOOKAHEAD_PER_BYTE`] bytes
 /// per byte of the longest needle, so that an encoding of a needle that begins in the part taken
 /// is inside the prefix up to its end. The whole is at most [`DECODE_WINDOW_MAX`], which cuts
-/// the look-ahead only: the part taken is always shorter.
-fn window(text: &str, taken: usize, longest_needle: usize) -> &str {
-    let want = taken
-        .saturating_add(longest_needle.saturating_mul(LOOKAHEAD_PER_BYTE))
-        .min(DECODE_WINDOW_MAX);
+/// the look-ahead only: the part taken is always shorter. Where it does cut the look-ahead of a
+/// text that goes on, the result says so with the length of the head to search for.
+fn window(text: &str, taken: usize, longest_needle: usize) -> Window<'_> {
+    let reach = taken.saturating_add(longest_needle.saturating_mul(LOOKAHEAD_PER_BYTE));
+    let want = reach.min(DECODE_WINDOW_MAX);
     if text.len() <= want {
-        return text;
+        return Window {
+            text,
+            cut_head: None,
+        };
     }
     let mut end = want;
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    text.get(..end).unwrap_or("")
+    // With the whole look-ahead inside the prefix, an encoding that begins in the part taken
+    // ends on a character boundary at or before `want`, so at or before `end`.
+    let cut_head =
+        (want < reach).then(|| (end.saturating_sub(taken) / LOOKAHEAD_PER_BYTE).saturating_sub(1));
+    Window {
+        text: text.get(..end).unwrap_or(""),
+        cut_head,
+    }
 }
 
 /// The decoders of the decoded check.
@@ -317,14 +360,29 @@ const DECODERS: &[fn(&str) -> Option<String>] = &[
     json_unescape,
 ];
 
-/// True when some needle occurs in a layer obtained from `text` by up to [`DECODE_ROUNDS`]
-/// rounds of the [`DECODERS`] in every combination.
-fn hidden_in_decoded(text: &str, needles: &[&str]) -> bool {
+/// True when some needle occurs in a layer obtained from the window's text by up to
+/// [`DECODE_ROUNDS`] rounds of the [`DECODERS`] in every combination, or when the window's
+/// look-ahead was cut and its text or one of those layers ends in the head of a needle (see
+/// [`ends_in_needle_head`]).
+///
+/// Every text that up to [`DECODE_ROUNDS`] decoders make of the window's text, one after the
+/// other, is among the layers searched or is the window's text itself: a decoder that changes
+/// nothing adds no layer, and a layer that was met before was searched and decoded further when
+/// it was met, in an earlier round or the same one.
+fn hidden_in_decoded(window: &Window<'_>, needles: &[&str]) -> bool {
     if needles.is_empty() {
         return false;
     }
+    let cut = |layer: &str| {
+        window
+            .cut_head
+            .is_some_and(|min| ends_in_needle_head(layer, needles, min))
+    };
+    if cut(window.text) {
+        return true;
+    }
     let mut seen: Vec<String> = Vec::new();
-    let mut frontier: Vec<String> = vec![text.to_owned()];
+    let mut frontier: Vec<String> = vec![window.text.to_owned()];
     for _ in 0..DECODE_ROUNDS {
         let mut next = Vec::new();
         for layer in &frontier {
@@ -335,7 +393,7 @@ fn hidden_in_decoded(text: &str, needles: &[&str]) -> bool {
                 if seen.contains(&decoded) {
                     continue;
                 }
-                if needles.iter().any(|n| !n.is_empty() && decoded.contains(n)) {
+                if needles.iter().any(|n| !n.is_empty() && decoded.contains(n)) || cut(&decoded) {
                     return true;
                 }
                 seen.push(decoded.clone());
@@ -348,6 +406,91 @@ fn hidden_in_decoded(text: &str, needles: &[&str]) -> bool {
         frontier = next;
     }
     false
+}
+
+/// True when `layer`, with at most [`CUT_TAIL_MAX`] bytes left out at its end, ends with the
+/// first `min` or more bytes of a needle. `layer` is the prefix of a text whose look-ahead
+/// [`DECODE_WINDOW_MAX`] cut (see [`window`]), or a decoded layer of that prefix.
+///
+/// This finds every needle whose encoding begins in the part of the text a [`Detail`] shows and
+/// ends behind the prefix. The argument, with `len` for the length of the prefix and `taken` for
+/// the length of the part shown:
+///
+/// - Each of the [`DECODERS`] reads its input from left to right in steps. A step begins at a
+///   character, is decided by at most [`ESCAPE_MAX_BYTES`] bytes from there, consumes no more
+///   than those, and writes one character that is not longer than what it consumed: a
+///   character kept as it is, the character an escape or a run of percent escapes stands for,
+///   which is shorter than they are, or U+FFFD, three bytes, for at least three bytes of
+///   escapes that stand for no character.
+/// - So a decoder treats a prefix of a text as it treats the whole text, except in the steps
+///   that begin in the last 11 bytes of the prefix: what it makes of the prefix is a beginning
+///   of what it makes of the whole text, followed by at most 11 bytes of its own. Round after
+///   round, a layer of the prefix is a beginning of the same layer of the whole text followed
+///   by at most 11, 22 and 33 bytes, and that beginning is made from all of the prefix except
+///   at most 11, then 11 + 11 x 12, then 11 + 11 x 12 + 11 x 144 = 1727 bytes at its end.
+/// - A step writes at least one byte for at most 12 it consumes, so three rounds make at least
+///   one byte of every 1728 bytes of text that follow one another.
+/// - Take a needle that stands in a layer of the whole text, made from text that begins before
+///   `taken` and ends behind `len`. If the same layer of the prefix holds it whole, it is found
+///   there. Otherwise the beginning that the two layers share ends inside the needle, and holds
+///   what the text from the beginning of the encoding up to `len - 1727` makes: more than
+///   `(len - taken) / 1728 - 1` bytes, all of them the needle's first. The layer of the prefix
+///   therefore ends with at least `min` leading bytes of the needle and at most 33 bytes behind
+///   them, where `min` is `(len - taken) / 1728 - 1` rounded down, which is 35 or more.
+/// - A needle of `min` bytes or fewer needs no such search: its encoding is at most 1728 bytes
+///   for each of them and ends inside the prefix.
+///
+/// The search costs one pass over the end of the layer for each needle (Knuth-Morris-Pratt),
+/// whatever the needle and the layer hold.
+fn ends_in_needle_head(layer: &str, needles: &[&str], min: usize) -> bool {
+    let layer = layer.as_bytes();
+    needles.iter().any(|needle| {
+        let needle = needle.as_bytes();
+        if needle.len() <= min {
+            return false;
+        }
+        // A head shorter than the needle that ends in the last `CUT_TAIL_MAX` bytes begins in
+        // this part of the layer.
+        let region_len = (needle.len() - 1).saturating_add(CUT_TAIL_MAX);
+        let region = layer
+            .get(layer.len().saturating_sub(region_len)..)
+            .unwrap_or(layer);
+        let borders = borders(needle);
+        // The length of the longest end of what was read that is a beginning of the needle.
+        let mut matched = 0;
+        for (at, &byte) in region.iter().enumerate() {
+            while matched > 0 && needle.get(matched) != Some(&byte) {
+                matched = borders.get(matched - 1).copied().unwrap_or(0);
+            }
+            if needle.get(matched) == Some(&byte) {
+                matched += 1;
+            }
+            if matched >= min && at + 1 + CUT_TAIL_MAX >= region.len() {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// For every beginning of `needle`, the length of its longest proper end that is also a
+/// beginning of the needle (the failure function of Knuth, Morris and Pratt). It is derived from
+/// a secret, so it is wiped like one.
+fn borders(needle: &[u8]) -> Zeroizing<Vec<usize>> {
+    let mut table = Zeroizing::new(vec![0_usize; needle.len()]);
+    let mut matched = 0;
+    for (at, byte) in needle.iter().enumerate().skip(1) {
+        while matched > 0 && needle.get(matched) != Some(byte) {
+            matched = table.get(matched - 1).copied().unwrap_or(0);
+        }
+        if needle.get(matched) == Some(byte) {
+            matched += 1;
+        }
+        if let Some(entry) = table.get_mut(at) {
+            *entry = matched;
+        }
+    }
+    table
 }
 
 /// The value of an ASCII hexadecimal digit, either case.
@@ -1245,6 +1388,227 @@ mod tests {
         let fill = DETAIL_MAX_BYTES - head.len() - 10;
         let text = format!("{}{head}{last} tail", "y".repeat(fill));
         assert_eq!(scrubber.detail(&text).as_str(), WITHHELD);
+    }
+
+    /// `len` ASCII letters and digits in no regular order.
+    fn long_secret(len: usize) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPRSTUVWXYZabcdefghijklmnoprstuvwxyz0123456789";
+        let mut state: u32 = 0x2545_f491;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                char::from(ALPHABET[(state >> 16) as usize % ALPHABET.len()])
+            })
+            .collect()
+    }
+
+    /// Every character of `s` as a JSON `\u` escape with uppercase digits, six bytes.
+    fn json_upper(s: &str) -> String {
+        s.chars()
+            .map(|c| format!("\\u{:04X}", u32::from(c)))
+            .collect()
+    }
+
+    /// A credential whose encoding begins in the part of the text the detail shows and ends
+    /// behind the 64 KiB that are decoded is found by its head, wherever the end of the decoded
+    /// part falls inside the nested escapes.
+    #[test]
+    fn an_encoding_that_ends_behind_the_decoded_prefix_withholds_the_detail() {
+        // The look-ahead for this secret is 80 times 1728 bytes, more than the limit.
+        let secret = long_secret(80);
+        let scrubber = Scrubber::new([secret.as_str()]);
+        let (head, rest) = secret.split_at(20);
+        // The head as it is, shown whole in the detail; behind it references nested twice
+        // (144 bytes for a byte) and three times (1728). The two loops move the end of the
+        // decoded part through the widest encoding of a byte: over each of the 144 places in a
+        // reference nested twice, and in every such reference over each of the 12 places in
+        // the outermost one.
+        for doubled in 0..12 {
+            let (middle, tail) = rest.split_at(doubled);
+            let encoding = format!(
+                "{head}{}{}",
+                wide_reference(&wide_reference(middle)),
+                wide_reference(&wide_reference(&wide_reference(tail)))
+            );
+            assert!(encoding.len() > DECODE_WINDOW_MAX + LOOKAHEAD_PER_BYTE);
+            let step = if doubled == 0 { 1 } else { 7 };
+            for fill in (0..144).step_by(step) {
+                let text = format!("{}{encoding} end", "y".repeat(fill));
+                let detail = scrubber.detail(&text);
+                assert_eq!(detail.as_str(), WITHHELD, "{doubled} doubled, fill {fill}");
+            }
+        }
+
+        // Three different decoders: JSON escapes inside references inside percent escapes, 216
+        // bytes for a byte.
+        let secret = long_secret(400);
+        let scrubber = Scrubber::new([secret.as_str()]);
+        let (head, tail) = secret.split_at(30);
+        let encoding = format!(
+            "{head}{}",
+            percent_lower(&wide_reference(&json_upper(tail)))
+        );
+        assert!(encoding.len() > DECODE_WINDOW_MAX + 216);
+        for fill in (0..216).step_by(5) {
+            let text = format!("{}{encoding} end", "y".repeat(fill));
+            assert_eq!(scrubber.detail(&text).as_str(), WITHHELD, "fill {fill}");
+        }
+    }
+
+    /// The same for a long credential in one layer of encoding, where the end of the decoded
+    /// part falls between the bytes of a character or inside a percent escape.
+    #[test]
+    fn a_long_secret_encoded_behind_the_decoded_prefix_withholds_the_detail() {
+        let secret = "ключ-значение/".repeat(1_000);
+        let scrubber = Scrubber::new([secret.as_str()]);
+        let encoded = percent_lower(&secret);
+        assert!(encoded.len() > DECODE_WINDOW_MAX);
+        for fill in 0..12 {
+            let text = format!("{}{encoded}", "y".repeat(fill));
+            assert_eq!(scrubber.detail(&text).as_str(), WITHHELD, "fill {fill}");
+        }
+
+        // A credential quoted as it is but for one character behind its first hundred: no
+        // spelling matches, and the detail would show its beginning.
+        let (first, second) = (long_secret(100), long_secret(69_000));
+        let secret = format!("{first}/{second}");
+        let scrubber = Scrubber::new([secret.as_str()]);
+        let text = format!("{first}%2f{second}");
+        assert_eq!(scrubber.detail(&text).as_str(), WITHHELD);
+        // The one character stands behind the decoded part: the text itself, not a layer of
+        // it, ends in the head of the credential.
+        let secret = format!("{second}/{first}");
+        let scrubber = Scrubber::new([secret.as_str()]);
+        let text = format!("error: {second}%2f{first}");
+        assert_eq!(scrubber.detail(&text).as_str(), WITHHELD);
+    }
+
+    /// A long text without a credential is kept although the look-ahead for the registered
+    /// secret is cut; only a text whose decoded part ends in a long head of the secret is not.
+    #[test]
+    fn a_long_harmless_text_is_kept_when_the_look_ahead_is_cut() {
+        let secret = format!("Q{}", long_secret(199));
+        let scrubber = Scrubber::new([secret.as_str()]);
+        // Escapes of every decoder, single and nested, so that the layers differ from the text.
+        let line = "error &amp;amp; reason: a%2fb%252fc &#39;d&#39; \\u0041\\\\u0042 e+f; ";
+        let body = line.repeat(5 * DECODE_WINDOW_MAX / line.len());
+        assert!(!body.contains('Q'));
+        assert_eq!(scrubber.detail(&body), Detail::new(&body));
+
+        // The first bytes of the secret at the end of the decoded part, as they are and in
+        // lowercase percent-hex: 20 of them are not taken for a credential that goes on.
+        let end = DECODE_WINDOW_MAX;
+        let short = &secret[..20];
+        for head in [short.to_owned(), percent_lower(short)] {
+            for back in [0, 1, 20, CUT_TAIL_MAX] {
+                let at = end - head.len() - back;
+                let text = format!("{}{head}{}", &body[..at], &body[at..]);
+                assert_eq!(scrubber.detail(&text), Detail::new(&body), "{head} {back}");
+            }
+        }
+        // 40 of them are: the credential may go on behind the decoded part in any encoding.
+        let long = &secret[..40];
+        for head in [long.to_owned(), percent_lower(long)] {
+            for back in [0, 1, 20, CUT_TAIL_MAX] {
+                let at = end - head.len() - back;
+                let text = format!("{}{head}{}", &body[..at], "z".repeat(DECODE_WINDOW_MAX));
+                assert_eq!(scrubber.detail(&text).as_str(), WITHHELD, "{head} {back}");
+            }
+            // Further from the end than a cut escape can account for, the head is harmless.
+            let at = end - head.len() - 2 * LOOKAHEAD_PER_BYTE;
+            let text = format!("{}{head}{}", &body[..at], "z".repeat(DECODE_WINDOW_MAX));
+            assert_eq!(scrubber.detail(&text), Detail::new(&body), "{head}");
+        }
+        // A secret short enough for its whole look-ahead is not searched for by its head.
+        let short_secret = &secret[..30];
+        let scrubber = Scrubber::new([short_secret]);
+        let at = end - short_secret.len() + 1;
+        let text = format!("{}{}", &body[..at], &short_secret[..29]);
+        assert_eq!(scrubber.detail(&text), Detail::new(&body));
+    }
+
+    /// What the search for a head rests on: a decoder makes of a prefix of a text what it makes
+    /// of the whole text, but for at most eleven bytes at the end in each round.
+    #[test]
+    fn a_layer_of_a_prefix_differs_from_the_layer_of_the_text_only_at_its_end() {
+        assert_eq!(
+            CUT_TAIL_MAX,
+            DECODE_ROUNDS as usize * (ESCAPE_MAX_BYTES - 1)
+        );
+        let pieces = [
+            "%",
+            "%4",
+            "%41",
+            "%d0",
+            "%ba",
+            "%f0%9f%98%80",
+            "%e2%82",
+            "%ff",
+            "%25",
+            "%26",
+            "%5c",
+            "&",
+            "&amp;",
+            "&#x41;",
+            "&#x00000061;",
+            "&#128512;",
+            "&#",
+            "#x26;",
+            "&#37;",
+            "&#92;",
+            ";",
+            "\\",
+            "\\\\",
+            "\\n",
+            "\\u0041",
+            "\\ud83d",
+            "\\ude00",
+            "\\u00",
+            "\\u0025",
+            "\\u0026",
+            "+",
+            "a",
+            "u",
+            "41",
+            "к",
+            "\u{1F600}",
+        ];
+        let total =
+            |decode: fn(&str) -> Option<String>, s: &str| decode(s).unwrap_or_else(|| s.to_owned());
+        let common =
+            |a: &str, b: &str| a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+        let mut state: u32 = 7;
+        for _ in 0..24 {
+            let text: String = (0..24)
+                .map(|_| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    pieces[(state >> 16) as usize % pieces.len()]
+                })
+                .collect();
+            for &first in DECODERS {
+                for &second in DECODERS {
+                    for &third in DECODERS {
+                        let layers = |s: &str| {
+                            let one = total(first, s);
+                            let two = total(second, &one);
+                            let three = total(third, &two);
+                            [one, two, three]
+                        };
+                        let whole = layers(&text);
+                        for cut in (0..text.len()).filter(|&cut| text.is_char_boundary(cut)) {
+                            let part = layers(&text[..cut]);
+                            for (round, (part, whole)) in part.iter().zip(&whole).enumerate() {
+                                let tail = part.len() - common(part, whole);
+                                assert!(
+                                    tail <= (round + 1) * (ESCAPE_MAX_BYTES - 1),
+                                    "{tail} bytes in round {round}: {text:?} cut at {cut}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The look-ahead of the decoded check rests on no decoder making one byte from more than
