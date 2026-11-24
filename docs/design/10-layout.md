@@ -154,6 +154,6 @@ Ownership, so that every provider can be written in parallel without touching th
   is the call of `stored::parse` and of its `new`), and the zone-ID cache drops an entry with
   `ZoneCache::forget`. What a provider's API decides stays in the provider's directory, also where
   the code of two clients looks alike: the error-message extractor, zone lookup and `check`, and the
-  handling of each answer (decision 71 of section 13.3).
+  handling of each answer (decisions 71 and 97 of section 13.3).
 - Provider state that must outlive a client (nic.ru, acme-dns; section 11.3) is a type defined in
   the provider's directory and held by `Context` in a field behind the provider's feature.

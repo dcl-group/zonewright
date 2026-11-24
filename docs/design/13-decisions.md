@@ -514,5 +514,25 @@ Added later:
     private features for the dependency groups, as in the crate, which a feature table of this size
     does not need; naming the mock features `zonewright` needs per test target, which is a second
     list to keep in step with the gates of the test files.
+97. **A provider's client stays self-contained: no broad extraction of shared helpers from the
+    clients.** Decided by the maintainer on 2026-11-24. Sections 5.7 and 10. The clients repeat one
+    another in places: the bounds of the TTL setting, the form of a name relative to its zone, the
+    reading of a list page and of an error body, the steps after a refused create. Drawing such code
+    out of the twenty-four provider directories into common helpers was considered and declined. A
+    client is written against the sources of one provider and is checked against them alone (hard
+    rule 3); code shared by clients whose APIs only look alike ties them together, so that following
+    one provider's observed behavior means changing a helper the others depend on. It also goes
+    against the layout, in which a provider developer needs no shared file and the conformance scans
+    read a provider's own directory (section 10). Shared is what is the same by construction, not by
+    resemblance, and that is the state of the code today: the transport with the helpers of section
+    5.7 (the token cache, the Keystone exchange, request spacing, the poller, the page loop, the
+    zone-ID cache), the value and record layers (`values.rs`, `rrsets.rs`), the record model with
+    its TXT dialects, the scrubber, and since decision 71 the parser of stored configuration
+    (`providers/stored.rs`) and `ZoneCache::forget`; `providers/gcore_shared` serves Gcore and
+    EdgeCenter because their API is one. A further shared helper is settled one at a time, before
+    the provider work that needs it goes on (section 10), never by a sweep over the clients.
+    Rejected: extracting the TTL validation, the relative-name helpers and the handling of answers
+    from every client, which changes every provider directory at once, risks regressions in clients
+    that no live run covers, and changes no behavior.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).
