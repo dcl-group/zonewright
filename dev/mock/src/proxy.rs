@@ -15,6 +15,8 @@
 //! it. A forwarded request goes to the target with `Proxy-Authorization`, `Proxy-Connection` and
 //! `Connection` removed and `connection: close` added; the answer is relayed and the client
 //! connection closed after it.
+//!
+//! Dropping the [`ProxyServer`] closes its open connections, tunnels included.
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -26,6 +28,7 @@ use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 
 /// Largest request head the proxy reads.
 const MAX_HEAD: usize = 64 * 1024;
@@ -79,8 +82,11 @@ struct State {
     connections: AtomicUsize,
 }
 
-/// A running proxy on `127.0.0.1` with an ephemeral port. It stops accepting connections when
-/// dropped.
+/// A running proxy on `127.0.0.1` with an ephemeral port.
+///
+/// Dropping it stops the proxy: the listener is closed, and so is every open connection with
+/// both sides of its tunnel or forwarded request, also one held by [`Behavior::Stall`]. Nothing
+/// of the proxy keeps running until a client closes its side.
 pub struct ProxyServer {
     addr: SocketAddr,
     state: Arc<State>,
@@ -116,10 +122,15 @@ impl ProxyServer {
         let (tx, mut rx) = oneshot::channel::<()>();
         let accepting = state.clone();
         tokio::spawn(async move {
+            // The open connections. A `JoinSet` aborts its tasks when it is dropped, which is
+            // when this task ends, so no connection outlives the proxy.
+            let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
                     _ = &mut rx => return,
                     accepted = listener.accept() => {
+                        // Forget the connections that have ended.
+                        while connections.try_join_next().is_some() {}
                         let Ok((stream, _)) = accepted else {
                             // Loopback accept errors are transient (a reset before accept, a
                             // full descriptor table); wait briefly instead of spinning.
@@ -127,7 +138,7 @@ impl ProxyServer {
                             continue;
                         };
                         accepting.connections.fetch_add(1, Ordering::SeqCst);
-                        tokio::spawn(serve(stream, accepting.clone()));
+                        connections.spawn(serve(stream, accepting.clone()));
                     }
                 }
             }
@@ -326,20 +337,19 @@ async fn tunnel(mut stream: TcpStream, request: &ProxyRequest, rest: Vec<u8>, st
     }
     let (mut client_read, mut client_write) = stream.into_split();
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
-    let recorder = state.clone();
-    let up = tokio::spawn(async move {
-        let record = |bytes: &[u8]| {
-            let mut kept = recorder.tunneled.lock().expect("proxy state");
-            let room = MAX_TUNNELED.saturating_sub(kept.len());
-            kept.extend_from_slice(&bytes[..bytes.len().min(room)]);
-        };
+    let record = |bytes: &[u8]| {
+        let mut kept = state.tunneled.lock().expect("proxy state");
+        let room = MAX_TUNNELED.saturating_sub(kept.len());
+        kept.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    };
+    let up = async {
         if !rest.is_empty() {
             record(&rest);
             if upstream_write.write_all(&rest).await.is_err() {
                 return;
             }
         }
-        let mut buf = [0u8; 16 * 1024];
+        let mut buf = vec![0u8; 16 * 1024];
         loop {
             match client_read.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
@@ -352,10 +362,13 @@ async fn tunnel(mut stream: TcpStream, request: &ProxyRequest, rest: Vec<u8>, st
             }
         }
         let _ = upstream_write.shutdown().await;
-    });
-    let _ = tokio::io::copy(&mut upstream_read, &mut client_write).await;
-    let _ = client_write.shutdown().await;
-    let _ = up.await;
+    };
+    let down = async {
+        let _ = tokio::io::copy(&mut upstream_read, &mut client_write).await;
+        let _ = client_write.shutdown().await;
+    };
+    // Both directions in this task, so that they end together when the proxy is dropped.
+    tokio::join!(up, down);
 }
 
 async fn forward(mut stream: TcpStream, request: &ProxyRequest, mut body: Vec<u8>) {

@@ -35,6 +35,11 @@
 //! with a fixed port, so that an application or an ACME server in another container can reach
 //! it. A bind to an address other than loopback is meant for an isolated test network.
 //!
+//! Every server stops when its handle is dropped. [`dns::DnsMock`], [`rfc2136::Rfc2136Mock`],
+//! [`proxy::ProxyServer`] and [`socks::SocksServer`] then close their open connections at once,
+//! whatever state they are in, and answer nothing more; a [`MockServer`], and with it every HTTP
+//! provider mock, stops accepting and closes each connection once its current request is done.
+//!
 //! # Testing an ACME application
 //!
 //! Start a provider mock and a [`dns::DnsMock`], link them, point the application's provider

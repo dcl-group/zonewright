@@ -187,6 +187,10 @@ Further servers, for tests that are not about one provider:
 - `MockServer` — the HTTP server the provider mocks are built on, with the request log and the fault
   queue, for writing a mock of your own.
 
+Every server stops when its handle is dropped. The DNS mock, the RFC 2136 mock and the two proxies
+close their open connections at once, also a tunnel in use or a connection held by a fault; an HTTP
+mock closes a connection once its current request is done.
+
 ## License
 
 Licensed under either of [MIT](./LICENSE-MIT) or [Apache-2.0](./LICENSE-APACHE) at your option.

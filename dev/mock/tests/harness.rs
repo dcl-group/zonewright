@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use zonewright_mock::echo::{self, Echo, EchoServer, Spelling};
 use zonewright_mock::proxy::{Behavior, ProxyServer};
+use zonewright_mock::socks::SocksServer;
 use zonewright_mock::{Fault, MockServer};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1073,4 +1074,118 @@ async fn proxy_stalls_closes_and_connects_to_loopback_only() {
     let stalled = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut byte)).await;
     assert!(stalled.is_err(), "the proxy answered: {stalled:?}");
     assert_eq!(proxy.log().len(), 7);
+}
+
+/// What `read` returns once the peer has closed the connection: the end of the stream, or a
+/// reset.
+async fn closed(stream: &mut TcpStream) -> bool {
+    let mut byte = [0u8; 1];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+/// Dropping the proxy ends everything it started, whatever its clients do: an open tunnel is
+/// closed on both sides, so is a connection the proxy holds without answering and one that has
+/// sent nothing, and the port accepts no more.
+#[tokio::test]
+async fn dropping_the_proxy_closes_its_connections() {
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = target.local_addr().unwrap().to_string();
+    let proxy = ProxyServer::start().await;
+    let addr = proxy.addr();
+
+    let mut tunnel = TcpStream::connect(addr).await.unwrap();
+    tunnel
+        .write_all(format!("CONNECT {authority} HTTP/1.1\r\nhost: {authority}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_head(&mut tunnel).await.status, Some(200));
+    let (mut upstream, _) = tokio::time::timeout(TIMEOUT, target.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // The tunnel carries bytes both ways.
+    tunnel.write_all(b"ping").await.unwrap();
+    let mut four = [0u8; 4];
+    upstream.read_exact(&mut four).await.unwrap();
+    assert_eq!(&four, b"ping");
+    upstream.write_all(b"pong").await.unwrap();
+    tunnel.read_exact(&mut four).await.unwrap();
+    assert_eq!(&four, b"pong");
+
+    let mut silent = TcpStream::connect(addr).await.unwrap();
+    proxy.set_behavior(Behavior::Stall);
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(b"CONNECT 127.0.0.1:9 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while proxy.connections() < 3 || proxy.log().len() < 2 {
+        assert!(Instant::now() < deadline, "the proxy saw {:?}", proxy.log());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    drop(proxy);
+    assert!(closed(&mut tunnel).await, "the tunnel stayed open");
+    assert!(closed(&mut upstream).await, "the target's side stayed open");
+    assert!(
+        closed(&mut silent).await,
+        "the silent connection stayed open"
+    );
+    assert!(
+        closed(&mut stalled).await,
+        "the stalled connection stayed open"
+    );
+    assert!(TcpStream::connect(addr).await.is_err());
+}
+
+/// The same for the SOCKS5 proxy: a relayed connection is closed on both sides, so is one in
+/// the middle of its handshake, and the port accepts no more.
+#[tokio::test]
+async fn dropping_the_socks_proxy_closes_its_connections() {
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = target.local_addr().unwrap().port();
+    let proxy = SocksServer::start().await;
+    let addr = proxy.addr();
+
+    // RFC 1928: version 5, one method, "no authentication"; then CONNECT to an IPv4 address.
+    let mut relayed = TcpStream::connect(addr).await.unwrap();
+    relayed.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut method = [0u8; 2];
+    relayed.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [0x05, 0x00]);
+    let mut connect = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+    connect.extend_from_slice(&port.to_be_bytes());
+    relayed.write_all(&connect).await.unwrap();
+    let mut reply = [0u8; 10];
+    relayed.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[..2], [0x05, 0x00]);
+    let (mut upstream, _) = tokio::time::timeout(TIMEOUT, target.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    relayed.write_all(b"ping").await.unwrap();
+    let mut four = [0u8; 4];
+    upstream.read_exact(&mut four).await.unwrap();
+    assert_eq!(&four, b"ping");
+    upstream.write_all(b"pong").await.unwrap();
+    relayed.read_exact(&mut four).await.unwrap();
+    assert_eq!(&four, b"pong");
+
+    // A handshake that stops after the method negotiation.
+    let mut waiting = TcpStream::connect(addr).await.unwrap();
+    waiting.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    waiting.read_exact(&mut method).await.unwrap();
+
+    drop(proxy);
+    assert!(
+        closed(&mut relayed).await,
+        "the relayed connection stayed open"
+    );
+    assert!(closed(&mut upstream).await, "the target's side stayed open");
+    assert!(closed(&mut waiting).await, "the handshake stayed open");
+    assert!(TcpStream::connect(addr).await.is_err());
 }

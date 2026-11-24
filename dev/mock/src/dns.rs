@@ -2,7 +2,7 @@
 //!
 //! One [`DnsMock`] listens on `127.0.0.1` with an ephemeral port ([`DnsMock::start`]) or on an
 //! address the test gives ([`DnsMock::start_on`]), the same port for UDP and TCP, and stops when
-//! dropped. It plays one of two roles:
+//! dropped, closing its open connections. It plays one of two roles:
 //!
 //! - [`Role::Authoritative`]: answers with the AA flag for the zones it serves
 //!   ([`DnsMock::serve_zone`]), refuses names outside them, answers a referral (no AA, NS in the
@@ -74,7 +74,7 @@ use std::time::Duration;
 use hickory_proto::op::{Message, MessageType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 /// Type code of A.
 pub const TYPE_A: u16 = 1;
@@ -454,7 +454,12 @@ struct State {
     lame: Vec<String>,
 }
 
-/// The handle of one running server. Dropping it stops the server.
+/// The handle of one running server.
+///
+/// Dropping it stops the server: both sockets are closed, every open TCP connection is closed,
+/// also one in the middle of a query or held by [`Action::Stall`], and an answer that is still
+/// waiting out a delay is not sent. Nothing of the server keeps running until a client closes its
+/// side.
 #[derive(Debug)]
 pub struct DnsMock {
     addr: SocketAddr,
@@ -1449,8 +1454,16 @@ fn raw_labels(wire: &[u8]) -> Vec<Vec<u8>> {
     labels
 }
 
+/// Removes the tasks that have ended from `tasks`, so that the set holds only what still runs.
+fn reap(tasks: &mut JoinSet<()>) {
+    while tasks.try_join_next().is_some() {}
+}
+
 async fn serve_udp(socket: Arc<UdpSocket>, state: Arc<Mutex<State>>) {
     let mut buffer = vec![0u8; 65_535];
+    // The answers in progress. A `JoinSet` aborts its tasks when it is dropped, and this future
+    // is dropped when the mock is, so no answer outlives the mock.
+    let mut answering = JoinSet::new();
     loop {
         let Ok((len, source)) = socket.recv_from(&mut buffer).await else {
             // A receive error says nothing about the next datagram, so the loop goes on; it
@@ -1461,7 +1474,8 @@ async fn serve_udp(socket: Arc<UdpSocket>, state: Arc<Mutex<State>>) {
         let octets = buffer.get(..len).unwrap_or_default().to_vec();
         let socket = socket.clone();
         let state = state.clone();
-        tokio::spawn(async move {
+        reap(&mut answering);
+        answering.spawn(async move {
             let plan = plan(&state, &octets, Proto::Udp, source);
             if let Some(delay) = plan.delay {
                 tokio::time::sleep(delay).await;
@@ -1480,6 +1494,8 @@ async fn serve_udp(socket: Arc<UdpSocket>, state: Arc<Mutex<State>>) {
 }
 
 async fn serve_tcp(listener: TcpListener, state: Arc<Mutex<State>>) {
+    // The open connections; they end with the mock, as the answers of `serve_udp` do.
+    let mut connections = JoinSet::new();
     loop {
         let Ok((stream, source)) = listener.accept().await else {
             // Loopback accept errors are transient (a reset before accept, a full descriptor
@@ -1487,7 +1503,8 @@ async fn serve_tcp(listener: TcpListener, state: Arc<Mutex<State>>) {
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         };
-        tokio::spawn(serve_connection(stream, source, state.clone()));
+        reap(&mut connections);
+        connections.spawn(serve_connection(stream, source, state.clone()));
     }
 }
 
@@ -1633,6 +1650,74 @@ mod tests {
         let answer = tcp(mock.addr(), &octets).await;
         assert!(!answer.metadata.truncation);
         assert_eq!(answer.answers.len(), 3);
+    }
+
+    /// What `read` returns once the peer has closed the connection: the end of the stream, or
+    /// a reset.
+    async fn closed(stream: &mut TcpStream) -> bool {
+        let mut octet = [0u8; 1];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut octet)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    /// Dropping the mock ends everything it started, whatever its clients do: an idle TCP
+    /// connection and one a fault holds without answering are closed, an answer that waits out
+    /// a delay is not sent, and the port answers no more.
+    #[tokio::test]
+    async fn dropping_the_mock_closes_its_connections() {
+        let mock = DnsMock::start(Role::Authoritative).await;
+        mock.serve_zone("example.test");
+        mock.add("www.example.test", TYPE_A, 60, Data::a([192, 0, 2, 1]));
+        mock.add("slow.example.test", TYPE_A, 60, Data::a([192, 0, 2, 2]));
+        let server = mock.addr();
+        let (octets, _) = query("www.example.test.", RecordType::A, true);
+        let mut framed = u16::try_from(octets.len()).unwrap().to_be_bytes().to_vec();
+        framed.extend_from_slice(&octets);
+
+        // A connection that had its answer and stays open.
+        let mut idle = TcpStream::connect(server).await.unwrap();
+        idle.write_all(&framed).await.unwrap();
+        let mut prefix = [0u8; 2];
+        idle.read_exact(&mut prefix).await.unwrap();
+        let mut answer = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
+        idle.read_exact(&mut answer).await.unwrap();
+        // A connection the mock holds without answering.
+        mock.push(Fault::new(Action::Stall).name("www.example.test"));
+        let mut stalled = TcpStream::connect(server).await.unwrap();
+        stalled.write_all(&framed).await.unwrap();
+        // A UDP answer that is due in 300 ms.
+        mock.push(Fault::new(Action::Delay(Duration::from_millis(300))).name("slow.example.test"));
+        let (slow, _) = query("slow.example.test.", RecordType::A, true);
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        socket.connect(server).await.unwrap();
+        socket.send(&slow).await.unwrap();
+        // All three have reached the mock.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while mock.log().len() < 3 {
+            assert!(tokio::time::Instant::now() < deadline, "{:?}", mock.log());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        drop(mock);
+        assert!(closed(&mut idle).await, "the idle connection stayed open");
+        assert!(
+            closed(&mut stalled).await,
+            "the stalled connection stayed open"
+        );
+        let mut buffer = [0u8; 512];
+        let late = tokio::time::timeout(Duration::from_millis(900), socket.recv(&mut buffer)).await;
+        assert!(
+            !matches!(late, Ok(Ok(_))),
+            "the delayed answer was sent after the drop"
+        );
+        // The port: no TCP connection, no UDP answer.
+        assert!(TcpStream::connect(server).await.is_err());
+        let _ = socket.send(&octets).await;
+        let after =
+            tokio::time::timeout(Duration::from_millis(300), socket.recv(&mut buffer)).await;
+        assert!(!matches!(after, Ok(Ok(_))), "an answer after the drop");
     }
 
     #[tokio::test]

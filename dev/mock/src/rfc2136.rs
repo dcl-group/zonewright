@@ -7,6 +7,9 @@
 //! Pebble can be pointed at it as its DNS server directly; no [`link`](crate::link::link) to a
 //! [`DnsMock`](crate::dns::DnsMock) is needed.
 //!
+//! Dropping the [`Rfc2136Mock`] closes its open connections and ends what they were doing: a
+//! request that a fault is delaying is not applied.
+//!
 //! The parser, the signer and the verifier here are written for the mock and share nothing with
 //! the client under test; the HMAC comes from `aws-lc-rs` directly. The behavior follows these
 //! sources:
@@ -784,7 +787,12 @@ impl Control {
     }
 }
 
-/// A running mock server. Dropping it stops accepting connections.
+/// A running mock server.
+///
+/// Dropping it stops the server: the TCP listener and the UDP socket are closed, every open TCP
+/// connection is closed, also one in the middle of a message, a zone transfer or the delay of a
+/// [`Fault`], and nothing more is answered over UDP. Nothing of the server keeps running until a
+/// client closes its side.
 #[derive(Debug)]
 pub struct Rfc2136Mock {
     addr: SocketAddr,
@@ -840,12 +848,17 @@ impl Rfc2136Mock {
         let mut udp_rx = rx.clone();
         let accept_control = control.clone();
         tokio::spawn(async move {
+            // The open connections. A `JoinSet` aborts its tasks when it is dropped, which is
+            // when this task ends, so no connection outlives the mock.
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     _ = rx.changed() => break,
                     accepted = listener.accept() => {
+                        // Forget the connections that have ended.
+                        while connections.try_join_next().is_some() {}
                         if let Ok((stream, _)) = accepted {
-                            tokio::spawn(serve(stream, accept_control.clone()));
+                            connections.spawn(serve(stream, accept_control.clone()));
                         } else {
                             // Loopback accept errors are transient (a reset before accept, a
                             // full descriptor table); wait briefly instead of spinning.
@@ -2646,6 +2659,89 @@ mod tests {
             key.algorithm
         );
         tsig
+    }
+
+    /// What `read` returns once the peer has closed the connection: the end of the stream, or
+    /// a reset.
+    async fn closed(stream: &mut TcpStream) -> bool {
+        let mut octet = [0u8; 1];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut octet)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    /// Dropping the mock ends everything it started, whatever its clients do: a TCP connection
+    /// that had an answer, one that sent nothing and one a fault holds in a delay are closed,
+    /// and the port answers no more, over TCP or UDP.
+    #[tokio::test]
+    async fn dropping_the_mock_closes_its_connections() {
+        let mock = Rfc2136Mock::start(Seed::standard()).await;
+        let server = mock.addr();
+        let key = mock.control().seed().keys[0].clone();
+        // A request without TSIG is answered (REFUSED), which shows the mock at work.
+        let unsigned = add_txt_update(7, "a.example.org.", "v1");
+        let mut framed = u16::try_from(unsigned.len())
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        framed.extend_from_slice(&unsigned);
+
+        let mut answered = TcpStream::connect(server).await.unwrap();
+        answered.write_all(&framed).await.unwrap();
+        let len = answered.read_u16().await.unwrap();
+        let mut reply = vec![0u8; usize::from(len)];
+        answered.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[..2], unsigned[..2]);
+        let mut silent = TcpStream::connect(server).await.unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        socket.connect(server).await.unwrap();
+        socket.send(&unsigned).await.unwrap();
+        let mut buffer = [0u8; 512];
+        let len = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(buffer[..2], unsigned[..2], "{len} octets");
+        // A signed update that a fault holds for 300 ms before it is applied and answered.
+        let control = mock.control().clone();
+        control.push(Fault::any().delay(Duration::from_millis(300)));
+        let (signed_update, _) = signed(&add_txt_update(8, "b.example.org.", "v2"), &key, now(0));
+        let mut framed_update = u16::try_from(signed_update.len())
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        framed_update.extend_from_slice(&signed_update);
+        let mut delayed = TcpStream::connect(server).await.unwrap();
+        delayed.write_all(&framed_update).await.unwrap();
+        // The mock has accepted the silent connection and holds the delayed one.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        drop(mock);
+        assert!(
+            closed(&mut answered).await,
+            "the answered connection stayed open"
+        );
+        assert!(
+            closed(&mut silent).await,
+            "the silent connection stayed open"
+        );
+        let mut octet = [0u8; 1];
+        let late = tokio::time::timeout(Duration::from_millis(900), delayed.read(&mut octet)).await;
+        assert!(
+            matches!(late, Ok(Ok(0) | Err(_))),
+            "the delayed connection was answered or stayed open: {late:?}"
+        );
+        assert!(
+            control.txt("b.example.org.").is_empty(),
+            "the held update was applied after the drop"
+        );
+        // The port: no TCP connection, no UDP answer.
+        assert!(TcpStream::connect(server).await.is_err());
+        let _ = socket.send(&unsigned).await;
+        let after =
+            tokio::time::timeout(Duration::from_millis(300), socket.recv(&mut buffer)).await;
+        assert!(!matches!(after, Ok(Ok(_))), "an answer after the drop");
     }
 
     /// Every key of the standard seed, one per algorithm: the update is applied and the answer

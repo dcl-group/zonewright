@@ -486,5 +486,16 @@ Added later:
     handler as a task of its own and reading the panic from its join error, which lets a handler
     outlive a request the server has dropped; closing the connection and only marking the log entry,
     which leaves the client's error as it was.
+95. **Dropping a DNS, RFC 2136, proxy or SOCKS mock closes its open connections.** Decided by the
+    maintainer on 2026-11-24. Section 12.1. These four servers closed only their listening sockets
+    when dropped; a connection already accepted, and a UDP answer in progress, ran as a detached
+    task with the mock's state until the client closed its side. A dropped proxy kept relaying, and
+    a dropped mock still applied an update that a fault was delaying. Each accept loop now owns the
+    tasks of its connections in a `JoinSet`, which aborts them when the loop ends, and a relayed
+    connection copies both directions in one task instead of two. The drop therefore is the end of
+    everything the server does. Rejected: a shutdown signal that every connection loop selects on,
+    which has to be threaded through every await of every loop and is easy to miss in a new one;
+    letting a connection finish its current message first, as the HTTP server does, which keeps a
+    stalled or delayed connection alive for as long as the fault says.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

@@ -5,7 +5,8 @@
 //! accepted, and the destination asked for — so that a test can show what a SOCKS5 proxy sees and
 //! whether the client resolved the name itself (`socks5`) or left it to the proxy (`socks5h`).
 //! With [`SocksServer::require_credentials`] it selects the username/password method and accepts
-//! only the given pair.
+//! only the given pair. Dropping the [`SocksServer`] closes its open connections, relayed ones
+//! included.
 //!
 //! It connects only to loopback addresses. Choices of its own, which the RFCs leave open or which
 //! a real proxy would make differently:
@@ -33,6 +34,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 
 /// The destination a client asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,8 +70,11 @@ struct State {
     echo: std::sync::atomic::AtomicBool,
 }
 
-/// A running SOCKS5 proxy on `127.0.0.1` with an ephemeral port. It stops accepting connections
-/// when dropped.
+/// A running SOCKS5 proxy on `127.0.0.1` with an ephemeral port.
+///
+/// Dropping it stops the proxy: the listener is closed, and so is every open connection, in the
+/// handshake or relaying, with its connection to the destination. Nothing of the proxy keeps
+/// running until a client closes its side.
 pub struct SocksServer {
     addr: SocketAddr,
     state: Arc<State>,
@@ -104,10 +109,15 @@ impl SocksServer {
         let (tx, mut rx) = oneshot::channel::<()>();
         let accepting = state.clone();
         tokio::spawn(async move {
+            // The open connections. A `JoinSet` aborts its tasks when it is dropped, which is
+            // when this task ends, so no connection outlives the proxy.
+            let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
                     _ = &mut rx => return,
                     accepted = listener.accept() => {
+                        // Forget the connections that have ended.
+                        while connections.try_join_next().is_some() {}
                         let Ok((stream, _)) = accepted else {
                             // Loopback accept errors are transient (a reset before accept, a
                             // full descriptor table); wait briefly instead of spinning.
@@ -115,7 +125,7 @@ impl SocksServer {
                             continue;
                         };
                         accepting.connections.fetch_add(1, Ordering::SeqCst);
-                        tokio::spawn(serve(stream, accepting.clone()));
+                        connections.spawn(serve(stream, accepting.clone()));
                     }
                 }
             }
@@ -229,13 +239,16 @@ async fn serve(mut stream: TcpStream, state: Arc<State>) {
     }
     let (mut client_read, mut client_write) = stream.into_split();
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
-    let up = tokio::spawn(async move {
+    let up = async {
         let _ = tokio::io::copy(&mut client_read, &mut upstream_write).await;
         let _ = upstream_write.shutdown().await;
-    });
-    let _ = tokio::io::copy(&mut upstream_read, &mut client_write).await;
-    let _ = client_write.shutdown().await;
-    let _ = up.await;
+    };
+    let down = async {
+        let _ = tokio::io::copy(&mut upstream_read, &mut client_write).await;
+        let _ = client_write.shutdown().await;
+    };
+    // Both directions in this task, so that they end together when the proxy is dropped.
+    tokio::join!(up, down);
 }
 
 /// The handshake up to the reply to `CONNECT`: the connection to the destination when it

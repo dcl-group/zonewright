@@ -223,6 +223,16 @@ All notable changes to this crate are recorded in this file. The format follows
   of the last poll are `Error::Transient` as before. One wait can now be up to 30 seconds where the
   interval is shorter.
 
+- `zonewright-mock`: dropping `dns::DnsMock`, `rfc2136::Rfc2136Mock`, `proxy::ProxyServer` or
+  `socks::SocksServer` closes the connections the server has open and ends what it was doing for
+  them. Before, only the listening sockets were closed: an accepted TCP connection was served until
+  its client closed it, so a tunnel through a dropped proxy kept relaying, a dropped DNS or RFC 2136
+  mock went on answering queries and applying updates on its open connections, and an answer or an
+  update that a fault was delaying was still sent or applied after the drop. Now a client sees its
+  connection closed as soon as the mock is dropped, a UDP answer that is waiting out a delay is not
+  sent, and a delayed update is not applied. A test that drops one of these servers while a client
+  still uses a connection through it keeps the handle for as long as the connection is needed. The
+  HTTP mocks are unchanged: a `MockServer` closes a connection once its current request is done.
 - Clients that exchange their credentials for a token (Selectel v2, VK Cloud, Yandex Cloud,
   Cloud.ru, nic.ru, Google Cloud DNS, Azure DNS): `check` no longer discards the token the client
   has cached when its own exchange fails for a reason other than a refusal of the credentials, or

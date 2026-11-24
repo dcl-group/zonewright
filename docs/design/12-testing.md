@@ -45,6 +45,13 @@ and plain forwarding, optional Basic authentication) and a SOCKS5 proxy (optiona
 password) for the transport's proxy tests, and a loopback DNS server over UDP and TCP, either
 authoritative or recursive, for the inspector tests.
 
+Every server of the crate stops when its handle is dropped. The DNS server, the RFC 2136 mock and
+the two proxies run each connection, and the DNS server each UDP answer, as a task in a set that the
+accept loop owns, and both directions of a relayed connection in one task; the set ends its tasks
+when the loop ends, so the drop closes every open connection and nothing of the server runs on until
+a client closes its side (decision 95 of section 13.3). The HTTP server under the provider mocks
+stops accepting and closes each connection once its current request is done.
+
 Fixtures are synthetic. Keys are generated inside the tests.
 
 ### 12.2 Secret tests
