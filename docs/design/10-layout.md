@@ -97,12 +97,13 @@ dev/
                          `dig`; #[ignore]d
   mock/
     Cargo.toml           zonewright-mock, published with the same version as the crate; its own
-                         [lints.rust]
+                         [lints.rust] and its own features (section 12.1)
     README.md            what the mock crate is and how a test uses it; the page on crates.io
     LICENSE-MIT, LICENSE-APACHE
                          copies of the repository's, checked by the same conformance test
     src/
-      lib.rs             module tree, MockServer, re-exports
+      lib.rs             module tree with its feature gates, re-exports
+      server.rs          MockServer and the middleware in front of every route
       conn.rs            listener and connection type under every mock server
       log.rs             request log
       fault.rs           fault injection
@@ -117,7 +118,7 @@ dev/
       socks.rs           SOCKS5 proxy for the transport tests
       <id>.rs            one stateful mock per provider
     tests/
-      harness.rs         tests of the mock servers themselves
+      harness.rs         tests of the mock servers themselves, `#![cfg(feature = "http")]`
 ```
 
 There is no fixtures directory: fixtures are written inline in the test files. There is no CI

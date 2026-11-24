@@ -48,6 +48,18 @@ All notable changes to this crate are recorded in this file. The format follows
   can be asked): no wait on the zone succeeds while discovery finds the same servers.
 - Inspector: `Answer::records(ttl, records)` builds an `Answer::Records`, sorted and without
   duplicates as the inspector reports one, for an application's tests of its own code.
+- `zonewright-mock`: cargo features. Every provider mock is behind a feature with the name of the
+  provider's feature in `zonewright` (`cloudflare`, `route53`, `rfc2136`, …), `http` holds
+  `MockServer`, `RequestLog`, `Fault`, `Faults`, the re-export of `axum` and `echo`, `dns` holds
+  `dns::DnsMock` and `link`, `proxy` holds `proxy::ProxyServer` and `socks::SocksServer`, and `all`
+  enables every one of them. `all` is the default feature, so an existing `[dev-dependencies]` entry
+  gets what it got before and no build changes. A test build that needs a few mocks writes
+  `zonewright-mock = { version = "…", default-features = false, features = ["cloudflare", "dns"] }`
+  and no longer compiles the other mocks; `axum`, `serde_json`, `serde`, `aws-lc-rs`, `base64`,
+  `roxmltree` and `hickory-proto` are optional dependencies now, each built only with the features
+  that use it. Before, the crate had no features and every dependent compiled all of it. An
+  application that already names the crate with `default-features = false` has to add the features
+  of the mocks it uses.
 
 ### Changed
 

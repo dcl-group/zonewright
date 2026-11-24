@@ -1,5 +1,8 @@
 //! Self-tests of the shared harness: server lifecycle, request log, fault injection, the echo
-//! server and the forward proxy. Requests are written by hand over a raw `TcpStream`, so the crate needs no HTTP client.
+//! server and, with the feature `proxy`, the two proxies. Requests are written by hand over a raw
+//! `TcpStream`, so the crate needs no HTTP client.
+
+#![cfg(feature = "http")]
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,7 +16,9 @@ use axum::routing::{get, post};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use zonewright_mock::echo::{self, Echo, EchoServer, Spelling};
+#[cfg(feature = "proxy")]
 use zonewright_mock::proxy::{Behavior, ProxyServer};
+#[cfg(feature = "proxy")]
 use zonewright_mock::socks::SocksServer;
 use zonewright_mock::{Fault, MockServer};
 
@@ -909,6 +914,7 @@ async fn echo_has_fault_injection() {
 // --- the forward proxy ---
 
 /// Reads from `stream` until the end of an answer head.
+#[cfg(feature = "proxy")]
 async fn read_head(stream: &mut TcpStream) -> Answer {
     tokio::time::timeout(TIMEOUT, async {
         let mut raw = Vec::new();
@@ -925,6 +931,7 @@ async fn read_head(stream: &mut TcpStream) -> Answer {
     .expect("a head within the timeout")
 }
 
+#[cfg(feature = "proxy")]
 #[tokio::test]
 async fn proxy_tunnels_connect_to_loopback_and_records_the_bytes() {
     let server = MockServer::start(hello_router()).await;
@@ -964,6 +971,7 @@ async fn proxy_tunnels_connect_to_loopback_and_records_the_bytes() {
     assert_eq!(proxy.connections(), 1);
 }
 
+#[cfg(feature = "proxy")]
 #[tokio::test]
 async fn proxy_forwards_absolute_form_without_the_proxy_headers() {
     let server = MockServer::start(hello_router()).await;
@@ -999,6 +1007,7 @@ async fn proxy_forwards_absolute_form_without_the_proxy_headers() {
     assert!(proxy.tunneled().is_empty());
 }
 
+#[cfg(feature = "proxy")]
 #[tokio::test]
 async fn proxy_demands_basic_credentials_and_echoes_what_it_got() {
     let server = MockServer::start(hello_router()).await;
@@ -1049,6 +1058,7 @@ async fn proxy_demands_basic_credentials_and_echoes_what_it_got() {
     assert_eq!(proxy.log().len(), 4);
 }
 
+#[cfg(feature = "proxy")]
 #[tokio::test]
 async fn proxy_stalls_closes_and_connects_to_loopback_only() {
     let proxy = ProxyServer::start().await;
@@ -1078,6 +1088,7 @@ async fn proxy_stalls_closes_and_connects_to_loopback_only() {
 
 /// What `read` returns once the peer has closed the connection: the end of the stream, or a
 /// reset.
+#[cfg(feature = "proxy")]
 async fn closed(stream: &mut TcpStream) -> bool {
     let mut byte = [0u8; 1];
     matches!(
@@ -1089,6 +1100,7 @@ async fn closed(stream: &mut TcpStream) -> bool {
 /// Dropping the proxy ends everything it started, whatever its clients do: an open tunnel is
 /// closed on both sides, so is a connection the proxy holds without answering and one that has
 /// sent nothing, and the port accepts no more.
+#[cfg(feature = "proxy")]
 #[tokio::test]
 async fn dropping_the_proxy_closes_its_connections() {
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1144,6 +1156,7 @@ async fn dropping_the_proxy_closes_its_connections() {
 
 /// The same for the SOCKS5 proxy: a relayed connection is closed on both sides, so is one in
 /// the middle of its handshake, and the port accepts no more.
+#[cfg(feature = "proxy")]
 #[tokio::test]
 async fn dropping_the_socks_proxy_closes_its_connections() {
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -52,6 +52,32 @@ when the loop ends, so the drop closes every open connection and nothing of the 
 a client closes its side (decision 95 of section 13.3). The HTTP server under the provider mocks
 stops accepting and closes each connection once its current request is done.
 
+The mock crate has cargo features of its own, so that a test build of an application compiles the
+mocks it uses and not all twenty-four with their dependencies (decision 96 of section 13.3):
+
+| Feature               | Enables                                                                        | Optional dependencies it turns on          |
+| --------------------- | ------------------------------------------------------------------------------ | ------------------------------------------ |
+| one per provider mock | the module of that provider ID; every one except `rfc2136` enables `http`      | see the `[features]` table of the manifest |
+| `http`                | `MockServer`, `RequestLog`, `Fault`, `Faults`, the re-export of `axum`, `echo` | `axum`, `serde_json`                       |
+| `dns`                 | `dns::DnsMock` and `link`                                                      | `hickory-proto`                            |
+| `proxy`               | `proxy::ProxyServer` and `socks::SocksServer`                                  | `base64`                                   |
+| `all`                 | every feature above                                                            | their union                                |
+
+`all` is the default feature, the opposite of the crate itself (decision 6): the mock crate is a
+dev-dependency, where compiling too much costs build time and nothing else, and a
+`[dev-dependencies]` entry written before the features existed keeps getting every mock. A provider
+mock's feature has the name of the provider's feature in `zonewright`, so one word names the client,
+its mock, both modules and the test file. The shared modules are compiled as far as their own
+dependencies allow: `changes` always (it needs `tokio` only), the request log, the fault queue, the
+connection type and the echo server with `http`, the link with `dns`, and the common core of the
+Gcore and EdgeCenter mocks with either of the two. Among the optional dependencies, `aws-lc-rs` is
+turned on by `google_cloud`, `ovh`, `rfc2136`, `route53` and `yandex_cloud`, `roxmltree` by `nicru`
+and `route53`, `base64` by `google_cloud`, `nicru`, `yandex_cloud` and `proxy`, and `serde` by
+`acme_dns`, `selectel_v2` and `vk_cloud`. `zonewright` itself takes the mock crate with its default
+features, whatever features its own tests are built with: its test files are gated on the client's
+feature, and a second list of mock features per test target would have to be kept in step with it by
+hand.
+
 Fixtures are synthetic. Keys are generated inside the tests.
 
 ### 12.2 Secret tests
@@ -257,12 +283,15 @@ true, only by the maintainer's commit after these tests passed.
 `cargo deny check`; `cargo test --all-features`; `cargo hack check --each-feature` and
 `cargo hack test --each-feature`, which take every feature by itself, the private ones included
 (section 9.2), plus the no-feature build; `cargo doc` with warnings denied; a build with the MSRV
-toolchain. Workspace lints: `unsafe_code = "deny"`, `missing_docs = "deny"`, and, for the
-`zonewright` crate, the clippy lints `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`,
-`unimplemented`, `indexing_slicing`, `dbg_macro`, `print_stdout` and `print_stderr` denied in
-library code (`zonewright-mock` does not inherit the workspace lints; it sets `unsafe_code` and
-`missing_docs` itself); `clippy.toml` allows unwrap, expect, panic, indexing, `dbg!` and printing in
-test code. The gates are run by hand from `dev/`; no CI configuration is part of the repository.
+toolchain. Run from `dev/`, the `cargo hack` commands go through both crates of the workspace, so
+every feature of `zonewright-mock` (section 12.1) is built and tested by itself as well, and so is
+the mock crate with no feature, which then holds the change reports alone. Workspace lints:
+`unsafe_code = "deny"`, `missing_docs = "deny"`, and, for the `zonewright` crate, the clippy lints
+`unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented`, `indexing_slicing`,
+`dbg_macro`, `print_stdout` and `print_stderr` denied in library code (`zonewright-mock` does not
+inherit the workspace lints; it sets `unsafe_code` and `missing_docs` itself); `clippy.toml` allows
+unwrap, expect, panic, indexing, `dbg!` and printing in test code. The gates are run by hand from
+`dev/`; no CI configuration is part of the repository.
 
 Two public features change which transport tests exist. The SOCKS5 tests (`src/http/proxy.rs`,
 `src/http/proxy_tests.rs`, `tests/transport.rs`) are compiled with `socks`, and the tests of the

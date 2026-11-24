@@ -310,6 +310,11 @@ with `start_on`, for example on `0.0.0.0` with a fixed port, on an isolated test
 mock is an open server with test credentials. The RFC 2136 mock answers queries itself, so an ACME
 server can be pointed at it directly.
 
+Every mock of `zonewright-mock` is behind a cargo feature named as the provider's feature here, the
+DNS server and the link behind `dns`, and all of them are on by default. A test build that needs
+only some turns the default off and names them
+(`default-features = false, features = ["selectel_v2", "dns"]`), and the others are not compiled.
+
 ## TLS and crypto
 
 HTTP clients use `reqwest` with `rustls` and `aws-lc-rs`. The crate builds its own TLS configuration

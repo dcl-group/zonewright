@@ -152,12 +152,14 @@ Why each is there, and what is deliberately absent:
   `async-trait`, `metrics`, `chrono`, `time`, `hickory-resolver`, `hickory-net`, any mock library.
 
 The mock crate (published as `zonewright-mock`, with the same version as `zonewright`) depends on
-`axum` 0.8.9 with `default-features = false` and the features `http1`, `tokio`, `json`, `query`,
-`form`; `tokio`; `serde`; `serde_json`; `aws-lc-rs` (its own verification of SigV4, TSIG and PS256,
-independent of the crate under test); `base64`; `roxmltree`; `hickory-proto` with `std` only (the
-DNS server for the inspector tests). It does not depend on `zonewright`. It does not inherit
-`[workspace.lints]`: its own `[lints.rust]` denies `unsafe_code` and `missing_docs`, and the
-workspace clippy denials do not apply to it.
+`tokio` always and on everything else through its own cargo features (section 12.1): `axum` 0.8.9
+with `default-features = false` and the features `http1`, `tokio`, `json`, `query`, `form`, and
+`serde_json`, for the HTTP server under the provider mocks; `serde` for the three mocks that derive
+with it; `aws-lc-rs` (its own verification of SigV4, TSIG and PS256, independent of the crate under
+test) for the five mocks that check a signature; `base64`; `roxmltree` for the two mocks that read
+XML; `hickory-proto` with `std` only (the DNS server for the inspector tests). It does not depend on
+`zonewright`. It does not inherit `[workspace.lints]`: its own `[lints.rust]` denies `unsafe_code`
+and `missing_docs`, and the workspace clippy denials do not apply to it.
 
 `tracing` is also a dev-dependency because the secret tests' `tracing` capture
 (`tests/common/echo.rs`) builds without any feature. The crate's manifest also sets

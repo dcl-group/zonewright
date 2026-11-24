@@ -10,15 +10,77 @@ readme = "README.md"
 keywords = ["dns", "mock", "testing", "zonewright"]
 categories = ["development-tools::testing"]
 
+[features]
+# Everything is on by default: a `[dev-dependencies]` entry without `default-features = false`
+# gets every mock. A test build that needs a few of them turns the default off and names them.
+default = ["all"]
+# Every provider mock and every other server of the crate.
+all = [
+    "http", "dns", "proxy",
+    "acme_dns", "azure_dns", "beget", "cloud_ru", "cloudflare", "desec", "digitalocean", "dnsimple", "edgecenter", "gandi", "gcore", "google_cloud", "hetzner",
+    "nicru", "ovh", "porkbun", "regru", "rfc2136", "route53", "selectel_v2", "timeweb_cloud", "vk_cloud", "yandex_360",
+    "yandex_cloud",
+]
+
+# The HTTP server the provider mocks are built on: `MockServer`, `RequestLog`, `Fault`, `Faults`,
+# the re-export of `axum`, and the echo server (`echo`). Every provider mock except `rfc2136`
+# enables it.
+http = ["dep:axum", "dep:serde_json"]
+# `dns::DnsMock`, and `link`, which makes it serve what a provider mock holds.
+dns = ["dep:hickory-proto"]
+# The two proxies of the transport tests: `proxy::ProxyServer` and `socks::SocksServer`.
+proxy = ["dep:base64"]
+
+# One feature per provider mock, named as the provider's feature of `zonewright` and as the
+# module it enables.
+acme_dns = ["http", "dep:serde"]
+azure_dns = ["http"]
+beget = ["http"]
+cloud_ru = ["http"]
+cloudflare = ["http"]
+desec = ["http"]
+digitalocean = ["http"]
+dnsimple = ["http"]
+edgecenter = ["http"]
+gandi = ["http"]
+gcore = ["http"]
+google_cloud = ["http", "dep:aws-lc-rs", "dep:base64"]
+hetzner = ["http"]
+nicru = ["http", "dep:base64", "dep:roxmltree"]
+ovh = ["http", "dep:aws-lc-rs"]
+porkbun = ["http"]
+regru = ["http"]
+# A DNS server of its own, not an HTTP server.
+rfc2136 = ["dep:aws-lc-rs"]
+route53 = ["http", "dep:aws-lc-rs", "dep:roxmltree"]
+selectel_v2 = ["http", "dep:serde"]
+timeweb_cloud = ["http"]
+vk_cloud = ["http", "dep:serde"]
+yandex_360 = ["http"]
+yandex_cloud = ["http", "dep:aws-lc-rs", "dep:base64"]
+
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query", "form"] }
+# Every server and the change reports (`changes`).
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "sync", "time"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-aws-lc-rs = "1.19.0"
-base64 = "0.23.1"
-roxmltree = "0.21.2"
-hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
+
+# http
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query", "form"], optional = true }
+serde_json = { version = "1.0.154", optional = true }
+
+# acme_dns, selectel_v2, vk_cloud
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+
+# google_cloud, ovh, rfc2136, route53, yandex_cloud: the mock's own check of a signature
+aws-lc-rs = { version = "1.19.0", optional = true }
+
+# google_cloud, nicru, yandex_cloud, proxy
+base64 = { version = "0.23.1", optional = true }
+
+# nicru, route53
+roxmltree = { version = "0.21.2", optional = true }
+
+# dns
+hickory-proto = { version = "0.26.3", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 # `test-util` for the link's tests under a paused clock.

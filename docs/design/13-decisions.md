@@ -497,5 +497,22 @@ Added later:
     which has to be threaded through every await of every loop and is easy to miss in a new one;
     letting a connection finish its current message first, as the HTTP server does, which keeps a
     stalled or delayed connection alive for as long as the fault says.
+96. **The mock crate has one cargo feature per provider mock, and all of them are on by default.**
+    Decided by the maintainer on 2026-11-24. Section 12.1. `zonewright-mock` had no features: every
+    test build that depended on it compiled all twenty-four provider mocks with `axum`,
+    `hickory-proto`, `aws-lc-rs` and `roxmltree`, also a build that tests one client or only the
+    inspector. Each provider mock is now behind a feature named as the provider's feature in
+    `zonewright`; `http` holds the HTTP server the mocks share and the echo server, `dns` the DNS
+    server and the link, `proxy` the two proxies; and every dependency except `tokio` is optional
+    behind the features that use it. `all` enables everything and is the default, unlike the
+    features of the crate itself (decision 6): an entry in `[dev-dependencies]` written for 0.2
+    keeps compiling, and the cost of the default is build time of tests only. `http` is a public
+    feature because `MockServer` is what an application writes a mock of its own on. The two proxies
+    share one feature: the tests of a proxy setting use both, and the SOCKS5 proxy has no dependency
+    of its own to leave out. Rejected: no default features, as in the crate, which breaks every
+    existing test build for a saving its owner can have by writing `default-features = false`;
+    private features for the dependency groups, as in the crate, which a feature table of this size
+    does not need; naming the mock features `zonewright` needs per test target, which is a second
+    list to keep in step with the gates of the test files.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

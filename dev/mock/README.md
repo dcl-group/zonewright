@@ -87,6 +87,33 @@ let client = AnyProvider::from_json("cloudflare".parse()?, &settings, &credentia
 The name of the endpoint setting differs between providers; `ProviderId::meta` lists the settings of
 each.
 
+## Cargo features
+
+Every mock and every server is behind a cargo feature, and all of them are on by default, so the
+entry above gets the whole crate. A test build that needs a few of them turns the default off and
+names them; the other mocks, and the dependencies only they need, are then not compiled:
+
+```toml
+[dev-dependencies]
+zonewright-mock = { version = "0.2", default-features = false, features = ["cloudflare", "dns"] }
+```
+
+| Feature               | Enables                                                                                   | Dependencies it turns on                   |
+| --------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------ |
+| one per provider mock | the module of that name (the table under "Mocks"); every one but `rfc2136` enables `http` | see the `[features]` table of the manifest |
+| `http`                | `MockServer`, `RequestLog`, `Fault`, `Faults`, the re-export of `axum`, `echo`            | `axum`, `serde_json`                       |
+| `dns`                 | `dns::DnsMock` and `link`                                                                 | `hickory-proto`                            |
+| `proxy`               | `proxy::ProxyServer` and `socks::SocksServer`                                             | `base64`                                   |
+| `all`, the default    | every feature above                                                                       | their union                                |
+
+The feature of a provider mock has the name of the provider's feature in `zonewright`, which is the
+provider ID: `acme_dns`, `azure_dns`, `beget`, `cloud_ru`, `cloudflare`, `desec`, `digitalocean`,
+`dnsimple`, `edgecenter`, `gandi`, `gcore`, `google_cloud`, `hetzner`, `nicru`, `ovh`, `porkbun`,
+`regru`, `rfc2136`, `route53`, `selectel_v2`, `timeweb_cloud`, `vk_cloud`, `yandex_360`,
+`yandex_cloud`. `aws-lc-rs`, which needs a C compiler, is built only for the mocks that check a
+signature themselves (`google_cloud`, `ovh`, `rfc2136`, `route53`, `yandex_cloud`), and `roxmltree`
+only for `nicru` and `route53`. The module `changes` needs no feature.
+
 ## What a mock gives a test
 
 Every provider mock is a module named after the provider ID, with the same parts:
