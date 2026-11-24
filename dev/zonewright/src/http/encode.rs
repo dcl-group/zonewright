@@ -102,14 +102,6 @@ pub(crate) fn form(pairs: &[(&str, &str)]) -> Zeroizing<String> {
     out
 }
 
-/// One form-encoded component with a space spelled as `space` (`+` or `%20`), in a zeroizing
-/// buffer of exactly its length.
-pub(crate) fn form_component(s: &str, space: &str) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(form_len(s, space)));
-    push_form(&mut out, s, space);
-    out
-}
-
 /// Counts the bytes a serializer writes.
 struct Count(usize);
 
@@ -197,14 +189,6 @@ mod tests {
         );
         assert_eq!(form(&[]).as_str(), "");
         assert_eq!(form(&[("a", "")]).as_str(), "a=");
-    }
-
-    #[test]
-    fn form_components_spell_the_space_as_asked() {
-        assert_eq!(form_component("a b/c", "+").as_str(), "a+b%2Fc");
-        let percent = form_component("a b/c", "%20");
-        assert_eq!(percent.as_str(), "a%20b%2Fc");
-        assert_eq!(percent.capacity(), percent.len());
     }
 
     #[test]

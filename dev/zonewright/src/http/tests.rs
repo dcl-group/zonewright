@@ -2267,6 +2267,62 @@ fn precise(position: Position, dialect: &Dialect) -> bool {
     }
 }
 
+/// Credentials registered as every client registers them, through the builder: a login that is
+/// part of the password, and an answer that quotes the password percent-encoded once and
+/// twice, in a dialect that only decoding finds. Nothing of the password behind the login is
+/// shown.
+#[test]
+fn a_credential_inside_another_stays_hidden_when_the_answer_encodes_it_twice() {
+    let ctx = testing::context(testing::options());
+    for (login, password, once, twice) in [
+        (
+            "bob@x.io",
+            "bob@x.io/Zk9+pw==",
+            "bob%40x.io%2fZk9%2bpw%3d%3d",
+            "bob%2540x.io%252fZk9%252bpw%253d%253d",
+        ),
+        (
+            "my login",
+            "my login/Zk9+pw==",
+            "my+login%2fZk9%2bpw%3d%3d",
+            "my%2Blogin%252fZk9%252bpw%253d%253d",
+        ),
+    ] {
+        for http in [
+            testing::http(&ctx, |b| b.secret(login).secret(password)),
+            testing::http(&ctx, |b| b.secret(password).secret(login)),
+        ] {
+            for quoted in [once, twice] {
+                let detail = http.detail(&format!("bad passwd {quoted}"));
+                assert!(detail.as_str().starts_with(WITHHELD), "{quoted}: {detail}");
+            }
+            // In the spellings the encoders of the crate give, each is replaced in place.
+            let canonical = encode::percent(&encode::percent(password));
+            let detail = http.detail(&format!("bad passwd {canonical} given"));
+            assert_eq!(detail.as_str(), "bad passwd [redacted] given");
+            let canonical = encode::percent(&encode::percent(login));
+            let detail = http.detail(&format!("no user {canonical} here"));
+            assert_eq!(detail.as_str(), "no user [redacted] here");
+        }
+    }
+}
+
+/// The same for a token obtained at run time that a fixed credential is part of.
+#[test]
+fn a_credential_inside_a_token_stays_hidden_when_the_answer_encodes_it_twice() {
+    let ctx = testing::context(testing::options());
+    let http = testing::http(&ctx, |b| b.secret("m-t&i").secret("acct/7"));
+    let slot = crate::redact::SecretSlot::new();
+    http.remember(&slot, "QWm-t&i");
+    let detail = http.detail("token QWm-t%2526i refused");
+    assert_eq!(detail.as_str(), "token [redacted] refused");
+    http.remember(&slot, "QWacct/7+Zk9");
+    for quoted in ["QWacct%2f7%2bZk9", "QWacct%252f7%252bZk9"] {
+        let detail = http.detail(&format!("token {quoted} refused"));
+        assert!(detail.as_str().starts_with(WITHHELD), "{quoted}: {detail}");
+    }
+}
+
 #[tokio::test]
 async fn secrets_never_reach_errors() {
     // One server and one context for every case: the server is reconfigured per case and every

@@ -441,10 +441,16 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   credential that has another one inside it, with the other one left standing, and the message is
   replaced by the "withheld" text. A credential quoted as it is, or in a spelling that is replaced
   in place, is replaced in place as before, and the additional check is never made for a client none
-  of whose credentials is part of another. Not covered: two credentials that overlap in an answer
-  without one being part of the other, a credential that matches inside the escapes of an encoding
-  of another (a credential `2f` inside `%2f`), and Route 53, whose answers are searched before they
-  are parsed.
+  of whose credentials is part of another. For this check every credential and every token is now
+  searched for in the same set of spellings: a client registers a credential once, and the spellings
+  of its form-encoded and percent-encoded value (the value encoded twice) belong to it, where they
+  were registered as credentials of their own and a token obtained at run time had none. An answer
+  that quotes the longer credential encoded twice, or a token that holds a credential, is therefore
+  covered as well, and a token quoted encoded twice in the spelling of the crate's own encoders is
+  replaced in place, where the whole message was withheld. Not covered: two credentials that overlap
+  in an answer without one being part of the other, a credential that matches inside the escapes of
+  an encoding of another (a credential `2f` inside `%2f`), and Route 53, whose answers are searched
+  before they are parsed.
 - Error details: making the `Detail` of an error from an answer that holds very many `&` characters
   without a `;` behind them took time that grew with the square of the part that is checked, seconds
   of processor time for an answer of 64 KiB made of `&`, spent inside the failing call. The check

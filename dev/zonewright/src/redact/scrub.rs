@@ -98,8 +98,15 @@ impl SecretSlot {
 ///    - JSON with `\/` and lowercase `\uXXXX` escapes for non-ASCII characters (the PHP
 ///      `json_encode` default);
 ///    - XML-escaped;
+///    - each of these once more for the secret as a request carries it in a form body, a query
+///      or a path (form-urlencoded with `+` and with `%20`, RFC 3986 percent-encoded): an API
+///      that echoes the value it received writes the encoded value in its own encoding, so the
+///      secret is quoted encoded twice;
 ///    - and, for the truncation rule only in effect, each of these with its unsafe characters
 ///      replaced by spaces, the way [`Detail`] cleans them.
+///
+///    Every secret is spelled in all of these ways, whether it was given at construction or
+///    registered at run time, and a credential field is registered once, as one secret.
 ///
 ///    Every occurrence of any spelling, including overlapping ones, is replaced by `[redacted]`;
 ///    overlapping or adjacent occurrences become one marker. Empty secrets are ignored.
@@ -329,7 +336,8 @@ impl Scrubber {
     ///   (given to [`Scrubber::new`], or the current or previous secret of a slot);
     ///   the lowercase or uppercase hexadecimal spelling of its UTF-8 bytes; or its base64
     ///   spelling in the standard or the URL-safe alphabet (RFC 4648 sections 4 and 5), with or
-    ///   without padding;
+    ///   without padding; or one of these for the secret form-urlencoded or percent-encoded, as
+    ///   a request carries it;
     /// - the text breaks the alphabet or length rules of [`ProviderCode`].
     ///
     /// A text that holds only part of a secret, or a spelling not listed here, is not detected
@@ -521,9 +529,14 @@ fn source_end(ranges: &[(usize, usize)], len: usize) -> usize {
 /// of another: the spellings found in the text up to the end of the look-ahead behind the part
 /// shown, and one longest needle more for an occurrence that begins there. A marker further on
 /// leaves the redacted text as it was up to the end of its window, and the decoded check of
-/// [`detail_from`] has found the encoding or its head. Every encoding of this module maps a
-/// character to its escape without regard to its neighbors, so a secret that is part of
-/// another has, for each spelling that can be found, a spelling of the other around it.
+/// [`detail_from`] has found the encoding or its head. Every secret has the same set of
+/// spellings (see [`spellings`]), and every encoding of this module maps a character to its
+/// escape without regard to its neighbors, also where two of them are applied one after the
+/// other. So a secret that is part of another has, for each spelling that can be found, the same
+/// spelling of the other around it. This holds because a secret is one entry of the list
+/// whatever its source: were an encoding of a secret registered as a secret of its own, its
+/// spellings would reach one encoding further than those of a plain secret around it, and no
+/// spelling of the outer one would hold them.
 ///
 /// What it does not find is stated on [`Scrubber`]: two secrets that overlap without one being
 /// part of the other, and a secret that matches inside the escapes of an encoding.
@@ -960,54 +973,87 @@ fn json_unescape(s: &str) -> Option<String> {
     (out != s).then_some(out)
 }
 
-/// Every spelling of `secret` the scrubber searches for, longest first, without duplicates.
+/// Every spelling of `secret` the scrubber searches for, longest first, without duplicates: the
+/// spellings of the secret and of each encoding a request carries it in (see [`sent_forms`] and
+/// [`push_spellings_of`]).
+///
+/// Every secret gets the same set, whether it was given at construction or registered at run
+/// time. The check for a secret inside another rests on that (see
+/// [`hidden_by_a_secret_inside`]): each spelling is made by encodings that map a character to
+/// its escape without regard to its neighbors, so where one secret is part of another, each
+/// spelling of the shorter one is part of the same spelling of the longer one.
 fn spellings(secret: &str) -> Vec<Zeroizing<String>> {
-    if secret.is_empty() {
-        return Vec::new();
+    let mut out = Vec::new();
+    for form in sent_forms(secret) {
+        push_spellings_of(&mut out, &form);
     }
-    let json = json_inner(secret);
-    let mut out = vec![
-        Zeroizing::new(secret.to_owned()),
-        form_urlencode(secret, "+"),
-        form_urlencode(secret, "%20"),
-        percent_rfc3986(secret),
-        php_json_inner(&json),
-        xml_escape(secret),
-        json,
-    ];
-    let cleaned: Vec<Zeroizing<String>> = out
-        .iter()
-        .filter(|spelling| spelling.chars().any(is_unsafe_char))
-        .map(|spelling| clean(spelling))
-        .collect();
-    out.extend(cleaned);
     out.retain(|spelling| !spelling.is_empty());
     sort_longest_first(&mut out);
     out
 }
 
-/// The spellings of `secret` that [`Scrubber::code`] compares ASCII-case-insensitively, each
-/// ASCII-lowercased: the secret, the hexadecimal spelling of its bytes (lowercasing makes the
-/// uppercase one the same needle), and its base64 spellings in the standard and the URL-safe
-/// alphabet, with and without padding. None for an empty secret.
-fn code_spellings(secret: &str) -> Vec<Zeroizing<String>> {
+/// A secret as it is and as a request carries it in a form body, a query or a path: form-encoded
+/// with `+` and with `%20` for a space, and percent-encoded per RFC 3986, the encodings of the
+/// crate's own request builders. An API that echoes the encoded value encodes it once more, so
+/// each of these is spelled in every way of [`push_spellings_of`]. None for an empty secret.
+fn sent_forms(secret: &str) -> Vec<Zeroizing<String>> {
     if secret.is_empty() {
         return Vec::new();
     }
-    let bytes = secret.as_bytes();
-    let mut hex = Zeroizing::new(String::with_capacity(bytes.len().saturating_mul(2)));
-    for &b in bytes {
-        push_hex_digit(&mut hex, b >> 4, false);
-        push_hex_digit(&mut hex, b & 0x0f, false);
-    }
-    let mut out = vec![
+    vec![
         Zeroizing::new(secret.to_owned()),
-        hex,
-        Zeroizing::new(STANDARD.encode(bytes)),
-        Zeroizing::new(STANDARD_NO_PAD.encode(bytes)),
-        Zeroizing::new(URL_SAFE.encode(bytes)),
-        Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes)),
+        form_urlencode(secret, "+"),
+        form_urlencode(secret, "%20"),
+        percent_rfc3986(secret),
+    ]
+}
+
+/// Appends the spellings in which an API most often echoes `text`: as it is, form-encoded with
+/// `+` and with `%20`, RFC 3986 percent-encoded, as the inside of a JSON string in two dialects,
+/// XML-escaped, and each of these that holds an unsafe character once more with those replaced
+/// by spaces, the way a [`Detail`] cleans them.
+fn push_spellings_of(out: &mut Vec<Zeroizing<String>>, text: &str) {
+    let json = json_inner(text);
+    let spelled = [
+        Zeroizing::new(text.to_owned()),
+        form_urlencode(text, "+"),
+        form_urlencode(text, "%20"),
+        percent_rfc3986(text),
+        php_json_inner(&json),
+        xml_escape(text),
+        json,
     ];
+    for spelling in spelled {
+        if spelling.chars().any(is_unsafe_char) {
+            out.push(clean(&spelling));
+        }
+        out.push(spelling);
+    }
+}
+
+/// The spellings of `secret` that [`Scrubber::code`] compares ASCII-case-insensitively, each
+/// ASCII-lowercased: for the secret and for each encoding a request carries it in (see
+/// [`sent_forms`]), the text itself, the hexadecimal spelling of its bytes (lowercasing makes the
+/// uppercase one the same needle), and its base64 spellings in the standard and the URL-safe
+/// alphabet, with and without padding. None for an empty secret.
+fn code_spellings(secret: &str) -> Vec<Zeroizing<String>> {
+    let mut out = Vec::new();
+    for form in sent_forms(secret) {
+        let bytes = form.as_bytes();
+        let mut hex = Zeroizing::new(String::with_capacity(bytes.len().saturating_mul(2)));
+        for &b in bytes {
+            push_hex_digit(&mut hex, b >> 4, false);
+            push_hex_digit(&mut hex, b & 0x0f, false);
+        }
+        out.extend([
+            hex,
+            Zeroizing::new(STANDARD.encode(bytes)),
+            Zeroizing::new(STANDARD_NO_PAD.encode(bytes)),
+            Zeroizing::new(URL_SAFE.encode(bytes)),
+            Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes)),
+        ]);
+        out.push(form);
+    }
     for spelling in &mut out {
         spelling.make_ascii_lowercase();
     }
@@ -1326,7 +1372,7 @@ mod tests {
     const SECRET: &str = "p@ss w/rd+&ключ\"x<'>";
 
     /// The spellings of `SECRET`, written out by hand rather than by the functions under test.
-    const SPELLINGS: [&str; 6] = [
+    const SPELLINGS: [&str; 8] = [
         // Verbatim.
         "p@ss w/rd+&ключ\"x<'>",
         // Form-urlencoded, `+` for a space.
@@ -1339,6 +1385,10 @@ mod tests {
         "p@ss w\\/rd+&\\u043a\\u043b\\u044e\\u0447\\\"x<'>",
         // XML-escaped.
         "p@ss w/rd+&amp;ключ&quot;x&lt;&apos;&gt;",
+        // The form-urlencoded value with `+` for a space, form-urlencoded once more.
+        "p%2540ss%2Bw%252Frd%252B%2526%25D0%25BA%25D0%25BB%25D1%258E%25D1%2587%2522x%253C%2527%253E",
+        // The same for the value with `%20` for a space.
+        "p%2540ss%2520w%252Frd%252B%2526%25D0%25BA%25D0%25BB%25D1%258E%25D1%2587%2522x%253C%2527%253E",
     ];
 
     fn assert_bounded(detail: &Detail) {
@@ -2231,6 +2281,105 @@ mod tests {
         }
     }
 
+    /// An API that echoes a value it received encoded writes it encoded twice, and the inner
+    /// secret is then replaced in place in its own twice-encoded spelling. The outer one has
+    /// the same spelling around it, so the check is made for it; and a secret registered at run
+    /// time is spelled like one given at construction.
+    #[test]
+    fn a_secret_inside_another_is_found_when_the_text_encodes_it_twice() {
+        for (login, password, once, twice) in [
+            (
+                "bob@x.io",
+                "bob@x.io/Zk9+pw==",
+                "bob%40x.io%2fZk9%2bpw%3d%3d",
+                "bob%2540x.io%252fZk9%252bpw%253d%253d",
+            ),
+            (
+                "my login",
+                "my login/Zk9+pw==",
+                "my+login%2fZk9%2bpw%3d%3d",
+                "my%2Blogin%252fZk9%252bpw%253d%253d",
+            ),
+        ] {
+            let fixed = Scrubber::new([login, password]);
+            // The password registered at run time, as a token is.
+            let runtime = Scrubber::new([login]);
+            runtime.remember(&SecretSlot::new(), password);
+            for scrubber in [&fixed, &runtime] {
+                for quoted in [once, twice] {
+                    let detail = scrubber.detail(&format!("bad passwd {quoted}"));
+                    assert_eq!(detail.as_str(), WITHHELD, "{quoted}");
+                }
+                // The login alone, encoded twice, is replaced in place.
+                let quoted = twice.split_once("%252f").unwrap().0;
+                let detail = scrubber.detail(&format!("no user {quoted} here"));
+                assert_eq!(detail.as_str(), "no user [redacted] here", "{quoted}");
+            }
+        }
+
+        // A token registered at run time that holds a fixed secret, encoded twice: replaced in
+        // place in the spelling the encoders of the crate give, withheld in another one.
+        let scrubber = Scrubber::new(["m-t/i"]);
+        scrubber.remember(&SecretSlot::new(), "QWm-t/i");
+        assert_eq!(
+            scrubber.detail("token QWm-t%252Fi refused").as_str(),
+            "token [redacted] refused"
+        );
+        assert_eq!(
+            scrubber.detail("token QWm-t%252fi refused").as_str(),
+            WITHHELD
+        );
+        let scrubber = Scrubber::new(["m-t&i"]);
+        scrubber.remember(&SecretSlot::new(), "QWm-t&i");
+        assert_eq!(
+            scrubber.detail("token QWm-t%2526i refused").as_str(),
+            "token [redacted] refused"
+        );
+    }
+
+    /// What the check for a secret inside another rests on: every secret has the same set of
+    /// spellings, so each spelling of a secret that is part of another stands inside a
+    /// spelling of that other one. Checked for secrets given at construction and registered at
+    /// run time, in both orders.
+    #[test]
+    fn every_spelling_of_a_secret_inside_another_stands_inside_a_spelling_of_the_other() {
+        let inner = "a b@x*~/\"k&\n";
+        let outer = format!("<{inner}>+pw==");
+        assert_eq!(spellings(inner).len(), spellings(&outer).len());
+        for (fixed, runtime) in [
+            (vec![inner, outer.as_str()], vec![]),
+            (vec![inner], vec![outer.as_str()]),
+            (vec![outer.as_str()], vec![inner]),
+            (vec![], vec![inner, outer.as_str()]),
+        ] {
+            let scrubber = Scrubber::new(fixed);
+            for secret in runtime {
+                scrubber.remember(&SecretSlot::new(), secret);
+            }
+            scrubber.with_needles(|needles| {
+                assert_eq!(needles.secrets.len(), 2);
+                let of = |secret: &str| -> Vec<&str> {
+                    needles
+                        .by_secret()
+                        .find(|own| own.contains(&secret))
+                        .unwrap()
+                        .to_vec()
+                };
+                let (short, long) = (of(inner), of(&outer));
+                assert!(short.len() > 10, "{}", short.len());
+                for spelling in &short {
+                    assert!(
+                        long.iter().any(|around| around.contains(spelling)),
+                        "{spelling:?}"
+                    );
+                    let found = [*spelling];
+                    let checked: Vec<&[&str]> = holding_another(needles, &found).collect();
+                    assert_eq!(checked, [long.as_slice()], "{spelling:?}");
+                }
+            });
+        }
+    }
+
     /// The same for a secret that only cleaning spells: a line break where the outer secret has
     /// a space, and the inner secret behind it.
     #[test]
@@ -2951,6 +3100,12 @@ mod tests {
         }
         // Part of a secret is not one of its spellings.
         assert!(!fixed.holds_code_spelling("E_6b5a39cf_X"));
+        // The secret as a request carries it, `a%2Fb` for `a/b`, in hexadecimal.
+        let encoded = Scrubber::new(["a/b"]);
+        assert!(encoded.holds_code_spelling("E_6125324662_X"));
+        runtime.remember(&SecretSlot::new(), "a/b");
+        assert!(runtime.holds_code_spelling("E_6125324662_X"));
+        assert!(!unrelated.holds_code_spelling("E_6125324662_X"));
         // The previous secret of a slot still counts, the one before it no longer.
         runtime.remember(&slot, "second-secret");
         assert!(runtime.holds_code_spelling("E_6B5A39CFBF_X"));

@@ -442,16 +442,13 @@ impl HttpBuilder {
     }
 
     /// Registers a secret with the client's scrubber: every field of the credentials, whether
-    /// or not it is sent in a header. Besides the secret itself, its form-encoded and
-    /// percent-encoded spellings are registered as secrets of their own, so that an API that
-    /// echoes an already encoded value (a form body, a query) encoded once more is replaced in
-    /// place too.
+    /// or not it is sent in a header. It is registered once, as one secret; the scrubber spells
+    /// it in every way it searches for, among them the form-encoded and percent-encoded value
+    /// encoded once more, as an API echoes a value it received in a form body or a query (see
+    /// [`Scrubber`]).
     pub(crate) fn secret(mut self, secret: &str) -> HttpBuilder {
         if !secret.is_empty() {
             self.secrets.push(Zeroizing::new(secret.to_owned()));
-            self.secrets.push(encode::form_component(secret, "+"));
-            self.secrets.push(encode::form_component(secret, "%20"));
-            self.secrets.push(Zeroizing::new(encode::percent(secret)));
         }
         self
     }

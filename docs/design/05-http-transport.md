@@ -437,20 +437,25 @@ holds. It is the only way to make a `Detail` from dynamic text.
 
 - Registered at construction: every field of the credentials, and the context's proxy password, its
   base64 Basic credentials and, for a SOCKS5 proxy, its percent-encoded form (a forwarding proxy's
-  error answer can echo them), each also in its form-encoded and percent-encoded forms, so that a
-  value the client sent encoded and the API echoes encoded once more is replaced in place. Private
-  key material (a TLS client key, a signing key) is not registered: it is never sent, so no API can
-  echo it, and a multi-line PEM document makes needles that match nothing. Registered at run time:
-  every token the client obtains (Keystone, IAM, OAuth) and every signed assertion it sends (JWT),
-  each under the slot of its source (a token cache, a signer). A slot keeps its current and its
-  previous secret, so a client with several token sources never loses the coverage of a live token.
-  The transport registers each token it sends; registering the slot's current token again costs a
-  comparison.
+  error answer can echo them). Each is registered once, as one secret. Private key material (a TLS
+  client key, a signing key) is not registered: it is never sent, so no API can echo it, and a
+  multi-line PEM document makes needles that match nothing. Registered at run time: every token the
+  client obtains (Keystone, IAM, OAuth) and every signed assertion it sends (JWT), each under the
+  slot of its source (a token cache, a signer). A slot keeps its current and its previous secret, so
+  a client with several token sources never loses the coverage of a live token. The transport
+  registers each token it sends; registering the slot's current token again costs a comparison.
 - Encoded needles, replaced in place: for each secret, the spellings in which an API most often
   echoes it — verbatim; form-urlencoded with `+` and with `%20` for a space; RFC 3986
   percent-encoding (the crate's own URL encoding); as the inside of a JSON string; JSON with `\/`
-  and lowercase `\uXXXX` escapes for non-ASCII characters; XML-escaped. Each occurrence is replaced
-  by `[redacted]`. Occurrences are found in the original text, overlapping ones included, and
+  and lowercase `\uXXXX` escapes for non-ASCII characters; XML-escaped; and each of these once more
+  for the secret form-urlencoded (with `+` and with `%20`) and percent-encoded, so that a value the
+  client sent encoded and the API echoes encoded once more is replaced in place. Every secret has
+  the same set of spellings, whether it was registered at construction or at run time. (Until 0.3.0
+  the client's constructor registered the three encoded forms of a credential field as secrets of
+  their own, and a token had none of them. The check for a secret inside another, below, needs the
+  set to be the same for every secret: the spellings of an encoded form registered by itself reach
+  one encoding further than those of a plain secret around it.) Each occurrence is replaced by
+  `[redacted]`. Occurrences are found in the original text, overlapping ones included, and
   overlapping or adjacent occurrences become one marker, so the order in which the spellings are
   searched does not matter. Empty secrets are ignored, and a secret given twice is one secret.
 - A decoded haystack, for every other dialect: lowercase percent-hex, other percent-encoding safe
@@ -533,10 +538,14 @@ holds. It is the only way to make a `Detail` from dynamic text.
     `Detail` is withheld.
   - Why it finds the case: an encoding that begins in the part shown is whole in the text in which
     the secrets inside it stand, and it begins in the part shown of that text, so the argument above
-    holds for it as it holds for the redacted text of a client without such secrets. Every encoding
-    the scrubber writes maps a character to its escape without regard to its neighbors, so a secret
-    that is part of another has, for each of its spellings, a spelling of the other around it, and
-    the check is made for the outer secret in whatever spelling the inner one is found.
+    holds for it as it holds for the redacted text of a client without such secrets. Every secret
+    has the same set of spellings, and every encoding the scrubber writes maps a character to its
+    escape without regard to its neighbors, also where two are applied one after the other. So a
+    secret that is part of another has, for each of its spellings, the same spelling of the other
+    around it, and the check is made for the outer secret in whatever spelling the inner one is
+    found: also the twice-encoded one (the login `bob@x.io` as `bob%2540x.io` inside a password
+    quoted percent-encoded twice with lowercase hex), and also when the outer secret is a token
+    registered at run time.
   - Cost: a client none of whose secrets is part of another never makes the check, and another
     client makes it only for an answer that quotes the inner secret there, as it is or inside the
     outer one: one more decoded prefix for each secret that holds a secret found. Whether to make it
