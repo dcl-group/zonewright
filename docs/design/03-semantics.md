@@ -374,7 +374,16 @@ Every network call has a timeout, retries are bounded (section 5.3), and polling
   accepted and its outcome is unknown. Repeating the call is safe.
 - The operation returns only after the provider-side operation is done, a removal included: whether
   a removal could return on acceptance is open until a read during a pending change has been
-  observed (section 13.4, item 40). It never waits for DNS propagation.
+  observed (section 13.4, item 40).
+- The crate does not wait for the public DNS to show a change: no operation of a client asks a name
+  server or a resolver, and watching a record appear at the zone's name servers is the inspector's
+  work, when the application asks for it (section 8). What a client waits for is the provider's own
+  acknowledgment that a change it accepted was applied, which is the polling above. What that
+  acknowledgment covers is the provider's to define. At Route 53 it is the status `INSYNC`, which
+  the API reference defines as "the changes have propagated to all Route 53 DNS servers" (quoted in
+  `src/providers/route53/api.rs`): there the wait does include the provider's own name servers, and
+  only those. The other four report that an action, a change or an operation is done, and their
+  sources say nothing of name servers.
 
 The worst-case duration of one operation is therefore a sum of bounded terms: lock wait, at most
 three attempts of each idempotent request at `request_timeout` each plus back-off, pacing delays
