@@ -29,7 +29,7 @@
 //!
 //! Tests live in `tests/<id>.rs` against the stateful mock in `dev/mock/src/<id>.rs`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use secrecy::{ExposeSecret as _, SecretString};
@@ -57,6 +57,19 @@ use super::config::{self, Project, SelectelV2Config, SelectelV2Credentials};
 /// Why a zone that exists cannot be used.
 const ZONE_DISABLED: &str = "the zone is disabled at the provider";
 
+/// Why a zone is not usable when the configured project holds more than one zone of its name.
+/// No setting selects a zone.
+const AMBIGUOUS_OWN: &str = "the configured project holds more than one zone of this name and \
+                             the client does not choose between them; only one zone of the \
+                             project may carry the name";
+
+/// Why a zone is not usable when the API lists several zones of its name and none of them is
+/// known to be the project's.
+const AMBIGUOUS_FOREIGN: &str = "the API lists several zones of this name and the client cannot \
+                                 tell that one of them belongs to the project of the token; \
+                                 configure the project that holds the zone (project_id or \
+                                 project_name)";
+
 /// The Selectel DNS v2 client.
 ///
 /// Authenticates with the OpenStack Keystone password exchange, scoped to one project, and
@@ -67,7 +80,11 @@ const ZONE_DISABLED: &str = "the zone is disabled at the provider";
 /// `ValueGuarantee::ReadThenWrite`).
 ///
 /// Zone identifiers are cached for the life of the client; a stale one is detected and
-/// resolved again.
+/// resolved again. A zone is found by its exact name; of several zones with that name the one
+/// of the configured project is used. When that leaves no single zone (the project holds more
+/// than one, or the API lists several and none is known to be the project's), every operation
+/// on the name is [`Error::Config`] and `check` reports the zone as not found with the reason:
+/// the client never picks one of them.
 pub struct SelectelV2 {
     config: SelectelV2Config,
     /// The API.
@@ -136,11 +153,15 @@ impl SelectelV2 {
     }
 
     /// The zone's identifier, looked up afresh. A missing zone is `Error::ZoneNotFound`, a
-    /// disabled one `Error::Rejected`.
+    /// disabled one `Error::Rejected`, and a name that several zones carry, of which the
+    /// configured project holds none or more than one, `Error::Config`.
     pub(super) async fn resolve_zone(&self, zone: &DomainName) -> Result<String, Error> {
         match self.find_zone(zone).await? {
             Lookup::Found(id) => Ok(id),
             Lookup::Missing => Err(Error::zone_not_found(zone.clone())),
+            Lookup::Ambiguous(why) => Err(Error::Config {
+                detail: Detail::constant(why),
+            }),
             Lookup::Disabled => Err(Error::Rejected {
                 status: None,
                 detail: Detail::constant(ZONE_DISABLED),
@@ -166,8 +187,12 @@ impl SelectelV2 {
 
     /// Looks the zone up by name. There is no endpoint for one zone by name: the listing is
     /// filtered by the name in Unicode and compared exactly, since the filter matches
-    /// substrings. Of several zones with the name, one of the token's project is preferred:
-    /// zones of other projects cannot be changed with this token.
+    /// substrings. Of several zones with the name, the one of the token's project is used:
+    /// zones of other projects cannot be changed with this token. When that leaves no single
+    /// zone (the project holds more than one of them, or none while the API lists several of
+    /// other projects, or the project of the token is not known), the name is ambiguous: the
+    /// client never takes "the first one". A single zone of the name is used whatever project
+    /// it states, as before: a write to a zone of another project is refused by the API.
     // Source: the OpenAPI has no zone-by-name path (`GET /zones/{zone_id}` only); lego `getZone`
     // (providers/dns/selectelv2/selectelv2.go) converts with `idna.ToUnicode` and compares
     // `zone.Name` with the FQDN.
@@ -183,13 +208,21 @@ impl SelectelV2 {
             .collect();
         // The listing obtained a token, so the project is normally known now.
         let project = self.own_project().ok();
-        let own = |z: &&Zone| project.is_some() && z.project_id == project;
-        let found = named.iter().find(own).or_else(|| named.first());
-        match found {
-            None => Ok(Lookup::Missing),
-            Some(z) if z.disabled == Some(true) => Ok(Lookup::Disabled),
-            Some(z) => Ok(Lookup::Found(path_id(&z.id)?.to_owned())),
+        let own: Vec<&Zone> = named
+            .iter()
+            .filter(|z| project.is_some() && z.project_id == project)
+            .collect();
+        let found = match (own.as_slice(), named.as_slice()) {
+            ([one], _) => one,
+            ([], []) => return Ok(Lookup::Missing),
+            ([], [one]) => one,
+            ([], _) => return Ok(Lookup::Ambiguous(AMBIGUOUS_FOREIGN)),
+            _ => return Ok(Lookup::Ambiguous(AMBIGUOUS_OWN)),
+        };
+        if found.disabled == Some(true) {
+            return Ok(Lookup::Disabled);
         }
+        Ok(Lookup::Found(path_id(&found.id)?.to_owned()))
     }
 
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
@@ -203,15 +236,23 @@ impl SelectelV2 {
             Lookup::Disabled => {
                 ZoneCheck::new(zone.clone(), false, Some(Detail::constant(ZONE_DISABLED)))
             }
+            Lookup::Ambiguous(why) => {
+                ZoneCheck::new(zone.clone(), false, Some(Detail::constant(why)))
+            }
         })
     }
 }
 
 /// What a lookup by name found.
 enum Lookup {
+    /// The one zone to use.
     Found(String),
+    /// No zone of the name.
     Missing,
+    /// The zone to use is disabled.
     Disabled,
+    /// Several zones of the name and no rule that leaves one: the reason.
+    Ambiguous(&'static str),
 }
 
 impl Provider for SelectelV2 {
@@ -243,27 +284,47 @@ impl Provider for SelectelV2 {
     /// Every enabled zone of the configured project, all pages. Zones of other projects that
     /// the API lists are left out; with a project given by name, its ID is the one the identity
     /// service states for the token. The identifiers are cached.
+    ///
+    /// A name that several zones of the project carry is listed once, but its identifier is
+    /// not cached: an operation on it looks it up and fails with `Error::Config`.
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
             .observe(self, async {
                 let zones = self.api.zones(None).await?;
                 let project = self.own_project()?;
                 let project = Some(project.as_str());
+                // `None`: several zones of the project carry the name under different
+                // identifiers. A disabled one counts: the lookup of an operation sees it too.
+                let mut ids: BTreeMap<DomainName, Option<String>> = BTreeMap::new();
                 let mut names = BTreeSet::new();
                 for zone in zones {
                     let foreign = zone
                         .project_id
                         .as_deref()
                         .is_some_and(|owner| Some(owner) != project);
-                    if zone.disabled == Some(true) || foreign {
+                    if foreign {
                         continue;
                     }
                     let (Ok(name), Ok(id)) = (DomainName::parse(&zone.name), path_id(&zone.id))
                     else {
                         continue;
                     };
-                    self.zones.insert(&name, id);
-                    names.insert(name);
+                    ids.entry(name.clone())
+                        .and_modify(|seen| {
+                            if seen.as_deref() != Some(id) {
+                                *seen = None;
+                            }
+                        })
+                        .or_insert_with(|| Some(id.to_owned()));
+                    if zone.disabled != Some(true) {
+                        names.insert(name);
+                    }
+                }
+                for name in &names {
+                    match ids.get(name) {
+                        Some(Some(id)) => self.zones.insert(name, id),
+                        _ => self.zones.forget(name),
+                    }
                 }
                 Ok(names.into_iter().map(ZoneInfo::new).collect())
             })

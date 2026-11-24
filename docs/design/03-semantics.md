@@ -380,3 +380,11 @@ identifier can go stale when a zone is deleted and created again.
   client resolves the zone again once and repeats the read before it concludes anything. In
   particular `remove_txt_value` does not return `NotPresent` on the strength of a stale identifier.
 - `check` always resolves zones afresh and refreshes the cache.
+- A zone name that resolves to more than one zone is never resolved to "the first one" (decided by
+  the maintainer on 2026-11-24, decision 85 of section 13.3). Where a client finds a zone's
+  identifier by its name and the credentials see several zones of that name between which the
+  client's own rule does not decide, every operation on the name is `Error::Config`, with a text
+  that names the situation and, where the client has one, the setting that selects a zone; `check`
+  reports the zone as not found with the same text; `list_zones` lists the name once and caches no
+  identifier for it. The rules that do decide, the setting that selects, and the clients this
+  applies to are in section 11.3. Clients whose API addresses a zone by its name have no such case.

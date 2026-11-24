@@ -437,6 +437,9 @@ impl Api {
     /// domain.
     // Source: the spec, `/domain/listAll`, `domain`: "Exact domain name match. Returns 0 or 1
     // result."
+    // More than one result therefore contradicts the specification and is `Error::Protocol`,
+    // not the `Error::Config` of a name that several zones carry (design section 3.8): the
+    // check is defensive.
     pub(super) async fn domain(&self, zone: &DomainName) -> Result<Option<Domain>, Error> {
         let url = self
             .base

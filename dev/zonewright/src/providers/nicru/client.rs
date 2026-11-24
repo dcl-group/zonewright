@@ -46,8 +46,11 @@ const COMMIT_BACKOFF: Duration = Duration::from_millis(200);
 const ZONE_SECONDARY: &str =
     "the zone is placed under a Secondary service, whose records this client cannot change";
 
-/// Why a zone listed under several DNS-master services cannot be used.
-const ZONE_AMBIGUOUS: &str = "the zone is listed under more than one DNS-master service";
+/// Why a zone listed under several DNS-master services cannot be used. No setting selects a
+/// service.
+const ZONE_AMBIGUOUS: &str = "the zone is listed under more than one DNS-master service of the \
+                              contract and the client does not choose between them; only one \
+                              of the services may hold the zone";
 
 /// Why a zone is refused whose staged changes may be this process's but cannot be shown to be.
 pub(super) const UNCONFIRMED_CHANGES: &str = "the zone has staged changes that this client \
@@ -397,15 +400,17 @@ impl Nicru {
     }
 
     /// The zone to write to, looked up afresh. A missing zone is `Error::ZoneNotFound`; a zone
-    /// of a Secondary service, or one listed under several DNS-master services, is
-    /// `Error::Rejected`.
+    /// of a Secondary service is `Error::Rejected`, and one listed under several DNS-master
+    /// services, where the client cannot tell which service holds its records, `Error::Config`.
     pub(super) async fn resolve_zone(&self, zone: &DomainName) -> Result<Zone, Error> {
         let zones = self.api.zones().await?;
         match lookup(&zones, zone) {
             Lookup::Found(found) => Ok(found),
             Lookup::Missing => Err(Error::zone_not_found(zone.clone())),
             Lookup::Secondary => Err(rejected(ZONE_SECONDARY)),
-            Lookup::Ambiguous => Err(rejected(ZONE_AMBIGUOUS)),
+            Lookup::Ambiguous => Err(Error::Config {
+                detail: Detail::constant(ZONE_AMBIGUOUS),
+            }),
         }
     }
 

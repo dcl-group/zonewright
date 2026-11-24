@@ -29,6 +29,12 @@ use super::config::{self, CloudRuConfig, CloudRuCredentials, DEFAULT_POLL_MS};
 /// Why a zone that exists cannot be used.
 const ZONE_READ_ONLY: &str = "the zone is read-only at the provider";
 
+/// Why a zone is not usable when the project has more than one zone of its name. No setting
+/// selects a zone.
+const AMBIGUOUS: &str = "the project has more than one public zone of this name and the client \
+                         does not choose between them; only one zone of the project may carry \
+                         the name";
+
 /// The Cloud.ru Evolution DNS client (public zones).
 ///
 /// Authenticates with an access key, exchanged for a bearer token that lives one hour. The
@@ -106,11 +112,13 @@ impl CloudRu {
     }
 
     /// The zone's identifier, looked up afresh. A missing zone is `Error::ZoneNotFound`, a
-    /// read-only one `Error::Rejected`.
+    /// read-only one `Error::Rejected`, and a name that two zones of the project carry
+    /// `Error::Config`.
     pub(super) async fn resolve_zone(&self, zone: &DomainName) -> Result<String, Error> {
         match self.find_zone(zone).await? {
             Lookup::Found(id) => Ok(id),
             Lookup::Missing => Err(Error::zone_not_found(zone.clone())),
+            Lookup::Ambiguous => Err(config::config(AMBIGUOUS)),
             Lookup::ReadOnly => Err(Error::Rejected {
                 status: None,
                 detail: Detail::constant(ZONE_READ_ONLY),
@@ -121,7 +129,8 @@ impl CloudRu {
 
     /// Looks the zone up by name in the project's listing: there is no endpoint for one zone by
     /// name, and the listing's filter is not used (see `Api::zones`). Two zones of the project
-    /// with the name are `Error::Protocol`: the client cannot tell which one holds the records.
+    /// with the name are ambiguous: the client cannot tell which one holds the records, and
+    /// never takes the first.
     async fn find_zone(&self, zone: &DomainName) -> Result<Lookup, Error> {
         let zones = self.api.zones(&self.config.project_id).await?;
         let mut named = zones
@@ -131,7 +140,7 @@ impl CloudRu {
             return Ok(Lookup::Missing);
         };
         if named.next().is_some() {
-            return Err(several_zones());
+            return Ok(Lookup::Ambiguous);
         }
         if found.read_only {
             return Ok(Lookup::ReadOnly);
@@ -164,22 +173,23 @@ impl CloudRu {
             Lookup::ReadOnly => {
                 ZoneCheck::new(zone.clone(), false, Some(Detail::constant(ZONE_READ_ONLY)))
             }
+            Lookup::Ambiguous => {
+                ZoneCheck::new(zone.clone(), false, Some(Detail::constant(AMBIGUOUS)))
+            }
         })
-    }
-}
-
-fn several_zones() -> Error {
-    Error::Protocol {
-        detail: Detail::constant("the project has more than one public zone with this name"),
-        maybe_applied: false,
     }
 }
 
 /// What a lookup by name found.
 enum Lookup {
+    /// The one zone of the name.
     Found(String),
+    /// No zone of the name.
     Missing,
+    /// The one zone of the name is read-only.
     ReadOnly,
+    /// Two or more zones of the project carry the name.
+    Ambiguous,
 }
 
 impl Provider for CloudRu {
@@ -211,7 +221,7 @@ impl Provider for CloudRu {
     /// identifiers are cached.
     ///
     /// A name that two zones of the project carry is listed, but its identifier is not cached:
-    /// an operation on it looks it up and fails with `Error::Protocol`.
+    /// an operation on it looks it up and fails with `Error::Config`.
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
             .observe(self, async {

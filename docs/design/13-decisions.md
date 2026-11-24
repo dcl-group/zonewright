@@ -363,5 +363,19 @@ Added later:
     a tag in either case; its equality ignores the case of the tag, which keeps
     `from_data(to_data(x)) == x` and is how RFC 8659 section 4.1 matches tags. Rejected: only a
     clearer error text, which leaves the three paths disagreeing.
+85. **Several zones of one name are a `Config` error in every client, and no client picks one.**
+    Decided by the maintainer on 2026-11-24. Sections 3.8 and 11.3. The clients that look a zone up
+    by name answered the same situation with three kinds (`Config` in VK Cloud, Yandex Cloud, Route
+    53 and Google Cloud DNS; `Protocol` in Cloud.ru; `Rejected` in nic.ru), and two chose silently:
+    Selectel v2 took the first listed zone when the project held several or none, Cloudflare the
+    first active one. An application cannot repeat its way out of the situation and the provider did
+    nothing wrong, so it is `Config`: what has to change is which zones the credentials see, or the
+    setting that selects one (`hosted_zone_id`, `managed_zones`, `zone_ids`, the Selectel project).
+    The rules that decide without guessing stay: a zone of the token's project before zones of other
+    projects (Selectel v2), a public zone before private ones (Route 53, Google Cloud DNS, Yandex
+    Cloud), an active zone before inactive ones (Cloudflare). Porkbun keeps `Protocol` for two
+    domains in the answer to an exact-match request, which its specification rules out. Rejected:
+    `Protocol`, which says the provider's answer is wrong; a new error kind, which no application
+    would handle differently from `Config`.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

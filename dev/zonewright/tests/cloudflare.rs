@@ -1183,6 +1183,86 @@ async fn cloudflare_zone_lookup_matches_exactly_and_prefers_active() {
     assert_eq!(mock.control().txt_values(NAME), ["AAA"]);
 }
 
+/// Two active zones of one name with different identifiers in the token's listing: the client
+/// never takes the first. Every operation on the name is `Config` with a text that says so and
+/// nothing is written to either zone; `check` reports the zone as not found with the same
+/// reason; `list_zones` lists the name once and caches no identifier for it.
+#[tokio::test]
+async fn cloudflare_several_active_zones_with_one_name_are_a_config_error() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let first = control.zone_id("example.org");
+    let second = control.insert_zone("example.org");
+    assert_ne!(first, second);
+    let ambiguous = |e: Error| {
+        assert_eq!(e.kind(), ErrorKind::Config, "{e:?}");
+        assert!(
+            e.to_string()
+                .contains("more than one active zone of this name"),
+            "{e}"
+        );
+    };
+    ambiguous(add(&client, "AAA").await.unwrap_err());
+    ambiguous(remove(&client, "AAA").await.unwrap_err());
+    ambiguous(client.list_rrsets(&zone()).await.unwrap_err());
+    ambiguous(
+        client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap_err(),
+    );
+    let set = rrset(NAME, RecordType::TXT, None, &["\"v\""]);
+    ambiguous(
+        client
+            .set_rrset(&zone(), &set, Expect::Any)
+            .await
+            .unwrap_err(),
+    );
+    ambiguous(
+        client
+            .delete_rrset(&zone(), &name(), RecordType::TXT, Expect::Any)
+            .await
+            .unwrap_err(),
+    );
+    let report = client.check(&[zone()]).await.unwrap();
+    assert!(report.credentials_verified);
+    assert!(!report.zones[0].found);
+    let detail = report.zones[0].detail.as_ref().unwrap();
+    assert!(
+        detail.as_str().contains("more than one active zone"),
+        "{detail}"
+    );
+    let listed = client.list_zones().await.unwrap();
+    assert_eq!(listed.iter().filter(|z| z.name == zone()).count(), 1);
+    // The listing cached nothing for the name: the next operation looks it up and refuses.
+    ambiguous(add(&client, "AAA").await.unwrap_err());
+    assert_eq!(writes(&mock), 0);
+    assert_eq!(record_writes(&mock), 0);
+    // No request went to a path of either zone.
+    for entry in mock.log().entries() {
+        assert!(!entry.path.contains(&first), "{}", entry.path);
+        assert!(!entry.path.contains(&second), "{}", entry.path);
+    }
+}
+
+/// Two listed entries of one name with the same identifier are one zone, not two.
+#[tokio::test]
+async fn cloudflare_a_zone_listed_twice_is_one_zone() {
+    let (mock, client) = setup().await;
+    let real = mock.control().zone_id("example.org");
+    let body = serde_json::json!({
+        "success": true, "errors": [], "messages": [],
+        "result": [
+            {"id": real, "name": "example.org", "status": "active"},
+            {"id": real, "name": "example.org", "status": "active"},
+        ],
+        "result_info": {"page": 1, "per_page": 50, "count": 2, "total_count": 2, "total_pages": 1},
+    });
+    mock.faults()
+        .push(Fault::on("GET", ZONES).respond(200, body.to_string()));
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+}
+
 /// The status of a stale zone identifier is not documented. A read refused under a cached
 /// identifier (here `400` and `403`) makes the client look the zone up again and repeat the
 /// read once; under a freshly looked-up identifier the refusal is the error, and nothing is

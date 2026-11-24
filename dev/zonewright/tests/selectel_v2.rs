@@ -1523,6 +1523,117 @@ async fn selectel_v2_foreign_project_zone() {
     }
 }
 
+/// Several zones of one name. The zone of the configured project is used when it is the only
+/// one of the project; otherwise the client never takes the first: two zones of the project,
+/// and two zones of other projects with none of the project's, are `Config` for every
+/// operation on the name, with a text that says which, and nothing is written. `check` reports
+/// the zone as not found with the same reason; `list_zones` lists a name of the project once
+/// and caches no identifier for an ambiguous one.
+#[tokio::test]
+async fn selectel_v2_several_zones_with_one_name() {
+    let another = |name: &str, project: &str| SeedZone {
+        name: name.into(),
+        project_id: project.into(),
+    };
+    let every_operation_is = |text: &'static str| {
+        move |e: Error| {
+            assert_eq!(e.kind(), ErrorKind::Config, "{e:?}");
+            assert!(e.to_string().contains(text), "{e}");
+        }
+    };
+
+    // One of the project and one of another project: the project's zone is used.
+    let mut seed = Seed::standard();
+    seed.zones.push(another("example.org.", "project-b"));
+    seed.list_foreign_zones = true;
+    let (mock, client) = setup_with(seed).await;
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    let own = mock
+        .control()
+        .zones()
+        .into_iter()
+        .find(|z| z.name == "example.org." && z.project_id == "project-a")
+        .unwrap();
+    let written = mock.control().rrsets();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].zone_id, own.id);
+    let report = client.check(&[zone()]).await.unwrap();
+    assert!(report.zones[0].found);
+
+    // Two of the project.
+    let mut seed = Seed::standard();
+    seed.zones.push(another("example.org.", "project-a"));
+    let (mock, client) = setup_with(seed).await;
+    let ambiguous = every_operation_is("the configured project holds more than one zone");
+    ambiguous(add(&client, "AAA").await.unwrap_err());
+    ambiguous(remove(&client, "AAA").await.unwrap_err());
+    ambiguous(client.list_rrsets(&zone()).await.unwrap_err());
+    ambiguous(
+        client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap_err(),
+    );
+    let set = rrset(NAME, RecordType::TXT, None, &["\"v\""]);
+    ambiguous(
+        client
+            .set_rrset(&zone(), &set, Expect::Any)
+            .await
+            .unwrap_err(),
+    );
+    ambiguous(
+        client
+            .delete_rrset(&zone(), &name(), RecordType::TXT, Expect::Any)
+            .await
+            .unwrap_err(),
+    );
+    let report = client.check(&[zone()]).await.unwrap();
+    assert!(report.credentials_verified);
+    assert!(!report.zones[0].found);
+    let detail = report.zones[0].detail.as_ref().unwrap();
+    assert!(
+        detail.as_str().contains("more than one zone of this name"),
+        "{detail}"
+    );
+    let listed = client.list_zones().await.unwrap();
+    assert_eq!(listed.iter().filter(|z| z.name == zone()).count(), 1);
+    // The listing cached nothing for the name: the next operation looks it up and refuses.
+    ambiguous(add(&client, "AAA").await.unwrap_err());
+    assert_eq!(writes(&mock), 0);
+    assert_eq!(mock.log().count(None, RRSETS), 0);
+    assert!(mock.control().rrsets().is_empty());
+
+    // Two of other projects and none of the project's.
+    let mut seed = Seed::standard();
+    seed.zones.push(another("example.net.", "project-b"));
+    seed.zones.push(another("example.net.", "project-c"));
+    seed.list_foreign_zones = true;
+    let (mock, client) = setup_with(seed).await;
+    let foreign = dn("example.net");
+    let ambiguous = every_operation_is("the API lists several zones of this name");
+    ambiguous(
+        client
+            .add_txt_value(
+                &foreign,
+                &dn("_acme-challenge.example.net"),
+                &txt("AAA"),
+                None,
+            )
+            .await
+            .unwrap_err(),
+    );
+    ambiguous(client.list_rrsets(&foreign).await.unwrap_err());
+    let report = client.check(&[foreign.clone(), zone()]).await.unwrap();
+    assert!(!report.zones[0].found);
+    let detail = report.zones[0].detail.as_ref().unwrap();
+    assert!(detail.as_str().contains("project_id"), "{detail}");
+    assert!(report.zones[1].found);
+    assert_eq!(writes(&mock), 0);
+    assert_eq!(mock.log().count(None, RRSETS), 0);
+    // The project's own zone is not affected.
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+}
+
 #[tokio::test]
 async fn selectel_v2_check_reports_zones() {
     let (mock, client) = setup().await;

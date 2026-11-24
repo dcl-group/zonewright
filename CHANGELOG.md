@@ -76,6 +76,30 @@ All notable changes to this crate are recorded in this file. The format follows
   EdgeCenter and Azure DNS, whose APIs return the tag as a field of its own, read a CAA record whose
   tag has upper-case letters as canonical data with the tag in lower case, as Cloudflare and
   DigitalOcean already did; before, such a record was non-canonical data.
+- Several zones of one name: every client that finds a zone by its name answers `Error::Config` when
+  the credentials see more than one zone of that name and the client's rule does not decide between
+  them, and no client picks one. The text names the situation and, where there is one, the setting
+  that selects a zone. `check` reports such a zone as not found with the same text, and `list_zones`
+  lists the name once. What changes for an application:
+  - Cloud.ru: two zones of the project with one name were `Error::Protocol`, and `check` failed with
+    that error; now operations fail with `Error::Config` and `check` succeeds with the zone reported
+    as not found.
+  - nic.ru: a zone listed under more than one DNS-master service was `Error::Rejected`; now
+    `Error::Config`.
+  - Selectel v2: of several zones with the name, the one of the configured project is still used.
+    When the project holds more than one, or the API lists several and none of them is the
+    project's, the client used the first one listed; now every operation on the name is
+    `Error::Config`. `list_zones` no longer caches an identifier for a name that several zones of
+    the project carry.
+  - Cloudflare: of several zones with the name, the active one is still used. When the token's
+    listing holds more than one active zone of the name, the client used the first one listed; now
+    every operation on the name is `Error::Config`, and a token granted on one of the zones only
+    resolves it. `list_zones` no longer caches an identifier for such a name.
+  - VK Cloud, Yandex Cloud, Route 53 and Google Cloud DNS already answered `Error::Config` and are
+    unchanged.
+
+  An application that handled `ErrorKind::Protocol` or `ErrorKind::Rejected` for this case handles
+  `ErrorKind::Config` instead.
 
 - Clients that exchange their credentials for a token (Selectel v2, VK Cloud, Yandex Cloud,
   Cloud.ru, nic.ru, Google Cloud DNS, Azure DNS): a token is kept for at least 30 seconds, whatever

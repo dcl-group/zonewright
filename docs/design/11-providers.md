@@ -170,14 +170,15 @@ Behavior that the design fixes because the generic sections cannot:
   or a non-string page token, is `Error::Protocol`. A record name without a trailing dot that can be
   read both as relative to the zone and as a full name inside it is `Error::Protocol` when either
   reading is the requested name: the form the API uses is not documented, and the client does not
-  guess. Two zones with one name, and a listed record of another zone, are `Error::Protocol`. A
-  record with GSLB links answers from its links, not from its values: it is not an rrset (section
-  3.4), a listing skips it, and every record-level operation and TXT value operation at its name and
-  type is `Error::Rejected` after the read. The read again before every write (section 3.5) is the
-  layers' `reread_before_write`. In the record layer the refusal of a read-only record, which needs
-  the read, and that of a wildcard NS record are made before that second read
-  (`WholeSet::check_write`); in the TXT value operations a read-only record is refused at the write,
-  after it.
+  guess. A listed record of another zone is `Error::Protocol`. Two zones of the project with one
+  name are `Error::Config` for every operation on the name (section 3.8): no setting selects one of
+  them, so only one zone of the project may carry the name. A record with GSLB links answers from
+  its links, not from its values: it is not an rrset (section 3.4), a listing skips it, and every
+  record-level operation and TXT value operation at its name and type is `Error::Rejected` after the
+  read. The read again before every write (section 3.5) is the layers' `reread_before_write`. In the
+  record layer the refusal of a read-only record, which needs the read, and that of a wildcard NS
+  record are made before that second read (`WholeSet::check_write`); in the TXT value operations a
+  read-only record is refused at the write, after it.
 - `hetzner`. Only zones in primary mode are usable; a secondary zone is reported by `check` as not
   found with a detail, and operations on it are `Error::Rejected`. Values are removed using exactly
   the text the API returned. An rrset with `ttl: null` ("If not set, the Zone's Default TTL is
@@ -218,8 +219,9 @@ Behavior that the design fixes because the generic sections cannot:
   (`Error::Rejected`). A record without `<ttl>` takes the zone's default (Docs 4.6) and reads as the
   provider's default (`Requestable`): a record staged without `<ttl>` gets it, and a switch to it
   from a number, like any TTL change, stages the value again (without `<ttl>`) and deletes the old
-  record. A zone under a Secondary service, or listed under more than one DNS-master service, is not
-  usable.
+  record. A zone under a Secondary service is not usable (`Error::Rejected`). A zone listed under
+  more than one DNS-master service of the contract is `Error::Config` (section 3.8): the client
+  cannot tell which service holds its records and has no setting that selects one.
 - `regru`. `check` calls the API's no-operation request, which the documentation describes as
   requiring valid credentials, on every call; `credentials_verified` is always true. No function
   sets a TTL and the listing states none: every set reads with the provider's default, which a write
@@ -318,8 +320,12 @@ Behavior that the design fixes because the generic sections cannot:
   so an add puts the value next to it and a removal answers `NotPresent`. A project given by name is
   scoped within the account's Keystone domain, and the project ID the identity service states for
   the token tells the project's zones from others; of several zones with the requested name, the one
-  of that project is used. `check` exchanges the credentials for a new token even when one is
-  cached.
+  of that project is used. When that leaves no single zone, the name is `Error::Config` (section
+  3.8): the project holds more than one zone of the name, which no setting resolves, or the API
+  lists several and none is known to be the project's, which the settings `project_id` or
+  `project_name` resolve by naming the project that holds the zone. A single zone of the name is
+  used whatever project it states, and a write to a zone of another project is refused by the API
+  (`Forbidden`). `check` exchanges the credentials for a new token even when one is cached.
 - `timeweb_cloud`. Records are created, updated and deleted with the `v2` calls
   (`POST /v2/domains/{name}/dns-records`, `PATCH` and `DELETE /v2/domains/{name}/dns-records/{id}`),
   where `name` is the owner name: the domain for the apex, the full name below it. The deprecated
@@ -361,13 +367,19 @@ Behavior that the design fixes because the generic sections cannot:
   explicit TTL for a proxied record is `InvalidInput`; the provider's default is what a proxied
   record has anyway. The `ttl` setting accepts `"provider_default"` and, with the same meaning, the
   stored `1`. Both refusals are made in the record layer's `check_plan` hook, over the whole plan,
-  before any write.
+  before any write. The zone is found by exact name among the zones the token sees; of several with
+  that name the active one is used, and more than one active zone in the token's listing is
+  `Error::Config` (section 3.8). No setting selects a zone; a token granted on one of the zones only
+  resolves it. Whether two active zones of one name can be listed to one token is not documented, so
+  the case is refused rather than assumed away.
 - `digitalocean`. A host name stated as exactly `@` in the data of a CNAME, NS, MX or SRV record
   reads as the domain's name.
-- `vk_cloud`. The documented update (`PUT`) carries no TTL and, for A, AAAA and SRV, no value, so a
-  replacement deletes and creates records, except a CNAME, which is replaced by one in-place `PUT`
-  of its target. A TTL change of a record that stays (a CNAME changed in place included) is refused
-  with `InvalidInput` in `check_plan`, before any write.
+- `vk_cloud`. Two zones of the project with one name and different identifiers are `Error::Config`
+  (section 3.8; lego takes the first match); no setting selects one. The documented update (`PUT`)
+  carries no TTL and, for A, AAAA and SRV, no value, so a replacement deletes and creates records,
+  except a CNAME, which is replaced by one in-place `PUT` of its target. A TTL change of a record
+  that stays (a CNAME changed in place included) is refused with `InvalidInput` in `check_plan`,
+  before any write.
 - `yandex_360`. The listing has no filter by name or type, and its documentation leaves the name
   form open: the list page describes the record field `name` as "Полное доменное имя" ("full domain
   name", word for word the description of the `domain` path parameter, with the example `example`),

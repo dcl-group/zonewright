@@ -1491,7 +1491,9 @@ async fn nicru_list_zones() {
 }
 
 /// A zone of a Secondary service cannot be written: `Rejected`, nothing staged, and `check`
-/// reports it not found with a detail. A zone listed under two DNS-master services likewise.
+/// reports it not found with a detail. A zone listed under two DNS-master services is a name
+/// the client cannot resolve to one zone: every operation on it is `Config` with a text that
+/// says so, nothing is staged, and `check` reports it not found with the same reason.
 #[tokio::test]
 async fn nicru_secondary_and_ambiguous_zones_are_refused() {
     let (mock, client) = setup().await;
@@ -1508,8 +1510,35 @@ async fn nicru_secondary_and_ambiguous_zones_are_refused() {
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
     control.insert_zone("example.org", "otherservice", true);
-    let e = add(&client, "v1").await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    let ambiguous = |e: Error| {
+        assert_eq!(e.kind(), ErrorKind::Config, "{e:?}");
+        assert!(
+            e.to_string().contains("more than one DNS-master service"),
+            "{e}"
+        );
+    };
+    ambiguous(add(&client, "v1").await.unwrap_err());
+    ambiguous(remove(&client, "v1").await.unwrap_err());
+    ambiguous(client.list_rrsets(&zone()).await.unwrap_err());
+    ambiguous(
+        client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap_err(),
+    );
+    let set = rr(NAME, RecordType::TXT, None, &["\"v1\""]);
+    ambiguous(
+        client
+            .set_rrset(&zone(), &set, Expect::Any)
+            .await
+            .unwrap_err(),
+    );
+    ambiguous(
+        client
+            .delete_rrset(&zone(), &name(), RecordType::TXT, Expect::Any)
+            .await
+            .unwrap_err(),
+    );
     assert_eq!(writes(&mock), 0);
     let report = client
         .check(&[dn("secondary.example"), zone()])
@@ -1519,6 +1548,14 @@ async fn nicru_secondary_and_ambiguous_zones_are_refused() {
         assert!(!check.found);
         assert!(check.detail.is_some());
     }
+    let detail = report.zones[1].detail.as_ref().unwrap();
+    assert!(
+        detail.as_str().contains("more than one DNS-master service"),
+        "{detail}"
+    );
+    // The name is listed once.
+    let listed = client.list_zones().await.unwrap();
+    assert_eq!(listed.iter().filter(|z| z.name == zone()).count(), 1);
 }
 
 // ---- Requests ----------------------------------------------------------------------------------

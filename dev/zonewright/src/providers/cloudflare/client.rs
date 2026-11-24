@@ -1,7 +1,7 @@
 //! The Cloudflare client: construction, `Debug`, zone resolution and the [`Provider`]
 //! implementation. The layout of a provider module is described in the Selectel v2 client.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use secrecy::{ExposeSecret as _, SecretString};
@@ -28,6 +28,13 @@ use super::config::{self, CloudflareConfig, CloudflareCredentials};
 /// Why a zone that exists cannot be used.
 const ZONE_NOT_ACTIVE: &str = "the zone is not active at the provider";
 
+/// Why a zone is not usable when the token sees more than one active zone of its name. The
+/// client has no setting that selects a zone; the token's own grant does.
+// Source for the remedy: the token is granted on zones (`meta.rs`, the help of `api_token`).
+const AMBIGUOUS: &str = "the token sees more than one active zone of this name and the client \
+                         does not choose between them; use a token that is granted on one of \
+                         them only";
+
 /// The Cloudflare DNS client (API v4).
 ///
 /// Authenticates with an API token in `Authorization: Bearer`. The native unit is the
@@ -40,7 +47,11 @@ const ZONE_NOT_ACTIVE: &str = "the zone is not active at the provider";
 /// (`Preconditions::ReadThenWrite`).
 ///
 /// Zone identifiers are cached for the life of the client; a stale one is detected and
-/// resolved again.
+/// resolved again. A zone is found by its exact name among the zones the token sees, and of
+/// several with that name the active one is used; when the listing holds more than one active
+/// zone of the name, every operation on the name is [`Error::Config`] and `check` reports the
+/// zone as not found with that reason, since the client has no setting that selects a zone. A
+/// token granted on one of the zones only resolves it.
 pub struct Cloudflare {
     config: CloudflareConfig,
     /// The API.
@@ -95,11 +106,15 @@ impl Cloudflare {
     }
 
     /// The zone's identifier, looked up afresh. A missing zone is `Error::ZoneNotFound`, an
-    /// inactive one `Error::Rejected`.
+    /// inactive one `Error::Rejected`, and a name that several active zones carry
+    /// `Error::Config`.
     pub(super) async fn resolve_zone(&self, zone: &DomainName) -> Result<String, Error> {
         match self.find_zone(zone).await? {
             Lookup::Found(id) => Ok(id),
             Lookup::Missing => Err(Error::zone_not_found(zone.clone())),
+            Lookup::Ambiguous => Err(Error::Config {
+                detail: Detail::constant(AMBIGUOUS),
+            }),
             Lookup::NotActive => Err(Error::Rejected {
                 status: None,
                 detail: Detail::constant(ZONE_NOT_ACTIVE),
@@ -122,7 +137,12 @@ impl Cloudflare {
     }
 
     /// Looks the zone up by name and compares the names exactly. Of several zones with the
-    /// name, an active one is preferred.
+    /// name, the active one is used: records are served only for an active zone. Two active
+    /// zones with different identifiers are ambiguous, never "the first one": nothing in the
+    /// listing says which of them the caller means.
+    // Source: the schema, `zones_zone.status` (`initializing`, `pending`, `active`, `moved`).
+    // No source says that two active zones of one name cannot be listed to one token, so the
+    // case is refused rather than assumed away.
     async fn find_zone(&self, zone: &DomainName) -> Result<Lookup, Error> {
         let named: Vec<api::Zone> = self
             .api
@@ -131,12 +151,20 @@ impl Cloudflare {
             .into_iter()
             .filter(|z| DomainName::parse(&z.name).is_ok_and(|name| &name == zone))
             .collect();
-        let found = named.iter().find(|z| z.is_active()).or(named.first());
-        match found {
-            None => Ok(Lookup::Missing),
-            Some(z) if !z.is_active() => Ok(Lookup::NotActive),
-            Some(z) => Ok(Lookup::Found(path_id(&z.id)?.to_owned())),
+        let mut found: Option<&str> = None;
+        for z in named.iter().filter(|z| z.is_active()) {
+            let id = path_id(&z.id)?;
+            match found {
+                None => found = Some(id),
+                Some(first) if first == id => {}
+                Some(_) => return Ok(Lookup::Ambiguous),
+            }
         }
+        Ok(match found {
+            Some(id) => Lookup::Found(id.to_owned()),
+            None if named.is_empty() => Lookup::Missing,
+            None => Lookup::NotActive,
+        })
     }
 
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
@@ -150,15 +178,23 @@ impl Cloudflare {
             Lookup::NotActive => {
                 ZoneCheck::new(zone.clone(), false, Some(Detail::constant(ZONE_NOT_ACTIVE)))
             }
+            Lookup::Ambiguous => {
+                ZoneCheck::new(zone.clone(), false, Some(Detail::constant(AMBIGUOUS)))
+            }
         })
     }
 }
 
 /// What a lookup by name found.
 enum Lookup {
+    /// Exactly one active zone.
     Found(String),
+    /// No zone of the name.
     Missing,
+    /// Zones of the name, none of them active.
     NotActive,
+    /// Several active zones of the name with different identifiers.
+    Ambiguous,
 }
 
 impl Provider for Cloudflare {
@@ -187,10 +223,14 @@ impl Provider for Cloudflare {
     }
 
     /// Every active zone the token can see, all pages. The identifiers are cached.
+    ///
+    /// A name that several active zones carry is listed once, but its identifier is not
+    /// cached: an operation on it looks it up and fails with `Error::Config`.
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
             .observe(self, async {
-                let mut names = BTreeSet::new();
+                // `None`: several active zones carry the name under different identifiers.
+                let mut ids: BTreeMap<DomainName, Option<String>> = BTreeMap::new();
                 for zone in self.api.zones(None).await? {
                     if !zone.is_active() {
                         continue;
@@ -199,10 +239,21 @@ impl Provider for Cloudflare {
                     else {
                         continue;
                     };
-                    self.zones.insert(&name, id);
-                    names.insert(name);
+                    ids.entry(name)
+                        .and_modify(|seen| {
+                            if seen.as_deref() != Some(id) {
+                                *seen = None;
+                            }
+                        })
+                        .or_insert_with(|| Some(id.to_owned()));
                 }
-                Ok(names.into_iter().map(ZoneInfo::new).collect())
+                for (name, id) in &ids {
+                    match id {
+                        Some(id) => self.zones.insert(name, id),
+                        None => self.zones.forget(name),
+                    }
+                }
+                Ok(ids.into_keys().map(ZoneInfo::new).collect())
             })
             .await
     }

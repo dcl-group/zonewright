@@ -1695,21 +1695,60 @@ async fn cloud_ru_zone_not_found() {
     assert_eq!(writes(&mock), 0);
 }
 
-/// Two zones of the project with one name: the client cannot tell which holds the records, so
-/// every operation on the name is `Protocol`; `list_zones` lists the name but does not cache an
-/// identifier for it.
+/// Two zones of the project with one name: the client cannot tell which holds the records and
+/// never takes the first, so every operation on the name is `Config` with a text that says so;
+/// `check` reports the zone as not found with the same reason, and `list_zones` lists the name
+/// but does not cache an identifier for it.
 #[tokio::test]
-async fn cloud_ru_several_zones_with_one_name_are_protocol() {
+async fn cloud_ru_several_zones_with_one_name_are_a_config_error() {
     let (mock, client) = setup().await;
     mock.control().insert_zone(ZONE, PROJECT);
-    let e = add(&client, "AAA").await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
-    let e = client.check(&[zone()]).await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    let ambiguous = |e: Error| {
+        assert_eq!(e.kind(), ErrorKind::Config, "{e:?}");
+        assert!(
+            e.to_string()
+                .contains("more than one public zone of this name"),
+            "{e}"
+        );
+    };
+    ambiguous(add(&client, "AAA").await.unwrap_err());
+    ambiguous(remove(&client, "AAA").await.unwrap_err());
+    ambiguous(client.list_rrsets(&zone()).await.unwrap_err());
+    ambiguous(
+        client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap_err(),
+    );
+    let set = rrset_of(
+        NAME,
+        RecordType::TXT,
+        None,
+        vec![rd(RecordType::TXT, "\"v\"")],
+    );
+    ambiguous(
+        client
+            .set_rrset(&zone(), &set, Expect::Any)
+            .await
+            .unwrap_err(),
+    );
+    ambiguous(
+        client
+            .delete_rrset(&zone(), &name(), RecordType::TXT, Expect::Any)
+            .await
+            .unwrap_err(),
+    );
+    let report = client.check(&[zone()]).await.unwrap();
+    assert!(report.credentials_verified);
+    assert!(!report.zones[0].found);
+    let detail = report.zones[0].detail.as_ref().unwrap();
+    assert!(
+        detail.as_str().contains("more than one public zone"),
+        "{detail}"
+    );
     let zones = client.list_zones().await.unwrap();
     assert_eq!(zones.len(), 1);
-    let e = remove(&client, "AAA").await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    ambiguous(remove(&client, "AAA").await.unwrap_err());
     assert_eq!(writes(&mock), 0);
 }
 
