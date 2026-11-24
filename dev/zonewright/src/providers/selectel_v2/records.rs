@@ -220,6 +220,7 @@ impl WholeSet for SelectelV2 {
                             "the provider's encoding of this record data is not established",
                         ),
                         code: None,
+                        maybe_applied: false,
                     })?,
                     disabled: false,
                 }),

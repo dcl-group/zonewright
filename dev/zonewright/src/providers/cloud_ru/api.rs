@@ -406,6 +406,7 @@ impl Api {
         if response.status() == 400 {
             return Err(Error::Auth {
                 detail: self.http.body_detail(&response),
+                maybe_applied: false,
             });
         }
         if !response.is_success() {
@@ -640,6 +641,7 @@ impl Api {
                     None => Detail::constant("the provider's operation failed"),
                 },
                 code: status.code.and_then(|code| self.rpc_code(code)),
+                maybe_applied: false,
             }),
         }
     }

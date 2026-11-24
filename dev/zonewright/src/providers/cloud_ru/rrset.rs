@@ -206,6 +206,7 @@ impl CloudRu {
                 detail: Detail::constant(
                     "a record of this name and type was created between the read and the write",
                 ),
+                maybe_applied: false,
             }),
             None => Err(refusal),
         }
@@ -259,6 +260,7 @@ impl CloudRu {
                             "the record was found again after its delete was answered \"not \
                              found\"; the zone changed between the read and the delete",
                         ),
+                        maybe_applied: false,
                     }),
                 }
             }
@@ -340,6 +342,7 @@ pub(super) fn writable(record: &Record) -> Result<(), Error> {
             status: None,
             detail: Detail::constant("the record is read-only at the provider"),
             code: None,
+            maybe_applied: false,
         });
     }
     Ok(())
@@ -352,6 +355,7 @@ fn vanished() -> Error {
         detail: Detail::constant(
             "the zone or the record was removed between the read and the write",
         ),
+        maybe_applied: false,
     }
 }
 

@@ -30,9 +30,14 @@ pub enum Error {
     Config {
         /// What is wrong. Never quotes a configured value.
         detail: Detail,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule. Every variant a call
+        /// can return has this field.
+        maybe_applied: bool,
     },
 
-    /// The provider's cargo feature is not enabled in this build.
+    /// The provider's cargo feature is not enabled in this build. Returned when a client is
+    /// built, never by a call of one, so it is the one kind without `maybe_applied`.
     #[error("provider {provider} is not compiled into this build")]
     #[non_exhaustive]
     NotCompiled {
@@ -48,6 +53,9 @@ pub enum Error {
         provider: ProviderId,
         /// The operation.
         operation: Operation,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 
     /// The record type is outside the provider's `record_types`, or a write was asked for a
@@ -59,6 +67,9 @@ pub enum Error {
         provider: ProviderId,
         /// The record type.
         rtype: RecordType,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 
     /// The request cannot be sent as given: a value the provider's encoding cannot carry, a TTL
@@ -70,6 +81,9 @@ pub enum Error {
         detail: Detail,
         /// The provider's own code for the refusal, when it gave one.
         code: Option<ProviderCode>,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 
     /// The owner name is not the zone or below it.
@@ -80,6 +94,9 @@ pub enum Error {
         name: DomainName,
         /// The zone.
         zone: DomainName,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 
     /// The zone does not exist at the provider or is not visible to these credentials.
@@ -88,6 +105,9 @@ pub enum Error {
     ZoneNotFound {
         /// The zone.
         zone: DomainName,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 
     /// The proxy of the context ([`ContextOptions::proxy`]) refused the proxy credentials, or
@@ -100,7 +120,11 @@ pub enum Error {
     /// [`ContextOptions::proxy`]: crate::ContextOptions::proxy
     #[error("the proxy refused the proxy credentials; check proxy.username and proxy.password")]
     #[non_exhaustive]
-    ProxyAuth {},
+    ProxyAuth {
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
+    },
 
     /// The provider did not accept the credentials.
     #[error("provider authentication failed: {detail}")]
@@ -108,6 +132,9 @@ pub enum Error {
     Auth {
         /// The provider's reason, scrubbed.
         detail: Detail,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 
     /// The credentials are valid but lack a permission.
@@ -116,6 +143,9 @@ pub enum Error {
     Forbidden {
         /// The provider's reason, scrubbed.
         detail: Detail,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 
     /// The provider's rate limit was reached. `retry_after` is how long to wait, counted from
@@ -125,6 +155,9 @@ pub enum Error {
     RateLimited {
         /// How long to wait, when the provider said.
         retry_after: Option<Duration>,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 
     /// The caller's `Expect` does not hold for the rrset as it is at the provider. Repeating the
@@ -134,15 +167,21 @@ pub enum Error {
     PreconditionFailed {
         /// What did not hold.
         detail: Detail,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 
     /// The provider detected that the rrset changed between this operation's read and its
-    /// write, and nothing was written. Repeating the call reads the new state.
+    /// write, and refused the write. Repeating the call reads the new state.
     #[error("concurrent change: {detail}")]
     #[non_exhaustive]
     Conflict {
         /// What changed.
         detail: Detail,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 
     /// Network failure, timeout, a 5xx answer, or a provider-side operation still running.
@@ -168,6 +207,9 @@ pub enum Error {
         detail: Detail,
         /// The provider's own code for the refusal, when it gave one.
         code: Option<ProviderCode>,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 
     /// The provider answered with something the client cannot interpret. When that was the
@@ -222,83 +264,152 @@ impl Error {
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Error::RateLimited { retry_after } => *retry_after,
+            Error::RateLimited { retry_after, .. } => *retry_after,
             _ => None,
         }
     }
 
-    /// Whether the call that returned this error may have changed the provider's state. Two
-    /// kinds leave the outcome of a request open and carry the answer: [`Error::Transient`] (no
-    /// answer, or the answer of a failing server) and [`Error::Protocol`] (an answer the client
-    /// cannot interpret). For every other kind the answer is `false`.
-    ///
-    /// For those two kinds:
+    /// Whether the call that returned this error may have changed the provider's state. The
+    /// answer belongs to the call, not to the kind of the error: every kind a call can end with
+    /// carries it, a refusal included.
     ///
     /// - `false`: the call certainly changed nothing. No request of it that changes the
-    ///   provider's state can have been carried out: the failure came before the write (the
-    ///   read the operation starts with failed), or the write was certainly not sent (no
-    ///   connection could be established, a connect timeout included), or the provider answered
-    ///   it with a refusal. A failure of an operation that only reads (`check`, `list_zones`,
-    ///   `list_rrsets`, `get_rrset`) is of this kind; nic.ru's reads are the exception, since
-    ///   they first commit or roll back what an unfinished write of this process left staged.
+    ///   provider's state can have been carried out. The error was decided before any such
+    ///   request (the checks made before anything is sent, the read the operation starts with,
+    ///   an `Expect` that does not hold), or the request was certainly not sent (no connection
+    ///   could be established, a connect timeout included), or the provider answered it with a
+    ///   refusal, and no request before it in the same call may have been applied. A failure of
+    ///   an operation that only reads (`check`, `list_zones`, `list_rrsets`, `get_rrset`) is of
+    ///   this kind; nic.ru's reads are the exception, since they first commit or roll back what
+    ///   an unfinished write of this process left staged.
     /// - `true`: unknown. A request that changes the provider's state may have been carried
     ///   out, by this failure or before it in the same call: a timeout or a broken connection
-    ///   after the connection was established, a 5xx answer, an answer to a write that cannot
-    ///   be read or contradicts it, a provider-side operation that was still running at the
-    ///   last look or could not be looked at, and any failure of these two kinds after an
-    ///   earlier request of the same call was applied, also when the request that failed only
-    ///   reads or was never sent. The state is the old one, the new one or, for a write of
-    ///   several requests, a mixture.
+    ///   after the connection was established, a 5xx answer, a redirect in answer to a write,
+    ///   an answer to a write that cannot be read or contradicts it, a provider-side operation
+    ///   that was still running at the last look, could not be looked at or was reported as
+    ///   failed after the provider had accepted the write, and any error whatever after an
+    ///   earlier request of the same call was applied or may have been, also when the request
+    ///   that failed only reads, was never sent or was refused. The state is the old one, the
+    ///   new one or, for a write of several requests, a mixture.
+    ///
+    /// So a refusal (`Rejected`, `Auth`, `Forbidden`, `RateLimited`, `Conflict`,
+    /// `ZoneNotFound`, an `InvalidInput` the provider decided) answers `false` when it is the
+    /// answer to the first request of the call that changes state, and `true` in the two cases
+    /// in which something went before it: a call that takes several such requests (a
+    /// record-level write where [`Capabilities::atomic_rrset_write`] is false, the removal of
+    /// a value that several records hold, a write that a second request publishes) and is
+    /// refused part-way, and a request the client repeats (a delete by identifier) whose first
+    /// attempt got no answer and whose repeat is refused. The same holds for an error that
+    /// stops a call on this side after such a request: a certificate that is refused, the
+    /// proxy's refusal of its credentials.
+    ///
+    /// A refusal is recognized by the status of the answer (the 4xx class), or by the RCODE of
+    /// a DNS update. Beget, reg.ru and nic.ru answer a refused write with status 200 and state
+    /// the error in the body; a refusal of a write at these three therefore answers `true`,
+    /// unknown, like every other error their body states.
     ///
     /// Whatever the answer, repeating the call is safe: it reads the state first and converges
     /// on the same result. The flag is for an application that has to know whether a failed
     /// call can have left something behind: a TXT value to remove, a change to look for.
     ///
-    /// For the other kinds, `false` says that the error was either decided before any write
-    /// (`Config`, `PreconditionFailed`, `NameOutsideZone`, the unsupported kinds, an
-    /// `InvalidInput` of the client's own checks) or is the provider's answer to the request
-    /// that failed, which refused it (`Auth`, `Forbidden`, `RateLimited`, `Conflict`,
-    /// `Rejected`, `ZoneNotFound`, an `InvalidInput` the provider decided). One case is outside
-    /// the flag: a call that takes several requests that change state (a record-level write
-    /// where [`Capabilities::atomic_rrset_write`] is false, the removal of a value that several
-    /// records hold, a write that a second request publishes) can be refused part-way. The
-    /// refusal is returned as it is, with its kind and without a flag, although the requests
-    /// before it were applied.
+    /// [`Error::NotCompiled`] is returned when a client is built, never by a call, and answers
+    /// `false`. So does every error of building a client or a [`Context`](crate::Context).
     ///
     /// An error built outside the crate with [`Error::transient`] or [`Error::protocol`] has
-    /// the flag set, which claims nothing; [`Error::with_maybe_applied`] changes it.
+    /// the flag set, which claims nothing; one built with another constructor has it unset,
+    /// as an error that was decided before a request or is the refusal of one.
+    /// [`Error::with_maybe_applied`] changes it.
     ///
     /// [`Capabilities::atomic_rrset_write`]: crate::Capabilities::atomic_rrset_write
     #[must_use]
     pub fn maybe_applied(&self) -> bool {
-        matches!(
-            self,
-            Error::Transient {
-                maybe_applied: true,
-                ..
-            } | Error::Protocol {
-                maybe_applied: true,
-                ..
-            }
-        )
+        match self {
+            Error::NotCompiled { .. } => false,
+            Error::Config { maybe_applied, .. }
+            | Error::Unsupported { maybe_applied, .. }
+            | Error::UnsupportedRecordType { maybe_applied, .. }
+            | Error::InvalidInput { maybe_applied, .. }
+            | Error::NameOutsideZone { maybe_applied, .. }
+            | Error::ZoneNotFound { maybe_applied, .. }
+            | Error::ProxyAuth { maybe_applied }
+            | Error::Auth { maybe_applied, .. }
+            | Error::Forbidden { maybe_applied, .. }
+            | Error::RateLimited { maybe_applied, .. }
+            | Error::PreconditionFailed { maybe_applied, .. }
+            | Error::Conflict { maybe_applied, .. }
+            | Error::Transient { maybe_applied, .. }
+            | Error::Rejected { maybe_applied, .. }
+            | Error::Protocol { maybe_applied, .. } => *maybe_applied,
+        }
     }
 
-    /// This error with [`Error::maybe_applied`] as given, for `Transient` and `Protocol`; any
-    /// other error is returned unchanged. For an implementation of
+    /// This error with [`Error::maybe_applied`] as given; [`Error::NotCompiled`], which no call
+    /// returns, is returned unchanged. For an implementation of
     /// [`Provider`](crate::Provider) outside the crate, which knows what its call sent; the
     /// clients of the crate set the flag themselves.
     #[must_use]
     pub fn with_maybe_applied(mut self, maybe_applied: bool) -> Error {
-        if let Error::Transient {
-            maybe_applied: flag,
-            ..
-        }
-        | Error::Protocol {
-            maybe_applied: flag,
-            ..
-        } = &mut self
-        {
-            *flag = maybe_applied;
+        match &mut self {
+            Error::NotCompiled { .. } => {}
+            Error::Config {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::Unsupported {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::UnsupportedRecordType {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::InvalidInput {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::NameOutsideZone {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::ZoneNotFound {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::ProxyAuth {
+                maybe_applied: flag,
+            }
+            | Error::Auth {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::Forbidden {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::RateLimited {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::PreconditionFailed {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::Conflict {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::Transient {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::Rejected {
+                maybe_applied: flag,
+                ..
+            }
+            | Error::Protocol {
+                maybe_applied: flag,
+                ..
+            } => *flag = maybe_applied,
         }
         self
     }
@@ -329,12 +440,18 @@ impl Error {
     // `Detail` through `Detail::new`, which bounds and cleans the text and knows no secret.
     // Provider clients inside the crate never call the ones that take text (a conformance test
     // scans for it); they build their `Detail` through a scrubber or from a constant.
+    //
+    // `Error::maybe_applied` is unset in what they build, except for `transient` and `protocol`:
+    // the other kinds are decided before a request or are the refusal of one, and an
+    // implementation whose call had changed something before says so with
+    // `Error::with_maybe_applied`.
 
     /// `Error::Config`. The caller keeps secrets out of `detail`.
     #[must_use]
     pub fn config(detail: &str) -> Error {
         Error::Config {
             detail: Detail::new(detail),
+            maybe_applied: false,
         }
     }
 
@@ -350,13 +467,18 @@ impl Error {
         Error::Unsupported {
             provider,
             operation,
+            maybe_applied: false,
         }
     }
 
     /// `Error::UnsupportedRecordType`.
     #[must_use]
     pub fn unsupported_record_type(provider: ProviderId, rtype: RecordType) -> Error {
-        Error::UnsupportedRecordType { provider, rtype }
+        Error::UnsupportedRecordType {
+            provider,
+            rtype,
+            maybe_applied: false,
+        }
     }
 
     /// `Error::InvalidInput`. The caller keeps secrets out of `detail`.
@@ -365,25 +487,35 @@ impl Error {
         Error::InvalidInput {
             detail: Detail::new(detail),
             code: None,
+            maybe_applied: false,
         }
     }
 
     /// `Error::NameOutsideZone`.
     #[must_use]
     pub fn name_outside_zone(name: DomainName, zone: DomainName) -> Error {
-        Error::NameOutsideZone { name, zone }
+        Error::NameOutsideZone {
+            name,
+            zone,
+            maybe_applied: false,
+        }
     }
 
     /// `Error::ZoneNotFound`.
     #[must_use]
     pub fn zone_not_found(zone: DomainName) -> Error {
-        Error::ZoneNotFound { zone }
+        Error::ZoneNotFound {
+            zone,
+            maybe_applied: false,
+        }
     }
 
     /// `Error::ProxyAuth`.
     #[must_use]
     pub fn proxy_auth() -> Error {
-        Error::ProxyAuth {}
+        Error::ProxyAuth {
+            maybe_applied: false,
+        }
     }
 
     /// `Error::Auth`. The caller keeps secrets out of `detail`.
@@ -391,6 +523,7 @@ impl Error {
     pub fn auth(detail: &str) -> Error {
         Error::Auth {
             detail: Detail::new(detail),
+            maybe_applied: false,
         }
     }
 
@@ -399,13 +532,17 @@ impl Error {
     pub fn forbidden(detail: &str) -> Error {
         Error::Forbidden {
             detail: Detail::new(detail),
+            maybe_applied: false,
         }
     }
 
     /// `Error::RateLimited`.
     #[must_use]
     pub fn rate_limited(retry_after: Option<Duration>) -> Error {
-        Error::RateLimited { retry_after }
+        Error::RateLimited {
+            retry_after,
+            maybe_applied: false,
+        }
     }
 
     /// `Error::PreconditionFailed`. The caller keeps secrets out of `detail`.
@@ -413,6 +550,7 @@ impl Error {
     pub fn precondition_failed(detail: &str) -> Error {
         Error::PreconditionFailed {
             detail: Detail::new(detail),
+            maybe_applied: false,
         }
     }
 
@@ -421,6 +559,7 @@ impl Error {
     pub fn conflict(detail: &str) -> Error {
         Error::Conflict {
             detail: Detail::new(detail),
+            maybe_applied: false,
         }
     }
 
@@ -443,6 +582,7 @@ impl Error {
             status,
             detail: Detail::new(detail),
             code: None,
+            maybe_applied: false,
         }
     }
 
@@ -468,6 +608,7 @@ impl Error {
                 "the settings are not a valid settings object (line {line}, column {column}); \
                  unknown keys are refused"
             )),
+            maybe_applied: false,
         }
     }
 
@@ -477,6 +618,7 @@ impl Error {
     pub(crate) fn settings_missing_key(key: &'static str) -> Error {
         Error::Config {
             detail: Detail::new(&format!("the settings lack the required key {key}")),
+            maybe_applied: false,
         }
     }
 }
@@ -799,8 +941,9 @@ mod tests {
     }
 
     #[test]
-    fn only_an_open_outcome_says_that_a_write_may_have_been_applied() {
-        // The public constructors know nothing about the call: unknown.
+    fn every_kind_a_call_returns_says_whether_a_write_may_have_been_applied() {
+        // The public constructors of the two kinds that leave an outcome open know nothing
+        // about the call: unknown.
         for error in [Error::transient("t"), Error::protocol("p")] {
             assert!(error.maybe_applied(), "{error}");
             let certain = error.clone().with_maybe_applied(false);
@@ -816,28 +959,42 @@ mod tests {
             }
             .maybe_applied()
         );
-        // Every other kind is an answer or a refusal before a request: never set, and the
-        // setter leaves the error as it is.
+        // The other constructors build a decision made before a request, or the refusal of
+        // one: unset, and the setter sets it and leaves the rest of the error as it is.
         let code = ProviderCode::new("E1");
+        let zone = crate::DomainName::parse("example.org").unwrap();
         let others = [
             Error::config("c"),
-            Error::not_compiled(crate::ProviderId::Cloudflare),
             Error::unsupported(crate::ProviderId::Cloudflare, super::Operation::Check),
+            Error::unsupported_record_type(crate::ProviderId::Cloudflare, crate::RecordType::TXT),
             Error::invalid_input("i"),
+            Error::name_outside_zone(zone.clone(), zone.clone()),
+            Error::zone_not_found(zone),
             Error::proxy_auth(),
             Error::auth("a"),
             Error::forbidden("f"),
             Error::rate_limited(Some(Duration::from_secs(3))),
             Error::precondition_failed("p"),
             Error::conflict("c"),
-            Error::rejected(Some(400), "r").with_code(code),
+            Error::rejected(Some(400), "r").with_code(code.clone()),
         ];
         for error in others {
             assert!(!error.maybe_applied(), "{error}");
             let set = error.clone().with_maybe_applied(true);
-            assert!(!set.maybe_applied(), "{error}");
-            assert_eq!(format!("{set:?}"), format!("{error:?}"));
+            assert!(set.maybe_applied(), "{error}");
+            assert_eq!(set.kind(), error.kind());
+            assert_eq!(set.to_string(), error.to_string());
+            assert_eq!(set.retry_after(), error.retry_after());
+            assert_eq!(set.provider_code(), error.provider_code());
+            let unset = set.with_maybe_applied(false);
+            assert_eq!(format!("{unset:?}"), format!("{error:?}"));
         }
+        // `NotCompiled` is the error of building a client, never of a call: it has no flag.
+        let not_compiled = Error::not_compiled(crate::ProviderId::Cloudflare);
+        assert!(!not_compiled.maybe_applied());
+        let set = not_compiled.clone().with_maybe_applied(true);
+        assert!(!set.maybe_applied());
+        assert_eq!(format!("{set:?}"), format!("{not_compiled:?}"));
     }
 
     #[test]

@@ -172,10 +172,12 @@ impl<'a> Call<'a> {
     /// decided for the call as a whole. `applied` says that a request of the call that changes
     /// the provider's state may have been applied (`crate::applied`).
     ///
-    /// A `Transient` or `Protocol` error, the two kinds that leave an outcome open, keeps a
-    /// flag its origin set (a poll of an accepted write) and gains it when a request of the
-    /// call may have been applied, also when the request that failed was certainly never sent
-    /// or only read. Every other error is returned as it is.
+    /// An error of any kind keeps a flag its origin set (a poll of an accepted write, a
+    /// refresh that failed after the record changes were stored) and gains it when a request
+    /// of the call may have been applied, also when the request that failed was certainly
+    /// never sent, only read, or was refused: a refusal says what became of the request it
+    /// answers, not of the requests before it. `Error::NotCompiled`, which no call returns,
+    /// has no flag.
     ///
     /// The rule does not ask which method was called: an operation that only reads sends no
     /// request that changes state, so nothing is reported for it and its errors have no flag.
@@ -310,9 +312,12 @@ mod tests {
         }
     }
 
+    /// Every kind a call can end with says what the call did: a refusal, or an error decided
+    /// on this side, after a request that may have been applied is not "certainly nothing".
     #[test]
-    fn an_answer_of_the_provider_is_returned_as_it_is() {
-        for error in [
+    fn every_kind_says_what_the_call_did() {
+        let zone = DomainName::parse("example.org").unwrap();
+        let errors = [
             Error::rejected(Some(400), "refused"),
             Error::rate_limited(Some(Duration::from_secs(7))),
             Error::conflict("changed"),
@@ -321,11 +326,45 @@ mod tests {
             Error::invalid_input("bad"),
             Error::precondition_failed("differs"),
             Error::config("bad"),
-        ] {
-            let settled = Call::settle(error.clone(), true);
-            assert_eq!(format!("{settled:?}"), format!("{error:?}"));
+            Error::proxy_auth(),
+            Error::zone_not_found(zone.clone()),
+            Error::name_outside_zone(zone.clone(), zone.clone()),
+            Error::unsupported(ProviderId::Cloudflare, Operation::SetRrset),
+            Error::unsupported_record_type(ProviderId::Cloudflare, RecordType::TXT),
+            transient(false),
+            protocol(false),
+        ];
+        // One of each kind but `NotCompiled`.
+        let mut kinds: Vec<ErrorKind> = errors.iter().map(Error::kind).collect();
+        kinds.push(ErrorKind::NotCompiled);
+        kinds.sort_unstable_by_key(|kind| kind.as_str());
+        let mut all = ErrorKind::ALL.to_vec();
+        all.sort_unstable_by_key(|kind| kind.as_str());
+        assert_eq!(kinds, all);
+        for error in errors {
+            assert!(!error.maybe_applied(), "{error}");
+            // Nothing that changes state may have been applied: as the origin built it.
+            let settled = Call::settle(error.clone(), false);
             assert!(!settled.maybe_applied(), "{error}");
+            assert_eq!(format!("{settled:?}"), format!("{error:?}"));
+            // A request of the call may have been applied: the error says so and is otherwise
+            // the same.
+            let settled = Call::settle(error.clone(), true);
+            assert!(settled.maybe_applied(), "{error}");
+            assert_eq!(settled.kind(), error.kind());
+            assert_eq!(settled.to_string(), error.to_string());
+            assert_eq!(settled.retry_after(), error.retry_after());
+            assert_eq!(
+                format!("{:?}", settled.with_maybe_applied(false)),
+                format!("{error:?}")
+            );
+            // A flag the origin set stays.
+            let known = error.clone().with_maybe_applied(true);
+            assert!(Call::settle(known, false).maybe_applied(), "{error}");
         }
+        // The one error no call returns has no flag.
+        let not_compiled = Error::not_compiled(ProviderId::Cloudflare);
+        assert!(!Call::settle(not_compiled, true).maybe_applied());
     }
 
     #[tokio::test(start_paused = true)]
@@ -363,6 +402,26 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Protocol);
         assert!(e.maybe_applied());
+
+        // So does a refusal: of a later request of the call, or of a repeat of the request
+        // whose first attempt got no answer.
+        let e = call
+            .observe(&Double, async {
+                crate::applied::note();
+                Err::<(), _>(Error::rejected(Some(422), "refused"))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Rejected);
+        assert!(e.maybe_applied());
+        // The refusal of the only request that changes state: nothing was reported.
+        let e = call
+            .observe(&Double, async {
+                Err::<(), _>(Error::rejected(Some(422), "refused"))
+            })
+            .await
+            .unwrap_err();
+        assert!(!e.maybe_applied());
 
         // What one call reported does not reach the next.
         let e = call

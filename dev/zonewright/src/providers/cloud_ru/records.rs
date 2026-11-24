@@ -85,6 +85,7 @@ fn api_type(rtype: RecordType) -> Result<&'static str, Error> {
     content::api_type(rtype).ok_or(Error::UnsupportedRecordType {
         provider: ProviderId::CloudRu,
         rtype,
+        maybe_applied: false,
     })
 }
 
@@ -123,6 +124,7 @@ pub(super) fn not_plain() -> Error {
             "the record balances between GSLB links; it is not read or changed as an rrset",
         ),
         code: None,
+        maybe_applied: false,
     }
 }
 
@@ -169,6 +171,7 @@ impl WholeSet for CloudRu {
                         "the provider's encoding of this record data is not established",
                     ),
                     code: None,
+                    maybe_applied: false,
                 }),
             })
             .collect::<Result<Vec<String>, Error>>()?;
@@ -223,6 +226,7 @@ impl WholeSet for CloudRu {
             return Err(Error::InvalidInput {
                 detail: Detail::constant("the provider does not offer wildcard NS records"),
                 code: None,
+                maybe_applied: false,
             });
         }
         // `can_send` has accepted every added value; checked here once more so that the write
@@ -237,6 +241,7 @@ impl WholeSet for CloudRu {
                     "the provider's encoding of this record data is not established",
                 ),
                 code: None,
+                maybe_applied: false,
             });
         }
         prior.map_or(Ok(()), writable)

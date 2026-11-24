@@ -555,12 +555,14 @@ fn invalid(text: &'static str) -> Error {
     Error::InvalidInput {
         detail: Detail::constant(text),
         code: None,
+        maybe_applied: false,
     }
 }
 
 fn precondition_failed(text: &'static str) -> Error {
     Error::PreconditionFailed {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 
@@ -1129,6 +1131,7 @@ async fn reread_unchanged<B: WholeSet>(
     } else {
         Err(Error::Conflict {
             detail: Detail::constant("the rrset changed between the read and the write"),
+            maybe_applied: false,
         })
     }
 }

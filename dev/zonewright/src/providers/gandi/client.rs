@@ -68,6 +68,7 @@ impl Gandi {
         if token.is_empty() {
             return Err(Error::Config {
                 detail: Detail::constant("personal_access_token must not be empty"),
+                maybe_applied: false,
             });
         }
         // Source: the LiveDNS API reference, header `Authorization`: "must start with Bearer for

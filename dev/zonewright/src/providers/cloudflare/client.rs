@@ -86,6 +86,7 @@ impl Cloudflare {
         if token.is_empty() {
             return Err(Error::Config {
                 detail: Detail::constant("api_token must not be empty"),
+                maybe_applied: false,
             });
         }
         let http = Http::builder(ctx, ProviderId::Cloudflare)
@@ -114,11 +115,13 @@ impl Cloudflare {
             Lookup::Missing => Err(Error::zone_not_found(zone.clone())),
             Lookup::Ambiguous => Err(Error::Config {
                 detail: Detail::constant(AMBIGUOUS),
+                maybe_applied: false,
             }),
             Lookup::NotActive => Err(Error::Rejected {
                 status: None,
                 detail: Detail::constant(ZONE_NOT_ACTIVE),
                 code: None,
+                maybe_applied: false,
             }),
         }
     }

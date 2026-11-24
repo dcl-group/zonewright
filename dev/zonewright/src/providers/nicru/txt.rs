@@ -180,6 +180,7 @@ impl PerRecord for Op<'_> {
         let text = WRITE.write(value).ok_or(Error::InvalidInput {
             detail: Detail::constant("the TXT value cannot be written in this dialect"),
             code: None,
+            maybe_applied: false,
         })?;
         let owner = match name.relative_to(zone) {
             Some("") => "@",

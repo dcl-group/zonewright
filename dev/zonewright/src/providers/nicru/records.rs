@@ -381,6 +381,7 @@ fn not_sendable() -> Error {
     Error::InvalidInput {
         detail: Detail::constant("the provider's encoding of this record data is not established"),
         code: None,
+        maybe_applied: false,
     }
 }
 
@@ -661,6 +662,7 @@ impl PerRecord for RecordOp<'_> {
                     "the TTL of a record whose value this client cannot write cannot be changed",
                 ),
                 code: None,
+                maybe_applied: false,
             });
         }
         let renewed = SetTtl::Requested(ttl);

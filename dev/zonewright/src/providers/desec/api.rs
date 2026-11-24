@@ -152,6 +152,7 @@ pub(super) fn subname<'a>(zone: &DomainName, name: &'a DomainName) -> Result<&'a
     name.relative_to(zone).ok_or(Error::InvalidInput {
         detail: Detail::constant("the name is not within the zone"),
         code: None,
+        maybe_applied: false,
     })
 }
 

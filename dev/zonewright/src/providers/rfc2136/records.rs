@@ -89,6 +89,7 @@ fn invalid(text: &'static str) -> Error {
     Error::InvalidInput {
         code: None,
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 
@@ -104,6 +105,7 @@ fn cname_present() -> Error {
             "the name holds a CNAME: a server ignores other records added next to it (RFC 2136 \
              section 3.4.2.2)",
         ),
+        maybe_applied: false,
     }
 }
 
@@ -172,6 +174,7 @@ impl WholeSet for Rfc2136 {
                         "the server refused the query (REFUSED): the record-level operations \
                          need a key that may query the zone",
                     ),
+                    maybe_applied: false,
                 });
             }
             rcode::NOTAUTH => return Err(Error::zone_not_found(zone.clone())),
@@ -304,6 +307,7 @@ impl Rfc2136 {
                     "the rrset changed after it was read (the server answered YXRRSET or \
                      NXRRSET to the update's prerequisite)",
                 ),
+                maybe_applied: false,
             }),
             // Only the "name is not in use" prerequisite of a new CNAME answers YXDOMAIN.
             rcode::YXDOMAIN => Err(Error::Rejected {
@@ -313,12 +317,14 @@ impl Rfc2136 {
                     "the name holds other records (YXDOMAIN): a server ignores a CNAME added \
                      next to them (RFC 2136 section 3.4.2.2)",
                 ),
+                maybe_applied: false,
             }),
             rcode::REFUSED => Err(Error::Forbidden {
                 detail: Detail::constant(
                     "the server refused the update (REFUSED): its allow-update or update-policy \
                      does not let this key change the rrset",
                 ),
+                maybe_applied: false,
             }),
             rcode::NOTAUTH => Err(Error::zone_not_found(zone.clone())),
             rcode::NOTZONE => Err(Error::name_outside_zone(name.clone(), zone.clone())),
@@ -429,6 +435,7 @@ fn referral(
             "the name is at or below a delegation to another zone: the server answers with a \
              referral, so its records cannot be read",
         ),
+        maybe_applied: false,
     })
 }
 

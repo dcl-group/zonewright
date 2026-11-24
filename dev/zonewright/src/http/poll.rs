@@ -108,7 +108,7 @@ impl Poller {
     /// waited out.
     fn wait_after(&self, e: &Error) -> Option<Duration> {
         match e {
-            Error::RateLimited { retry_after } => {
+            Error::RateLimited { retry_after, .. } => {
                 let stated = retry_after.unwrap_or_default();
                 (stated <= MAX_INLINE_WAIT).then(|| self.interval.max(stated))
             }
@@ -124,12 +124,12 @@ impl Poller {
 fn as_transient(e: Error) -> Error {
     let detail = match e {
         Error::Transient { detail, .. }
-        | Error::Config { detail }
+        | Error::Config { detail, .. }
         | Error::InvalidInput { detail, .. }
-        | Error::Auth { detail }
-        | Error::Forbidden { detail }
-        | Error::PreconditionFailed { detail }
-        | Error::Conflict { detail }
+        | Error::Auth { detail, .. }
+        | Error::Forbidden { detail, .. }
+        | Error::PreconditionFailed { detail, .. }
+        | Error::Conflict { detail, .. }
         | Error::Rejected { detail, .. }
         | Error::Protocol { detail, .. } => detail,
         _ => Detail::constant("the provider accepted the change, but polling its operation failed"),

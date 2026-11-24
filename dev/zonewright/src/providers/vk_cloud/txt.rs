@@ -139,6 +139,7 @@ impl PerRecord for Op<'_> {
         let content = WRITE.write(value).ok_or(Error::InvalidInput {
             detail: Detail::constant("the TXT value cannot be written in this dialect"),
             code: None,
+            maybe_applied: false,
         })?;
         let relative = relative_name(zone, name)?;
         let zone_id = self.zone_id()?;
@@ -173,6 +174,7 @@ impl PerRecord for Op<'_> {
                             "the TXT value was created by another writer between the read \
                              and the write",
                         ),
+                        maybe_applied: false,
                     })
                 }
                 _ => Err(e),
@@ -204,6 +206,7 @@ impl PerRecord for Op<'_> {
                                 "the TXT value was found again after its delete was answered \
                                  \"not found\"; the zone changed between the read and the delete",
                             ),
+                            maybe_applied: false,
                         })
                     }
                     _ => Ok(()),
@@ -282,6 +285,7 @@ pub(super) fn relative_name<'a>(zone: &DomainName, name: &'a DomainName) -> Resu
 pub(super) fn vanished() -> Error {
     Error::Conflict {
         detail: Detail::constant("the zone was removed between the read and the write"),
+        maybe_applied: false,
     }
 }
 

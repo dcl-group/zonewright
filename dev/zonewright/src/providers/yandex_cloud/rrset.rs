@@ -154,6 +154,7 @@ impl YandexCloud {
                     "the record set changed between the read and the write, and the provider \
                      refused the write",
                 ),
+                maybe_applied: false,
             });
         }
         Err(error)

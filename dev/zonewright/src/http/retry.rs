@@ -42,9 +42,11 @@
 //! - A request that changes the provider's state ([`Request::changes_state`]) is reported to the
 //!   call it belongs to (`crate::applied::note`) as soon as an attempt may have been applied: it
 //!   may have been written, and the provider did not answer it with a 4xx status, which is a
-//!   refusal. An `Error::Transient` the transport returns for such a request has
-//!   `maybe_applied` set; for a request that only reads, or one that was certainly not sent or
-//!   only refused, it has not.
+//!   refusal. Every error the transport returns for such a request then has `maybe_applied`
+//!   set, whatever its kind: the refusal of a repeat does not undo what the attempt before it
+//!   may have done, and a redirect in answer to a write can be the redirect to its result. For
+//!   a request that only reads, or one that was certainly not sent or only refused, it is not
+//!   set.
 //!
 //! One `DEBUG` event per attempt, target `zonewright::http`, with the fields `provider`,
 //! `method`, `path` (no query string), `status` (absent when there was no answer), `attempt`
@@ -431,7 +433,8 @@ impl Http {
                     let kept = request.keep.contains(&status);
                     match status {
                         429 if !kept => {
-                            let wait = self.rate_limit_wait(&headers, retry_left, attempt)?;
+                            let wait =
+                                self.rate_limit_wait(&headers, retry_left, attempt, applied)?;
                             tokio::time::sleep(wait).await;
                             continue;
                         }
@@ -470,23 +473,33 @@ impl Http {
                 {
                     return Err(config(
                         "the TLS certificate of the provider or of the proxy, or the client certificate, was not accepted",
-                    ));
+                    )
+                    .with_maybe_applied(applied));
                 }
                 Err(Failure::Certificate) => {
                     return Err(Error::Config {
                         detail: Detail::constant(
                             "the provider's TLS certificate, or the client certificate, was not accepted",
                         ),
+                        maybe_applied: applied,
                     });
                 }
-                Err(Failure::ProxyCredentials) => return Err(Error::ProxyAuth {}),
+                Err(Failure::ProxyCredentials) => {
+                    return Err(Error::ProxyAuth {
+                        maybe_applied: applied,
+                    });
+                }
                 Err(Failure::Build) => {
                     return Err(Error::InvalidInput {
                         detail: Detail::constant("the HTTP request could not be built"),
                         code: None,
+                        maybe_applied: applied,
                     });
                 }
-                Err(Failure::Finish(error)) => return Err(error),
+                Err(Failure::Finish(error)) => {
+                    let known = error.maybe_applied();
+                    return Err(error.with_maybe_applied(known || applied));
+                }
                 Err(Failure::Network { text, .. }) => {
                     if retry_left {
                         tokio::time::sleep(backoff(attempt)).await;
@@ -509,7 +522,9 @@ impl Http {
                 && request.url.scheme() == "http"
                 && self.route(&request.url) == Some(ProxyKind::Http)
             {
-                return Err(Error::ProxyAuth {});
+                return Err(Error::ProxyAuth {
+                    maybe_applied: applied,
+                });
             }
             if request.keep.contains(&status) {
                 return Ok(response);
@@ -520,7 +535,7 @@ impl Http {
                     .not_rate_limit
                     .is_some_and(|classify| classify(&response));
             if rate_limited {
-                let wait = self.rate_limit_wait(&response.headers, retry_left, attempt)?;
+                let wait = self.rate_limit_wait(&response.headers, retry_left, attempt, applied)?;
                 tokio::time::sleep(wait).await;
                 continue;
             }
@@ -532,18 +547,21 @@ impl Http {
                             "the provider answered with a redirect, which is not followed",
                         ),
                         code: None,
+                        maybe_applied: applied,
                     });
                 }
                 401 => {
                     let (Some(token), Some(used)) = (&token, lease.take()) else {
                         return Err(Error::Auth {
                             detail: self.body_detail(&response),
+                            maybe_applied: applied,
                         });
                     };
                     token.source.invalidate(used.generation).await;
                     if used.fresh || refreshed {
                         return Err(Error::Auth {
                             detail: self.body_detail(&response),
+                            maybe_applied: applied,
                         });
                     }
                     if !retry_left {
@@ -561,6 +579,7 @@ impl Http {
                 403 => {
                     return Err(Error::Forbidden {
                         detail: self.body_detail(&response),
+                        maybe_applied: applied,
                     });
                 }
                 500..=599 => {
@@ -583,12 +602,15 @@ impl Http {
 
     /// How long to sleep before the next attempt after a rate-limit answer with `headers`, or
     /// `Error::RateLimited` when the request is not repeated: it is not idempotent, no attempt
-    /// is left, or the answer asks for a longer wait than [`MAX_INLINE_WAIT`].
+    /// is left, or the answer asks for a longer wait than [`MAX_INLINE_WAIT`]. `applied` says
+    /// whether an earlier attempt of the request may have been applied, which the error
+    /// carries: the answer itself is a refusal.
     fn rate_limit_wait(
         &self,
         headers: &HeaderMap,
         retry_left: bool,
         attempt: u32,
+        applied: bool,
     ) -> Result<Duration, Error> {
         let wait = rate_wait(headers, self.rate_reset_unix, jiff::Timestamp::now())
             .map(|wait| wait.min(MAX_REPORTED_WAIT));
@@ -597,7 +619,10 @@ impl Http {
             // `Retry-After: 0` does not get three requests in a few milliseconds.
             Some(wait) if retry_left && wait <= MAX_INLINE_WAIT => Ok(wait.max(backoff(attempt))),
             None if retry_left => Ok(backoff(attempt)),
-            _ => Err(Error::RateLimited { retry_after: wait }),
+            _ => Err(Error::RateLimited {
+                retry_after: wait,
+                maybe_applied: applied,
+            }),
         }
     }
 
@@ -899,6 +924,7 @@ fn until(at: jiff::Timestamp, now: jiff::Timestamp) -> Duration {
 fn config(text: &'static str) -> Error {
     Error::Config {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

@@ -156,6 +156,7 @@ impl RecordSet {
                  written, so that nothing of it is lost",
             ),
             code: None,
+            maybe_applied: false,
         })
     }
 
@@ -421,6 +422,7 @@ pub(super) fn not_plain() -> Error {
              rrset",
         ),
         code: None,
+        maybe_applied: false,
     }
 }
 

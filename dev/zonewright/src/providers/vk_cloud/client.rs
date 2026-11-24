@@ -95,6 +95,7 @@ impl VkCloud {
         if password.expose_secret().is_empty() {
             return Err(Error::Config {
                 detail: Detail::constant("password must not be empty"),
+                maybe_applied: false,
             });
         }
         let http = Http::builder(ctx, ProviderId::VkCloud)
@@ -128,6 +129,7 @@ impl VkCloud {
             Lookup::Missing => Err(Error::zone_not_found(zone.clone())),
             Lookup::Ambiguous => Err(Error::Config {
                 detail: Detail::constant(AMBIGUOUS),
+                maybe_applied: false,
             }),
         }
     }

@@ -123,6 +123,7 @@ impl CloudRu {
                 status: None,
                 detail: Detail::constant(ZONE_READ_ONLY),
                 code: None,
+                maybe_applied: false,
             }),
         }
     }

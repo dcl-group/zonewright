@@ -173,6 +173,7 @@ fn records(members: &[Member<'_, Record>]) -> Result<Vec<Record>, Error> {
                 let text = value.as_str().ok_or(Error::InvalidInput {
                     detail: Detail::constant("the TXT value cannot be written in this dialect"),
                     code: None,
+                    maybe_applied: false,
                 })?;
                 records.push(Record::new(vec![Value::String(text.to_owned())]));
             }

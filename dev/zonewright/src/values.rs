@@ -280,6 +280,7 @@ const CONDITIONAL_ATTEMPTS: usize = 2;
 fn conflict() -> Error {
     Error::Conflict {
         detail: Detail::constant("the TXT rrset changed between the read and the write"),
+        maybe_applied: false,
     }
 }
 
@@ -300,6 +301,7 @@ fn precheck<B: TxtBase>(
         return Err(Error::InvalidInput {
             detail: Detail::constant("the zone must not be the root or a wildcard name"),
             code: None,
+            maybe_applied: false,
         });
     }
     if !name.is_within(zone) {
@@ -311,6 +313,7 @@ fn precheck<B: TxtBase>(
         return Err(Error::InvalidInput {
             detail: Detail::constant(ttl_refusal(caps, ttl)),
             code: None,
+            maybe_applied: false,
         });
     }
     if caps.txt_plain_only && !value.is_plain() {
@@ -320,6 +323,7 @@ fn precheck<B: TxtBase>(
                  without spaces, quotes or backslashes",
             ),
             code: None,
+            maybe_applied: false,
         });
     }
     backend.check_value(value)

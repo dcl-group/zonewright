@@ -231,6 +231,7 @@ fn forbidden() -> Error {
             "the server refused the zone transfer (REFUSED): its transfer policy does not let \
              this key transfer the zone",
         ),
+        maybe_applied: false,
     }
 }
 

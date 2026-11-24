@@ -310,6 +310,7 @@ impl Finish for Signer {
         let unsigned = || Error::InvalidInput {
             detail: Detail::constant("the request could not be signed"),
             code: None,
+            maybe_applied: false,
         };
         let clock = self.reading().ok_or_else(unsigned)?;
         let timestamp = clock.timestamp(Instant::now());
@@ -381,6 +382,7 @@ impl Api {
                 detail: Detail::constant(
                     "application_key contains a character that cannot be sent in an HTTP header",
                 ),
+                maybe_applied: false,
             })?;
         Ok(Api {
             http,
@@ -733,51 +735,61 @@ impl Api {
 
     /// The error of a refresh that failed after the operation's record changes were stored:
     /// `error` with that said first. Kinds without a text of their own (`RateLimited`,
-    /// `ZoneNotFound`, `ProxyAuth` and the kinds no refresh returns) are returned as they are.
+    /// `ZoneNotFound`, `ProxyAuth` and the kinds no refresh returns) keep what they say. Every
+    /// kind says that the call may have changed the provider's state (`Error::maybe_applied`):
+    /// the record changes are stored, whatever became of the refresh.
     pub(super) fn unpublished(&self, error: Error) -> Error {
         let prefixed = |detail: &Detail| {
             self.http
                 .detail(&format!("{UNPUBLISHED}: {}", detail.as_str()))
         };
+        let maybe_applied = true;
         match error {
-            // The record changes are stored, whatever became of the refresh.
             Error::Transient { detail, .. } => Error::Transient {
                 detail: prefixed(&detail),
-                maybe_applied: true,
+                maybe_applied,
             },
             Error::Rejected {
                 status,
                 detail,
                 code,
+                ..
             } => Error::Rejected {
                 status,
                 detail: prefixed(&detail),
                 code,
+                maybe_applied,
             },
-            Error::InvalidInput { detail, code } => Error::InvalidInput {
+            Error::InvalidInput { detail, code, .. } => Error::InvalidInput {
                 detail: prefixed(&detail),
                 code,
+                maybe_applied,
             },
-            Error::Forbidden { detail } => Error::Forbidden {
+            Error::Forbidden { detail, .. } => Error::Forbidden {
                 detail: prefixed(&detail),
+                maybe_applied,
             },
-            Error::Auth { detail } => Error::Auth {
+            Error::Auth { detail, .. } => Error::Auth {
                 detail: prefixed(&detail),
+                maybe_applied,
             },
             Error::Protocol { detail, .. } => Error::Protocol {
                 detail: prefixed(&detail),
-                maybe_applied: true,
+                maybe_applied,
             },
-            Error::Conflict { detail } => Error::Conflict {
+            Error::Conflict { detail, .. } => Error::Conflict {
                 detail: prefixed(&detail),
+                maybe_applied,
             },
-            Error::PreconditionFailed { detail } => Error::PreconditionFailed {
+            Error::PreconditionFailed { detail, .. } => Error::PreconditionFailed {
                 detail: prefixed(&detail),
+                maybe_applied,
             },
-            Error::Config { detail } => Error::Config {
+            Error::Config { detail, .. } => Error::Config {
                 detail: prefixed(&detail),
+                maybe_applied,
             },
-            other => other,
+            other => other.with_maybe_applied(maybe_applied),
         }
     }
 }

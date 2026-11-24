@@ -271,6 +271,7 @@ fn data(members: &[Member<'_, String>]) -> Result<Vec<Value>, Error> {
             Member::Added(value) => write_txt(value).ok_or(Error::InvalidInput {
                 detail: Detail::constant("the TXT value cannot be written in this dialect"),
                 code: None,
+                maybe_applied: false,
             })?,
         };
         data.push(Value::String(text));
@@ -279,6 +280,7 @@ fn data(members: &[Member<'_, String>]) -> Result<Vec<Value>, Error> {
         return Err(Error::InvalidInput {
             detail: Detail::constant("a Yandex Cloud record set holds at most 100 values"),
             code: None,
+            maybe_applied: false,
         });
     }
     Ok(data)

@@ -198,6 +198,7 @@ impl Core {
                         "the rrset was found again after its delete was answered \
                          \"not found\"; it changed between the read and the delete",
                     ),
+                    maybe_applied: false,
                 }),
             },
             Written::Refused(e) => Err(e),
@@ -215,6 +216,7 @@ fn not_plain() -> Error {
              read or changed as an rrset",
         ),
         code: None,
+        maybe_applied: false,
     }
 }
 
@@ -225,6 +227,7 @@ fn vanished() -> Error {
         detail: Detail::constant(
             "the zone or the rrset was removed between the read and the write",
         ),
+        maybe_applied: false,
     }
 }
 
@@ -234,5 +237,6 @@ fn created_meanwhile() -> Error {
         detail: Detail::constant(
             "an rrset of this name and type was created between the read and the write",
         ),
+        maybe_applied: false,
     }
 }

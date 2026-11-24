@@ -92,6 +92,7 @@ impl ValueCalls for Hetzner {
         let text = WRITE.write(value).ok_or(Error::InvalidInput {
             detail: Detail::constant("the TXT value cannot be written in this dialect"),
             code: None,
+            maybe_applied: false,
         })?;
         // A number is sent as such. The provider's default, requested for a new set or read
         // from an existing one, is sent as no TTL: "If not set, the Zone's Default TTL is used"
@@ -141,6 +142,7 @@ impl ValueCalls for Hetzner {
                             "the TXT value was found again after its removal was answered \
                              \"not found\"; the zone changed between the read and the write",
                         ),
+                        maybe_applied: false,
                     })
                 } else {
                     Ok(())

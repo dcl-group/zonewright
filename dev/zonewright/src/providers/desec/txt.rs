@@ -145,6 +145,7 @@ fn records(members: &[Member<'_, String>]) -> Result<Vec<String>, Error> {
                 .ok_or(Error::InvalidInput {
                     detail: Detail::constant("the TXT value cannot be written in this dialect"),
                     code: None,
+                    maybe_applied: false,
                 }),
         })
         .collect::<Result<Vec<String>, Error>>()?;
@@ -152,6 +153,7 @@ fn records(members: &[Member<'_, String>]) -> Result<Vec<String>, Error> {
         return Err(Error::InvalidInput {
             detail: Detail::constant("a deSEC rrset holds at most 4091 records"),
             code: None,
+            maybe_applied: false,
         });
     }
     Ok(records)

@@ -270,6 +270,7 @@ pub(super) fn check_removable(handle: &str) -> Result<(), Error> {
                  its own; the record has to be removed at the provider",
             ),
             code: None,
+            maybe_applied: false,
         });
     }
     Ok(())
@@ -279,6 +280,7 @@ fn not_sendable() -> Error {
     Error::InvalidInput {
         detail: Detail::constant("the provider's encoding of this record data is not established"),
         code: None,
+        maybe_applied: false,
     }
 }
 
@@ -399,6 +401,7 @@ impl PerRecord for Regru {
         Err(Error::InvalidInput {
             detail: Detail::constant("the provider's API cannot set the TTL of a record"),
             code: None,
+            maybe_applied: false,
         })
     }
 

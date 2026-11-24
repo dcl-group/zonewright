@@ -73,6 +73,7 @@ impl WholeSet for CloudRu {
                      provider",
                 ),
                 code: None,
+                maybe_applied: false,
             });
         }
         let (zone_id, record) = self.read_record(zone, name, TXT).await?;
@@ -163,6 +164,7 @@ fn values(members: &[Member<'_, String>]) -> Result<Vec<String>, Error> {
             Member::Added(value) => WRITE.write(value).ok_or(Error::InvalidInput {
                 detail: Detail::constant("the TXT value cannot be written in this dialect"),
                 code: None,
+                maybe_applied: false,
             }),
         })
         .collect()

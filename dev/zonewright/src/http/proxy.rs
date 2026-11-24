@@ -422,8 +422,7 @@ impl Exclusions {
                 parse_exclusion(entry).ok_or_else(|| Error::Config {
                     detail: Detail::new(&format!(
                         "proxy.exclusions[{i}] is not a host name, a *. suffix, an IP address or a CIDR block"
-                    )),
-                })
+                    )), maybe_applied: false, })
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Exclusions)
@@ -557,6 +556,7 @@ pub(crate) fn refused_credentials(e: &reqwest::Error, kind: ProxyKind) -> bool {
 fn config(text: &'static str) -> Error {
     Error::Config {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

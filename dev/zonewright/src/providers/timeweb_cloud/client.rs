@@ -92,6 +92,7 @@ impl TimewebCloud {
         if token.is_empty() {
             return Err(Error::Config {
                 detail: Detail::constant("token must not be empty"),
+                maybe_applied: false,
             });
         }
         let http = Http::builder(ctx, ProviderId::TimewebCloud)

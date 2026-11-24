@@ -87,6 +87,7 @@ impl PerRecord for Cloudflare {
         let content = WRITE.write(value).ok_or(Error::InvalidInput {
             detail: Detail::constant("the TXT value cannot be written in this dialect"),
             code: None,
+            maybe_applied: false,
         })?;
         let zone_id = self.write_zone_id(zone).await?;
         let record = NewRecord {
@@ -125,6 +126,7 @@ impl PerRecord for Cloudflare {
                             "the TXT value was created by another writer between the read \
                                  and the write",
                         ),
+                        maybe_applied: false,
                     })
                 }
                 _ => Err(e),
@@ -156,6 +158,7 @@ impl PerRecord for Cloudflare {
                                 "the TXT value was found again after its delete was answered \
                                  \"not found\"; the zone changed between the read and the delete",
                             ),
+                            maybe_applied: false,
                         })
                     }
                     _ => Ok(()),
@@ -203,5 +206,6 @@ impl Cloudflare {
 fn vanished() -> Error {
     Error::Conflict {
         detail: Detail::constant("the zone was removed between the read and the write"),
+        maybe_applied: false,
     }
 }

@@ -37,6 +37,7 @@ pub(crate) fn russian_trusted_root() -> Result<CertificateDer<'static>, Error> {
     // damaged package.
     CertificateDer::from_pem_slice(RUSSIAN_TRUSTED_ROOT_CA_PEM).map_err(|_| Error::Config {
         detail: Detail::constant("the compiled-in Russian Trusted Root CA could not be read"),
+        maybe_applied: false,
     })
 }
 
@@ -59,6 +60,7 @@ pub(crate) fn store(
     for cert in extra {
         store.add(cert.clone()).map_err(|_| Error::Config {
             detail: Detail::constant("a root certificate is not usable as a trust anchor"),
+            maybe_applied: false,
         })?;
     }
     Ok(store)

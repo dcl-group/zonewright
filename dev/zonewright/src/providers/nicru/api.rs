@@ -320,6 +320,7 @@ impl Api {
         if response.status() == 400 {
             return Err(Error::Auth {
                 detail: self.http.body_detail(&response),
+                maybe_applied: false,
             });
         }
         if !response.is_success() {
@@ -409,6 +410,7 @@ impl Api {
                             detail: Detail::constant(
                                 "the provider rejected a newly issued token (error 4097)",
                             ),
+                            maybe_applied: false,
                         };
                         return Err(EditError::new(error, !idempotent));
                     }
@@ -485,6 +487,7 @@ impl Api {
             status: (!success).then_some(response.status()),
             detail,
             code: self.http.scrubber().code(&code),
+            maybe_applied: false,
         })
     }
 

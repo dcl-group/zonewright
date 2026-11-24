@@ -60,6 +60,7 @@ impl Gandi {
                 detail: Detail::constant(
                     "an rrset of this name and type was created between the read and the write",
                 ),
+                maybe_applied: false,
             }),
             Created::NotFound => Err(vanished()),
             // "A status the documentation lists without a meaning has none": only `201` says
@@ -107,6 +108,7 @@ impl Gandi {
                         "the rrset was found again after its delete was answered \
                          \"not found\"; it changed between the read and the delete",
                     ),
+                    maybe_applied: false,
                 }),
             },
             Written::Refused(e) => Err(e),
@@ -132,5 +134,6 @@ pub(super) fn vanished() -> Error {
         detail: Detail::constant(
             "the zone or the rrset was removed between the read and the write",
         ),
+        maybe_applied: false,
     }
 }

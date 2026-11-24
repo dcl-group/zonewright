@@ -74,6 +74,7 @@ impl Endpoint {
     ) -> Result<Endpoint, Error> {
         let refuse = |why: PolicyError| Error::Config {
             detail: Detail::new(&format!("{key} {}", why.text())),
+            maybe_applied: false,
         };
         let mut url = Url::parse(raw).map_err(|_| refuse(PolicyError::Invalid))?;
         if !url.username().is_empty() || url.password().is_some() {
@@ -226,11 +227,13 @@ impl UrlBuilder {
                     "a fixed URL path contains a character that needs encoding",
                 ),
                 code: None,
+                maybe_applied: false,
             });
         } else if dot_segment {
             self.fail(Error::InvalidInput {
                 detail: Detail::constant("a fixed URL path contains a dot segment"),
                 code: None,
+                maybe_applied: false,
             });
         } else {
             self.path.push_str(literal);
@@ -245,6 +248,7 @@ impl UrlBuilder {
             self.fail(Error::InvalidInput {
                 detail: Detail::constant("a URL path segment is empty or a dot segment"),
                 code: None,
+                maybe_applied: false,
             });
         } else {
             self.path.push('/');

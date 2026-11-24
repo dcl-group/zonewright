@@ -104,6 +104,7 @@ impl PerRecord for DigitalOcean {
         let data = WRITE.write(value).ok_or(Error::InvalidInput {
             detail: Detail::constant("the TXT value cannot be written in this dialect"),
             code: None,
+            maybe_applied: false,
         })?;
         let record = NewRecord {
             rtype: TXT,
@@ -140,6 +141,7 @@ impl PerRecord for DigitalOcean {
                             "the value was found again after its delete was answered \
                              \"not found\"; the domain changed between the read and the delete",
                         ),
+                        maybe_applied: false,
                     })
                 } else {
                     Ok(())

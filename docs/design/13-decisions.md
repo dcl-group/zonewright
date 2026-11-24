@@ -285,11 +285,11 @@ Added later:
     request that was never sent from a write that may have happened and had to clean up after both.
     The fact is collected per call (the transports report to the call, the call decides when it
     returns), because a per-request answer is wrong for a write of several requests. An answer of
-    the 4xx class counts as a refusal. Rejected: a flag on every kind, which only the part-way
-    refusal of a write of several requests needs and which can be added later without a break;
-    turning such a refusal, or a `Protocol` error after a write, into `Transient`, which would hide
-    the provider's status, code and stated wait, and would undo the clients' deliberate choice of
-    `Protocol` for an answer that contradicts the write.
+    the 4xx class counts as a refusal. Rejected at first, and adopted on the same day by decision
+    98: a flag on every kind, which only the part-way refusal of a write of several requests seemed
+    to need. Rejected: turning such a refusal, or a `Protocol` error after a write, into
+    `Transient`, which would hide the provider's status, code and stated wait, and would undo the
+    clients' deliberate choice of `Protocol` for an answer that contradicts the write.
 74. **A 503 states its wait, and an oversized 5xx or 429 answer keeps the meaning of its status.**
     Decided by the maintainer on 2026-11-24. Sections 5.3 and 5.4. `Retry-After` on a 503 is waited
     out up to the inline limit of 30 s, and a longer one ends the attempts instead of being
@@ -534,5 +534,26 @@ Added later:
     Rejected: extracting the TTL validation, the relative-name helpers and the handling of answers
     from every client, which changes every provider directory at once, risks regressions in clients
     that no live run covers, and changes no behavior.
+98. **Every kind of error a call returns says whether the call may have changed the provider's
+    state.** 2026-11-24. Sections 2.9 and 5.3. Decision 73 gave the flag to `Transient` and
+    `Protocol` and let every other kind answer `false`, with one stated exception, a write of
+    several requests refused part-way. A review of the code found that the call's own record
+    contradicts that `false` in more cases: an idempotent delete whose first attempt gets no answer
+    and whose repeat is answered 429, 401 or 403; a 3xx answer to a request that changes state,
+    which the transport returns as `Rejected`; a call stopped by a refused certificate or by the
+    proxy after a request that was applied. `false` is documented as certainty, and a rule with
+    exceptions to remember is not one an application can build a cleanup on. Every variant a call
+    can return now has the field `maybe_applied`, `Call::settle` sets it from the call's record
+    whatever the kind, and the transport sets it on every error it returns for a request of which an
+    attempt may have been applied. `NotCompiled`, the error of building a client, has none. The
+    variants are `#[non_exhaustive]`, so the field breaks no build; it is added in the release that
+    introduces the flag, before any application relies on `false` for the other kinds. Two
+    consequences are accepted: an error the API of Beget, reg.ru or nic.ru states in a 200 body, a
+    refusal included, says `true`, and so does a provider-side operation reported as failed after
+    the write was accepted, because the record is the transport's and neither case has a source that
+    says nothing was changed. Rejected: leaving the pre-request kinds (`Config`, `Unsupported`,
+    `UnsupportedRecordType`, `NameOutsideZone`) without the field, which rests on no client ever
+    deciding one of them after a request and is untrue for a refused certificate; a second error
+    type that wraps the kind and the flag, which changes every signature for the same information.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

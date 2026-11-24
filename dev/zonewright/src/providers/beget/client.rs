@@ -79,6 +79,7 @@ impl Beget {
         if password.is_empty() {
             return Err(Error::Config {
                 detail: Detail::constant("password must not be empty"),
+                maybe_applied: false,
             });
         }
         let mut http = Http::builder(ctx, ProviderId::Beget)

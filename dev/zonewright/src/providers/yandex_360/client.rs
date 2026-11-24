@@ -87,6 +87,7 @@ impl Yandex360 {
         if token.is_empty() {
             return Err(Error::Config {
                 detail: Detail::constant("oauth_token must not be empty"),
+                maybe_applied: false,
             });
         }
         let http = Http::builder(ctx, ProviderId::Yandex360)

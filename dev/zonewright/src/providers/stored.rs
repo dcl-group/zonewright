@@ -57,6 +57,7 @@ where
     let credentials =
         serde_json::from_str(credentials.expose_secret()).map_err(|_| Error::Config {
             detail: Detail::constant(form.credentials),
+            maybe_applied: false,
         })?;
     Ok((settings, credentials))
 }
@@ -120,7 +121,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Config, "{error:?}");
         assert!(!error.to_string().contains(CANARY), "{error}");
         assert!(!format!("{error:?}").contains(CANARY));
-        let Error::Config { detail } = &error else {
+        let Error::Config { detail, .. } = &error else {
             panic!("{error:?}");
         };
         detail.as_str().to_owned()

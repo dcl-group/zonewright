@@ -126,6 +126,7 @@ impl WholeSet for Core {
                                 "the provider's encoding of this record data is not established",
                             ),
                             code: None,
+                            maybe_applied: false,
                         },
                     ),
                 })

@@ -72,6 +72,7 @@ impl EdgeCenter {
         if token.is_empty() {
             return Err(Error::Config {
                 detail: Detail::constant("api_token must not be empty"),
+                maybe_applied: false,
             });
         }
         // Source: the Swagger document, `securityDefinitions.APIKey` (`in: header`, `name:

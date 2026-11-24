@@ -199,6 +199,7 @@ impl WholeSet for Desec {
                         "the provider's encoding of this record data is not established",
                     ),
                     code: None,
+                    maybe_applied: false,
                 }),
             })
             .collect::<Result<Vec<String>, Error>>()?;

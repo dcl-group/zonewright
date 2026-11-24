@@ -398,13 +398,15 @@ Properties:
 - Retryability is a property of the kind. Every operation is safe to repeat (section 3.2).
   `PreconditionFailed` is not retryable and `Conflict` is: the first is the caller's expectation
   being wrong, the second a race the next attempt resolves by reading again.
-- `Error::Transient` and `Error::Protocol` carry `maybe_applied: bool`, and `Error::maybe_applied()`
-  returns it, `false` for every other kind: whether the call may have changed the provider's state.
+- Every variant of `Error` that a call can return carries `maybe_applied: bool`, and
+  `Error::maybe_applied()` returns it: whether the call may have changed the provider's state.
   `false` is a statement of certainty (nothing that changes state was carried out), `true` means
-  unknown. `Error::with_maybe_applied` sets it for an implementation outside the crate; the
-  constructors `Error::transient` and `Error::protocol` set it, since they know nothing about the
-  call. How the clients of the crate decide it, and the one case it does not cover, is in section
-  5.3.
+  unknown. The one variant without the field is `NotCompiled`, which is returned when a client is
+  built and never by a call; it answers `false`. `Error::with_maybe_applied` sets the field for an
+  implementation outside the crate. The constructors `Error::transient` and `Error::protocol` set
+  it, since they know nothing about the call and those two kinds leave an outcome open; the other
+  constructors leave it unset, as an error that was decided before a request or is the refusal of
+  one. How the clients of the crate decide it is in section 5.3.
 
 The inspector has its own error type (section 8.2); names and records have `NameError` and
 `RecordError`. None of them wraps a third-party type.

@@ -236,6 +236,7 @@ fn values(rtype: RecordType, members: &[Member<'_, String>]) -> Result<Vec<Strin
                     "the provider's encoding of this record data is not established",
                 ),
                 code: None,
+                maybe_applied: false,
             })?,
         });
     }
@@ -243,12 +244,14 @@ fn values(rtype: RecordType, members: &[Member<'_, String>]) -> Result<Vec<Strin
         return Err(Error::InvalidInput {
             detail: Detail::constant("a Route 53 rrset holds at most 400 records"),
             code: None,
+            maybe_applied: false,
         });
     }
     if values.iter().any(|v| v.chars().count() > MAX_VALUE_CHARS) {
         return Err(Error::InvalidInput {
             detail: Detail::constant("a Route 53 record value holds at most 4000 characters"),
             code: None,
+            maybe_applied: false,
         });
     }
     Ok(values)
@@ -352,5 +355,6 @@ impl Route53 {
 fn changed(text: &'static str) -> Error {
     Error::Conflict {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }

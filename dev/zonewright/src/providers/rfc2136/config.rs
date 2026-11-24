@@ -304,6 +304,7 @@ pub(super) const STORED_FORM: StoredForm = StoredForm {
 fn config(text: &'static str) -> Error {
     Error::Config {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

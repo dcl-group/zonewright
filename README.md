@@ -111,9 +111,11 @@ sent, or the provider refused it), `true` that the outcome is unknown (a timeout
 connection after the request was written, a 5xx answer, an answer that cannot be interpreted, a
 provider-side operation that was still running). An application that gives up after a failed
 `add_txt_value` therefore removes the value when the flag is set and has nothing to remove when it
-is not. Only `Transient` and `Protocol` errors can have the flag; where a write takes several
-requests (`Capabilities::atomic_rrset_write` is false), a refusal of a later request is returned as
-it is, without the flag, although the earlier ones were applied.
+is not. The flag belongs to the call, and an error of any kind can have it: where a write takes
+several requests (`Capabilities::atomic_rrset_write` is false), a refusal of a later request says
+`true`, because the earlier ones were applied, and so does the refusal of a repeated delete whose
+first attempt got no answer. Beget, reg.ru and nic.ru answer a refused write with status 200 and say
+in the body that it failed; such a refusal says `true` as well.
 
 `AnyProvider::from(provider)` turns the client into `AnyProvider`, the enum over all providers, for
 code that handles several of them through one type.

@@ -88,6 +88,7 @@ fn unwritable() -> Error {
              ASCII characters without quotes or backslashes",
         ),
         code: None,
+        maybe_applied: false,
     }
 }
 
@@ -228,6 +229,7 @@ impl ValueCalls for Gandi {
                                 "the TXT value was found again after its removal was answered \
                                  \"not found\"; the rrset changed between the read and the write",
                             ),
+                            maybe_applied: false,
                         },
                         _ => unseen(
                             "the provider accepted the removal but the rrset still holds the value",

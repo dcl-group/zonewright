@@ -90,6 +90,7 @@ impl Hetzner {
         if token.is_empty() {
             return Err(Error::Config {
                 detail: Detail::constant("api_token must not be empty"),
+                maybe_applied: false,
             });
         }
         let http = Http::builder(ctx, ProviderId::Hetzner)
@@ -141,6 +142,7 @@ impl Hetzner {
                 status: Some(422),
                 detail: Detail::constant(NOT_PRIMARY),
                 code: None,
+                maybe_applied: false,
             }),
         }
     }

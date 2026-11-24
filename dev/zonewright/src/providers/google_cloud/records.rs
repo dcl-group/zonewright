@@ -202,6 +202,7 @@ impl WholeSet for GoogleCloud {
                                 "the provider's encoding of this record data is not established",
                             ),
                             code: None,
+                            maybe_applied: false,
                         },
                     ),
                 })

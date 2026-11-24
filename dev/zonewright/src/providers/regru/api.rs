@@ -382,6 +382,7 @@ impl Api {
                 return Err(Error::InvalidInput {
                     detail: Detail::constant("the record type has no address function"),
                     code: None,
+                    maybe_applied: false,
                 });
             }
         };
@@ -411,6 +412,7 @@ impl Api {
             return Err(Error::InvalidInput {
                 detail: Detail::constant("a record is removed only by a non-empty content"),
                 code: None,
+                maybe_applied: false,
             });
         }
         let mut input = Input::new(zone);
@@ -479,6 +481,7 @@ impl Api {
                 serde_json::to_string(input).map_err(|_| Error::InvalidInput {
                     detail: Detail::constant("the request cannot be encoded"),
                     code: None,
+                    maybe_applied: false,
                 })?,
             ),
             None => None,
@@ -546,9 +549,18 @@ impl Api {
                 .detail(&format!("{code}: {}", text.unwrap_or_default()))
         };
         match classify(code) {
-            Class::Auth => Error::Auth { detail: detail() },
-            Class::Forbidden => Error::Forbidden { detail: detail() },
-            Class::RateLimited => Error::RateLimited { retry_after: None },
+            Class::Auth => Error::Auth {
+                detail: detail(),
+                maybe_applied: false,
+            },
+            Class::Forbidden => Error::Forbidden {
+                detail: detail(),
+                maybe_applied: false,
+            },
+            Class::RateLimited => Error::RateLimited {
+                retry_after: None,
+                maybe_applied: false,
+            },
             // Whether a change is among what failed is known where the operation returns: the
             // transport reported the request if it was one.
             Class::Transient => Error::Transient {
@@ -558,6 +570,7 @@ impl Api {
             Class::InvalidInput => Error::InvalidInput {
                 detail: detail(),
                 code: provider_code(),
+                maybe_applied: false,
             },
             Class::NotFound => match zone {
                 Some(zone) => Error::zone_not_found(zone.clone()),
@@ -565,12 +578,14 @@ impl Api {
                     status: Some(status),
                     detail: detail(),
                     code: provider_code(),
+                    maybe_applied: false,
                 },
             },
             Class::Rejected => Error::Rejected {
                 status: Some(status),
                 detail: detail(),
                 code: provider_code(),
+                maybe_applied: false,
             },
         }
     }

@@ -75,6 +75,7 @@ impl Desec {
         if token.is_empty() {
             return Err(Error::Config {
                 detail: Detail::constant("api_token must not be empty"),
+                maybe_applied: false,
             });
         }
         // Source: https://desec.readthedocs.io/en/latest/auth/tokens.html (`--header

@@ -69,6 +69,7 @@ impl TxtBase for AzureDns {
                      least one character long",
                 ),
                 code: None,
+                maybe_applied: false,
             })
         }
     }
@@ -137,6 +138,7 @@ impl WholeSet for AzureDns {
                 Member::Added(value) => content::txt_record(value).ok_or(Error::InvalidInput {
                     detail: Detail::constant("the TXT value cannot be written in this dialect"),
                     code: None,
+                    maybe_applied: false,
                 }),
             })
             .collect::<Result<Vec<Value>, Error>>()?;

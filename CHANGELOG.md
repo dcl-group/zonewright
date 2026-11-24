@@ -29,17 +29,23 @@ of closing the connection ("Fixed").
   dropped without ever being polled emits nothing.
 - `Error::maybe_applied()`: whether the call that failed may have changed the provider's state.
   `false` means that it certainly changed nothing: the failure came before the write, the write was
-  never sent (no connection could be established), or the provider refused it. `true` means that the
-  outcome is unknown: a timeout or a broken connection after the request was written, a 5xx answer,
-  an answer to a write that cannot be interpreted, a provider-side operation that was still running
-  or could not be looked at, and any such failure after an earlier request of the same call was
-  applied. Before, `Error::Transient` said only that the outcome of a write "may be unknown", and an
-  application had to treat a request that never left the machine like a write that may have
-  happened. The flag is a field of `Error::Transient` and `Error::Protocol`; every other kind
-  answers `false`, including a refusal that ends a write of several requests part-way
-  (`Capabilities::atomic_rrset_write` is false), which is returned as it is although the earlier
-  requests were applied. `Error::with_maybe_applied` sets the flag for an implementation of
-  `Provider` outside the crate.
+  never sent (no connection could be established), or the provider refused it and no request of the
+  same call had been applied before. `true` means that the outcome is unknown: a timeout or a broken
+  connection after the request was written, a 5xx answer, a redirect in answer to a write, an answer
+  to a write that cannot be interpreted, a provider-side operation that was still running, could not
+  be looked at or was reported as failed after the provider had accepted the write, and any error at
+  all after an earlier request of the same call was applied or may have been. Before,
+  `Error::Transient` said only that the outcome of a write "may be unknown", and an application had
+  to treat a request that never left the machine like a write that may have happened. The flag
+  belongs to the call, not to the kind of the error: every variant of `Error` that a call can return
+  has the field `maybe_applied` (all but `NotCompiled`, the error of building a client), so a
+  refusal can say `true`. It does for a write of several requests that is refused part-way
+  (`Capabilities::atomic_rrset_write` is false), and for a delete the client repeats whose first
+  attempt got no answer and whose repeat is answered 429, 401 or 403. Beget, reg.ru and nic.ru
+  answer a refused write with status 200 and state the error in the body; at these three a refusal
+  of a write says `true` as well. `Error::with_maybe_applied` sets the flag for an implementation of
+  `Provider` outside the crate; of the constructors, `Error::transient` and `Error::protocol` build
+  the error with the flag set and the others with it unset.
 - `rfc2136`: the setting `max_transfer_mib` (`Rfc2136Config::max_transfer_mib`, 1 to 1024,
   default 64) is the most a zone transfer, which is how `list_rrsets` reads a zone, may take on the
   wire, in MiB: every octet read from the connection in one attempt counts, the length prefix of

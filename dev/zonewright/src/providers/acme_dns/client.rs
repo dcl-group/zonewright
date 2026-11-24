@@ -245,6 +245,7 @@ fn invalid(text: &'static str) -> Error {
     Error::InvalidInput {
         detail: Detail::constant(text),
         code: None,
+        maybe_applied: false,
     }
 }
 
@@ -400,6 +401,7 @@ mod tests {
             status: Some(400),
             detail: Detail::constant("bad value"),
             code: None,
+            maybe_applied: false,
         });
         assert!(refused(&rejected));
         let local = SendError::before_send(Error::Transient {
@@ -418,12 +420,14 @@ mod tests {
             detail: Detail::constant(
                 "the provider's TLS certificate, or the client certificate, was not accepted",
             ),
+            maybe_applied: false,
         };
         assert!(!refused(&SendError::answered(certificate())));
         assert!(refused(&SendError::before_send(certificate())));
         let build = || Error::InvalidInput {
             detail: Detail::constant("the HTTP request could not be built"),
             code: None,
+            maybe_applied: false,
         };
         assert!(!refused(&SendError::answered(build())));
         assert!(refused(&SendError::before_send(build())));

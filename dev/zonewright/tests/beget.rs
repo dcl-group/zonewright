@@ -1090,6 +1090,18 @@ async fn beget_failed_call_says_whether_the_write_may_have_been_applied() {
     let e = add(&client, "AAA").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Forbidden, "{e:?}");
     assert!(!e.maybe_applied(), "{e:?}");
+
+    // A change the API refuses in the body of a 200 answer. The status says that the request
+    // was carried out, as far as the transport can tell, and the transport reads no body: the
+    // error keeps the kind the client gives it and says that the outcome is unknown.
+    let invalid_data = json!({"status": "success", "answer": {"status": "error",
+        "errors": [{"error_code": "INVALID_DATA", "error_text": "x"}]}})
+    .to_string();
+    mock.faults()
+        .push(Fault::on("POST", CHANGE).respond(200, invalid_data));
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
 }
 
 /// Retry behavior (design section 5.3): a change is sent once whatever happens (a 502, a 429, a

@@ -257,6 +257,7 @@ fn values(members: &[Member<'_, String>]) -> Result<Vec<String>, Error> {
             Member::Added(value) => WRITE.write(value).ok_or(Error::InvalidInput {
                 detail: Detail::constant("the TXT value cannot be written in this dialect"),
                 code: None,
+                maybe_applied: false,
             })?,
         });
     }
@@ -264,12 +265,14 @@ fn values(members: &[Member<'_, String>]) -> Result<Vec<String>, Error> {
         return Err(Error::InvalidInput {
             detail: Detail::constant("a Route 53 rrset holds at most 400 records"),
             code: None,
+            maybe_applied: false,
         });
     }
     if values.iter().any(|v| v.chars().count() > MAX_VALUE_CHARS) {
         return Err(Error::InvalidInput {
             detail: Detail::constant("a Route 53 record value holds at most 4000 characters"),
             code: None,
+            maybe_applied: false,
         });
     }
     Ok(values)
@@ -291,6 +294,7 @@ pub(super) fn check_batch(sets: &[&Vec<String>]) -> Result<(), Error> {
                 "the change exceeds the size limits of a Route 53 change batch",
             ),
             code: None,
+            maybe_applied: false,
         });
     }
     Ok(())
@@ -300,5 +304,6 @@ pub(super) fn check_batch(sets: &[&Vec<String>]) -> Result<(), Error> {
 fn changed(text: &'static str) -> Error {
     Error::Conflict {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }

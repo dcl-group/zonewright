@@ -270,6 +270,7 @@ impl Signer {
         let fail = || Error::InvalidInput {
             detail: Detail::constant("the JWT could not be encoded"),
             code: None,
+            maybe_applied: false,
         };
         let header = Zeroizing::new(serde_json::to_vec(&header).map_err(|_| fail())?);
         let claims = Zeroizing::new(serde_json::to_vec(&claims).map_err(|_| fail())?);
@@ -279,6 +280,7 @@ impl Signer {
         URL_SAFE_NO_PAD.encode_string(&*claims, &mut jwt);
         let signature = self.key.sign(jwt.as_bytes()).map_err(|_| Error::Config {
             detail: Detail::constant("the JWT could not be signed with the service account key"),
+            maybe_applied: false,
         })?;
         jwt.push('.');
         URL_SAFE_NO_PAD.encode_string(&signature, &mut jwt);
@@ -382,6 +384,7 @@ impl Api {
         if response.status() == 400 {
             return Err(Error::Auth {
                 detail: self.http.body_detail(&response),
+                maybe_applied: false,
             });
         }
         if !response.is_success() {

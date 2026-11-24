@@ -250,6 +250,7 @@ pub(super) fn sign(msg: &mut Vec<u8>, key: &Key, now: u64) -> Result<Vec<u8>, Er
         return Err(Error::InvalidInput {
             code: None,
             detail: Detail::constant("the signed DNS message would exceed 65535 octets"),
+            maybe_applied: false,
         });
     }
     msg.get_mut(ARCOUNT_AT..ARCOUNT_AT + 2)

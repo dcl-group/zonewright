@@ -97,6 +97,7 @@ pub(super) fn not_plain() -> Error {
              an rrset",
         ),
         code: None,
+        maybe_applied: false,
     }
 }
 
@@ -274,6 +275,7 @@ impl GoogleCloud {
                     "the rrset changed between the read and the write, and the provider refused \
                      the change",
                 ),
+                maybe_applied: false,
             });
         }
         Err(error)

@@ -163,6 +163,7 @@ fn rrdatas(members: &[Member<'_, String>]) -> Result<Vec<Value>, Error> {
                 .ok_or(Error::InvalidInput {
                     detail: Detail::constant("the TXT value cannot be written in this dialect"),
                     code: None,
+                    maybe_applied: false,
                 }),
         })
         .collect()

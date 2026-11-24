@@ -359,6 +359,7 @@ impl Provider for Route53 {
 fn config_error(text: &'static str) -> Error {
     Error::Config {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

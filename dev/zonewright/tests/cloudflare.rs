@@ -530,6 +530,43 @@ async fn cloudflare_remove_is_idempotent() {
     assert!(mock.control().records().is_empty());
 }
 
+/// A delete by identifier is repeated when it gets no answer. When the repeat is then refused,
+/// the refusal answers the repeat only: the first attempt may have removed the record, and the
+/// error says that the call may have changed the zone (`Error::maybe_applied`), whatever its
+/// kind. The same refusal of the first attempt says that nothing was changed.
+#[tokio::test]
+async fn cloudflare_refused_repeat_of_a_lost_delete_may_have_been_applied() {
+    let (mock, client) = setup().await;
+    add(&client, "AAA").await.unwrap();
+
+    // The first attempt is cut off without an answer; the repeat is throttled for longer than
+    // the transport waits.
+    mock.faults()
+        .push(Fault::on("DELETE", RECORD).drop_connection());
+    mock.faults()
+        .push(Fault::on("DELETE", RECORD).rate_limited("60"));
+    let e = remove(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert_eq!(e.retry_after(), Some(Duration::from_secs(60)));
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 2);
+
+    // Throttled at once: the delete was never attempted before the refusal.
+    mock.log().clear();
+    mock.faults()
+        .push(Fault::on("DELETE", RECORD).rate_limited("60"));
+    let e = remove(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 1);
+
+    // The repeat of the call removes the value.
+    assert_eq!(
+        remove(&client, "AAA").await.unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
+}
+
 /// If the provider holds several records with our value, removal removes all of them.
 #[tokio::test]
 async fn cloudflare_remove_deletes_every_record_with_the_value() {
@@ -2138,6 +2175,25 @@ async fn cloudflare_failed_replacement_leaves_a_superset_and_converges() {
         contents(&mock, REC, "A"),
         ["192.0.2.1", "192.0.2.3", "192.0.2.4"]
     );
+    // The refusal answers the delete; the create before it in the same call was applied, and
+    // the error says that the call may have changed the zone.
+    assert!(e.maybe_applied(), "{e:?}");
+
+    // A refusal of the first request that changes anything says that nothing was changed.
+    let (other, other_client) = setup().await;
+    other
+        .control()
+        .insert_record("example.org", REC, "A", "192.0.2.1", 600);
+    other
+        .faults()
+        .push(Fault::on("POST", RECORDS).respond(400, "{}"));
+    let e = other_client
+        .set_rrset(&zone(), &wanted, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert_eq!(contents(&other, REC, "A"), ["192.0.2.1"]);
 
     // The repeat completes the change, and the next one has nothing to do.
     mock.log().clear();

@@ -429,6 +429,7 @@ impl Api {
             // The answer did not confirm the keys: they were not taken.
             Err(Error::Auth {
                 detail: Detail::constant("the provider did not confirm the API key pair"),
+                maybe_applied: false,
             })
         }
     }
@@ -680,8 +681,14 @@ impl Api {
         let class = error_code(&response.text()).map_or(Class::Rejected, |code| classify(&code));
         let detail = || self.http.body_detail(response);
         let error = match class {
-            Class::Auth => Error::Auth { detail: detail() },
-            Class::Forbidden => Error::Forbidden { detail: detail() },
+            Class::Auth => Error::Auth {
+                detail: detail(),
+                maybe_applied: false,
+            },
+            Class::Forbidden => Error::Forbidden {
+                detail: detail(),
+                maybe_applied: false,
+            },
             Class::ZoneNotFound => match zone {
                 Some(zone) => Error::zone_not_found(zone.clone()),
                 None => self.http.reject(response),
@@ -689,6 +696,7 @@ impl Api {
             Class::InvalidInput => Error::InvalidInput {
                 detail: detail(),
                 code: self.http.body_code(response),
+                maybe_applied: false,
             },
             Class::RecordNotFound | Class::Duplicate | Class::Rejected => {
                 self.http.reject(response)

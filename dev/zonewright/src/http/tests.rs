@@ -1785,6 +1785,75 @@ async fn a_write_the_provider_refused_was_not_applied() {
     assert!(reported);
 }
 
+/// A refusal says what became of the attempt it answers, not of the attempt before it. A
+/// request the transport repeats (a delete by identifier) whose first attempt got no answer may
+/// have been carried out by it, whatever the repeat is answered with; and a redirect in answer
+/// to a write is no refusal at all. The error of every kind says so.
+#[tokio::test]
+async fn a_refusal_after_an_attempt_that_may_have_been_applied_says_so() {
+    let http = default_http();
+    let delete =
+        |server: &MockServer| Request::new(Method::DELETE, url(&server.url("/x"))).idempotent();
+    for (refusal, expected) in [
+        // A wait the transport does not sleep through.
+        (
+            Fault::any().status(429).header("retry-after", "60"),
+            ErrorKind::RateLimited,
+        ),
+        (Fault::any().status(401), ErrorKind::Auth),
+        (Fault::any().status(403), ErrorKind::Forbidden),
+    ] {
+        // The first attempt is lost after it was written; the repeat is refused.
+        let server = ok_server().await;
+        server.faults().push(Fault::any().drop_connection());
+        server.faults().push(refusal.clone());
+        let (result, reported) = tracked(&http, &delete(&server)).await;
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), expected, "{e:?}");
+        assert!(e.maybe_applied(), "{e:?}");
+        assert!(reported, "{e:?}");
+        assert_eq!(server.log().len(), 2);
+        if expected == ErrorKind::RateLimited {
+            assert_eq!(e.retry_after(), Some(Duration::from_secs(60)));
+        }
+
+        // The same refusal of the first and only attempt: nothing may have been applied.
+        let server = ok_server().await;
+        server.faults().push(refusal);
+        let (result, reported) = tracked(&http, &delete(&server)).await;
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), expected, "{e:?}");
+        assert!(!e.maybe_applied(), "{e:?}");
+        assert!(!reported, "{e:?}");
+        assert_eq!(server.log().len(), 1);
+    }
+
+    // A redirect in answer to a write can be the redirect to its result. It is not followed,
+    // and the error is a `Rejected` that leaves the outcome open.
+    for status in [301, 303, 307] {
+        let server = ok_server().await;
+        server
+            .faults()
+            .push(Fault::any().redirect(status, "/elsewhere"));
+        let (result, reported) = tracked(&http, &post(&server, "/x")).await;
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+        assert!(e.maybe_applied(), "{status}: {e:?}");
+        assert!(reported, "{status}");
+        assert_eq!(server.log().len(), 1);
+        // In answer to a read it leaves nothing open.
+        let server = ok_server().await;
+        server
+            .faults()
+            .push(Fault::any().redirect(status, "/elsewhere"));
+        let (result, reported) = tracked(&http, &get(&server, "/x")).await;
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+        assert!(!e.maybe_applied(), "{status}: {e:?}");
+        assert!(!reported, "{status}");
+    }
+}
+
 #[tokio::test]
 async fn a_request_that_only_reads_is_never_reported() {
     let http = default_http();
@@ -1855,7 +1924,13 @@ async fn a_classified_answer_is_treated_like_a_429() {
     );
     let e = http.send(&post(&server, "/x")).await.unwrap_err();
     assert!(
-        matches!(e, Error::RateLimited { retry_after: None }),
+        matches!(
+            e,
+            Error::RateLimited {
+                retry_after: None,
+                ..
+            }
+        ),
         "{e:?}"
     );
     assert_eq!(server.log().len(), 1);
@@ -1923,6 +1998,7 @@ impl super::request::Finish for Stamp {
             return Err(Error::InvalidInput {
                 detail: crate::redact::Detail::constant("the request could not be signed"),
                 code: None,
+                maybe_applied: false,
             });
         }
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2448,7 +2524,13 @@ async fn a_declared_unix_reset_header_gives_the_wait() {
     server.faults().push(quota(3600).always());
     let e = default_http().send(&get(&server, "/x")).await.unwrap_err();
     assert!(
-        matches!(e, Error::RateLimited { retry_after: None }),
+        matches!(
+            e,
+            Error::RateLimited {
+                retry_after: None,
+                ..
+            }
+        ),
         "{e:?}"
     );
     assert_eq!(server.log().len(), 3);

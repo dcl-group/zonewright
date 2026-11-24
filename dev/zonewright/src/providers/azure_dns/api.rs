@@ -221,6 +221,7 @@ pub(super) fn relative<'a>(zone: &DomainName, name: &'a DomainName) -> Result<&'
         None => Err(Error::InvalidInput {
             detail: Detail::constant("the name is not within the zone"),
             code: None,
+            maybe_applied: false,
         }),
     }
 }
@@ -274,6 +275,7 @@ impl Api {
         if response.status() == 400 {
             return Err(Error::Auth {
                 detail: self.http.body_detail(&response),
+                maybe_applied: false,
             });
         }
         if !response.is_success() {

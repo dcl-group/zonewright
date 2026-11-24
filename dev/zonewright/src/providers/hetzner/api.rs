@@ -729,6 +729,7 @@ impl Api {
                         .http
                         .detail(&format!("the action failed: {code}: {message}")),
                     code: provider_code,
+                    maybe_applied: false,
                 })
             }
             // `Failed`, not `Err`: another look would read the same status, so the wait ends
@@ -783,6 +784,7 @@ impl Api {
                 },
                 Some("conflict") => Error::Conflict {
                     detail: self.http.body_detail(response),
+                    maybe_applied: false,
                 },
                 _ => self.http.reject(response),
             },

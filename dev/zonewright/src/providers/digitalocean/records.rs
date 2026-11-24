@@ -439,6 +439,7 @@ fn not_sendable() -> Error {
     Error::InvalidInput {
         detail: Detail::constant("the provider's encoding of this record data is not established"),
         code: None,
+        maybe_applied: false,
     }
 }
 
@@ -548,6 +549,7 @@ impl PerRecord for DigitalOcean {
             // The record, or the domain, went away after the read; nothing was written.
             Written::NotFound => Err(Error::Conflict {
                 detail: Detail::constant("the record was removed between the read and the update"),
+                maybe_applied: false,
             }),
         }
     }
@@ -573,6 +575,7 @@ impl PerRecord for DigitalOcean {
                             "the record was found again after its delete was answered \"not \
                              found\"; the domain changed between the read and the delete",
                         ),
+                        maybe_applied: false,
                     })
                 } else {
                     Ok(())

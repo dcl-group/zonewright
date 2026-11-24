@@ -338,6 +338,7 @@ fn not_sendable() -> Error {
     Error::InvalidInput {
         detail: Detail::constant("the provider's encoding of this record data is not established"),
         code: None,
+        maybe_applied: false,
     }
 }
 
@@ -519,6 +520,7 @@ impl PerRecord for Cloudflare {
                             "the record was created by another writer between the read and the \
                              write",
                         ),
+                        maybe_applied: false,
                     })
                 }
                 _ => Err(e),
@@ -615,6 +617,7 @@ impl PerRecord for Cloudflare {
                             "the record was found again after its delete was answered \"not \
                              found\"; the zone changed between the read and the delete",
                         ),
+                        maybe_applied: false,
                     })
                 } else {
                     Ok(())
@@ -635,6 +638,7 @@ fn inherited(context: &ReadContext, ttl: SetTtl) -> Result<&Attributes, Error> {
                  settings, so a new record cannot take them over",
             ),
             code: None,
+            maybe_applied: false,
         });
     };
     if inherit.proxied && matches!(ttl, SetTtl::Requested(RrsetTtl::Explicit(_))) {
@@ -658,6 +662,7 @@ fn proxied_ttl() -> Error {
             "the TTL of a proxied record is automatic at the provider and cannot be set",
         ),
         code: None,
+        maybe_applied: false,
     }
 }
 
@@ -668,6 +673,7 @@ fn vanished() -> Error {
         detail: Detail::constant(
             "the zone or the record was removed between the read and the write",
         ),
+        maybe_applied: false,
     }
 }
 

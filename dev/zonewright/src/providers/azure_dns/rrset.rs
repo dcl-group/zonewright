@@ -136,5 +136,6 @@ fn etag_of(set: &RecordSet) -> Result<&str, Error> {
 fn conflict(text: &'static str) -> Error {
     Error::Conflict {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }

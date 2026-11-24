@@ -220,6 +220,7 @@ impl Api {
             return Err(Error::InvalidInput {
                 detail: Detail::constant("a Beget name holds at most 10 records of one type"),
                 code: None,
+                maybe_applied: false,
             });
         }
         // An empty list is how the last value is removed. Assumption (not documented): that
@@ -239,6 +240,7 @@ impl Api {
                 status: None,
                 detail: Detail::constant("the provider reported that the change was not made"),
                 code: None,
+                maybe_applied: false,
             }),
             _ => Err(protocol(
                 "the provider's answer to a change is not the documented success flag",
@@ -320,9 +322,15 @@ impl Api {
             self.http.detail(&describe(&errors))
         };
         if has("AUTH_ERROR") {
-            Error::Auth { detail }
+            Error::Auth {
+                detail,
+                maybe_applied: false,
+            }
         } else if has("LIMIT_ERROR") {
-            Error::RateLimited { retry_after: None }
+            Error::RateLimited {
+                retry_after: None,
+                maybe_applied: false,
+            }
         } else if has("METHOD_FAILED") {
             // Whether a change is among what failed is known where the operation returns:
             // the transport reported the request if it was one.
@@ -341,6 +349,7 @@ impl Api {
                 status: None,
                 detail,
                 code,
+                maybe_applied: false,
             }
         }
     }
@@ -512,6 +521,7 @@ fn refused(text: &'static str) -> Error {
         status: None,
         detail: Detail::constant(text),
         code: None,
+        maybe_applied: false,
     }
 }
 

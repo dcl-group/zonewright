@@ -82,6 +82,7 @@ impl PerRecord for Porkbun {
         let content = TXT_WRITE.write(value).ok_or(Error::InvalidInput {
             detail: Detail::constant("the TXT value cannot be written in this dialect"),
             code: None,
+            maybe_applied: false,
         })?;
         let record = NewRecord {
             name: relative(name, zone)?,
@@ -109,6 +110,7 @@ impl PerRecord for Porkbun {
                         detail: Detail::constant(
                             "the value was created by another writer after the read",
                         ),
+                        maybe_applied: false,
                     })
                 } else {
                     Err(refusal)
@@ -144,6 +146,7 @@ impl PerRecord for Porkbun {
                             "the value was found again after its delete was answered \
                              \"not found\"; the domain changed between the read and the delete",
                         ),
+                        maybe_applied: false,
                     })
                 } else {
                     Ok(())

@@ -631,6 +631,7 @@ fn protocol(text: &'static str) -> Error {
 fn config(text: &'static str) -> Error {
     Error::Config {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

@@ -184,6 +184,7 @@ fn refuse_protected(prior: &Rrset) -> Result<(), Error> {
                  or deleted",
             ),
             code: None,
+            maybe_applied: false,
         });
     }
     Ok(())
@@ -235,6 +236,7 @@ impl WholeSet for Hetzner {
                             "the provider's encoding of this record data is not established",
                         ),
                         code: None,
+                        maybe_applied: false,
                     })?,
                     comment: None,
                 }),

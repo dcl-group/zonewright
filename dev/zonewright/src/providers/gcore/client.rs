@@ -71,6 +71,7 @@ impl Gcore {
         if token.is_empty() {
             return Err(Error::Config {
                 detail: Detail::constant("api_token must not be empty"),
+                maybe_applied: false,
             });
         }
         // Source: https://docs.gcore.com/api-reference/overview ("Authorization: APIKey

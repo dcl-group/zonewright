@@ -410,6 +410,7 @@ impl Nicru {
             Lookup::Secondary => Err(rejected(ZONE_SECONDARY)),
             Lookup::Ambiguous => Err(Error::Config {
                 detail: Detail::constant(ZONE_AMBIGUOUS),
+                maybe_applied: false,
             }),
         }
     }
@@ -467,6 +468,7 @@ pub(super) fn rejected(text: &'static str) -> Error {
         status: None,
         detail: Detail::constant(text),
         code: None,
+        maybe_applied: false,
     }
 }
 

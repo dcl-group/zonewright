@@ -111,6 +111,7 @@ impl Hetzner {
                 detail: Detail::constant(
                     "an rrset of this name and type was created between the read and the write",
                 ),
+                maybe_applied: false,
             }),
             None => Err(refusal),
         }
@@ -165,6 +166,7 @@ impl Hetzner {
                             "the rrset was found again after its delete was answered \
                              \"not found\"; the zone changed between the read and the delete",
                         ),
+                        maybe_applied: false,
                     }),
                 }
             }
@@ -225,5 +227,6 @@ pub(super) fn vanished() -> Error {
         detail: Detail::constant(
             "the zone or the rrset was removed between the read and the write",
         ),
+        maybe_applied: false,
     }
 }

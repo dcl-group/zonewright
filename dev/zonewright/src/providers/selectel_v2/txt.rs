@@ -171,6 +171,7 @@ fn records(members: &[Member<'_, Record>]) -> Result<Vec<Record>, Error> {
                 content: WRITE.write(value).ok_or(Error::InvalidInput {
                     detail: Detail::constant("the TXT value cannot be written in this dialect"),
                     code: None,
+                    maybe_applied: false,
                 })?,
                 disabled: false,
             }),
@@ -180,6 +181,7 @@ fn records(members: &[Member<'_, Record>]) -> Result<Vec<Record>, Error> {
         return Err(Error::InvalidInput {
             detail: Detail::constant("a Selectel rrset holds at most 100 records"),
             code: None,
+            maybe_applied: false,
         });
     }
     Ok(records)

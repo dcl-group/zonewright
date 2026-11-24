@@ -81,6 +81,7 @@ impl PerRecord for Dnsimple {
         let content = TXT_WRITE.write(value).ok_or(Error::InvalidInput {
             detail: Detail::constant("the TXT value cannot be written in this dialect"),
             code: None,
+            maybe_applied: false,
         })?;
         let ttl = match ttl {
             WriteTtl::New(Some(RrsetTtl::Explicit(ttl)))
@@ -131,6 +132,7 @@ impl PerRecord for Dnsimple {
                             "the value was found again after its delete was answered \
                              \"not found\"; the zone changed between the read and the delete",
                         ),
+                        maybe_applied: false,
                     })
                 } else {
                     Ok(())

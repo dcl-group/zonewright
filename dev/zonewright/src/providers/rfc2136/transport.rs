@@ -361,6 +361,7 @@ pub(super) fn framed(message: &[u8]) -> Result<Vec<u8>, Error> {
     let len = u16::try_from(message.len()).map_err(|_| Error::InvalidInput {
         code: None,
         detail: Detail::constant("the signed DNS message would exceed 65535 octets"),
+        maybe_applied: false,
     })?;
     let mut framed = Vec::with_capacity(message.len() + 2);
     framed.extend_from_slice(&len.to_be_bytes());
@@ -379,6 +380,7 @@ pub(super) fn verdict_error(verdict: Verdict, code: u8) -> Option<Error> {
         // RFC 8945 section 5.2: every TSIG error is answered with RCODE NOTAUTH.
         Verdict::ServerError(error) if code == rcode::NOTAUTH => Some(Error::Auth {
             detail: Detail::constant(tsig::error_text(error)),
+            maybe_applied: false,
         }),
         Verdict::ServerError(_) => Some(protocol(
             "the answer reports a TSIG error with an RCODE other than NOTAUTH",

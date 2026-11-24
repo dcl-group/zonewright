@@ -78,6 +78,7 @@ impl TxtBase for Rfc2136 {
             return Err(Error::InvalidInput {
                 code: None,
                 detail: Detail::constant("the TXT value is too long for one DNS message"),
+                maybe_applied: false,
             });
         }
         Ok(())
@@ -90,6 +91,7 @@ fn encode(value: &Txt) -> Result<Vec<u8>, Error> {
     value.encode(&mut out).map_err(|_| Error::InvalidInput {
         code: None,
         detail: Detail::constant("the TXT value cannot be encoded as RDATA"),
+        maybe_applied: false,
     })?;
     Ok(out)
 }
@@ -195,6 +197,7 @@ impl Rfc2136 {
                     "the server refused the update (REFUSED): its allow-update or update-policy \
                      does not let this key change the name",
                 ),
+                maybe_applied: false,
             }),
             rcode::NOTAUTH => Err(Error::zone_not_found(zone.clone())),
             rcode::NOTZONE => Err(Error::name_outside_zone(name.clone(), zone.clone())),
@@ -206,6 +209,7 @@ impl Rfc2136 {
                     "the name holds a CNAME (YXRRSET): a server ignores a TXT record added next \
                      to a CNAME (RFC 2136 section 3.4.2.2)",
                 ),
+                maybe_applied: false,
             }),
             other => Err(rcode_error(other)),
         }
@@ -221,6 +225,7 @@ pub(super) fn rcode_error(code: u8) -> Error {
         code: rcode_code(code),
         status: None,
         detail: Detail::constant(rcode_text(code)),
+        maybe_applied: false,
     }
 }
 

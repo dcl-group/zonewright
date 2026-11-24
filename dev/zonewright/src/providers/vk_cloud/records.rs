@@ -421,6 +421,7 @@ fn not_sendable() -> Error {
     Error::InvalidInput {
         detail: Detail::constant("the provider's encoding of this record data is not established"),
         code: None,
+        maybe_applied: false,
     }
 }
 
@@ -475,6 +476,7 @@ impl PerRecord for VkCloud {
                      (such as _sip._tcp) relative to the zone; this name does not start with them",
                 ),
                 code: None,
+                maybe_applied: false,
             });
         }
         let ttl = match ttl {
@@ -510,6 +512,7 @@ impl PerRecord for VkCloud {
                     detail: Detail::constant(
                         "the record was created by another writer between the read and the write",
                     ),
+                    maybe_applied: false,
                 }),
                 _ => Err(e),
             },
@@ -548,6 +551,7 @@ impl PerRecord for VkCloud {
                     detail: Detail::constant(
                         "the record was removed between the read and the update",
                     ),
+                    maybe_applied: false,
                 })
             }
             // Refused: one request, so the record is as it was.
@@ -577,6 +581,7 @@ impl PerRecord for VkCloud {
                             "the record was found again after its delete was answered \"not \
                              found\"; the zone changed between the read and the delete",
                         ),
+                        maybe_applied: false,
                     })
                 } else {
                     Ok(())
@@ -648,6 +653,7 @@ fn check_update(
                  rrset and set it again with the new TTL",
             ),
             code: None,
+            maybe_applied: false,
         });
     }
     if update.enable || update.data.is_none() || rtype != RecordType::CNAME {

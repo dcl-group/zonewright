@@ -226,6 +226,7 @@ impl Transport {
             detail: Detail::constant(
                 "user_agent_suffix must be 1 to 128 printable ASCII characters",
             ),
+            maybe_applied: false,
         })?;
         let proxy = options
             .proxy
@@ -288,6 +289,7 @@ fn build_client(
     }
     builder.build().map_err(|_| Error::Config {
         detail: Detail::constant("the HTTP client could not be built"),
+        maybe_applied: false,
     })
 }
 
@@ -391,6 +393,7 @@ impl Http {
             status: Some(response.status()),
             detail: self.body_detail(response),
             code: self.body_code(response),
+            maybe_applied: false,
         }
     }
 }
@@ -474,6 +477,7 @@ impl HttpBuilder {
                 detail: Detail::new(&format!(
                     "{field} contains a character that cannot be sent in an HTTP header"
                 )),
+                maybe_applied: false,
             }),
         }
         self.secret(secret)
@@ -568,6 +572,7 @@ impl HttpBuilder {
                 detail: Detail::constant(
                     "a client with credentials must declare the endpoints they may be sent to",
                 ),
+                maybe_applied: false,
             });
         }
         let transport = match self.identity {

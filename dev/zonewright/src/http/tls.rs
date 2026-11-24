@@ -71,6 +71,7 @@ pub(crate) fn extra_roots(certs: &[Vec<u8>]) -> Result<Vec<CertificateDer<'stati
                 detail: Detail::new(&format!(
                     "extra_root_certificates[{i}] is not a DER-encoded certificate usable as a trust anchor"
                 )),
+                maybe_applied: false,
             });
         }
         out.push(cert);
@@ -122,6 +123,7 @@ impl Trust {
             #[cfg(not(feature = "platform-verifier"))]
             TrustRoots::Platform => Err(Error::Config {
                 detail: Detail::constant(PLATFORM_NEEDS_FEATURE),
+                maybe_applied: false,
             }),
         }
     }
@@ -132,6 +134,7 @@ impl Trust {
         if store.is_empty() {
             return Err(Error::Config {
                 detail: Detail::constant(NO_ROOTS),
+                maybe_applied: false,
             });
         }
         let verifier =
@@ -139,6 +142,7 @@ impl Trust {
                 .build()
                 .map_err(|_| Error::Config {
                     detail: Detail::constant("the certificate verifier could not be built"),
+                    maybe_applied: false,
                 })?;
         Ok(Trust {
             verifier,
@@ -193,6 +197,7 @@ impl Trust {
             }
             Err(_) => Err(Error::Config {
                 detail: Detail::constant("the platform certificate verifier could not be built"),
+                maybe_applied: false,
             }),
         }
     }
@@ -309,11 +314,13 @@ impl ClientIdentity {
                 detail: Detail::constant(
                     "the client certificate is not a PEM document with a CERTIFICATE section",
                 ),
+                maybe_applied: false,
             })?;
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|_| Error::Config {
             detail: Detail::constant(
                 "the client certificate key is not a PEM document with a private key section",
             ),
+            maybe_applied: false,
         })?;
         Ok(ClientIdentity { chain, key })
     }
@@ -330,6 +337,7 @@ pub(crate) fn client_config(
         .with_safe_default_protocol_versions()
         .map_err(|_| Error::Config {
             detail: Detail::constant("the TLS configuration could not be built"),
+            maybe_applied: false,
         })?
         .dangerous()
         .with_custom_certificate_verifier(trust.verifier.clone());
@@ -345,6 +353,7 @@ pub(crate) fn client_config(
                 detail: Detail::constant(
                     "the client certificate and its key cannot be used together for TLS",
                 ),
+                maybe_applied: false,
             })?,
     };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];

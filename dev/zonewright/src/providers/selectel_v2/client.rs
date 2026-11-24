@@ -118,6 +118,7 @@ impl SelectelV2 {
         if password.expose_secret().is_empty() {
             return Err(Error::Config {
                 detail: Detail::constant("password must not be empty"),
+                maybe_applied: false,
             });
         }
         let http = Http::builder(ctx, ProviderId::SelectelV2)
@@ -161,11 +162,13 @@ impl SelectelV2 {
             Lookup::Missing => Err(Error::zone_not_found(zone.clone())),
             Lookup::Ambiguous(why) => Err(Error::Config {
                 detail: Detail::constant(why),
+                maybe_applied: false,
             }),
             Lookup::Disabled => Err(Error::Rejected {
                 status: None,
                 detail: Detail::constant(ZONE_DISABLED),
                 code: None,
+                maybe_applied: false,
             }),
         }
     }

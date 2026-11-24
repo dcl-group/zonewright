@@ -219,6 +219,7 @@ impl Keystone {
             400 => {
                 return Err(Error::Auth {
                     detail: http.body_detail(&response),
+                    maybe_applied: false,
                 });
             }
             _ => return Err(http.reject(&response)),

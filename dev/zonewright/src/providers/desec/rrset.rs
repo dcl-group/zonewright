@@ -65,6 +65,7 @@ impl Desec {
                 detail: Detail::constant(
                     "an rrset of this name and type was created between the read and the write",
                 ),
+                maybe_applied: false,
             }),
             None => Err(refusal),
         }
@@ -105,6 +106,7 @@ impl Desec {
                         "the rrset was found again after its delete was answered \
                          \"not found\"; it changed between the read and the delete",
                     ),
+                    maybe_applied: false,
                 }),
             },
             Written::Refused(e) => Err(e),
@@ -127,6 +129,7 @@ fn check_size(records: &[String]) -> Result<(), Error> {
                 "the records of a deSEC rrset are limited to 64,000 characters after JSON encoding",
             ),
             code: None,
+            maybe_applied: false,
         });
     }
     Ok(())
@@ -139,5 +142,6 @@ fn vanished() -> Error {
         detail: Detail::constant(
             "the zone or the rrset was removed between the read and the write",
         ),
+        maybe_applied: false,
     }
 }

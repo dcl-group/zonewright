@@ -322,6 +322,7 @@ impl Finish for Signer {
         let unsigned = || Error::InvalidInput {
             detail: Detail::constant("the request could not be signed"),
             code: None,
+            maybe_applied: false,
         };
         let host = host_header(attempt.url).ok_or_else(unsigned)?;
         // Every path the client builds consists of unreserved characters and `/`, for which
@@ -402,6 +403,7 @@ impl Api {
         if host_header(base.as_url()).is_none() {
             return Err(Error::Config {
                 detail: Detail::constant("base_url is not a valid absolute URL with a host"),
+                maybe_applied: false,
             });
         }
         Ok(Api {
@@ -434,6 +436,7 @@ impl Api {
             return Err(Error::InvalidInput {
                 detail: Detail::constant("the request URL does not carry the signed query string"),
                 code: None,
+                maybe_applied: false,
             });
         }
         Ok(url)
@@ -794,6 +797,7 @@ impl Api {
                 status: Some(400),
                 detail: messages,
                 code: self.http.scrubber().code("InvalidChangeBatch"),
+                maybe_applied: false,
             }));
         }
         if !response.is_success() {
@@ -918,11 +922,26 @@ impl Api {
             None => self.http.body_detail(response),
         };
         match status {
-            403 if auth => Error::Auth { detail },
-            401 => Error::Auth { detail },
-            403 => Error::Forbidden { detail },
-            400 if RATE_CODES.contains(&code) => Error::RateLimited { retry_after: None },
-            400 if auth => Error::Auth { detail },
+            403 if auth => Error::Auth {
+                detail,
+                maybe_applied: false,
+            },
+            401 => Error::Auth {
+                detail,
+                maybe_applied: false,
+            },
+            403 => Error::Forbidden {
+                detail,
+                maybe_applied: false,
+            },
+            400 if RATE_CODES.contains(&code) => Error::RateLimited {
+                retry_after: None,
+                maybe_applied: false,
+            },
+            400 if auth => Error::Auth {
+                detail,
+                maybe_applied: false,
+            },
             // The `Code` element is the documented error code (API reference, Common errors). It
             // was read from the scrubbed body and goes through the scrubber's check again.
             400 | 404 | 409 => Error::Rejected {
@@ -931,6 +950,7 @@ impl Api {
                 code: parsed
                     .as_ref()
                     .and_then(|(code, _)| self.http.scrubber().code(code)),
+                maybe_applied: false,
             },
             _ => Error::Protocol {
                 detail: self.http.detail(&format!("status {status}: {detail}")),
@@ -952,6 +972,7 @@ pub(super) fn not_plain() -> Error {
              shares its name and type with other sets; it is not read or changed as an rrset",
         ),
         code: None,
+        maybe_applied: false,
     }
 }
 
