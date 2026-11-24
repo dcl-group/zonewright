@@ -14,7 +14,7 @@ pub const PUBLIC_RESOLVERS: &[SocketAddr] = &[
 ];
 
 /// Upper bound on the resolvers of one configuration. Every resolver may be asked during one
-/// discovery and one CNAME lookup, so the list is kept short.
+/// discovery, and every resolver is asked by one CNAME lookup, so the list is kept short.
 pub(crate) const MAX_RESOLVERS: usize = 16;
 
 /// How the inspector finds the authoritative name servers of a zone.
@@ -236,8 +236,12 @@ impl std::fmt::Display for AddressRefusal {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct InspectorConfig {
-    /// Recursive resolvers, tried in order. Default: [`PUBLIC_RESOLVERS`]. At most 16, each
-    /// address once.
+    /// Recursive resolvers. Default: [`PUBLIC_RESOLVERS`]. At most 16, each address once.
+    ///
+    /// The order matters. Discovery tries them one after another and takes the first usable
+    /// answer. The CNAME lookup ([`CnameLookup`](crate::dns01::CnameLookup)) asks all of them
+    /// at once and counts their answers in this order: the first two that give an answer
+    /// decide, whichever resolver is fastest.
     ///
     /// The addresses are the application's choice and no address policy applies to them:
     /// loopback and private addresses are accepted. An address no query can be sent to is

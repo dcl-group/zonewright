@@ -448,5 +448,30 @@ Added later:
     which would make the bounds of a round depend on it; more datagrams with a growing pause, which
     is load on servers the application does not run; taking a `FORMERR` that arrives after the
     second datagram for the answer, which would report a server that only lacks EDNS as failed.
+92. **The CNAME quorum asks every resolver at once and counts the answers in the order of the
+    configuration.** Decided by the maintainer on 2026-11-24. Section 8.7. Asked one after another,
+    every resolver that did not answer ahead of the quorum added a `query_timeout` to the lookup, up
+    to 16 of them, for each link of a chain. All questions now start together, so a lookup takes at
+    most one `query_timeout`. The answers are counted in the order of the configuration, a resolver
+    only once every resolver before it is known, so the result is the one the sequential lookup gave
+    for the same answers and does not depend on which resolver is fastest. Rejected: counting in the
+    order of arrival, which returns sooner behind a slow first resolver but lets the same answers
+    produce a target on one run and a disagreement on the next, and lets whoever answers fastest
+    choose the two votes that count; waiting for every resolver and requiring that no two votes
+    differ, which is also independent of the order but makes every lookup as slow as the slowest
+    resolver and lets one more resolver in the list turn a quorum into an error; asking only as many
+    resolvers at a time as votes are missing, which brings the added timeouts back. The price is one
+    question to every resolver per lookup instead of, usually, two.
+93. **An unusable CNAME answer from one resolver ends the lookup.** Decided by the maintainer on
+    2026-11-24. Section 8.7. An answer whose CNAME cannot be read, or that holds two targets, could
+    be passed over like a timeout, and the remaining resolvers could still make a quorum. It is not:
+    a malformed answer can be a sign of tampering, and failing closed is the safe reading for a
+    lookup that decides where a challenge is published. The effect is on availability only: the
+    lookup fails, with an error that names the resolver, until that resolver answers properly or is
+    taken out of the configuration. As for a vote, the answer ends the lookup when it is counted,
+    that is when no quorum is complete before it in the order of the configuration; behind a
+    complete quorum it is not looked at, as before, when that resolver was not asked. Rejected:
+    ending the lookup on such an answer wherever it stands in the list, which would make the result
+    depend on whether the answer arrives before the quorum is complete.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

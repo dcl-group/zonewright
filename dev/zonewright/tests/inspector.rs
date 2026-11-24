@@ -1638,10 +1638,18 @@ async fn cname_lookup_by_quorum_over_resolvers() {
         );
     }
     let inspector = resolver_inspector(&[r1.addr(), r2.addr(), r3.addr()]);
+    // Every resolver is asked at once, and the first two in the configuration, which agree,
+    // decide: the third is not waited for. Three lookups that waited for it would take three
+    // query timeouts of 500 ms.
+    r3.set_silent(true);
+    let started = Instant::now();
     let chain = follow_cname(&inspector, &name(CHALLENGE), 8).await.unwrap();
+    let elapsed = started.elapsed();
     assert_eq!(chain.effective(), &name("final.example.org"));
     assert_eq!(chain.links.len(), 2);
-    assert!(r3.log().is_empty(), "two agreeing resolvers are enough");
+    assert!(elapsed < Duration::from_millis(1000), "{elapsed:?}");
+    assert!(settled_log_len(&r3).await >= 1, "the third was asked too");
+    r3.set_silent(false);
 
     // One resolver with another answer: an error at once, not a majority.
     r2.set(
@@ -1660,6 +1668,39 @@ async fn cname_lookup_by_quorum_over_resolvers() {
     r2.set_silent(true);
     let target = inspector.cname(&name(CHALLENGE)).await.unwrap();
     assert_eq!(target, Some(name("challenges.example.net")));
+}
+
+/// Resolvers that do not answer are waited for together, not one after another: two of them in
+/// front of two that agree cost one query timeout.
+#[tokio::test]
+async fn silent_resolvers_ahead_of_the_quorum_cost_one_query_timeout() {
+    let silent = [silent_socket().await, silent_socket().await];
+    let r3 = DnsMock::start(Role::Recursive).await;
+    let r4 = DnsMock::start(Role::Recursive).await;
+    for r in [&r3, &r4] {
+        r.add(
+            CHALLENGE,
+            TYPE_CNAME,
+            60,
+            Data::name("challenges.example.net"),
+        );
+    }
+    let mut config = resolver_config(&[
+        silent[0].local_addr().unwrap(),
+        silent[1].local_addr().unwrap(),
+        r3.addr(),
+        r4.addr(),
+    ]);
+    config.query_timeout = Duration::from_millis(600);
+    let inspector = Inspector::new(config).unwrap();
+    let started = Instant::now();
+    let target = inspector.cname(&name(CHALLENGE)).await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(target, Some(name("challenges.example.net")));
+    assert!(
+        elapsed >= Duration::from_millis(600) && elapsed < Duration::from_millis(1200),
+        "{elapsed:?}"
+    );
 }
 
 #[tokio::test]

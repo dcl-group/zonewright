@@ -1,5 +1,10 @@
 //! CNAME lookup by quorum over the resolvers (design section 8.7).
 
+use std::net::SocketAddr;
+
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
+
 use super::answer::Mode;
 use super::exchange::{Ask, Transport};
 use super::{Answer, Engine, Inspector};
@@ -11,13 +16,100 @@ use crate::record::RecordType;
 pub(crate) const CNAME_QUORUM: usize = 2;
 
 impl CnameLookup for Inspector {
-    /// Asks the resolvers in order for the CNAME of `name` until two agree (or all have
-    /// answered, if fewer than two are configured). A negative answer is a vote for "no CNAME";
-    /// timeouts and failures are not votes; two different votes are an error at once. A target
-    /// that is not a valid owner name is an error.
+    /// Asks every resolver for the CNAME of `name` at the same time and counts their answers in
+    /// the order of [`InspectorConfig::resolvers`](super::InspectorConfig::resolvers), whatever
+    /// order they arrive in, until two agree (or all have answered, if fewer than two are
+    /// configured). A negative answer is a vote for "no CNAME"; timeouts and failures are not
+    /// votes; two different votes are an error at once. An answer that cannot be read, or that
+    /// holds two targets, is an error when it is counted, not a missing vote. A target that is
+    /// not a valid owner name is an error.
+    ///
+    /// The result is the one that asking the resolvers one after another in that order would
+    /// give, so it does not depend on which resolver is fastest: the lookup returns as soon as
+    /// the resolvers that decide it have answered or failed, and the questions still under way
+    /// are dropped. It takes at most one
+    /// [`query_timeout`](super::InspectorConfig::query_timeout), however many resolvers do not
+    /// answer.
     async fn cname(&self, name: &DomainName) -> Result<Option<DomainName>, LookupError> {
         self.engine.cname(name).await
     }
+}
+
+/// What one resolver said about the CNAME of a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Said {
+    /// A usable answer: the target, or `None` for "no CNAME".
+    Vote(Option<TargetName>),
+    /// A timeout or a failure: no vote.
+    Nothing,
+    /// An answer that cannot be read or contradicts itself. It ends the lookup when it is
+    /// counted: such an answer can be a sign of tampering, and where a challenge is published
+    /// is decided on nothing less than clean answers (design sections 8.7 and 13.3).
+    Unusable(&'static str),
+}
+
+/// Reads one resolver's answer.
+fn said(answer: Answer) -> Said {
+    match answer {
+        // The classification keeps only CNAME records owned by the asked name.
+        Answer::Records { records, .. } => {
+            let mut target: Option<TargetName> = None;
+            for data in &records {
+                let Ok(parsed) = TargetName::parse(data.as_str()) else {
+                    return Said::Unusable("returned an unreadable CNAME");
+                };
+                if target.as_ref().is_some_and(|known| *known != parsed) {
+                    return Said::Unusable("returned more than one CNAME target");
+                }
+                target = Some(parsed);
+            }
+            Said::Vote(target)
+        }
+        Answer::NoData | Answer::NxDomain => Said::Vote(None),
+        _ => Said::Nothing,
+    }
+}
+
+/// The result the answers known so far determine, or `None` while it depends on a resolver
+/// that has not answered yet.
+///
+/// The answers are counted in the order of the configuration, not of arrival: a resolver is
+/// counted only once every resolver before it is known. Going down the list, a resolver without
+/// a vote is passed over, an unusable answer ends the lookup, the second vote that agrees with
+/// the first completes the quorum, and a vote that differs ends the lookup. What the resolvers
+/// behind the deciding one said, or would say, changes nothing, so the result is the same for
+/// every order of arrival, and it is the result of asking the resolvers one after another.
+fn verdict(
+    resolvers: &[SocketAddr],
+    known: &[Option<Said>],
+    needed: usize,
+) -> Option<Result<Option<TargetName>, LookupError>> {
+    let mut agreed: Option<&Option<TargetName>> = None;
+    let mut votes = 0usize;
+    for (resolver, said) in resolvers.iter().zip(known) {
+        match said.as_ref()? {
+            Said::Nothing => {}
+            Said::Unusable(what) => {
+                return Some(Err(LookupError::new(format!("{resolver} {what}"))));
+            }
+            Said::Vote(vote) => {
+                if agreed.is_some_and(|earlier| earlier != vote) {
+                    return Some(Err(LookupError::new(
+                        "the resolvers disagree about the CNAME",
+                    )));
+                }
+                agreed = Some(vote);
+                votes += 1;
+                if votes >= needed {
+                    return Some(Ok(vote.clone()));
+                }
+            }
+        }
+    }
+    Some(Err(LookupError::new(format!(
+        "{votes} of {needed} required resolvers answered ({} configured)",
+        resolvers.len()
+    ))))
 }
 
 impl<T: Transport> Engine<T> {
@@ -27,69 +119,60 @@ impl<T: Transport> Engine<T> {
             rtype: RecordType::CNAME.code().unwrap_or(5),
             recursion: true,
         };
-        let resolvers = &self.config.resolvers;
+        let ask = &ask;
+        let resolvers = self.config.resolvers.as_slice();
         let needed = resolvers.len().min(CNAME_QUORUM);
         if needed == 0 {
             return Err(LookupError::new("no resolvers are configured"));
         }
-        let mut agreed: Option<Option<TargetName>> = None;
-        let mut votes = 0usize;
-        for resolver in resolvers {
-            let answer = self
-                .ask(*resolver, &ask, Mode::Resolver { follow: false })
-                .await;
-            let vote = match answer {
-                // The classification keeps only CNAME records owned by the asked name.
-                Answer::Records { records, .. } => {
-                    let mut target: Option<TargetName> = None;
-                    for data in &records {
-                        let parsed = TargetName::parse(data.as_str()).map_err(|_| {
-                            LookupError::new(format!("{resolver} returned an unreadable CNAME"))
-                        })?;
-                        if target.as_ref().is_some_and(|known| *known != parsed) {
-                            return Err(LookupError::new(format!(
-                                "{resolver} returned more than one CNAME target"
-                            )));
-                        }
-                        target = Some(parsed);
-                    }
-                    target
-                }
-                Answer::NoData | Answer::NxDomain => None,
-                _ => continue,
-            };
-            match &agreed {
-                Some(known) if *known != vote => {
-                    return Err(LookupError::new("the resolvers disagree about the CNAME"));
-                }
-                _ => agreed = Some(vote.clone()),
-            }
-            votes += 1;
-            if votes >= needed {
-                return match vote {
-                    None => Ok(None),
-                    Some(target) => target.to_domain_name().map(Some).ok_or_else(|| {
-                        LookupError::new("the CNAME target is not a valid owner name")
-                    }),
-                };
-            }
+        // Every resolver at once, at most 16 questions; each is bounded by the query timeout,
+        // and those still under way when the result is known are dropped with this stream.
+        let mut pending = FuturesUnordered::new();
+        for (position, resolver) in resolvers.iter().enumerate() {
+            pending.push(async move {
+                let answer = self
+                    .ask(*resolver, ask, Mode::Resolver { follow: false })
+                    .await;
+                (position, said(answer))
+            });
         }
-        Err(LookupError::new(format!(
-            "{votes} of {needed} required resolvers answered ({} configured)",
-            resolvers.len()
-        )))
+        let mut known: Vec<Option<Said>> = vec![None; resolvers.len()];
+        let target = loop {
+            let Some((position, said)) = pending.next().await else {
+                // Not reached: once every resolver is known there is a verdict.
+                break Err(LookupError::new("the resolvers gave no answer to count"));
+            };
+            if let Some(slot) = known.get_mut(position) {
+                *slot = Some(said);
+            }
+            if let Some(result) = verdict(resolvers, &known, needed) {
+                break result;
+            }
+        }?;
+        drop(pending);
+        match target {
+            None => Ok(None),
+            Some(target) => target
+                .to_domain_name()
+                .map(Some)
+                .ok_or_else(|| LookupError::new("the CNAME target is not a valid owner name")),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use tokio::time::Instant;
 
     use super::*;
     use crate::dns01::follow_cname;
     use crate::inspector::InspectorConfig;
-    use crate::inspector::exchange::Failure;
+    use crate::inspector::exchange::{Failure, Reply};
     use crate::inspector::testing::{Behavior, Fake, addr, config_with, nodata, nxdomain, ok, rec};
+    use crate::record::RecordData;
 
     fn engine(resolvers: &[SocketAddr]) -> Engine<Fake> {
         Engine::new(config_with(resolvers.to_vec()), Fake::default()).unwrap()
@@ -97,7 +180,7 @@ mod tests {
 
     const NAME: &str = "_acme-challenge.example.org";
 
-    fn cname_to(target: &str) -> Result<crate::inspector::exchange::Reply, Failure> {
+    fn cname_to(target: &str) -> Result<Reply, Failure> {
         ok(vec![rec(NAME, RecordType::CNAME, 60, target)])
     }
 
@@ -113,9 +196,19 @@ mod tests {
             .reply(r1, NAME, RecordType::CNAME, cname_to("x.example.net."));
         e.transport
             .reply(r2, NAME, RecordType::CNAME, cname_to("x.example.net."));
+        // The third never answers, and is not waited for.
+        e.transport.on(r3, NAME, RecordType::CNAME, Behavior::Hang);
+        *e.transport.delay.lock().unwrap() = Duration::from_millis(10);
+        let started = Instant::now();
         let target = e.cname(&name()).await.unwrap();
         assert_eq!(target, Some(DomainName::parse("x.example.net").unwrap()));
-        assert_eq!(e.transport.total_calls(), 2, "the third is not asked");
+        assert_eq!(started.elapsed(), Duration::from_millis(10));
+        assert_eq!(
+            e.transport.total_calls(),
+            3,
+            "every resolver is asked at once"
+        );
+        assert_eq!(e.transport.peak.load(Ordering::SeqCst), 3);
 
         let e = engine(&[r1, r2]);
         e.transport.reply(r1, NAME, RecordType::CNAME, nxdomain());
@@ -130,9 +223,15 @@ mod tests {
         e.transport
             .reply(r1, NAME, RecordType::CNAME, cname_to("x.example.net."));
         e.transport.reply(r2, NAME, RecordType::CNAME, nodata());
+        e.transport.on(r3, NAME, RecordType::CNAME, Behavior::Hang);
+        let started = Instant::now();
         let err = e.cname(&name()).await.unwrap_err();
         assert!(err.detail().contains("disagree"));
-        assert_eq!(e.transport.total_calls(), 2);
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "the third is not waited for"
+        );
 
         let e = engine(&[r1, r2]);
         e.transport
@@ -264,5 +363,237 @@ mod tests {
         }
         let err = follow_cname(&ByEngine(&e), &name(), 8).await.unwrap_err();
         assert!(matches!(err, crate::dns01::CnameError::Loop { .. }));
+    }
+
+    /// What one resolver of a scripted lookup does.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Does {
+        /// Answers a CNAME to this target.
+        Target(&'static str),
+        /// Answers that there is no CNAME.
+        NoCname,
+        /// Fails: an answer that is no vote.
+        Fails,
+        /// Never answers: no vote, known at the query timeout.
+        Silent,
+        /// Answers a CNAME that cannot be read.
+        Unreadable,
+        /// Answers two CNAME records with different targets.
+        TwoTargets,
+    }
+
+    const A: Does = Does::Target("a.example.net.");
+    const B: Does = Does::Target("b.example.net.");
+
+    /// The result of a lookup, in a form two runs can be compared in.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Outcome {
+        Target(Option<&'static str>),
+        Error(String),
+    }
+
+    /// The model the lookup has to match whatever the order of arrival: the resolvers counted
+    /// one after another in the order of the configuration. Returns the outcome and the
+    /// position of the resolver that decides it (the last one when nothing does).
+    fn in_configured_order(does: &[Does]) -> (Outcome, usize) {
+        let needed = does.len().min(2);
+        let mut first: Option<Option<&'static str>> = None;
+        let mut votes = 0;
+        for (position, resolver) in does.iter().enumerate() {
+            let vote = match resolver {
+                Does::Fails | Does::Silent => continue,
+                Does::Unreadable => {
+                    let text = format!("{} returned an unreadable CNAME", addr(at(position)));
+                    return (Outcome::Error(text), position);
+                }
+                Does::TwoTargets => {
+                    let text =
+                        format!("{} returned more than one CNAME target", addr(at(position)));
+                    return (Outcome::Error(text), position);
+                }
+                Does::NoCname => None,
+                Does::Target(target) => Some(*target),
+            };
+            if first.is_some_and(|earlier| earlier != vote) {
+                let text = "the resolvers disagree about the CNAME".to_owned();
+                return (Outcome::Error(text), position);
+            }
+            first = Some(vote);
+            votes += 1;
+            if votes == needed {
+                return (Outcome::Target(vote), position);
+            }
+        }
+        let text = format!(
+            "{votes} of {needed} required resolvers answered ({} configured)",
+            does.len()
+        );
+        (Outcome::Error(text), does.len() - 1)
+    }
+
+    /// The last octet of the address of the resolver at `position`.
+    fn at(position: usize) -> u8 {
+        u8::try_from(position + 1).unwrap()
+    }
+
+    /// Every order of `count` positions.
+    fn orders(count: usize) -> Vec<Vec<usize>> {
+        if count == 0 {
+            return vec![Vec::new()];
+        }
+        let mut out = Vec::new();
+        for shorter in orders(count - 1) {
+            for slot in 0..=shorter.len() {
+                let mut order = shorter.clone();
+                order.insert(slot, count - 1);
+                out.push(order);
+            }
+        }
+        out
+    }
+
+    /// One lookup over resolvers that do `does`, the resolver at position `p` answering as the
+    /// `rank[p]`-th: the outcome and the time the lookup took.
+    async fn lookup(does: &[Does], rank: &[usize]) -> (Outcome, Duration) {
+        let resolvers: Vec<SocketAddr> = (0..does.len()).map(|p| addr(at(p))).collect();
+        let e = engine(&resolvers);
+        for ((resolver, does), rank) in resolvers.iter().zip(does).zip(rank) {
+            e.transport.slow(*resolver, arrival(*rank));
+            let behavior = match does {
+                Does::Target(target) => Behavior::Seq(vec![cname_to(target)]),
+                Does::NoCname => Behavior::Seq(vec![nodata()]),
+                Does::Fails => Behavior::Seq(vec![Err(Failure::Network("refused".to_owned()))]),
+                Does::Silent => Behavior::Hang,
+                Does::Unreadable => {
+                    let mut bad = rec(NAME, RecordType::CNAME, 60, "a.example.net.");
+                    bad.data = Ok(RecordData::non_canonical("not a..name"));
+                    Behavior::Seq(vec![ok(vec![bad])])
+                }
+                Does::TwoTargets => Behavior::Seq(vec![ok(vec![
+                    rec(NAME, RecordType::CNAME, 60, "a.example.net."),
+                    rec(NAME, RecordType::CNAME, 60, "b.example.net."),
+                ])]),
+            };
+            e.transport.on(*resolver, NAME, RecordType::CNAME, behavior);
+        }
+        let started = Instant::now();
+        let outcome = match e.cname(&name()).await {
+            Ok(None) => Outcome::Target(None),
+            Ok(Some(target)) => {
+                let known = [A, B].into_iter().find_map(|does| match does {
+                    Does::Target(text) if DomainName::parse(text).unwrap() == target => Some(text),
+                    _ => None,
+                });
+                Outcome::Target(Some(known.expect("a scripted target")))
+            }
+            Err(err) => Outcome::Error(err.detail().to_owned()),
+        };
+        (outcome, started.elapsed())
+    }
+
+    /// When the resolver that answers as the `rank`-th answers.
+    fn arrival(rank: usize) -> Duration {
+        Duration::from_millis(100) * u32::try_from(rank + 1).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_result_is_the_same_for_every_order_of_arrival() {
+        let sets: &[&[Does]] = &[
+            // A quorum, and what a third resolver says behind it changes nothing.
+            &[A, A, B],
+            &[A, A, Does::Unreadable],
+            &[A, A, Does::Silent],
+            &[Does::NoCname, Does::NoCname, A],
+            // Two different votes among the first two votes.
+            &[B, A, A],
+            &[A, B, A],
+            &[Does::NoCname, A, Does::NoCname],
+            &[A, Does::NoCname, A, A],
+            // A resolver without a vote is passed over.
+            &[Does::Fails, A, A],
+            &[A, Does::Fails, A],
+            &[Does::Silent, A, A, B],
+            &[Does::Silent, A, B, A],
+            &[A, Does::Silent, B, A],
+            &[Does::Fails, Does::Silent, A, Does::Fails, A],
+            // An answer that cannot be used ends the lookup when it is counted.
+            &[Does::Unreadable, A, A],
+            &[A, Does::Unreadable, A],
+            &[A, Does::TwoTargets, A],
+            &[Does::Fails, A, Does::TwoTargets, A],
+            // Too few votes.
+            &[Does::Fails, Does::Fails, A],
+            &[Does::Fails, Does::Silent, Does::Fails, A],
+            &[Does::Silent, Does::Silent],
+            // Fewer than two resolvers: one vote decides.
+            &[A],
+            &[Does::Unreadable],
+        ];
+        let timeout = InspectorConfig::default().query_timeout;
+        for does in sets {
+            let (expected, deciding) = in_configured_order(does);
+            for rank in orders(does.len()) {
+                let (outcome, elapsed) = lookup(does, &rank).await;
+                assert_eq!(outcome, expected, "{does:?} arriving as {rank:?}");
+                // The lookup ends when the deciding resolver and all before it are known,
+                // however late the others are.
+                let known_at = |position: usize| match does[position] {
+                    Does::Silent => timeout,
+                    _ => arrival(rank[position]),
+                };
+                let needed = (0..=deciding).map(known_at).max().unwrap();
+                assert_eq!(elapsed, needed, "{does:?} arriving as {rank:?}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_resolvers_cost_one_query_timeout_together() {
+        // Fourteen resolvers that never answer in front of two that agree.
+        let resolvers: Vec<SocketAddr> = (1..=16).map(addr).collect();
+        let e = engine(&resolvers);
+        for resolver in &resolvers[..14] {
+            e.transport
+                .on(*resolver, NAME, RecordType::CNAME, Behavior::Hang);
+        }
+        for resolver in &resolvers[14..] {
+            e.transport.reply(
+                *resolver,
+                NAME,
+                RecordType::CNAME,
+                cname_to("x.example.net."),
+            );
+        }
+        *e.transport.delay.lock().unwrap() = Duration::from_millis(10);
+        let started = Instant::now();
+        let target = e.cname(&name()).await.unwrap();
+        assert_eq!(target, Some(DomainName::parse("x.example.net").unwrap()));
+        // One after another, the fourteen would have taken fourteen timeouts.
+        assert_eq!(started.elapsed(), e.config.query_timeout);
+        assert_eq!(e.transport.total_calls(), 16, "one question per resolver");
+        assert_eq!(e.transport.peak.load(Ordering::SeqCst), 16);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn questions_still_under_way_are_dropped_with_the_result() {
+        let (r1, r2, r3) = (addr(1), addr(2), addr(3));
+        let e = engine(&[r1, r2, r3]);
+        for resolver in [r1, r2] {
+            e.transport.reply(
+                resolver,
+                NAME,
+                RecordType::CNAME,
+                cname_to("x.example.net."),
+            );
+        }
+        e.transport.on(r3, NAME, RecordType::CNAME, Behavior::Hang);
+        *e.transport.delay.lock().unwrap() = Duration::from_millis(10);
+        e.cname(&name()).await.unwrap();
+        assert_eq!(e.transport.total_calls(), 3);
+        assert_eq!(
+            e.transport.in_flight(),
+            0,
+            "the question to the third resolver ended with the lookup"
+        );
     }
 }

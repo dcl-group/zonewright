@@ -89,6 +89,16 @@ All notable changes to this crate are recorded in this file. The format follows
   datagram, also the one after `FORMERR`, leaves from the same socket as the first, with an ID of
   its own, where the repeat after `FORMERR` used a new socket; and a truncated answer to the
   datagram without EDNS, which is cut at 512 octets, is fetched over TCP with that query.
+- Inspector: the CNAME lookup (`CnameLookup` for `Inspector`, used by `dns01::follow_cname`) asks
+  every configured resolver at the same time instead of one after another, and returns as soon as
+  the resolvers that decide have answered. One lookup takes at most one `query_timeout`; before,
+  every resolver that did not answer ahead of the two agreeing ones added a `query_timeout`, up to
+  16 of them for each link of a chain. The result is unchanged for every set of answers: the answers
+  are counted in the order of `InspectorConfig::resolvers`, whatever order they arrive in, so the
+  first two resolvers in that order that give an answer decide, two different answers among them are
+  an error, and an answer that cannot be read or holds two targets ends the lookup when it is
+  counted. What an application can observe: every resolver receives one question per lookup, where
+  the resolvers behind the two that agreed received none; and the error texts are as before.
 
 - `Error::Transient` and `Error::Protocol` have a new field, `maybe_applied: bool`. Both variants
   are `#[non_exhaustive]`, so a pattern that names them already ends in `..` and keeps compiling.

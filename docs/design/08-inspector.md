@@ -317,15 +317,50 @@ be consumed). A wait for several zones is several calls, which the application m
 
 ### 8.7 CNAME lookup by quorum
 
-`Inspector` implements `dns01::CnameLookup` over the resolvers: it asks them in order for the CNAME
-of the name and stops when two agree (or when all have answered, if fewer than two are configured).
-A resolver address may appear only once in the configuration (`Config` error otherwise), so one
-resolver cannot make a quorum alone. A negative answer is a vote for "no CNAME". A CNAME record
-counts only if its owner is the asked name. Two different votes are an error at once; timeouts and
-failures are not votes; running out of resolvers before two agree is an error that says how many
-answered. One resolver's cache or one tampered answer therefore cannot redirect a challenge on its
-own. A target that is not a valid `DomainName` cannot be an owner name the challenge could be
-written at; it is reported as a lookup error.
+`Inspector` implements `dns01::CnameLookup` over the resolvers. It asks all of them for the CNAME of
+the name at the same time, at most 16 questions, and counts their answers in the order of the
+configuration until two agree (or until all have answered, if fewer than two are configured). A
+resolver address may appear only once in the configuration (`Config` error otherwise), so one
+resolver cannot make a quorum alone.
+
+What one resolver's answer counts as:
+
+- A CNAME record owned by the asked name is a vote for its target; a negative answer (NODATA,
+  NXDOMAIN) is a vote for "no CNAME". A CNAME record with another owner is not looked at.
+- A timeout or a failure (a network error, SERVFAIL, REFUSED, any other response code) is no vote.
+- An answer whose CNAME cannot be read, or that holds two CNAME records with different targets, is
+  unusable: when it is counted, the lookup ends with an error that names the resolver. It is not
+  treated as a missing vote. Decided by the maintainer on 2026-11-24 (section 13.3): a malformed
+  answer can be a sign of tampering, and the lookup decides where a challenge is published, so it
+  fails closed; the cost is that one resolver that answers nonsense fails the lookups it is counted
+  in until it is taken out of the configuration.
+
+The counting rule. The resolvers are taken in the order of the configuration, and a resolver is
+counted only once every resolver before it is known (answered, failed or timed out). Going down the
+list: a resolver without a vote is passed over; an unusable answer ends the lookup with an error;
+the first vote is noted; a second vote that agrees with it is the result; a vote that differs from
+it is an error at once ("the resolvers disagree"), never a majority. When the list ends before two
+votes agree, the error says how many resolvers answered. The lookup returns as soon as this walk
+reaches a result, and the questions still under way are dropped.
+
+The rule makes the result a function of what the resolvers answer and of their order in the
+configuration, not of which answer arrives first: it is the result of asking the resolvers one after
+another, which is how the lookup worked before, for every set of answers. What a resolver behind the
+deciding one answers changes nothing, also when its answer arrived first and is a different vote or
+unusable; it was not asked at all before. Counting in the order of arrival would stop sooner when an
+early resolver is slow, and would make the same answers give a target on one run and "the resolvers
+disagree" on the next.
+
+Time. Every question is bounded by `query_timeout` and all start together, so a lookup takes at most
+one `query_timeout`, however many resolvers do not answer; asked one after another, every silent
+resolver ahead of the quorum added a `query_timeout`, up to 16 of them per lookup and per link of a
+chain. The lookup waits for a slow resolver only when that resolver is among those that decide: with
+three resolvers of which the third is silent, two agreeing answers return at once; with the first
+one silent, the lookup takes one `query_timeout`, as before.
+
+One resolver's cache or one tampered answer therefore cannot redirect a challenge on its own. A
+target that is not a valid `DomainName` cannot be an owner name the challenge could be written at;
+it is reported as a lookup error.
 
 ### 8.8 Bounds
 
@@ -346,6 +381,8 @@ written at; it is reported as a lookup error.
 | Sockets per question                        | one new UDP socket for both datagrams, then one new TCP connection; one open at a time |
 | Time per question                           | `query_timeout`, default 3 s                                                           |
 | CNAME links (in an answer, in a chain)      | 8, with loop detection                                                                 |
+| Questions of one CNAME lookup               | one to every resolver, at most 16, all at once                                         |
+| Time for one CNAME lookup                   | `query_timeout`                                                                        |
 | Message size                                | 4096 octets UDP, 65535 TCP                                                             |
 | Cached zones                                | 256                                                                                    |
 

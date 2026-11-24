@@ -30,7 +30,10 @@ pub(crate) struct Fake {
     pub(crate) calls: Mutex<Vec<(SocketAddr, Ask)>>,
     in_flight: AtomicUsize,
     pub(crate) peak: AtomicUsize,
+    /// Every exchange takes this long before its outcome.
     pub(crate) delay: Mutex<Duration>,
+    /// An exchange with one of these servers takes this much longer.
+    slow: Mutex<HashMap<SocketAddr, Duration>>,
 }
 
 impl Fake {
@@ -49,6 +52,12 @@ impl Fake {
         self.on(server, name, rtype, Behavior::Seq(vec![outcome]));
     }
 
+    /// Makes every exchange with `server` take `delay` longer, so that a test decides the
+    /// order in which the servers answer.
+    pub(crate) fn slow(&self, server: SocketAddr, delay: Duration) {
+        self.slow.lock().unwrap().insert(server, delay);
+    }
+
     pub(crate) fn calls_of(&self, rtype: RecordType) -> usize {
         let code = rtype.code().unwrap();
         self.calls
@@ -61,6 +70,11 @@ impl Fake {
 
     pub(crate) fn total_calls(&self) -> usize {
         self.calls.lock().unwrap().len()
+    }
+
+    /// Exchanges that have started and neither finished nor been dropped.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
     }
 }
 
@@ -78,7 +92,8 @@ impl Transport for Fake {
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
         let _flight = Flight(&self.in_flight);
-        let delay = *self.delay.lock().unwrap();
+        let slow = self.slow.lock().unwrap().get(&server).copied();
+        let delay = *self.delay.lock().unwrap() + slow.unwrap_or_default();
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
