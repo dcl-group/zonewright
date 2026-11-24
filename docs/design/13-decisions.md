@@ -305,5 +305,9 @@ Added later:
     call serialized all callers on the exchange. The floor relies on the invalidation of a refused
     token, which was already there. Rejected: treating zero as "no lifetime stated", which would
     keep a token that may really be expired for the default of an hour.
+77. **A dropped call is reported as `canceled`.** Decided by the maintainer on 2026-11-24. Section
+    5.6. The operation event is the one record of a call at the level of operations; a call the
+    application gave up on may have sent its write, and it left no such record. `canceled` is a
+    value of `outcome` outside the error kinds, which a subscriber that maps outcomes has to know.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

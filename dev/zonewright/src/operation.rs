@@ -9,8 +9,9 @@
 //! conformance tests holds every client to that.
 //!
 //! The event names the provider, the operation, the zone (for `check`, the number of zones), the
-//! owner name and the record type where the operation has them, the outcome (`ok` or the error's
-//! kind) and the wall time. It never carries a record value, a TTL, the text of an error, the
+//! owner name and the record type where the operation has them, the outcome (`ok`, the error's
+//! kind, or `canceled` for a call whose future was dropped before it completed) and the wall
+//! time. It never carries a record value, a TTL, the text of an error, the
 //! provider's error code (it is read from a response body; the caller has it on the error), or
 //! anything else from a request, a response or the configuration.
 
@@ -31,6 +32,10 @@ use crate::record::{RecordType, RrSet};
 
 /// The target of the operation event.
 const TARGET: &str = "zonewright::operation";
+
+/// The outcome of a call whose future was dropped before it completed. Not the identifier of an
+/// error kind: there is no error, because nothing was returned.
+const CANCELED: &str = "canceled";
 
 /// What an operation is about: the names the event reports.
 #[derive(Clone, Copy)]
@@ -130,20 +135,35 @@ impl<'a> Call<'a> {
     /// completes. A success is returned unchanged; an error is returned with what the whole
     /// call knows about its writes ([`Call::settle`]).
     ///
+    /// A call whose future is dropped after its first poll and before it completes emits the
+    /// event too, with the outcome `canceled` and the time up to the drop: a write may have
+    /// been sent by then, and without the event nothing at the level of operations would say
+    /// that the call was ever made. A future that is never polled has not started and emits
+    /// nothing.
+    ///
     /// Nothing is allocated for the event, and besides `work` only the borrowed names, the
-    /// start time and one flag are held across the `.await`, so the future is `Send` whenever
+    /// start time and two flags are held across the `.await`, so the future is `Send` whenever
     /// `work` is.
     pub(crate) async fn observe<P, T, F>(self, client: &P, work: F) -> Result<T, Error>
     where
         P: Provider + ?Sized,
         F: Future<Output = Result<T, Error>>,
     {
-        let provider = client.id().as_str();
-        let start = Instant::now();
+        let mut unfinished = Unfinished {
+            call: self,
+            provider: client.id().as_str(),
+            start: Instant::now(),
+            armed: true,
+        };
         let (result, applied) = crate::applied::track(work).await;
+        unfinished.armed = false;
         let result = result.map_err(|error| Call::settle(error, applied));
         if tracing::enabled!(target: TARGET, tracing::Level::DEBUG) {
-            self.emit(provider, start, &result);
+            let outcome = match &result {
+                Ok(_) => "ok",
+                Err(error) => error.kind().as_str(),
+            };
+            self.emit(unfinished.provider, unfinished.start, outcome);
         }
         result
     }
@@ -179,8 +199,8 @@ impl<'a> Call<'a> {
         .await
     }
 
-    /// Emits the operation event for a completed call.
-    fn emit<T>(self, provider: &str, start: Instant, result: &Result<T, Error>) {
+    /// Emits the operation event of a call that ended with `outcome`.
+    fn emit(self, provider: &str, start: Instant, outcome: &'static str) {
         let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let (zones, zone, name, rtype) = match self.subject {
             Subject::Account => (None, None, None, None),
@@ -192,10 +212,6 @@ impl<'a> Call<'a> {
                 Some(name.as_str()),
                 Some(field::display(rtype)),
             ),
-        };
-        let outcome = match result {
-            Ok(_) => "ok",
-            Err(err) => err.kind().as_str(),
         };
         tracing::debug!(
             target: TARGET,
@@ -209,6 +225,29 @@ impl<'a> Call<'a> {
             elapsed_ms,
             "provider operation"
         );
+    }
+}
+
+/// A call that has started and not completed. Dropped while armed, which is what dropping the
+/// call's future does, it emits the operation event with the outcome [`CANCELED`];
+/// [`Call::observe`] disarms it when the work returns.
+struct Unfinished<'a> {
+    call: Call<'a>,
+    provider: &'static str,
+    start: Instant,
+    armed: bool,
+}
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        // A panic that unwinds through the call is not a cancellation, and an event emitted
+        // while unwinding could panic again.
+        if self.armed
+            && !std::thread::panicking()
+            && tracing::enabled!(target: TARGET, tracing::Level::DEBUG)
+        {
+            self.call.emit(self.provider, self.start, CANCELED);
+        }
     }
 }
 
@@ -357,5 +396,120 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value, 7);
+    }
+
+    /// The operation events captured so far.
+    #[cfg(feature = "__http")]
+    fn events(
+        capture: &crate::http::testing::echo::LogCapture,
+    ) -> Vec<crate::http::testing::echo::Captured> {
+        capture
+            .entries()
+            .into_iter()
+            .filter(|e| e.target == TARGET && !e.span)
+            .collect()
+    }
+
+    /// A call whose future is dropped while its work waits emits the event with the outcome
+    /// `canceled` and the time up to the drop; a call that completes emits its own outcome and
+    /// nothing more when its future is dropped afterwards; a future that is never polled emits
+    /// nothing.
+    #[cfg(feature = "__http")]
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_call_emits_the_event_as_canceled() {
+        let (capture, _guard) = crate::http::testing::echo::LogCapture::install();
+        let zone = DomainName::parse("example.org").unwrap();
+        let name = DomainName::parse("_acme-challenge.example.org").unwrap();
+        let call = Call::add_txt_value(&zone, &name);
+
+        // The work would take a minute; the caller gives up after five seconds.
+        let work = async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok::<(), Error>(())
+        };
+        let dropped = tokio::time::timeout(Duration::from_secs(5), call.observe(&Double, work));
+        assert!(dropped.await.is_err());
+        let seen = events(&capture);
+        assert_eq!(seen.len(), 1, "{}", capture.text());
+        let event = &seen[0];
+        assert_eq!(event.level, tracing::Level::DEBUG, "{event}");
+        assert_eq!(event.field("message"), Some("provider operation"));
+        assert_eq!(event.field("provider"), Some("cloudflare"), "{event}");
+        assert_eq!(event.field("operation"), Some("add_txt_value"), "{event}");
+        assert_eq!(event.field("zone"), Some("example.org."), "{event}");
+        assert_eq!(
+            event.field("name"),
+            Some("_acme-challenge.example.org."),
+            "{event}"
+        );
+        assert_eq!(event.field("rtype"), Some("TXT"), "{event}");
+        assert_eq!(event.field("outcome"), Some("canceled"), "{event}");
+        // `elapsed_ms` is wall time, which a paused clock does not move: a number is all that
+        // can be asserted here.
+        assert!(
+            event
+                .field("elapsed_ms")
+                .is_some_and(|ms| ms.parse::<u64>().is_ok()),
+            "{event}"
+        );
+        // The same fields as the event of a call that completes.
+        let mut names = event.names();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "elapsed_ms",
+                "message",
+                "name",
+                "operation",
+                "outcome",
+                "provider",
+                "rtype",
+                "zone"
+            ]
+        );
+
+        // A call that completes: one event with its outcome, for a success and for an error,
+        // and none when the finished future goes away.
+        call.observe(&Double, async { Ok::<(), Error>(()) })
+            .await
+            .unwrap();
+        call.observe(&Double, async { Err::<(), _>(transient(false)) })
+            .await
+            .unwrap_err();
+        let outcomes: Vec<String> = events(&capture)
+            .iter()
+            .map(|e| e.field("outcome").unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(outcomes, ["canceled", "ok", "transient"]);
+
+        // A future that is never polled has not started.
+        drop(call.observe(&Double, async { Ok::<(), Error>(()) }));
+        assert_eq!(events(&capture).len(), 3, "{}", capture.text());
+
+        // Every operation reports its own names when it is dropped: `check` the number of
+        // zones.
+        let pending = std::future::pending::<Result<(), Error>>();
+        let dropped = tokio::time::timeout(
+            Duration::from_secs(1),
+            Call::check(3).observe(&Double, pending),
+        );
+        assert!(dropped.await.is_err());
+        let seen = events(&capture);
+        let event = seen.last().unwrap();
+        assert_eq!(event.field("operation"), Some("check"), "{event}");
+        assert_eq!(event.field("zones"), Some("3"), "{event}");
+        assert_eq!(event.field("outcome"), Some("canceled"), "{event}");
+        assert_eq!(event.field("zone"), None, "{event}");
+    }
+
+    /// With no subscriber interested in the event, dropping a call does nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_call_without_a_subscriber_is_silent() {
+        let zone = DomainName::parse("example.org").unwrap();
+        let call = Call::list_rrsets(&zone);
+        let pending = std::future::pending::<Result<(), Error>>();
+        let dropped = tokio::time::timeout(Duration::from_secs(1), call.observe(&Double, pending));
+        assert!(dropped.await.is_err());
     }
 }

@@ -483,13 +483,20 @@ The same rules apply to `ZoneCheck::detail`.
 
 ### 5.6 Tracing
 
-Every call of a `Provider` method on a client of the crate emits one event when it completes, at
-`DEBUG`, target `zonewright::operation`, message `provider operation`. Fields: `provider`,
-`operation` (`Operation::as_str`), `zones` (for `check`, the number of zones given), `zone`, `name`
-and `rtype` (for the operations on one rrset; `TXT` for the value operations), `outcome` (`ok` or
-`ErrorKind::as_str`) and `elapsed_ms`. A failed operation is `DEBUG` as well; the caller decides how
-loud the error is. Each client runs every trait method, including those it does not support, through
-the private `operation::Call` (`observe` / `unsupported`), because the trait's default bodies emit
+Every call of a `Provider` method on a client of the crate emits one event when it ends, at `DEBUG`,
+target `zonewright::operation`, message `provider operation`. Fields: `provider`, `operation`
+(`Operation::as_str`), `zones` (for `check`, the number of zones given), `zone`, `name` and `rtype`
+(for the operations on one rrset; `TXT` for the value operations), `outcome` (`ok`,
+`ErrorKind::as_str`, or `canceled`) and `elapsed_ms`. A failed operation is `DEBUG` as well; the
+caller decides how loud the error is. A call whose future is dropped before it completes emits the
+event at the drop, with the outcome `canceled` and the time up to it (decided by the maintainer on
+2026-11-24; before, such a call left only the per-attempt events of the transport, although a write
+may have been sent). `canceled` is the one outcome that is not `ok` or the identifier of an error
+kind: nothing was returned, so there is no error to name. The event comes from a guard that
+`operation::Call::observe` arms before it runs the work and disarms when the work returns; the guard
+emits nothing while a panic unwinds. A future that is never polled has not run `observe` and emits
+nothing. Each client runs every trait method, including those it does not support, through the
+private `operation::Call` (`observe` / `unsupported`), because the trait's default bodies emit
 nothing. `AnyProvider` forwards and emits nothing, and an implementation outside the crate emits
 nothing. The event borrows its fields and allocates nothing. It never carries record data, a TTL,
 `Detail` text, the provider's error code (it is read from a response body and stays on the error),

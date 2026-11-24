@@ -182,9 +182,14 @@ mod cloudflare {
     use zonewright_mock::Fault;
     use zonewright_mock::cloudflare::{CloudflareMock, Seed};
 
+    use std::time::Duration;
+
     use super::common::context;
     use super::common::echo::LogCapture;
-    use super::{assert_add_ok, assert_refusal, name, one_event, operation_events, value, zone};
+    use super::{
+        AnyProvider, assert_add_names, assert_add_ok, assert_refusal, name, one_event,
+        operation_events, value, zone,
+    };
 
     const RECORDS: &str = "/client/v4/zones/*/dns_records";
 
@@ -218,6 +223,46 @@ mod cloudflare {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Rejected, "{err:?}");
         assert_refusal(&capture, before, &err, "cloudflare", Some("81058"));
+    }
+
+    /// A call the application gives up on, by dropping its future while the write waits for
+    /// its answer, is reported once, with the outcome `canceled` and the names of the call.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cloudflare_dropped_call_is_reported_as_canceled() {
+        let (capture, _guard) = LogCapture::install();
+        let mock = CloudflareMock::start(Seed::standard()).await;
+        let client = client(&mock);
+        mock.faults()
+            .push(Fault::on("POST", RECORDS).delay(Duration::from_secs(30)));
+        let (zone, name, value) = (zone(), name(), value());
+        let before = operation_events(&capture).len();
+        let call = client.add_txt_value(&zone, &name, &value, None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), call)
+                .await
+                .is_err()
+        );
+        // The write was sent before the drop.
+        assert_eq!(mock.log().count(Some("POST"), RECORDS), 1);
+        let event = one_event(&capture, before);
+        assert_add_names(&event, "cloudflare");
+        assert_eq!(event.field("outcome"), Some("canceled"), "{event}");
+        let elapsed: u64 = event.field("elapsed_ms").unwrap().parse().unwrap();
+        assert!((400..30_000).contains(&elapsed), "{event}");
+
+        // Through `AnyProvider` there is one event as well.
+        mock.faults()
+            .push(Fault::on("POST", RECORDS).delay(Duration::from_secs(30)));
+        let any = AnyProvider::from(client);
+        let before = operation_events(&capture).len();
+        let call = any.add_txt_value(&zone, &name, &value, None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), call)
+                .await
+                .is_err()
+        );
+        let event = one_event(&capture, before);
+        assert_eq!(event.field("outcome"), Some("canceled"), "{event}");
     }
 
     /// `check` reports the number of zones and no zone name; `list_zones` neither.

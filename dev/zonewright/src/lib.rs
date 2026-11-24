@@ -34,8 +34,8 @@
 //! The crate emits `tracing` events only; it installs no subscriber.
 //!
 //! Every call of a [`Provider`] method on a client of this crate emits exactly one event when it
-//! completes, whether the call goes to the typed client or through [`AnyProvider`]: level
-//! `DEBUG`, target `zonewright::operation`, message `provider operation`, with these fields:
+//! ends, whether the call goes to the typed client or through [`AnyProvider`]: level `DEBUG`,
+//! target `zonewright::operation`, message `provider operation`, with these fields:
 //!
 //! - `provider`: the provider ID ([`ProviderId::as_str`]).
 //! - `operation`: the method ([`Operation::as_str`]: `check`, `list_zones`, `add_txt_value`, ...).
@@ -43,11 +43,16 @@
 //! - `zone`: the zone, for every operation that takes one.
 //! - `name` and `rtype`: the owner name and the record type, for the operations on one rrset
 //!   (`rtype` is `TXT` for the TXT value operations).
-//! - `outcome`: `ok`, or the error's kind ([`ErrorKind::as_str`]).
+//! - `outcome`: `ok`, the error's kind ([`ErrorKind::as_str`]), or `canceled`.
 //! - `elapsed_ms`: the wall time of the call in milliseconds.
 //!
 //! A failed operation is reported at `DEBUG` as well: the error goes to the caller, who decides
-//! how loud it is. An unsupported operation is reported too, with `outcome` `unsupported`. The
+//! how loud it is. An unsupported operation is reported too, with `outcome` `unsupported`. A call
+//! whose future is dropped before it completes (the application's own timeout, for example) is
+//! reported when it is dropped, with `outcome` `canceled` and the time up to the drop: its
+//! requests may have been sent, a write among them, and no error exists to say so. `canceled` is
+//! not the identifier of an error kind. A future that is dropped without ever being polled has
+//! not started and reports nothing. The
 //! event never carries a record value or any other record data, a TTL, the text of an error, the
 //! provider's error code (it comes from a response body; the caller has it on the error, through
 //! [`Error::provider_code`]), the client's configuration, or anything else from a request or a

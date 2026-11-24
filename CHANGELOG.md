@@ -8,6 +8,13 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ### Added
 
+- The operation event (`DEBUG`, target `zonewright::operation`) is also emitted for a call whose
+  future is dropped before it completes, for example by the application's own timeout: when the
+  future is dropped, with `outcome` `canceled` and the time up to the drop. Before, such a call
+  emitted no operation event, although its requests, a write among them, may have been sent.
+  `canceled` is a new value of the `outcome` field, next to `ok` and the identifiers of `ErrorKind`;
+  a subscriber that maps every outcome to an error kind has to let it through. A future that is
+  dropped without ever being polled emits nothing.
 - `Error::maybe_applied()`: whether the call that failed may have changed the provider's state.
   `false` means that it certainly changed nothing: the failure came before the write, the write was
   never sent (no connection could be established), or the provider refused it. `true` means that the

@@ -358,13 +358,14 @@ remove matching fragments of unrelated text from an error, or have the whole mes
 crate emits `tracing` events only (no `metrics` or `prometheus`) and installs no subscriber.
 
 Each provider operation (`check`, `list_zones`, `add_txt_value` and the others) emits one `DEBUG`
-event with target `zonewright::operation` when it completes. The event names the provider, the
-operation, the zone, the owner name and record type where there are any, the outcome (`ok` or the
-error kind), and the elapsed milliseconds. Below that, the HTTP transport logs one `DEBUG` event per
-attempt (`zonewright::http`: the method, the path without the query string, the status code and the
-duration) and the RFC 2136 client one per DNS exchange (`zonewright::rfc2136`). Record values, TTLs,
-error text, credentials, and request and response bodies and headers are never logged. A provider's
-own error code is not logged either; it is on the error, as `Error::provider_code()`.
+event with target `zonewright::operation` when it ends. The event names the provider, the operation,
+the zone, the owner name and record type where there are any, the outcome (`ok`, the error kind, or
+`canceled` when the application dropped the call before it completed), and the elapsed milliseconds.
+Below that, the HTTP transport logs one `DEBUG` event per attempt (`zonewright::http`: the method,
+the path without the query string, the status code and the duration) and the RFC 2136 client one per
+DNS exchange (`zonewright::rfc2136`). Record values, TTLs, error text, credentials, and request and
+response bodies and headers are never logged. A provider's own error code is not logged either; it
+is on the error, as `Error::provider_code()`.
 
 ## MSRV and versioning
 
