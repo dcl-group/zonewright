@@ -239,9 +239,16 @@ impl Transport {
     /// Resolves the server's name and connects, within `ContextOptions::connect_timeout`. The
     /// addresses a name resolves to are tried in the order the resolver gave them, each within
     /// its share of the time that is left ([`connect_any`]).
+    ///
+    /// `connect_timeout` has no upper bound (`ContextOptions::connect_timeout`), and an
+    /// application may spell "no timeout" as `Duration::MAX`. A timeout that ends later than
+    /// the clock can say is therefore no deadline at all, and never an addition that
+    /// overflows.
     pub(super) async fn open(&self) -> Result<TcpStream, Error> {
-        let deadline = Instant::now() + self.connect_timeout;
-        match timeout_at(deadline, self.connect(deadline)).await {
+        let Some(deadline) = Instant::now().checked_add(self.connect_timeout) else {
+            return self.connect(None).await;
+        };
+        match timeout_at(deadline, self.connect(Some(deadline))).await {
             Ok(result) => result,
             Err(_) => Err(timed_out()),
         }
@@ -272,8 +279,8 @@ impl Transport {
     }
 
     /// Connects before `deadline`, which [`Transport::open`] also enforces around the whole
-    /// of this function, name resolution included.
-    async fn connect(&self, deadline: Instant) -> Result<TcpStream, Error> {
+    /// of this function, name resolution included. `None` is no deadline.
+    async fn connect(&self, deadline: Option<Instant>) -> Result<TcpStream, Error> {
         let failed = || transient("could not connect to the DNS server");
         match &self.server {
             Server::Addr(addr) => TcpStream::connect(addr).await.map_err(|_| failed()),
@@ -317,10 +324,14 @@ enum NotConnected {
 /// name has several addresses and that takes longer than its share to accept needs a longer
 /// `connect_timeout`. No attempt runs past `deadline`.
 ///
+/// Without a deadline (`None`: the timeout ends later than the clock can say) the time left is
+/// the longest a [`Duration`] holds, and so is in practice every share of it: the attempts are
+/// then bounded by the operating system alone, which is what such a timeout asks for.
+///
 /// `connect` is a parameter so that the schedule can be tested without a network.
 async fn connect_any<A, S, F, Fut>(
     addrs: Vec<A>,
-    deadline: Instant,
+    deadline: Option<Instant>,
     mut connect: F,
 ) -> Result<S, NotConnected>
 where
@@ -330,7 +341,9 @@ where
     let mut failure = NotConnected::Refused;
     let mut left = u32::try_from(addrs.len()).unwrap_or(u32::MAX);
     for addr in addrs {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.map_or(Duration::MAX, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
         // `left` is at least 1 here: it counts this address.
         let share = remaining.checked_div(left).unwrap_or(remaining);
         left = left.saturating_sub(1);
@@ -438,7 +451,7 @@ mod tests {
         let attempts = Mutex::new(Vec::new());
         let result = connect_any(
             (0..peers.len()).collect(),
-            started + budget,
+            started.checked_add(budget),
             |index: usize| {
                 attempts.lock().unwrap().push(started.elapsed());
                 let peer = peers[index];
@@ -518,6 +531,59 @@ mod tests {
         assert_eq!(result, Err(NotConnected::Refused));
         assert_eq!(took, secs(0));
         assert!(attempts.is_empty());
+    }
+
+    /// A timeout that ends later than the clock can say is no deadline: nothing overflows, a
+    /// refusal is still a refusal, an address that accepts is connected to however long it
+    /// takes, and the addresses are tried in order.
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_beyond_the_clock_is_no_deadline() {
+        let year = secs(365 * 24 * 3600);
+        assert_eq!(Instant::now().checked_add(Duration::MAX), None);
+        let (result, took, attempts) = run(&[Peer::Refuses, Peer::Refuses], Duration::MAX).await;
+        assert_eq!(result, Err(NotConnected::Refused));
+        assert_eq!(took, secs(0));
+        assert_eq!(attempts.len(), 2);
+        let peers = [Peer::Refuses, Peer::Accepts(year)];
+        let (result, took, attempts) = run(&peers, Duration::MAX).await;
+        assert_eq!(result, Ok(1));
+        assert_eq!(took, year);
+        assert_eq!(attempts, [secs(0), secs(0)]);
+    }
+
+    /// `Transport::open` with `connect_timeout = Duration::MAX`, the usual spelling of "no
+    /// timeout": a server that refuses the connection is an error value, for an address and
+    /// for a host name alike. The port is one that was bound and closed again.
+    #[tokio::test]
+    async fn the_longest_connect_timeout_is_an_error_value_at_a_closed_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let servers = [
+            Server::Addr(addr),
+            Server::Host {
+                host: "localhost".to_owned(),
+                port: addr.port(),
+            },
+        ];
+        for server in servers {
+            let transport = Transport {
+                server,
+                key: Key::new(
+                    "key.example.org".parse().unwrap(),
+                    tsig::Algorithm::HmacSha256,
+                    vec![0u8; 32].into(),
+                ),
+                connect_timeout: Duration::MAX,
+                request_timeout: Duration::MAX,
+            };
+            let err = transport.open().await.unwrap_err();
+            assert!(matches!(err, Error::Transient { .. }), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                transient("could not connect to the DNS server").to_string()
+            );
+        }
     }
 
     /// No attempt runs past the deadline: with no time left every address is still tried

@@ -242,12 +242,15 @@ Behavior that the design fixes because the generic sections cannot:
     timeout (decided by the maintainer on 2026-11-24, decision 86 of section 13.3; before, an
     attempt had no bound of its own, and a first address that dropped the connection attempt
     silently used up the whole timeout). An attempt ended by its share makes the failure "timed
-    out"; refusals alone are "could not connect"; both are `Transient`.
-    `ContextOptions::request_timeout` covers one exchange, from sending a message to having read the
-    whole response. A response is at most 65535 octets by the framing. Queries and the single-RR add
-    and delete of the TXT value operations are idempotent on the server (RFC 2136 section 3.4.2) and
-    get at most 3 attempts with the back-off of section 5.3; `SERVFAIL` counts as a transient
-    failure. Record-level updates, which carry value-dependent prerequisites, are sent once.
+    out"; refusals alone are "could not connect"; both are `Transient`. `connect_timeout` has no
+    upper bound, so the deadline is computed with a checked addition: a timeout that ends later than
+    the clock can say, `Duration::MAX` for example, is no deadline, and the shares are then as good
+    as unbounded. `ContextOptions::request_timeout` covers one exchange, from sending a message to
+    having read the whole response. A response is at most 65535 octets by the framing. Queries and
+    the single-RR add and delete of the TXT value operations are idempotent on the server (RFC 2136
+    section 3.4.2) and get at most 3 attempts with the back-off of section 5.3; `SERVFAIL` counts as
+    a transient failure. Record-level updates, which carry value-dependent prerequisites, are sent
+    once.
   - Listing. `list_rrsets` makes one zone transfer (AXFR, RFC 5936) over TCP, signed with the
     client's key. Every message is verified (RFC 8945 section 5.3.1): the first and the last must be
     signed, at most 99 in a row may be unsigned, each signed one over the prior MAC with its length,

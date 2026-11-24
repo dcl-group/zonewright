@@ -261,7 +261,9 @@ of closing the connection ("Fixed").
   the whole timeout, so a reachable second address was never tried and every operation failed with
   `Error::Transient`. The first of `n` addresses now has `1/n` of the timeout where it had all of
   it: a server that needs longer than that to accept a connection needs a longer `connect_timeout`,
-  or its IP address in `server`. A `server` given as an IP address is not affected.
+  or its IP address in `server`. A `server` given as an IP address is not affected. A
+  `connect_timeout` that ends later than the clock can say (`Duration::MAX`, the usual spelling of
+  "no timeout") is no bound, as before: the attempts are then limited by the operating system alone.
 - OVHcloud: the requests for the records of one read are made four at a time instead of one after
   another. The API lists identifiers only, so a read of N records is N + 1 requests; `list_rrsets`
   of a zone with a few hundred records, and every read at the apex, now take about a quarter of the
