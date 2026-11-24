@@ -560,6 +560,74 @@ async fn vk_cloud_stale_zone_id() {
     assert_eq!(values(&mock), ["v2", "v3", "v4"]);
 }
 
+/// The writes of a TXT value operation go to the zone identifier its read was made under, not
+/// to what the client's cache holds by the time of the write. While the read of an add and of
+/// a remove is being answered (with a listing of the zone as it was), the zone is deleted and
+/// created again and a `check` on the same client puts the new identifier into the cache. The
+/// write then goes to the identifier that was read, is answered "not found" and reported as a
+/// retryable conflict, and no write request names the new zone, which the operation never
+/// read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vk_cloud_txt_writes_go_to_the_zone_the_read_used() {
+    for write in [Write::Add, Write::Remove] {
+        let (mock, client) = setup().await;
+        let client = Arc::new(client);
+        let control = mock.control().clone();
+        control.insert_txt(ZONE, REL, "ours", 60);
+        // The identifier is cached.
+        client.check(&[zone()]).await.unwrap();
+        let old = control.zone_id(ZONE);
+
+        let listing = format!(
+            r#"[{{"uuid":"00000000-0000-4000-8000-0000000000aa","name":"{REL}","content":"ours","ttl":60}}]"#
+        );
+        let (hook_client, hook_control) = (client.clone(), control.clone());
+        mock.faults()
+            .push(Fault::on("GET", TXTS).respond(200, listing).run(move || {
+                // Runs in the mock before the read is answered. The worker thread is given up
+                // for the duration, so the requests of `check` are served meanwhile.
+                tokio::task::block_in_place(|| {
+                    hook_control.recreate_zone(ZONE);
+                    let zones = [zone()];
+                    tokio::runtime::Handle::current()
+                        .block_on(hook_client.check(&zones))
+                        .unwrap();
+                });
+            }));
+        let result = match write {
+            Write::Add => add(&*client, "new").await.map(|_| ()),
+            Write::Remove => remove(&*client, "ours").await.map(|_| ()),
+        };
+        let new = control.zone_id(ZONE);
+        assert_ne!(old, new);
+
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Conflict, "{write:?}: {e:?}");
+        assert!(e.is_retryable(), "{write:?}");
+        let sent: Vec<String> = mock
+            .log()
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.method == Method::POST || entry.method == Method::DELETE)
+            .filter(|entry| entry.path.starts_with(ZONES))
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(sent.len(), 1, "{write:?}: {sent:?}");
+        assert!(sent[0].contains(&old), "{write:?}: {sent:?}");
+        assert!(!sent[0].contains(&new), "{write:?}: {sent:?}");
+        // The zone created meanwhile is as it was.
+        assert_eq!(values(&mock), ["ours"], "{write:?}");
+        // The repeat reads the new zone and works on it.
+        match write {
+            Write::Add => assert_eq!(add(&*client, "new").await.unwrap(), AddOutcome::Appended),
+            Write::Remove => assert_eq!(
+                remove(&*client, "ours").await.unwrap(),
+                RemoveOutcome::RrsetDeleted
+            ),
+        }
+    }
+}
+
 /// Every operation is offered; the types the API does not document are not: CAA, TLSA, PTR, SOA
 /// and a type known only by its code are `UnsupportedRecordType` for every record-level
 /// operation, and nothing is sent.

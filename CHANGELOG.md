@@ -227,6 +227,13 @@ All notable changes to this crate are recorded in this file. The format follows
   label in two (`é\.x.example.org.` was read as `xn--9ca.x.example.org.`), and any other escaped
   octet was mapped or rejected by IDNA. A label with only escapes, or with only non-ASCII
   characters, is read as before.
+- VK Cloud: `add_txt_value` and `remove_txt_value` send their write to the zone identifier their
+  read was made under. Before, the write took the identifier from the client's cache again; when
+  another operation of the same client had looked the zone up again between the read and the write,
+  which happens when a zone is deleted and created again, an add created its value in a zone the
+  operation had not read. Such a write is now answered "not found" by the provider and reported as
+  `Error::Conflict`; the repeat reads the new zone. The record-level operations already worked this
+  way.
 - DigitalOcean: a TXT value added to a name whose TXT records the listing reports without a TTL is
   created with the client's `ttl` setting, as a record that `set_rrset` adds to such a set is.
   Before, that create carried no TTL, and the record got whatever the provider applies to a record

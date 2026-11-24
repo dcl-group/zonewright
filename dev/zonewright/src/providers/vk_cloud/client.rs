@@ -25,6 +25,7 @@ use crate::{rrsets, values};
 
 use super::api::{Api, Zone};
 use super::config::{self, VkCloudConfig, VkCloudCredentials};
+use super::txt::Op;
 
 /// Why a zone is not usable when the project lists more than one zone of its name.
 const AMBIGUOUS: &str = "the project lists more than one zone of this name, with different \
@@ -128,19 +129,6 @@ impl VkCloud {
             Lookup::Ambiguous => Err(Error::Config {
                 detail: Detail::constant(AMBIGUOUS),
             }),
-        }
-    }
-
-    /// The identifier a write goes to: the cached one (the read of the same operation has just
-    /// resolved or confirmed it), else a fresh lookup.
-    pub(super) async fn write_zone_id(&self, zone: &DomainName) -> Result<String, Error> {
-        match self.zones.get(zone) {
-            Some(id) => Ok(id),
-            None => {
-                let id = self.resolve_zone(zone).await?;
-                self.zones.insert(zone, &id);
-                Ok(id)
-            }
         }
     }
 
@@ -291,7 +279,10 @@ impl Provider for VkCloud {
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
         Call::add_txt_value(zone, name)
-            .observe(self, values::add_per_record(self, zone, name, value, ttl))
+            .observe(
+                self,
+                values::add_per_record(&Op::new(self), zone, name, value, ttl),
+            )
             .await
     }
 
@@ -302,7 +293,10 @@ impl Provider for VkCloud {
         value: &Txt,
     ) -> Result<RemoveOutcome, Error> {
         Call::remove_txt_value(zone, name)
-            .observe(self, values::remove_per_record(self, zone, name, value))
+            .observe(
+                self,
+                values::remove_per_record(&Op::new(self), zone, name, value),
+            )
             .await
     }
 }

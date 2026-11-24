@@ -379,6 +379,12 @@ identifier can go stale when a zone is deleted and created again.
 - If that answer cannot tell a missing zone from a missing rrset (the same status for both), the
   client resolves the zone again once and repeats the read before it concludes anything. In
   particular `remove_txt_value` does not return `NotPresent` on the strength of a stale identifier.
+- A write goes to the identifier its read was made under, which the read hands to it, and not to
+  what the cache holds by then: another operation of the same client can evict the entry and resolve
+  the zone again in between, and the write would then change a zone the operation never read. The
+  record level works this way in every client; the TXT value operations of VK Cloud do since
+  2026-11-24 (decided by the maintainer), through an operation-scoped object that keeps the read's
+  identifier.
 - `check` always resolves zones afresh and refreshes the cache.
 - A zone name that resolves to more than one zone is never resolved to "the first one" (decided by
   the maintainer on 2026-11-24, decision 85 of section 13.3). Where a client finds a zone's
