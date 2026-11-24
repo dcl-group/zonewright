@@ -292,12 +292,14 @@ impl Api {
         };
         let found: Zone = serde_json::from_value(object).map_err(|_| Error::Protocol {
             detail: Detail::constant("the provider's zone is not in the expected form"),
+            maybe_applied: false,
         })?;
         if DomainName::parse(&found.name).as_ref() != Ok(zone) {
             return Err(Error::Protocol {
                 detail: Detail::constant(
                     "the provider answered with a zone other than the one asked for",
                 ),
+                maybe_applied: false,
             });
         }
         Ok(Some(found))
@@ -326,6 +328,7 @@ impl Api {
                     detail: Detail::constant(
                         "the provider's listing holds an rrset without a name or a type",
                     ),
+                    maybe_applied: false,
                 }),
             })
             .collect()
@@ -365,6 +368,7 @@ impl Api {
                 detail: Detail::constant(
                     "the provider answered with an rrset other than the one asked for",
                 ),
+                maybe_applied: false,
             });
         }
         let stated_name = wire
@@ -496,6 +500,7 @@ impl Api {
                             detail: Detail::constant(
                                 "the provider's listing repeated a page instead of moving on",
                             ),
+                            maybe_applied: false,
                         });
                     }
                     *previous = Some(items.clone());
@@ -522,6 +527,7 @@ impl Api {
                     "status {status}: {}",
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             },
         }
     }
@@ -535,6 +541,7 @@ fn page_query(url: UrlBuilder, offset: u64) -> UrlBuilder {
 fn malformed() -> Error {
     Error::Protocol {
         detail: Detail::constant("the provider's listing is not in the expected form"),
+        maybe_applied: false,
     }
 }
 
@@ -578,6 +585,7 @@ fn next_offset(offset: u64, received: usize, total: Option<u64>) -> Result<Optio
                 detail: Detail::constant(
                     "the provider's listing ended before the number of items it stated",
                 ),
+                maybe_applied: false,
             });
         }
         return Ok(None);

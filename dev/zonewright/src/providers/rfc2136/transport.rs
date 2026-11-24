@@ -54,15 +54,19 @@ pub(super) const MAX_ATTEMPTS: u32 = 3;
 /// Back-off step before attempt `n + 1`: `500 ms × n`, plus up to 25 % (design section 5.3).
 const BACKOFF_STEP_MS: u64 = 500;
 
+/// `Error::Transient` with `text`. Whether an update is among what failed is known where the
+/// operation returns: [`Transport::exchange_once`] reports an update that may have been applied.
 pub(super) fn transient(text: &'static str) -> Error {
     Error::Transient {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 
 pub(super) fn protocol(text: &'static str) -> Error {
     Error::Protocol {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 
@@ -106,25 +110,37 @@ impl Transport {
         }
     }
 
-    /// Sends `request` and returns the verified answer, repeating as the module documentation
-    /// describes. `op` names the operation in the `tracing` event. A final SERVFAIL is returned
-    /// as an answer; the caller maps it.
+    /// Sends `request`, which changes nothing at the server (a query, or the update of `check`
+    /// that holds a prerequisite and no change), and returns the verified answer, repeating as
+    /// the module documentation describes. `op` names the operation in the `tracing` event. A
+    /// final SERVFAIL is returned as an answer; the caller maps it.
     pub(super) async fn exchange(
         &self,
         request: &Request,
         op: &'static str,
     ) -> Result<Answer, Error> {
-        self.exchange_with(request, op, MAX_ATTEMPTS).await
+        self.exchange_with(request, op, MAX_ATTEMPTS, false).await
     }
 
-    /// Sends `request` once and returns the verified answer; nothing is repeated. A SERVFAIL is
-    /// returned as an answer; the caller maps it.
+    /// [`Transport::exchange`] for an update that changes the zone and is safe to repeat. An
+    /// attempt that may have been applied is reported to the call (`crate::applied`).
+    pub(super) async fn update(
+        &self,
+        request: &Request,
+        op: &'static str,
+    ) -> Result<Answer, Error> {
+        self.exchange_with(request, op, MAX_ATTEMPTS, true).await
+    }
+
+    /// Sends `request`, an update that changes the zone, once and returns the verified answer;
+    /// nothing is repeated. A SERVFAIL is returned as an answer; the caller maps it. An update
+    /// that may have been applied is reported to the call (`crate::applied`).
     pub(super) async fn send_once(
         &self,
         request: &Request,
         op: &'static str,
     ) -> Result<Answer, Error> {
-        self.exchange_with(request, op, 1).await
+        self.exchange_with(request, op, 1, true).await
     }
 
     async fn exchange_with(
@@ -132,11 +148,16 @@ impl Transport {
         request: &Request,
         op: &'static str,
         max_attempts: u32,
+        changes: bool,
     ) -> Result<Answer, Error> {
         let mut attempt = 1;
         loop {
             let started = Instant::now();
-            let result = self.exchange_once(request).await;
+            let mut connected = false;
+            let result = self.exchange_once(request, &mut connected).await;
+            if changes && connected && may_have_been_applied(&result) {
+                crate::applied::note();
+            }
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             match &result {
                 Ok(answer) => tracing::debug!(
@@ -161,11 +182,17 @@ impl Transport {
         }
     }
 
-    async fn exchange_once(&self, request: &Request) -> Result<Answer, Error> {
+    /// One exchange. `connected` becomes true once the connection stands: before that nothing
+    /// of the request can have reached the server.
+    async fn exchange_once(
+        &self,
+        request: &Request,
+        connected: &mut bool,
+    ) -> Result<Answer, Error> {
         let id = fastrand::u16(..);
         let mut message = request.with_id(id);
         let request_mac = tsig::sign(&mut message, &self.key, unix_now()?)?;
-        let buf = self.round_trip(&message).await?;
+        let buf = self.round_trip(&message, connected).await?;
         let response = wire::parse(&buf)
             .map_err(|_| protocol("the answer is not a well-formed DNS message"))?;
         if response.id != id || !response.is_response() || response.opcode() != request.opcode {
@@ -214,9 +241,11 @@ impl Transport {
         }
     }
 
-    /// Connects, writes the framed message and reads the framed answer.
-    async fn round_trip(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+    /// Connects, writes the framed message and reads the framed answer. `connected` becomes
+    /// true once the connection stands.
+    async fn round_trip(&self, message: &[u8], connected: &mut bool) -> Result<Vec<u8>, Error> {
         let mut stream = self.open().await?;
+        *connected = true;
         let exchange = async {
             stream
                 .write_all(&framed(message)?)
@@ -252,6 +281,19 @@ impl Transport {
                 Err(failed())
             }
         }
+    }
+}
+
+/// True when the server may have carried out the update of an exchange that got as far as a
+/// connection: the answer accepts it (NOERROR), or nothing says that it was refused (SERVFAIL,
+/// no answer, an answer that cannot be read or verified). A verified answer with any other
+/// RCODE is the server's refusal, as the client's own mapping of the RCODEs of RFC 2136 section
+/// 2.2 has it, and so is a TSIG error the server reports (`Error::Auth`).
+fn may_have_been_applied(result: &Result<Answer, Error>) -> bool {
+    match result {
+        Ok(answer) => matches!(answer.rcode(), rcode::NOERROR | rcode::SERVFAIL),
+        Err(Error::Auth { .. }) => false,
+        Err(_) => true,
     }
 }
 

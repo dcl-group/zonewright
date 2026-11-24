@@ -283,6 +283,7 @@ impl GoogleCloud {
             .await?;
         let shape = || Error::Protocol {
             detail: Detail::constant("the provider's rrset listing is not in the expected form"),
+            maybe_applied: false,
         };
         let mut listing = Listing::new(zone);
         for set in &sets {

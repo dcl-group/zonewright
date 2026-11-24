@@ -6,7 +6,30 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
+### Added
+
+- `Error::maybe_applied()`: whether the call that failed may have changed the provider's state.
+  `false` means that it certainly changed nothing: the failure came before the write, the write was
+  never sent (no connection could be established), or the provider refused it. `true` means that the
+  outcome is unknown: a timeout or a broken connection after the request was written, a 5xx answer,
+  an answer to a write that cannot be interpreted, a provider-side operation that was still running
+  or could not be looked at, and any such failure after an earlier request of the same call was
+  applied. Before, `Error::Transient` said only that the outcome of a write "may be unknown", and an
+  application had to treat a request that never left the machine like a write that may have
+  happened. The flag is a field of `Error::Transient` and `Error::Protocol`; every other kind
+  answers `false`, including a refusal that ends a write of several requests part-way
+  (`Capabilities::atomic_rrset_write` is false), which is returned as it is although the earlier
+  requests were applied. `Error::with_maybe_applied` sets the flag for an implementation of
+  `Provider` outside the crate.
+
 ### Changed
+
+- `Error::Transient` and `Error::Protocol` have a new field, `maybe_applied: bool`. Both variants
+  are `#[non_exhaustive]`, so a pattern that names them already ends in `..` and keeps compiling.
+  The constructors `Error::transient` and `Error::protocol` build the error with the field set to
+  `true`, "unknown", which claims nothing; an implementation of `Provider` outside the crate (a test
+  double, for example) that wants its error to say "certainly not applied" adds
+  `.with_maybe_applied(false)`.
 
 - Hetzner, Route 53, Google Cloud DNS, Yandex Cloud and Cloud.ru, whose writes complete through an
   operation the client polls: a poll that fails with a rate-limit answer, or with no answer or a 5xx

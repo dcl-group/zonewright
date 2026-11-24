@@ -93,6 +93,11 @@ mod values;
 #[cfg(feature = "__provider")]
 mod operation;
 
+// What a call did before it failed (`Error::maybe_applied`): the transports report to it and the
+// operation reads it, so it is compiled with either.
+#[cfg(any(feature = "__provider", feature = "__http"))]
+mod applied;
+
 // The record-level layer is the shared implementation of the clients' record-level operations;
 // compiled with the providers whose clients implement them.
 #[cfg(feature = "__rrsets")]

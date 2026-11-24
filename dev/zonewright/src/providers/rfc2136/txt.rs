@@ -124,6 +124,7 @@ impl PerRecord for Rfc2136 {
                 .rdata(record)
                 .ok_or(Error::Protocol {
                     detail: Detail::constant("an answer record points outside the message"),
+                    maybe_applied: false,
                 })?
                 .to_vec();
             records.push(TxtRecord {
@@ -186,7 +187,7 @@ impl Rfc2136 {
         update: Builder,
         op: &'static str,
     ) -> Result<(), Error> {
-        let answer = self.transport.exchange(&update.finish()?, op).await?;
+        let answer = self.transport.update(&update.finish()?, op).await?;
         match answer.rcode() {
             rcode::NOERROR => Ok(()),
             rcode::REFUSED => Err(Error::Forbidden {
@@ -214,9 +215,7 @@ impl Rfc2136 {
 /// The error for an RCODE no operation expects. SERVFAIL is transient (design section 11.3).
 pub(super) fn rcode_error(code: u8) -> Error {
     if code == rcode::SERVFAIL {
-        return Error::Transient {
-            detail: Detail::constant("the server answered SERVFAIL"),
-        };
+        return super::transport::transient("the server answered SERVFAIL");
     }
     Error::Rejected {
         code: rcode_code(code),

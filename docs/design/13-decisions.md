@@ -278,5 +278,17 @@ Added later:
     failed look counts toward the maximum number of looks, so the duration stays bounded; a stated
     wait over 30 s ends the polling, as it ends the transport's own waiting. Any other failure of a
     look still ends it at once.
+73. **The error says whether the call may have changed the provider's state.** Decided by the
+    maintainer on 2026-11-24. Sections 2.9 and 5.3. `Error::maybe_applied()`, backed by a field of
+    `Transient` and `Protocol`, the two kinds that leave an outcome open; it reverses the earlier
+    choice that the public error carries no such flag, under which an application could not tell a
+    request that was never sent from a write that may have happened and had to clean up after both.
+    The fact is collected per call (the transports report to the call, the call decides when it
+    returns), because a per-request answer is wrong for a write of several requests. An answer of
+    the 4xx class counts as a refusal. Rejected: a flag on every kind, which only the part-way
+    refusal of a write of several requests needs and which can be added later without a break;
+    turning such a refusal, or a `Protocol` error after a write, into `Transient`, which would hide
+    the provider's status, code and stated wait, and would undo the clients' deliberate choice of
+    `Protocol` for an answer that contradicts the write.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

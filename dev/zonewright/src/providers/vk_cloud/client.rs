@@ -156,6 +156,7 @@ impl VkCloud {
         for z in listed.iter().filter(|z| is_zone(z, zone)) {
             let id = z.id().ok_or(Error::Protocol {
                 detail: Detail::constant("the provider listed the zone without an identifier"),
+                maybe_applied: false,
             })?;
             let id = path_id(id)?;
             match &found {

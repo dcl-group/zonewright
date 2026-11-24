@@ -296,6 +296,9 @@ impl Nicru {
                  in the zone commits them if the zone still shows staged changes of this process \
                  ({cause})"
             )),
+            // The changes are staged, and a commit whose answer was lost may have published
+            // them.
+            maybe_applied: true,
         })
     }
 
@@ -328,6 +331,8 @@ impl Nicru {
                  attempts; the next operation in the zone rolls them back if the zone still \
                  shows staged changes of this process ({cause})"
             )),
+            // The staged changes of the unfinished operation may still be there.
+            maybe_applied: true,
         })
     }
 

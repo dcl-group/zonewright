@@ -40,14 +40,15 @@ skips the write when nothing would change. The exceptions are the two providers 
 (section 3.5, "blind writes").
 
 Dropping the future of an operation is allowed at any await point. What it can leave behind is a
-write whose outcome the caller does not know, which is the same situation as `Error::Transient`.
-Per-name locks are released on drop. Clients that keep process-local memory of unfinished writes
-record their intent before the request that creates the unfinished state, not after it fails
-(section 11.3, nic.ru), so a dropped future cannot make the client mistake its own leftovers for
-someone else's. At nic.ru that record stays unconfirmed when the future is dropped while a request
-is in flight, and the client does not act on staged changes it cannot show to be its own: if the
-zone has staged changes, it is refused until a person commits or rolls them back, so there a repeat
-after such a drop can end in `Error::Rejected` rather than in the converged state.
+write whose outcome the caller does not know, which is the same situation as an `Error::Transient`
+whose `maybe_applied()` is true (section 5.3); a dropped future has no error to ask, so the caller
+has to assume it. Per-name locks are released on drop. Clients that keep process-local memory of
+unfinished writes record their intent before the request that creates the unfinished state, not
+after it fails (section 11.3, nic.ru), so a dropped future cannot make the client mistake its own
+leftovers for someone else's. At nic.ru that record stays unconfirmed when the future is dropped
+while a request is in flight, and the client does not act on staged changes it cannot show to be its
+own: if the zone has staged changes, it is refused until a person commits or rolls them back, so
+there a repeat after such a drop can end in `Error::Rejected` rather than in the converged state.
 
 ### 3.3 Per-name serialization
 

@@ -98,6 +98,7 @@ impl Poller {
             detail: Detail::constant(
                 "the provider accepted the change, but its operation was still running after the last poll",
             ),
+            maybe_applied: true,
         })
     }
 
@@ -117,23 +118,25 @@ impl Poller {
     }
 }
 
-/// A failed look as `Error::Transient`, keeping the detail where the error has one.
+/// A failed look as `Error::Transient`, keeping the detail where the error has one. The write
+/// was accepted before the first look, so the error says that it may have been applied
+/// whatever the look itself did.
 fn as_transient(e: Error) -> Error {
-    match e {
-        Error::Transient { .. } => e,
-        Error::Config { detail }
+    let detail = match e {
+        Error::Transient { detail, .. }
+        | Error::Config { detail }
         | Error::InvalidInput { detail, .. }
         | Error::Auth { detail }
         | Error::Forbidden { detail }
         | Error::PreconditionFailed { detail }
         | Error::Conflict { detail }
         | Error::Rejected { detail, .. }
-        | Error::Protocol { detail } => Error::Transient { detail },
-        _ => Error::Transient {
-            detail: Detail::constant(
-                "the provider accepted the change, but polling its operation failed",
-            ),
-        },
+        | Error::Protocol { detail, .. } => detail,
+        _ => Detail::constant("the provider accepted the change, but polling its operation failed"),
+    };
+    Error::Transient {
+        detail,
+        maybe_applied: true,
     }
 }
 

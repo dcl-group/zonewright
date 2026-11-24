@@ -159,6 +159,7 @@ impl SelectelV2 {
                     "the identity service did not state the project of the token, so the \
                      zones of the configured project cannot be told from others",
                 ),
+                maybe_applied: false,
             }),
         }
     }

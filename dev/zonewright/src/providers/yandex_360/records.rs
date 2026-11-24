@@ -487,6 +487,7 @@ impl PerRecord for Yandex360 {
             // Every record this client reads is enabled, so the layer never asks for this.
             return Err(Error::Protocol {
                 detail: Detail::constant("the provider has no disabled records to enable"),
+                maybe_applied: false,
             });
         }
         if rtype == RecordType::CAA {

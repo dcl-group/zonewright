@@ -300,8 +300,61 @@ a whole rrset, which can hold values another writer added after the read: it is 
   proxy that cannot be reached, stalls, closes, refuses the tunnel or answers `407` to `CONNECT`
   leaves the request certainly unsent. A forwarded plain-HTTP request is written to the proxy once
   the TCP connection stands, so anything after that, a `407` answer included, is not. acme-dns uses
-  it to tell a refused write from one whose outcome is unknown (section 11.3). The public `Error`
-  carries no such flag.
+  it to tell a refused write from one whose outcome is unknown (section 11.3).
+- The public `Error` says whether the call may have changed the provider's state:
+  `Error::maybe_applied()` (decided by the maintainer on 2026-11-24, decision 73 of section 13.3;
+  before that the error carried no such flag, and an application had to treat every `Transient`
+  after a write as a write that may have happened). The flag is a field of the two kinds that leave
+  the outcome of a request open, `Transient` (no answer, or the answer of a failing server) and
+  `Protocol` (an answer the client cannot interpret); every other kind is decided before a write or
+  is the provider's refusal of the request that failed, and answers `false`. `false` means that the
+  call certainly changed nothing, `true` that it is unknown.
+  - The fact belongs to the call, not to the request that failed: a write of several requests can
+    fail on a request that was never sent, or that only reads, after another one was applied. So the
+    places that send requests report to the call, and the call decides when it returns. The private
+    module `applied` keeps one record per call of a `Provider` method (`applied::track`, run by
+    `operation::Call::observe`), in a thread-local slot while the call's future is polled and in the
+    future between polls; a transport calls `applied::note()` when a request that changes state may
+    have been applied; `Call::observe` sets the flag of a `Transient` or `Protocol` error when the
+    call has such a note. Nothing is passed through the clients, and a client cannot forget to pass
+    it on.
+  - What the HTTP transport reports: a request that changes state, when an attempt may have been
+    written and the provider did not refuse it. A request changes state unless its method is `GET`
+    or `HEAD` or the client declared it a read (`Request::reads`: the token exchanges, and the reads
+    of Beget and reg.ru, whose every call is a `POST`); the default errs toward a change, so a
+    request nobody marked can only turn a `false` into a `true`. An attempt was not applied when it
+    was certainly unsent (above), when a certificate was refused (the handshake fails, so the server
+    never acts on the request) and when the answer is of the 4xx class, the provider's refusal (RFC
+    9110 section 15.5), also where a client later maps that answer to another kind. A 2xx or 3xx
+    answer, a 5xx answer, a body over the size limit of such an answer, a timeout and a broken
+    connection all leave it open; a 2xx is reported too, because a later failure of the same call
+    then follows a write that was applied. An answer that reports an error in a `200` body (reg.ru,
+    Beget, nic.ru) counts as a 2xx: where the client maps it to `Transient` (an internal error of
+    the API) the outcome is in fact unknown, and where it maps it to a refusal the kind carries no
+    flag.
+  - What the RFC 2136 transport reports: an update that changes the zone, when the connection was
+    established and the server did not refuse it. NOERROR, SERVFAIL, no answer, and an answer that
+    cannot be read or verified leave it open; a verified answer with any other RCODE, and a TSIG
+    error the server reports, are refusals. The update of `check`, which holds a prerequisite and no
+    change, is not reported.
+  - An error keeps a flag its origin set by itself: the poller, whose every failure follows an
+    accepted write (section 3.7), the clients' "accepted but unreadable" errors, nic.ru's failed
+    commit or rollback, OVHcloud's failed refresh.
+  - The rule does not ask which method was called. An operation that only reads sends no request
+    that changes state, so its errors have no flag. nic.ru's reads are the exception, because they
+    first commit or roll back what an unfinished write of the same process left staged (section
+    11.3); such a request is reported like any other.
+  - Limit, stated plainly: the other kinds have no field. A call that takes several requests that
+    change state (a record-level write where `atomic_rrset_write` is false, the removal of a value
+    that several records hold, OVHcloud's refresh after a write) can be refused part-way, and that
+    refusal is returned with its kind and answers `false` although earlier requests were applied.
+    Giving every kind the field would close it, at the price of a field on ten more variants that
+    only this rule ever sets; adding it later is not a breaking change, since every variant is
+    `#[non_exhaustive]`. Until then an application that must know reads
+    `Capabilities::atomic_rrset_write`, as before.
+  - An implementation of `Provider` outside the crate is not tracked. `Error::transient` and
+    `Error::protocol` build the error with the flag set, which claims nothing, and
+    `Error::with_maybe_applied` sets it for an implementation that knows what its call sent.
 
 ### 5.4 Responses
 

@@ -196,6 +196,7 @@ pub(super) fn rrset_ttl(rrset: &Rrset) -> Result<Option<RrsetTtl>, Error> {
             .map(Some)
             .map_err(|_| Error::Protocol {
                 detail: Detail::constant("the provider's rrset has an unusable TTL"),
+                maybe_applied: false,
             }),
     }
 }

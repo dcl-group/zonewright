@@ -1457,6 +1457,171 @@ async fn a_request_that_may_have_reached_the_server_is_never_unsent() {
     );
 }
 
+// --- whether a write may have been applied (`Error::maybe_applied`) ---
+
+/// Sends `request` as a call would: the result, and whether the transport reported to the call
+/// a write that may have been applied (`crate::applied`).
+async fn tracked(http: &Http, request: &Request) -> (Result<super::Response, Error>, bool) {
+    crate::applied::track(http.send(request)).await
+}
+
+#[tokio::test]
+async fn a_write_that_was_certainly_not_sent_was_not_applied() {
+    // A refused connection.
+    let http = default_http();
+    let target = url(&format!("http://127.0.0.1:{}/x", closed_port()));
+    let (result, reported) = tracked(&http, &Request::new(Method::POST, target)).await;
+    let e = result.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert!(!reported);
+
+    // A connect timeout: the TCP connection is accepted, the TLS handshake never completes.
+    let silent = SilentServer::start();
+    let ctx = testing::context(ContextOptions {
+        connect_timeout: Duration::from_millis(300),
+        request_timeout: LONG_TIMEOUT,
+        ..testing::options()
+    });
+    let request = Request::new(Method::POST, url(&format!("https://{}/x", silent.addr)));
+    let (result, reported) = tracked(&testing::http(&ctx, |b| b), &request).await;
+    let e = result.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert!(!reported);
+
+    // A refusal before any connection.
+    let request = Request::new(Method::POST, url("https://example.org/x"));
+    let (result, reported) = tracked(&default_http(), &request).await;
+    assert_eq!(kind(result), ErrorKind::Config);
+    assert!(!reported);
+}
+
+#[tokio::test]
+async fn a_write_that_may_have_reached_the_provider_may_have_been_applied() {
+    let http = default_http();
+    for fault in [
+        Fault::any().always().drop_connection(),
+        Fault::any().always().status(500),
+        Fault::any().always().status(503),
+        Fault::any()
+            .always()
+            .truncated_body(200, 100, "{\"partial\":"),
+    ] {
+        let server = ok_server().await;
+        server.faults().push(fault);
+        let (result, reported) = tracked(&http, &post(&server, "/x")).await;
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+        assert!(e.maybe_applied(), "{e:?}");
+        assert!(reported, "{e:?}");
+        assert_eq!(server.log().len(), 1);
+    }
+    // A request timeout after the request was written.
+    let server = ok_server().await;
+    server.faults().push(Fault::any().always().delay(STALL));
+    let (result, reported) = tracked(&short_timeout_http(), &post(&server, "/slow")).await;
+    let e = result.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert!(reported);
+    // An answered write is reported too: the next failure of the same call follows a write
+    // that was applied.
+    let server = ok_server().await;
+    let (result, reported) = tracked(&http, &post(&server, "/x")).await;
+    assert_eq!(result.unwrap().status(), 200);
+    assert!(reported);
+    // A repeated write whose first attempt was lost and whose second is answered "not found"
+    // may have been applied by the first.
+    let server = ok_server().await;
+    server.faults().push(Fault::any().drop_connection());
+    server.faults().push(Fault::any().status(404));
+    let delete = Request::new(Method::DELETE, url(&server.url("/x"))).idempotent();
+    let (result, reported) = tracked(&http, &delete).await;
+    assert_eq!(result.unwrap().status(), 404);
+    assert_eq!(server.log().len(), 2);
+    assert!(reported);
+}
+
+#[tokio::test]
+async fn a_write_the_provider_refused_was_not_applied() {
+    let http = default_http();
+    // The statuses the transport maps itself, and those it passes on.
+    for (status, expected) in [
+        (401, Some(ErrorKind::Auth)),
+        (403, Some(ErrorKind::Forbidden)),
+        (429, Some(ErrorKind::RateLimited)),
+        (400, None),
+        (404, None),
+        (409, None),
+        (422, None),
+    ] {
+        let server = ok_server().await;
+        server.faults().push(Fault::any().always().status(status));
+        let (result, reported) = tracked(&http, &post(&server, "/x")).await;
+        match (result, expected) {
+            (Err(e), Some(expected)) => {
+                assert_eq!(e.kind(), expected, "{status}");
+                assert!(!e.maybe_applied(), "{status}");
+            }
+            (Ok(response), None) => assert_eq!(response.status(), status),
+            (other, _) => panic!("{status}: {other:?}"),
+        }
+        assert!(!reported, "{status}");
+    }
+    // A refusal whose body is over the limit is still a refusal.
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().oversized_body(400, BODY_LIMIT + 1));
+    let (result, reported) = tracked(&http, &post(&server, "/x")).await;
+    let e = result.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert!(!reported);
+    // An answer over the limit that is not a refusal leaves the write open.
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().oversized_body(200, BODY_LIMIT + 1));
+    let (result, reported) = tracked(&http, &post(&server, "/x")).await;
+    let e = result.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert!(reported);
+}
+
+#[tokio::test]
+async fn a_request_that_only_reads_is_never_reported() {
+    let http = default_http();
+    for read in [
+        (|server: &MockServer| get(server, "/x")) as fn(&MockServer) -> Request,
+        // A token exchange, or a read of an API that reads with `POST`.
+        |server: &MockServer| post(server, "/x").idempotent().reads(),
+        |server: &MockServer| post(server, "/x").reads(),
+    ] {
+        let server = ok_server().await;
+        let (result, reported) = tracked(&http, &read(&server)).await;
+        assert_eq!(result.unwrap().status(), 200);
+        assert!(!reported);
+        for fault in [
+            Fault::any().always().drop_connection(),
+            Fault::any().always().status(500),
+            Fault::any()
+                .always()
+                .truncated_body(200, 100, "{\"partial\":"),
+        ] {
+            let server = ok_server().await;
+            server.faults().push(fault);
+            let (result, reported) = tracked(&http, &read(&server)).await;
+            let e = result.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+            assert!(!e.maybe_applied(), "{e:?}");
+            assert!(!reported, "{e:?}");
+        }
+    }
+}
+
 /// Route 53's shape: HTTP 400 with a throttling code.
 fn throttled(response: &super::Response) -> bool {
     response.status() == 400 && response.text().contains("Throttling")

@@ -171,6 +171,7 @@ impl CloudRu {
 fn several_zones() -> Error {
     Error::Protocol {
         detail: Detail::constant("the project has more than one public zone with this name"),
+        maybe_applied: false,
     }
 }
 

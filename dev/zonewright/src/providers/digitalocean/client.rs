@@ -123,6 +123,7 @@ impl DigitalOcean {
                         detail: Detail::constant(
                             "the provider answered with a domain other than the one asked for",
                         ),
+                        maybe_applied: false,
                     });
                 }
                 ZoneCheck::new(zone.clone(), true, None)

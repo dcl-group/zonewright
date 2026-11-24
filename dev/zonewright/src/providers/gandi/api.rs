@@ -276,6 +276,7 @@ impl Api {
                 detail: Detail::constant(
                     "the provider answered with a domain other than the one asked for",
                 ),
+                maybe_applied: false,
             });
         }
         Ok(Some(found))
@@ -305,6 +306,7 @@ impl Api {
                         detail: Detail::constant(
                             "the provider's listing holds an rrset without a name or a type",
                         ),
+                        maybe_applied: false,
                     }),
                 },
             )
@@ -343,6 +345,7 @@ impl Api {
                 detail: Detail::constant(
                     "the provider answered with an rrset other than the one asked for",
                 ),
+                maybe_applied: false,
             });
         }
         let stated_name = wire.rrset_name.clone().unwrap_or_else(|| name.to_owned());
@@ -529,6 +532,7 @@ impl Api {
                             detail: Detail::constant(
                                 "the provider's listing repeated a page instead of moving on",
                             ),
+                            maybe_applied: false,
                         });
                     }
                     *previous = Some(items.clone());
@@ -564,6 +568,7 @@ impl Api {
                     "status {status}: {}",
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             },
         }
     }
@@ -572,6 +577,7 @@ impl Api {
 fn malformed() -> Error {
     Error::Protocol {
         detail: Detail::constant("the provider's listing is not in the expected form"),
+        maybe_applied: false,
     }
 }
 
@@ -595,6 +601,7 @@ fn next_page(page: u32, count: u64, so_far: u64, total: Option<u64>) -> Result<O
                 detail: Detail::constant(
                     "the provider's listing ended before the number of items it stated",
                 ),
+                maybe_applied: false,
             });
         }
         return Ok(None);

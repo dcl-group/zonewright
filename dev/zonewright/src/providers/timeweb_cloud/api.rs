@@ -595,6 +595,7 @@ impl Api {
                     "status {status}: {}",
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             },
         }
     }
@@ -621,6 +622,7 @@ fn read_page<T: DeserializeOwned>(
 fn protocol(text: &'static str) -> Error {
     Error::Protocol {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

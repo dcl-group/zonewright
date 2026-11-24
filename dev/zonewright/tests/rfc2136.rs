@@ -1411,6 +1411,73 @@ async fn rfc2136_connection_failures_are_retried_and_bounded() {
     assert_eq!(err.kind(), ErrorKind::Transient, "{err:?}");
 }
 
+/// What a failed call says about its write (`Error::maybe_applied`): nothing may have been
+/// applied when the query fails, when no connection can be made or when the server refuses the
+/// update; the outcome is unknown when the update gets no answer, a cut answer, SERVFAIL or an
+/// answer that does not verify.
+#[tokio::test]
+async fn rfc2136_failed_call_says_whether_the_update_may_have_been_applied() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+
+    // The query fails with all its attempts: no update was sent.
+    control.push(Fault::on(Op::Query).close().times(3));
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert_eq!(updates(&mock), 0);
+
+    // A server that does not listen: nothing can have reached it.
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let config = Rfc2136Config::new(closed.to_string(), KEY.to_owned());
+    let nowhere = Rfc2136::new(config, credentials(STANDARD_SECRET), &context()).unwrap();
+    let e = add(&nowhere, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+
+    // The server refuses the update.
+    control.push(Fault::on(Op::Update).rcode(REFUSED));
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Forbidden, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+
+    // The update gets no answer, a cut answer or SERVFAIL with every attempt.
+    for fault in [
+        Fault::on(Op::Update).close().times(3),
+        Fault::on(Op::Update).truncate().times(3),
+        Fault::on(Op::Update).rcode(SERVFAIL).times(3),
+    ] {
+        control.push(fault);
+        let e = add(&client, "AAA").await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+        assert!(e.maybe_applied(), "{e:?}");
+        // A cut answer comes after the server applied the update.
+        remove(&client, "AAA").await.unwrap();
+    }
+
+    // The answer to the update does not verify: it cannot be interpreted, and the server had
+    // applied the update.
+    control.push(Fault::on(Op::Update).corrupt_mac());
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    // The same answer to the query, before any update, has no flag.
+    control.push(Fault::on(Op::Query).corrupt_mac());
+    let e = add(&client, "BBB").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+
+    // `check` sends an update that holds a prerequisite and no change: a failure of it has no
+    // flag either.
+    control.push(Fault::on(Op::Update).truncate().times(3));
+    let e = client.check(&[zone()]).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+}
+
 #[tokio::test]
 async fn rfc2136_slow_server_times_out() {
     let mock = Rfc2136Mock::start(Seed::standard()).await;

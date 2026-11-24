@@ -803,6 +803,7 @@ impl Api {
                     "the provider accepted the change, but its answer does not name the change \
                      in the expected form; the outcome is unknown",
                 ),
+                maybe_applied: true,
             });
         };
         if insync {
@@ -842,6 +843,7 @@ impl Api {
                     "the provider accepted the change, but its change status is not in the \
                      expected form; the outcome is unknown",
                 ),
+                maybe_applied: true,
             })),
         }
     }
@@ -928,6 +930,7 @@ impl Api {
             },
             _ => Error::Protocol {
                 detail: self.http.detail(&format!("status {status}: {detail}")),
+                maybe_applied: false,
             },
         }
     }
@@ -1224,6 +1227,7 @@ fn child_text(node: roxmltree::Node<'_, '_>, tag: &str) -> Option<String> {
 fn protocol(text: &'static str) -> Error {
     Error::Protocol {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

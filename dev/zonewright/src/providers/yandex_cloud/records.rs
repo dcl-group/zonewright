@@ -447,6 +447,7 @@ impl YandexCloud {
             detail: Detail::constant(
                 "the provider's record set listing is not in the expected form",
             ),
+            maybe_applied: false,
         };
         let mut listing = Listing::new(zone);
         for set in &sets {

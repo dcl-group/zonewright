@@ -529,6 +529,7 @@ impl PerRecord for DigitalOcean {
             // Every record this client reads is enabled, so the layer never asks for this.
             return Err(Error::Protocol {
                 detail: Detail::constant("the provider has no disabled records to enable"),
+                maybe_applied: false,
             });
         }
         let encoded = match update.data {

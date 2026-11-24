@@ -146,6 +146,7 @@ impl PerRecord for Regru {
                 detail: Detail::constant(
                     "the provider reported the removal, but the value is still in the zone",
                 ),
+                maybe_applied: false,
             });
         }
         Ok(())

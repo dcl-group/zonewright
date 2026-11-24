@@ -124,6 +124,7 @@ impl CloudRu {
                     detail: Detail::constant(
                         "the provider's record listing holds a record of another zone",
                     ),
+                    maybe_applied: false,
                 });
             }
             let same_type = text("type").is_some_and(|t| t.eq_ignore_ascii_case(rtype));
@@ -155,6 +156,7 @@ impl CloudRu {
             if same_name? {
                 let record: Record = serde_json::from_value(item).map_err(|_| Error::Protocol {
                     detail: Detail::constant("the provider's record is not in the expected form"),
+                    maybe_applied: false,
                 })?;
                 found.push(record);
             }
@@ -164,6 +166,7 @@ impl CloudRu {
                 detail: Detail::constant(
                     "the provider returned more than one record for one name and type",
                 ),
+                maybe_applied: false,
             });
         }
         Ok(Attempt::Done((found.pop(), others)))
@@ -286,6 +289,7 @@ pub(super) fn is_owner(zone: &DomainName, name: &DomainName, text: &str) -> Resu
                 "the provider returned a record name without a trailing dot that reads both as \
                  a relative and as an absolute name; the record cannot be placed",
             ),
+            maybe_applied: false,
         }),
         _ => Ok(relative),
     }

@@ -52,6 +52,7 @@ where
             Some(next) if next == cursor => {
                 return Err(Error::Protocol {
                     detail: Detail::constant("the provider's pagination did not advance"),
+                    maybe_applied: false,
                 });
             }
             Some(next) if earlier.contains(&next) => {
@@ -59,6 +60,7 @@ where
                     detail: Detail::constant(
                         "the provider's pagination returned to a page already read",
                     ),
+                    maybe_applied: false,
                 });
             }
             Some(next) => earlier.push(std::mem::replace(&mut cursor, next)),
@@ -66,6 +68,7 @@ where
     }
     Err(Error::Protocol {
         detail: Detail::constant("the listing has more than 1000 pages, the limit of the client"),
+        maybe_applied: false,
     })
 }
 

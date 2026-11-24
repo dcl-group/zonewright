@@ -393,6 +393,7 @@ mod tests {
     fn only_certain_refusals_are_refusals() {
         let transient = SendError::answered(Error::Transient {
             detail: Detail::constant("the request to the provider timed out"),
+            maybe_applied: true,
         });
         assert!(!refused(&transient));
         let rejected = SendError::answered(Error::Rejected {
@@ -403,6 +404,7 @@ mod tests {
         assert!(refused(&rejected));
         let local = SendError::before_send(Error::Transient {
             detail: Detail::constant("not sent"),
+            maybe_applied: false,
         });
         assert!(refused(&local));
     }

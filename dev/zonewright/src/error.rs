@@ -146,12 +146,15 @@ pub enum Error {
     },
 
     /// Network failure, timeout, a 5xx answer, or a provider-side operation still running.
-    /// The outcome of a write may be unknown.
+    /// The outcome of a write may be unknown; `maybe_applied` says whether it is.
     #[error("transient provider error: {detail}")]
     #[non_exhaustive]
     Transient {
         /// What failed.
         detail: Detail,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 
     /// The provider understood the request and refused it. `status` is the HTTP status when the
@@ -167,12 +170,17 @@ pub enum Error {
         code: Option<ProviderCode>,
     },
 
-    /// The provider answered with something the client cannot interpret.
+    /// The provider answered with something the client cannot interpret. When that was the
+    /// answer to a write, or to a request after one, the outcome of the write is unknown;
+    /// `maybe_applied` says whether it is.
     #[error("unexpected provider response: {detail}")]
     #[non_exhaustive]
     Protocol {
         /// What was unexpected.
         detail: Detail,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
     },
 }
 
@@ -217,6 +225,82 @@ impl Error {
             Error::RateLimited { retry_after } => *retry_after,
             _ => None,
         }
+    }
+
+    /// Whether the call that returned this error may have changed the provider's state. Two
+    /// kinds leave the outcome of a request open and carry the answer: [`Error::Transient`] (no
+    /// answer, or the answer of a failing server) and [`Error::Protocol`] (an answer the client
+    /// cannot interpret). For every other kind the answer is `false`.
+    ///
+    /// For those two kinds:
+    ///
+    /// - `false`: the call certainly changed nothing. No request of it that changes the
+    ///   provider's state can have been carried out: the failure came before the write (the
+    ///   read the operation starts with failed), or the write was certainly not sent (no
+    ///   connection could be established, a connect timeout included), or the provider answered
+    ///   it with a refusal. A failure of an operation that only reads (`check`, `list_zones`,
+    ///   `list_rrsets`, `get_rrset`) is of this kind; nic.ru's reads are the exception, since
+    ///   they first commit or roll back what an unfinished write of this process left staged.
+    /// - `true`: unknown. A request that changes the provider's state may have been carried
+    ///   out, by this failure or before it in the same call: a timeout or a broken connection
+    ///   after the connection was established, a 5xx answer, an answer to a write that cannot
+    ///   be read or contradicts it, a provider-side operation that was still running at the
+    ///   last look or could not be looked at, and any failure of these two kinds after an
+    ///   earlier request of the same call was applied, also when the request that failed only
+    ///   reads or was never sent. The state is the old one, the new one or, for a write of
+    ///   several requests, a mixture.
+    ///
+    /// Whatever the answer, repeating the call is safe: it reads the state first and converges
+    /// on the same result. The flag is for an application that has to know whether a failed
+    /// call can have left something behind: a TXT value to remove, a change to look for.
+    ///
+    /// For the other kinds, `false` says that the error was either decided before any write
+    /// (`Config`, `PreconditionFailed`, `NameOutsideZone`, the unsupported kinds, an
+    /// `InvalidInput` of the client's own checks) or is the provider's answer to the request
+    /// that failed, which refused it (`Auth`, `Forbidden`, `RateLimited`, `Conflict`,
+    /// `Rejected`, `ZoneNotFound`, an `InvalidInput` the provider decided). One case is outside
+    /// the flag: a call that takes several requests that change state (a record-level write
+    /// where [`Capabilities::atomic_rrset_write`] is false, the removal of a value that several
+    /// records hold, a write that a second request publishes) can be refused part-way. The
+    /// refusal is returned as it is, with its kind and without a flag, although the requests
+    /// before it were applied.
+    ///
+    /// An error built outside the crate with [`Error::transient`] or [`Error::protocol`] has
+    /// the flag set, which claims nothing; [`Error::with_maybe_applied`] changes it.
+    ///
+    /// [`Capabilities::atomic_rrset_write`]: crate::Capabilities::atomic_rrset_write
+    #[must_use]
+    pub fn maybe_applied(&self) -> bool {
+        matches!(
+            self,
+            Error::Transient {
+                maybe_applied: true,
+                ..
+            } | Error::Protocol {
+                maybe_applied: true,
+                ..
+            }
+        )
+    }
+
+    /// This error with [`Error::maybe_applied`] as given, for `Transient` and `Protocol`; any
+    /// other error is returned unchanged. For an implementation of
+    /// [`Provider`](crate::Provider) outside the crate, which knows what its call sent; the
+    /// clients of the crate set the flag themselves.
+    #[must_use]
+    pub fn with_maybe_applied(mut self, maybe_applied: bool) -> Error {
+        if let Error::Transient {
+            maybe_applied: flag,
+            ..
+        }
+        | Error::Protocol {
+            maybe_applied: flag,
+            ..
+        } = &mut self
+        {
+            *flag = maybe_applied;
+        }
+        self
     }
 
     /// The provider's own code for the refusal, for `Rejected` and `InvalidInput` when the
@@ -340,11 +424,15 @@ impl Error {
         }
     }
 
-    /// `Error::Transient`. The caller keeps secrets out of `detail`.
+    /// `Error::Transient` with [`Error::maybe_applied`] set: the constructor knows nothing about
+    /// the call, and "unknown" claims nothing. An implementation that knows its call changed
+    /// nothing says so with [`Error::with_maybe_applied`]. The caller keeps secrets out of
+    /// `detail`.
     #[must_use]
     pub fn transient(detail: &str) -> Error {
         Error::Transient {
             detail: Detail::new(detail),
+            maybe_applied: true,
         }
     }
 
@@ -358,11 +446,13 @@ impl Error {
         }
     }
 
-    /// `Error::Protocol`. The caller keeps secrets out of `detail`.
+    /// `Error::Protocol` with [`Error::maybe_applied`] set, as for [`Error::transient`]. The
+    /// caller keeps secrets out of `detail`.
     #[must_use]
     pub fn protocol(detail: &str) -> Error {
         Error::Protocol {
             detail: Detail::new(detail),
+            maybe_applied: true,
         }
     }
 
@@ -667,6 +757,7 @@ mod tests {
             Error::protocol("p"),
             Error::Protocol {
                 detail: Detail::constant("p"),
+                maybe_applied: false,
             },
         ];
         for error in others {
@@ -708,6 +799,48 @@ mod tests {
     }
 
     #[test]
+    fn only_an_open_outcome_says_that_a_write_may_have_been_applied() {
+        // The public constructors know nothing about the call: unknown.
+        for error in [Error::transient("t"), Error::protocol("p")] {
+            assert!(error.maybe_applied(), "{error}");
+            let certain = error.clone().with_maybe_applied(false);
+            assert!(!certain.maybe_applied(), "{error}");
+            assert_eq!(certain.kind(), error.kind());
+            assert_eq!(certain.to_string(), error.to_string());
+            assert!(certain.with_maybe_applied(true).maybe_applied());
+        }
+        assert!(
+            !Error::Transient {
+                detail: Detail::constant("t"),
+                maybe_applied: false,
+            }
+            .maybe_applied()
+        );
+        // Every other kind is an answer or a refusal before a request: never set, and the
+        // setter leaves the error as it is.
+        let code = ProviderCode::new("E1");
+        let others = [
+            Error::config("c"),
+            Error::not_compiled(crate::ProviderId::Cloudflare),
+            Error::unsupported(crate::ProviderId::Cloudflare, super::Operation::Check),
+            Error::invalid_input("i"),
+            Error::proxy_auth(),
+            Error::auth("a"),
+            Error::forbidden("f"),
+            Error::rate_limited(Some(Duration::from_secs(3))),
+            Error::precondition_failed("p"),
+            Error::conflict("c"),
+            Error::rejected(Some(400), "r").with_code(code),
+        ];
+        for error in others {
+            assert!(!error.maybe_applied(), "{error}");
+            let set = error.clone().with_maybe_applied(true);
+            assert!(!set.maybe_applied(), "{error}");
+            assert_eq!(format!("{set:?}"), format!("{error:?}"));
+        }
+    }
+
+    #[test]
     fn all_lists_every_kind_once() {
         // No wildcard arm: a new kind does not compile until it is given the next position
         // here, and then the assertions fail until it is added to `ALL` at that position.
@@ -745,7 +878,7 @@ mod tests {
     #[test]
     fn constructors_bound_the_text() {
         let long = "a\nb".repeat(400);
-        let Error::Protocol { detail } = Error::protocol(&long) else {
+        let Error::Protocol { detail, .. } = Error::protocol(&long) else {
             panic!("wrong variant");
         };
         assert!(detail.as_str().len() <= 512);

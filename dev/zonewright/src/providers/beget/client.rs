@@ -133,6 +133,7 @@ impl Beget {
                     detail: Detail::constant(
                         "the provider's domain answer does not say whether it serves the domain",
                     ),
+                    maybe_applied: false,
                 });
             }
         };

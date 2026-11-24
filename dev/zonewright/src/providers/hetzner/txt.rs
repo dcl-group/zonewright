@@ -121,6 +121,7 @@ impl ValueCalls for Hetzner {
                 detail: Detail::constant(
                     "the rrset holds more copies of the value than one request can remove",
                 ),
+                maybe_applied: false,
             });
         }
         let zone_id = self.write_zone_id(zone).await?;

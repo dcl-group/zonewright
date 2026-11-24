@@ -1751,6 +1751,50 @@ async fn route53_throttled_look_is_followed_by_another() {
     assert_eq!(mock.control().txt_values(NAME), ["AAA"]);
 }
 
+/// What a failed call says about its write (`Error::maybe_applied`): nothing may have been
+/// applied when the read fails or the batch is throttled; the outcome is unknown when the batch
+/// gets a 5xx answer, and when it was accepted and its status cannot be looked at.
+#[tokio::test]
+async fn route53_failed_call_says_whether_the_write_may_have_been_applied() {
+    let (mock, client) = setup().await;
+
+    // The read fails with all its attempts: no batch was sent.
+    mock.faults()
+        .push(Fault::on("GET", RRSETS).times(3).status(503));
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert_eq!(writes(&mock), 0);
+
+    // The batch is throttled: the provider's refusal.
+    mock.faults()
+        .push(Fault::on("POST", CHANGE).respond(400, error_body("Throttling", "Rate exceeded")));
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+
+    // The batch gets a 5xx answer.
+    mock.faults().push(Fault::on("POST", CHANGE).status(503));
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert!(mock.control().rrset(NAME, "TXT").is_none());
+
+    // The batch is accepted and the look at its status is refused.
+    mock.control().set_pending_polls(1);
+    mock.faults().push(Fault::on("GET", STATUS).skip(1).respond(
+        404,
+        error_body(
+            "NoSuchChange",
+            "A change with the specified change ID does not exist.",
+        ),
+    ));
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(mock.control().txt_values(NAME), ["AAA"]);
+}
+
 /// A throttled change batch is not repeated: it is sent once and the result is
 /// `RateLimited`, and nothing is written.
 #[tokio::test]

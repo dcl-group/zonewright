@@ -564,6 +564,7 @@ impl Api {
                                 "the zone changed while its listing was read page by page; \
                                  nothing was written",
                             ),
+                            maybe_applied: false,
                         });
                     }
                     seen.totals = Some(totals);
@@ -614,6 +615,7 @@ impl Api {
                     "status {status}: {}",
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             },
         }
     }
@@ -622,6 +624,7 @@ impl Api {
 fn protocol(text: &'static str) -> Error {
     Error::Protocol {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

@@ -666,6 +666,7 @@ impl Api {
                     response.status(),
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             }));
         }
         Err(self.refusal(response, zone))
@@ -720,6 +721,7 @@ fn unclassified(error: Error) -> Refusal {
 fn protocol(text: &'static str) -> Error {
     Error::Protocol {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

@@ -621,6 +621,7 @@ fn check_steps(rtype: RecordType, steps: &[Step<'_, String>]) -> Result<(), Erro
                          its replacement; a refused create would leave the name without the \
                          record",
                     ),
+                    maybe_applied: false,
                 });
             }
             Step::Create { .. } => {}
@@ -661,6 +662,7 @@ fn no_such_update() -> Error {
         detail: Detail::constant(
             "the client was asked for a record update the provider's API does not offer",
         ),
+        maybe_applied: false,
     }
 }
 

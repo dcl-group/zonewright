@@ -1051,6 +1051,47 @@ async fn beget_unsupported_operations_send_nothing() {
     assert!(mock.log().is_empty());
 }
 
+/// What a failed call says about its write (`Error::maybe_applied`). Every request of this API
+/// is a `POST`, the reads included: a failed read, by status or by the API's own
+/// `METHOD_FAILED`, leaves nothing that may have been applied, and the same failures of the
+/// change leave its outcome unknown.
+#[tokio::test]
+async fn beget_failed_call_says_whether_the_write_may_have_been_applied() {
+    let (mock, client) = setup().await;
+    let method_failed = json!({"status": "success", "answer": {"status": "error",
+        "errors": [{"error_code": "METHOD_FAILED", "error_text": "x"}]}})
+    .to_string();
+
+    // The read fails with all its attempts, or the API reports an internal error for it.
+    for fault in [
+        Fault::on("POST", DATA).times(3).status(502),
+        Fault::on("POST", DATA).respond(200, method_failed.clone()),
+    ] {
+        mock.faults().push(fault);
+        let e = add(&client, "AAA").await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+        assert!(!e.maybe_applied(), "{e:?}");
+    }
+    assert_eq!(writes(&mock), 0);
+
+    // The same two failures of the change.
+    for fault in [
+        Fault::on("POST", CHANGE).status(502),
+        Fault::on("POST", CHANGE).respond(200, method_failed.clone()),
+    ] {
+        mock.faults().push(fault);
+        let e = add(&client, "AAA").await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+        assert!(e.maybe_applied(), "{e:?}");
+    }
+
+    // A change the provider refuses.
+    mock.faults().push(Fault::on("POST", CHANGE).status(403));
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Forbidden, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+}
+
 /// Retry behavior (design section 5.3): a change is sent once whatever happens (a 502, a 429, a
 /// 401, and the API's own `LIMIT_ERROR` and `METHOD_FAILED` are the operation's error, and the
 /// repeat starts with a read); a repeated change could replace what someone wrote in between.

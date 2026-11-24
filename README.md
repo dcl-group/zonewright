@@ -105,6 +105,16 @@ fn explain(e: &Error) -> String {
 }
 ```
 
+A failed write is not always a write that did not happen. `Error::maybe_applied()` tells the two
+apart: `false` means that the call certainly changed nothing at the provider (the request was never
+sent, or the provider refused it), `true` that the outcome is unknown (a timeout or a broken
+connection after the request was written, a 5xx answer, an answer that cannot be interpreted, a
+provider-side operation that was still running). An application that gives up after a failed
+`add_txt_value` therefore removes the value when the flag is set and has nothing to remove when it
+is not. Only `Transient` and `Protocol` errors can have the flag; where a write takes several
+requests (`Capabilities::atomic_rrset_write` is false), a refusal of a later request is returned as
+it is, without the flag, although the earlier ones were applied.
+
 `AnyProvider::from(provider)` turns the client into `AnyProvider`, the enum over all providers, for
 code that handles several of them through one type.
 
@@ -237,13 +247,14 @@ account and removed with `remove_txt_value` after validation.
 Every network call has a timeout (`ContextOptions::connect_timeout` and `request_timeout`), and only
 idempotent requests are retried, a bounded number of times. An operation as a whole has no deadline
 of its own: an application that wants one wraps the call in its own timeout and drops the future.
-Dropping is safe. After a dropped or failed write the outcome at the provider is unknown, and
-repeating the same call converges on the same state: a repeated `add_txt_value` answers
-`AlreadyPresent` (`Accepted` at acme-dns, whose records cannot be read), a repeated
-`remove_txt_value` `NotPresent`, a repeated `set_rrset` `Unchanged`. One provider needs care: nic.ru
-stages changes and publishes them with a commit, and a zone left with staged changes by an operation
-that was dropped in mid-request is refused by later operations until the staged changes are
-committed or rolled back in the provider's panel.
+Dropping is safe. After a dropped write, and after a failed one whose error says so
+(`Error::maybe_applied()`), the outcome at the provider is unknown, and repeating the same call
+converges on the same state: a repeated `add_txt_value` answers `AlreadyPresent` (`Accepted` at
+acme-dns, whose records cannot be read), a repeated `remove_txt_value` `NotPresent`, a repeated
+`set_rrset` `Unchanged`. One provider needs care: nic.ru stages changes and publishes them with a
+commit, and a zone left with staged changes by an operation that was dropped in mid-request is
+refused by later operations until the staged changes are committed or rolled back in the provider's
+panel.
 
 ## What the crate does not do
 

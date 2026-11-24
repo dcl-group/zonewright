@@ -120,6 +120,7 @@ impl Hetzner {
                 detail: Detail::constant(
                     "the provider answered with a zone other than the one asked for",
                 ),
+                maybe_applied: false,
             });
         }
         if found.mode != PRIMARY {

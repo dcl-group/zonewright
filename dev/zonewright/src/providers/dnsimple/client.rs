@@ -119,6 +119,7 @@ impl Dnsimple {
                 detail: Detail::constant(
                     "the provider answered with a zone other than the one asked for",
                 ),
+                maybe_applied: false,
             });
         }
         // Source: OpenAPI `Zone`: `active`, "If false, DNS services are disabled and DNS records

@@ -441,6 +441,7 @@ impl Api {
                     "status {status}: {}",
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             },
         }
     }
@@ -480,6 +481,7 @@ fn next_offset<T>(offset: u64, listing: &Listing<T>) -> Result<Option<u64>, Erro
         detail: Detail::constant(
             "the provider's listing ended before the number of items it stated",
         ),
+        maybe_applied: false,
     })
 }
 

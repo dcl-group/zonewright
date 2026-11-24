@@ -125,6 +125,7 @@ impl PerRecord for Porkbun {
     ) -> Result<(), Error> {
         let id = record.handle.ok_or(Error::Protocol {
             detail: Detail::constant("the provider lists the record without an identifier"),
+            maybe_applied: false,
         })?;
         match self.api.delete(zone, id).await? {
             Written::Done => Ok(()),

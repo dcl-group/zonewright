@@ -384,6 +384,7 @@ fn owned(
         }
         let rdata = wire::rdata_uncompressed(&answer.buf, record).map_err(|_| Error::Protocol {
             detail: Detail::constant("an answer record points outside the message"),
+            maybe_applied: false,
         })?;
         out.push((rdata, ttl_of(record.ttl)));
     }

@@ -108,6 +108,7 @@ impl YandexCloud {
                 detail: Detail::constant(
                     "the provider answered with a record set of another name or type",
                 ),
+                maybe_applied: false,
             }),
             // Resolved during this call: the zone exists, so the record set does not.
             Found::NotFound if id.fresh => Ok(Attempt::Done(None)),
@@ -189,6 +190,7 @@ pub(super) fn ttl_of(set: &Value) -> Option<u32> {
 pub(super) fn data_of(set: &Value) -> Result<Vec<&str>, Error> {
     let shape = || Error::Protocol {
         detail: Detail::constant("the provider's record set is not in the expected form"),
+        maybe_applied: false,
     };
     set.get("data")
         .and_then(Value::as_array)

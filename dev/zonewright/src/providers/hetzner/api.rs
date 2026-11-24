@@ -738,6 +738,7 @@ impl Api {
                     "the provider accepted the change, but its action has an unknown \
                      status; the outcome is unknown",
                 ),
+                maybe_applied: true,
             }),
         })
     }
@@ -775,8 +776,10 @@ impl Api {
     fn refusal(&self, response: &Response) -> Error {
         match response.status() {
             400..=499 => match error_code(&response.text()).as_deref() {
+                // A refusal: this request did nothing.
                 Some("locked") => Error::Transient {
                     detail: self.http.body_detail(response),
+                    maybe_applied: false,
                 },
                 Some("conflict") => Error::Conflict {
                     detail: self.http.body_detail(response),
@@ -788,6 +791,7 @@ impl Api {
                     "status {status}: {}",
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             },
         }
     }
@@ -811,12 +815,14 @@ fn accepted_unreadable() -> Error {
             "the provider accepted the change, but its answer does not name an action in the \
              expected form; the outcome is unknown",
         ),
+        maybe_applied: true,
     }
 }
 
 fn protocol(text: &'static str) -> Error {
     Error::Protocol {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

@@ -188,6 +188,7 @@ pub(crate) trait PerRecord: TxtBase {
         async {
             Err(Error::Protocol {
                 detail: Detail::constant("the client cannot remove a value without reading"),
+                maybe_applied: false,
             })
         }
     }
@@ -515,6 +516,7 @@ fn non_empty<H, S>(set: Option<TxtSet<H, S>>) -> Result<Option<TxtSet<H, S>>, Er
     match set {
         Some(set) if set.records.is_empty() => Err(Error::Protocol {
             detail: Detail::constant("the provider returned a TXT rrset without records"),
+            maybe_applied: false,
         }),
         other => Ok(other),
     }

@@ -129,6 +129,7 @@ pub(super) fn ttl_of(set: &Value) -> Option<u32> {
 pub(super) fn rrdatas_of(set: &Value) -> Result<Vec<&str>, Error> {
     let shape = || Error::Protocol {
         detail: Detail::constant("the provider's rrset is not in the expected form"),
+        maybe_applied: false,
     };
     set.get("rrdatas")
         .and_then(Value::as_array)
@@ -224,6 +225,7 @@ impl GoogleCloud {
                 detail: Detail::constant(
                     "the provider answered with an rrset of another name or type",
                 ),
+                maybe_applied: false,
             });
         }
         let mut sets = sets.into_iter();
@@ -233,6 +235,7 @@ impl GoogleCloud {
                 detail: Detail::constant(
                     "the provider answered with two rrsets of one name and type",
                 ),
+                maybe_applied: false,
             }),
         }
     }

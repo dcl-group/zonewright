@@ -32,6 +32,12 @@
 //!   before it is sent, from exactly what that attempt sends.
 //! - [`Http::try_send`] reports with the error whether the request certainly never reached the
 //!   provider ([`SendError::certainly_unsent`]).
+//! - A request that changes the provider's state ([`Request::changes_state`]) is reported to the
+//!   call it belongs to (`crate::applied::note`) as soon as an attempt may have been applied: it
+//!   may have been written, and the provider did not answer it with a 4xx status, which is a
+//!   refusal. An `Error::Transient` the transport returns for such a request has
+//!   `maybe_applied` set; for a request that only reads, or one that was certainly not sent or
+//!   only refused, it has not.
 //!
 //! One `DEBUG` event per attempt, target `zonewright::http`, with the fields `provider`,
 //! `method`, `path` (no query string), `status` (absent when there was no answer), `attempt`
@@ -214,6 +220,38 @@ impl Failure {
     }
 }
 
+/// True when the provider may have carried out the request of this attempt: the request may
+/// have been written, and no answer says it was refused.
+///
+/// - An answer of the 4xx class is the provider's refusal of the request (RFC 9110 section
+///   15.5), also when its body is over the limit or was cut off. Any other answer leaves it
+///   open: a 2xx was carried out as far as the transport can tell, a 5xx may be the failure of
+///   a request that was partly or wholly carried out, and a 3xx to a write can be the redirect
+///   to its result.
+/// - No answer: unless the connection was never established.
+/// - A refused certificate, the server's or the client's, ends the TLS handshake, so the
+///   server never acted on the request even where the client had started to send it. A request
+///   that could not be built or finished, or that the proxy refused, was not sent.
+fn may_have_been_applied(result: &Result<Response, Failure>) -> bool {
+    let refused = |status: u16| (400..500).contains(&status);
+    match result {
+        Ok(response) => !refused(response.status),
+        Err(Failure::TooLarge { status }) => !refused(*status),
+        Err(Failure::Network {
+            status: Some(status),
+            ..
+        }) => !refused(*status),
+        Err(Failure::Network {
+            status: None,
+            unsent,
+            ..
+        }) => !unsent,
+        Err(
+            Failure::Certificate | Failure::Build | Failure::Finish(_) | Failure::ProxyCredentials,
+        ) => false,
+    }
+}
+
 /// True when the source chain of `e` holds a `rustls` certificate failure: the server's
 /// certificate was refused, or the server refused the client certificate. Only the types are
 /// inspected, never a message.
@@ -317,6 +355,9 @@ impl Http {
         let mut lease: Option<Lease> = None;
         let mut refreshed = false;
         let mut attempt: u32 = 0;
+        // True once an attempt of a request that changes the provider's state may have been
+        // applied.
+        let mut applied = false;
         loop {
             attempt += 1;
             let token_header = match &token {
@@ -342,6 +383,10 @@ impl Http {
             let mut result = self.attempt(request, token_header).await;
             if !matches!(&result, Err(failure) if failure.unsent()) {
                 *sent = true;
+            }
+            if !applied && request.changes_state() && may_have_been_applied(&result) {
+                applied = true;
+                crate::applied::note();
             }
             if let Ok(response) = &mut result {
                 response.token_generation = lease.as_ref().map(|used| used.generation);
@@ -369,7 +414,10 @@ impl Http {
                     {
                         token.source.invalidate(used.generation).await;
                     }
-                    return Err(protocol(BODY_TOO_LARGE));
+                    return Err(Error::Protocol {
+                        detail: Detail::constant(BODY_TOO_LARGE),
+                        maybe_applied: applied,
+                    });
                 }
                 Err(Failure::Certificate)
                     if self
@@ -408,6 +456,7 @@ impl Http {
                     }
                     return Err(Error::Transient {
                         detail: Detail::constant(text),
+                        maybe_applied: applied,
                     });
                 }
             };
@@ -473,10 +522,13 @@ impl Http {
                         });
                     }
                     if !retry_left {
+                        // This answer is a refusal; an earlier attempt of the same request
+                        // may still have been applied.
                         return Err(Error::Transient {
                             detail: Detail::constant(
                                 "the provider rejected the cached token; repeating the operation obtains a new one",
                             ),
+                            maybe_applied: applied,
                         });
                     }
                     refreshed = true;
@@ -494,6 +546,7 @@ impl Http {
                     let message = self.body_detail(&response);
                     return Err(Error::Transient {
                         detail: self.scrubber.detail(&format!("status {status}: {message}")),
+                        maybe_applied: applied,
                     });
                 }
                 _ => return Ok(response),
@@ -745,12 +798,6 @@ pub(crate) fn rate_wait(
 
 fn config(text: &'static str) -> Error {
     Error::Config {
-        detail: Detail::constant(text),
-    }
-}
-
-fn protocol(text: &'static str) -> Error {
-    Error::Protocol {
         detail: Detail::constant(text),
     }
 }

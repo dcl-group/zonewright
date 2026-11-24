@@ -127,10 +127,12 @@ impl<'a> Call<'a> {
     }
 
     /// Runs `work`, the body of this method of `client`, and emits the operation event when it
-    /// completes. The result is returned unchanged.
+    /// completes. A success is returned unchanged; an error is returned with what the whole
+    /// call knows about its writes ([`Call::settle`]).
     ///
-    /// Nothing is allocated for the event, and besides `work` only the borrowed names and the
-    /// start time are held across the `.await`, so the future is `Send` whenever `work` is.
+    /// Nothing is allocated for the event, and besides `work` only the borrowed names, the
+    /// start time and one flag are held across the `.await`, so the future is `Send` whenever
+    /// `work` is.
     pub(crate) async fn observe<P, T, F>(self, client: &P, work: F) -> Result<T, Error>
     where
         P: Provider + ?Sized,
@@ -138,11 +140,30 @@ impl<'a> Call<'a> {
     {
         let provider = client.id().as_str();
         let start = Instant::now();
-        let result = work.await;
+        let (result, applied) = crate::applied::track(work).await;
+        let result = result.map_err(|error| Call::settle(error, applied));
         if tracing::enabled!(target: TARGET, tracing::Level::DEBUG) {
             self.emit(provider, start, &result);
         }
         result
+    }
+
+    /// The error of this call as the caller gets it: `error`, with `Error::maybe_applied`
+    /// decided for the call as a whole. `applied` says that a request of the call that changes
+    /// the provider's state may have been applied (`crate::applied`).
+    ///
+    /// A `Transient` or `Protocol` error, the two kinds that leave an outcome open, keeps a
+    /// flag its origin set (a poll of an accepted write) and gains it when a request of the
+    /// call may have been applied, also when the request that failed was certainly never sent
+    /// or only read. Every other error is returned as it is.
+    ///
+    /// The rule does not ask which method was called: an operation that only reads sends no
+    /// request that changes state, so nothing is reported for it and its errors have no flag.
+    /// The one read that does send such requests, nic.ru's settling of what an unfinished write
+    /// left staged, is then reported like any write.
+    fn settle(error: Error, applied: bool) -> Error {
+        let known = error.maybe_applied();
+        error.with_maybe_applied(known || applied)
     }
 
     /// This method of `client`, which the client does not support: `Error::Unsupported` for the
@@ -188,5 +209,153 @@ impl<'a> Call<'a> {
             elapsed_ms,
             "provider operation"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::error::ErrorKind;
+    use crate::id::ProviderId;
+    use crate::provider::CheckReport;
+    use crate::redact::Detail;
+
+    /// A client that does nothing: `Call::observe` only asks it for its ID.
+    struct Double;
+
+    impl Provider for Double {
+        fn id(&self) -> ProviderId {
+            ProviderId::Cloudflare
+        }
+
+        async fn check<'a>(
+            &self,
+            _zones: impl IntoIterator<Item = &'a DomainName> + Send,
+        ) -> Result<CheckReport, Error> {
+            Err(Error::unsupported(self.id(), Operation::Check))
+        }
+    }
+
+    fn transient(maybe_applied: bool) -> Error {
+        Error::Transient {
+            detail: Detail::constant("no answer"),
+            maybe_applied,
+        }
+    }
+
+    fn protocol(maybe_applied: bool) -> Error {
+        Error::Protocol {
+            detail: Detail::constant("not the expected form"),
+            maybe_applied,
+        }
+    }
+
+    #[test]
+    fn the_call_adds_what_it_did_to_an_open_outcome() {
+        for build in [transient as fn(bool) -> Error, protocol] {
+            let kind = build(false).kind();
+            // Nothing that changes state may have been applied: the error is as its origin
+            // built it.
+            assert!(!Call::settle(build(false), false).maybe_applied());
+            assert!(Call::settle(build(true), false).maybe_applied());
+            // A request of the call may have been applied: the error says so, whatever the
+            // request that failed did.
+            assert!(Call::settle(build(false), true).maybe_applied());
+            assert!(Call::settle(build(true), true).maybe_applied());
+            // The kind and the text stay.
+            let settled = Call::settle(build(false), true);
+            assert_eq!(settled.kind(), kind);
+            assert_eq!(settled.to_string(), build(false).to_string());
+        }
+    }
+
+    #[test]
+    fn an_answer_of_the_provider_is_returned_as_it_is() {
+        for error in [
+            Error::rejected(Some(400), "refused"),
+            Error::rate_limited(Some(Duration::from_secs(7))),
+            Error::conflict("changed"),
+            Error::forbidden("denied"),
+            Error::auth("denied"),
+            Error::invalid_input("bad"),
+            Error::precondition_failed("differs"),
+            Error::config("bad"),
+        ] {
+            let settled = Call::settle(error.clone(), true);
+            assert_eq!(format!("{settled:?}"), format!("{error:?}"));
+            assert!(!settled.maybe_applied(), "{error}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observe_reads_what_the_call_reported() {
+        let zone = DomainName::parse("example.org").unwrap();
+        let name = DomainName::parse("_acme-challenge.example.org").unwrap();
+        let call = Call::add_txt_value(&zone, &name);
+
+        // The failed request was certainly not sent, and nothing was sent before it.
+        let e = call
+            .observe(&Double, async { Err::<(), _>(transient(false)) })
+            .await
+            .unwrap_err();
+        assert!(!e.maybe_applied());
+
+        // The same failure after a request of the same call that may have been applied.
+        let e = call
+            .observe(&Double, async {
+                crate::applied::note();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Err::<(), _>(transient(false))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Transient);
+        assert!(e.maybe_applied());
+
+        // An answer that cannot be interpreted keeps its kind and gains the flag.
+        let e = call
+            .observe(&Double, async {
+                crate::applied::note();
+                Err::<(), _>(protocol(false))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Protocol);
+        assert!(e.maybe_applied());
+
+        // What one call reported does not reach the next.
+        let e = call
+            .observe(&Double, async { Err::<(), _>(transient(false)) })
+            .await
+            .unwrap_err();
+        assert!(!e.maybe_applied());
+
+        // The rule is the same for every method: a read that reported nothing has no flag, and
+        // one that did report has it.
+        let e = Call::list_zones()
+            .observe(&Double, async { Err::<(), _>(transient(false)) })
+            .await
+            .unwrap_err();
+        assert!(!e.maybe_applied());
+        let e = Call::list_zones()
+            .observe(&Double, async {
+                crate::applied::note();
+                Err::<(), _>(transient(false))
+            })
+            .await
+            .unwrap_err();
+        assert!(e.maybe_applied());
+
+        // A success is returned unchanged.
+        let value = call
+            .observe(&Double, async {
+                crate::applied::note();
+                Ok(7)
+            })
+            .await
+            .unwrap();
+        assert_eq!(value, 7);
     }
 }

@@ -312,6 +312,7 @@ impl Api {
     async fn fetch(&self) -> Result<Token, Error> {
         let request = Request::new(Method::POST, self.token_url.clone())
             .idempotent()
+            .reads()
             .anonymous()
             .body(encode::FORM, self.grant.clone())
             .keep_status(400);
@@ -417,6 +418,9 @@ impl Api {
                                 "the provider rejected the cached token (error 4097); repeating \
                                  the operation obtains a new one",
                             ),
+                            // The answer is a refusal; what the call did before it is added
+                            // where the operation returns.
+                            maybe_applied: false,
                         };
                         return Err(EditError::new(error, true));
                     }
@@ -960,6 +964,7 @@ fn child_text(node: roxmltree::Node<'_, '_>, tag: &str) -> Option<String> {
 fn protocol(text: &'static str) -> Error {
     Error::Protocol {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

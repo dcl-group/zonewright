@@ -454,6 +454,7 @@ impl<'a> RecordOp<'a> {
             .clone()
             .ok_or(Error::Protocol {
                 detail: Detail::constant("a write was attempted before the zone was read"),
+                maybe_applied: false,
             })
     }
 
@@ -643,6 +644,7 @@ impl PerRecord for RecordOp<'_> {
             // asks for this.
             return Err(Error::Protocol {
                 detail: Detail::constant("the provider has no edit call for this change"),
+                maybe_applied: false,
             });
         }
         let Some(ttl) = update.ttl else {

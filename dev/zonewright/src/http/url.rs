@@ -184,6 +184,7 @@ pub(crate) fn path_id(id: &str) -> Result<&str, Error> {
     } else {
         Err(Error::Protocol {
             detail: Detail::constant("the provider returned an identifier of an unexpected form"),
+            maybe_applied: false,
         })
     }
 }

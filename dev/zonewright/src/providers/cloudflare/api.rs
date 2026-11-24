@@ -439,6 +439,7 @@ impl Api {
                 detail: Detail::constant(
                     "the provider's listing ended before the number of pages it stated",
                 ),
+                maybe_applied: false,
             });
         }
         let next = u32::try_from(total_pages).map_or(Some(page.saturating_add(1)), |total| {
@@ -462,6 +463,7 @@ impl Api {
             None => {
                 return Err(Error::Protocol {
                     detail: Detail::constant("the provider's listing lacks the success flag"),
+                    maybe_applied: false,
                 });
             }
         }
@@ -473,6 +475,7 @@ impl Api {
                 detail: Detail::constant(
                     "the provider's listing lacks the result list or the page count",
                 ),
+                maybe_applied: false,
             });
         };
         Ok((items, total_pages))
@@ -491,6 +494,7 @@ impl Api {
                     "status {status}: {}",
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             },
         }
     }

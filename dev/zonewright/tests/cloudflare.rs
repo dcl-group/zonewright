@@ -2039,6 +2039,8 @@ async fn cloudflare_failed_replacement_leaves_a_superset_and_converges() {
         .await
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    // The first create was applied and the second got a 5xx answer.
+    assert!(e.maybe_applied(), "{e:?}");
     assert_eq!(contents(&mock, REC, "A"), ["192.0.2.1", "192.0.2.3"]);
     assert_eq!(mock.log().count(Some("DELETE"), RECORD), 0);
 

@@ -178,6 +178,7 @@ impl GoogleCloud {
                 detail: Detail::constant(
                     "the provider answered a managed zone lookup with a zone of another name",
                 ),
+                maybe_applied: false,
             });
         }
         let usable: Vec<&ManagedZone> = named.iter().filter(|z| z.usable()).collect();

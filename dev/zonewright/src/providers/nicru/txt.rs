@@ -116,6 +116,7 @@ impl<'a> Op<'a> {
             .clone()
             .ok_or(Error::Protocol {
                 detail: Detail::constant("a write was attempted before the zone was read"),
+                maybe_applied: false,
             })
     }
 }

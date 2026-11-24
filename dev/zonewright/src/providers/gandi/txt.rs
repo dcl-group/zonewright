@@ -99,6 +99,7 @@ fn ttl_as_read(ttl: Option<RrsetTtl>) -> Option<u32> {
 fn unseen(what: &'static str) -> Error {
     Error::Protocol {
         detail: Detail::constant(what),
+        maybe_applied: false,
     }
 }
 

@@ -133,6 +133,7 @@ impl PerRecord for TimewebCloud {
                 detail: Detail::constant(
                     "the provider lists the record without an identifier, so it cannot be deleted",
                 ),
+                maybe_applied: false,
             });
         };
         if let Deleted::NotFound = self.api.delete_record(name, id).await? {

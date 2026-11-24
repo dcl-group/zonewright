@@ -170,6 +170,7 @@ impl Route53 {
                     if cursor.as_ref() == Some(&next) {
                         return Err(Error::Protocol {
                             detail: Detail::constant("the provider's pagination did not advance"),
+                            maybe_applied: false,
                         });
                     }
                     cursor = Some(next);
@@ -187,6 +188,7 @@ impl Route53 {
             detail: Detail::constant(
                 "the listing has more than 1000 pages, the limit of the client",
             ),
+            maybe_applied: false,
         })
     }
 

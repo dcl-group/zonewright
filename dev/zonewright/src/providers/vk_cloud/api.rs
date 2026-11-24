@@ -350,6 +350,7 @@ impl Api {
                     "the zone listing answered 404: either dns_url does not point at the DNS \
                      API, or the project has no zones; the answer does not tell which",
                 ),
+                maybe_applied: false,
             });
         }
         if !response.is_success() {
@@ -516,6 +517,7 @@ impl Api {
                     "status {status}: {}",
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             },
         }
     }

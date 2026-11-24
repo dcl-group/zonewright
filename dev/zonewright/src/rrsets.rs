@@ -727,6 +727,7 @@ pub(crate) fn published<H>(
         .map(Some)
         .map_err(|_| Error::Protocol {
             detail: Detail::constant("the provider returned an rrset the record model cannot hold"),
+            maybe_applied: false,
         })
 }
 
@@ -1497,6 +1498,7 @@ impl<'z> Listing<'z> {
                 detail: Detail::constant(
                     "the provider's listing holds two rrsets of the same name and type",
                 ),
+                maybe_applied: false,
             });
         }
         if !listing.skipped.is_empty() {

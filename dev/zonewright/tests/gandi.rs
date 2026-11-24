@@ -2161,6 +2161,72 @@ async fn gandi_patch_races_fail_safely() {
     }
 }
 
+/// What a failed call says about its write (`Error::maybe_applied`): nothing may have been
+/// applied when the read the operation starts with fails or the provider refuses the write;
+/// the outcome is unknown when the write gets a 5xx answer, loses its connection or is answered
+/// with something that contradicts it, and also when a read after the write fails, although
+/// that request by itself changes nothing.
+#[tokio::test]
+async fn gandi_failed_call_says_whether_the_write_may_have_been_applied() {
+    let (mock, client) = setup().await;
+    mock.control()
+        .insert_rrset(ZONE, RR, "TXT", Some(300), &["\"foreign\""]);
+
+    // The read fails with all its attempts: no write was sent.
+    mock.faults()
+        .push(Fault::on("GET", TXT_RRSET).times(3).status(503));
+    let e = add(&client, "ours").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert_eq!(writes(&mock), 0);
+
+    // The provider refuses the write.
+    mock.faults()
+        .push(Fault::on("PATCH", TXT_RRSET).respond(400, r#"{"message":"refused"}"#));
+    let e = add(&client, "ours").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+
+    // The write gets a 5xx answer, or its connection breaks before an answer.
+    for fault in [
+        Fault::on("PATCH", TXT_RRSET).status(502),
+        Fault::on("PATCH", TXT_RRSET).drop_connection(),
+    ] {
+        mock.faults().push(fault);
+        let e = add(&client, "ours").await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+        assert!(e.maybe_applied(), "{e:?}");
+    }
+
+    // The write is answered without the values, and the read that would confirm it fails. The
+    // request that failed only reads; the call had written before it.
+    mock.faults()
+        .push(Fault::on("PATCH", TXT_RRSET).respond(200, r#"{"message":"ok"}"#));
+    mock.faults()
+        .push(Fault::on("GET", TXT_RRSET).skip(1).times(3).status(503));
+    let e = add(&client, "ours").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+
+    // The write is answered with an rrset that does not hold the value: an answer the client
+    // cannot interpret, after a write.
+    mock.faults().push(Fault::on("PATCH", TXT_RRSET).respond(
+        200,
+        r#"{"rrset_name":"_acme-challenge","rrset_type":"TXT","rrset_values":["\"foreign\""]}"#,
+    ));
+    let e = add(&client, "ours").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+
+    // An answer that cannot be interpreted before any write has no flag.
+    mock.faults()
+        .push(Fault::on("GET", TXT_RRSET).respond(200, "not json"));
+    let e = add(&client, "ours").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert_eq!(txt_values(&mock), [q("foreign")]);
+}
+
 /// A `200` to a `PATCH` is a success only when the rrset it states shows the change; an answer
 /// without the values is confirmed by a read. A create answered with a status the reference does
 /// not give for it is `Protocol`.

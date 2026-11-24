@@ -209,6 +209,7 @@ impl Keystone {
     pub(crate) async fn fetch(&self, http: &Http) -> Result<Issued, Error> {
         let request = Request::new(Method::POST, self.url.clone())
             .idempotent()
+            .reads()
             .anonymous()
             .body(encode::JSON, self.body.clone())
             .keep_status(400);
@@ -229,6 +230,7 @@ impl Keystone {
                 detail: Detail::constant(
                     "the identity service answered without an X-Subject-Token header",
                 ),
+                maybe_applied: false,
             })?;
         let body = response
             .json::<TokenAnswer>("the identity service's token answer is not in the expected form")

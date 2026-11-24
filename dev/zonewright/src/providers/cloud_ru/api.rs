@@ -119,6 +119,7 @@ fn page_of<T: DeserializeOwned>(
 ) -> Result<Page<T, Option<String>>, Error> {
     let protocol = || Error::Protocol {
         detail: Detail::constant("the provider's listing is not in the expected form"),
+        maybe_applied: false,
     };
     let mut page: Map<String, Value> =
         response.json("the provider's listing is not in the expected form")?;
@@ -394,6 +395,7 @@ impl Api {
         }
         let request = Request::new(Method::POST, self.iam.clone())
             .idempotent()
+            .reads()
             .anonymous()
             .json(&Exchange {
                 key_id: &self.key_id,
@@ -416,6 +418,7 @@ impl Api {
             .filter(|t| !t.is_empty())
             .ok_or(Error::Protocol {
                 detail: Detail::constant("the token service answered without an access_token"),
+                maybe_applied: false,
             })?;
         let lifetime = issued
             .expires_in
@@ -661,6 +664,7 @@ fn accepted_unreadable() -> Error {
         detail: Detail::constant(
             "the provider accepted the change, but its operation could not be read",
         ),
+        maybe_applied: true,
     }
 }
 

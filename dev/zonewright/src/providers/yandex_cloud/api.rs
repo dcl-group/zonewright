@@ -345,6 +345,7 @@ impl Api {
         self.http.remember(&self.signer.slot, jwt.as_str());
         let request = Request::new(Method::POST, self.iam.clone())
             .idempotent()
+            .reads()
             .anonymous()
             .json(&Exchange { jwt: &jwt })?
             .keep_status(400);
@@ -365,6 +366,7 @@ impl Api {
             .filter(|t| !t.is_empty())
             .ok_or(Error::Protocol {
                 detail: Detail::constant("the IAM service answered without an iamToken"),
+                maybe_applied: false,
             })?;
         let lifetime = issued.expires_at.as_deref().and_then(lifetime_until);
         Ok(Token::new(SecretString::from(token), lifetime))
@@ -470,6 +472,7 @@ impl Api {
         if !set.is_object() {
             return Err(Error::Protocol {
                 detail: Detail::constant("the provider's record set is not in the expected form"),
+                maybe_applied: false,
             });
         }
         Ok(Found::Set(set))
@@ -635,6 +638,7 @@ impl Api {
                     "status {status}: {}",
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             },
         }
     }
@@ -648,6 +652,7 @@ fn accepted_unreadable() -> Error {
             "the provider accepted the change, but its operation could not be read; the change \
              may have been applied",
         ),
+        maybe_applied: true,
     }
 }
 

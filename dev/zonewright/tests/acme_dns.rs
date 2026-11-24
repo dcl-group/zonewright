@@ -745,6 +745,47 @@ async fn acme_dns_writes_are_sent_once() {
     );
 }
 
+/// What a failed send says about itself (`Error::maybe_applied`). The update is the only
+/// request of this client, so the answer rests on the transport alone: a server that cannot be
+/// connected to and a refusal leave nothing that may have been stored; a 5xx answer and a lost
+/// connection leave the outcome unknown.
+#[tokio::test]
+async fn acme_dns_failed_send_says_whether_it_may_have_been_stored() {
+    let (mock, client) = setup().await;
+
+    // A server that does not listen.
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let nowhere = AcmeDns::new(
+        config(format!("http://{closed}")),
+        credentials(mock.control().registrations_text()),
+        &context(),
+    )
+    .unwrap();
+    let e = add(&mock, &nowhere, 0, &value('A')).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+
+    // A refusal.
+    mock.faults().push(Fault::on("POST", UPDATE).status(401));
+    let e = add(&mock, &client, 0, &value('A')).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Auth, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+
+    // A 5xx answer and a lost connection, at two names so that neither is a repeat.
+    mock.faults().push(Fault::on("POST", UPDATE).status(500));
+    let e = add(&mock, &client, 0, &value('A')).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    mock.faults()
+        .push(Fault::on("POST", UPDATE).drop_connection());
+    let e = add(&mock, &client, 1, &value('B')).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+}
+
 /// The outcome of a send is unknown (a 5xx, a lost connection) and the name has a live neighbor:
 /// the repeat sends nothing, because if the server stored the value a second send would displace
 /// the neighbor.

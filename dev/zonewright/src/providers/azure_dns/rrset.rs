@@ -129,6 +129,7 @@ fn etag_of(set: &RecordSet) -> Result<&str, Error> {
                 "the provider returned a record set without an etag; it is not written without \
                  the condition",
             ),
+            maybe_applied: false,
         })
 }
 

@@ -262,9 +262,9 @@ impl Api {
         }
         form.push(("output_format", "json"));
         let mut request = Request::new(Method::POST, url).form(&form);
-        // Reading is safe to repeat; changing is not.
+        // Reading is safe to repeat and changes nothing; changing is neither.
         if function != Function::ChangeRecords {
-            request = request.idempotent();
+            request = request.idempotent().reads();
         }
         let response = self.http.send(&request).await?;
         if !response.is_success() {
@@ -324,7 +324,12 @@ impl Api {
         } else if has("LIMIT_ERROR") {
             Error::RateLimited { retry_after: None }
         } else if has("METHOD_FAILED") {
-            Error::Transient { detail }
+            // Whether a change is among what failed is known where the operation returns:
+            // the transport reported the request if it was one.
+            Error::Transient {
+                detail,
+                maybe_applied: false,
+            }
         } else {
             // The first code of the envelope, the call's own before the method's: the codes of
             // the principles page are the documented machine-readable part of the answer.
@@ -344,6 +349,7 @@ impl Api {
 fn protocol(text: &'static str) -> Error {
     Error::Protocol {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

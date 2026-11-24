@@ -391,6 +391,7 @@ impl PerRecord for Regru {
                 detail: Detail::constant(
                     "the client was asked for a record update the provider's API does not offer",
                 ),
+                maybe_applied: false,
             });
         }
         // A TTL change: the TTL cannot be set at all (the capabilities say so, and the layer
@@ -424,6 +425,7 @@ impl PerRecord for Regru {
                 detail: Detail::constant(
                     "the provider reported the removal, but the record is still in the zone",
                 ),
+                maybe_applied: false,
             });
         }
         Ok(())

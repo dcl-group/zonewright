@@ -69,6 +69,7 @@ impl Gandi {
                     "the provider answered the create with a status its documentation does not \
                      give; whether the rrset was created is not known",
                 ),
+                maybe_applied: false,
             }),
             Created::Refused(e) => Err(e),
         }

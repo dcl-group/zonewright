@@ -373,6 +373,7 @@ impl Api {
         self.http.remember(&self.signer.slot, jwt.as_str());
         let request = Request::new(Method::POST, self.token.clone())
             .idempotent()
+            .reads()
             .anonymous()
             .form(&[("grant_type", GRANT_TYPE), ("assertion", jwt.as_str())])
             .keep_status(400);
@@ -393,6 +394,7 @@ impl Api {
             .filter(|t| !t.is_empty())
             .ok_or(Error::Protocol {
                 detail: Detail::constant("the token endpoint answered without an access_token"),
+                maybe_applied: false,
             })?;
         let lifetime = issued.expires_in.map(Duration::from_secs);
         Ok(Token::new(SecretString::from(token), lifetime))
@@ -628,6 +630,7 @@ impl Api {
                     "status {status}: {}",
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             },
         }
     }
@@ -641,6 +644,7 @@ fn accepted_unreadable() -> Error {
             "the provider accepted the change, but its status could not be read; the change may \
              have been applied",
         ),
+        maybe_applied: true,
     }
 }
 

@@ -129,8 +129,9 @@ impl Function {
         }
     }
 
-    /// Reads are safe to repeat; the writes are sent once (design section 5.3).
-    fn idempotent(self) -> bool {
+    /// True for the functions that change nothing. They are safe to repeat; the writes are
+    /// sent once (design section 5.3).
+    fn reads(self) -> bool {
         matches!(
             self,
             Function::Nop | Function::ZoneNop | Function::GetResourceRecords
@@ -492,8 +493,8 @@ impl Api {
             pairs.push(("input_data", data.as_str()));
         }
         let mut request = Request::new(Method::POST, url).form(&pairs);
-        if function.idempotent() {
-            request = request.idempotent();
+        if function.reads() {
+            request = request.idempotent().reads();
         }
         let response = self.http.send(&request).await?;
         if !response.is_success() {
@@ -548,7 +549,12 @@ impl Api {
             Class::Auth => Error::Auth { detail: detail() },
             Class::Forbidden => Error::Forbidden { detail: detail() },
             Class::RateLimited => Error::RateLimited { retry_after: None },
-            Class::Transient => Error::Transient { detail: detail() },
+            // Whether a change is among what failed is known where the operation returns: the
+            // transport reported the request if it was one.
+            Class::Transient => Error::Transient {
+                detail: detail(),
+                maybe_applied: false,
+            },
             Class::InvalidInput => Error::InvalidInput {
                 detail: detail(),
                 code: provider_code(),
@@ -578,6 +584,7 @@ impl Api {
                 response.status(),
                 self.http.body_detail(response)
             )),
+            maybe_applied: false,
         }
     }
 
@@ -594,6 +601,7 @@ impl Api {
 fn protocol(text: &'static str) -> Error {
     Error::Protocol {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

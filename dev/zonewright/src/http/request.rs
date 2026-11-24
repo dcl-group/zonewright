@@ -65,6 +65,7 @@ impl TokenAuth {
             detail: Detail::constant(
                 "the provider issued a token that is not a valid header value",
             ),
+            maybe_applied: false,
         })?;
         Ok((self.name.clone(), value))
     }
@@ -120,6 +121,8 @@ pub(crate) struct Request {
     pub(super) auth: AuthMode,
     pub(super) keep: Vec<u16>,
     pub(super) finisher: Option<Arc<dyn Finish>>,
+    /// True when the client declared that the request changes nothing ([`Request::reads`]).
+    pub(super) reads: bool,
 }
 
 impl fmt::Debug for Request {
@@ -148,6 +151,7 @@ impl Request {
             auth: AuthMode::Client,
             keep: Vec::new(),
             finisher: None,
+            reads: false,
         }
     }
 
@@ -238,6 +242,23 @@ impl Request {
         self
     }
 
+    /// Declares that the request does not change the provider's state although its method is
+    /// not `GET` or `HEAD`: a token exchange, or a read of an API that reads with `POST`. The
+    /// transport then never counts it as a write that may have been applied
+    /// ([`Request::changes_state`]). A request that changes anything must not be marked.
+    pub(crate) fn reads(mut self) -> Request {
+        self.reads = true;
+        self
+    }
+
+    /// True unless the request only reads: its method is `GET` or `HEAD` (safe methods, RFC
+    /// 9110 section 9.2.1), or the client declared it a read ([`Request::reads`]). The default
+    /// errs on the side of a change, so a request a client forgot to mark makes a failure say
+    /// "may have been applied", never the reverse (`Error::maybe_applied`).
+    pub(super) fn changes_state(&self) -> bool {
+        !self.reads && self.method != Method::GET && self.method != Method::HEAD
+    }
+
     /// The URL path, for `tracing`: never the query string.
     pub(crate) fn path(&self) -> &str {
         self.url.path()
@@ -293,6 +314,7 @@ impl Response {
                     detail: Detail::constant(
                         "a header of the provider's answer is not visible ASCII text",
                     ),
+                    maybe_applied: false,
                 })
             })
             .collect()
@@ -315,6 +337,7 @@ impl Response {
     pub(crate) fn json<T: DeserializeOwned>(&self, what: &'static str) -> Result<T, Error> {
         serde_json::from_slice(&self.body).map_err(|_| Error::Protocol {
             detail: Detail::constant(what),
+            maybe_applied: false,
         })
     }
 }
@@ -420,6 +443,23 @@ mod tests {
         assert!(debug.contains("/zones"));
         assert!(!req.idempotent);
         assert!(Request::get(Url::parse("http://127.0.0.1/").unwrap()).idempotent);
+    }
+
+    #[test]
+    fn a_request_changes_state_unless_it_is_a_read() {
+        let url = || Url::parse("http://127.0.0.1:1/zones").unwrap();
+        assert!(!Request::get(url()).changes_state());
+        assert!(!Request::new(Method::HEAD, url()).changes_state());
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            // Whether a request may be repeated says nothing about whether it changes anything.
+            assert!(Request::new(method.clone(), url()).changes_state());
+            assert!(
+                Request::new(method.clone(), url())
+                    .idempotent()
+                    .changes_state()
+            );
+            assert!(!Request::new(method, url()).reads().changes_state());
+        }
     }
 
     #[test]

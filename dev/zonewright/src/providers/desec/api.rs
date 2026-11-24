@@ -204,6 +204,7 @@ impl Api {
                 detail: Detail::constant(
                     "the provider answered with a domain other than the one asked for",
                 ),
+                maybe_applied: false,
             });
         }
         Ok(Some(found))
@@ -269,6 +270,7 @@ impl Api {
                 detail: Detail::constant(
                     "the provider answered with an rrset other than the one asked for",
                 ),
+                maybe_applied: false,
             });
         }
         Ok(Some(Rrset {
@@ -425,6 +427,7 @@ impl Api {
                             detail: Detail::constant(
                                 "the provider's listing repeated a page instead of moving on",
                             ),
+                            maybe_applied: false,
                         });
                     }
                     *previous = Some(items.clone());
@@ -438,6 +441,7 @@ impl Api {
                         detail: Detail::constant(
                             "the provider's listing answered an empty page that names a next page",
                         ),
+                        maybe_applied: false,
                     });
                 }
                 let items: Vec<T> =
@@ -462,6 +466,7 @@ impl Api {
                     "status {status}: {}",
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             },
         }
     }
@@ -472,12 +477,14 @@ fn nameless() -> Error {
         detail: Detail::constant(
             "the provider's listing holds an rrset without an owner name or a type",
         ),
+        maybe_applied: false,
     }
 }
 
 fn malformed_listing() -> Error {
     Error::Protocol {
         detail: Detail::constant("the provider's listing is not in the expected form"),
+        maybe_applied: false,
     }
 }
 
@@ -493,6 +500,7 @@ fn next_cursor(header: Option<&str>, request: &Url) -> Result<Option<String>, Er
     };
     let bad = || Error::Protocol {
         detail: Detail::constant("the provider's Link header is not in the expected form"),
+        maybe_applied: false,
     };
     for (target, params) in links(header).ok_or_else(bad)? {
         let next = params.iter().any(|(key, value)| {

@@ -34,6 +34,8 @@ dev/
       error.rs           Error, ErrorKind, Operation
       operation.rs       the operation event: one `tracing` event per call of a Provider method
                          (section 5.6)                                          (__provider)
+      applied.rs         what a call did before it failed, for `Error::maybe_applied`
+                         (section 5.3)                                (__provider or __http)
       redact.rs          Detail
       redact/scrub.rs    Scrubber                                                 (__http)
       id.rs              ProviderId

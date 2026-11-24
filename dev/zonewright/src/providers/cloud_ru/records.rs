@@ -289,12 +289,14 @@ impl CloudRu {
         for item in all {
             let record: Record = serde_json::from_value(item).map_err(|_| Error::Protocol {
                 detail: Detail::constant("the provider's record is not in the expected form"),
+                maybe_applied: false,
             })?;
             if record.public_zone_id.as_deref() != Some(zone_id.id.as_str()) {
                 return Err(Error::Protocol {
                     detail: Detail::constant(
                         "the provider's record listing holds a record of another zone",
                     ),
+                    maybe_applied: false,
                 });
             }
             let type_name = record.rtype.as_deref().unwrap_or_default();

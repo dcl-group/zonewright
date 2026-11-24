@@ -266,6 +266,7 @@ impl Api {
     async fn fetch(&self) -> Result<Token, Error> {
         let request = Request::new(Method::POST, self.token_url.clone())
             .idempotent()
+            .reads()
             .anonymous()
             .body(encode::FORM, self.grant.clone())
             .keep_status(400);
@@ -643,6 +644,7 @@ pub(super) fn error_code(body: &str) -> Option<String> {
 fn protocol(text: &'static str) -> Error {
     Error::Protocol {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 

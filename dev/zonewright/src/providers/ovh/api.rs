@@ -607,6 +607,7 @@ impl Api {
                 "a record the listing holds could not be read yet; the provider makes a new \
                  record readable after a delay",
             ),
+            maybe_applied: false,
         })
     }
 
@@ -713,6 +714,7 @@ impl Api {
                     "status {status}: {}",
                     self.http.body_detail(response)
                 )),
+                maybe_applied: false,
             },
         }
     }
@@ -726,8 +728,10 @@ impl Api {
                 .detail(&format!("{UNPUBLISHED}: {}", detail.as_str()))
         };
         match error {
-            Error::Transient { detail } => Error::Transient {
+            // The record changes are stored, whatever became of the refresh.
+            Error::Transient { detail, .. } => Error::Transient {
                 detail: prefixed(&detail),
+                maybe_applied: true,
             },
             Error::Rejected {
                 status,
@@ -748,8 +752,9 @@ impl Api {
             Error::Auth { detail } => Error::Auth {
                 detail: prefixed(&detail),
             },
-            Error::Protocol { detail } => Error::Protocol {
+            Error::Protocol { detail, .. } => Error::Protocol {
                 detail: prefixed(&detail),
+                maybe_applied: true,
             },
             Error::Conflict { detail } => Error::Conflict {
                 detail: prefixed(&detail),
@@ -819,6 +824,7 @@ fn checked(
 fn protocol(text: &'static str) -> Error {
     Error::Protocol {
         detail: Detail::constant(text),
+        maybe_applied: false,
     }
 }
 
