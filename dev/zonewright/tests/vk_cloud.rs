@@ -1315,16 +1315,17 @@ async fn vk_cloud_token_single_flight() {
     assert_eq!(mock.control().tokens_issued(), 1);
 }
 
-/// A token whose stated expiry is already reached is renewed before the next request.
+/// A token whose stated expiry is already reached, which is what a host clock that runs ahead
+/// makes of any token, is not fetched again for every request: it is kept for the floor of the
+/// token cache (design section 5.7), and the requests of two operations share it.
 #[tokio::test]
-async fn vk_cloud_token_is_renewed_before_expiry() {
+async fn vk_cloud_token_stated_expired_is_not_fetched_for_every_request() {
     let (mock, client) = setup().await;
     mock.control().set_token_ttl(0);
     add(&client, "A1").await.unwrap();
     add(&client, "A2").await.unwrap();
-    let api_requests = mock.log().count(None, "/public-dns/**");
-    assert!(api_requests >= 4);
-    assert_eq!(mock.control().tokens_issued(), api_requests);
+    assert!(mock.log().count(None, "/public-dns/**") >= 4);
+    assert_eq!(mock.control().tokens_issued(), 1);
 }
 
 /// A revoked token is answered 401; the client obtains a new one and repeats the read.

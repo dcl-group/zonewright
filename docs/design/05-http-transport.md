@@ -530,25 +530,33 @@ canary credentials, and asserts that the log is not empty and contains none of t
   expiry is assumed to live 1 h, and a stated lifetime longer than 30 days is taken as 30 days. A
   short-lived token is therefore still cached for half its life; a lifetime under two minutes (a
   system clock that runs ahead makes a stated expiry look close) is logged as one `WARN` event per
-  token, with the lifetime and nothing else. Expiry timestamps are parsed with the private `jiff`
-  dependency and turned into a lifetime at once; the `tokio::time::Instant` deadline is computed
-  when the token is stored. Single flight: the fetch runs inside the first caller's future while it
-  holds the source's async lock, and the others wait for the lock. If that future is dropped
-  mid-fetch, the lock is released with nothing stored and the next waiter fetches; there is no
-  detached task and no state that a canceled fetch can leave half-written. Every token has a
-  generation number, and a 401 invalidates only the generation the failed request used, so a late
-  401 for an old token does not discard a fresh one. What happens to the request after a 401 is the
-  retry rule of section 5.3. A provider that rejects a token in an answer the transport passes on
-  (nic.ru's error 4097 in a `200` body) discards exactly the token that answer was sent with
-  (`TokenSource::discard_rejected`: every response to a request with a cached token records the
-  token's generation). A connection check forces a new exchange with `TokenSource::renew`, which
-  fetches under the source's lock and returns the result of that fetch alone, so a cached token
-  never stands in for credentials that are no longer accepted. The token cached before is replaced
-  when the exchange succeeds and discarded when the exchange refuses the credentials (`Error::Auth`
-  or `Error::Forbidden`). It stays when the exchange fails in any other way or the check is
-  canceled: such a failure says nothing about the credentials, and discarding a valid token for it
-  would make a check during an outage of the identity service fail the operations of the same
-  client, which need no exchange while their token is valid.
+  token, with the lifetime and nothing else. Every token is kept for at least 30 s
+  (`MIN_CACHE_TIME`), whatever lifetime is stated for it (decided by the maintainer on 2026-11-24).
+  Without that floor a stated lifetime of zero, which is what an expiry already past on the local
+  clock becomes, meant an exchange before every request, one caller at a time under the source's
+  lock, for as long as the host clock ran ahead of the provider's by more than the token lives; the
+  token itself is good at the provider all that time. The floor trades that for the use of a token
+  that really is about to expire for up to 30 s past its stated expiry: the provider then refuses
+  it, the refusal invalidates it at once by the rule below, and the cost is at most one refused
+  request per token. Expiry timestamps are parsed with the private `jiff` dependency and turned into
+  a lifetime at once; the `tokio::time::Instant` deadline is computed when the token is stored.
+  Single flight: the fetch runs inside the first caller's future while it holds the source's async
+  lock, and the others wait for the lock. If that future is dropped mid-fetch, the lock is released
+  with nothing stored and the next waiter fetches; there is no detached task and no state that a
+  canceled fetch can leave half-written. Every token has a generation number, and a 401 invalidates
+  only the generation the failed request used, so a late 401 for an old token does not discard a
+  fresh one. What happens to the request after a 401 is the retry rule of section 5.3. A provider
+  that rejects a token in an answer the transport passes on (nic.ru's error 4097 in a `200` body)
+  discards exactly the token that answer was sent with (`TokenSource::discard_rejected`: every
+  response to a request with a cached token records the token's generation). A connection check
+  forces a new exchange with `TokenSource::renew`, which fetches under the source's lock and returns
+  the result of that fetch alone, so a cached token never stands in for credentials that are no
+  longer accepted. The token cached before is replaced when the exchange succeeds and discarded when
+  the exchange refuses the credentials (`Error::Auth` or `Error::Forbidden`). It stays when the
+  exchange fails in any other way or the check is canceled: such a failure says nothing about the
+  credentials, and discarding a valid token for it would make a check during an outage of the
+  identity service fail the operations of the same client, which need no exchange while their token
+  is valid.
 - `Keystone`: the OpenStack Identity v3 password exchange with project scope, shared by Selectel v2
   and VK Cloud. The request body, which carries the password, is built once into a zeroizing buffer;
   `401` is `Error::Auth`; so is `400`, and a `200` is accepted like the documented `201`: both are

@@ -4,8 +4,10 @@
 //! but at most half the lifetime, optionally capped by a maximum age; a token without a stated
 //! lifetime is assumed to live one hour. A token whose lifetime is under two minutes (a clock
 //! that runs ahead makes a stated expiry look close) is still cached for half of it, and one
-//! `WARN` event says so, without the token or the answer. Single flight: the fetch runs inside the first caller's future while it holds the
-//! source's async lock, and the others wait for the lock. If that future is dropped mid-fetch,
+//! `WARN` event says so, without the token or the answer. Every token is cached for at least
+//! [`MIN_CACHE_TIME`], whatever lifetime is stated for it, zero included. Single flight: the
+//! fetch runs inside the first caller's future while it holds the source's async lock, and the
+//! others wait for the lock. If that future is dropped mid-fetch,
 //! the lock is released with nothing stored and the next waiter fetches; there is no detached
 //! task and no state a canceled fetch can leave half-written. Every token has a generation
 //! number, and invalidation names the generation, so a late 401 for an old token does not
@@ -39,6 +41,23 @@ const SHORT_LIFETIME: Duration = Duration::from_secs(2 * 60);
 
 /// Smallest renewal margin before the expiry.
 const MIN_MARGIN: Duration = Duration::from_secs(10 * 60);
+
+/// Shortest time a token is kept before the next call fetches another, whatever lifetime is
+/// stated for it.
+///
+/// Without it a token whose stated lifetime is zero, or a few seconds, is never served from the
+/// cache: every call runs the exchange, one caller at a time under the source's lock, for as
+/// long as the condition lasts. The usual cause is not a short-lived token but a host clock
+/// that runs ahead of the provider's by more than the token lives, which makes the stated
+/// expiry look past; the token itself is good for its full life at the provider.
+///
+/// What the floor trades: a token that really is about to expire is used for up to this long
+/// after its stated expiry. The provider then refuses it, and the refusal invalidates it at
+/// once ([`TokenSource::invalidate`], the transport's rule for a `401`): a request the
+/// transport may repeat is repeated with a new token, and any other fails once with
+/// `Error::Transient`, whose repeat by the caller obtains one. That is at most one refused
+/// request per token, against an exchange before every request.
+pub(crate) const MIN_CACHE_TIME: Duration = Duration::from_secs(30);
 
 /// Longest lifetime the cache believes. A provider's answer could state any number; the
 /// tokens of the providers in scope live hours, and a longer stated lifetime only delays
@@ -234,15 +253,18 @@ impl TokenSource {
         }
     }
 
-    /// How long after it was obtained a token of `lifetime` is renewed.
+    /// How long after it was obtained a token of `lifetime` is renewed: ahead of its expiry
+    /// by the margin, not later than the source's maximum age, and not sooner than
+    /// [`MIN_CACHE_TIME`].
     fn renew_after(&self, lifetime: Duration) -> Duration {
         let lifetime = lifetime.min(MAX_LIFETIME);
         let margin = MIN_MARGIN.max(lifetime / 20).min(lifetime / 2);
         let after = lifetime.saturating_sub(margin);
-        match self.max_age {
+        let after = match self.max_age {
             Some(max) => after.min(max),
             None => after,
-        }
+        };
+        after.max(MIN_CACHE_TIME)
     }
 }
 
@@ -479,12 +501,132 @@ mod tests {
 
         // An implausibly short lifetime is still cached for half of it.
         let source = TokenSource::new(None);
-        let short = Some(Duration::from_secs(60));
+        let short = Some(Duration::from_secs(100));
         source.get(|| counting(&count, short)).await.unwrap();
-        tokio::time::advance(Duration::from_secs(29)).await;
+        tokio::time::advance(Duration::from_secs(49)).await;
         assert!(!source.get(|| counting(&count, short)).await.unwrap().fresh);
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(source.get(|| counting(&count, short)).await.unwrap().fresh);
+    }
+
+    /// A stated lifetime of zero (an expiry already past on the local clock) or of a few
+    /// seconds does not make every call fetch: the token is kept for [`MIN_CACHE_TIME`].
+    #[tokio::test(start_paused = true)]
+    async fn a_token_is_kept_for_the_floor_whatever_its_stated_lifetime() {
+        for stated in [0, 1, 20, 59] {
+            let lifetime = Some(Duration::from_secs(stated));
+            let count = Arc::new(AtomicUsize::new(0));
+            let source = TokenSource::new(None);
+            let first = source.get(|| counting(&count, lifetime)).await.unwrap();
+            assert!(first.fresh);
+            // Call after call within the floor: the same token, no exchange.
+            for _ in 0..5 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                let lease = source.get(|| counting(&count, lifetime)).await.unwrap();
+                assert!(!lease.fresh, "stated {stated} s");
+                assert_eq!(lease.generation, first.generation);
+                assert_eq!(lease.token.expose_secret(), "tok-1");
+            }
+            assert_eq!(count.load(Ordering::SeqCst), 1, "stated {stated} s");
+            // One second before the floor ends, and one second after.
+            tokio::time::advance(Duration::from_secs(4)).await;
+            assert!(
+                !source
+                    .get(|| counting(&count, lifetime))
+                    .await
+                    .unwrap()
+                    .fresh
+            );
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let renewed = source.get(|| counting(&count, lifetime)).await.unwrap();
+            assert!(renewed.fresh, "stated {stated} s");
+            assert_eq!(renewed.token.expose_secret(), "tok-2");
+        }
+        // The floor is a floor: a lifetime whose half is longer is cached for its half.
+        let count = Arc::new(AtomicUsize::new(0));
+        let source = TokenSource::new(None);
+        let lifetime = Some(Duration::from_secs(90));
+        source.get(|| counting(&count, lifetime)).await.unwrap();
+        tokio::time::advance(Duration::from_secs(44)).await;
+        assert!(
+            !source
+                .get(|| counting(&count, lifetime))
+                .await
+                .unwrap()
+                .fresh
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(
+            source
+                .get(|| counting(&count, lifetime))
+                .await
+                .unwrap()
+                .fresh
+        );
+        // It also holds under a maximum age shorter than it.
+        let source = TokenSource::new(Some(Duration::from_secs(10)));
+        source.get(|| counting(&count, None)).await.unwrap();
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert!(!source.get(|| counting(&count, None)).await.unwrap().fresh);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(source.get(|| counting(&count, None)).await.unwrap().fresh);
+    }
+
+    /// Callers that arrive together while the stated lifetime is zero share one exchange, and
+    /// so do the callers after them.
+    #[tokio::test(start_paused = true)]
+    async fn callers_are_not_serialized_on_the_exchange_of_a_token_stated_expired() {
+        let source = Arc::new(TokenSource::new(None));
+        let count = Arc::new(AtomicUsize::new(0));
+        let expired = Some(Duration::ZERO);
+        for _round in 0..3 {
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..16 {
+                let source = source.clone();
+                let count = count.clone();
+                tasks.spawn(async move { source.get(|| counting(&count, expired)).await.unwrap() });
+            }
+            while let Some(lease) = tasks.join_next().await {
+                assert_eq!(lease.unwrap().token.expose_secret(), "tok-1");
+            }
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    /// The floor keeps a token the provider may refuse; the refusal still discards it at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_token_is_discarded_within_the_floor() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let source = TokenSource::new(None);
+        let expired = Some(Duration::ZERO);
+        let first = source.get(|| counting(&count, expired)).await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            !source
+                .get(|| counting(&count, expired))
+                .await
+                .unwrap()
+                .fresh
+        );
+        // The provider answers the token with a refusal: the transport invalidates it.
+        source.invalidate(first.generation).await;
+        let second = source.get(|| counting(&count, expired)).await.unwrap();
+        assert!(second.fresh);
+        assert_eq!(second.token.expose_secret(), "tok-2");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // A connection check that the identity service refuses discards it as well.
+        let e = source
+            .renew(|| async { Err::<Token, _>(Error::auth("refused")) })
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Auth);
+        assert!(
+            source
+                .get(|| counting(&count, expired))
+                .await
+                .unwrap()
+                .fresh
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -581,6 +723,23 @@ mod tests {
             .collect();
         assert_eq!(warnings.len(), 1, "{}", capture.text());
         assert_eq!(warnings[0].field("lifetime_s"), Some("30"));
+        assert!(!capture.text().contains("canary"), "{}", capture.text());
+        // A stated lifetime of zero is logged once for the token, not once for every call that
+        // uses it while it is kept.
+        let expired = TokenSource::new(None);
+        for _ in 0..3 {
+            expired
+                .get(|| async { Ok(token("tok-expired-canary", Some(Duration::ZERO))) })
+                .await
+                .unwrap();
+        }
+        let warnings: Vec<_> = capture
+            .entries()
+            .into_iter()
+            .filter(|e| e.level == tracing::Level::WARN)
+            .collect();
+        assert_eq!(warnings.len(), 2, "{}", capture.text());
+        assert_eq!(warnings[1].field("lifetime_s"), Some("0"));
         assert!(!capture.text().contains("canary"), "{}", capture.text());
     }
 

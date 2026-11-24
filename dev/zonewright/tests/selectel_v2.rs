@@ -1804,9 +1804,11 @@ async fn selectel_v2_token_is_cached() {
     assert_eq!(mock.control().tokens_issued(), 1);
 }
 
-/// A token whose stated expiry is already reached is renewed before the next request.
+/// A token whose stated expiry is already reached, which is what a host clock that runs ahead
+/// makes of any token, is not fetched again for every request: it is kept for the floor of the
+/// token cache (design section 5.7), and the requests of two operations share it.
 #[tokio::test]
-async fn selectel_v2_token_is_renewed_before_expiry() {
+async fn selectel_v2_token_stated_expired_is_not_fetched_for_every_request() {
     let (mock, client) = setup().await;
     mock.control().set_token_ttl(0);
     client
@@ -1817,10 +1819,8 @@ async fn selectel_v2_token_is_renewed_before_expiry() {
         .add_txt_value(&zone(), &name(), &txt("A2"), None)
         .await
         .unwrap();
-    // Every API request needed a new token, and none more were issued.
-    let api_requests = mock.log().count(None, "/domains/**");
-    assert!(api_requests >= 4);
-    assert_eq!(mock.control().tokens_issued(), api_requests);
+    assert!(mock.log().count(None, "/domains/**") >= 4);
+    assert_eq!(mock.control().tokens_issued(), 1);
 }
 
 /// Concurrent operations of one client share one token request.

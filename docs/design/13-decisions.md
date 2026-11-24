@@ -299,5 +299,11 @@ Added later:
     2026-11-24. Section 5.4. A thousand pages of 4 MiB are 4 GiB; the bound is on the response
     bodies read, measured where they are read, because the page loop sees only items and a bound on
     items would mean something else for every provider.
+76. **A token is kept for at least 30 seconds, whatever lifetime is stated for it.** Decided by the
+    maintainer on 2026-11-24. Section 5.7. A stated lifetime of zero or a few seconds is almost
+    always a host clock that runs ahead, not a token about to expire; fetching a token for every
+    call serialized all callers on the exchange. The floor relies on the invalidation of a refused
+    token, which was already there. Rejected: treating zero as "no lifetime stated", which would
+    keep a token that may really be expired for the default of an hour.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

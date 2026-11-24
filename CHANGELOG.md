@@ -31,6 +31,14 @@ All notable changes to this crate are recorded in this file. The format follows
   double, for example) that wants its error to say "certainly not applied" adds
   `.with_maybe_applied(false)`.
 
+- Clients that exchange their credentials for a token (Selectel v2, VK Cloud, Yandex Cloud,
+  Cloud.ru, nic.ru, Google Cloud DNS, Azure DNS): a token is kept for at least 30 seconds, whatever
+  lifetime the provider's answer states for it. Before, a token whose stated lifetime was zero or a
+  few seconds was fetched again by every call or every few calls, one caller at a time; that happens
+  when the host clock runs ahead of the provider's by about the lifetime of a token, which makes the
+  stated expiry look past or close. The `WARN` event for an implausibly short lifetime is unchanged.
+  A token that the provider refuses is discarded at once, as before, so a token that really expired
+  within those 30 seconds costs one refused request.
 - Listings read page by page: one listing reads at most 64 MiB of answers over all its pages; a
   larger one fails with `Error::Protocol` ("the listing is larger than 64 MiB, the limit of the
   client") instead of being returned in part. Before, only the number of pages was bounded, at 1000
