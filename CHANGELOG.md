@@ -99,7 +99,7 @@ All notable changes to this crate are recorded in this file. The format follows
     When the project holds more than one, or the API lists several and none of them is the
     project's, the client used the first one listed; now every operation on the name is
     `Error::Config`. `list_zones` no longer caches an identifier for a name that several zones of
-    the project carry.
+    the project carry. A zone that the listing repeats under one identifier is one zone.
   - Cloudflare: of several zones with the name, the active one is still used. When the token's
     listing holds more than one active zone of the name, the client used the first one listed; now
     every operation on the name is `Error::Config`, and a token granted on one of the zones only

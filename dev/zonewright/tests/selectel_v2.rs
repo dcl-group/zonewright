@@ -1634,6 +1634,23 @@ async fn selectel_v2_several_zones_with_one_name() {
     assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
 }
 
+/// A zone that the listing holds twice, under one identifier, is one zone and not a name that
+/// two zones carry.
+#[tokio::test]
+async fn selectel_v2_a_zone_listed_twice_is_one_zone() {
+    let (mock, client) = setup().await;
+    let id = mock.control().zone_id("example.org");
+    let entry = serde_json::json!({
+        "id": id, "name": "example.org.", "project_id": "project-a", "disabled": false,
+    });
+    let body = serde_json::json!({
+        "count": 2, "next_offset": 0, "result": [entry.clone(), entry],
+    });
+    mock.faults()
+        .push(Fault::on("GET", ZONES).respond(200, body.to_string()));
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+}
+
 #[tokio::test]
 async fn selectel_v2_check_reports_zones() {
     let (mock, client) = setup().await;

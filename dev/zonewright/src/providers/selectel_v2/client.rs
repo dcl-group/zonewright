@@ -199,12 +199,15 @@ impl SelectelV2 {
     async fn find_zone(&self, zone: &DomainName) -> Result<Lookup, Error> {
         let unicode = zone.to_unicode();
         let filter = unicode.strip_suffix('.').unwrap_or(&unicode);
+        // A zone the listing repeats is one zone: only different identifiers are several.
+        let mut seen = BTreeSet::new();
         let named: Vec<Zone> = self
             .api
             .zones(Some(filter))
             .await?
             .into_iter()
             .filter(|z| DomainName::parse(&z.name).is_ok_and(|name| &name == zone))
+            .filter(|z| seen.insert(z.id.clone()))
             .collect();
         // The listing obtained a token, so the project is normally known now.
         let project = self.own_project().ok();
