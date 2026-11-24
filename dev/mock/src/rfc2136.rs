@@ -10,6 +10,9 @@
 //! Dropping the [`Rfc2136Mock`] closes its open connections and ends what they were doing: a
 //! request that a fault is delaying is not applied.
 //!
+//! A panic of the mock's own code while it handles a request does not pass for a lost reply: it
+//! is caught and the request is answered SERVFAIL (see [`Rfc2136Mock`]).
+//!
 //! The parser, the signer and the verifier here are written for the mock and share nothing with
 //! the client under test; the HMAC comes from `aws-lc-rs` directly. The behavior follows these
 //! sources:
@@ -125,8 +128,11 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::hmac;
@@ -379,6 +385,10 @@ pub struct Fault {
     transfer_cut_after: Option<usize>,
     transfer_serial_change: bool,
     transfer_oversized_length: bool,
+    /// Makes the mock panic once it has processed and recorded the request, for the tests of
+    /// what it does then.
+    #[cfg(test)]
+    panics: bool,
 }
 
 impl Fault {
@@ -793,6 +803,23 @@ impl Control {
 /// connection is closed, also one in the middle of a message, a zone transfer or the delay of a
 /// [`Fault`], and nothing more is answered over UDP. Nothing of the server keeps running until a
 /// client closes its side.
+///
+/// # A panic in the mock
+///
+/// A panic of the mock's own code while it handles a request is caught, in the task of the
+/// connection, and the request is answered SERVFAIL (RCODE 2) with its ID, its opcode and its
+/// question or zone section. The answer is signed like any other when the request carries a
+/// TSIG record of a key the mock knows (the request's MAC is not checked for it), and unsigned
+/// otherwise. [`Control::calls`] shows the request with the RCODE `SERVFAIL`, the TCP
+/// connection stays open, and the mock goes on; the panic message is printed by the panic hook
+/// as usual. A client under test therefore fails with an answer that says the server failed,
+/// where a connection closed without an answer would look like [`Fault::close`] or
+/// [`Fault::drop_reply`]. What the request had changed before the panic stays changed.
+///
+/// Not covered: a request that cannot be read again after the panic, or whose answer cannot be
+/// built, is not answered (the connection is closed, a datagram gets nothing), and the code
+/// that writes an answer to the socket runs outside the catch. In a build with
+/// `panic = "abort"` nothing is caught.
 #[derive(Debug)]
 pub struct Rfc2136Mock {
     addr: SocketAddr,
@@ -1065,7 +1092,8 @@ async fn serve_udp(socket: UdpSocket, control: Control) {
             return;
         };
         let request = buf.get(..len).unwrap_or_default().to_vec();
-        let Reply::Send(bytes, how) = handle_on(&request, &control, Transport::Udp).await else {
+        let Reply::Send(bytes, how) = handle_caught(&request, &control, Transport::Udp).await
+        else {
             continue;
         };
         let out = match how {
@@ -1460,7 +1488,113 @@ enum Transport {
 }
 
 async fn handle(b: &[u8], control: &Control) -> Reply {
-    handle_on(b, control, Transport::Tcp).await
+    handle_caught(b, control, Transport::Tcp).await
+}
+
+/// The mock's own code panicked while it handled a request.
+struct Panicked;
+
+/// Runs a future to its end, or to its first panic: a panic while the future is polled ends
+/// this one with `Err` instead of unwinding into the task that polls it. What the panicking
+/// code held is released by the unwinding as usual; the future is not polled again.
+async fn caught<T>(future: impl Future<Output = T>) -> Result<T, Panicked> {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+            Err(_) => Poll::Ready(Err(Panicked)),
+        },
+    )
+    .await
+}
+
+/// [`handle_on`], with a panic of the mock's own code caught: the request is then answered
+/// SERVFAIL ([`after_panic`]). Left alone, the panic would end the task of the connection: the
+/// client would see the connection closed without an answer, or no datagram, which is what
+/// [`Fault::close`] and [`Fault::drop_reply`] produce on purpose, and a broken mock could pass
+/// for an injected fault.
+async fn handle_caught(b: &[u8], control: &Control, transport: Transport) -> Reply {
+    let recorded = lock(&control.state).calls.len();
+    match caught(handle_on(b, control, transport)).await {
+        Ok(reply) => reply,
+        Err(Panicked) => after_panic(b, control, recorded),
+    }
+}
+
+/// The answer to a request during whose handling the mock's own code panicked: SERVFAIL with
+/// the request's ID, opcode and question, signed with the key the request names when the mock
+/// knows it and unsigned otherwise. The request's MAC is not checked for it: the check may be
+/// what panicked, and a client that sent a wrong MAC cannot verify the answer either way.
+///
+/// The request list shows what was answered: the entry the handling recorded for the request
+/// (those behind the first `recorded` entries are looked at) gets the RCODE, or the request is
+/// recorded now.
+///
+/// The request is read again here. When that fails or panics as well, there is nothing to
+/// answer with: [`Reply::Close`].
+fn after_panic(b: &[u8], control: &Control, recorded: usize) -> Reply {
+    let built = catch_unwind(AssertUnwindSafe(|| {
+        let req = parse(b)?;
+        let tsig = req
+            .additional
+            .last()
+            .filter(|rr| rr.rtype == TYPE_TSIG)
+            .and_then(parse_tsig);
+        let key = tsig.as_ref().and_then(|tsig| {
+            let known =
+                |key: &&MockKey| key.name == tsig.key_name && key.algorithm == tsig.algorithm;
+            control.seed.keys.iter().find(known)
+        });
+        let skew = lock(&control.state).skew;
+        let signing = tsig.as_ref().zip(key).map(|(tsig, key)| Signing {
+            key_name: tsig.key_name.clone(),
+            algorithm: &tsig.algorithm,
+            secret: Some(&key.secret),
+            request_mac: &tsig.mac,
+            time: now(skew),
+            fudge: FUDGE,
+            error: 0,
+            other: Vec::new(),
+        });
+        let outcome = Outcome::rcode(SERVFAIL);
+        let reply = answer(&req, &outcome, signing, &Fault::default());
+
+        let op = if req.opcode == 5 {
+            Op::Update
+        } else {
+            Op::Query
+        };
+        let mut state = lock(&control.state);
+        let entry = state
+            .calls
+            .iter_mut()
+            .skip(recorded)
+            .rev()
+            .find(|call| call.id == req.id && call.op == op);
+        match entry {
+            Some(call) => call.rcode = Some(SERVFAIL),
+            None => state.calls.push(Call {
+                op,
+                id: req.id,
+                qname: req.qname.clone(),
+                qtype: req.qtype,
+                prereqs: req.prereqs.iter().map(update_rr).collect(),
+                updates: req.updates.iter().map(update_rr).collect(),
+                request_mac: tsig
+                    .as_ref()
+                    .map(|tsig| tsig.mac.clone())
+                    .unwrap_or_default(),
+                rcode: Some(SERVFAIL),
+                tsig_error: 0,
+            }),
+        }
+        Some(reply)
+    }));
+    match built {
+        Ok(Some(reply)) => Reply::Send(reply, Write::Full),
+        _ => Reply::Close,
+    }
 }
 
 async fn handle_on(b: &[u8], control: &Control, transport: Transport) -> Reply {
@@ -1629,6 +1763,8 @@ async fn handle_on(b: &[u8], control: &Control, transport: Transport) -> Reply {
     };
     call.rcode = Some(outcome.rcode);
     lock(&control.state).calls.push(call);
+    #[cfg(test)]
+    assert!(!fault.panics, "the RFC 2136 mock panics, as the test asked");
     if fault.drop_reply {
         return Reply::Close;
     }
@@ -2748,6 +2884,183 @@ mod tests {
             control.txt("b.example.org.").is_empty(),
             "the held update was applied after the drop"
         );
+    }
+
+    /// A message behind its two-octet length, as it goes over TCP.
+    fn framed(message: &[u8]) -> Vec<u8> {
+        let mut out = u16::try_from(message.len()).unwrap().to_be_bytes().to_vec();
+        out.extend_from_slice(message);
+        out
+    }
+
+    /// The next message on a TCP connection.
+    async fn next_message(stream: &mut TcpStream) -> Vec<u8> {
+        let len = tokio::time::timeout(Duration::from_secs(2), stream.read_u16())
+            .await
+            .expect("an answer within two seconds")
+            .expect("an answer, not a closed connection");
+        let mut message = vec![0u8; usize::from(len)];
+        stream.read_exact(&mut message).await.unwrap();
+        message
+    }
+
+    /// A fault that makes the mock panic once it has processed and recorded the request.
+    fn panicking() -> Fault {
+        Fault {
+            panics: true,
+            ..Fault::any()
+        }
+    }
+
+    /// A panic of the mock's own code is answered SERVFAIL for the request at hand, signed so
+    /// that the client can verify it, on a connection that stays usable, and the list of
+    /// requests shows the RCODE. Without that the client saw the connection closed without an
+    /// answer, as after [`Fault::close`] or [`Fault::drop_reply`].
+    #[tokio::test]
+    async fn a_panic_is_answered_servfail_and_recorded() {
+        let mock = Rfc2136Mock::start(Seed::standard()).await;
+        let control = mock.control().clone();
+        let key = control.seed().keys[0].clone();
+        let mut stream = TcpStream::connect(mock.addr()).await.unwrap();
+
+        // At once, and after a wait: the panic is caught at whichever poll it happens.
+        let faults = [
+            panicking(),
+            Fault {
+                delay: Duration::from_millis(20),
+                ..panicking()
+            },
+        ];
+        for (id, fault) in (10u16..).zip(faults) {
+            control.clear_calls();
+            control.push(fault);
+            let (update, request_mac) =
+                signed(&add_txt_update(id, "a.example.org.", "v1"), &key, now(0));
+            stream.write_all(&framed(&update)).await.unwrap();
+            let reply = next_message(&mut stream).await;
+            assert_eq!(reply[..2], id.to_be_bytes());
+            assert_eq!(reply[2] & 0x80, 0x80, "a response");
+            assert_eq!((reply[2] >> 3) & 0x0f, 5, "the opcode of the request");
+            assert_eq!(reply[3] & 0x0f, SERVFAIL);
+            assert_eq!(be16(&reply, 4), Some(1), "the zone section is copied");
+            let tsig = verified_answer_tsig(&reply, &key, &request_mac);
+            assert_eq!(tsig.error, 0);
+            let calls = control.calls();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert_eq!(calls[0].op, Op::Update);
+            assert_eq!(calls[0].id, id);
+            assert_eq!(calls[0].rcode, Some(SERVFAIL));
+            assert_eq!(calls[0].request_mac, request_mac);
+        }
+
+        // Over UDP as well.
+        control.clear_calls();
+        control.push(panicking());
+        let (update, request_mac) =
+            signed(&add_txt_update(20, "b.example.org.", "v1"), &key, now(0));
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        socket.connect(mock.addr()).await.unwrap();
+        socket.send(&update).await.unwrap();
+        let mut buffer = [0u8; 512];
+        let len = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buffer))
+            .await
+            .expect("an answer within two seconds")
+            .unwrap();
+        assert_eq!(buffer[3] & 0x0f, SERVFAIL);
+        verified_answer_tsig(&buffer[..len], &key, &request_mac);
+        assert_eq!(control.calls()[0].rcode, Some(SERVFAIL));
+
+        // The connection and the mock are as they were.
+        control.clear_calls();
+        let (update, request_mac) =
+            signed(&add_txt_update(30, "c.example.org.", "v3"), &key, now(0));
+        stream.write_all(&framed(&update)).await.unwrap();
+        let reply = next_message(&mut stream).await;
+        assert_eq!(reply[3] & 0x0f, NOERROR);
+        verified_answer_tsig(&reply, &key, &request_mac);
+        assert_eq!(control.txt("c.example.org."), ["v3"]);
+        assert_eq!(control.calls()[0].rcode, Some(NOERROR));
+    }
+
+    /// An injected lost reply stays what it was next to a caught panic: the connection is
+    /// closed without an answer.
+    #[tokio::test]
+    async fn a_dropped_reply_differs_from_a_panic() {
+        let mock = Rfc2136Mock::start(Seed::standard()).await;
+        let control = mock.control().clone();
+        let key = control.seed().keys[0].clone();
+        let (update, _) = signed(&add_txt_update(7, "a.example.org.", "v1"), &key, now(0));
+
+        // The panic comes before the reply is dropped: answered.
+        control.push(Fault {
+            drop_reply: true,
+            ..panicking()
+        });
+        let mut stream = TcpStream::connect(mock.addr()).await.unwrap();
+        stream.write_all(&framed(&update)).await.unwrap();
+        assert_eq!(next_message(&mut stream).await[3] & 0x0f, SERVFAIL);
+
+        for fault in [Fault::any().drop_reply(), Fault::any().close()] {
+            control.push(fault);
+            let mut stream = TcpStream::connect(mock.addr()).await.unwrap();
+            stream.write_all(&framed(&update)).await.unwrap();
+            assert!(
+                closed(&mut stream).await,
+                "an answer, or an open connection"
+            );
+        }
+    }
+
+    /// What is answered after a panic when the handling had recorded nothing, when the request
+    /// has no TSIG record, and when the request cannot be read.
+    #[tokio::test]
+    async fn the_answer_after_a_panic_follows_what_the_request_allows() {
+        let mock = Rfc2136Mock::start(Seed::standard()).await;
+        let control = mock.control().clone();
+        let key = control.seed().keys[0].clone();
+
+        // Nothing recorded yet: the request is recorded with the answer.
+        let unsigned = add_txt_update(7, "a.example.org.", "v1");
+        let (update, request_mac) = signed(&unsigned, &key, now(0));
+        let Reply::Send(reply, Write::Full) = after_panic(&update, &control, 0) else {
+            panic!("no reply");
+        };
+        assert_eq!(reply[3] & 0x0f, SERVFAIL);
+        verified_answer_tsig(&reply, &key, &request_mac);
+        let calls = control.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].op, calls[0].id), (Op::Update, 7));
+        assert_eq!(calls[0].qname, "example.org.");
+        assert_eq!(calls[0].updates.len(), 1);
+        assert_eq!(calls[0].request_mac, request_mac);
+        assert_eq!(calls[0].rcode, Some(SERVFAIL));
+        // An entry from before the request is not taken for it.
+        let Reply::Send(..) = after_panic(&update, &control, 1) else {
+            panic!("no reply");
+        };
+        assert_eq!(control.calls().len(), 2);
+
+        // Without a TSIG record, and with a key the mock does not know: unsigned.
+        let other = MockKey {
+            name: "other-key.".to_owned(),
+            ..key.clone()
+        };
+        let (unknown, _) = signed(&unsigned, &other, now(0));
+        for request in [&unsigned, &unknown] {
+            let Reply::Send(reply, Write::Full) = after_panic(request, &control, 0) else {
+                panic!("no reply");
+            };
+            assert_eq!(reply[..2], 7u16.to_be_bytes());
+            assert_eq!(reply[3] & 0x0f, SERVFAIL);
+            assert_eq!(be16(&reply, 10), Some(0), "no TSIG record");
+        }
+
+        // A request that cannot be read: nothing to answer with.
+        assert!(matches!(
+            after_panic(&update[..20], &control, 0),
+            Reply::Close
+        ));
+        assert!(matches!(after_panic(&[], &control, 0), Reply::Close));
     }
 
     /// Every key of the standard seed, one per algorithm: the update is applied and the answer

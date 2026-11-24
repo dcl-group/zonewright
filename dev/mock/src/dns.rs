@@ -35,6 +35,9 @@
 //! [`DnsMock::set_authoritative_answers`] for every query into one zone. Every query received is
 //! in [`DnsMock::log`].
 //!
+//! A panic of the server's own code while it decides how to answer a query does not pass for a
+//! lost answer: it is caught and the query is answered `SERVFAIL` (see [`DnsMock`]).
+//!
 //! ```text
 //! let mock = DnsMock::start(Role::Authoritative).await;
 //! mock.serve_zone("example.test");
@@ -68,6 +71,7 @@
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -452,6 +456,10 @@ struct State {
     udp_limit: Option<usize>,
     /// Served zones answered without the AA flag.
     lame: Vec<String>,
+    /// Makes the server panic while it decides how to answer, for the tests of what it does
+    /// then.
+    #[cfg(test)]
+    panics: bool,
 }
 
 /// The handle of one running server.
@@ -460,6 +468,19 @@ struct State {
 /// also one in the middle of a query or held by [`Action::Stall`], and an answer that is still
 /// waiting out a delay is not sent. Nothing of the server keeps running until a client closes its
 /// side.
+///
+/// # A panic in the mock
+///
+/// A panic of the server's own code while it decides how to answer a query is caught, in the
+/// task of that query, and the query is answered `SERVFAIL` (RCODE 2) with its ID and, when the
+/// request can be read, its question and RD flag; no OPT record is added. Over TCP the
+/// connection stays open. The panic message is printed by the panic hook as usual, and the
+/// server goes on. A client under test therefore gets an answer, where the task that ended
+/// without one would look like [`Action::Drop`]: nothing over UDP, a closed connection over
+/// TCP. The answer itself is the one [`Action::Rcode`] gives for `SERVFAIL`, and [`DnsMock::log`]
+/// holds queries, not answers, so the panic shows in the output of the test and nowhere in the
+/// mock. Not covered: the code that waits out a delay and sends the answer, which runs outside
+/// the catch, and a build with `panic = "abort"`, where nothing is caught.
 #[derive(Debug)]
 pub struct DnsMock {
     addr: SocketAddr,
@@ -524,6 +545,8 @@ impl DnsMock {
             silent: false,
             udp_limit: None,
             lame: Vec::new(),
+            #[cfg(test)]
+            panics: false,
         }));
         let udp = Arc::new(udp);
         let udp_task = tokio::spawn(serve_udp(udp, state.clone()));
@@ -1050,6 +1073,11 @@ fn plan(state: &Arc<Mutex<State>>, octets: &[u8], proto: Proto, source: SocketAd
     }
     let delay = state.delay;
     let action = state.take_fault(&request, proto);
+    #[cfg(test)]
+    assert!(
+        !state.panics,
+        "the mock DNS server panics, as the test asked"
+    );
     let recursive = state.role == Role::Recursive;
     let mut resolution = if request.has_question && request.class == CLASS_IN {
         let mut resolution = state.resolve(&request.name, request.rtype);
@@ -1200,6 +1228,48 @@ fn plan(state: &Arc<Mutex<State>>, octets: &[u8], proto: Proto, source: SocketAd
             }
             spoofed(delay, proto, altered, real, then_answer, false)
         }
+    }
+}
+
+/// [`plan`], with a panic of the server's own code caught: the query is then answered
+/// `SERVFAIL` ([`servfail`]). Left alone, the panic would end the task of the query without an
+/// answer, which is what [`Action::Drop`] produces on purpose, and a broken mock could pass for
+/// an injected fault.
+fn plan_caught(state: &Arc<Mutex<State>>, octets: &[u8], proto: Proto, source: SocketAddr) -> Plan {
+    // The state is locked through its poison everywhere, so what the panic leaves behind does
+    // not stop the server.
+    catch_unwind(AssertUnwindSafe(|| plan(state, octets, proto, source)))
+        .unwrap_or_else(|_| servfail(octets))
+}
+
+/// The answer to a request during which the server's own code panicked: `SERVFAIL` with the
+/// request's ID and RD flag and its question, or the header alone when the request cannot be
+/// read (reading it again may be what panics).
+fn servfail(octets: &[u8]) -> Plan {
+    let request = catch_unwind(|| parse_request(octets)).ok().flatten();
+    let out = match request {
+        Some(request) if request.has_question => {
+            let rd = request.recursion_desired;
+            let mut out = header(request.id, SERVFAIL, false, false, rd, false, [1, 0, 0, 0]);
+            out.extend_from_slice(&request.raw_name);
+            out.extend_from_slice(&request.rtype.to_be_bytes());
+            out.extend_from_slice(&request.class.to_be_bytes());
+            out
+        }
+        _ => {
+            let id = match octets {
+                [a, b, ..] => u16::from_be_bytes([*a, *b]),
+                _ => 0,
+            };
+            header(id, SERVFAIL, false, false, false, false, [0, 0, 0, 0])
+        }
+    };
+    Plan {
+        send: vec![Outgoing {
+            octets: out,
+            other_source: false,
+        }],
+        ..Plan::default()
     }
 }
 
@@ -1476,7 +1546,7 @@ async fn serve_udp(socket: Arc<UdpSocket>, state: Arc<Mutex<State>>) {
         let state = state.clone();
         reap(&mut answering);
         answering.spawn(async move {
-            let plan = plan(&state, &octets, Proto::Udp, source);
+            let plan = plan_caught(&state, &octets, Proto::Udp, source);
             if let Some(delay) = plan.delay {
                 tokio::time::sleep(delay).await;
             }
@@ -1518,7 +1588,7 @@ async fn serve_connection(mut stream: TcpStream, source: SocketAddr, state: Arc<
         if stream.read_exact(&mut octets).await.is_err() {
             return;
         }
-        let plan = plan(&state, &octets, Proto::Tcp, source);
+        let plan = plan_caught(&state, &octets, Proto::Tcp, source);
         if let Some(delay) = plan.delay {
             tokio::time::sleep(delay).await;
         }
@@ -1575,6 +1645,11 @@ mod tests {
 
     async fn tcp(server: SocketAddr, octets: &[u8]) -> Message {
         let mut stream = TcpStream::connect(server).await.unwrap();
+        on_stream(&mut stream, octets).await
+    }
+
+    /// One query and its answer on an open TCP connection.
+    async fn on_stream(stream: &mut TcpStream, octets: &[u8]) -> Message {
         let mut framed = u16::try_from(octets.len()).unwrap().to_be_bytes().to_vec();
         framed.extend_from_slice(octets);
         stream.write_all(&framed).await.unwrap();
@@ -1718,6 +1793,92 @@ mod tests {
         let after =
             tokio::time::timeout(Duration::from_millis(300), socket.recv(&mut buffer)).await;
         assert!(!matches!(after, Ok(Ok(_))), "an answer after the drop");
+    }
+
+    /// A panic of the server's own code is answered `SERVFAIL` for the query at hand, over UDP
+    /// and on a TCP connection that stays usable, and the server goes on. Without that the
+    /// client saw no answer, as after [`Action::Drop`].
+    #[tokio::test]
+    async fn a_panic_is_answered_servfail() {
+        let mock = DnsMock::start(Role::Authoritative).await;
+        mock.serve_zone("example.test");
+        mock.add("www.example.test", TYPE_A, 60, Data::a([192, 0, 2, 1]));
+        let (octets, id) = query("www.example.test.", RecordType::A, true);
+        let asked = Message::from_vec(&octets).unwrap();
+        let mut stream = TcpStream::connect(mock.addr()).await.unwrap();
+
+        mock.state().panics = true;
+        let over_udp = udp(mock.addr(), &octets).await;
+        let over_tcp = on_stream(&mut stream, &octets).await;
+        for answer in [over_udp, over_tcp] {
+            assert_eq!(answer.metadata.response_code, ResponseCode::ServFail);
+            assert_eq!(answer.metadata.id, id);
+            assert_eq!(
+                answer.metadata.recursion_desired,
+                asked.metadata.recursion_desired
+            );
+            assert!(!answer.metadata.authoritative);
+            assert_eq!(answer.queries.len(), 1);
+            assert_eq!(answer.queries[0].name.to_ascii(), "www.example.test.");
+            assert_eq!(answer.queries[0].query_type, RecordType::A);
+            assert!(answer.answers.is_empty());
+        }
+        // Both queries are in the log: they were received.
+        assert_eq!(mock.count("www.example.test", TYPE_A), 2);
+
+        // The server and the connection are as they were.
+        mock.state().panics = false;
+        let over_udp = udp(mock.addr(), &octets).await;
+        let over_tcp = on_stream(&mut stream, &octets).await;
+        for answer in [over_udp, over_tcp] {
+            assert_eq!(answer.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(answer.answers.len(), 1);
+        }
+    }
+
+    /// An injected lost answer stays what it was next to a caught panic: nothing is sent over
+    /// UDP, and the TCP connection is closed.
+    #[tokio::test]
+    async fn a_dropped_answer_differs_from_a_panic() {
+        let mock = DnsMock::start(Role::Authoritative).await;
+        mock.serve_zone("example.test");
+        mock.add("www.example.test", TYPE_A, 60, Data::a([192, 0, 2, 1]));
+        let (octets, _) = query("www.example.test.", RecordType::A, true);
+        mock.push(Fault::new(Action::Drop).times(2));
+
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        socket.connect(mock.addr()).await.unwrap();
+        socket.send(&octets).await.unwrap();
+        let mut buffer = [0u8; 512];
+        let answer =
+            tokio::time::timeout(Duration::from_millis(300), socket.recv(&mut buffer)).await;
+        assert!(answer.is_err(), "an answer to a dropped query: {answer:?}");
+        let mut stream = TcpStream::connect(mock.addr()).await.unwrap();
+        let mut framed = u16::try_from(octets.len()).unwrap().to_be_bytes().to_vec();
+        framed.extend_from_slice(&octets);
+        stream.write_all(&framed).await.unwrap();
+        assert!(closed(&mut stream).await, "the connection stayed open");
+
+        // The panic that follows is answered.
+        mock.state().panics = true;
+        let answer = udp(mock.addr(), &octets).await;
+        assert_eq!(answer.metadata.response_code, ResponseCode::ServFail);
+    }
+
+    /// A request that cannot be read again after the panic is answered with the header alone,
+    /// under its ID.
+    #[test]
+    fn a_panic_over_an_unreadable_request_is_answered_with_the_header() {
+        for (octets, id) in [(&[0x12u8, 0x34, 0xff][..], 0x1234u16), (&[0x12][..], 0)] {
+            let plan = servfail(octets);
+            assert_eq!(plan.send.len(), 1);
+            assert!(plan.delay.is_none() && !plan.close && !plan.stall);
+            let message = Message::from_vec(&plan.send[0].octets).unwrap();
+            assert_eq!(message.metadata.id, id);
+            assert_eq!(message.metadata.message_type, MessageType::Response);
+            assert_eq!(message.metadata.response_code, ResponseCode::ServFail);
+            assert!(message.queries.is_empty());
+        }
     }
 
     #[tokio::test]

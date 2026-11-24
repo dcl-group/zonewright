@@ -17,6 +17,10 @@
 //! connection closed after it.
 //!
 //! Dropping the [`ProxyServer`] closes its open connections, tunnels included.
+//!
+//! A panic of the proxy's own code is not caught: the task of that connection ends, and the
+//! client sees the connection closed without an answer, as with [`Behavior::Close`]. The proxy
+//! runs no code a test supplies, and once it relays it has no answer of its own to give.
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};

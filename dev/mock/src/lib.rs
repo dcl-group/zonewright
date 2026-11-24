@@ -35,6 +35,26 @@
 //! with a fixed port, so that an application or an ACME server in another container can reach
 //! it. A bind to an address other than loopback is meant for an isolated test network.
 //!
+//! # A panic in a mock
+//!
+//! A panic of a mock's own code while it serves a request must not look like a fault a test
+//! injected. What each server does with one:
+//!
+//! - [`MockServer`], and with it every HTTP provider mock and the echo server: the request is
+//!   answered `500` with a body that says so, and the [`RequestLog`] entry gets the status.
+//! - [`rfc2136::Rfc2136Mock`]: the query or update is answered SERVFAIL, signed when the request
+//!   names a key the mock knows, and the list of requests shows that RCODE.
+//! - [`dns::DnsMock`]: the query is answered SERVFAIL. Its log holds queries, not answers, so
+//!   the panic shows in the answer and in the output of the test.
+//! - [`proxy::ProxyServer`] and [`socks::SocksServer`]: not caught. The task of the connection
+//!   ends and the client sees the connection closed, as with [`proxy::Behavior::Close`]. A proxy
+//!   has no answer of its own to give once it relays, and neither runs code a test supplies.
+//!
+//! The details and the limits are in the documentation of each server. The panic message is
+//! printed by the panic hook in every case.
+//!
+//! # Stopping
+//!
 //! Every server stops when its handle is dropped. [`dns::DnsMock`], [`rfc2136::Rfc2136Mock`],
 //! [`proxy::ProxyServer`] and [`socks::SocksServer`] then close their open connections at once,
 //! whatever state they are in, and answer nothing more; a [`MockServer`], and with it every HTTP

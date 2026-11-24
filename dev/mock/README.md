@@ -218,6 +218,11 @@ Every server stops when its handle is dropped. The DNS mock, the RFC 2136 mock a
 close their open connections at once, also a tunnel in use or a connection held by a fault; an HTTP
 mock closes a connection once its current request is done.
 
+A panic of a mock's own code while it serves a request does not look like an injected fault: an HTTP
+mock answers `500` with a body that says so and records the status, and the RFC 2136 mock and the
+DNS mock answer `SERVFAIL` for the query or update at hand. The two proxies do not catch a panic:
+the connection is closed.
+
 ## License
 
 Licensed under either of [MIT](./LICENSE-MIT) or [Apache-2.0](./LICENSE-APACHE) at your option.

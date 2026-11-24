@@ -21,14 +21,37 @@ query, all headers, body and the status answered; for RFC 2136, the list of mess
 to the stored records, and fault injection (answer the next N matching requests with a status, a
 `Retry-After`, a redirect, an oversized or truncated body, slow headers, a delay, or a dropped
 connection; insert a foreign change before the next write; recreate a zone under a new identifier).
-A panic of a mock's own code while it serves a request (a route handler, the hook or the predicate
-of a fault) is caught by the HTTP harness all provider mocks share and answered `500` with a body
-that says so, with the status in the request list: a closed connection would be indistinguishable
-from the injected fault, and a broken mock could make a test of a transient failure pass (decision
-94 of section 13.3). Mocks that issue tokens can revoke them and count how many they issued. The
-Route 53 mock verifies the SigV4 signature, the RFC 2136 mock verifies and produces TSIG, and the
-Yandex Cloud mock verifies the PS256 signature, each with code that shares nothing with the crate
-under test.
+A panic of a mock's own code while it serves a request is caught and answered, because a connection
+closed without an answer is what the injected fault produces, and a broken mock could make a test of
+a lost reply or of any transient failure pass (decision 94 of section 13.3). What is covered, server
+by server:
+
+- The HTTP harness under every provider mock except RFC 2136, and under the echo server, catches a
+  panic of a route handler and of the hook or the predicate of a fault, answers `500` with a body
+  that says so and records the status in the request list.
+- The RFC 2136 mock, which is a DNS server and does not use that harness, catches a panic of its
+  request handler and answers SERVFAIL (RCODE 2) with the request's ID, opcode and question. The
+  answer is signed with TSIG when the request names a key the mock knows, so that the client can
+  verify it and sees the RCODE rather than an answer it cannot trust; the request's own MAC is not
+  checked again, since that check may be what panicked. The list of messages shows the request with
+  that RCODE. A request that cannot be read again after the panic, or whose answer cannot be built,
+  gets no answer: the connection is closed.
+- The DNS server of the inspector tests catches a panic of the code that decides the answer to a
+  query and answers SERVFAIL with the query's ID and, when the query can be read, its question. Its
+  log holds queries and no answers, so the panic shows in the answer and in the test output only.
+- The forward proxy and the SOCKS5 proxy catch nothing: a panic ends the task of the connection,
+  which closes it. Neither runs code a test supplies, and once a proxy relays it has no message of
+  its own to answer with.
+
+In the two DNS servers the catch is around the handling of a request; the lines that write an answer
+to the socket run outside it. SERVFAIL is also what a test can inject on purpose (`Fault::rcode`,
+`Action::Rcode`): unlike the `500` of the HTTP harness, whose body names the cause, the answer alone
+does not tell the two apart, and the panic message in the test output does. Nothing is caught in a
+build with `panic = "abort"`.
+
+Mocks that issue tokens can revoke them and count how many they issued. The Route 53 mock verifies
+the SigV4 signature, the RFC 2136 mock verifies and produces TSIG, and the Yandex Cloud mock
+verifies the PS256 signature, each with code that shares nothing with the crate under test.
 
 Every provider mock also reports each change of the records it would publish as one type: the
 complete rrset of a name and type after the change, in zone-file text, whatever the shape of the

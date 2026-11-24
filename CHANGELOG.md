@@ -16,7 +16,8 @@ acme-dns `WARN` event. Each is described under "Changed" with what to change in 
 subscriber of the operation event meets a new `outcome`, `canceled` ("Added"). For
 `zonewright-mock`: a dependency written with `default-features = false` has to name the features it
 needs ("Added"), a dropped DNS, RFC 2136 or proxy mock closes its open connections ("Changed"), and
-a panic in a mock is answered `500` instead of closing the connection ("Fixed").
+a panic in an HTTP mock is answered `500`, and one in the RFC 2136 or the DNS mock `SERVFAIL`,
+instead of closing the connection ("Fixed").
 
 ### Added
 
@@ -450,6 +451,18 @@ a panic in a mock is answered `500` instead of closing the connection ("Fixed").
   open and the server goes on; the panic message is printed as before. A test that relied on a
   panicking hook or handler to drop the connection uses `Fault::drop_connection` instead, which is
   unchanged: nothing is sent, and the logged status stays empty.
+- `zonewright-mock`: a panic of the mock's own code while `rfc2136::Rfc2136Mock` handles a request,
+  or while `dns::DnsMock` decides how to answer a query, is answered `SERVFAIL` (RCODE 2) for that
+  request. Before, the panic ended the task: the connection was closed without an answer, and a
+  datagram got none, which is what `rfc2136::Fault::close` and `drop_reply` and `dns::Action::Drop`
+  produce on purpose. The RFC 2136 mock answers with the request's ID, opcode and question, signs
+  the answer when the request names a key it knows, and shows the request with the RCODE `SERVFAIL`
+  in `Control::calls`; a request that cannot be read again after the panic gets no answer. The DNS
+  mock answers with the query's ID and, when the query can be read, its question; its log holds
+  queries only. In both the connection stays open, the server goes on and the panic message is
+  printed as before. Neither mock runs code a test supplies, so only a defect of the mock itself
+  panics there. `proxy::ProxyServer` and `socks::SocksServer` do not catch a panic: the connection
+  is closed, as before.
 - `zonewright-mock`: `dns::DnsMock`, `proxy::ProxyServer`, `socks::SocksServer` and the TCP side of
   the RFC 2136 mock wait 10 ms after a failed accept, and `dns::DnsMock` after a failed UDP receive,
   before they try again, as the HTTP mocks do. Before, an error that stayed, such as a full

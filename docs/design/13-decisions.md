@@ -473,19 +473,30 @@ Added later:
     such an answer wherever it stands in the list, which would make the result depend on whether the
     answer arrives before the quorum is complete. Which answers count as ones that cannot be read is
     decision 100.
-94. **A panic in a mock is answered `500`, not with a closed connection.** Decided by the maintainer
-    on 2026-11-24. Section 12.1. A panic in a route handler of a provider mock, or in the hook or
-    the predicate of a fault, ended the task of the connection: the client saw the connection closed
-    without an answer and the request log kept no status, which is what the fault that drops a
-    connection produces on purpose. A test of how a client handles a lost connection, or any
-    transient failure, could therefore pass because the mock was broken. The harness in front of
-    every route catches the panic, answers `500` with a fixed body that names the cause and records
-    the status; the injected fault is unchanged. The panic is caught where the future of the request
-    is polled, in the task of the connection, so a canceled request still cancels its handler.
-    Rejected: `tower-http`'s `CatchPanicLayer`, a new dependency for some twenty lines; running each
-    handler as a task of its own and reading the panic from its join error, which lets a handler
-    outlive a request the server has dropped; closing the connection and only marking the log entry,
-    which leaves the client's error as it was.
+94. **A panic in a mock is answered `500`, or SERVFAIL by the two DNS servers, not with a closed
+    connection.** Decided by the maintainer on 2026-11-24. Section 12.1. A panic in a route handler
+    of a provider mock, or in the hook or the predicate of a fault, ended the task of the
+    connection: the client saw the connection closed without an answer and the request log kept no
+    status, which is what the fault that drops a connection produces on purpose. A test of how a
+    client handles a lost connection, or any transient failure, could therefore pass because the
+    mock was broken. The harness in front of every route catches the panic, answers `500` with a
+    fixed body that names the cause and records the status; the injected fault is unchanged. The
+    panic is caught where the future of the request is polled, in the task of the connection, so a
+    canceled request still cancels its handler. The first implementation covered that harness only.
+    The RFC 2136 mock and the DNS server of the inspector tests are servers of their own, and a
+    panic in them still ended the task without an answer, which is what their faults for a lost
+    reply produce. Both now catch a panic of the code that handles a request and answer SERVFAIL for
+    the query or update at hand: the RFC 2136 mock signed with the request's key when it knows it,
+    with the RCODE in its list of messages; the DNS server with the query's ID and question. No
+    answer is given where none can be built: a request that cannot be read again. The two proxies
+    are left as they are, stated in section 12.1: they run no code a test supplies and have no
+    message of their own to answer with once they relay. SERVFAIL names no cause the way the body of
+    the `500` does and is also an answer a test can inject, so the panic message in the test output
+    is what tells them apart; an answer in place of silence is what the decision asks for. Rejected:
+    `tower-http`'s `CatchPanicLayer`, a new dependency for some twenty lines; running each handler
+    as a task of its own and reading the panic from its join error, which lets a handler outlive a
+    request the server has dropped; closing the connection and only marking the log entry, which
+    leaves the client's error as it was.
 95. **Dropping a DNS, RFC 2136, proxy or SOCKS mock closes its open connections.** Decided by the
     maintainer on 2026-11-24. Section 12.1. These four servers closed only their listening sockets
     when dropped; a connection already accepted, and a UDP answer in progress, ran as a detached

@@ -8,6 +8,10 @@
 //! only the given pair. Dropping the [`SocksServer`] closes its open connections, relayed ones
 //! included.
 //!
+//! A panic of the proxy's own code is not caught: the task of that connection ends, and the
+//! client sees the connection closed. The proxy runs no code a test supplies, and once it
+//! relays it has no answer of its own to give.
+//!
 //! It connects only to loopback addresses. Choices of its own, which the RFCs leave open or which
 //! a real proxy would make differently:
 //!
