@@ -1,12 +1,30 @@
 //! Bounded polling of provider-side operations (design section 3.7).
 
+use std::cell::Cell;
 use std::future::Future;
 use std::time::Duration;
 
 use crate::error::Error;
 use crate::redact::Detail;
+use crate::scoped;
 
 use super::retry::MAX_INLINE_WAIT;
+
+thread_local! {
+    /// The wait that a 503 answer stated to the look being made, when the transport returned
+    /// that answer as an error instead of waiting it out ([`unavailable_for`]).
+    static UNAVAILABLE: Cell<Option<Option<Duration>>> = const { Cell::new(None) };
+}
+
+/// Reports to the look at a provider-side operation that is being made that the provider
+/// answered a request of it with 503 and stated `wait` in `Retry-After`, and that the transport
+/// returns that answer as `Error::Transient`: the request is not repeated, or the wait is longer
+/// than the transport sleeps. `Transient` carries no wait, so this is how the wait reaches the
+/// poller, which treats it as it treats the wait of a rate-limit answer. Outside a look nothing
+/// happens.
+pub(super) fn unavailable_for(wait: Duration) {
+    scoped::update(&UNAVAILABLE, |_| Some(wait));
+}
 
 /// Floor of every polling interval: a configured value below it would turn the wait into a hot
 /// loop against the provider's API.
@@ -38,17 +56,20 @@ pub(crate) enum PollStep<T> {
 /// - A look that fails (its future returns `Err`) with `Error::RateLimited` or
 ///   `Error::Transient` does not end the polling while looks remain: the provider throttling
 ///   the status request, or one status request lost on the network, says nothing about the
-///   write. The next look is made after the interval, or after the wait a rate-limit answer
-///   states when that is longer. A stated wait over [`MAX_INLINE_WAIT`] ends the polling: the
-///   poller does not sleep longer than the transport would.
+///   write. The next look is made after the interval, or after the wait the answer states when
+///   that is longer: the wait of a rate-limit answer, which the error carries, or the
+///   `Retry-After` of a 503 answer, which the transport reports to the look
+///   ([`unavailable_for`]). A stated wait over [`MAX_INLINE_WAIT`] ends the polling, whichever
+///   of the two answers states it: the poller does not sleep longer than the transport would,
+///   and it does not look again sooner than the provider asked.
 /// - A look that fails in any other way, or the failure of the last look, is
 ///   `Error::Transient`, for the same reason as an operation still running, whatever the kind
 ///   of the failure; its detail is kept.
 ///
 /// A failed look counts as a look, so the total time stays bounded: at most `max_polls − 1`
-/// waits, each the interval or, after a rate-limited look, at most the longer of the interval
-/// and [`MAX_INLINE_WAIT`], plus the looks themselves, each of which is bounded by the
-/// transport's timeouts.
+/// waits, each the interval or, after a look whose answer stated a wait, at most the longer of
+/// the interval and [`MAX_INLINE_WAIT`], plus the looks themselves, each of which is bounded by
+/// the transport's timeouts.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Poller {
     interval: Duration,
@@ -84,11 +105,12 @@ impl Poller {
                 tokio::time::sleep(wait).await;
             }
             wait = self.interval;
-            match look().await {
+            let (step, unavailable) = scoped::run(&UNAVAILABLE, None, look()).await;
+            match step {
                 Ok(PollStep::Done(value)) => return Ok(value),
                 Ok(PollStep::Failed(e)) => return Err(e),
                 Ok(PollStep::Pending) => {}
-                Err(e) => match self.wait_after(&e) {
+                Err(e) => match self.wait_after(&e, unavailable) {
                     Some(next) if poll < self.max_polls => wait = next,
                     _ => return Err(as_transient(e)),
                 },
@@ -104,17 +126,17 @@ impl Poller {
 
     /// The wait before the next look when a look failed with `e`, or `None` when the failure
     /// ends the polling: only a rate-limit answer and a transient failure are worth another
-    /// look, and a rate-limit answer that asks for more than [`MAX_INLINE_WAIT`] is not
-    /// waited out.
-    fn wait_after(&self, e: &Error) -> Option<Duration> {
-        match e {
-            Error::RateLimited { retry_after, .. } => {
-                let stated = retry_after.unwrap_or_default();
-                (stated <= MAX_INLINE_WAIT).then(|| self.interval.max(stated))
-            }
-            Error::Transient { .. } => Some(self.interval),
-            _ => None,
+    /// look, and an answer that asks for more than [`MAX_INLINE_WAIT`] is not waited out.
+    /// `unavailable` is the wait a 503 answer stated to the look ([`unavailable_for`]); it
+    /// counts for a transient failure, which is what the transport makes of such an answer.
+    fn wait_after(&self, e: &Error, unavailable: Option<Duration>) -> Option<Duration> {
+        let stated = match e {
+            Error::RateLimited { retry_after, .. } => *retry_after,
+            Error::Transient { .. } => unavailable,
+            _ => return None,
         }
+        .unwrap_or_default();
+        (stated <= MAX_INLINE_WAIT).then(|| self.interval.max(stated))
     }
 }
 
@@ -234,21 +256,50 @@ mod tests {
         max_polls: u32,
         script: Vec<Result<PollStep<u32>, Error>>,
     ) -> (Result<u32, Error>, Vec<Duration>) {
+        let script = script.into_iter().map(|step| (step, None)).collect();
+        scripted_with_503(interval, max_polls, script).await
+    }
+
+    /// What one look of a script answers, and the wait the transport reports to the look
+    /// before that, as it does for a 503 answer with a `Retry-After`.
+    type Scripted = (Result<PollStep<u32>, Error>, Option<Duration>);
+
+    /// [`scripted`], where a look can also be answered 503 with a `Retry-After`.
+    async fn scripted_with_503(
+        interval: Duration,
+        max_polls: u32,
+        script: Vec<Scripted>,
+    ) -> (Result<u32, Error>, Vec<Duration>) {
         let start = Instant::now();
         let script = std::sync::Mutex::new(script.into_iter());
         let times = std::sync::Mutex::new(Vec::new());
         let result = Poller::new(interval, max_polls)
             .run(|| {
                 times.lock().unwrap().push(start.elapsed());
-                let step = script
+                let (step, unavailable) = script
                     .lock()
                     .unwrap()
                     .next()
                     .expect("more looks than the script has");
-                async move { step }
+                async move {
+                    // As the transport does it: while the request of the look is under way.
+                    tokio::task::yield_now().await;
+                    if let Some(wait) = unavailable {
+                        unavailable_for(wait);
+                    }
+                    step
+                }
             })
             .await;
         (result, times.into_inner().unwrap())
+    }
+
+    /// What the transport makes of a 503 answer it does not repeat.
+    fn unavailable() -> Result<PollStep<u32>, Error> {
+        Err(Error::Transient {
+            detail: Detail::constant("status 503"),
+            maybe_applied: false,
+        })
     }
 
     const SECOND: Duration = Duration::from_secs(1);
@@ -316,7 +367,87 @@ mod tests {
         .await;
         let e = result.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Transient);
+        assert!(e.maybe_applied(), "{e:?}");
         // Ended at the look that failed, without the wait.
+        assert_eq!(times, [Duration::ZERO, SECOND]);
+    }
+
+    /// A 503 answer with a `Retry-After` is one rule with a rate-limit answer: a stated wait up
+    /// to the inline limit is waited when it is longer than the interval, and a longer one
+    /// ends the polling instead of being undercut by a look after the interval.
+    #[tokio::test(start_paused = true)]
+    async fn a_503_that_states_a_wait_is_treated_like_a_rate_limit_answer() {
+        let (result, times) = scripted_with_503(
+            SECOND * 2,
+            60,
+            vec![
+                // Longer than the interval: the stated wait.
+                (unavailable(), Some(SECOND * 5)),
+                // Shorter than the interval: the interval.
+                (unavailable(), Some(SECOND)),
+                // The longest wait the poller sleeps through.
+                (unavailable(), Some(MAX_INLINE_WAIT)),
+                // No wait stated, and a look lost on the network: the interval. What one look
+                // was told does not carry over to the next.
+                (unavailable(), None),
+                (Err(Error::transient("no answer")), None),
+                (Ok(PollStep::Done(1)), None),
+            ],
+        )
+        .await;
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(
+            times,
+            [
+                Duration::ZERO,
+                SECOND * 5,
+                SECOND * 7,
+                SECOND * 37,
+                SECOND * 39,
+                SECOND * 41
+            ]
+        );
+
+        // More than the inline limit: the polling ends at that look, as it does for a
+        // rate-limit answer, and the error says that the accepted write may have been applied.
+        let (result, times) = scripted_with_503(
+            SECOND,
+            60,
+            vec![
+                (Ok(PollStep::Pending), None),
+                (unavailable(), Some(MAX_INLINE_WAIT + SECOND)),
+            ],
+        )
+        .await;
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Transient);
+        assert!(e.maybe_applied(), "{e:?}");
+        assert!(e.to_string().contains("status 503"), "{e}");
+        assert_eq!(times, [Duration::ZERO, SECOND]);
+
+        // A wait that was stated to a look which did not fail, or which failed in a way the
+        // poller does not follow with another look, changes nothing.
+        let (result, times) = scripted_with_503(
+            SECOND,
+            60,
+            vec![
+                (Ok(PollStep::Pending), Some(MAX_INLINE_WAIT * 4)),
+                (Ok(PollStep::Done(2)), Some(MAX_INLINE_WAIT * 4)),
+            ],
+        )
+        .await;
+        assert_eq!(result.unwrap(), 2);
+        assert_eq!(times, [Duration::ZERO, SECOND]);
+
+        // Outside a look the report goes nowhere.
+        unavailable_for(MAX_INLINE_WAIT * 4);
+        let (result, times) = scripted_with_503(
+            SECOND,
+            60,
+            vec![(unavailable(), None), (Ok(PollStep::Done(3)), None)],
+        )
+        .await;
+        assert_eq!(result.unwrap(), 3);
         assert_eq!(times, [Duration::ZERO, SECOND]);
     }
 

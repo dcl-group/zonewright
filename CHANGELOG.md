@@ -244,14 +244,16 @@ of closing the connection ("Fixed").
 - Hetzner, Route 53, Google Cloud DNS, Yandex Cloud and Cloud.ru, whose writes complete through an
   operation the client polls: a poll that fails with a rate-limit answer, or with no answer or a 5xx
   answer after the transport's attempts, no longer ends the operation while polls remain. The client
-  waits for the polling interval, or for the time a rate-limit answer states when that is longer and
-  at most 30 seconds, and polls again; before, the operation ended with `Error::Transient` although
-  the provider had accepted the write, which under throttling of the status request (Route 53's
-  `GetChange`) made an application repeat writes that had succeeded. The failed poll counts toward
-  the maximum number of polls, so one operation makes no more status requests than before; a poll
-  refused in any other way, a rate-limit answer that asks for more than 30 seconds, and the failure
-  of the last poll are `Error::Transient` as before. One wait can now be up to 30 seconds where the
-  interval is shorter.
+  waits for the polling interval, or for the time the answer states when that is longer and at most
+  30 seconds (a rate-limit answer, or a `503` with `Retry-After`), and polls again; before, the
+  operation ended with `Error::Transient` although the provider had accepted the write, which under
+  throttling of the status request (Route 53's `GetChange`) made an application repeat writes that
+  had succeeded. The failed poll counts toward the maximum number of polls, so one operation makes
+  no more status requests than before; a poll refused in any other way, a rate-limit answer or a
+  `503` that asks for more than 30 seconds, and the failure of the last poll are `Error::Transient`
+  as before. The two answers that state a wait follow one rule: the client neither polls again
+  sooner than the provider asked nor waits longer than 30 seconds for one poll. One wait can now be
+  up to 30 seconds where the interval is shorter.
 - `rfc2136`: when the name in `server` resolves to several addresses, each connection attempt gets a
   share of `ContextOptions::connect_timeout`: the time left divided by the addresses not yet tried,
   so the last one gets all that remains. Before, the attempts had one bound together, and a first

@@ -353,9 +353,21 @@ Every network call has a timeout, retries are bounded (section 5.3), and polling
   end the operation while polls remain: such a failure says nothing about the write, and ending
   there turned an accepted write into an error whenever the status request was throttled (decided by
   the maintainer on 2026-11-24). The failed poll counts toward the maximum, and the next one is made
-  after the interval, or after the wait the rate-limit answer states when that is longer. A stated
-  wait over 30 s, the longest the transport sleeps through itself (section 5.3), ends the polling
-  instead.
+  after the interval, or after the wait the answer states when that is longer. A stated wait over 30
+  s, the longest the transport sleeps through itself (section 5.3), ends the polling instead.
+- The two answers that state a wait follow one rule: a rate-limit answer, whose wait
+  `Error::RateLimited` carries, and a 503 with `Retry-After`. The transport does not repeat a 503
+  that asks for more than 30 s and returns `Error::Transient`, which carries no wait; a poller that
+  saw only the kind asked again after its interval, for up to 60 or 120 polls, which is what the
+  transport had just declined to do once, while the same wait on a 429 ended the polling. The
+  transport therefore reports the stated wait of a 503 it returns as an error to the poll that is
+  under way, through a value the poll's future carries (the private module `scoped`, as for the
+  listing of section 5.4), and the poller treats it as it treats the wait of a rate-limit answer:
+  the longer of it and the interval up to 30 s, the end of the polling above that. This holds also
+  where the transport does not repeat the status request at all, and for the last 503 of a request
+  it did repeat. A 503 without `Retry-After` states nothing and is followed by a poll after the
+  interval. The public error is unchanged: an ended polling is `Error::Transient` with
+  `maybe_applied` set, as for every poll that fails.
 - An operation still running after the last poll, a poll that fails in any other way, the failure of
   the last poll, or an accepted write whose answer cannot be read (no operation, change or action in
   the expected form, or a status the client does not know) is `Error::Transient`: the write was

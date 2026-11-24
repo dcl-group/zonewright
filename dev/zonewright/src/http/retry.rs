@@ -833,25 +833,34 @@ pub(crate) fn backoff(attempt: u32) -> Duration {
 /// Only `Retry-After` is read, and only on a 503, the status RFC 9110 section 10.2.3 gives it
 /// this meaning for; the rate-limit headers say nothing about an unavailable service. A wait
 /// shorter than the back-off, zero and a date in the past included, still backs off.
+///
+/// When the request is not repeated, the wait a 503 answer stated is reported to the look at a
+/// provider-side operation that is being made, if one is (`poll::unavailable_for`): the error
+/// is `Error::Transient`, which carries no wait, and the poller must not look again sooner than
+/// the provider asked.
 fn server_error_wait(
     status: u16,
     headers: &HeaderMap,
     retry_left: bool,
     attempt: u32,
 ) -> Option<Duration> {
-    if !retry_left {
-        return None;
-    }
     let stated = if status == 503 {
         retry_after(headers, jiff::Timestamp::now())
     } else {
         None
     };
-    match stated {
+    let repeat_after = match stated {
+        _ if !retry_left => None,
         Some(wait) if wait > MAX_INLINE_WAIT => None,
         Some(wait) => Some(wait.max(backoff(attempt))),
         None => Some(backoff(attempt)),
+    };
+    if repeat_after.is_none()
+        && let Some(wait) = stated
+    {
+        super::poll::unavailable_for(wait);
     }
+    repeat_after
 }
 
 /// Values of `RateLimit-Reset` above this are Unix times (Hetzner), below it delta-seconds

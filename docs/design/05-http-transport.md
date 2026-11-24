@@ -238,9 +238,11 @@ a whole rrset, which can hold values another writer added after the read: it is 
   back-off, whichever is longer, when it is at most 30 s; when it is longer the request is not
   repeated at all and the result is `Error::Transient` at once, since a repeat after a second would
   be what the provider asked not to do (decided by the maintainer on 2026-11-24; before, the header
-  was ignored on a 5xx answer). `Transient` carries no wait, so the stated one is not reported. Only
-  `Retry-After` is read, and only on a 503: the rate-limit headers below say nothing about an
-  unavailable service, and no source gives the header a meaning on another 5xx status.
+  was ignored on a 5xx answer). `Transient` carries no wait, so the stated one is not reported to
+  the caller; a poll of a provider-side operation is told of it and does not ask again sooner
+  (section 3.7). Only `Retry-After` is read, and only on a 503: the rate-limit headers below say
+  nothing about an unavailable service, and no source gives the header a meaning on another 5xx
+  status.
 - A non-idempotent request is sent once. Whatever goes wrong becomes the operation's error;
   repeating the operation is safe because it starts with a read (section 3.2).
 - 429 and other rate-limit answers: a client declares the answers it treats as rate limits besides

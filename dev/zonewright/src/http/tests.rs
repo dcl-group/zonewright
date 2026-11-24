@@ -1651,6 +1651,66 @@ async fn a_request_that_may_have_reached_the_server_is_never_unsent() {
     );
 }
 
+// --- a look at a provider-side operation that is told to wait (design section 3.7) ---
+
+/// The transport does not repeat a status request that is answered 503 with a `Retry-After`
+/// over the inline limit, and it returns the answer as `Transient`, which carries no wait. The
+/// poller is told of the wait all the same and ends the polling there, as it does for a
+/// rate-limit answer that states the same wait, instead of asking again after its interval for
+/// as many looks as it has.
+#[tokio::test]
+async fn a_look_answered_503_with_a_long_wait_ends_the_polling() {
+    use super::poll::{PollStep, Poller};
+
+    let http = default_http();
+    let poller = Poller::new(Duration::from_millis(250), 20);
+    type Look = fn(&MockServer) -> Request;
+    let looks: [Look; 2] = [
+        // A status request the transport would repeat.
+        |server| get(server, "/operation"),
+        // One it sends once: the wait is reported for it as well.
+        |server| post(server, "/operation").reads(),
+    ];
+    for look in looks {
+        for told_to_wait in [
+            Fault::any()
+                .always()
+                .status(503)
+                .header("retry-after", "120"),
+            Fault::any().always().rate_limited("120"),
+        ] {
+            let server = ok_server().await;
+            server.faults().push(told_to_wait);
+            let e = poller
+                .run(|| async {
+                    http.send(&look(&server)).await?;
+                    Ok(PollStep::<()>::Pending)
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+            // The write the operation belongs to was accepted before the first look.
+            assert!(e.maybe_applied(), "{e:?}");
+            // One request, not one for each of the twenty looks.
+            assert_eq!(server.log().len(), 1, "{e:?}");
+        }
+    }
+
+    // A 503 without a stated wait says nothing about when to ask again: the next look is made
+    // after the interval, for as many looks as the poller has.
+    let server = ok_server().await;
+    server.faults().push(Fault::any().always().status(503));
+    let e = Poller::new(Duration::from_millis(250), 3)
+        .run(|| async {
+            http.send(&post(&server, "/operation").reads()).await?;
+            Ok(PollStep::<()>::Pending)
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert_eq!(server.log().len(), 3);
+}
+
 // --- whether a write may have been applied (`Error::maybe_applied`) ---
 
 /// Sends `request` as a call would: the result, and whether the transport reported to the call
