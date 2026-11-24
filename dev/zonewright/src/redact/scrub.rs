@@ -623,6 +623,9 @@ fn percent_decode_keep_plus(s: &str) -> Option<String> {
 
 /// XML entity decoding: `&amp; &lt; &gt; &quot; &apos;`, `&#NNN;` and `&#xHHH;` (either case).
 /// Anything else stays as it is. `None` when nothing changes.
+///
+/// Like the other [`DECODERS`], it reads a bounded part of the text for each character it
+/// writes, so its work grows with the length of the text and no faster.
 fn entity_decode(s: &str) -> Option<String> {
     if !s.contains('&') {
         return None;
@@ -632,9 +635,16 @@ fn entity_decode(s: &str) -> Option<String> {
     while let Some(pos) = rest.find('&') {
         out.push_str(rest.get(..pos).unwrap_or(""));
         let tail = rest.get(pos..).unwrap_or("");
-        let entity = tail
-            .get(1..)
-            .and_then(|t| t.find(';').filter(|&end| end <= 10).map(|end| (t, end)));
+        // Only the bytes that can hold the end of a reference are read: a reference is at most
+        // `ESCAPE_MAX_BYTES` long with its `&`, so its `;` is among the 11 bytes behind the
+        // `&`. A search for the next `;` wherever it stands reads the rest of the text for
+        // every `&` in it, and a text of `&` alone then costs the square of its length.
+        let entity = tail.get(1..).and_then(|t| {
+            t.bytes()
+                .take(ESCAPE_MAX_BYTES - 1)
+                .position(|b| b == b';')
+                .map(|end| (t, end))
+        });
         let decoded = entity.and_then(|(t, end)| {
             let name = t.get(..end)?;
             let c = match name {
@@ -2097,6 +2107,47 @@ mod tests {
             Some("\u{1F600}")
         );
         assert_eq!(percent_decode_keep_plus("%61").as_deref(), Some("a"));
+    }
+
+    /// The work of a decoder grows with the length of the text and no faster: a step reads the
+    /// few bytes that decide it, wherever the escape it begins would end. Each text here begins
+    /// an escape at every place and ends none, four megabytes of it. A decoder that looked for
+    /// the end of an escape as far as the text goes would read half of the text for each of its
+    /// bytes, some 10^13 bytes, which takes a quarter of an hour or more; reading a few bytes for
+    /// each takes under a second. The limit is far from both, so that it says which of the two
+    /// it was on any machine and under any load.
+    #[test]
+    fn a_decoder_reads_a_bounded_part_of_the_text_for_each_escape() {
+        const LEN: usize = 4 * 1024 * 1024;
+        type Decoder = fn(&str) -> Option<String>;
+        let cases: [(&str, Decoder); 5] = [
+            ("&", entity_decode),
+            ("&#x", entity_decode),
+            ("%4", percent_decode_keep_plus),
+            ("\\u", json_unescape),
+            ("\\ud83d\\u", json_unescape),
+        ];
+        let (done, wait_done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (unit, decode) in cases {
+                let text = unit.repeat(LEN / unit.len());
+                done.send((unit, decode(&text).map(|decoded| decoded.len())))
+                    .unwrap();
+            }
+        });
+        for (unit, _) in cases {
+            let decoded = wait_done
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap_or_else(|_| panic!("decoding a text of {unit:?} does not end"));
+            let expected = match unit {
+                // A high surrogate without its low one is replaced: three bytes for six, and
+                // the `\\u` behind it stays.
+                "\\ud83d\\u" => Some(LEN / 8 * 5),
+                // No other escape here is complete, so the text stays as it is.
+                _ => None,
+            };
+            assert_eq!(decoded, (unit, expected));
+        }
     }
 
     #[test]

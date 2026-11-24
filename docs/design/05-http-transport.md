@@ -447,9 +447,12 @@ holds. It is the only way to make a `Detail` from dynamic text.
   and the count is taken from the step that builds the `Detail`. The look-ahead is 1728 bytes per
   byte of the longest needle: the widest escape a decoder reads is 12 bytes for one byte (a
   character reference such as `&#x00000061;`), and three rounds undo three such escapes nested. The
-  prefix is at most 64 KiB, which bounds the work. A secret found anywhere in it withholds the
-  `Detail`, also when the `Detail` would not have shown it: telling the two cases apart would take
-  the position of every decoded byte in the text, and the cost of not doing so is only a message
+  prefix is at most 64 KiB, which bounds the work: a decoder reads no more than the 12 bytes that
+  can decide a step, also where the escape it began is never closed, so a layer costs time in
+  proportion to its length (a search for the `;` of a character reference as far as the text goes
+  made a text of `&` cost the square of it). A secret found anywhere in it withholds the `Detail`,
+  also when the `Detail` would not have shown it: telling the two cases apart would take the
+  position of every decoded byte in the text, and the cost of not doing so is only a message
   withheld.
 - An encoding that outruns the decoded prefix is found by its head (decided by the maintainer on
   2026-11-24; before, it was a stated limit). The 64 KiB end the look-ahead before its full length

@@ -333,6 +333,11 @@ of closing the connection ("Fixed").
   message is replaced by the "withheld" text. The limit that the documentation stated for this case
   is gone. A message is withheld by this rule without quoting a credential only when the first 64
   KiB of an answer end in 35 or more bytes with which a credential of the client begins.
+- Error details: making the `Detail` of an error from an answer that holds very many `&` characters
+  without a `;` behind them took time that grew with the square of the part that is checked, seconds
+  of processor time for an answer of 64 KiB made of `&`, spent inside the failing call. The check
+  for a credential quoted in character references looked for the end of a reference as far as the
+  text goes; it now reads the 11 bytes behind the `&` in which a reference ends. No result changes.
 - `rfc2136`: `list_rrsets` of a zone with very many records that have a domain name inside (NS,
   CNAME, SOA, MX, SRV and the like) could take several times the bound on the records one attempt
   holds (four times `max_transfer_mib`, 256 MiB by default) in memory before it reached that bound:
