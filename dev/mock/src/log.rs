@@ -28,7 +28,9 @@ pub struct LoggedRequest {
     /// The complete request body.
     pub body: Bytes,
     /// Status of the answer the server sent, once it is known. `None` while the request is in
-    /// progress and for faults that write raw bytes or drop the connection.
+    /// progress and for faults that write raw bytes or drop the connection. `500` also when the
+    /// mock's own code panicked while it served the request (see
+    /// [`MockServer`](crate::MockServer)).
     pub status: Option<u16>,
     /// Whether an injected fault took this request.
     pub faulted: bool,

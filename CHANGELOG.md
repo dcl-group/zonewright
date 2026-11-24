@@ -330,6 +330,16 @@ All notable changes to this crate are recorded in this file. The format follows
   unusable. Before, every later request to the mock and every later call on its `Faults` handle
   panicked over the poisoned lock, which hid the first panic. The queue holds what it held before
   the request.
+- `zonewright-mock`: a panic in the code a provider mock, the echo server or any other `MockServer`
+  runs for a request (a route handler, the hook of a fault given to `Fault::run`, the predicate
+  given to `Fault::when`) is answered `500` with a plain-text body that begins
+  `zonewright-mock: a mock handler panicked`, and the entry of the request log gets the status
+  `500`. Before, the panic closed the connection without an answer and left the logged status empty,
+  which is exactly what the fault `Fault::drop_connection` produces, so a client test that expected
+  a dropped connection, or any transient failure, passed over a broken mock. The connection stays
+  open and the server goes on; the panic message is printed as before. A test that relied on a
+  panicking hook or handler to drop the connection uses `Fault::drop_connection` instead, which is
+  unchanged: nothing is sent, and the logged status stays empty.
 - `zonewright-mock`: `dns::DnsMock`, `proxy::ProxyServer`, `socks::SocksServer` and the TCP side of
   the RFC 2136 mock wait 10 ms after a failed accept, and `dns::DnsMock` after a failed UDP receive,
   before they try again, as the HTTP mocks do. Before, an error that stayed, such as a full

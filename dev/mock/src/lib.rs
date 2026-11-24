@@ -16,7 +16,8 @@
 //! - [`Faults`]: a queue of injected behaviors ([`Fault`]) consulted before the router sees a
 //!   request: answer with a status, `429` with `Retry-After`, a redirect, an oversized body, a
 //!   delay, a dropped connection, a truncated body, slow headers, or a hook that changes the
-//!   mock's state between two requests.
+//!   mock's state between two requests. A panic of a mock's handler or of a fault's hook is
+//!   answered `500` and logged; it is not a dropped connection (see [`MockServer`]).
 //! - [`proxy::ProxyServer`]: a forward proxy (`CONNECT` tunnels and plain forwarding) with optional
 //!   Basic proxy authentication, for the tests of the transport's proxy setting.
 //! - [`socks::SocksServer`]: a SOCKS5 proxy (RFC 1928 `CONNECT`) with optional username/password
@@ -199,9 +200,13 @@ pub use fault::{Fault, Faults};
 pub use log::{LoggedRequest, RequestLog};
 
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -222,6 +227,18 @@ const MAX_REQUEST_BODY: usize = 64 * 1024 * 1024;
 ///
 /// The server stops accepting connections when this value is dropped; open connections are closed
 /// once their current request finishes.
+///
+/// # A panic in the mock
+///
+/// A panic of the code the server runs for a request — a route handler, the hook of a fault
+/// ([`Fault::run`]) or its predicate ([`Fault::when`]) — does not end the connection. The request
+/// is answered `500` with a plain-text body that begins `zonewright-mock: a mock handler
+/// panicked`, the [`RequestLog`] entry gets the status `500`, and the server goes on; the panic
+/// message is printed by the panic hook as usual. A client under test therefore fails with an
+/// error that names the cause, where a closed connection would look like the fault
+/// [`Fault::drop_connection`] injects. A mutex the panicking code held is poisoned as usual, so
+/// later requests that lock it panic too and are answered the same way. In a build with
+/// `panic = "abort"` nothing is caught.
 pub struct MockServer {
     addr: SocketAddr,
     log: RequestLog,
@@ -349,8 +366,18 @@ impl Drop for MockServer {
     }
 }
 
+/// The body of the `500` answer to a request during which the mock's own code panicked.
+const PANIC_BODY: &str = "zonewright-mock: a mock handler panicked while it served this request; \
+     the panic message is in the output of the test";
+
 /// The middleware in front of every mock: logs the request, then applies the fault that takes it,
 /// if any.
+///
+/// A panic of the mock's own code — the predicate or the hook of a fault, a route handler — is
+/// caught here and answered `500` with [`PANIC_BODY`], and the log entry gets that status. Left
+/// alone, the panic would end the connection's task: the client would see a connection closed
+/// without an answer, which is what [`Fault::drop_connection`] produces on purpose, and a broken
+/// mock could pass for an injected fault.
 async fn harness(State(shared): State<Shared>, request: Request, next: Next) -> Response {
     let conn = request
         .extensions()
@@ -368,10 +395,37 @@ async fn harness(State(shared): State<Shared>, request: Request, next: Next) -> 
         parts.headers.clone(),
         body.clone(),
     );
-    let plan = shared.faults.take(&entry);
-    entry.faulted = plan.is_some();
+    // A predicate given to `Fault::when` runs in here.
+    let plan = catch_unwind(AssertUnwindSafe(|| shared.faults.take(&entry)));
+    entry.faulted = matches!(plan, Ok(Some(_)));
     let uid = shared.log.push(entry);
+    let Ok(plan) = plan else {
+        return panicked(&shared, uid);
+    };
 
+    let request = Request::from_parts(parts, Body::from(body));
+    let response = match CatchPanic::new(answer(plan, conn, request, next)).await {
+        // Written raw by the fault: the connection is gone, and no status was sent through the
+        // HTTP server.
+        Ok(Answered::Raw(unsent)) => return unsent,
+        Ok(Answered::Response(response)) => response,
+        Err(Panicked) => return panicked(&shared, uid),
+    };
+    shared.log.set_status(uid, response.status().as_u16());
+    response
+}
+
+/// What became of a request.
+enum Answered {
+    /// The answer to send.
+    Response(Response),
+    /// A fault wrote to the connection itself and closed it. The response is never sent: the
+    /// server finds the connection gone when it tries.
+    Raw(Response),
+}
+
+/// Runs the fault's delay and hook, then the mock's handler or the fault's own answer.
+async fn answer(plan: Option<Plan>, conn: Option<Conn>, request: Request, next: Next) -> Answered {
     let Some(Plan {
         delay,
         hook,
@@ -379,11 +433,8 @@ async fn harness(State(shared): State<Shared>, request: Request, next: Next) -> 
         action,
     }) = plan
     else {
-        let response = next.run(Request::from_parts(parts, Body::from(body))).await;
-        shared.log.set_status(uid, response.status().as_u16());
-        return response;
+        return Answered::Response(next.run(request).await);
     };
-
     if let Some(delay) = delay {
         tokio::time::sleep(delay).await;
     }
@@ -391,15 +442,49 @@ async fn harness(State(shared): State<Shared>, request: Request, next: Next) -> 
         hook();
     }
     let mut response = match action {
-        Action::PassThrough => next.run(Request::from_parts(parts, Body::from(body))).await,
+        Action::PassThrough => next.run(request).await,
         Action::Respond { status, body } => (status, body).into_response(),
-        Action::Raw(chunks) => return write_raw(conn, chunks).await,
+        Action::Raw(chunks) => return Answered::Raw(write_raw(conn, chunks).await),
     };
     for (name, value) in headers {
         response.headers_mut().append(name, value);
     }
-    shared.log.set_status(uid, response.status().as_u16());
-    response
+    Answered::Response(response)
+}
+
+/// The answer to a request during which the mock's code panicked, recorded in the log.
+fn panicked(shared: &Shared, uid: u64) -> Response {
+    let status = StatusCode::INTERNAL_SERVER_ERROR;
+    shared.log.set_status(uid, status.as_u16());
+    (status, PANIC_BODY).into_response()
+}
+
+/// The future given to [`CatchPanic`] panicked.
+struct Panicked;
+
+/// Runs a future to its end, or to its first panic: a panic while the future is polled ends this
+/// one with `Err` instead of unwinding into the task that polls it.
+///
+/// What the panicking code held is released by the unwinding as usual, and a mutex it had locked
+/// is poisoned as usual; the future is not polled again.
+struct CatchPanic<T>(Pin<Box<dyn Future<Output = T> + Send>>);
+
+impl<T> CatchPanic<T> {
+    fn new(future: impl Future<Output = T> + Send + 'static) -> Self {
+        Self(Box::pin(future))
+    }
+}
+
+impl<T> Future for CatchPanic<T> {
+    type Output = Result<T, Panicked>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match catch_unwind(AssertUnwindSafe(|| self.0.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+            Err(_) => Poll::Ready(Err(Panicked)),
+        }
+    }
 }
 
 /// Takes the connection from the HTTP server, writes `chunks` and closes it. The returned response

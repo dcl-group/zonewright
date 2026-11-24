@@ -472,6 +472,110 @@ async fn hook_changes_state_before_the_mock_answers() {
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
 
+/// A panic of the mock's own code is answered `500` with a body that says so, on a connection
+/// that stays usable, and the log shows the status. Without that the client saw the connection
+/// closed without an answer, as after [`Fault::drop_connection`].
+#[tokio::test]
+async fn a_panicking_hook_is_answered_500_and_logged() {
+    let server = MockServer::start(hello_router()).await;
+    server
+        .faults()
+        .push(Fault::on("GET", "/hello").run(|| panic!("the hook panics")));
+    let mut s = TcpStream::connect(server.addr()).await.unwrap();
+    let a = send_on(&mut s, "GET", "/hello").await;
+    assert_eq!(a.status, Some(500), "got {:?}", a.raw);
+    assert!(a.body_str().contains("a mock handler panicked"));
+    let entry = server.log().entries()[0].clone();
+    assert!(entry.faulted);
+    assert_eq!(entry.status, Some(500));
+
+    // The connection and the server are as they were.
+    let a = send_on(&mut s, "GET", "/hello").await;
+    assert_eq!(a.status, Some(200));
+    assert_eq!(a.body_str(), "hi");
+    assert_eq!(server.connections(), 1);
+    assert_eq!(server.log().entries()[1].status, Some(200));
+}
+
+#[tokio::test]
+async fn a_panicking_handler_is_answered_500_and_logged() {
+    async fn broken() -> &'static str {
+        panic!("the handler panics")
+    }
+    async fn broken_later() -> &'static str {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        panic!("the handler panics after a wait")
+    }
+    let router = hello_router()
+        .route("/broken", get(broken))
+        .route("/broken-later", get(broken_later));
+    let server = MockServer::start(router).await;
+    for path in ["/broken", "/broken-later"] {
+        let a = send(server.addr(), "GET", path).await;
+        assert_eq!(a.status, Some(500), "{path}: got {:?}", a.raw);
+        assert!(a.body_str().contains("a mock handler panicked"), "{path}");
+    }
+    // Also behind a fault that passes the request on.
+    server
+        .faults()
+        .push(Fault::on("GET", "/broken").header("x-fault", "1"));
+    let a = send(server.addr(), "GET", "/broken").await;
+    assert_eq!(a.status, Some(500));
+    assert!(a.body_str().contains("a mock handler panicked"));
+
+    let entries = server.log().entries();
+    assert_eq!(entries.len(), 3);
+    assert!(entries.iter().all(|e| e.status == Some(500)));
+    assert_eq!(
+        entries.iter().map(|e| e.faulted).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert_eq!(send(server.addr(), "GET", "/hello").await.status, Some(200));
+}
+
+#[tokio::test]
+async fn a_panicking_predicate_is_answered_500_and_logged() {
+    let server = MockServer::start(hello_router()).await;
+    server.faults().push(
+        Fault::on("GET", "/hello")
+            .when(|_| panic!("the predicate panics"))
+            .status(503),
+    );
+    let a = send(server.addr(), "GET", "/hello").await;
+    assert_eq!(a.status, Some(500), "got {:?}", a.raw);
+    assert!(a.body_str().contains("a mock handler panicked"));
+    let entry = server.log().entries()[0].clone();
+    assert!(!entry.faulted);
+    assert_eq!(entry.status, Some(500));
+    // The fault took nothing and is still queued.
+    assert_eq!(server.faults().pending(), 1);
+    server.faults().clear();
+    assert_eq!(send(server.addr(), "GET", "/hello").await.status, Some(200));
+}
+
+/// An injected dropped connection stays what it was next to a caught panic: nothing is sent, and
+/// the log has no status.
+#[tokio::test]
+async fn a_dropped_connection_differs_from_a_panic() {
+    let server = MockServer::start(hello_router()).await;
+    server.faults().push(
+        Fault::on("GET", "/hello")
+            .run(|| panic!("the hook panics"))
+            .drop_connection(),
+    );
+    server
+        .faults()
+        .push(Fault::on("GET", "/hello").drop_connection());
+    let a = send(server.addr(), "GET", "/hello").await;
+    assert_eq!(a.status, Some(500));
+    let a = send(server.addr(), "GET", "/hello").await;
+    assert!(a.raw.is_empty(), "got {:?}", a.raw);
+    let entries = server.log().entries();
+    assert_eq!(entries[0].status, Some(500));
+    assert_eq!(entries[1].status, None);
+    assert!(entries[1].faulted);
+}
+
 #[tokio::test]
 async fn servers_are_independent_and_stop_on_drop() {
     let a = MockServer::start(hello_router()).await;

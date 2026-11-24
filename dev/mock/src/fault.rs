@@ -123,6 +123,9 @@ impl Fault {
     // --- matching and counting ---
 
     /// Takes only requests for which `predicate` also holds.
+    ///
+    /// A predicate that panics takes nothing: the request is answered `500` (see
+    /// [`MockServer`](crate::MockServer)) and the queue is as it was.
     pub fn when(
         mut self,
         predicate: impl Fn(&LoggedRequest) -> bool + Send + Sync + 'static,
@@ -160,6 +163,9 @@ impl Fault {
 
     /// Runs `hook` before acting (after the delay, if any). A provider mock uses this to change its
     /// state between a client's read and its write, for example to insert a foreign value.
+    ///
+    /// A hook that panics ends the request with a `500` answer, whatever the action (see
+    /// [`MockServer`](crate::MockServer)); the fault has counted the request.
     pub fn run(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.hook = Some(Arc::new(hook));
         self

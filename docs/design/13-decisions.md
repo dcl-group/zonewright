@@ -473,5 +473,18 @@ Added later:
     complete quorum it is not looked at, as before, when that resolver was not asked. Rejected:
     ending the lookup on such an answer wherever it stands in the list, which would make the result
     depend on whether the answer arrives before the quorum is complete.
+94. **A panic in a mock is answered `500`, not with a closed connection.** Decided by the maintainer
+    on 2026-11-24. Section 12.1. A panic in a route handler of a provider mock, or in the hook or
+    the predicate of a fault, ended the task of the connection: the client saw the connection closed
+    without an answer and the request log kept no status, which is what the fault that drops a
+    connection produces on purpose. A test of how a client handles a lost connection, or any
+    transient failure, could therefore pass because the mock was broken. The harness in front of
+    every route catches the panic, answers `500` with a fixed body that names the cause and records
+    the status; the injected fault is unchanged. The panic is caught where the future of the request
+    is polled, in the task of the connection, so a canceled request still cancels its handler.
+    Rejected: `tower-http`'s `CatchPanicLayer`, a new dependency for some twenty lines; running each
+    handler as a task of its own and reading the panic from its join error, which lets a handler
+    outlive a request the server has dropped; closing the connection and only marking the log entry,
+    which leaves the client's error as it was.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

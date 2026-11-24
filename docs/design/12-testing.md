@@ -21,9 +21,14 @@ query, all headers, body and the status answered; for RFC 2136, the list of mess
 to the stored records, and fault injection (answer the next N matching requests with a status, a
 `Retry-After`, a redirect, an oversized or truncated body, slow headers, a delay, or a dropped
 connection; insert a foreign change before the next write; recreate a zone under a new identifier).
-Mocks that issue tokens can revoke them and count how many they issued. The Route 53 mock verifies
-the SigV4 signature, the RFC 2136 mock verifies and produces TSIG, and the Yandex Cloud mock
-verifies the PS256 signature, each with code that shares nothing with the crate under test.
+A panic of a mock's own code while it serves a request (a route handler, the hook or the predicate
+of a fault) is caught by the HTTP harness all provider mocks share and answered `500` with a body
+that says so, with the status in the request list: a closed connection would be indistinguishable
+from the injected fault, and a broken mock could make a test of a transient failure pass (decision
+94 of section 13.3). Mocks that issue tokens can revoke them and count how many they issued. The
+Route 53 mock verifies the SigV4 signature, the RFC 2136 mock verifies and produces TSIG, and the
+Yandex Cloud mock verifies the PS256 signature, each with code that shares nothing with the crate
+under test.
 
 Every provider mock also reports each change of the records it would publish as one type: the
 complete rrset of a name and type after the change, in zone-file text, whatever the shape of the
