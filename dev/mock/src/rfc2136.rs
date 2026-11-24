@@ -2704,8 +2704,9 @@ mod tests {
             .unwrap();
         assert_eq!(buffer[..2], unsigned[..2], "{len} octets");
         // A signed update that a fault holds for 300 ms before it is applied and answered.
+        let held_for = Duration::from_millis(300);
         let control = mock.control().clone();
-        control.push(Fault::any().delay(Duration::from_millis(300)));
+        control.push(Fault::any().delay(held_for));
         let (signed_update, _) = signed(&add_txt_update(8, "b.example.org.", "v2"), &key, now(0));
         let mut framed_update = u16::try_from(signed_update.len())
             .unwrap()
@@ -2714,6 +2715,7 @@ mod tests {
         framed_update.extend_from_slice(&signed_update);
         let mut delayed = TcpStream::connect(server).await.unwrap();
         delayed.write_all(&framed_update).await.unwrap();
+        let held_from = tokio::time::Instant::now();
         // The mock has accepted the silent connection and holds the delayed one.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -2732,16 +2734,20 @@ mod tests {
             matches!(late, Ok(Ok(0) | Err(_))),
             "the delayed connection was answered or stayed open: {late:?}"
         );
-        assert!(
-            control.txt("b.example.org.").is_empty(),
-            "the held update was applied after the drop"
-        );
         // The port: no TCP connection, no UDP answer.
         assert!(TcpStream::connect(server).await.is_err());
         let _ = socket.send(&unsigned).await;
         let after =
             tokio::time::timeout(Duration::from_millis(300), socket.recv(&mut buffer)).await;
         assert!(!matches!(after, Ok(Ok(_))), "an answer after the drop");
+        // The held update: looked at well after its delay would have ended. The connection
+        // above is closed at the drop, long before that, so its state says nothing about
+        // whether the update is applied later.
+        tokio::time::sleep_until(held_from + held_for * 2).await;
+        assert!(
+            control.txt("b.example.org.").is_empty(),
+            "the held update was applied after the drop"
+        );
     }
 
     /// Every key of the standard seed, one per algorithm: the update is applied and the answer
