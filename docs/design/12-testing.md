@@ -327,18 +327,22 @@ true, only by the maintainer's commit after these tests passed.
 ### 12.6 Gates
 
 `cargo fmt --check`; `cargo clippy --all-features --all-targets` with warnings denied;
-`cargo deny check`; `cargo test --all-features`; `cargo hack check --each-feature` and
+`cargo deny check`; `cargo test --all-features`; `cargo hack check --each-feature`,
+`cargo hack clippy --each-feature --all-targets -- -D warnings` and
 `cargo hack test --each-feature`, which take every feature by itself, the private ones included
 (section 9.2), plus the no-feature build; `cargo doc` with warnings denied; a build with the MSRV
-toolchain. Run from `dev/`, the `cargo hack` commands go through both crates of the workspace, so
-every feature of `zonewright-mock` (section 12.1) is built and tested by itself as well, and so is
-the mock crate with no feature, which then holds the change reports alone. Workspace lints:
-`unsafe_code = "deny"`, `missing_docs = "deny"`, and, for the `zonewright` crate, the clippy lints
-`unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented`, `indexing_slicing`,
-`dbg_macro`, `print_stdout` and `print_stderr` denied in library code (`zonewright-mock` does not
-inherit the workspace lints; it sets `unsafe_code` and `missing_docs` itself); `clippy.toml` allows
-unwrap, expect, panic, indexing, `dbg!` and printing in test code. The gates are run by hand from
-`dev/`; no CI configuration is part of the repository.
+toolchain. The lints run with every feature alone as well as with all of them because a build with
+one feature is where shared code goes unused or an import is missing, which the build with all
+features cannot show; that run is made before every release. Run from `dev/`, the `cargo hack`
+commands go through both crates of the workspace, so every feature of `zonewright-mock` (section
+12.1) is built and tested by itself as well, and so is the mock crate with no feature, which then
+holds the change reports alone. Workspace lints: `unsafe_code = "deny"`, `missing_docs = "deny"`,
+and, for the `zonewright` crate, the clippy lints `unwrap_used`, `expect_used`, `panic`,
+`unreachable`, `todo`, `unimplemented`, `indexing_slicing`, `dbg_macro`, `print_stdout` and
+`print_stderr` denied in library code (`zonewright-mock` does not inherit the workspace lints; it
+sets `unsafe_code` and `missing_docs` itself); `clippy.toml` allows unwrap, expect, panic, indexing,
+`dbg!` and printing in test code. The gates are run by hand from `dev/`; no CI configuration is part
+of the repository.
 
 Two public features change which transport tests exist. The SOCKS5 tests (`src/http/proxy.rs`,
 `src/http/proxy_tests.rs`, `tests/transport.rs`) are compiled with `socks`, and the tests of the
