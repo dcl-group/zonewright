@@ -117,7 +117,9 @@ impl SecretSlot {
 ///    decoding (the five named entities, decimal and hexadecimal references), JSON string
 ///    unescaping — in every combination, up to three rounds deep. If any needle appears in any
 ///    decoded layer, the secret cannot be cut out in place, and the whole [`Detail`] becomes the
-///    constant [`WITHHELD`] text.
+///    constant [`WITHHELD`] text. A decoded layer is searched as it is and, for a secret with a
+///    space in it, once more with its unsafe characters replaced by spaces: an answer can quote
+///    such a secret with a line break in the place of the space and another character escaped.
 ///
 ///    What is decoded is a prefix of the text: the part the `Detail` is made from, and a
 ///    look-ahead behind it for a secret whose encoding begins in that part and ends after the
@@ -127,7 +129,7 @@ impl SecretSlot {
 ///    byte of the longest needle: the widest escape a decoder reads is 12 bytes for one byte (a
 ///    character reference such as `&#x00000061;`), and three rounds undo three such escapes
 ///    nested. The whole prefix is at most 64 KiB, so the work is bounded by 84 decoded layers
-///    of at most 64 KiB, each searched for every needle. A secret found anywhere in the prefix
+///    of at most 64 KiB, each searched for every needle, and at most once more cleaned. A secret found anywhere in the prefix
 ///    withholds the `Detail`, also when the `Detail` would not have shown it.
 ///
 ///    Where the 64 KiB end the look-ahead before its full length and the text goes on, the
@@ -307,8 +309,8 @@ impl Scrubber {
     /// bytes on a character boundary; if a needle is found in a decoded layer of the part of the
     /// text this used, or of the look-ahead behind it (see [`window`]), return [`WITHHELD`]
     /// instead, and the same if the look-ahead was cut and ends in the head of a needle. The
-    /// same when the cleaned text holds a needle that the text did not: an unsafe character
-    /// stood where the secret has a space. The same again when a secret that only decoding or
+    /// same when the cleaned text, or a decoded layer once it is cleaned, holds a needle that
+    /// it did not hold before: an unsafe character stood where the secret has a space. The same again when a secret that only decoding or
     /// cleaning finds has another secret inside it, whose marker hides it from both checks (see
     /// [`hidden_by_a_secret_inside`]). When the text was cut, a trailing fragment that is a
     /// prefix of any registered spelling is removed as well, so that the head of a secret cut by
@@ -664,6 +666,11 @@ const DECODERS: &[fn(&str) -> Option<String>] = &[
 /// look-ahead was cut and its text or one of those layers ends in the head of a needle (see
 /// [`ends_in_needle_head`]).
 ///
+/// A layer that holds an unsafe character is searched once more with those characters replaced
+/// by spaces, the way a [`Detail`] cleans them, when a needle has a space in it. The cleaned
+/// form is searched only: the next round decodes the layer as it is. The window's text itself is
+/// not searched here; [`detail_from`] searches its cleaned form between the markers.
+///
 /// Every text that up to [`DECODE_ROUNDS`] decoders make of the window's text, one after the
 /// other, is among the layers searched or is the window's text itself: a decoder that changes
 /// nothing adds no layer, and a layer that was met before was searched and decoded further when
@@ -680,6 +687,18 @@ fn hidden_in_decoded(window: &Window<'_>, needles: &[&str]) -> bool {
     if cut(window.text) {
         return true;
     }
+    // Cleaning can spell a needle in a decoded layer as it can in the text: a secret with a
+    // space in it, quoted with an unsafe character in the place of the space and another
+    // character escaped, is in no layer until that character becomes a space. Only a needle
+    // with a space in it can be spelled so, and only in a layer that has an unsafe character.
+    let spaced = needles.iter().any(|needle| needle.contains(' '));
+    let cleaned_holds = |layer: &str| {
+        if !spaced || !layer.chars().any(is_unsafe_char) {
+            return false;
+        }
+        let cleaned = clean(layer);
+        needles.iter().any(|n| !n.is_empty() && cleaned.contains(n)) || cut(&cleaned)
+    };
     let mut seen: Vec<String> = Vec::new();
     let mut frontier: Vec<String> = vec![window.text.to_owned()];
     for _ in 0..DECODE_ROUNDS {
@@ -692,7 +711,10 @@ fn hidden_in_decoded(window: &Window<'_>, needles: &[&str]) -> bool {
                 if seen.contains(&decoded) {
                     continue;
                 }
-                if needles.iter().any(|n| !n.is_empty() && decoded.contains(n)) || cut(&decoded) {
+                if needles.iter().any(|n| !n.is_empty() && decoded.contains(n))
+                    || cut(&decoded)
+                    || cleaned_holds(&decoded)
+                {
                     return true;
                 }
                 seen.push(decoded.clone());
@@ -2279,6 +2301,54 @@ mod tests {
             let detail = scrubber.detail(&format!("refused: {quoted} end &lt;"));
             assert_eq!(detail.as_str(), "refused: [redacted] end &lt;", "{quoted}");
         }
+    }
+
+    /// A secret with a space in it, quoted with an unsafe character in the place of the space
+    /// and another character escaped: no decoded layer holds it and the cleaned text does not
+    /// either, but a decoded layer does once it is cleaned.
+    #[test]
+    fn a_secret_that_decoding_and_cleaning_spell_together_is_withheld() {
+        let scrubber = Scrubber::new(["pass word/x9"]);
+        for quoted in [
+            // A line break, raw, and the slash in lowercase percent-hex.
+            "pass\nword%2fx9",
+            "pass\u{2028}word%2fx9",
+            "pass\u{85}word&#47;x9",
+            // The line break escaped as well.
+            "pass%0aword%2fx9",
+            "pass&#10;word/x9",
+            "pass\\nword\\u002Fx9",
+            // Encoded twice.
+            "pass%250aword%252fx9",
+            "pass\nword%252fx9",
+        ] {
+            let detail = scrubber.detail(&format!("refused: {quoted} given"));
+            assert_eq!(detail.as_str(), WITHHELD, "{quoted:?}");
+        }
+        // The layers are compared with the needles as they are: a carriage return and a line
+        // feed make two spaces, which spell a secret that has two.
+        let scrubber = Scrubber::new(["pass  word/x9"]);
+        let detail = scrubber.detail("refused: pass%0D%0Aword%2fx9 given");
+        assert_eq!(detail.as_str(), WITHHELD);
+
+        // Inside another secret.
+        let scrubber = Scrubber::new(["word", "pass word/x9"]);
+        let detail = scrubber.detail("refused: pass\nword%2fx9 given");
+        assert_eq!(detail.as_str(), WITHHELD);
+
+        // What is not a quote of the secret is kept: escapes and unsafe characters elsewhere,
+        // and a secret without a space next to them.
+        let scrubber = Scrubber::new(["pass word/x9", "tok/1"]);
+        assert_eq!(
+            scrubber
+                .detail("refused:\npass%2fx9 word a%0ab\ttok/1 end")
+                .as_str(),
+            "refused: pass%2fx9 word a%0ab [redacted] end"
+        );
+        assert_eq!(
+            scrubber.detail("refused:\npass word/x9\n%2f").as_str(),
+            "refused: [redacted] %2f"
+        );
     }
 
     /// An API that echoes a value it received encoded writes it encoded twice, and the inner

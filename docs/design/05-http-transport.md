@@ -515,7 +515,13 @@ holds. It is the only way to make a `Detail` from dynamic text.
 - Cleaning can spell a secret that was not in the text: a secret with a space in it, quoted with a
   line break or another unsafe character in the place of that space, matches no needle until the
   character becomes a space. After cleaning, the text between the markers is searched for the
-  needles once more, and a needle found there withholds the `Detail`.
+  needles once more, and a needle found there withholds the `Detail`. The same is done for each
+  decoded layer, since the two can come together: the secret `pass word/x9` quoted as `pass`, a line
+  break, `word%2fx9` is in no decoded layer and not in the cleaned text, and it was shown with its
+  slash escaped. A layer that holds an unsafe character is searched once more with those characters
+  replaced by spaces, when a secret has a space in it; the cleaned layer is not decoded further,
+  because the decoders read no unsafe character as part of an escape. The cost is one more pass over
+  such a layer.
 - A secret inside another. The decoded check and the search after cleaning read the text after the
   replacement in place, and a marker can stand in the middle of what spells another secret. Where
   one registered secret is part of another (a login inside a password, which Beget, reg.ru and

@@ -451,6 +451,14 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   in an answer without one being part of the other, a credential that matches inside the escapes of
   an encoding of another (a credential `2f` inside `%2f`), and Route 53, whose answers are searched
   before they are parsed.
+- Error details: a credential with a space in it appeared in the `Detail` of an error, one character
+  escaped, when a provider's answer quoted it with a line break or another control or formatting
+  character in the place of the space and with another character escaped: with the credential
+  `pass word/x9`, an answer that held `pass`, a line break and `word%2fx9` gave `pass word%2fx9`.
+  The check that decodes the answer read it before the line break became a space, and the check for
+  what that replacement spells read it before decoding. Each decoded form of the answer is now also
+  searched with these characters replaced by spaces, and the message is replaced by the "withheld"
+  text.
 - Error details: making the `Detail` of an error from an answer that holds very many `&` characters
   without a `;` behind them took time that grew with the square of the part that is checked, seconds
   of processor time for an answer of 64 KiB made of `&`, spent inside the failing call. The check
