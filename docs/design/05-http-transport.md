@@ -483,7 +483,9 @@ canary credentials, and asserts that the log is not empty and contains none of t
 - `ZoneCache`: section 3.8. Only the read phase is repeated after a stale identifier: the cache runs
   the client's read and returns the identifier it ended with, and the client performs its write
   afterwards, outside the cache, so a write never runs twice. A write answered "not found" evicts
-  the entry and fails; the repeat of the operation starts with a read.
+  the entry and fails; the repeat of the operation starts with a read. `evict` removes an entry only
+  while it still holds the identifier the request used; `forget` removes it whatever it holds, for
+  `check` and for an answer that puts the zone itself in doubt.
 - XML reading (Route 53, nic.ru) uses `roxmltree`; XML writing is string building with one escaping
   function.
 

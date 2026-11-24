@@ -139,7 +139,7 @@ impl YandexCloud {
         };
         if not_found {
             // The zone identifier may have gone stale; the new read resolves it afresh.
-            self.forget_zone(zone);
+            self.zones.forget(zone);
         }
         let (now_zone, now) = self.read_set(zone, name, rtype).await?;
         if delete && now.is_none() {

@@ -304,7 +304,9 @@ Rules that hold for every provider module:
 - Two ways to build a client, giving the same result. An application that stores
   `(provider ID, settings JSON, credentials JSON)` calls `AnyProvider::from_json`. An application
   with typed values builds `…Config` and `…Credentials` and calls `…::new`, then `AnyProvider::from`
-  if it wants the enum. `from_json` is exactly: deserialize both objects, call `new`.
+  if it wants the enum. `from_json` is exactly: deserialize both objects, call `new`. The
+  deserializing is one function for every client (`src/providers/stored.rs`): the settings first,
+  then the credentials, with the errors of the next two rules.
 - `…Config` rejects unknown keys. A key that belongs to the application (its own timeout, a label)
   must be removed before the JSON reaches the crate. Settings keys and the keys of the credentials
   object are a compatibility surface once released, because applications persist them: a key is
@@ -362,11 +364,12 @@ Properties:
   not exposed, and their text can contain a URL with a query string.
 - `Detail` is at most 512 bytes and contains no control characters, whoever built it.
 - Inside the crate a `Detail` comes from three places: a constant text; text composed only of
-  constants, static key names and numbers (`Error::settings_syntax`, the transport's configuration
-  errors); or `Scrubber::detail(&str)`, which applies the redaction of section 5.5 before the
-  bounding. Provider clients do not call `Detail::new` or the public `Error` constructors that take
-  text; a source scan in the conformance tests fails if a file under `src/providers/` does. This is
-  the mechanism behind hard rule 1 for errors; the tests of section 12.2 check its result.
+  constants, static key names and numbers (`Error::settings_syntax`, `Error::settings_missing_key`,
+  the transport's configuration errors); or `Scrubber::detail(&str)`, which applies the redaction of
+  section 5.5 before the bounding. Provider clients do not call `Detail::new` or the public `Error`
+  constructors that take text; a source scan in the conformance tests fails if a file under
+  `src/providers/` does. This is the mechanism behind hard rule 1 for errors; the tests of section
+  12.2 check its result.
 - `Detail::new` and the `Error` constructors are public so that the trait can be implemented outside
   the crate (a test double has to return errors). They bound and clean the text and nothing more.
   There is no scrubber behind them, so keeping secrets out of that text is the caller's duty.

@@ -269,7 +269,7 @@ impl Route53 {
         match outcome {
             Submitted::Done => Ok(()),
             Submitted::ZoneMissing => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 if deleting {
                     match self.read(zone, name, rtype).await?.found {
                         None => Ok(()),

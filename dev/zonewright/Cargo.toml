@@ -69,9 +69,9 @@ __xml = ["dep:roxmltree"]
 # these features instead of on lists of provider features.
 #
 # Any provider client: the guard of the per-name locks, the operation event (hence `tracing`), the
-# settings error and the TXT value layer (`values.rs`). Every provider feature enables it,
-# directly or through `__rrsets`.
-__provider = ["dep:tracing"]
+# parser of stored configuration (`providers/stored.rs`, hence `serde_json`) and the TXT value
+# layer (`values.rs`). Every provider feature enables it, directly or through `__rrsets`.
+__provider = ["dep:serde_json", "dep:tracing"]
 # The record-level layer (`rrsets.rs`): a client with record-level operations.
 __rrsets = ["__provider"]
 # `TxtDialect`: a client that reads or writes TXT data as text in a provider's spelling.
@@ -88,7 +88,7 @@ idna = "1.1.0"
 base64 = "0.23.1"
 tokio = { version = "1.54.1", features = ["sync", "time"] }
 
-# __http (serde_json and tracing also serve rfc2136; tracing also serves __provider and the
+# __http (serde_json and tracing also serve __provider and rfc2136; tracing also serves the
 # inspector)
 serde_json = { version = "1.0.154", optional = true }
 tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }

@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::SecretString;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,7 @@ use crate::context::Context;
 use crate::error::Error;
 use crate::http::Endpoint;
 use crate::name::DomainName;
+use crate::providers::stored::StoredForm;
 use crate::record::{RrsetTtl, Ttl};
 use crate::redact::Detail;
 
@@ -357,22 +358,14 @@ impl GoogleCloudCredentials {
     }
 }
 
-/// Parses the settings object. The deserializer's message can quote the input, so the error
-/// text is fixed apart from the position of the problem.
-pub(super) fn parse_settings(text: &str) -> Result<GoogleCloudConfig, Error> {
-    serde_json::from_str(text).map_err(|e| Error::settings_syntax(e.line(), e.column()))
-}
-
-/// Parses the credentials object. Any failure is one fixed text naming the expected keys.
-pub(super) fn parse_credentials(text: &SecretString) -> Result<GoogleCloudCredentials, Error> {
-    serde_json::from_str(text.expose_secret()).map_err(|_| {
-        config(
-            "the credentials must be a JSON object with the key service_account_key: a service \
-             account key file (an object or its JSON text) with the string keys client_email and \
-             private_key, and private_key_id",
-        )
-    })
-}
+/// The form of the stored configuration, for `from_json`: the settings keys whose absence is
+/// reported by name, and the text of the error for credentials that do not parse.
+pub(super) const STORED_FORM: StoredForm = StoredForm {
+    required_keys: &[],
+    credentials: "the credentials must be a JSON object with the key service_account_key: a \
+                  service account key file (an object or its JSON text) with the string keys \
+                  client_email and private_key, and private_key_id",
+};
 
 pub(super) fn config(text: &'static str) -> Error {
     Error::Config {

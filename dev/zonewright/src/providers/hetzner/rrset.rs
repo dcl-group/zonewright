@@ -96,7 +96,7 @@ impl Hetzner {
         let refusal = match self.api.create_rrset(zone_id, rrset).await {
             Ok(Some(action)) => return self.api.wait(&self.poller, action).await,
             Ok(None) => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 return Err(vanished());
             }
             // A refusal of the provider (a 4xx with its error body); anything else, a
@@ -157,7 +157,7 @@ impl Hetzner {
             // The rrset is gone, or the zone identifier is (a zone recreated with the rrset in
             // it). Only a new read under a freshly looked-up zone tells them apart.
             None => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 match self.read_rrset(zone, rr, rtype).await?.1 {
                     None => Ok(()),
                     Some(_) => Err(Error::Conflict {
@@ -176,7 +176,7 @@ impl Hetzner {
         match action {
             Some(action) => self.api.wait(&self.poller, action).await,
             None => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 Err(vanished())
             }
         }

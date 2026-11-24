@@ -18,6 +18,7 @@ use crate::provider::{
     AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome, ZoneCheck,
     ZoneInfo, ZoneListing,
 };
+use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
@@ -149,13 +150,6 @@ impl GoogleCloud {
         }
     }
 
-    /// Drops the cached identifier of `zone`.
-    pub(super) fn forget_zone(&self, zone: &DomainName) {
-        if let Some(id) = self.zones.get(zone) {
-            self.zones.evict(zone, &id);
-        }
-    }
-
     /// Looks the zone up: by its configured managed zone, verified against its DNS name and
     /// visibility; otherwise among the managed zones of the project with that DNS name, where
     /// only a public one is used.
@@ -196,7 +190,7 @@ impl GoogleCloud {
     }
 
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
-        self.forget_zone(zone);
+        self.zones.forget(zone);
         Ok(match self.find_zone(zone).await? {
             Lookup::Found(id) => {
                 self.zones.insert(zone, &id);
@@ -370,9 +364,6 @@ pub(crate) fn from_json(
     credentials: &SecretString,
     ctx: &Context,
 ) -> Result<GoogleCloud, Error> {
-    GoogleCloud::new(
-        config::parse_settings(settings)?,
-        config::parse_credentials(credentials)?,
-        ctx,
-    )
+    let (settings, credentials) = stored::parse(settings, credentials, &config::STORED_FORM)?;
+    GoogleCloud::new(settings, credentials, ctx)
 }

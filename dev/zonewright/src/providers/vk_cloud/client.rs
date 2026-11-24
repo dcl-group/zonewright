@@ -18,6 +18,7 @@ use crate::provider::{
     AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome, ZoneCheck,
     ZoneInfo, ZoneListing,
 };
+use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
@@ -143,13 +144,6 @@ impl VkCloud {
         }
     }
 
-    /// Drops the cached identifier of `zone`.
-    pub(super) fn forget_zone(&self, zone: &DomainName) {
-        if let Some(id) = self.zones.get(zone) {
-            self.zones.evict(zone, &id);
-        }
-    }
-
     /// Looks the zone up by name in the project's listing and compares the names exactly.
     /// Every zone of the name counts: two with different identifiers are ambiguous, never "the
     /// first one".
@@ -174,7 +168,7 @@ impl VkCloud {
     }
 
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
-        self.forget_zone(zone);
+        self.zones.forget(zone);
         Ok(match self.find_zone(zone).await? {
             Lookup::Found(id) => {
                 self.zones.insert(zone, &id);
@@ -236,7 +230,7 @@ impl Provider for VkCloud {
                 for (name, id) in &ids {
                     match id {
                         Some(id) => self.zones.insert(name, id),
-                        None => self.forget_zone(name),
+                        None => self.zones.forget(name),
                     }
                 }
                 Ok(ids.into_keys().map(ZoneInfo::new).collect())
@@ -324,9 +318,6 @@ pub(crate) fn from_json(
     credentials: &SecretString,
     ctx: &Context,
 ) -> Result<VkCloud, Error> {
-    VkCloud::new(
-        config::parse_settings(settings)?,
-        config::parse_credentials(credentials)?,
-        ctx,
-    )
+    let (settings, credentials) = stored::parse(settings, credentials, &config::STORED_FORM)?;
+    VkCloud::new(settings, credentials, ctx)
 }

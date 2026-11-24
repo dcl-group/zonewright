@@ -499,7 +499,7 @@ impl PerRecord for Cloudflare {
         match self.api.create_record(&context.zone_id, &record).await? {
             Written::Done => Ok(()),
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 Err(vanished())
             }
             // The API documents no refusal for a record that exists already, so a refused
@@ -566,7 +566,7 @@ impl PerRecord for Cloudflare {
         {
             Written::Done => Ok(()),
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 Err(vanished())
             }
             Written::Refused(e) => Err(e),
@@ -607,7 +607,7 @@ impl PerRecord for Cloudflare {
             // The record is gone, or the zone identifier is (a zone recreated with the record
             // in it). Only a new read under a freshly looked-up zone tells them apart.
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 let (_, records) = self.read_records(zone, name, rtype).await?;
                 if records.iter().any(|r| read_value(rtype, r) == record.data) {
                     Err(Error::Conflict {

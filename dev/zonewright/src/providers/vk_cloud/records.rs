@@ -493,7 +493,7 @@ impl PerRecord for VkCloud {
         {
             Written::Done => Ok(()),
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 Err(vanished())
             }
             // The documented 409 covers a duplicate among other things, and other refusals are
@@ -543,7 +543,7 @@ impl PerRecord for VkCloud {
             // The record, or the zone with it, went away after the read; nothing was written,
             // and the caller's repeat reads again under a freshly looked-up zone.
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 Err(Error::Conflict {
                     detail: Detail::constant(
                         "the record was removed between the read and the update",
@@ -569,7 +569,7 @@ impl PerRecord for VkCloud {
             // The record is gone, or the zone identifier is (a zone recreated with the record in
             // it). Only a new read under a freshly looked-up zone tells them apart.
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 let read = PerRecord::read(self, zone, name, rtype).await?;
                 if read.records.iter().any(|r| r.data == record.data) {
                     Err(Error::Conflict {

@@ -178,7 +178,7 @@ impl Route53 {
             // was written. A delete is complete only if a read under the zone looked up afresh
             // finds no rrset (design section 3.5).
             Submitted::ZoneMissing => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 if deleting {
                     match self.read(zone, name).await?.set {
                         None => Ok(()),

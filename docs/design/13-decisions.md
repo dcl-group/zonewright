@@ -263,5 +263,13 @@ Added later:
     would give every re-export of `http/mod.rs` a feature of its own; a condition that names the few
     users of one helper stays a list. Lint allowances use `not(feature = "all-providers")` (section
     9.2).
+71. **Stored configuration is parsed by one function, and the zone-ID cache forgets an entry
+    itself.** Decided by the maintainer on 2026-11-24. Sections 2.8 and 10. Every client had its own
+    copy of the two parsers and, where it caches zone identifiers, of the function that drops one;
+    the copies were the same code with different texts. `providers/stored.rs` and
+    `ZoneCache::forget` replace them; a client keeps its texts as data (`STORED_FORM`) and its
+    `from_json`, which names its type. The error texts did not change. Code that a provider's API
+    decides (the error-message extractor, zone lookup and `check`) is not merged, also where the
+    versions of two clients look alike.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

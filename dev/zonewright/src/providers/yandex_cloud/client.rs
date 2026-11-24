@@ -18,6 +18,7 @@ use crate::provider::{
     AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome, ZoneCheck,
     ZoneInfo, ZoneListing,
 };
+use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
@@ -150,13 +151,6 @@ impl YandexCloud {
         }
     }
 
-    /// Drops the cached identifier of `zone`.
-    pub(super) fn forget_zone(&self, zone: &DomainName) {
-        if let Some(id) = self.zones.get(zone) {
-            self.zones.evict(zone, &id);
-        }
-    }
-
     /// Looks the zone up (design section 11.3): by its configured ID, verified against its name;
     /// otherwise among the zones of the folder, where only a public zone of that name is used.
     // Source: https://yandex.cloud/en/docs/dns/api-ref/DnsZone/list (`zone`, the DNS suffix;
@@ -194,7 +188,7 @@ impl YandexCloud {
     }
 
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
-        self.forget_zone(zone);
+        self.zones.forget(zone);
         Ok(match self.find_zone(zone).await? {
             Lookup::Found(id) => {
                 self.zones.insert(zone, &id);
@@ -356,9 +350,6 @@ pub(crate) fn from_json(
     credentials: &SecretString,
     ctx: &Context,
 ) -> Result<YandexCloud, Error> {
-    YandexCloud::new(
-        config::parse_settings(settings)?,
-        config::parse_credentials(credentials)?,
-        ctx,
-    )
+    let (settings, credentials) = stored::parse(settings, credentials, &config::STORED_FORM)?;
+    YandexCloud::new(settings, credentials, ctx)
 }

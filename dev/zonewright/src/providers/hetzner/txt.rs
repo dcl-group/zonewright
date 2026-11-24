@@ -101,7 +101,7 @@ impl ValueCalls for Hetzner {
         match self.api.add_records(&zone_id, &rr, &text, ttl).await? {
             Some(action) => self.api.wait(&self.poller, action).await,
             None => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 Err(vanished())
             }
         }
@@ -129,7 +129,7 @@ impl ValueCalls for Hetzner {
             // The rrset is gone, or the zone identifier is (a zone recreated with the value in
             // it). Only a new read under a freshly looked-up zone tells them apart.
             None => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 let now = self.read(zone, name).await?;
                 let still_there = records.iter().any(|ours| {
                     ours.value.is_some() && now.iter().any(|record| record.value == ours.value)

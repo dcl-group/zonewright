@@ -20,6 +20,7 @@ use crate::provider::{
     AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome, ZoneCheck,
     ZoneInfo, ZoneListing,
 };
+use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
@@ -156,15 +157,8 @@ impl Hetzner {
         }
     }
 
-    /// Drops the cached identifier of `zone`.
-    pub(super) fn forget_zone(&self, zone: &DomainName) {
-        if let Some(id) = self.zones.get(zone) {
-            self.zones.evict(zone, &id);
-        }
-    }
-
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
-        self.forget_zone(zone);
+        self.zones.forget(zone);
         Ok(match self.lookup_zone(zone).await? {
             Lookup::Found(id) => {
                 self.zones.insert(zone, &id);
@@ -300,11 +294,8 @@ pub(crate) fn from_json(
     credentials: &SecretString,
     ctx: &Context,
 ) -> Result<Hetzner, Error> {
-    Hetzner::new(
-        config::parse_settings(settings)?,
-        config::parse_credentials(credentials)?,
-        ctx,
-    )
+    let (settings, credentials) = stored::parse(settings, credentials, &config::STORED_FORM)?;
+    Hetzner::new(settings, credentials, ctx)
 }
 
 #[cfg(test)]

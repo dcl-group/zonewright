@@ -54,12 +54,15 @@ dev/
                          wait.rs, cname.rs; testing.rs (test builds only)         (inspector)
       providers/
         mod.rs           one `pub mod` per provider; AnyProvider; the forwarding macro
+        stored.rs        private; the parser of the settings and credentials objects, used by
+                         every client's `from_json` (section 2.8)                (__provider)
         gcore_shared/    private; the code `gcore` and `edgecenter` share (below)
         <id>/
           mod.rs         `pub(crate) mod meta;` always; the other modules and the re-exports
                          (client, configuration types, `from_json`) behind the provider's feature
           meta.rs        the provider's ProviderMeta: fields, capabilities, defaults
-          config.rs      <Name>Config, <Name>Credentials
+          config.rs      <Name>Config, <Name>Credentials; STORED_FORM, the required settings
+                         keys and the credentials error text for the shared parser
           client.rs      the client and its Provider impl
           api.rs         requests and answers of the provider's API (all but rfc2136; `gcore` and
                          `edgecenter` use `gcore_shared/`)
@@ -120,10 +123,10 @@ Ownership, so that every provider can be written in parallel without touching th
 
 - Shared files, edited by one developer at a time: everything outside `providers/<id>/`,
   `tests/<id>.rs` and `mock/src/<id>.rs`. That includes both `Cargo.toml` files, `providers/mod.rs`,
-  `id.rs`, `context.rs`, `values.rs`, `rrsets.rs`, the whole `http/`, `crypto/`, `record/`,
-  `redact/` and `inspector/` trees, `tests/common/`, the mock's `lib.rs`, `conn.rs`, `log.rs`,
-  `fault.rs`, `echo.rs`, `dns.rs`, `changes.rs`, `link.rs` and `tests/harness.rs`, and
-  `PROVIDERS.md`, `CHANGELOG.md` and this document.
+  `providers/stored.rs`, `id.rs`, `context.rs`, `values.rs`, `rrsets.rs`, the whole `http/`,
+  `crypto/`, `record/`, `redact/` and `inspector/` trees, `tests/common/`, the mock's `lib.rs`,
+  `conn.rs`, `log.rs`, `fault.rs`, `echo.rs`, `dns.rs`, `changes.rs`, `link.rs` and
+  `tests/harness.rs`, and `PROVIDERS.md`, `CHANGELOG.md` and this document.
 - Files of one provider, edited by the developer of that provider: `src/providers/<id>/**`,
   `tests/<id>.rs`, `mock/src/<id>.rs`.
 - `providers/gcore_shared/` is a third module beside `gcore/` and `edgecenter/` rather than a
@@ -140,5 +143,12 @@ Ownership, so that every provider can be written in parallel without touching th
 - Every provider has its feature, its `AnyProvider` variant, its module with a complete `meta.rs`,
   its test file and its mock module, so a provider developer never needs a shared file. A need for a
   new shared helper, or a change to one, is settled before the provider work goes on.
+- What is the same in every client is shared and used, not copied: `providers/stored.rs` parses the
+  settings and credentials objects for `from_json` (a client states its required settings keys and
+  its credentials error text as the constant `STORED_FORM` of its `config.rs`, and its `from_json`
+  is the call of `stored::parse` and of its `new`), and the zone-ID cache drops an entry with
+  `ZoneCache::forget`. What a provider's API decides stays in the provider's directory, also where
+  the code of two clients looks alike: the error-message extractor, zone lookup and `check`, and the
+  handling of each answer (decision 71 of section 13.3).
 - Provider state that must outlive a client (nic.ru, acme-dns; section 11.3) is a type defined in
   the provider's directory and held by `Context` in a field behind the provider's feature.

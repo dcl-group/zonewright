@@ -18,6 +18,7 @@ use crate::provider::{
     AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome, ZoneCheck,
     ZoneInfo, ZoneListing,
 };
+use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::rrsets;
@@ -119,13 +120,6 @@ impl Route53 {
         }
     }
 
-    /// Drops the cached ID of `zone`.
-    pub(super) fn forget_zone(&self, zone: &DomainName) {
-        if let Some(id) = self.zones.get(zone) {
-            self.zones.evict(zone, &id);
-        }
-    }
-
     /// Looks the zone up: the configured hosted zone if it has this name, otherwise the public
     /// hosted zones with exactly this name. Several of them are `Error::Config` (design section
     /// 11.3).
@@ -197,7 +191,7 @@ impl Route53 {
     }
 
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
-        self.forget_zone(zone);
+        self.zones.forget(zone);
         // Only what the provider answered becomes a zone finding; any error, a `Config` one
         // from the transport (a refused certificate, the URL policy) included, fails the
         // check, so that `credentials_verified` is never reported without an answer.
@@ -379,9 +373,6 @@ pub(crate) fn from_json(
     credentials: &SecretString,
     ctx: &Context,
 ) -> Result<Route53, Error> {
-    Route53::new(
-        config::parse_settings(settings)?,
-        config::parse_credentials(credentials)?,
-        ctx,
-    )
+    let (settings, credentials) = stored::parse(settings, credentials, &config::STORED_FORM)?;
+    Route53::new(settings, credentials, ctx)
 }

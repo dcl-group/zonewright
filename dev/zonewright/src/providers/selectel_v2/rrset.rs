@@ -92,7 +92,7 @@ impl SelectelV2 {
         let refusal = match self.api.create_rrset(zone_id, &rrset).await? {
             Written::Done => return Ok(()),
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 vanished()
             }
             Written::Refused(e) => e,
@@ -131,7 +131,7 @@ impl SelectelV2 {
         {
             Written::Done => Ok(()),
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 Err(vanished())
             }
             Written::Refused(e) => Err(e),
@@ -158,7 +158,7 @@ impl SelectelV2 {
             // The rrset is gone, or the zone identifier is (a zone recreated with the rrset in
             // it). Only a new read under a freshly looked-up zone tells them apart.
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 match self.read_rrset(zone, name, rtype).await?.1 {
                     None => Ok(()),
                     Some(_) => Err(Error::Conflict {

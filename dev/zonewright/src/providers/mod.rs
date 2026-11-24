@@ -42,6 +42,9 @@ pub mod regru;
 pub mod rfc2136;
 pub mod route53;
 pub mod selectel_v2;
+// The parser of the settings and credentials objects, shared by every client.
+#[cfg(feature = "__provider")]
+mod stored;
 pub mod timeweb_cloud;
 pub mod vk_cloud;
 pub mod yandex_360;

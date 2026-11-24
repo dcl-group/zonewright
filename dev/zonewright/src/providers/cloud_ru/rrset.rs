@@ -191,7 +191,7 @@ impl CloudRu {
         let refusal = match self.api.create_record(&record).await? {
             Written::Done => return Ok(()),
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 vanished()
             }
             Written::Refused(e) => e,
@@ -227,7 +227,7 @@ impl CloudRu {
         match self.api.update_record(&prior.id, &update).await? {
             Written::Done => Ok(()),
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 Err(vanished())
             }
             Written::Refused(e) => Err(e),
@@ -248,7 +248,7 @@ impl CloudRu {
             // The record is gone, or the zone identifier is (a zone recreated with the record in
             // it). Only a new read under a freshly looked-up zone tells them apart.
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 match self.read_record(zone, name, rtype).await?.1 {
                     None => Ok(()),
                     Some(_) => Err(Error::Conflict {

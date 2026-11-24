@@ -108,7 +108,7 @@ impl PerRecord for VkCloud {
         match self.api.create_txt(&zone_id, &record).await? {
             Written::Done => Ok(()),
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 Err(vanished())
             }
             // The documented 409 covers a duplicate among other things, and other refusals
@@ -151,7 +151,7 @@ impl PerRecord for VkCloud {
             // The record is gone, or the zone identifier is (a zone recreated with the record
             // in it). Only a new read under a freshly looked-up zone tells them apart.
             Written::NotFound => {
-                self.forget_zone(zone);
+                self.zones.forget(zone);
                 let PerRecordRead::Records(records) = self.read(zone, name).await? else {
                     return Err(vanished());
                 };

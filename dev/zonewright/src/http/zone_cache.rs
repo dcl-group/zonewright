@@ -75,6 +75,12 @@ impl ZoneCache {
         }
     }
 
+    /// Removes the entry of `zone`, whatever identifier it holds. For a "not found" answer that
+    /// puts the zone itself in doubt, and before `check` resolves a zone afresh.
+    pub(crate) fn forget(&self, zone: &DomainName) {
+        self.lock().remove(zone);
+    }
+
     /// Runs the read phase `read` with the identifier of `zone`: the cached one, or one from
     /// `resolve` (which is then cached). When `read` reports [`Attempt::Stale`] for a cached
     /// identifier, the entry is evicted, the zone is resolved afresh, and `read` runs once more
@@ -277,5 +283,36 @@ mod tests {
         assert_eq!(cache.get(&zone()).as_deref(), Some("new"));
         cache.evict(&zone(), "new");
         assert_eq!(cache.get(&zone()), None);
+    }
+
+    /// `forget` removes the entry whatever it holds, the entry of that zone only, and a zone
+    /// without an entry is left alone; the next read resolves the zone afresh.
+    #[tokio::test]
+    async fn forgetting_removes_whatever_is_cached() {
+        let other = DomainName::parse("other.test").unwrap();
+        let cache = ZoneCache::new();
+        cache.forget(&zone());
+        assert_eq!(cache.get(&zone()), None);
+        cache.insert(&zone(), "id-1");
+        cache.insert(&other, "id-2");
+        cache.forget(&zone());
+        assert_eq!(cache.get(&zone()), None);
+        assert_eq!(cache.get(&other).as_deref(), Some("id-2"));
+
+        let (used, ()) = cache
+            .read_zone(
+                &zone(),
+                || async { Ok("id-3".to_owned()) },
+                |_| async { Ok(Attempt::Done(())) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            used,
+            ZoneId {
+                id: "id-3".to_owned(),
+                fresh: true
+            }
+        );
     }
 }

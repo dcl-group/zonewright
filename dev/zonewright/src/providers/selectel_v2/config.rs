@@ -4,12 +4,13 @@
 //! (an application setting now) and plus `project_name` (design section 11.3). They are a
 //! compatibility surface: applications persist them.
 
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::context::Context;
 use crate::error::Error;
 use crate::http::Endpoint;
+use crate::providers::stored::StoredForm;
 use crate::record::{RrsetTtl, Ttl};
 use crate::redact::Detail;
 
@@ -204,38 +205,12 @@ impl SelectelV2Credentials {
     }
 }
 
-/// The settings keys that a settings object must contain.
-const REQUIRED_KEYS: [(&str, &str); 2] = [
-    (
-        "account_id",
-        "the settings lack the required key account_id",
-    ),
-    ("username", "the settings lack the required key username"),
-];
-
-/// Parses the settings object. The deserializer's message can quote the input, so the error
-/// text is fixed apart from the position of the problem and, for a missing key, its name.
-pub(super) fn parse_settings(text: &str) -> Result<SelectelV2Config, Error> {
-    serde_json::from_str(text).map_err(|e| {
-        let message = e.to_string();
-        let missing = REQUIRED_KEYS
-            .iter()
-            .find(|(key, _)| message.starts_with(&format!("missing field `{key}`")));
-        match missing {
-            Some((_, text)) => config(text),
-            None => Error::settings_syntax(e.line(), e.column()),
-        }
-    })
-}
-
-/// Parses the credentials object. Any failure is one fixed text naming the expected keys.
-pub(super) fn parse_credentials(text: &SecretString) -> Result<SelectelV2Credentials, Error> {
-    let credentials: SelectelV2Credentials =
-        serde_json::from_str(text.expose_secret()).map_err(|_| {
-            config("the credentials must be a JSON object with the string key password")
-        })?;
-    Ok(credentials)
-}
+/// The form of the stored configuration, for `from_json`: the settings keys whose absence is
+/// reported by name, and the text of the error for credentials that do not parse.
+pub(super) const STORED_FORM: StoredForm = StoredForm {
+    required_keys: &["account_id", "username"],
+    credentials: "the credentials must be a JSON object with the string key password",
+};
 
 fn config(text: &'static str) -> Error {
     Error::Config {

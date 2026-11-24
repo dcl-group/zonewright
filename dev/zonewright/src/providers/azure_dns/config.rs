@@ -8,12 +8,13 @@
 //! credential. The two hosts and the scope have the public cloud's documented values as
 //! defaults, so that a national cloud is a matter of configuration.
 
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::context::Context;
 use crate::error::Error;
 use crate::http::Endpoint;
+use crate::providers::stored::StoredForm;
 use crate::record::{RrsetTtl, Ttl};
 use crate::redact::Detail;
 
@@ -223,18 +224,12 @@ impl AzureDnsCredentials {
     }
 }
 
-/// Parses the settings object. The deserializer's message can quote the input, so the error
-/// text is built from the position of the problem only.
-pub(super) fn parse_settings(text: &str) -> Result<AzureDnsConfig, Error> {
-    serde_json::from_str(text).map_err(|e| Error::settings_syntax(e.line(), e.column()))
-}
-
-/// Parses the credentials object. Any failure is one fixed text naming the expected key.
-pub(super) fn parse_credentials(text: &SecretString) -> Result<AzureDnsCredentials, Error> {
-    serde_json::from_str(text.expose_secret()).map_err(|_| {
-        config("the credentials must be a JSON object with the string key client_secret")
-    })
-}
+/// The form of the stored configuration, for `from_json`: the settings keys whose absence is
+/// reported by name, and the text of the error for credentials that do not parse.
+pub(super) const STORED_FORM: StoredForm = StoredForm {
+    required_keys: &[],
+    credentials: "the credentials must be a JSON object with the string key client_secret",
+};
 
 pub(super) fn config(text: &'static str) -> Error {
     Error::Config {

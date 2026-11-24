@@ -366,19 +366,27 @@ impl Error {
         }
     }
 
-    /// The `Config` error for a settings object that does not deserialize, for provider clients.
+    /// The `Config` error for a settings object that does not deserialize, for the parser of
+    /// stored configuration (`providers/stored.rs`).
     ///
     /// The text is built from the position only. The deserializer's own message is not used: it
     /// can quote the input.
-    // Called by the clients only: unused when `__provider` is enabled without a provider.
     #[cfg(feature = "__provider")]
-    #[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
     pub(crate) fn settings_syntax(line: usize, column: usize) -> Error {
         Error::Config {
             detail: Detail::new(&format!(
                 "the settings are not a valid settings object (line {line}, column {column}); \
                  unknown keys are refused"
             )),
+        }
+    }
+
+    /// The `Config` error for a settings object without the required key `key`, for the same
+    /// parser. The key is a constant of the crate, never text from the input.
+    #[cfg(feature = "__provider")]
+    pub(crate) fn settings_missing_key(key: &'static str) -> Error {
+        Error::Config {
+            detail: Detail::new(&format!("the settings lack the required key {key}")),
         }
     }
 }

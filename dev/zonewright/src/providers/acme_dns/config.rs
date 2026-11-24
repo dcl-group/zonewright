@@ -19,6 +19,7 @@ use crate::context::Context;
 use crate::error::Error;
 use crate::http::Endpoint;
 use crate::name::DomainName;
+use crate::providers::stored::StoredForm;
 use crate::redact::Detail;
 
 /// Longest subdomain label the server accepts.
@@ -174,24 +175,12 @@ fn valid_subdomain(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
-/// Parses the settings object. The deserializer's message can quote the input, so the error
-/// text is fixed apart from the position of the problem and, for a missing key, its name.
-pub(super) fn parse_settings(text: &str) -> Result<AcmeDnsConfig, Error> {
-    serde_json::from_str(text).map_err(|e| {
-        if e.to_string().starts_with("missing field `server_url`") {
-            config("the settings lack the required key server_url")
-        } else {
-            Error::settings_syntax(e.line(), e.column())
-        }
-    })
-}
-
-/// Parses the credentials object. Any failure is one fixed text naming the expected key.
-pub(super) fn parse_credentials(text: &SecretString) -> Result<AcmeDnsCredentials, Error> {
-    serde_json::from_str(text.expose_secret()).map_err(|_| {
-        config("the credentials must be a JSON object with the string key registrations")
-    })
-}
+/// The form of the stored configuration, for `from_json`: the settings keys whose absence is
+/// reported by name, and the text of the error for credentials that do not parse.
+pub(super) const STORED_FORM: StoredForm = StoredForm {
+    required_keys: &["server_url"],
+    credentials: "the credentials must be a JSON object with the string key registrations",
+};
 
 fn shape() -> Error {
     config(

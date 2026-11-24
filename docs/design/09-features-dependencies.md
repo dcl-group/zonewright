@@ -39,15 +39,16 @@ Three group optional dependencies:
 
 Four name the shared code a provider client is built on, the layers:
 
-| Private feature | Compiled with it                                                                                                                                                                                               | Enabled by                                                                                                                                                        |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `__provider`    | the guard of the per-name locks (`locks.rs`), `Context::locks`, `Error::settings_syntax`, the operation event (`operation.rs`), the TXT value layer (`values.rs`), the re-export of `Request` in `http/mod.rs` | every provider, directly or through `__rrsets`                                                                                                                    |
-| `__rrsets`      | the record-level layer (`rrsets.rs`) and `record::singleton`                                                                                                                                                   | every provider except `acme_dns` and `beget`                                                                                                                      |
-| `__txt_dialect` | `TxtDialect` and `Txt::to_presentation` (`record/txt.rs`)                                                                                                                                                      | the clients that read or write TXT data as text: the providers of `__record_text`, `beget`, `cloud_ru`, `gandi`, `route53`                                        |
-| `__record_text` | `RecordData::from_provider` (`record/data.rs`)                                                                                                                                                                 | `cloudflare`, `digitalocean`, `dnsimple`, `hetzner`, `nicru`, `ovh`, `porkbun`, `regru`, `selectel_v2`, `timeweb_cloud`, `vk_cloud`, `yandex_360`, `yandex_cloud` |
+| Private feature | Compiled with it                                                                                                                                                                                                                                                     | Enabled by                                                                                                                                                        |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `__provider`    | the guard of the per-name locks (`locks.rs`), `Context::locks`, the parser of stored configuration (`providers/stored.rs`) with its two errors, the operation event (`operation.rs`), the TXT value layer (`values.rs`), the re-export of `Request` in `http/mod.rs` | every provider, directly or through `__rrsets`                                                                                                                    |
+| `__rrsets`      | the record-level layer (`rrsets.rs`) and `record::singleton`                                                                                                                                                                                                         | every provider except `acme_dns` and `beget`                                                                                                                      |
+| `__txt_dialect` | `TxtDialect` and `Txt::to_presentation` (`record/txt.rs`)                                                                                                                                                                                                            | the clients that read or write TXT data as text: the providers of `__record_text`, `beget`, `cloud_ru`, `gandi`, `route53`                                        |
+| `__record_text` | `RecordData::from_provider` (`record/data.rs`)                                                                                                                                                                                                                       | `cloudflare`, `digitalocean`, `dnsimple`, `hetzner`, `nicru`, `ovh`, `porkbun`, `regru`, `selectel_v2`, `timeweb_cloud`, `vk_cloud`, `yandex_360`, `yandex_cloud` |
 
-`__provider` turns on `tracing` (the operation event), `__rrsets` enables `__provider` (the
-record-level layer calls the TXT value layer), and `__record_text` enables `__txt_dialect`.
+`__provider` turns on `tracing` (the operation event) and `serde_json` (the parser of stored
+configuration), `__rrsets` enables `__provider` (the record-level layer calls the TXT value layer),
+and `__record_text` enables `__txt_dialect`.
 
 Shared code is conditionally compiled on these features and never on a list of provider features
 (decision 70 of section 13.3). A provider feature names its dependency groups and the layers its
@@ -91,15 +92,16 @@ An application that only needs the inspector enables `inspector` and gets `hicko
 UDP/TCP sockets on top of that, still without a TLS stack.
 
 Shared helpers are not all used by every provider. In builds without `all-providers`, `http/`,
-`crypto/`, `values.rs`, `rrsets.rs`, `operation.rs` and `redact/scrub.rs` allow `dead_code`, as do
-`TxtDialect` (`record/txt.rs`), `RecordData::from_provider` (`record/data.rs`), two helpers of `Ttl`
-(`record/ttl.rs`), `Context::locks` and `Error::settings_syntax`; the constructor and the forwarding
-methods of `AnyProvider` allow unused arguments, which is what they have when no client is compiled.
-The build with all features has none of these allowances, so code no provider uses is still found.
-The condition is always `not(feature = "all-providers")`: a list of the providers that use a helper
-would have to be kept by hand, and it would not cover a private feature enabled by itself. That
-build, which `cargo hack --each-feature` makes for every private feature, compiles a layer or a
-dependency group with no client to use it, and it builds without warnings like every other.
+`crypto/`, `values.rs`, `rrsets.rs`, `operation.rs`, `providers/stored.rs` and `redact/scrub.rs`
+allow `dead_code`, as do `TxtDialect` (`record/txt.rs`), `RecordData::from_provider`
+(`record/data.rs`), two helpers of `Ttl` (`record/ttl.rs`) and `Context::locks`; the constructor and
+the forwarding methods of `AnyProvider` allow unused arguments, which is what they have when no
+client is compiled. The build with all features has none of these allowances, so code no provider
+uses is still found. The condition is always `not(feature = "all-providers")`: a list of the
+providers that use a helper would have to be kept by hand, and it would not cover a private feature
+enabled by itself. That build, which `cargo hack --each-feature` makes for every private feature,
+compiles a layer or a dependency group with no client to use it, and it builds without warnings like
+every other.
 
 ### 9.3 Dependencies
 

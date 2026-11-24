@@ -17,6 +17,7 @@ use crate::provider::{
     AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome, ZoneCheck,
     ZoneInfo, ZoneListing,
 };
+use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
@@ -120,13 +121,6 @@ impl Cloudflare {
         }
     }
 
-    /// Drops the cached identifier of `zone`.
-    pub(super) fn forget_zone(&self, zone: &DomainName) {
-        if let Some(id) = self.zones.get(zone) {
-            self.zones.evict(zone, &id);
-        }
-    }
-
     /// Looks the zone up by name and compares the names exactly. Of several zones with the
     /// name, an active one is preferred.
     async fn find_zone(&self, zone: &DomainName) -> Result<Lookup, Error> {
@@ -146,7 +140,7 @@ impl Cloudflare {
     }
 
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
-        self.forget_zone(zone);
+        self.zones.forget(zone);
         Ok(match self.find_zone(zone).await? {
             Lookup::Found(id) => {
                 self.zones.insert(zone, &id);
@@ -289,9 +283,6 @@ pub(crate) fn from_json(
     credentials: &SecretString,
     ctx: &Context,
 ) -> Result<Cloudflare, Error> {
-    Cloudflare::new(
-        config::parse_settings(settings)?,
-        config::parse_credentials(credentials)?,
-        ctx,
-    )
+    let (settings, credentials) = stored::parse(settings, credentials, &config::STORED_FORM)?;
+    Cloudflare::new(settings, credentials, ctx)
 }

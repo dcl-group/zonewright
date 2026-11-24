@@ -17,6 +17,7 @@ use crate::provider::{
     AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome, ZoneCheck,
     ZoneInfo, ZoneListing,
 };
+use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::rrsets;
@@ -118,13 +119,6 @@ impl CloudRu {
         }
     }
 
-    /// Drops the cached identifier of `zone`.
-    pub(super) fn forget_zone(&self, zone: &DomainName) {
-        if let Some(id) = self.zones.get(zone) {
-            self.zones.evict(zone, &id);
-        }
-    }
-
     /// Looks the zone up by name in the project's listing: there is no endpoint for one zone by
     /// name, and the listing's filter is not used (see `Api::zones`). Two zones of the project
     /// with the name are `Error::Protocol`: the client cannot tell which one holds the records.
@@ -156,7 +150,7 @@ impl CloudRu {
     /// Looks the zone up afresh and reads its records once, which proves that the token may
     /// read them.
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
-        self.forget_zone(zone);
+        self.zones.forget(zone);
         Ok(match self.find_zone(zone).await? {
             Lookup::Found(id) => match self.api.records(zone, &id).await {
                 Ok(_) => {
@@ -317,9 +311,6 @@ pub(crate) fn from_json(
     credentials: &SecretString,
     ctx: &Context,
 ) -> Result<CloudRu, Error> {
-    CloudRu::new(
-        config::parse_settings(settings)?,
-        config::parse_credentials(credentials)?,
-        ctx,
-    )
+    let (settings, credentials) = stored::parse(settings, credentials, &config::STORED_FORM)?;
+    CloudRu::new(settings, credentials, ctx)
 }

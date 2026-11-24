@@ -11,7 +11,8 @@
 //!   capabilities, switched on exactly for what the client implements.
 //! - `config.rs`: the public `…Config` (settings) and `…Credentials` types, their defaults,
 //!   `validate` (everything that can be checked without the network, error texts naming keys,
-//!   never values) and the parsing of the JSON objects for `from_json`.
+//!   never values) and `STORED_FORM`, what the shared parser of the two JSON objects
+//!   (`providers/stored.rs`) needs to know for `from_json`.
 //! - `api.rs`: the provider's HTTP API and nothing else: endpoint constants, wire types, one
 //!   function per endpoint, paging, the error-message extractor and the mapping of statuses the
 //!   transport leaves to the client. Every fact carries its source.
@@ -45,6 +46,7 @@ use crate::provider::{
     AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome, ZoneCheck,
     ZoneInfo, ZoneListing,
 };
+use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
@@ -161,13 +163,6 @@ impl SelectelV2 {
         }
     }
 
-    /// Drops the cached identifier of `zone`.
-    pub(super) fn forget_zone(&self, zone: &DomainName) {
-        if let Some(id) = self.zones.get(zone) {
-            self.zones.evict(zone, &id);
-        }
-    }
-
     /// Looks the zone up by name. There is no endpoint for one zone by name: the listing is
     /// filtered by the name in Unicode and compared exactly, since the filter matches
     /// substrings. Of several zones with the name, one of the token's project is preferred:
@@ -197,7 +192,7 @@ impl SelectelV2 {
     }
 
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
-        self.forget_zone(zone);
+        self.zones.forget(zone);
         Ok(match self.find_zone(zone).await? {
             Lookup::Found(id) => {
                 self.zones.insert(zone, &id);
@@ -350,9 +345,6 @@ pub(crate) fn from_json(
     credentials: &SecretString,
     ctx: &Context,
 ) -> Result<SelectelV2, Error> {
-    SelectelV2::new(
-        config::parse_settings(settings)?,
-        config::parse_credentials(credentials)?,
-        ctx,
-    )
+    let (settings, credentials) = stored::parse(settings, credentials, &config::STORED_FORM)?;
+    SelectelV2::new(settings, credentials, ctx)
 }
