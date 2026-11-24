@@ -85,7 +85,7 @@ pub(super) fn read_txt(content: &str) -> Option<Txt> {
     if !content.trim_start().starts_with('"') {
         return None;
     }
-    RecordData::parse(RecordType::TXT, content)
+    RecordData::parse_provider(RecordType::TXT, content, None)
         .ok()
         .and_then(|data| Txt::from_data(&data).ok())
 }
@@ -97,11 +97,11 @@ pub(super) fn read_content(zone: &DomainName, rtype: RecordType, content: &str) 
             .and_then(|value| value.to_data().ok())
             .unwrap_or_else(|| RecordData::non_canonical(content));
     }
-    let Ok(absolute) = RecordData::parse(rtype, content) else {
+    let Ok(absolute) = RecordData::parse_provider(rtype, content, None) else {
         return RecordData::non_canonical(content);
     };
     // A dotless name (or `@`) is the only text the two readings take differently.
-    if RecordData::parse_relative(rtype, content, zone)
+    if RecordData::parse_provider(rtype, content, Some(zone))
         .ok()
         .as_ref()
         != Some(&absolute)

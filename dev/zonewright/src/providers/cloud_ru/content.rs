@@ -130,7 +130,7 @@ fn read_plain(rtype: RecordType, text: &str) -> Option<RecordData> {
     if text.contains('\\') {
         return None;
     }
-    RecordData::parse(rtype, text).ok()
+    RecordData::parse_provider(rtype, text, None).ok()
 }
 
 /// A and AAAA: the canonical text, which is the documented form (four decimal octets; the

@@ -167,7 +167,7 @@ pub(super) fn read_value(rtype: RecordType, record: &Record) -> RecordData {
 fn read_mx(record: &Record) -> Option<RecordData> {
     let preference: u16 = number(record.priority.as_ref())?;
     let exchange = record.content.as_deref()?;
-    RecordData::parse(RecordType::MX, &format!("{preference} {exchange}")).ok()
+    RecordData::parse_provider(RecordType::MX, &format!("{preference} {exchange}"), None).ok()
 }
 
 /// SRV: the four components of `data`.
@@ -178,9 +178,10 @@ fn read_srv(data: &Value) -> Option<RecordData> {
     let weight: u16 = number(data.get("weight"))?;
     let port: u16 = number(data.get("port"))?;
     let target = text_field(data, "target")?;
-    RecordData::parse(
+    RecordData::parse_provider(
         RecordType::SRV,
         &format!("{priority} {weight} {port} {target}"),
+        None,
     )
     .ok()
 }
@@ -207,9 +208,10 @@ fn read_tlsa(data: &Value) -> Option<RecordData> {
     let selector: u8 = number(data.get("selector"))?;
     let matching: u8 = number(data.get("matching_type"))?;
     let certificate = text_field(data, "certificate")?;
-    RecordData::parse(
+    RecordData::parse_provider(
         RecordType::TLSA,
         &format!("{usage} {selector} {matching} {certificate}"),
+        None,
     )
     .ok()
 }

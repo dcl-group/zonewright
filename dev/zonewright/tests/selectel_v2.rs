@@ -1203,18 +1203,18 @@ async fn selectel_v2_txt_levels_agree() {
     let cases: &[(&str, Option<&str>, &str)] = &[
         // One quoted string.
         (r#""abc""#, Some(r#""abc""#), "abc"),
-        // Several quoted strings, separated by whitespace.
+        // Several quoted strings, with and without whitespace between them: a provider's
+        // answer is not held to the rule that a closing quote is followed by whitespace.
         (r#""ab" "c""#, Some(r#""abc""#), "abc"),
         ("\"ab\"\t\"c\"", Some(r#""abc""#), "abc"),
+        (r#""ab""c""#, Some(r#""abc""#), "abc"),
         // Escapes inside quotes.
         (r#""a\059b""#, Some(r#""a;b""#), "a;b"),
         (r#""a\"b""#, Some(r#""a\"b""#), "ab"),
         // Empty.
         (r#""""#, Some(r#""""#), "x"),
         ("", None, "x"),
-        // Undecided: quoted strings with no whitespace between them, unquoted without and
-        // with spaces, mixed, an unterminated quote.
-        (r#""ab""c""#, None, "abc"),
+        // Undecided: unquoted without and with spaces, mixed, an unterminated quote.
         ("abc", None, "abc"),
         ("ab c", None, "abc"),
         (r"a\059b", None, "a;b"),

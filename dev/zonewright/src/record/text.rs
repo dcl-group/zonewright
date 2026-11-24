@@ -88,12 +88,37 @@ fn read_quoted(bytes: &[u8], mut pos: usize, start: usize) -> Result<usize, Reco
     }
 }
 
+/// Whose text the parser reads. The two readings are one parser and differ in one rule: what
+/// may follow a closing quote (design section 4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// Text an application passes in (`RecordData::parse`, `RecordData::parse_relative`, the
+    /// typed parsers, a stored `RrSet`) and the crate's own canonical text: a closing quote
+    /// ends its field, so only a space, a tab or the end of the text may follow it. `"a""b"`
+    /// and `alpn="h2"port=443` are `RecordError::Syntax`.
+    Strict,
+    /// A provider's answer (`RecordData::parse_provider`, and through it
+    /// `RecordData::from_provider` and `TxtDialect`): a closing quote ends its field whatever
+    /// follows, and what follows is the next field. `"a""b"` is two strings and
+    /// `alpn="h2"port=443` two parameters, as every release up to 0.2.3 read them. No source
+    /// says which providers return a long TXT value as quoted strings with nothing between
+    /// them, so refusing that spelling would turn records the clients have always read into
+    /// non-canonical data on a guess. Everything else is refused as in [`Reading::Strict`].
+    // Constructed by the clients only: unused in a build without a provider.
+    #[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
+    Provider,
+}
+
 /// Fails unless the closing quote at `close` ends its field: the end of the text, a space or a
 /// tab follows it. `"a""b"` and `alpn="h2"port=443` are refused rather than read as two fields:
 /// a field ends at whitespace (RFC 1035 section 5.1: "contiguous characters without interior
 /// spaces", or a string "beginning with a `"` and ending with a `"`"), so what such text means
-/// is its writer's guess.
-fn check_after_quote(bytes: &[u8], close: usize) -> Result<(), RecordError> {
+/// is its writer's guess. The rule of [`Reading::Strict`]; a provider's answer is not held to
+/// it.
+fn check_after_quote(bytes: &[u8], close: usize, reading: Reading) -> Result<(), RecordError> {
+    if reading == Reading::Provider {
+        return Ok(());
+    }
     match bytes.get(close + 1) {
         None | Some(b' ' | b'\t') => Ok(()),
         Some(_) => Err(syntax(format!(
@@ -105,9 +130,9 @@ fn check_after_quote(bytes: &[u8], close: usize) -> Result<(), RecordError> {
 /// Splits presentation text into fields. Accepts any run of spaces and tabs between fields and
 /// around them; rejects parentheses, comments and line breaks outside quotes, line breaks and
 /// control characters anywhere, a quote inside an unquoted field except directly after the
-/// first `=` (the `key="value"` form of SVCB parameters), and a closing quote that is not
-/// followed by a space, a tab or the end of the text.
-pub(crate) fn tokenize(input: &str) -> Result<Vec<Token<'_>>, RecordError> {
+/// first `=` (the `key="value"` form of SVCB parameters), and, in [`Reading::Strict`], a
+/// closing quote that is not followed by a space, a tab or the end of the text.
+pub(crate) fn tokenize(input: &str, reading: Reading) -> Result<Vec<Token<'_>>, RecordError> {
     let bytes = input.as_bytes();
     let mut tokens = Vec::new();
     let mut pos = 0usize;
@@ -121,7 +146,7 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token<'_>>, RecordError> {
             b' ' | b'\t' => pos += 1,
             b'"' => {
                 let close = read_quoted(bytes, pos + 1, pos)?;
-                check_after_quote(bytes, close)?;
+                check_after_quote(bytes, close, reading)?;
                 tokens.push(Token {
                     text: slice(pos + 1, close)?,
                     quoted: true,
@@ -157,7 +182,7 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token<'_>>, RecordError> {
                                 syntax(format!("quote inside an unquoted field at offset {pos}"))
                             })?;
                             let close = read_quoted(bytes, pos + 1, pos)?;
-                            check_after_quote(bytes, close)?;
+                            check_after_quote(bytes, close, reading)?;
                             token = Some(Token {
                                 text: slice(pos + 1, close)?,
                                 quoted: true,

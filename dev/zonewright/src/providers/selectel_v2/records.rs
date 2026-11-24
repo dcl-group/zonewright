@@ -120,7 +120,7 @@ pub(super) fn read_content(zone: &DomainName, rtype: RecordType, content: &str) 
     let absolute = RecordData::from_provider(rtype, content, None, TxtDialect::Presentation);
     // A dotless name (or `@`) is the only text the two readings take differently.
     if absolute.is_canonical()
-        && RecordData::parse_relative(rtype, content, zone)
+        && RecordData::parse_provider(rtype, content, Some(zone))
             .ok()
             .as_ref()
             != Some(&absolute)

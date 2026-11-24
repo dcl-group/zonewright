@@ -109,9 +109,9 @@ Notes on the table:
   ANAME section shows unquoted TXT with spaces and `;`, which the TXT section's rule reads as
   several strings and a comment; the client follows the TXT section (section 13.4, item 26).
 - Selectel v2 reads TXT by one rule at both levels: content that starts with `"` is read by the
-  strict presentation parser (one quoted string or several separated by whitespace), anything else
-  (unquoted, mixed or unterminated content, quoted strings with nothing between them) is
-  non-canonical data at record level and never a value of the client's in the value operations,
+  strict presentation parser in the provider reading of section 4.1 (one quoted string or several,
+  with or without whitespace between them), anything else (unquoted, mixed or unterminated content)
+  is non-canonical data at record level and never a value of the client's in the value operations,
   since its sources show TXT content only "wrapped in `\"`".
 - Every provider whose API allows it has record-level operations. Beget waits until the write form
   of the A and MX records is established: a write at a name must repeat them or deletes them

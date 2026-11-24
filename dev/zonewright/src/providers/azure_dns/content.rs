@@ -365,7 +365,7 @@ fn text_of(rtype: RecordType, item: &Value) -> Option<String> {
 /// otherwise non-canonical data holding the object's JSON text (design section 4.9).
 pub(super) fn read(rtype: RecordType, item: &Value) -> RecordData {
     text_of(rtype, item)
-        .and_then(|text| RecordData::parse(rtype, &text).ok())
+        .and_then(|text| RecordData::parse_provider(rtype, &text, None).ok())
         .unwrap_or_else(|| RecordData::non_canonical(&item.to_string()))
 }
 

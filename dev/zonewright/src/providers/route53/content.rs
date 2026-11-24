@@ -117,7 +117,7 @@ fn read_plain(rtype: RecordType, text: &str) -> Option<RecordData> {
     if text.contains('\\') {
         return None;
     }
-    RecordData::parse(rtype, text).ok()
+    RecordData::parse_provider(rtype, text, None).ok()
 }
 
 /// The canonical text, unless it holds a backslash escape.

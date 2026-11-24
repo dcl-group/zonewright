@@ -4,7 +4,7 @@
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use super::text::{self, Token, syntax};
+use super::text::{self, Reading, Token, syntax};
 use super::wire::{MAX_RDATA, Reader};
 use super::{Caa, Mx, RecordError, RecordType, Srv, Svcb, Tlsa, Txt};
 use crate::name::{DomainName, TargetName};
@@ -27,6 +27,12 @@ impl RecordData {
     /// Fields are separated by spaces or tabs, and a closing quote ends its field: `"a" "b"` is
     /// two strings, while `"a""b"`, `"a"b` and the SVCB parameters `alpn="h2"port=443` are
     /// [`RecordError::Syntax`], not two fields.
+    ///
+    /// This is the rule for text an application passes in, here, to
+    /// [`RecordData::parse_relative`] and in a stored [`RrSet`](super::RrSet). It does not
+    /// decide how a client reads a provider's answer: a provider's text in which a closing
+    /// quote runs into the next field is read as two fields, as before 0.3.0 (design section
+    /// 4.1, `docs/design/04-normalization.md` in the repository).
     pub fn parse(rtype: RecordType, text: &str) -> Result<RecordData, RecordError> {
         Rdata::parse_text(rtype, text, None)?.into_data()
     }
@@ -96,11 +102,28 @@ impl RecordData {
         }
     }
 
-    /// Reads a value as a provider returned it (design section 4.9): the strict parser first,
-    /// with `origin` for providers that spell names relative to the zone (`None`: names are
-    /// absolute) and the client's reading rule for TXT; if that fails, the provider's text kept
-    /// as non-canonical data, trimmed of surrounding whitespace. Never fails and never "fixes up"
-    /// text the parser refuses.
+    /// Parses a value from a provider's answer: [`RecordData::parse`] (with `origin`,
+    /// [`RecordData::parse_relative`]) in the provider reading, [`Reading::Provider`]. The one
+    /// difference is that a closing quote ends its field whatever follows, so `"a""b"` is two
+    /// strings and `alpn="h2"port=443` two parameters, as every release up to 0.2.3 read a
+    /// provider's text. Every client parses provider text through this function, directly or
+    /// through [`RecordData::from_provider`] and `TxtDialect`, and never through the strict
+    /// reading, whose rule was decided for text an application passes in (design section 4.1).
+    // Used by the clients only: unused in a build without a provider (design section 9.2).
+    #[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
+    pub(crate) fn parse_provider(
+        rtype: RecordType,
+        text: &str,
+        origin: Option<&DomainName>,
+    ) -> Result<RecordData, RecordError> {
+        Rdata::parse_text_as(rtype, text, origin, Reading::Provider)?.into_data()
+    }
+
+    /// Reads a value as a provider returned it (design section 4.9): the parser first, in the
+    /// provider reading ([`RecordData::parse_provider`]), with `origin` for providers that spell
+    /// names relative to the zone (`None`: names are absolute) and the client's reading rule
+    /// for TXT; if that fails, the provider's text kept as non-canonical data, trimmed of
+    /// surrounding whitespace. Never fails and never "fixes up" text the parser refuses.
     // Used by the clients with record-level operations (`crate::rrsets`) that read records as
     // text: unused when `__record_text` is enabled without a provider (design section 9.2).
     #[cfg(feature = "__record_text")]
@@ -116,10 +139,7 @@ impl RecordData {
                 .ok_or(RecordError::NotCanonical)
                 .and_then(|value| value.to_data())
         } else {
-            match origin {
-                Some(origin) => RecordData::parse_relative(rtype, text, origin),
-                None => RecordData::parse(rtype, text),
-            }
+            RecordData::parse_provider(rtype, text, origin)
         };
         parsed.unwrap_or_else(|_| RecordData::non_canonical(text))
     }
@@ -287,14 +307,25 @@ pub(crate) fn parse_name(
 }
 
 impl Rdata {
-    /// Parses presentation text for `rtype`, including the RFC 3597 generic form.
+    /// Parses presentation text for `rtype`, including the RFC 3597 generic form, in the strict
+    /// reading: text an application passes in, and the crate's own canonical text.
     pub(crate) fn parse_text(
         rtype: RecordType,
         input: &str,
         origin: Option<&DomainName>,
     ) -> Result<Rdata, RecordError> {
+        Rdata::parse_text_as(rtype, input, origin, Reading::Strict)
+    }
+
+    /// [`Rdata::parse_text`] in the given reading.
+    fn parse_text_as(
+        rtype: RecordType,
+        input: &str,
+        origin: Option<&DomainName>,
+        reading: Reading,
+    ) -> Result<Rdata, RecordError> {
         let kind = Kind::of(rtype);
-        let tokens = text::tokenize(input)?;
+        let tokens = text::tokenize(input, reading)?;
         if tokens.is_empty() {
             return Err(syntax("no data"));
         }
@@ -530,7 +561,7 @@ fn parse_generic(tokens: &[Token<'_>]) -> Result<Vec<u8>, RecordError> {
 mod tests {
     use super::RecordData;
     use crate::name::DomainName;
-    use crate::record::{RecordType, TxtDialect};
+    use crate::record::{RecordError, RecordType, TxtDialect};
 
     #[test]
     fn provider_text_falls_back_to_non_canonical() {
@@ -562,10 +593,11 @@ mod tests {
             (RecordType::SRV, "0 0 0"),
             (RecordType::AAAA, "2001:db8::zz"),
             (RecordType::TXT, "\"open"),
-            // A closing quote that does not end its field: not read as two fields.
-            (RecordType::TXT, "\"ab\"\"c\""),
+            // Refused in both readings: a quoted string next to an unquoted one, and one
+            // field too many.
+            (RecordType::TXT, "\"ab\"c"),
             (RecordType::CAA, "0 issue \"ca.example.net\"\"x\""),
-            (RecordType::HTTPS, "1 . alpn=\"h2\"port=443"),
+            (RecordType::CAA, "0 issue \"ca.example.net\"x"),
         ] {
             let data = RecordData::from_provider(rtype, text, None, TxtDialect::Auto);
             assert!(!data.is_canonical(), "{rtype} {text}");
@@ -581,5 +613,75 @@ mod tests {
         );
         assert!(mx.is_canonical());
         assert_eq!(mx.as_str(), "10 mail.example.org.");
+    }
+
+    /// The rule that a closing quote ends its field is for text an application passes in. A
+    /// provider's answer is read as every release up to 0.2.3 read it: the quote ends the
+    /// field whatever follows, and what follows is the next field. Everything else the parser
+    /// refuses, it refuses in both readings.
+    #[test]
+    fn a_provider_answer_is_not_held_to_the_closing_quote_rule() {
+        let zone = DomainName::parse("example.org").unwrap();
+        for (rtype, text, canonical) in [
+            (RecordType::TXT, "\"ab\"\"c\"", "\"abc\""),
+            (RecordType::TXT, "\"ab\" \"c\"\"d\"", "\"abcd\""),
+            (
+                RecordType::HTTPS,
+                "1 . alpn=\"h2\"port=443",
+                "1 . alpn=\"h2\" port=443",
+            ),
+            (
+                RecordType::SVCB,
+                "1 . key65280=\"a\"key65281=\"b\"",
+                "1 . key65280=\"a\" key65281=\"b\"",
+            ),
+        ] {
+            // The application's text: refused, naming the quote.
+            for strict in [
+                RecordData::parse(rtype, text),
+                RecordData::parse_relative(rtype, text, &zone),
+            ] {
+                match strict {
+                    Err(RecordError::Syntax { detail }) => assert!(
+                        detail.starts_with("no whitespace after the closing quote"),
+                        "{rtype} {text}: {detail}"
+                    ),
+                    other => panic!("{rtype} {text}: {other:?}"),
+                }
+            }
+            // The provider's text: read, with and without an origin and through the dialects.
+            for origin in [None, Some(&zone)] {
+                let parsed = RecordData::parse_provider(rtype, text, origin).unwrap();
+                assert_eq!(parsed.as_str(), canonical, "{rtype} {text}");
+                for dialect in [TxtDialect::Auto, TxtDialect::Presentation] {
+                    let data = RecordData::from_provider(rtype, text, origin, dialect);
+                    assert!(data.is_canonical(), "{rtype} {text}");
+                    assert_eq!(data.as_str(), canonical, "{rtype} {text}");
+                }
+            }
+            // What the provider reading gives is canonical text, which the strict one reads.
+            assert_eq!(
+                RecordData::parse(rtype, canonical).unwrap().as_str(),
+                canonical
+            );
+        }
+        // Apart from that one rule the readings agree: what one refuses, the other refuses.
+        for (rtype, text) in [
+            (RecordType::TXT, "\"open"),
+            (RecordType::TXT, "\"a\"b"),
+            (RecordType::TXT, "a\"b\""),
+            (RecordType::TXT, "\"a\" ; comment"),
+            (RecordType::TXT, "( \"a\" )"),
+            (RecordType::CAA, "0 issue \"ca.example.net\"x"),
+            (RecordType::CAA, "0 issue \"ca.example.net\"\"x\""),
+            (RecordType::MX, "10 \"mail.example.org.\""),
+            (RecordType::HTTPS, "1 . alpn=h2\"h3\""),
+        ] {
+            assert!(RecordData::parse(rtype, text).is_err(), "{rtype} {text}");
+            assert!(
+                RecordData::parse_provider(rtype, text, None).is_err(),
+                "{rtype} {text}"
+            );
+        }
     }
 }

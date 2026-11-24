@@ -344,10 +344,9 @@ Added later:
     where zone-file text ends a field at whitespace; the crate's own canonical text never has such a
     field, and two clients (Yandex Cloud, and Route 53 at record level) already took strings with
     nothing between them for text whose meaning is not established. Such text is now a syntax error
-    for every type. A provider's text of this kind therefore stops being read as a value by the
-    clients that read with the strict parser: it is non-canonical data, kept and written back as it
-    is, as any other text the parser refuses. Rejected: a lenient mode for provider text, which
-    would keep two readings of the same text in the crate.
+    for every type in text an application passes in: `RecordData::parse`,
+    `RecordData::parse_relative` and a stored `RrSet`. The rule is not applied to a provider's
+    answer (decision 99).
 83. **Wire SVCB data with `mandatory` keys out of order is malformed.** Decided by the maintainer on
     2026-11-24. Sections 4.6 and 4.8. RFC 9460 section 8 fixes the order of the keys on the wire
     (strictly increasing) and section 2.2 calls a value that is not in the expected format
@@ -555,5 +554,22 @@ Added later:
     `UnsupportedRecordType`, `NameOutsideZone`) without the field, which rests on no client ever
     deciding one of them after a request and is untrue for a refused certificate; a second error
     type that wraps the kind and the flag, which changes every signature for the same information.
+99. **A provider's answer is read as before 0.3.0: there a closing quote ends its field whatever
+    follows.** 2026-11-24. Sections 4.1, 4.4 and 4.9. Decision 82 was made for text an application
+    passes in. Its first implementation applied the rule to the clients as well, because they read a
+    provider's text with the same parser (`RecordData::from_provider`, the `Presentation` and `Auto`
+    dialects, and direct calls in several clients): a TXT record that a provider returns as quoted
+    strings with nothing between them stopped being a value and became non-canonical data, which
+    `add_txt_value` puts a duplicate next to and `remove_txt_value` answers `NotPresent` for. No
+    source says which providers answer in that spelling, a long TXT value is where it is most
+    likely, and a stricter reading of provider answers was not what the maintainer decided. The
+    parser therefore has two readings that differ in this one rule. The strict one is the public
+    API. The provider reading is the tokenizer of 0.2.3 unchanged, behind the crate-private
+    `RecordData::parse_provider`, and every client parses provider text through it, so each client
+    reads a provider's answer exactly as 0.2.3 did, including the two (Yandex Cloud, and Route 53 at
+    record level) whose own rule refuses strings with nothing between them. Rejected: one strict
+    reading for both, which changes what is read from providers on a guess; relaxing the public
+    parser again, which undoes decision 82; a setting, which asks the application a question about
+    the provider's API that the crate cannot answer either.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

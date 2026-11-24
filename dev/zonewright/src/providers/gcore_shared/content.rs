@@ -129,7 +129,7 @@ pub(super) fn read(rtype: RecordType, content: &[Value]) -> RecordData {
             .map(element)
             .collect::<Option<Vec<String>>>()
             .filter(|parts| !parts.is_empty())
-            .and_then(|parts| RecordData::parse(rtype, &parts.join(" ")).ok()),
+            .and_then(|parts| RecordData::parse_provider(rtype, &parts.join(" "), None).ok()),
     };
     canonical.unwrap_or_else(|| opaque(content))
 }

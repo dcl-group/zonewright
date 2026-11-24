@@ -139,8 +139,9 @@ impl Txt {
 #[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TxtDialect {
-    /// Zone-file text: quoted character-strings with escapes. Read with the strict parser; write
-    /// the canonical text.
+    /// Zone-file text: quoted character-strings with escapes. Read with the parser in the
+    /// provider reading (`RecordData::parse_provider`: quoted strings with nothing between
+    /// them are read as several strings, as up to 0.2.3); write the canonical text.
     Presentation,
     /// The value itself, unquoted and unescaped. Read the string's bytes as the data; write the
     /// data as a string.
@@ -156,7 +157,7 @@ impl TxtDialect {
     /// keeps the text as an opaque value (design sections 3.5 and 4.9).
     pub(crate) fn read(self, text: &str) -> Option<Txt> {
         match self {
-            TxtDialect::Presentation => RecordData::parse(RecordType::TXT, text)
+            TxtDialect::Presentation => RecordData::parse_provider(RecordType::TXT, text, None)
                 .ok()
                 .and_then(|data| Txt::from_data(&data).ok()),
             TxtDialect::Raw => Txt::new(text.as_bytes()).ok(),
@@ -187,6 +188,7 @@ impl TxtDialect {
 #[cfg(feature = "__txt_dialect")]
 mod tests {
     use super::{Txt, TxtDialect};
+    use crate::record::{RecordData, RecordType};
 
     fn txt(data: &str) -> Txt {
         Txt::new(data.as_bytes()).unwrap()
@@ -200,10 +202,16 @@ mod tests {
         assert_eq!(d.read("plain"), Some(txt("plain")));
         assert_eq!(d.read("two words"), None);
         assert_eq!(d.read(r#""open"#), None);
-        // Strings with no whitespace between them are not zone-file text: undecoded, so the
-        // client keeps the provider's text as it is.
-        assert_eq!(d.read(r#""a""b""#), None);
+        // A provider's text: a closing quote ends its string whatever follows, so strings with
+        // nothing between them are joined, as up to 0.2.3. The strict rule of
+        // `RecordData::parse` does not apply to it.
+        assert_eq!(d.read(r#""a""b""#), Some(txt("ab")));
+        assert_eq!(d.read(r#""a" "b""c""#), Some(txt("abc")));
+        assert_eq!(d.read(r#""a\"""b""#), Some(txt("a\"b")));
+        assert!(RecordData::parse(RecordType::TXT, r#""a""b""#).is_err());
+        // A quoted string and an unquoted one are refused in both readings.
         assert_eq!(d.read(r#""a"b"#), None);
+        assert_eq!(d.read(r#"a"b""#), None);
     }
 
     #[test]
@@ -219,7 +227,7 @@ mod tests {
         assert_eq!(d.read(r#""a" "b""#), Some(txt("ab")));
         assert_eq!(d.read("v=spf1 -all"), Some(txt("v=spf1 -all")));
         assert_eq!(d.read(r#""broken"#), None);
-        assert_eq!(d.read(r#""a""b""#), None);
+        assert_eq!(d.read(r#""a""b""#), Some(txt("ab")));
     }
 
     #[test]

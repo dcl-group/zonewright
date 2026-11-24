@@ -1759,6 +1759,49 @@ async fn desec_reads_provider_spellings() {
     assert_eq!(writes(&mock), 0);
 }
 
+/// Quoted strings with nothing between them, in the provider's answer: read as the strings
+/// joined, as up to 0.2.3, at both levels. `RecordData::parse` refuses the same text, but its
+/// rule is for text an application passes in.
+#[tokio::test]
+async fn desec_reads_quoted_strings_with_nothing_between_them() {
+    let (mock, client) = setup().await;
+    let glued = "\"ab\"\"c\"";
+    assert!(RecordData::parse(RecordType::TXT, glued).is_err());
+    mock.control()
+        .insert_rrset("example.org", NAME, "TXT", 3600, &[glued]);
+    let read = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, rrset(NAME, RecordType::TXT, Some(3600), &["\"abc\""]));
+    assert_eq!(
+        add(&client, "abc").await.unwrap(),
+        AddOutcome::AlreadyPresent
+    );
+    assert_eq!(writes(&mock), 0);
+
+    // The same for the parameters of an HTTPS record.
+    let https = "1 . alpn=\"h2\"port=443";
+    assert!(RecordData::parse(RecordType::HTTPS, https).is_err());
+    mock.control()
+        .insert_rrset("example.org", REC, "HTTPS", 3600, &[https]);
+    let read = client
+        .get_rrset(&zone(), &dn(REC), RecordType::HTTPS)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read,
+        rrset(
+            REC,
+            RecordType::HTTPS,
+            Some(3600),
+            &["1 . alpn=\"h2\" port=443"]
+        )
+    );
+}
+
 /// Values of another type than TXT whose canonical text needs an escape are not sent
 /// (`InvalidInput` after the read, nothing written); a foreign record the client cannot read is
 /// non-canonical and replaced, never matched.

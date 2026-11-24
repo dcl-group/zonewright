@@ -14,12 +14,22 @@ exactly when they are the same record.
   trailing whitespace, no comment, no parentheses, no `$` directive.
 - Parsing accepts any run of spaces and tabs between fields, and leading and trailing whitespace. It
   rejects parentheses, comments and line breaks.
-- A field ends at whitespace. A closing quote is followed by a space, a tab or the end of the text;
-  anything else is a syntax error, for a quoted string (`"a""b"`, `"a"b`) and for the `key="value"`
-  form of SVCB parameters (`alpn="h2"port=443`) alike (decided by the maintainer on 2026-11-24,
-  decision 82 of section 13.3; before, the quote ended the field and the text behind it was read as
-  the next one). Canonical text always has the space, so the parser reads everything the crate
-  writes.
+- A field ends at whitespace. In text an application passes in (`RecordData::parse`,
+  `RecordData::parse_relative`, a stored `RrSet`), a closing quote is followed by a space, a tab or
+  the end of the text; anything else is a syntax error, for a quoted string (`"a""b"`, `"a"b`) and
+  for the `key="value"` form of SVCB parameters (`alpn="h2"port=443`) alike (decided by the
+  maintainer on 2026-11-24, decision 82 of section 13.3; before, the quote ended the field and the
+  text behind it was read as the next one). Canonical text always has the space, so the parser reads
+  everything the crate writes.
+- A provider's answer is not held to that rule. The parser has two readings, which differ in this
+  one point and in nothing else: the strict reading above, and the provider reading, in which a
+  closing quote ends its field whatever follows and what follows is the next field, so `"a""b"` is
+  two strings and `alpn="h2"port=443` two parameters, as in every release up to 0.2.3 (decision 99
+  of section 13.3). The clients parse provider text in the provider reading only, through the
+  crate-private `RecordData::parse_provider`, which `RecordData::from_provider` (section 4.9) and
+  the TXT dialects (section 4.4) call; nothing public reaches it. Where a section or a comment says
+  that a client reads a provider's text "with the strict parser", it is this parser in the provider
+  reading.
 - Decimal integers are written without sign and without leading zeros. Parsing accepts leading zeros
   and rejects values outside the field's range (`OutOfRange`).
 - Hexadecimal data is written lowercase without spaces. Parsing accepts either case and whitespace
@@ -116,22 +126,28 @@ Provider dialects. Clients do not pass TXT through `RecordData::parse` blindly, 
 disagree on what the text in their API means. Each client declares one reading rule and one writing
 rule from this private set, and the provider table records which:
 
-- `Presentation`: the API carries zone-file text as above. Read with the strict parser; write the
-  canonical text.
+- `Presentation`: the API carries zone-file text as above. Read with the strict parser in the
+  provider reading of section 4.1; write the canonical text.
 - `Raw`: the API carries the value itself, unquoted and unescaped. Read the string's bytes as the
   data; write the data as a string. A value that is not valid UTF-8, or that the provider is not
   known to accept unchanged, cannot be written and is `InvalidInput`.
 - `Auto` (read only): text that starts with `"` is read as `Presentation`, anything else as `Raw`.
   For APIs observed or documented to return both spellings.
 
-`Presentation` and `Auto` read with the strict parser, so text it refuses is not decoded: quoted
-strings with nothing between them, for example. No source says what a provider means by such text,
-so the record is non-canonical data at record level (section 4.9) and a foreign value in the TXT
-value operations (section 3.5), which leave it as it is; a read never fails because of it.
+`Presentation` and `Auto` read in the provider reading: a provider's TXT record of quoted strings
+with nothing between them (`"a""b"`) is the strings joined, as in every release up to 0.2.3. No
+source says which providers return a long value in that spelling, so the rule for an application's
+text is not applied to it (decision 99 of section 13.3). Text the parser refuses in both readings,
+an unterminated quote or a quoted string next to an unquoted one, is not decoded: the record is
+non-canonical data at record level (section 4.9) and a foreign value in the TXT value operations
+(section 3.5), which leave it as it is; a read never fails because of it.
 
 Two clients read by a rule of their own, shared by their record level and their TXT value operations
 so that both agree on what a record holds: Selectel v2 reads only quoted content, as `Presentation`,
-and Yandex Cloud reads the master-file strings its documentation names (section 11.2).
+and Yandex Cloud reads the master-file strings its documentation names (section 11.2). Yandex
+Cloud's rule, and the one Route 53 reads TXT by at record level, take strings with nothing between
+them for text whose meaning is not established, as they did in 0.2.3: that is each client's own
+rule, not the parser's, and the provider reading does not change it.
 
 Until a source establishes how a provider treats quotes, backslashes, spaces and non-ASCII bytes in
 TXT, its client sets `txt_plain_only` and accepts only `Txt::is_plain` values in the TXT value
@@ -222,12 +238,12 @@ definition of each canonical form.
 
 ### 4.9 Non-canonical data
 
-A client reads provider text with a private constructor that first tries the strict parser (with the
-provider's TXT dialect and name convention). If that fails, the value is kept as the provider's
-text, trimmed of surrounding whitespace, and marked non-canonical. A client may also keep text the
-strict parser accepts as non-canonical where the provider's reading of it is not established (a name
-without the trailing dot inside a value, text with a backslash); such a value stays non-canonical
-through a storage round trip.
+A client reads provider text with a private constructor that first tries the strict parser in the
+provider reading of section 4.1 (with the provider's TXT dialect and name convention). If that
+fails, the value is kept as the provider's text, trimmed of surrounding whitespace, and marked
+non-canonical. A client may also keep text the strict parser accepts as non-canonical where the
+provider's reading of it is not established (a name without the trailing dot inside a value, text
+with a backslash); such a value stays non-canonical through a storage round trip.
 
 - `is_canonical()` is false; `to_wire` and the typed `from_data` fail with `NotCanonical`.
 - It still compares by text, so an application sees it as a distinct value and a listing never fails

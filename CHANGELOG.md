@@ -148,14 +148,12 @@ of closing the connection ("Fixed").
   two parameters. Both are now refused. Text of this shape that was refused for another reason
   (`"a"b` for TXT, `0 issue "ca.example.net"x` for CAA) is refused with the new text. An application
   that builds such text writes a space between the fields; text the crate produced always has one,
-  so a stored `RrSet` deserializes as before. The clients read a provider's text with the same
-  parser, and what it refuses is kept as non-canonical data, never an error. A TXT record that a
-  provider returns as quoted strings with nothing between them is therefore no longer read as the
-  strings joined: `list_rrsets` and `get_rrset` report it with `RecordData::is_canonical()` false
-  and the provider's text, `add_txt_value` of the joined value puts it next to the record instead of
-  answering `AlreadyPresent`, `remove_txt_value` answers `NotPresent`, and a write keeps the record
-  as it is. The same holds for a value of another type in which a quoted field runs into the next
-  one. Yandex Cloud, and Route 53 in `list_rrsets` and `get_rrset`, already read such text this way.
+  so a stored `RrSet` deserializes as before. The rule is for text an application passes in. It does
+  not change how a client reads a provider's answer: a TXT record that a provider returns as quoted
+  strings with nothing between them is read as the strings joined, and SVCB or HTTPS parameters that
+  run into each other as several parameters, by `list_rrsets`, `get_rrset` and the TXT value
+  operations, exactly as in 0.2.3. Yandex Cloud, and Route 53 in `list_rrsets` and `get_rrset`, took
+  such TXT text for data whose meaning is not established in 0.2.3 and still do.
 - `RecordData::from_wire` refuses SVCB and HTTPS data whose `mandatory` parameter lists its keys out
   of strictly increasing order or lists one twice (RFC 9460 section 8; section 2.2 calls such a
   record malformed): `RecordError::Syntax`, "the keys of the mandatory parameter are not in strictly

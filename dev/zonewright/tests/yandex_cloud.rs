@@ -2117,6 +2117,13 @@ async fn yandex_cloud_reads_provider_spellings() {
             "1 . alpn=h2 port=8443",
             "1 . alpn=\"h2\" port=8443",
         ),
+        // A closing quote that runs into the next parameter: two parameters in a provider's
+        // answer, as up to 0.2.3 (`RecordData::parse` refuses such text from an application).
+        (
+            "SVCB",
+            "1 . alpn=\"h2\"port=8443",
+            "1 . alpn=\"h2\" port=8443",
+        ),
     ] {
         let name = format!("{}.example.org", rtype.to_lowercase());
         control.insert_rrset(ZONE, &name, rtype, "600", &[provider]);

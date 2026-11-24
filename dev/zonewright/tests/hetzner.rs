@@ -2900,10 +2900,12 @@ async fn hetzner_escapes_and_non_canonical_data() {
         stored(&mock, "odd.example.org", "NS"),
         [odd.clone(), "ns1.example.net.".to_owned()]
     );
-    // Quoted strings with no whitespace between them: the parser refuses the text, so it is
-    // non-canonical data like any other text it refuses, never a failed read, and is written
-    // back unchanged.
+    // Quoted strings with no whitespace between them, in the provider's answer: read as the
+    // strings joined, as up to 0.2.3. The rule that a closing quote must be followed by
+    // whitespace holds for text an application passes in (`RecordData::parse` refuses this
+    // text) and not for what a provider returns. Both levels read the record as the value.
     let glued = "\"ab\"\"c\"";
+    assert!(RecordData::parse(RecordType::TXT, glued).is_err());
     control.insert_rrset(
         "example.org",
         "glued.example.org",
@@ -2916,22 +2918,25 @@ async fn hetzner_escapes_and_non_canonical_data() {
         .await
         .unwrap()
         .unwrap();
-    assert!(!listed.records()[0].is_canonical());
-    assert_eq!(listed.records()[0].as_str(), glued);
-    let mut members = listed.records().to_vec();
-    members.push(rd(RecordType::TXT, "\"plain\""));
-    let extended = RrSet::new(dn("glued.example.org"), RecordType::TXT, None, members).unwrap();
+    assert_eq!(listed.records(), [rd(RecordType::TXT, "\"abc\"")]);
+    let before = record_writes(&mock);
     assert_eq!(
         client
-            .set_rrset(&zone(), &extended, Expect::Matches(&listed))
+            .add_txt_value(&zone(), &dn("glued.example.org"), &txt("abc"), None)
             .await
             .unwrap(),
-        SetOutcome::Replaced
+        AddOutcome::AlreadyPresent
     );
+    assert_eq!(record_writes(&mock), before);
+    assert_eq!(stored(&mock, "glued.example.org", "TXT"), [glued]);
     assert_eq!(
-        stored(&mock, "glued.example.org", "TXT"),
-        [glued, "\"plain\""]
+        client
+            .remove_txt_value(&zone(), &dn("glued.example.org"), &txt("abc"))
+            .await
+            .unwrap(),
+        RemoveOutcome::RrsetDeleted
     );
+    assert!(stored(&mock, "glued.example.org", "TXT").is_empty());
     // The only public way to build non-canonical data is to deserialize a stored set.
     let introduced: RrSet = serde_json::from_value(serde_json::json!({
         "name": "new.example.org.",

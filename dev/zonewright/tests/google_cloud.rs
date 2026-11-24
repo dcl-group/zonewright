@@ -1475,6 +1475,28 @@ async fn google_cloud_txt_dialect() {
     );
 }
 
+/// Quoted strings with nothing between them, in the provider's answer: read as the strings
+/// joined, as up to 0.2.3, at both levels. `RecordData::parse` refuses the same text, but its
+/// rule is for text an application passes in.
+#[tokio::test]
+async fn google_cloud_reads_quoted_strings_with_nothing_between_them() {
+    let (mock, client) = setup().await;
+    let glued = "\"ab\"\"c\"";
+    assert!(RecordData::parse(RecordType::TXT, glued).is_err());
+    mock.control().insert_rrset(ZONE, NAME, "TXT", 60, &[glued]);
+    let read = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, rrset(NAME, RecordType::TXT, Some(60), &["\"abc\""]));
+    assert_eq!(
+        add(&client, "abc").await.unwrap(),
+        AddOutcome::AlreadyPresent
+    );
+    assert_eq!(writes(&mock), 0);
+}
+
 /// Only a public managed zone is used: a zone held as a private zone only is not found, with a
 /// detail; two public zones of one name are `Config`, and `check` says why.
 #[tokio::test]

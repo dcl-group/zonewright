@@ -108,7 +108,7 @@ pub(super) fn read(rtype: RecordType, text: &str) -> RecordData {
     } else if text.contains('\\') || !names_absolute(rtype, text) {
         None
     } else {
-        RecordData::parse(rtype, text).ok()
+        RecordData::parse_provider(rtype, text, None).ok()
     };
     canonical.unwrap_or_else(|| RecordData::non_canonical(text))
 }

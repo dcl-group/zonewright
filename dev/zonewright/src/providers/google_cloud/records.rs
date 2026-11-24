@@ -85,7 +85,7 @@ const MAX_TXT: usize = 1000;
 // enclosed "in quotation marks"). lego writes the ACME value unquoted and unquotes what it reads
 // (googlecloud.go:232 and 466-473), so both forms are read.
 pub(super) fn read_txt(text: &str) -> Option<Txt> {
-    RecordData::parse(RecordType::TXT, text)
+    RecordData::parse_provider(RecordType::TXT, text, None)
         .ok()
         .and_then(|data| Txt::from_data(&data).ok())
 }
@@ -97,11 +97,15 @@ pub(super) fn read_content(zone: &DomainName, rtype: RecordType, text: &str) -> 
             .and_then(|value| value.to_data().ok())
             .unwrap_or_else(|| RecordData::non_canonical(text));
     }
-    let Ok(absolute) = RecordData::parse(rtype, text) else {
+    let Ok(absolute) = RecordData::parse_provider(rtype, text, None) else {
         return RecordData::non_canonical(text);
     };
     // A dotless name (or `@`) is the only text the two readings take differently.
-    if RecordData::parse_relative(rtype, text, zone).ok().as_ref() != Some(&absolute) {
+    if RecordData::parse_provider(rtype, text, Some(zone))
+        .ok()
+        .as_ref()
+        != Some(&absolute)
+    {
         return RecordData::non_canonical(text);
     }
     absolute
