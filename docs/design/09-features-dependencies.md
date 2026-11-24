@@ -92,8 +92,8 @@ An application that only needs the inspector enables `inspector` and gets `hicko
 UDP/TCP sockets on top of that, still without a TLS stack.
 
 Shared helpers are not all used by every provider. In builds without `all-providers`, `http/`,
-`crypto/`, `values.rs`, `rrsets.rs`, `operation.rs`, `applied.rs`, `providers/stored.rs` and
-`redact/scrub.rs` allow `dead_code`, as do `TxtDialect` (`record/txt.rs`),
+`crypto/`, `values.rs`, `rrsets.rs`, `operation.rs`, `applied.rs`, `scoped.rs`,
+`providers/stored.rs` and `redact/scrub.rs` allow `dead_code`, as do `TxtDialect` (`record/txt.rs`),
 `RecordData::from_provider` (`record/data.rs`), two helpers of `Ttl` (`record/ttl.rs`) and
 `Context::locks`; the constructor and the forwarding methods of `AnyProvider` allow unused
 arguments, which is what they have when no client is compiled. The build with all features has none

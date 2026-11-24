@@ -8,10 +8,9 @@
 //! request that changes state may have been applied, and the call reads the answer when the
 //! work is done (`operation::Call::observe`).
 //!
-//! The record of a call is carried in a thread-local slot for the time its future is being
-//! polled, and kept in the future between polls: nothing is shared between calls, nothing is
-//! allocated, and a call polled on several threads in turn keeps one record. Work that a call
-//! hands to another task would report to nobody; no client does that.
+//! The record of a call is a value of the call's future (`scoped`): nothing is shared between
+//! calls, nothing is allocated, and a call polled on several threads in turn keeps one record.
+//! Work that a call hands to another task would report to nobody; no client does that.
 
 // Design section 9.2: with a private layer feature enabled by itself there is a transport and
 // no call, or the reverse, so builds without `all-providers` allow unused code here; the build
@@ -19,24 +18,20 @@
 #![cfg_attr(not(feature = "all-providers"), allow(dead_code))]
 
 use std::cell::Cell;
-use std::future::{Future, poll_fn};
-use std::pin::pin;
+use std::future::Future;
+
+use crate::scoped;
 
 thread_local! {
-    /// `Some` while the future of a tracked call is being polled on this thread: whether the
-    /// call has reported a request that may have been applied.
-    static CURRENT: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Whether the call being polled has reported a request that may have been applied.
+    static REPORTED: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Reports to the call being polled that a request that changes the provider's state may have
 /// been applied: it may have reached the provider, and the provider did not refuse it. Outside
 /// a tracked call nothing happens.
 pub(crate) fn note() {
-    CURRENT.with(|current| {
-        if current.get().is_some() {
-            current.set(Some(true));
-        }
-    });
+    scoped::update(&REPORTED, |_| true);
 }
 
 /// Runs `work`, the work of one call, and returns its output together with whether [`note`] was
@@ -44,35 +39,7 @@ pub(crate) fn note() {
 ///
 /// The future is `Send` whenever `work` is: between polls it holds `work` and one flag.
 pub(crate) async fn track<F: Future>(work: F) -> (F::Output, bool) {
-    let mut work = pin!(work);
-    let mut noted = false;
-    let output = poll_fn(|cx| {
-        let _scope = Scope::enter(&mut noted);
-        work.as_mut().poll(cx)
-    })
-    .await;
-    (output, noted)
-}
-
-/// One poll of a tracked call: its record is in [`CURRENT`] from `enter` to the drop, also when
-/// the poll panics, and the record of an enclosing call is put back afterwards.
-struct Scope<'a> {
-    noted: &'a mut bool,
-    outer: Option<bool>,
-}
-
-impl<'a> Scope<'a> {
-    fn enter(noted: &'a mut bool) -> Scope<'a> {
-        let outer = CURRENT.with(|current| current.replace(Some(*noted)));
-        Scope { noted, outer }
-    }
-}
-
-impl Drop for Scope<'_> {
-    fn drop(&mut self) {
-        let inner = CURRENT.with(|current| current.replace(self.outer));
-        *self.noted = inner.unwrap_or(*self.noted);
-    }
+    scoped::run(&REPORTED, false, work).await
 }
 
 #[cfg(test)]

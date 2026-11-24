@@ -295,5 +295,9 @@ Added later:
     out up to the inline limit of 30 s, and a longer one ends the attempts instead of being
     undercut. A body over the 4 MiB limit no longer turns a 5xx answer or a 429 into the
     non-retryable `Protocol`.
+75. **A listing is bounded in bytes as well as in pages: 64 MiB.** Decided by the maintainer on
+    2026-11-24. Section 5.4. A thousand pages of 4 MiB are 4 GiB; the bound is on the response
+    bodies read, measured where they are read, because the page loop sees only items and a bound on
+    items would mean something else for every provider.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

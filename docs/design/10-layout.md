@@ -36,6 +36,8 @@ dev/
                          (section 5.6)                                          (__provider)
       applied.rs         what a call did before it failed, for `Error::maybe_applied`
                          (section 5.3)                                (__provider or __http)
+      scoped.rs          a value carried by one future and reachable from the code it calls
+                         (sections 5.3, 5.4)                          (__provider or __http)
       redact.rs          Detail
       redact/scrub.rs    Scrubber                                                 (__http)
       id.rs              ProviderId

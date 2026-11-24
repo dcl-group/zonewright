@@ -700,6 +700,33 @@ async fn an_oversized_429_answer_is_a_rate_limit() {
     assert_eq!(server.log().len(), 1);
 }
 
+/// The transport reports what it reads to the listing whose page is being fetched, so a
+/// listing of answers at the size limit ends at the input limit, not after a thousand pages:
+/// seventeen answers of 4 MiB are the first to pass 64 MiB.
+#[tokio::test]
+async fn a_listing_is_bounded_by_what_the_transport_reads() {
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().always().respond(200, vec![b'x'; BODY_LIMIT]));
+    let http = default_http();
+    let e = super::pager::collect(0u32, |page| {
+        let (http, server) = (&http, &server);
+        async move {
+            let response = http.send(&get(server, "/big")).await?;
+            Ok(super::pager::Page {
+                items: vec![response.body().len()],
+                next: Some(page + 1),
+            })
+        }
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(e.to_string().contains("larger than 64 MiB"), "{e}");
+    assert_eq!(server.log().len(), 17);
+}
+
 #[tokio::test]
 async fn body_at_the_limit_is_read() {
     let server = ok_server().await;

@@ -1,17 +1,48 @@
-//! Page loops with a hard page limit (design section 5.4).
+//! The page loop, with hard limits on pages and on input (design section 5.4).
 //!
 //! A listing follows cursors, page numbers and tokens only; a URL returned by the provider is
-//! never requested. A listing that would need more than [`MAX_PAGES`] pages, or whose next
-//! cursor is one it has already read from, fails with `Error::Protocol` instead of being
-//! returned in part.
+//! never requested. A listing that would need more than [`MAX_PAGES`] pages, that reads more
+//! than [`MAX_LISTING_BYTES`] of answers, or whose next cursor is one it has already read from,
+//! fails with `Error::Protocol` instead of being returned in part.
+//!
+//! The loop sees items, not answers, so it cannot measure what it reads; the transport can. It
+//! reports every response body it reads to the listing whose page is being fetched
+//! ([`count`]), through a value the fetch's future carries (`crate::scoped`), and the loop adds
+//! up what its fetches report.
 
+use std::cell::Cell;
 use std::future::Future;
 
 use crate::error::Error;
 use crate::redact::Detail;
+use crate::scoped;
 
 /// Most pages one listing reads.
 pub(crate) const MAX_PAGES: u32 = 1000;
+
+/// Most bytes of response bodies one listing reads, over all its pages: 64 MiB.
+///
+/// The page limit alone bounds a listing at [`MAX_PAGES`] answers of up to 4 MiB each, about
+/// 4 GiB of input held as items, which a provider that keeps naming a next page could make the
+/// client read. No listing of a real zone is near this limit: at 200 bytes for a record it is
+/// more than 300 000 records. The limit is checked after each page, so a listing can pass it by
+/// at most one answer before it fails.
+pub(crate) const MAX_LISTING_BYTES: u64 = 64 * 1024 * 1024;
+
+thread_local! {
+    /// The bytes of response bodies read for the page being fetched.
+    static READ: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Reports a response body of `bytes` to the listing whose page is being fetched; called by the
+/// transport for every body it reads. Outside a listing nothing happens.
+pub(crate) fn count(bytes: usize) {
+    count_bytes(u64::try_from(bytes).unwrap_or(u64::MAX));
+}
+
+fn count_bytes(bytes: u64) {
+    scoped::update(&READ, |read| read.saturating_add(bytes));
+}
 
 /// One page of a listing: its items and the cursor of the next page, `None` on the last page.
 #[derive(Debug)]
@@ -34,6 +65,11 @@ pub(crate) struct Page<T, C> {
 /// cursors of a sound listing never repeat: a page number or an offset grows, and a token names
 /// one position. The cursors read from are kept for the comparison, at most [`MAX_PAGES`] of
 /// them.
+///
+/// The response bodies the transport reads while `fetch` runs are added up, whatever requests
+/// the fetch makes, and a listing that has read more than [`MAX_LISTING_BYTES`] is
+/// `Error::Protocol` after the page that passed the limit. A listing read inside the fetch of
+/// another one counts toward both.
 pub(crate) async fn collect<T, C, F, Fut>(first: C, mut fetch: F) -> Result<Vec<T>, Error>
 where
     C: Clone + PartialEq,
@@ -44,8 +80,21 @@ where
     let mut cursor = first;
     // The cursors of the pages read before the current one.
     let mut earlier: Vec<C> = Vec::new();
+    let mut read: u64 = 0;
     for _ in 0..MAX_PAGES {
-        let page = fetch(cursor.clone()).await?;
+        let (page, bytes) = scoped::run(&READ, 0, fetch(cursor.clone())).await;
+        // To the listing this one is a page fetch of, if any.
+        count_bytes(bytes);
+        let page = page?;
+        read = read.saturating_add(bytes);
+        if read > MAX_LISTING_BYTES {
+            return Err(Error::Protocol {
+                detail: Detail::constant(
+                    "the listing is larger than 64 MiB, the limit of the client",
+                ),
+                maybe_applied: false,
+            });
+        }
         items.extend(page.items);
         match page.next {
             None => return Ok(items),
@@ -197,6 +246,105 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Protocol);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// One mebibyte.
+    const MIB: usize = 1024 * 1024;
+
+    /// A listing of `pages` pages (0 for one that never ends) whose every fetch reads one
+    /// answer of `page_bytes`: the result and the number of fetches.
+    async fn listing(pages: u32, page_bytes: usize) -> (Result<Vec<u32>, Error>, u32) {
+        let calls = AtomicU32::new(0);
+        let result = collect(1u32, |page| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                // What the transport does when it has read the body of an answer.
+                count(page_bytes);
+                Ok(Page {
+                    items: vec![page],
+                    next: (page != pages).then(|| page + 1),
+                })
+            }
+        })
+        .await;
+        (result, calls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn the_input_of_a_listing_is_bounded() {
+        // A listing that never ends, one mebibyte a page: the page that passes 64 MiB fails it,
+        // long before the page limit.
+        let (result, calls) = listing(0, MIB).await;
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Protocol);
+        assert!(e.to_string().contains("larger than 64 MiB"), "{e}");
+        assert_eq!(calls, 65);
+        // Exactly at the limit is within it.
+        let (result, calls) = listing(64, MIB).await;
+        assert_eq!(result.unwrap().len(), 64);
+        assert_eq!(calls, 64);
+        // One byte more is not, also when it comes with the last page.
+        let (result, calls) = listing(64, MIB + 1).await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Protocol);
+        assert_eq!(calls, 64);
+        // Largest answers the transport reads: the listing ends after seventeen of them.
+        let (result, calls) = listing(0, 4 * MIB).await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Protocol);
+        assert_eq!(calls, 17);
+        // Small pages are bounded by the page limit as before.
+        let (result, calls) = listing(0, 100).await;
+        assert!(result.unwrap_err().to_string().contains("1000 pages"));
+        assert_eq!(calls, MAX_PAGES);
+    }
+
+    #[tokio::test]
+    async fn what_a_fetch_reads_is_counted_whatever_it_requests() {
+        // Several answers within one fetch, across its await points: all of them are input of
+        // the listing, each counted once.
+        let calls = AtomicU32::new(0);
+        let result = collect(1u32, |page| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                for _ in 0..3 {
+                    count(MIB + MIB / 2);
+                    tokio::task::yield_now().await;
+                }
+                Ok(Page {
+                    items: vec![page],
+                    next: Some(page + 1),
+                })
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Protocol);
+        // 4.5 MiB a fetch: the fifteenth passes 64 MiB.
+        assert_eq!(calls.load(Ordering::SeqCst), 15);
+        // Outside a listing a count goes nowhere, and each listing starts at zero.
+        count(usize::MAX);
+        let (result, _) = listing(3, MIB).await;
+        assert_eq!(result.unwrap(), [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn a_listing_inside_a_fetch_counts_toward_both() {
+        // Each fetch of the outer listing reads an inner listing of eight pages of a mebibyte:
+        // the outer one fails at its ninth fetch, although no inner listing is near the limit.
+        let outer_calls = AtomicU32::new(0);
+        let result = collect(1u32, |page| {
+            outer_calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let (inner, _) = listing(8, MIB).await;
+                Ok(Page {
+                    items: inner?,
+                    next: Some(page + 1),
+                })
+            }
+        })
+        .await;
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Protocol);
+        assert!(e.to_string().contains("larger than 64 MiB"), "{e}");
+        assert_eq!(outer_calls.load(Ordering::SeqCst), 9);
     }
 
     #[test]

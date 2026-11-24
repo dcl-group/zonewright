@@ -383,15 +383,25 @@ a whole rrset, which can hold values another writer added after the read: it is 
   earlier cursor of the same listing: the provider would lead the client in a circle, which the page
   limit alone ends only after a thousand requests and as many pages of repeated entries held in
   memory. Every listing of every client is read by the one shared page loop, so there is one place
-  for these checks. Page sizes are the documented maxima where a source states one, otherwise the
-  documented default (Cloudflare's record listing states a far larger maximum and uses the default):
-  1000 rrsets (Selectel v2), 1000 record sets (Yandex Cloud), 100 records (Cloudflare records,
-  Cloud.ru, Timeweb Cloud), 200 (DigitalOcean), 300 rrsets and 100 zones (Route 53), 50 (Hetzner
-  zones and rrsets, Cloudflare zones, Yandex 360 records), 10 (Yandex 360 domains). With 1000 pages
-  the smallest of these still covers 10 000 entries. A client whose provider returns a whole zone in
-  one response (VK Cloud's zone and record listings, reg.ru, nic.ru, Porkbun) is bounded by the 4
-  MiB cap alone, and its rustdoc says so. Raising either constant is not a breaking change. A zone
-  beyond them fails to list with an error that says why; it is never returned in part.
+  for these checks.
+- A listing reads at most 64 MiB of response bodies over all its pages (`MAX_LISTING_BYTES`, next to
+  the page limit; decided by the maintainer on 2026-11-24); more is `Error::Protocol` whose detail
+  names the limit. The page limit alone allowed a thousand answers of 4 MiB, about 4 GiB of input
+  held as items, to a provider that keeps naming a next page. 64 MiB is far above any real zone
+  (more than 300 000 records at 200 bytes each) and is checked after each page, so a listing passes
+  it by at most one answer before it fails. The page loop sees items, not answers, so the transport
+  reports every body it reads to the listing whose page is being fetched, through a value that
+  fetch's future carries (the private module `scoped`, also behind `applied` of section 5.3); every
+  request a fetch makes counts, and a listing read inside the fetch of another counts toward both.
+- Page sizes are the documented maxima where a source states one, otherwise the documented default
+  (Cloudflare's record listing states a far larger maximum and uses the default): 1000 rrsets
+  (Selectel v2), 1000 record sets (Yandex Cloud), 100 records (Cloudflare records, Cloud.ru, Timeweb
+  Cloud), 200 (DigitalOcean), 300 rrsets and 100 zones (Route 53), 50 (Hetzner zones and rrsets,
+  Cloudflare zones, Yandex 360 records), 10 (Yandex 360 domains). With 1000 pages the smallest of
+  these still covers 10 000 entries. A client whose provider returns a whole zone in one response
+  (VK Cloud's zone and record listings, reg.ru, nic.ru, Porkbun) is bounded by the 4 MiB cap alone,
+  and its rustdoc says so. Raising any of the three limits is not a breaking change. A zone beyond
+  them fails to list with an error that says why; it is never returned in part.
 - Status mapping shared by all clients unless a client documents an exception: 401 → `Auth`, 403 →
   `Forbidden`, 429 → section 5.3, 5xx → `Transient`, other non-success → the client's classifier,
   which returns `Rejected`, `Conflict`, `ZoneNotFound` or `Protocol`. Providers that answer 200 with
@@ -549,12 +559,13 @@ canary credentials, and asserts that the log is not empty and contains none of t
   is followed by another while looks remain; a client's look therefore reports a status it cannot
   read as the end of the polling (`PollStep::Failed`), not as a failed look.
 - `pager::collect`: the one page loop, over a cursor the client defines (page number, offset, token,
-  Route 53's next name with its type or zone identifier), with the hard limit `MAX_PAGES` = 1000 and
-  `Error::Protocol` for a cursor that does not advance or that repeats an earlier one; the helpers
-  `next_page_of_total` and `next_token` compute the common cursors. A fetch that has to end a
-  listing for a reason that is neither a last page nor an error returns a last page and keeps the
-  reason beside the loop: Route 53's rrset listing does so for a zone the API no longer knows, and
-  its lookup of the zones of one name ends at the first zone with another name.
+  Route 53's next name with its type or zone identifier), with the hard limits `MAX_PAGES` = 1000
+  and `MAX_LISTING_BYTES` = 64 MiB and `Error::Protocol` for a cursor that does not advance or that
+  repeats an earlier one; the helpers `next_page_of_total` and `next_token` compute the common
+  cursors. A fetch that has to end a listing for a reason that is neither a last page nor an error
+  returns a last page and keeps the reason beside the loop: Route 53's rrset listing does so for a
+  zone the API no longer knows, and its lookup of the zones of one name ends at the first zone with
+  another name.
 - `ZoneCache`: section 3.8. Only the read phase is repeated after a stale identifier: the cache runs
   the client's read and returns the identifier it ended with, and the client performs its write
   afterwards, outside the cache, so a write never runs twice. A write answered "not found" evicts

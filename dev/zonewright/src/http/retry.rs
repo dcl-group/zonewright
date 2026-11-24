@@ -710,6 +710,8 @@ impl Http {
         let status = answer.status().as_u16();
         let headers = answer.headers().clone();
         let body = read_body(answer, status, &headers).await?;
+        // The input of a listing is bounded over all its pages (design section 5.4).
+        super::pager::count(body.len());
         Ok(Response {
             status,
             headers,

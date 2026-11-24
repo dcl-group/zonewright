@@ -98,6 +98,11 @@ mod operation;
 #[cfg(any(feature = "__provider", feature = "__http"))]
 mod applied;
 
+// A value carried by one future and reachable from the code it calls: what `applied` and the
+// page loop of the transport are built on.
+#[cfg(any(feature = "__provider", feature = "__http"))]
+mod scoped;
+
 // The record-level layer is the shared implementation of the clients' record-level operations;
 // compiled with the providers whose clients implement them.
 #[cfg(feature = "__rrsets")]

@@ -31,6 +31,11 @@ All notable changes to this crate are recorded in this file. The format follows
   double, for example) that wants its error to say "certainly not applied" adds
   `.with_maybe_applied(false)`.
 
+- Listings read page by page: one listing reads at most 64 MiB of answers over all its pages; a
+  larger one fails with `Error::Protocol` ("the listing is larger than 64 MiB, the limit of the
+  client") instead of being returned in part. Before, only the number of pages was bounded, at 1000
+  answers of up to 4 MiB each, so a provider that kept naming a next page could make a client read
+  and hold about 4 GiB. No listing of a real zone is near the limit.
 - HTTP clients: `Retry-After` on a `503` answer is honored. A request the transport repeats by
   itself (a read, a delete by identifier, a conditional write) waits for the stated time before the
   next attempt when that is longer than the back-off and at most 30 seconds; before, the header was

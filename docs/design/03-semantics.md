@@ -85,16 +85,17 @@ What this does and does not guarantee:
 
 `list_rrsets(zone)` returns every rrset the provider reports for the zone, of every type, including
 SOA and the apex NS set, sorted by name and then type. All pages are read; a listing that does not
-end within the client's page limit is `Error::Protocol`, never a truncated result (the limits are in
-section 5.4). Values are canonical `RecordData` where the provider's text parses, and non-canonical
-data otherwise (section 4.9). Records a provider marks as disabled are not part of the result. A
-type the provider reports that is outside `Capabilities::record_types` is still listed. What cannot
-be an `RrSet` at all is not dropped: it gets an entry in `ZoneListing::skipped` with the owner name,
-the provider's type name and the reason (a type name that maps to no `RecordType`, a set that is not
-plain records, an owner name outside the rules of section 2.1), and the client logs one `WARN` event
-per listing with the number of skipped sets. An application that reconciles a zone can thus see that
-there is something at a name it must not treat as empty. The result is a snapshot; nothing
-guarantees it is still current when the application acts on it, which is what `Expect` is for.
+end within the client's page and size limits is `Error::Protocol`, never a truncated result (the
+limits are in section 5.4). Values are canonical `RecordData` where the provider's text parses, and
+non-canonical data otherwise (section 4.9). Records a provider marks as disabled are not part of the
+result. A type the provider reports that is outside `Capabilities::record_types` is still listed.
+What cannot be an `RrSet` at all is not dropped: it gets an entry in `ZoneListing::skipped` with the
+owner name, the provider's type name and the reason (a type name that maps to no `RecordType`, a set
+that is not plain records, an owner name outside the rules of section 2.1), and the client logs one
+`WARN` event per listing with the number of skipped sets. An application that reconciles a zone can
+thus see that there is something at a name it must not treat as empty. The result is a snapshot;
+nothing guarantees it is still current when the application acts on it, which is what `Expect` is
+for.
 
 `get_rrset(zone, name, rtype)` returns that one rrset or `None`. It is the same data `list_rrsets`
 would return for that name and type.
