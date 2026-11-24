@@ -327,13 +327,41 @@ What one resolver's answer counts as:
 
 - A CNAME record owned by the asked name is a vote for its target; a negative answer (NODATA,
   NXDOMAIN) is a vote for "no CNAME". A CNAME record with another owner is not looked at.
-- A timeout or a failure (a network error, SERVFAIL, REFUSED, any other response code) is no vote.
-- An answer whose CNAME cannot be read, or that holds two CNAME records with different targets, is
+- An answer that cannot be read, or that holds two CNAME records with different targets, is
   unusable: when it is counted, the lookup ends with an error that names the resolver. It is not
-  treated as a missing vote. Decided by the maintainer on 2026-11-24 (section 13.3): a malformed
-  answer can be a sign of tampering, and the lookup decides where a challenge is published, so it
-  fails closed; the cost is that one resolver that answers nonsense fails the lookups it is counted
-  in until it is taken out of the configuration.
+  treated as a missing vote, and the resolvers that agree do not outvote it. Decided by the
+  maintainer on 2026-11-24 (decision 93 of section 13.3): a malformed answer can be a sign of
+  tampering, and the lookup decides where a challenge is published, so it fails closed; the cost is
+  that one resolver that answers nonsense fails the lookups it is counted in until it is taken out
+  of the configuration.
+- Everything else is no vote, and no error by itself: the resolver is passed over.
+
+An answer that cannot be read is an answer the transport took for the answer to the question and
+could not decode (decision 100):
+
+- over UDP, a datagram from the resolver's address with the ID of a query that is out which does not
+  decode as a message, unless it carries the TC flag, or which is larger than 4096 octets (it is not
+  decoded at all);
+- over TCP, the message on the connection of the query which does not decode;
+- over either, a message whose answer section is not what its header announces, or a CNAME record
+  owned by the asked name whose RDATA is malformed for its type.
+
+The transport keeps these apart from its other failures (`Failure::Unreadable` in `exchange.rs`),
+and the classification passes the distinction to the lookup beside the public `Answer`, which is
+`Failed` for all of them as before (`Classified` in `answer.rs`); the public type does not change.
+
+No vote is:
+
+- a timeout, and what the transport ignores on the way to it (section 8.4): a datagram from another
+  address, with an ID no open query has, or with another question. Counting such a datagram would
+  let a sender off the path end a lookup without having to guess the ID of a query;
+- a truncated UDP answer, which is asked again over TCP, and a TCP answer that is itself truncated
+  or does not carry the ID and the question of its query. Neither was accepted as the answer: the
+  first is incomplete by the server's own statement, the second answers something else;
+- a network error, and a response code other than NOERROR and NXDOMAIN (SERVFAIL, REFUSED, any
+  other). A refusal is readable and says nothing about the name;
+- an NXDOMAIN answer that holds a CNAME record of the asked name. It is `Failed` (section 8.4), it
+  contradicts itself, and it was read; it stays a missing vote as it was.
 
 The counting rule. The resolvers are taken in the order of the configuration, and a resolver is
 counted only once every resolver before it is known (answered, failed or timed out). Going down the

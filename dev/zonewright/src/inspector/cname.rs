@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 
-use super::answer::Mode;
+use super::answer::{Classified, Mode};
 use super::exchange::{Ask, Transport};
 use super::{Answer, Engine, Inspector};
 use crate::dns01::{CnameLookup, LookupError};
@@ -20,9 +20,16 @@ impl CnameLookup for Inspector {
     /// the order of [`InspectorConfig::resolvers`](super::InspectorConfig::resolvers), whatever
     /// order they arrive in, until two agree (or all have answered, if fewer than two are
     /// configured). A negative answer is a vote for "no CNAME"; timeouts and failures are not
-    /// votes; two different votes are an error at once. An answer that cannot be read, or that
-    /// holds two targets, is an error when it is counted, not a missing vote. A target that is
-    /// not a valid owner name is an error.
+    /// votes; two different votes are an error at once. A target that is not a valid owner name
+    /// is an error.
+    ///
+    /// An answer that cannot be read, or that holds two targets, is an error that names the
+    /// resolver when it is counted, not a missing vote: the other resolvers do not outvote it.
+    /// An answer that cannot be read is a message the resolver sent for the question that does
+    /// not decode, a UDP answer over 4096 octets, or a CNAME record of the name whose data is
+    /// malformed. No vote, and no error by itself, is a resolver that sends nothing in time,
+    /// that cannot be reached, that answers with a response code other than `NOERROR` and
+    /// `NXDOMAIN`, or whose answer over TCP is truncated or belongs to another question.
     ///
     /// The result is the one that asking the resolvers one after another in that order would
     /// give, so it does not depend on which resolver is fastest: the lookup returns as soon as
@@ -40,23 +47,33 @@ impl CnameLookup for Inspector {
 enum Said {
     /// A usable answer: the target, or `None` for "no CNAME".
     Vote(Option<TargetName>),
-    /// A timeout or a failure: no vote.
+    /// No vote: a timeout, a network failure, a response code that refuses or fails the
+    /// question, or an answer the transport did not accept as the answer (over TCP: truncated,
+    /// or not for the question).
     Nothing,
-    /// An answer that cannot be read or contradicts itself. It ends the lookup when it is
+    /// An answer that cannot be read or holds two targets. It ends the lookup when it is
     /// counted: such an answer can be a sign of tampering, and where a challenge is published
     /// is decided on nothing less than clean answers (design sections 8.7 and 13.3).
     Unusable(&'static str),
 }
 
+/// What the error says of a resolver whose answer arrived and could not be read.
+const UNREADABLE: &str = "returned an answer that could not be read";
+
 /// Reads one resolver's answer.
-fn said(answer: Answer) -> Said {
-    match answer {
+fn said(classified: Classified) -> Said {
+    if classified.unreadable {
+        return Said::Unusable(UNREADABLE);
+    }
+    match classified.answer {
         // The classification keeps only CNAME records owned by the asked name.
         Answer::Records { records, .. } => {
             let mut target: Option<TargetName> = None;
             for data in &records {
+                // Not reached: the data of a CNAME record is a name read from the wire, and
+                // every such name has a text form (design section 8.5).
                 let Ok(parsed) = TargetName::parse(data.as_str()) else {
-                    return Said::Unusable("returned an unreadable CNAME");
+                    return Said::Unusable(UNREADABLE);
                 };
                 if target.as_ref().is_some_and(|known| *known != parsed) {
                     return Said::Unusable("returned more than one CNAME target");
@@ -130,10 +147,10 @@ impl<T: Transport> Engine<T> {
         let mut pending = FuturesUnordered::new();
         for (position, resolver) in resolvers.iter().enumerate() {
             pending.push(async move {
-                let answer = self
-                    .ask(*resolver, ask, Mode::Resolver { follow: false })
+                let classified = self
+                    .ask_classified(*resolver, ask, Mode::Resolver { follow: false })
                     .await;
-                (position, said(answer))
+                (position, said(classified))
             });
         }
         let mut known: Vec<Option<Said>> = vec![None; resolvers.len()];
@@ -172,7 +189,6 @@ mod tests {
     use crate::inspector::InspectorConfig;
     use crate::inspector::exchange::{Failure, Reply};
     use crate::inspector::testing::{Behavior, Fake, addr, config_with, nodata, nxdomain, ok, rec};
-    use crate::record::RecordData;
 
     fn engine(resolvers: &[SocketAddr]) -> Engine<Fake> {
         Engine::new(config_with(resolvers.to_vec()), Fake::default()).unwrap()
@@ -376,8 +392,12 @@ mod tests {
         Fails,
         /// Never answers: no vote, known at the query timeout.
         Silent,
-        /// Answers a CNAME that cannot be read.
-        Unreadable,
+        /// Answers with a message that cannot be read.
+        Undecodable,
+        /// Answers a CNAME record whose data is malformed.
+        BrokenData,
+        /// Answers over TCP with a message that is not the answer to the question: no vote.
+        OffTopic,
         /// Answers two CNAME records with different targets.
         TwoTargets,
     }
@@ -401,9 +421,12 @@ mod tests {
         let mut votes = 0;
         for (position, resolver) in does.iter().enumerate() {
             let vote = match resolver {
-                Does::Fails | Does::Silent => continue,
-                Does::Unreadable => {
-                    let text = format!("{} returned an unreadable CNAME", addr(at(position)));
+                Does::Fails | Does::Silent | Does::OffTopic => continue,
+                Does::Undecodable | Does::BrokenData => {
+                    let text = format!(
+                        "{} returned an answer that could not be read",
+                        addr(at(position))
+                    );
                     return (Outcome::Error(text), position);
                 }
                 Does::TwoTargets => {
@@ -464,11 +487,17 @@ mod tests {
                 Does::NoCname => Behavior::Seq(vec![nodata()]),
                 Does::Fails => Behavior::Seq(vec![Err(Failure::Network("refused".to_owned()))]),
                 Does::Silent => Behavior::Hang,
-                Does::Unreadable => {
+                Does::Undecodable => Behavior::Seq(vec![Err(Failure::Unreadable(
+                    "the answer could not be decoded".to_owned(),
+                ))]),
+                Does::BrokenData => {
                     let mut bad = rec(NAME, RecordType::CNAME, 60, "a.example.net.");
-                    bad.data = Ok(RecordData::non_canonical("not a..name"));
+                    bad.data = Err("invalid record data: broken".to_owned());
                     Behavior::Seq(vec![ok(vec![bad])])
                 }
+                Does::OffTopic => Behavior::Seq(vec![Err(Failure::Other(
+                    "the TCP answer does not match the question".to_owned(),
+                ))]),
                 Does::TwoTargets => Behavior::Seq(vec![ok(vec![
                     rec(NAME, RecordType::CNAME, 60, "a.example.net."),
                     rec(NAME, RecordType::CNAME, 60, "b.example.net."),
@@ -501,7 +530,8 @@ mod tests {
         let sets: &[&[Does]] = &[
             // A quorum, and what a third resolver says behind it changes nothing.
             &[A, A, B],
-            &[A, A, Does::Unreadable],
+            &[A, A, Does::Undecodable],
+            &[A, A, Does::BrokenData],
             &[A, A, Does::Silent],
             &[Does::NoCname, Does::NoCname, A],
             // Two different votes among the first two votes.
@@ -516,9 +546,15 @@ mod tests {
             &[Does::Silent, A, B, A],
             &[A, Does::Silent, B, A],
             &[Does::Fails, Does::Silent, A, Does::Fails, A],
-            // An answer that cannot be used ends the lookup when it is counted.
-            &[Does::Unreadable, A, A],
-            &[A, Does::Unreadable, A],
+            &[Does::OffTopic, A, A],
+            &[A, Does::OffTopic, Does::Silent, A],
+            // An answer that cannot be used ends the lookup when it is counted: two agreeing
+            // resolvers do not outvote it.
+            &[Does::Undecodable, A, A],
+            &[A, Does::Undecodable, A],
+            &[Does::BrokenData, A, A],
+            &[A, Does::BrokenData, A],
+            &[Does::Silent, Does::BrokenData, A, A],
             &[A, Does::TwoTargets, A],
             &[Does::Fails, A, Does::TwoTargets, A],
             // Too few votes.
@@ -527,7 +563,8 @@ mod tests {
             &[Does::Silent, Does::Silent],
             // Fewer than two resolvers: one vote decides.
             &[A],
-            &[Does::Unreadable],
+            &[Does::Undecodable],
+            &[Does::BrokenData],
         ];
         let timeout = InspectorConfig::default().query_timeout;
         for does in sets {

@@ -462,16 +462,17 @@ Added later:
     resolvers at a time as votes are missing, which brings the added timeouts back. The price is one
     question to every resolver per lookup instead of, usually, two.
 93. **An unusable CNAME answer from one resolver ends the lookup.** Decided by the maintainer on
-    2026-11-24. Section 8.7. An answer whose CNAME cannot be read, or that holds two targets, could
-    be passed over like a timeout, and the remaining resolvers could still make a quorum. It is not:
-    a malformed answer can be a sign of tampering, and failing closed is the safe reading for a
-    lookup that decides where a challenge is published. The effect is on availability only: the
-    lookup fails, with an error that names the resolver, until that resolver answers properly or is
-    taken out of the configuration. As for a vote, the answer ends the lookup when it is counted,
-    that is when no quorum is complete before it in the order of the configuration; behind a
-    complete quorum it is not looked at, as before, when that resolver was not asked. Rejected:
-    ending the lookup on such an answer wherever it stands in the list, which would make the result
-    depend on whether the answer arrives before the quorum is complete.
+    2026-11-24. Section 8.7. An answer that cannot be read, or that holds two targets, could be
+    passed over like a timeout, and the remaining resolvers could still make a quorum. It is not: a
+    malformed answer can be a sign of tampering, and failing closed is the safe reading for a lookup
+    that decides where a challenge is published. The effect is on availability only: the lookup
+    fails, with an error that names the resolver, until that resolver answers properly or is taken
+    out of the configuration. As for a vote, the answer ends the lookup when it is counted, that is
+    when no quorum is complete before it in the order of the configuration; behind a complete quorum
+    it is not looked at, as before, when that resolver was not asked. Rejected: ending the lookup on
+    such an answer wherever it stands in the list, which would make the result depend on whether the
+    answer arrives before the quorum is complete. Which answers count as ones that cannot be read is
+    decision 100.
 94. **A panic in a mock is answered `500`, not with a closed connection.** Decided by the maintainer
     on 2026-11-24. Section 12.1. A panic in a route handler of a provider mock, or in the hook or
     the predicate of a fault, ended the task of the connection: the client saw the connection closed
@@ -571,5 +572,29 @@ Added later:
     reading for both, which changes what is read from providers on a guess; relaxing the public
     parser again, which undoes decision 82; a setting, which asks the application a question about
     the provider's API that the crate cannot answer either.
+100.  **An unreadable CNAME answer is one the transport took for the answer and could not decode;
+      what it ignores, asks again for, or is refused by is a missing vote.** 2026-11-24. Section
+      8.7. Decision 93 was recorded against code in which it could not take effect. A message that
+      does not decode and a CNAME record with malformed RDATA both became `Answer::Failed`, which
+      the lookup read as a missing vote, like a timeout; the branch that ended the lookup needed a
+      CNAME whose name has no text form, which the transport does not produce (section 8.5). Two
+      resolvers that agreed therefore outvoted a third that answered nonsense. The transport now
+      reports an answer that arrived and could not be read as a failure of its own, the
+      classification marks malformed RDATA of a record it had to read the same way, and the lookup
+      ends on either with an error that names the resolver. The line is drawn where the transport
+      takes a message for the answer: from the queried address with the ID of an open query over
+      UDP, on the connection of the query over TCP. Such a message that does not decode, a UDP one
+      over 4096 octets, an answer section that is not what the header announces and a CNAME record
+      of the asked name with malformed RDATA are unreadable. A timeout, a network error, a response
+      code other than NOERROR and NXDOMAIN, a TCP answer that is truncated or does not carry the ID
+      and the question of its query, and an NXDOMAIN answer that holds the CNAME stay missing votes.
+      The distinction reaches the lookup beside the public `Answer` and not in it: `observe`, `wait`
+      and `query_server` report `Failed` for all of these as before. Rejected: ending the lookup on
+      every `Failed`, which would turn a resolver that is down or refuses into a failed lookup and
+      undo what asking all resolvers at once bought (decision 92); counting a datagram the transport
+      ignores, which lets a sender off the path end a lookup without guessing an ID; counting a TCP
+      answer that is truncated or for another question, which was decoded and is not an answer to
+      the question, so that "cannot be read" would stop meaning what it says; a new variant of
+      `Answer`, a change of the public type for a distinction one caller needs.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

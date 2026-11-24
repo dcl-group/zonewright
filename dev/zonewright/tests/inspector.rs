@@ -1703,6 +1703,141 @@ async fn silent_resolvers_ahead_of_the_quorum_cost_one_query_timeout() {
     );
 }
 
+/// Three resolvers that answer the same CNAME for the challenge name.
+async fn agreeing_resolvers() -> [DnsMock; 3] {
+    let resolvers = [
+        DnsMock::start(Role::Recursive).await,
+        DnsMock::start(Role::Recursive).await,
+        DnsMock::start(Role::Recursive).await,
+    ];
+    for resolver in &resolvers {
+        resolver.add(
+            CHALLENGE,
+            TYPE_CNAME,
+            60,
+            Data::name("challenges.example.net"),
+        );
+    }
+    resolvers
+}
+
+/// An answer to the CNAME question that arrives and cannot be read ends the lookup with an
+/// error that names its resolver; the two resolvers that agree do not outvote it (design
+/// section 8.7). Such an answer is a message that does not decode, a UDP answer larger than
+/// the inspector reads, or a CNAME record of the name whose data is not a name.
+#[tokio::test]
+async fn an_unreadable_cname_answer_from_one_resolver_ends_the_lookup() {
+    let [r1, r2, r3] = agreeing_resolvers().await;
+    let inspector = resolver_inspector(&[r1.addr(), r2.addr(), r3.addr()]);
+    let target = Some(name("challenges.example.net"));
+    let broken_data = zonewright_mock::dns::Record::new(
+        CHALLENGE,
+        TYPE_CNAME,
+        60,
+        // A label of nine octets in a field of four.
+        Data::Raw(vec![9, b'a', b'b', b'c']),
+    );
+    let unreadable = [
+        ("a message that does not decode", Action::Malformed),
+        ("an oversized UDP answer", Action::Oversized),
+        (
+            "a CNAME record with broken data",
+            Action::Extra(vec![broken_data]),
+        ),
+    ];
+    for (what, action) in unreadable {
+        // From the first resolver, and from the second behind one vote: counted both times.
+        for bad in [&r1, &r2] {
+            bad.push(Fault::new(action.clone()).name(CHALLENGE));
+            let err = inspector.cname(&name(CHALLENGE)).await.unwrap_err();
+            assert_eq!(
+                err.detail(),
+                format!("{} returned an answer that could not be read", bad.addr()),
+                "{what}"
+            );
+            // The same resolvers without the fault agree.
+            assert_eq!(
+                inspector.cname(&name(CHALLENGE)).await.unwrap(),
+                target,
+                "{what}"
+            );
+        }
+    }
+
+    // The error reaches the caller of `follow_cname` as a failed lookup, which can be repeated.
+    r1.push(Fault::new(Action::Malformed).name(CHALLENGE));
+    let err = follow_cname(&inspector, &name(CHALLENGE), 8)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CnameError::Lookup { .. }), "{err:?}");
+    assert!(err.is_retryable());
+
+    // Behind a complete quorum the answer is not looked at.
+    r3.push(Fault::new(Action::Malformed).name(CHALLENGE));
+    assert_eq!(inspector.cname(&name(CHALLENGE)).await.unwrap(), target);
+}
+
+/// What is no vote and no error: a resolver that sends nothing in time, that answers with a
+/// response code which refuses or fails the question, or whose answer over TCP is truncated or
+/// belongs to another question. The lookup passes it over and the two others decide.
+#[tokio::test]
+async fn a_resolver_without_an_answer_is_passed_over_by_the_cname_lookup() {
+    let [r1, r2, r3] = agreeing_resolvers().await;
+    let inspector = resolver_inspector(&[r1.addr(), r2.addr(), r3.addr()]);
+    let target = Some(name("challenges.example.net"));
+
+    // A timeout: the first resolver is waited for, one query timeout of 500 ms, and passed over.
+    r1.set_silent(true);
+    let started = Instant::now();
+    assert_eq!(inspector.cname(&name(CHALLENGE)).await.unwrap(), target);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(500) && elapsed < Duration::from_millis(1000),
+        "{elapsed:?}"
+    );
+    r1.set_silent(false);
+
+    // A response code.
+    for rcode in [SERVFAIL, REFUSED, NOTIMP] {
+        r1.push(Fault::new(Action::Rcode(rcode)).name(CHALLENGE));
+        assert_eq!(
+            inspector.cname(&name(CHALLENGE)).await.unwrap(),
+            target,
+            "response code {rcode}"
+        );
+    }
+
+    // A truncated UDP answer is asked again over TCP, and the answer there is not accepted:
+    // truncated as well, or for another question.
+    let not_accepted = [
+        Action::Altered {
+            change: Change::Truncated,
+            then_answer: false,
+        },
+        Action::WrongQuestion { then_answer: false },
+    ];
+    for over_tcp in not_accepted {
+        r1.clear_log();
+        r1.push(
+            Fault::new(Action::Truncate)
+                .name(CHALLENGE)
+                .proto(Proto::Udp),
+        );
+        r1.push(
+            Fault::new(over_tcp.clone())
+                .name(CHALLENGE)
+                .proto(Proto::Tcp),
+        );
+        assert_eq!(
+            inspector.cname(&name(CHALLENGE)).await.unwrap(),
+            target,
+            "{over_tcp:?}"
+        );
+        let protos: Vec<Proto> = r1.log().iter().map(|query| query.proto).collect();
+        assert_eq!(protos, [Proto::Udp, Proto::Tcp], "{over_tcp:?}");
+    }
+}
+
 #[tokio::test]
 async fn cname_chain_cap_and_loops_over_the_inspector() {
     let r1 = DnsMock::start(Role::Recursive).await;

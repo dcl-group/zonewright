@@ -251,9 +251,10 @@ steps; none of them talks to a provider:
    `CnameChain`; `chain.effective()` is the name to write at. `lookup` is anything that implements
    `dns01::CnameLookup`; with the `inspector` feature the `Inspector` does. It asks all its
    resolvers at the same time and takes the answer of the first two, in the order of
-   `InspectorConfig::resolvers`, that give one, when they agree. Two answers that differ are an
-   error, and so is a CNAME answer that cannot be read: where a challenge is published is not
-   decided on one resolver's word.
+   `InspectorConfig::resolvers`, that give one, when they agree. A resolver that does not answer or
+   refuses the question is passed over. Two answers that differ are an error, and so is an answer
+   that arrives and cannot be read, which the other resolvers do not outvote: where a challenge is
+   published is not decided on one resolver's word.
 3. `dns01::select_zone(&effective, &zones)` picks, from the application's own list of
    `(zone, payload)` pairs, the zone with the most labels that contains the name. The payload is
    whatever the application attaches to a zone, for example which account holds it.

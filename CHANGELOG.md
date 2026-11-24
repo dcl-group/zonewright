@@ -122,12 +122,25 @@ a panic in a mock is answered `500` instead of closing the connection ("Fixed").
   every configured resolver at the same time instead of one after another, and returns as soon as
   the resolvers that decide have answered. One lookup takes at most one `query_timeout`; before,
   every resolver that did not answer ahead of the two agreeing ones added a `query_timeout`, up to
-  16 of them for each link of a chain. The result is unchanged for every set of answers: the answers
-  are counted in the order of `InspectorConfig::resolvers`, whatever order they arrive in, so the
-  first two resolvers in that order that give an answer decide, two different answers among them are
-  an error, and an answer that cannot be read or holds two targets ends the lookup when it is
-  counted. What an application can observe: every resolver receives one question per lookup, where
-  the resolvers behind the two that agreed received none; and the error texts are as before.
+  16 of them for each link of a chain. The answers are counted in the order of
+  `InspectorConfig::resolvers`, whatever order they arrive in, so the first two resolvers in that
+  order that give an answer decide, and two different answers among them are an error, as before.
+  What an application can observe: every resolver receives one question per lookup, where the
+  resolvers behind the two that agreed received none.
+- Inspector: an answer to the CNAME question that arrives and cannot be read ends the lookup
+  (`CnameLookup` for `Inspector`) with an error that names the resolver,
+  `<address> returned an answer that could not be read`, when that resolver is counted; the
+  resolvers that agree do not outvote it. Such an answer is a message from the resolver that does
+  not decode, a UDP answer over 4096 octets, or a CNAME record of the asked name whose data is
+  malformed. Before, the resolver was passed over like one that did not answer, and two others that
+  agreed gave the result: one resolver that answered nonsense, which can be a sign of tampering,
+  went unnoticed in a lookup that decides where a challenge is published. A lookup that succeeded
+  over such a resolver now fails until the resolver answers properly or is taken out of
+  `InspectorConfig::resolvers`. Passed over as before: a resolver that does not answer in time or
+  cannot be reached, one that answers with a response code other than `NOERROR` and `NXDOMAIN`, and
+  one whose answer over TCP is truncated or belongs to another question. An answer with two
+  different CNAME targets ends the lookup as before. What `Inspector::observe`, `wait`,
+  `query_server` and `query_recursive` report is unchanged (`Answer::Failed`).
 - `Error::Transient` and `Error::Protocol` have a new field, `maybe_applied: bool`. Both variants
   are `#[non_exhaustive]`, so a pattern that names them already ends in `..` and keeps compiling.
   The constructors `Error::transient` and `Error::protocol` build the error with the field set to

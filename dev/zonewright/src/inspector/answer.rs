@@ -92,21 +92,56 @@ pub(crate) enum Mode {
     },
 }
 
-/// Maps the outcome of one exchange to an [`Answer`].
-pub(crate) fn classify(outcome: Result<Reply, Failure>, ask: &Ask, mode: Mode) -> Answer {
-    match outcome {
-        Ok(reply) => classify_reply(&reply, ask, mode),
-        Err(Failure::Timeout) => Answer::Timeout,
-        Err(Failure::Network(detail) | Failure::Malformed(detail)) => Answer::Failed(detail),
+/// An [`Answer`], and what the public type does not tell apart in [`Answer::Failed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Classified {
+    /// The answer as the public API reports it.
+    pub(crate) answer: Answer,
+    /// True when the answer to the question arrived and could not be read: the message
+    /// ([`Failure::Unreadable`]), or the RDATA of a record the classification had to read. The
+    /// answer is then [`Answer::Failed`]. False for every other failure: a timeout, a network
+    /// error, a response code, an answer that was not accepted as the answer or that
+    /// contradicts itself. Only the CNAME lookup reads it (design section 8.7).
+    pub(crate) unreadable: bool,
+}
+
+impl Classified {
+    /// An answer that was read, or a failure other than an unreadable answer.
+    fn of(answer: Answer) -> Classified {
+        Classified {
+            answer,
+            unreadable: false,
+        }
+    }
+
+    /// An answer that arrived and could not be read, for this reason.
+    fn unreadable(detail: String) -> Classified {
+        Classified {
+            answer: Answer::Failed(detail),
+            unreadable: true,
+        }
     }
 }
 
-fn classify_reply(reply: &Reply, ask: &Ask, mode: Mode) -> Answer {
+/// Maps the outcome of one exchange to an [`Answer`], noting an answer that could not be read.
+pub(crate) fn classify(outcome: Result<Reply, Failure>, ask: &Ask, mode: Mode) -> Classified {
+    match outcome {
+        Ok(reply) => classify_reply(&reply, ask, mode),
+        Err(Failure::Timeout) => Classified::of(Answer::Timeout),
+        Err(Failure::Network(detail) | Failure::Other(detail)) => {
+            Classified::of(Answer::Failed(detail))
+        }
+        Err(Failure::Unreadable(detail)) => Classified::unreadable(detail),
+    }
+}
+
+fn classify_reply(reply: &Reply, ask: &Ask, mode: Mode) -> Classified {
+    let failed = |detail: String| Classified::of(Answer::Failed(detail));
     match reply.rcode {
         NOERROR | NXDOMAIN => {}
-        REFUSED => return Answer::Refused,
-        SERVFAIL => return Answer::ServFail,
-        other => return Answer::Failed(format!("response code {other}")),
+        REFUSED => return Classified::of(Answer::Refused),
+        SERVFAIL => return Classified::of(Answer::ServFail),
+        other => return failed(format!("response code {other}")),
     }
     if let Mode::Server { require_aa } = mode
         && !reply.authoritative
@@ -114,7 +149,7 @@ fn classify_reply(reply: &Reply, ask: &Ask, mode: Mode) -> Answer {
         // neither may read as absence (design section 8.4).
         && (require_aa || reply.referral)
     {
-        return Answer::NotAuthoritative;
+        return Classified::of(Answer::NotAuthoritative);
     }
     let follow = matches!(mode, Mode::Resolver { follow: true });
     let mut current: Vec<u8> = ask.name.clone();
@@ -130,7 +165,7 @@ fn classify_reply(reply: &Reply, ask: &Ask, mode: Mode) -> Answer {
             // cannot both have this rrset and not exist. Neither reading is safe: reported as
             // a failure, which satisfies no condition (absence included).
             if reply.rcode == NXDOMAIN {
-                return Answer::Failed(
+                return failed(
                     "an NXDOMAIN answer holds records of the asked type for the name".to_owned(),
                 );
             }
@@ -144,44 +179,50 @@ fn classify_reply(reply: &Reply, ask: &Ask, mode: Mode) -> Answer {
         let target = match cname_at(reply, &current) {
             Ok(Some(target)) => target,
             Ok(None) => break,
-            Err(detail) => return Answer::Failed(detail),
+            Err(flawed) => return flawed,
         };
         if !follow {
-            return Answer::Cname(target);
+            return Classified::of(Answer::Cname(target));
         }
         if seen.len() > MAX_ANSWER_CNAME_LINKS {
-            return Answer::Failed(format!(
+            return failed(format!(
                 "the CNAME chain in the answer is longer than {MAX_ANSWER_CNAME_LINKS} links"
             ));
         }
         current = target.wire().to_vec();
         if seen.contains(&current) {
-            return Answer::Failed("the CNAME chain in the answer loops".to_owned());
+            return failed("the CNAME chain in the answer loops".to_owned());
         }
         seen.push(current.clone());
     }
-    if reply.rcode == NXDOMAIN {
+    Classified::of(if reply.rcode == NXDOMAIN {
         Answer::NxDomain
     } else {
         Answer::NoData
-    }
+    })
 }
 
-/// The target of the CNAME owned by `owner`, if the answer has one. More than one distinct
-/// target is malformed.
-fn cname_at(reply: &Reply, owner: &[u8]) -> Result<Option<TargetName>, String> {
+/// The target of the CNAME owned by `owner`, if the answer has one. The error is the
+/// classification of an answer whose CNAME cannot be used: unreadable when the RDATA of the
+/// record is malformed, a failure when the answer holds more than one distinct target.
+fn cname_at(reply: &Reply, owner: &[u8]) -> Result<Option<TargetName>, Classified> {
     let mut found: Option<TargetName> = None;
     for record in reply
         .records
         .iter()
         .filter(|record| record.owner == owner && record.rtype == CNAME)
     {
-        let data = record.data.as_ref().map_err(Clone::clone)?;
+        let data = record
+            .data
+            .as_ref()
+            .map_err(|detail| Classified::unreadable(detail.clone()))?;
         let target = TargetName::parse(data.as_str())
-            .map_err(|_| "a CNAME target could not be read".to_owned())?;
+            .map_err(|_| Classified::unreadable("a CNAME target could not be read".to_owned()))?;
         match &found {
             Some(existing) if *existing != target => {
-                return Err("the answer holds more than one CNAME for the name".to_owned());
+                return Err(Classified::of(Answer::Failed(
+                    "the answer holds more than one CNAME for the name".to_owned(),
+                )));
             }
             _ => found = Some(target),
         }
@@ -189,8 +230,9 @@ fn cname_at(reply: &Reply, owner: &[u8]) -> Result<Option<TargetName>, String> {
     Ok(found)
 }
 
-/// The rrset of the matching records: values deduplicated and sorted, the smallest TTL.
-fn rrset(records: &[&ReplyRecord]) -> Answer {
+/// The rrset of the matching records: values deduplicated and sorted, the smallest TTL. A
+/// record whose RDATA is malformed for its type makes the answer unreadable.
+fn rrset(records: &[&ReplyRecord]) -> Classified {
     let mut values: BTreeSet<RecordData> = BTreeSet::new();
     let mut ttl = u32::MAX;
     for record in records {
@@ -198,7 +240,7 @@ fn rrset(records: &[&ReplyRecord]) -> Answer {
             Ok(data) => {
                 values.insert(data.clone());
             }
-            Err(detail) => return Answer::Failed(detail.clone()),
+            Err(detail) => return Classified::unreadable(detail.clone()),
         }
         // RFC 2181 section 8: a TTL with the most significant bit set is treated as zero. Each
         // record's TTL is mapped before the minimum is taken.
@@ -211,18 +253,23 @@ fn rrset(records: &[&ReplyRecord]) -> Answer {
     }
     let ttl = match Ttl::from_secs(ttl) {
         Ok(ttl) => ttl,
-        Err(err) => return Answer::Failed(bounded(&err.to_string())),
+        Err(err) => return Classified::unreadable(bounded(&err.to_string())),
     };
-    Answer::Records {
+    Classified::of(Answer::Records {
         ttl,
         records: values.into_iter().collect(),
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::inspector::testing::{data, rec, reply, wire};
+
+    /// The public answer of a classification; the tests of the flag call [`super::classify`].
+    fn classify(outcome: Result<Reply, Failure>, ask: &Ask, mode: Mode) -> Answer {
+        super::classify(outcome, ask, mode).answer
+    }
 
     fn ask(name: &str, rtype: RecordType) -> Ask {
         Ask {
@@ -457,6 +504,83 @@ mod tests {
             SERVER,
         );
         assert_eq!(answer, Answer::Failed("invalid record data: broken".into()));
+    }
+
+    /// The flag the CNAME lookup reads: set for an answer that arrived and could not be read,
+    /// and for nothing else that ends in `Failed`.
+    #[test]
+    fn only_an_answer_that_arrived_and_could_not_be_read_is_unreadable() {
+        let lookup = Mode::Resolver { follow: false };
+        let q = ask("a.example.org", RecordType::CNAME);
+        let good = rec("a.example.org", RecordType::CNAME, 60, "b.example.net.");
+        let bad = |owner: &str| ReplyRecord {
+            owner: wire(owner),
+            rtype: CNAME,
+            ttl: 60,
+            data: Err("invalid record data: broken".into()),
+        };
+
+        // The message itself.
+        let read = super::classify(
+            Err(Failure::Unreadable(
+                "the answer could not be decoded".into(),
+            )),
+            &q,
+            lookup,
+        );
+        assert_eq!(
+            read.answer,
+            Answer::Failed("the answer could not be decoded".into())
+        );
+        assert!(read.unreadable);
+        // The data of a record the answer is read from, also next to one that can be read.
+        for records in [
+            vec![bad("a.example.org")],
+            vec![good.clone(), bad("a.example.org")],
+        ] {
+            let read = super::classify(Ok(reply(0, false, records)), &q, lookup);
+            assert_eq!(
+                read.answer,
+                Answer::Failed("invalid record data: broken".into())
+            );
+            assert!(read.unreadable);
+        }
+        // The CNAME that stands in the way of another question.
+        let txt = ask("a.example.org", RecordType::TXT);
+        for mode in [SERVER, RESOLVER, lookup] {
+            let read = super::classify(Ok(reply(0, true, vec![bad("a.example.org")])), &txt, mode);
+            assert!(matches!(read.answer, Answer::Failed(_)), "{mode:?}");
+            assert!(read.unreadable, "{mode:?}");
+        }
+
+        // Everything else is a failure, or an answer.
+        let two = vec![
+            good.clone(),
+            rec("a.example.org", RecordType::CNAME, 60, "c.example.net."),
+        ];
+        let others: Vec<(Result<Reply, Failure>, &Ask)> = vec![
+            (Err(Failure::Timeout), &q),
+            (Err(Failure::Network("TCP connect failed".into())), &q),
+            (
+                Err(Failure::Other("the TCP answer is truncated".into())),
+                &q,
+            ),
+            (Ok(reply(2, false, vec![])), &q),
+            (Ok(reply(5, false, vec![])), &q),
+            (Ok(reply(4, false, vec![])), &q),
+            // A contradiction is not an answer that cannot be read.
+            (Ok(reply(3, false, vec![good.clone()])), &q),
+            (Ok(reply(0, false, two)), &txt),
+            // A malformed record the classification does not look at.
+            (Ok(reply(0, false, vec![bad("other.example.org")])), &q),
+            (Ok(reply(0, false, vec![good])), &q),
+            (Ok(reply(0, false, vec![])), &q),
+            (Ok(reply(3, false, vec![])), &q),
+        ];
+        for (outcome, question) in others {
+            let read = super::classify(outcome.clone(), question, lookup);
+            assert!(!read.unreadable, "{outcome:?}: {read:?}");
+        }
     }
 
     #[test]

@@ -57,7 +57,7 @@ pub use config::{
 };
 pub use wait::{Report, ServerReport, WaitOptions};
 
-use answer::{Mode, classify};
+use answer::{Classified, Mode, classify};
 use discovery::NsCache;
 use exchange::{Ask, NetTransport, Transport, bounded};
 
@@ -515,6 +515,17 @@ impl<T: Transport> Engine<T> {
 
     /// One question to one address, bounded by the query timeout, classified per `mode`.
     pub(crate) async fn ask(&self, server: SocketAddr, ask: &Ask, mode: Mode) -> Answer {
+        self.ask_classified(server, ask, mode).await.answer
+    }
+
+    /// [`Engine::ask`], with what the public [`Answer`] does not say: whether an answer arrived
+    /// that could not be read.
+    pub(crate) async fn ask_classified(
+        &self,
+        server: SocketAddr,
+        ask: &Ask,
+        mode: Mode,
+    ) -> Classified {
         let started = Instant::now();
         let outcome = tokio::time::timeout(
             self.config.query_timeout,
@@ -522,17 +533,17 @@ impl<T: Transport> Engine<T> {
         )
         .await
         .unwrap_or(Err(exchange::Failure::Timeout));
-        let answer = classify(outcome, ask, mode);
+        let classified = classify(outcome, ask, mode);
         tracing::debug!(
             target: TARGET,
             server = %server,
             rtype = %RecordType::from_code(ask.rtype),
             recursion = ask.recursion,
-            answer = answer.kind(),
+            answer = classified.answer.kind(),
             duration_ms = duration_ms(started.elapsed()),
             "dns query"
         );
-        answer
+        classified
     }
 
     async fn query_recursive(&self, question: &Question) -> Vec<(SocketAddr, Answer)> {

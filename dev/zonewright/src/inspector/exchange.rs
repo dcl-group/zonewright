@@ -85,8 +85,20 @@ pub(crate) enum Failure {
     Timeout,
     /// A socket operation failed: unreachable, refused, no route.
     Network(String),
-    /// An answer arrived but cannot be used: undecodable, too large, off-topic over TCP.
-    Malformed(String),
+    /// The answer to the question arrived and cannot be read: a message from the queried
+    /// address with the ID of a query that is out, or the message on the TCP connection of
+    /// the query, that does not decode, is larger than a UDP answer may be, or whose answer
+    /// section is not what its header announces.
+    ///
+    /// Kept apart from the other failures for the CNAME lookup, which ends on such an answer
+    /// instead of passing the resolver over (design section 8.7). What the transport ignores
+    /// (a datagram from another address, with another ID or another question) or asks again
+    /// for (a truncated UDP answer) never becomes this.
+    Unreadable(String),
+    /// Anything else that leaves the question without an answer: a TCP answer that is
+    /// truncated or does not carry the ID and the question of its query, a question that
+    /// cannot be encoded as a query.
+    Other(String),
 }
 
 impl Failure {
@@ -94,8 +106,12 @@ impl Failure {
         Failure::Network(bounded(&format!("{what}: {}", err.kind())))
     }
 
-    fn malformed(what: &str) -> Failure {
-        Failure::Malformed(bounded(what))
+    fn unreadable(what: &str) -> Failure {
+        Failure::Unreadable(bounded(what))
+    }
+
+    fn other(what: &str) -> Failure {
+        Failure::Other(bounded(what))
     }
 }
 
@@ -231,7 +247,7 @@ impl<W: Wire> NetTransport<W> {
                 continue;
             }
             if len > MAX_UDP_MESSAGE {
-                return Err(Failure::malformed(
+                return Err(Failure::unreadable(
                     "the UDP answer is larger than 4096 octets",
                 ));
             }
@@ -259,7 +275,7 @@ impl<W: Wire> NetTransport<W> {
                 {
                     Udp::Truncated
                 }
-                Err(_) => return Err(Failure::malformed("the answer could not be decoded")),
+                Err(_) => return Err(Failure::unreadable("the answer could not be decoded")),
             };
             let query = match second {
                 Some(second) if to_second => second,
@@ -274,16 +290,14 @@ impl<W: Wire> NetTransport<W> {
     async fn tcp(&self, server: SocketAddr, query: &Sent, ask: &Ask) -> Result<Received, Failure> {
         let raw = self.wire.tcp(server, &query.octets).await?;
         let message = Message::from_vec(&raw)
-            .map_err(|_| Failure::malformed("the answer could not be decoded"))?;
+            .map_err(|_| Failure::unreadable("the answer could not be decoded"))?;
         if message.metadata.id != query.id || !answers(&message, ask) {
-            return Err(Failure::malformed(
-                "the TCP answer does not match the question",
-            ));
+            return Err(Failure::other("the TCP answer does not match the question"));
         }
         // There is no larger transport to retry on: a truncated TCP answer is incomplete, and
         // an incomplete rrset must not be read as the whole one.
         if message.metadata.truncation {
-            return Err(Failure::malformed("the TCP answer is truncated"));
+            return Err(Failure::other("the TCP answer is truncated"));
         }
         Ok(Received { message, raw })
     }
@@ -331,7 +345,7 @@ impl Wire for Sockets {
 
     async fn tcp(&self, server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, Failure> {
         let len =
-            u16::try_from(query.len()).map_err(|_| Failure::malformed("the query is too long"))?;
+            u16::try_from(query.len()).map_err(|_| Failure::other("the query is too long"))?;
         let mut out = Vec::with_capacity(query.len() + 2);
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(query);
@@ -416,7 +430,7 @@ fn encode_query(name: &Name, ask: &Ask, edns: bool, other: Option<u16>) -> Resul
     let id = message.metadata.id;
     let octets = message
         .to_vec()
-        .map_err(|_| Failure::malformed("the query could not be encoded"))?;
+        .map_err(|_| Failure::other("the query could not be encoded"))?;
     Ok(Sent { octets, id })
 }
 
@@ -433,7 +447,7 @@ fn wire_to_name(wire: &[u8]) -> Result<Name, Failure> {
         let len = usize::from(
             *wire
                 .get(pos)
-                .ok_or_else(|| Failure::malformed("the question name is truncated"))?,
+                .ok_or_else(|| Failure::other("the question name is truncated"))?,
         );
         pos += 1;
         if len == 0 {
@@ -441,14 +455,14 @@ fn wire_to_name(wire: &[u8]) -> Result<Name, Failure> {
         }
         let label = wire
             .get(pos..pos + len)
-            .ok_or_else(|| Failure::malformed("the question name is truncated"))?;
+            .ok_or_else(|| Failure::other("the question name is truncated"))?;
         labels.push(label);
         pos += len;
     }
     if labels.is_empty() {
         return Ok(Name::root());
     }
-    Name::from_labels(labels).map_err(|_| Failure::malformed("the question name is invalid"))
+    Name::from_labels(labels).map_err(|_| Failure::other("the question name is invalid"))
 }
 
 /// The uncompressed wire form of a `hickory` name, ASCII letters lowercased.
@@ -501,16 +515,16 @@ fn answers(message: &Message, ask: &Ask) -> bool {
 /// Converts a decoded answer into a [`Reply`].
 fn reply_from(received: &Received) -> Result<Reply, Failure> {
     let rdata = answer_rdata(&received.raw)
-        .ok_or_else(|| Failure::malformed("the answer section could not be read"))?;
+        .ok_or_else(|| Failure::unreadable("the answer section could not be read"))?;
     let answers = &received.message.answers;
     if rdata.len() != answers.len() {
-        return Err(Failure::malformed("the answer section could not be read"));
+        return Err(Failure::unreadable("the answer section could not be read"));
     }
     let mut records = Vec::with_capacity(answers.len());
     for (record, (wire_type, raw)) in answers.iter().zip(rdata) {
         let rtype = u16::from(record.record_type());
         if rtype != wire_type {
-            return Err(Failure::malformed("the answer section could not be read"));
+            return Err(Failure::unreadable("the answer section could not be read"));
         }
         if record.dns_class != DNSClass::IN {
             continue;
@@ -1057,6 +1071,69 @@ mod tests {
             assert_eq!(answer, Answer::Failed(failure.to_owned()), "query {which}");
             assert_eq!(elapsed, HALF + ms(100));
         }
+    }
+
+    /// The failure of one exchange over the script, as the engine receives it.
+    async fn failure(script: &Arc<Script>) -> Failure {
+        let transport = NetTransport::over(Arc::clone(script), TIMEOUT);
+        let ask = Ask {
+            name: wire(NAME),
+            rtype: 16,
+            recursion: false,
+        };
+        tokio::time::timeout(TIMEOUT, transport.exchange(server(), &ask))
+            .await
+            .expect("an outcome before the query timeout")
+            .expect_err("a failure")
+    }
+
+    /// An answer that arrived and cannot be read is told apart from every other failure: the
+    /// CNAME lookup ends on the first and passes the resolver over on the second.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_cannot_be_read_is_a_failure_of_its_own() {
+        let cut = |mut octets: Vec<u8>| {
+            octets.truncate(20);
+            octets
+        };
+        // Over UDP: a datagram with the query's ID that does not decode, and one that is too
+        // large to be read.
+        let script = Script::new(move |queries| vec![back(ms(10), cut(records(&queries[0], "v")))]);
+        assert_eq!(
+            failure(&script).await,
+            Failure::Unreadable("the answer could not be decoded".to_owned())
+        );
+        let script = Script::new(|queries| {
+            let mut octets = records(&queries[0], "v");
+            octets.resize(MAX_UDP_MESSAGE + 400, 0);
+            vec![back(ms(10), octets)]
+        });
+        assert_eq!(
+            failure(&script).await,
+            Failure::Unreadable("the UDP answer is larger than 4096 octets".to_owned())
+        );
+        // Over TCP: the message on the connection of the query does not decode.
+        let to_tcp = |queries: &[Message]| vec![back(ms(10), truncated(&queries[0]))];
+        let script = Script::with_tcp(to_tcp, move |query| cut(records(query, "v")));
+        assert_eq!(
+            failure(&script).await,
+            Failure::Unreadable("the answer could not be decoded".to_owned())
+        );
+
+        // Not an answer to the question, or not the whole of it: a failure like any other.
+        let script = Script::with_tcp(to_tcp, |query| {
+            let mut other = query.clone();
+            other.queries[0].name = Name::from_ascii("other.example.org.").unwrap();
+            records(&other, "v")
+        });
+        assert_eq!(
+            failure(&script).await,
+            Failure::Other("the TCP answer does not match the question".to_owned())
+        );
+        let script = Script::with_tcp(to_tcp, truncated);
+        assert_eq!(
+            failure(&script).await,
+            Failure::Other("the TCP answer is truncated".to_owned())
+        );
     }
 
     #[test]
