@@ -26,8 +26,10 @@ public features. `socks` and `platform-verifier` are enabled by no other feature
 included (decided by the maintainer on 2026-11-16, section 13.3); without an HTTP provider they
 compile and change nothing.
 
-Three private features group optional dependencies. Their names start with two underscores, they are
-documented as internal, and they are not part of the SemVer surface:
+Seven private features complete the table. Their names start with two underscores, they are
+documented as internal, and they are not part of the SemVer surface.
+
+Three group optional dependencies:
 
 | Private feature | Dependencies                                                                                                  | Used by                                                     |
 | --------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
@@ -35,29 +37,69 @@ documented as internal, and they are not part of the SemVer surface:
 | `__crypto`      | `aws-lc-rs`                                                                                                   | `google_cloud`, `ovh`, `rfc2136`, `route53`, `yandex_cloud` |
 | `__xml`         | `roxmltree`                                                                                                   | `route53`, `nicru`                                          |
 
+Four name the shared code a provider client is built on, the layers:
+
+| Private feature | Compiled with it                                                                                                                                                                                               | Enabled by                                                                                                                                                        |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `__provider`    | the guard of the per-name locks (`locks.rs`), `Context::locks`, `Error::settings_syntax`, the operation event (`operation.rs`), the TXT value layer (`values.rs`), the re-export of `Request` in `http/mod.rs` | every provider, directly or through `__rrsets`                                                                                                                    |
+| `__rrsets`      | the record-level layer (`rrsets.rs`) and `record::singleton`                                                                                                                                                   | every provider except `acme_dns` and `beget`                                                                                                                      |
+| `__txt_dialect` | `TxtDialect` and `Txt::to_presentation` (`record/txt.rs`)                                                                                                                                                      | the clients that read or write TXT data as text: the providers of `__record_text`, `beget`, `cloud_ru`, `gandi`, `route53`                                        |
+| `__record_text` | `RecordData::from_provider` (`record/data.rs`)                                                                                                                                                                 | `cloudflare`, `digitalocean`, `dnsimple`, `hetzner`, `nicru`, `ovh`, `porkbun`, `regru`, `selectel_v2`, `timeweb_cloud`, `vk_cloud`, `yandex_360`, `yandex_cloud` |
+
+`__provider` turns on `tracing` (the operation event), `__rrsets` enables `__provider` (the
+record-level layer calls the TXT value layer), and `__record_text` enables `__txt_dialect`.
+
+Shared code is conditionally compiled on these features and never on a list of provider features
+(decision 70 of section 13.3). A provider feature names its dependency groups and the layers its
+client uses, in one line of the manifest, and no `cfg` condition in a shared file has to learn of a
+new provider. A list of provider features repeated by hand in each of those conditions would have a
+provider missing from one of them found only by the build with that feature alone.
+
+Two kinds of condition are not layer features:
+
+- A condition may name the few clients that use one helper: the re-exports of `http/mod.rs` and
+  `crypto/mod.rs` and the module `providers/gcore_shared`. Each such list is next to the helper and
+  has its own membership, and one that misses a client fails that client's build at the import.
+- A lint allowance for code that some builds do not use is `not(feature = "all-providers")`, not a
+  list of the providers that use it (section 9.2).
+
+Two conformance tests hold this (section 12.3): one refuses a `cfg` condition outside a provider's
+own directory that names more than eight provider features; the other reads the manifest and checks
+that every provider feature enables `__provider`, enables `__rrsets` exactly when the provider's
+capabilities offer a record-level operation, enables `__txt_dialect` and `__record_text` exactly
+when the client's sources use `TxtDialect` and `RecordData::from_provider`, and `__http` unless the
+provider is `rfc2136`; that `all-providers` lists exactly the provider IDs; and that every other
+feature but the public ones starts with two underscores.
+
 The feature table is the `[features]` table of `dev/zonewright/Cargo.toml`: `default` is empty,
 `all-providers`, `inspector`, `socks` and `platform-verifier` are listed first, then one entry per
-provider, then the three private features.
+provider, then the private features.
 
 ### 9.2 What compiles with no features
 
 Names, the record model with normalization and the typed records, `Ttl`, errors and `Detail`,
 `ProviderId`, metadata and capabilities of all twenty-four providers, the `Provider` trait,
 `AnyProvider` (with no variants), `Context` (options and locks only), and `dns01`. The TXT value
-layer (`values.rs`) comes with any provider feature, the record-level layer (`rrsets.rs`) with any
-provider except `acme_dns` and `beget`, and the scrubber (`redact/scrub.rs`) with `__http`.
-Dependencies of that build: `serde`, `secrecy`, `zeroize`, `thiserror`, `idna`, `base64`, `tokio`
-with `sync` and `time`; `serde_json` and `tracing` come with the first HTTP provider, `rfc2136` or
-(`tracing` only) the inspector. No TLS stack, no C compilation.
+layer (`values.rs`) and the operation event (`operation.rs`) come with any provider feature
+(`__provider`), the record-level layer (`rrsets.rs`) with any provider except `acme_dns` and `beget`
+(`__rrsets`), and the scrubber (`redact/scrub.rs`) with `__http`. Dependencies of that build:
+`serde`, `secrecy`, `zeroize`, `thiserror`, `idna`, `base64`, `tokio` with `sync` and `time`;
+`serde_json` and `tracing` come with the first HTTP provider, `rfc2136` or (`tracing` only) the
+inspector. No TLS stack, no C compilation.
 
 An application that only needs the inspector enables `inspector` and gets `hickory-proto` and
 UDP/TCP sockets on top of that, still without a TLS stack.
 
 Shared helpers are not all used by every provider. In builds without `all-providers`, `http/`,
-`crypto/`, `values.rs`, `rrsets.rs` and `redact/scrub.rs` allow `dead_code`, as do the `Auto`
-variant of the TXT text form (`record/txt.rs`) and two helpers of `Ttl` (`record/ttl.rs`) in builds
-without the providers that use them; the build with all features does not, so code no provider uses
-is still found.
+`crypto/`, `values.rs`, `rrsets.rs`, `operation.rs` and `redact/scrub.rs` allow `dead_code`, as do
+`TxtDialect` (`record/txt.rs`), `RecordData::from_provider` (`record/data.rs`), two helpers of `Ttl`
+(`record/ttl.rs`), `Context::locks` and `Error::settings_syntax`; the constructor and the forwarding
+methods of `AnyProvider` allow unused arguments, which is what they have when no client is compiled.
+The build with all features has none of these allowances, so code no provider uses is still found.
+The condition is always `not(feature = "all-providers")`: a list of the providers that use a helper
+would have to be kept by hand, and it would not cover a private feature enabled by itself. That
+build, which `cargo hack --each-feature` makes for every private feature, compiles a layer or a
+dependency group with no client to use it, and it builds without warnings like every other.
 
 ### 9.3 Dependencies
 

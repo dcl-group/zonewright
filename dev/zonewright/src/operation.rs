@@ -14,6 +14,11 @@
 //! provider's error code (it is read from a response body; the caller has it on the error), or
 //! anything else from a request, a response or the configuration.
 
+// Design section 9.2: only the clients that leave an operation out call `Call::unsupported`, and
+// with `__provider` enabled without a provider nothing here has a caller, so builds without
+// `all-providers` allow unused code; the build with all providers does not.
+#![cfg_attr(not(feature = "all-providers"), allow(dead_code))]
+
 use std::future::Future;
 use std::time::Instant;
 
@@ -142,16 +147,6 @@ impl<'a> Call<'a> {
 
     /// This method of `client`, which the client does not support: `Error::Unsupported` for the
     /// operation, reported like any other call.
-    // Only the clients that leave an operation out call it.
-    #[cfg_attr(
-        not(any(
-            feature = "acme_dns",
-            feature = "beget",
-            feature = "regru",
-            feature = "rfc2136"
-        )),
-        allow(dead_code)
-    )]
     pub(crate) async fn unsupported<P, T>(self, client: &P) -> Result<T, Error>
     where
         P: Provider + ?Sized,

@@ -58,7 +58,7 @@ mod tests;
 
 // Each re-export is compiled with the clients that import it, so that a build with only some
 // providers has no unused import (the items themselves are covered by the `dead_code` allowance
-// above).
+// above). `Request` is imported by every HTTP client: in this module that is any provider.
 pub(crate) use gate::RateGate;
 #[cfg(any(feature = "selectel_v2", feature = "vk_cloud"))]
 pub(crate) use keystone::Keystone;
@@ -77,31 +77,7 @@ pub(crate) use poll::poll_interval;
     feature = "yandex_cloud"
 ))]
 pub(crate) use poll::{PollStep, Poller};
-#[cfg(any(
-    feature = "acme_dns",
-    feature = "beget",
-    feature = "cloud_ru",
-    feature = "cloudflare",
-    feature = "digitalocean",
-    feature = "ovh",
-    feature = "google_cloud",
-    feature = "azure_dns",
-    feature = "porkbun",
-    feature = "gandi",
-    feature = "dnsimple",
-    feature = "desec",
-    feature = "edgecenter",
-    feature = "gcore",
-    feature = "hetzner",
-    feature = "nicru",
-    feature = "regru",
-    feature = "route53",
-    feature = "selectel_v2",
-    feature = "timeweb_cloud",
-    feature = "vk_cloud",
-    feature = "yandex_360",
-    feature = "yandex_cloud"
-))]
+#[cfg(feature = "__provider")]
 pub(crate) use request::Request;
 pub(crate) use request::Response;
 #[cfg(any(

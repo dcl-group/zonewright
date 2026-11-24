@@ -370,32 +370,9 @@ impl Error {
     ///
     /// The text is built from the position only. The deserializer's own message is not used: it
     /// can quote the input.
-    #[cfg(any(
-        feature = "acme_dns",
-        feature = "beget",
-        feature = "cloud_ru",
-        feature = "cloudflare",
-        feature = "digitalocean",
-        feature = "ovh",
-        feature = "google_cloud",
-        feature = "azure_dns",
-        feature = "porkbun",
-        feature = "gandi",
-        feature = "dnsimple",
-        feature = "desec",
-        feature = "edgecenter",
-        feature = "gcore",
-        feature = "hetzner",
-        feature = "nicru",
-        feature = "regru",
-        feature = "rfc2136",
-        feature = "route53",
-        feature = "selectel_v2",
-        feature = "timeweb_cloud",
-        feature = "vk_cloud",
-        feature = "yandex_360",
-        feature = "yandex_cloud"
-    ))]
+    // Called by the clients only: unused when `__provider` is enabled without a provider.
+    #[cfg(feature = "__provider")]
+    #[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
     pub(crate) fn settings_syntax(line: usize, column: usize) -> Error {
         Error::Config {
             detail: Detail::new(&format!(

@@ -21,30 +21,8 @@ pub use caa::Caa;
 pub use data::RecordData;
 pub use mx::Mx;
 pub use rrset::RrSet;
-#[cfg(any(
-    feature = "selectel_v2",
-    feature = "digitalocean",
-    feature = "ovh",
-    feature = "google_cloud",
-    feature = "azure_dns",
-    feature = "porkbun",
-    feature = "gandi",
-    feature = "dnsimple",
-    feature = "desec",
-    feature = "edgecenter",
-    feature = "gcore",
-    feature = "cloudflare",
-    feature = "yandex_cloud",
-    feature = "hetzner",
-    feature = "vk_cloud",
-    feature = "yandex_360",
-    feature = "timeweb_cloud",
-    feature = "regru",
-    feature = "nicru",
-    feature = "route53",
-    feature = "rfc2136",
-    feature = "cloud_ru"
-))]
+// Used by the record-level layer (`crate::rrsets`) and its clients.
+#[cfg(feature = "__rrsets")]
 pub(crate) use rrset::singleton;
 pub use rtype::RecordType;
 pub use srv::Srv;
@@ -52,25 +30,9 @@ pub use svcb::{SvcParam, Svcb};
 pub use tlsa::Tlsa;
 pub use ttl::{RrsetTtl, Ttl};
 pub use txt::Txt;
-#[cfg(any(
-    feature = "beget",
-    feature = "cloud_ru",
-    feature = "cloudflare",
-    feature = "digitalocean",
-    feature = "dnsimple",
-    feature = "ovh",
-    feature = "gandi",
-    feature = "hetzner",
-    feature = "porkbun",
-    feature = "nicru",
-    feature = "regru",
-    feature = "route53",
-    feature = "selectel_v2",
-    feature = "timeweb_cloud",
-    feature = "vk_cloud",
-    feature = "yandex_360",
-    feature = "yandex_cloud"
-))]
+// Imported by the clients only: unused when `__txt_dialect` is enabled without a provider.
+#[cfg(feature = "__txt_dialect")]
+#[cfg_attr(not(feature = "all-providers"), allow(unused_imports))]
 pub(crate) use txt::TxtDialect;
 
 use crate::name::NameError;

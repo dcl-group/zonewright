@@ -1622,6 +1622,227 @@ fn a_required_test_must_be_a_test_that_runs() {
     ));
 }
 
+// ---- Cargo features ----------------------------------------------------------------------------
+
+/// The `[features]` table of the crate's manifest: feature -> what it enables. Read as text; the
+/// table holds only arrays of plain strings, on one line or on several.
+fn manifest_features() -> BTreeMap<String, Vec<String>> {
+    let text = std::fs::read_to_string(manifest_dir().join("Cargo.toml")).unwrap();
+    let mut features: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut in_table = false;
+    let mut open: Option<String> = None;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap().trim();
+        if line.starts_with('[') {
+            in_table = line == "[features]";
+            continue;
+        }
+        if !in_table || line.is_empty() {
+            continue;
+        }
+        let values = match &open {
+            Some(_) => line,
+            None => {
+                let (name, values) = line.split_once('=').expect("a feature line");
+                open = Some(name.trim().trim_matches('"').to_owned());
+                values.trim().strip_prefix('[').expect("an array")
+            }
+        };
+        let name = open.clone().unwrap();
+        let entry = features.entry(name).or_default();
+        entry.extend(
+            values
+                .trim_end_matches(']')
+                .split(',')
+                .map(|value| value.trim().trim_matches('"').to_owned())
+                .filter(|value| !value.is_empty()),
+        );
+        if values.ends_with(']') {
+            open = None;
+        }
+    }
+    assert!(open.is_none(), "an unterminated feature array");
+    features
+}
+
+/// Everything `feature` enables, itself included, through the features it names.
+fn enabled_by(features: &BTreeMap<String, Vec<String>>, feature: &str) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut queue = vec![feature.to_owned()];
+    while let Some(next) = queue.pop() {
+        if seen.insert(next.clone()) {
+            queue.extend(features.get(&next).into_iter().flatten().cloned());
+        }
+    }
+    seen
+}
+
+/// Design section 9.1: the shared code of the provider clients is gated on internal features, and
+/// every provider feature enables the layers its client uses. The public features are the
+/// provider IDs and four more; `all-providers` is exactly the provider IDs.
+#[test]
+fn provider_features_enable_their_layers() {
+    let features = manifest_features();
+    let ids: BTreeSet<&str> = ProviderId::ALL.iter().map(|id| id.as_str()).collect();
+    let umbrella: BTreeSet<&str> = features["all-providers"]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(umbrella, ids, "all-providers");
+    for name in features.keys() {
+        let public = ids.contains(name.as_str())
+            || [
+                "default",
+                "all-providers",
+                "inspector",
+                "socks",
+                "platform-verifier",
+            ]
+            .contains(&name.as_str());
+        assert_eq!(
+            public,
+            !name.starts_with("__"),
+            "{name}: an internal feature starts with two underscores"
+        );
+    }
+    for &id in ProviderId::ALL {
+        assert!(features.contains_key(id.as_str()), "{id}: no feature");
+        let enabled = enabled_by(&features, id.as_str());
+        let caps = &id.meta().capabilities;
+        // The client's own directory; for Gcore and EdgeCenter also the code they share.
+        let uses = |needle: &str| {
+            provider_sources_contain(id, needle)
+                || (matches!(id, ProviderId::Gcore | ProviderId::EdgeCenter)
+                    && shared_sources_contain("gcore_shared", needle))
+        };
+        assert!(enabled.contains("__provider"), "{id}: __provider");
+        assert_eq!(
+            enabled.contains("__rrsets"),
+            caps.list_rrsets || caps.get_rrset || caps.set_rrset || caps.delete_rrset,
+            "{id}: __rrsets is for the clients with record-level operations"
+        );
+        assert_eq!(
+            enabled.contains("__txt_dialect"),
+            uses("TxtDialect"),
+            "{id}: __txt_dialect is for the clients that use TxtDialect"
+        );
+        assert_eq!(
+            enabled.contains("__record_text"),
+            uses("RecordData::from_provider("),
+            "{id}: __record_text is for the clients that call RecordData::from_provider"
+        );
+        assert_eq!(
+            enabled.contains("__http"),
+            id != ProviderId::Rfc2136,
+            "{id}: __http is for the HTTP clients"
+        );
+    }
+}
+
+/// True when a file under `src/providers/<dir>/` contains `needle`.
+fn shared_sources_contain(dir: &str, needle: &str) -> bool {
+    let mut files = Vec::new();
+    rust_files(&manifest_dir().join("src/providers").join(dir), &mut files);
+    files
+        .iter()
+        .any(|path| std::fs::read_to_string(path).unwrap().contains(needle))
+}
+
+/// The largest number of provider features one `cfg` condition names in `text`, with the
+/// condition. A condition is the parenthesized text after `cfg`, `cfg_attr` or `cfg!`.
+fn longest_provider_list(text: &str) -> (usize, String) {
+    let mut longest = (0, String::new());
+    let mut rest = text;
+    while let Some(at) = rest.find("cfg") {
+        rest = &rest[at + 3..];
+        let after = rest.strip_prefix("_attr").unwrap_or(rest);
+        let after = after.strip_prefix('!').unwrap_or(after);
+        if !after.starts_with('(') {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut end = after.len();
+        for (index, c) in after.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = index + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let condition = &after[..end];
+        let named = ProviderId::ALL
+            .iter()
+            .filter(|id| condition.contains(&format!("feature = \"{}\"", id.as_str())))
+            .count();
+        if named > longest.0 {
+            longest = (
+                named,
+                condition.split_whitespace().collect::<Vec<_>>().join(" "),
+            );
+        }
+    }
+    longest
+}
+
+/// Design section 9.1: outside a provider's own directory no `cfg` condition repeats the list of
+/// provider features. Code that most clients need is gated on an internal feature of the
+/// manifest, so that a new provider is one line there; a condition may still name the few
+/// clients that use one helper.
+#[test]
+fn shared_sources_hold_no_list_of_provider_features() {
+    const MOST: usize = 8;
+    let src = manifest_dir().join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    assert!(files.len() >= 150, "the scan found too few files");
+    let own: Vec<PathBuf> = ProviderId::ALL
+        .iter()
+        .map(|id| src.join("providers").join(id.as_str()))
+        .collect();
+    let mut shared = 0;
+    for path in files {
+        if own.iter().any(|dir| path.starts_with(dir)) {
+            continue;
+        }
+        shared += 1;
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (named, condition) = longest_provider_list(&text);
+        assert!(
+            named <= MOST,
+            "{}: a condition names {named} provider features: {condition}",
+            path.display()
+        );
+    }
+    assert!(shared >= 50, "the scan found too few shared files");
+}
+
+#[test]
+fn the_feature_list_scan_reads_conditions() {
+    let listed = "#[cfg(any(\n    feature = \"beget\",\n    feature = \"nicru\"\n))]\nmod x;";
+    assert_eq!(
+        longest_provider_list(listed),
+        (
+            2,
+            "(any( feature = \"beget\", feature = \"nicru\" ))".to_owned()
+        )
+    );
+    // Conditions are counted one by one, and only provider features count.
+    let single = "#[cfg(feature = \"beget\")]\nmod a;\n#[cfg(feature = \"nicru\")]\nmod b;\n\
+                  #[cfg_attr(not(feature = \"all-providers\"), allow(dead_code))]\nmod c;";
+    assert_eq!(longest_provider_list(single).0, 1);
+    assert_eq!(
+        longest_provider_list("if cfg!(all(feature = \"ovh\", feature = \"gandi\")) {}").0,
+        2
+    );
+    assert_eq!(longest_provider_list("let cfg = 1; // no condition").0, 0);
+}
+
 /// Both crate directories carry the license texts, so that they are in the published packages;
 /// they are copies of the repository's and must not drift from them.
 #[test]

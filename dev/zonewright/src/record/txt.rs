@@ -108,25 +108,7 @@ impl Txt {
     }
 
     /// The canonical presentation text: quoted 255-octet chunks (design section 4.4).
-    #[cfg(any(
-        feature = "beget",
-        feature = "cloud_ru",
-        feature = "cloudflare",
-        feature = "digitalocean",
-        feature = "dnsimple",
-        feature = "ovh",
-        feature = "gandi",
-        feature = "hetzner",
-        feature = "porkbun",
-        feature = "nicru",
-        feature = "regru",
-        feature = "route53",
-        feature = "selectel_v2",
-        feature = "timeweb_cloud",
-        feature = "vk_cloud",
-        feature = "yandex_360",
-        feature = "yandex_cloud"
-    ))]
+    #[cfg(feature = "__txt_dialect")]
     pub(crate) fn to_presentation(&self) -> String {
         let mut out = String::with_capacity(self.0.len() + 2);
         self.write_text(&mut out);
@@ -150,25 +132,11 @@ impl Txt {
 /// How a provider's API spells TXT data (design section 4.4). Each client declares one reading
 /// rule and one writing rule; `Auto` is a reading rule only. Used by the HTTP clients that read
 /// TXT records (acme-dns reads nothing; RFC 2136 works with wire data).
-#[cfg(any(
-    feature = "beget",
-    feature = "cloud_ru",
-    feature = "cloudflare",
-    feature = "digitalocean",
-    feature = "dnsimple",
-    feature = "ovh",
-    feature = "gandi",
-    feature = "hetzner",
-    feature = "porkbun",
-    feature = "nicru",
-    feature = "regru",
-    feature = "route53",
-    feature = "selectel_v2",
-    feature = "timeweb_cloud",
-    feature = "vk_cloud",
-    feature = "yandex_360",
-    feature = "yandex_cloud"
-))]
+// Design section 9.2: a shared helper. A build whose only client reads raw text (nic.ru) does not
+// construct `Auto`, and with `__txt_dialect` enabled without a provider nothing uses the type.
+// The build with all providers allows no unused code.
+#[cfg(feature = "__txt_dialect")]
+#[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TxtDialect {
     /// Zone-file text: quoted character-strings with escapes. Read with the strict parser; write
@@ -178,31 +146,11 @@ pub(crate) enum TxtDialect {
     /// data as a string.
     Raw,
     /// Reading only: text that starts with `"` is `Presentation`, anything else `Raw`.
-    // Design section 9.2: a shared helper; a build whose only client reads raw text (nic.ru)
-    // does not construct it. The build with all providers does.
-    #[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
     Auto,
 }
 
-#[cfg(any(
-    feature = "beget",
-    feature = "cloud_ru",
-    feature = "cloudflare",
-    feature = "digitalocean",
-    feature = "dnsimple",
-    feature = "ovh",
-    feature = "gandi",
-    feature = "hetzner",
-    feature = "porkbun",
-    feature = "nicru",
-    feature = "regru",
-    feature = "route53",
-    feature = "selectel_v2",
-    feature = "timeweb_cloud",
-    feature = "vk_cloud",
-    feature = "yandex_360",
-    feature = "yandex_cloud"
-))]
+#[cfg(feature = "__txt_dialect")]
+#[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
 impl TxtDialect {
     /// Decodes provider text. `None` when the text is not valid in this dialect; the caller then
     /// keeps the text as an opaque value (design sections 3.5 and 4.9).
@@ -236,25 +184,7 @@ impl TxtDialect {
 }
 
 #[cfg(test)]
-#[cfg(any(
-    feature = "beget",
-    feature = "cloud_ru",
-    feature = "cloudflare",
-    feature = "digitalocean",
-    feature = "dnsimple",
-    feature = "ovh",
-    feature = "gandi",
-    feature = "hetzner",
-    feature = "porkbun",
-    feature = "nicru",
-    feature = "regru",
-    feature = "route53",
-    feature = "selectel_v2",
-    feature = "timeweb_cloud",
-    feature = "vk_cloud",
-    feature = "yandex_360",
-    feature = "yandex_cloud"
-))]
+#[cfg(feature = "__txt_dialect")]
 mod tests {
     use super::{Txt, TxtDialect};
 

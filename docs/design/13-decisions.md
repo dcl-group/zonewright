@@ -254,5 +254,14 @@ Added later:
     takes rustdoc's `doc_cfg`, which exists only on a nightly toolchain; a change of it would break
     the documentation build of a version that is already published, until the next release. The
     module documentation and the README say which feature an item needs instead.
+70. **Shared provider code is gated on private layer features, not on lists of provider features.**
+    Decided by the maintainer on 2026-11-24. Section 9.1. `__provider`, `__rrsets`, `__txt_dialect`
+    and `__record_text` are enabled by the provider features whose clients use the layer, so a new
+    provider is one line of the manifest instead of an entry in every `cfg` condition of the shared
+    files, where a missed one showed only in the build with that feature alone. The public features
+    and what each enables are unchanged. Rejected: one private feature per shared helper, which
+    would give every re-export of `http/mod.rs` a feature of its own; a condition that names the few
+    users of one helper stays a list. Lint allowances use `not(feature = "all-providers")` (section
+    9.2).
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

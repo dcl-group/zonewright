@@ -33,7 +33,7 @@ dev/
                          escapes), wire.rs, txt.rs, mx.rs, srv.rs, caa.rs, tlsa.rs, svcb.rs
       error.rs           Error, ErrorKind, Operation
       operation.rs       the operation event: one `tracing` event per call of a Provider method
-                         (section 5.6)
+                         (section 5.6)                                          (__provider)
       redact.rs          Detail
       redact/scrub.rs    Scrubber                                                 (__http)
       id.rs              ProviderId
@@ -41,9 +41,8 @@ dev/
       provider.rs        Provider, Expect, outcomes, CheckReport, ZoneInfo, ZoneListing
       context.rs         Context, ContextOptions
       locks.rs           per-name locks
-      values.rs          the generic TXT value layer (section 3.5)          (any provider)
-      rrsets.rs          the record-level layer (sections 3.1-3.4, 3.6)     (any provider but
-                                                                            acme_dns, beget)
+      values.rs          the generic TXT value layer (section 3.5)              (__provider)
+      rrsets.rs          the record-level layer (sections 3.1-3.4, 3.6)         (__rrsets)
       dns01.rs
       http/              mod.rs, tls.rs, request.rs, retry.rs, token.rs, keystone.rs, gate.rs,
                          poll.rs, pager.rs, zone_cache.rs, encode.rs, url.rs, proxy.rs, roots.rs;

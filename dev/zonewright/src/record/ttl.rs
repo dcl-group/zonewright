@@ -29,32 +29,8 @@ impl Ttl {
 
     /// `secs` seconds, or [`Ttl::MAX`] above it. For the defaults of the `ttl` settings, which
     /// are constants within range.
-    #[cfg_attr(
-        not(any(
-            feature = "beget",
-            feature = "cloud_ru",
-            feature = "cloudflare",
-            feature = "digitalocean",
-            feature = "ovh",
-            feature = "google_cloud",
-            feature = "azure_dns",
-            feature = "porkbun",
-            feature = "gandi",
-            feature = "dnsimple",
-            feature = "desec",
-            feature = "edgecenter",
-            feature = "gcore",
-            feature = "hetzner",
-            feature = "nicru",
-            feature = "rfc2136",
-            feature = "route53",
-            feature = "selectel_v2",
-            feature = "vk_cloud",
-            feature = "yandex_360",
-            feature = "yandex_cloud"
-        )),
-        allow(dead_code)
-    )]
+    // Design section 9.2: a shared helper of the clients with a `ttl` setting.
+    #[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
     pub(crate) const fn clamped(secs: u32) -> Ttl {
         if secs > Ttl::MAX.0 {
             Ttl::MAX
@@ -142,25 +118,8 @@ impl RrsetTtl {
     /// The TTL an rrset whose records state their own reads with (design section 3.6): the
     /// smallest explicit TTL among them; when none states a number but one states the
     /// provider's default, the provider's default; `None` when no record states a TTL.
-    #[cfg_attr(
-        not(any(
-            feature = "beget",
-            feature = "cloud_ru",
-            feature = "cloudflare",
-            feature = "digitalocean",
-            feature = "hetzner",
-            feature = "nicru",
-            feature = "regru",
-            feature = "rfc2136",
-            feature = "route53",
-            feature = "selectel_v2",
-            feature = "timeweb_cloud",
-            feature = "vk_cloud",
-            feature = "yandex_360",
-            feature = "yandex_cloud"
-        )),
-        allow(dead_code)
-    )]
+    // Design section 9.2: a shared helper of the clients whose records state their own TTL.
+    #[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
     pub(crate) fn of_records(ttls: impl IntoIterator<Item = Option<RrsetTtl>>) -> Option<RrsetTtl> {
         let mut smallest: Option<Ttl> = None;
         let mut provider_default = false;

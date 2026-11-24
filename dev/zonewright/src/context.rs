@@ -91,32 +91,9 @@ impl Context {
 
     /// The per-name locks. A client passes them to the TXT value layer, or takes a lock itself
     /// for a record-level write.
-    #[cfg(any(
-        feature = "acme_dns",
-        feature = "beget",
-        feature = "cloud_ru",
-        feature = "cloudflare",
-        feature = "digitalocean",
-        feature = "ovh",
-        feature = "google_cloud",
-        feature = "azure_dns",
-        feature = "porkbun",
-        feature = "gandi",
-        feature = "dnsimple",
-        feature = "desec",
-        feature = "edgecenter",
-        feature = "gcore",
-        feature = "hetzner",
-        feature = "nicru",
-        feature = "regru",
-        feature = "rfc2136",
-        feature = "route53",
-        feature = "selectel_v2",
-        feature = "timeweb_cloud",
-        feature = "vk_cloud",
-        feature = "yandex_360",
-        feature = "yandex_cloud"
-    ))]
+    // Called by the clients only: unused when `__provider` is enabled without a provider.
+    #[cfg(feature = "__provider")]
+    #[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
     pub(crate) fn locks(&self) -> &NameLocks {
         &self.inner.locks
     }

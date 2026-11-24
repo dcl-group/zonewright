@@ -248,67 +248,12 @@ impl AnyProvider {
     /// credentials stay the same: the zone identifiers a client looked up, its access token, the
     /// spacing of its requests and OVHcloud's record of unpublished writes live in the client
     /// ([`AnyProvider`], "One client per account").
-    // With no provider compiled in, every arm returns `NotCompiled` and the arguments are unused.
     // With every provider compiled in, no arm falls through and the final `NotCompiled` is
-    // unreachable.
-    #[cfg_attr(
-        all(
-            feature = "acme_dns",
-            feature = "azure_dns",
-            feature = "beget",
-            feature = "cloud_ru",
-            feature = "cloudflare",
-            feature = "desec",
-            feature = "digitalocean",
-            feature = "dnsimple",
-            feature = "edgecenter",
-            feature = "gandi",
-            feature = "gcore",
-            feature = "google_cloud",
-            feature = "hetzner",
-            feature = "nicru",
-            feature = "ovh",
-            feature = "porkbun",
-            feature = "regru",
-            feature = "rfc2136",
-            feature = "route53",
-            feature = "selectel_v2",
-            feature = "timeweb_cloud",
-            feature = "vk_cloud",
-            feature = "yandex_360",
-            feature = "yandex_cloud"
-        ),
-        allow(unreachable_code)
-    )]
-    #[cfg_attr(
-        not(any(
-            feature = "acme_dns",
-            feature = "azure_dns",
-            feature = "beget",
-            feature = "cloud_ru",
-            feature = "cloudflare",
-            feature = "desec",
-            feature = "digitalocean",
-            feature = "dnsimple",
-            feature = "edgecenter",
-            feature = "gandi",
-            feature = "gcore",
-            feature = "google_cloud",
-            feature = "hetzner",
-            feature = "nicru",
-            feature = "ovh",
-            feature = "porkbun",
-            feature = "regru",
-            feature = "rfc2136",
-            feature = "route53",
-            feature = "selectel_v2",
-            feature = "timeweb_cloud",
-            feature = "vk_cloud",
-            feature = "yandex_360",
-            feature = "yandex_cloud"
-        )),
-        allow(unused_variables)
-    )]
+    // unreachable. With no provider compiled in, every arm returns `NotCompiled` and the
+    // arguments are unused; a build with some providers uses them, so the allowance for every
+    // build but the one with all providers hides nothing there.
+    #[cfg_attr(feature = "all-providers", allow(unreachable_code))]
+    #[cfg_attr(not(feature = "all-providers"), allow(unused_variables))]
     pub fn from_json(
         id: ProviderId,
         settings: &str,
@@ -427,36 +372,9 @@ impl AnyProvider {
     }
 }
 
-// With no provider compiled in, every method is an empty `match` and its arguments are unused.
-#[cfg_attr(
-    not(any(
-        feature = "acme_dns",
-        feature = "azure_dns",
-        feature = "beget",
-        feature = "cloud_ru",
-        feature = "cloudflare",
-        feature = "desec",
-        feature = "digitalocean",
-        feature = "dnsimple",
-        feature = "edgecenter",
-        feature = "gandi",
-        feature = "gcore",
-        feature = "google_cloud",
-        feature = "hetzner",
-        feature = "nicru",
-        feature = "ovh",
-        feature = "porkbun",
-        feature = "regru",
-        feature = "rfc2136",
-        feature = "route53",
-        feature = "selectel_v2",
-        feature = "timeweb_cloud",
-        feature = "vk_cloud",
-        feature = "yandex_360",
-        feature = "yandex_cloud"
-    )),
-    allow(unused_variables)
-)]
+// With no provider compiled in, every method is an empty `match` and its arguments are unused;
+// the build with all providers has no such allowance.
+#[cfg_attr(not(feature = "all-providers"), allow(unused_variables))]
 impl Provider for AnyProvider {
     fn id(&self) -> ProviderId {
         forward!(self, client => client.id())

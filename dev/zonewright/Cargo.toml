@@ -31,30 +31,30 @@ socks = ["reqwest?/socks"]
 # there in 0.7.1).
 platform-verifier = ["dep:rustls-platform-verifier"]
 
-acme_dns = ["__http"]
-azure_dns = ["__http"]
-beget = ["__http"]
-cloud_ru = ["__http"]
-cloudflare = ["__http"]
-desec = ["__http"]
-digitalocean = ["__http"]
-dnsimple = ["__http"]
-edgecenter = ["__http"]
-gandi = ["__http"]
-gcore = ["__http"]
-google_cloud = ["__http", "__crypto"]
-hetzner = ["__http"]
-nicru = ["__http", "__xml"]
-ovh = ["__http", "__crypto"]
-porkbun = ["__http"]
-regru = ["__http"]
-rfc2136 = ["__crypto", "dep:fastrand", "dep:serde_json", "dep:tracing", "tokio/net", "tokio/io-util"]
-route53 = ["__http", "__crypto", "__xml"]
-selectel_v2 = ["__http"]
-timeweb_cloud = ["__http"]
-vk_cloud = ["__http"]
-yandex_360 = ["__http"]
-yandex_cloud = ["__http", "__crypto"]
+acme_dns = ["__http", "__provider"]
+azure_dns = ["__http", "__rrsets"]
+beget = ["__http", "__provider", "__txt_dialect"]
+cloud_ru = ["__http", "__rrsets", "__txt_dialect"]
+cloudflare = ["__http", "__rrsets", "__record_text"]
+desec = ["__http", "__rrsets"]
+digitalocean = ["__http", "__rrsets", "__record_text"]
+dnsimple = ["__http", "__rrsets", "__record_text"]
+edgecenter = ["__http", "__rrsets"]
+gandi = ["__http", "__rrsets", "__txt_dialect"]
+gcore = ["__http", "__rrsets"]
+google_cloud = ["__http", "__crypto", "__rrsets"]
+hetzner = ["__http", "__rrsets", "__record_text"]
+nicru = ["__http", "__xml", "__rrsets", "__record_text"]
+ovh = ["__http", "__crypto", "__rrsets", "__record_text"]
+porkbun = ["__http", "__rrsets", "__record_text"]
+regru = ["__http", "__rrsets", "__record_text"]
+rfc2136 = ["__crypto", "__rrsets", "dep:fastrand", "dep:serde_json", "dep:tracing", "tokio/net", "tokio/io-util"]
+route53 = ["__http", "__crypto", "__xml", "__rrsets", "__txt_dialect"]
+selectel_v2 = ["__http", "__rrsets", "__record_text"]
+timeweb_cloud = ["__http", "__rrsets", "__record_text"]
+vk_cloud = ["__http", "__rrsets", "__record_text"]
+yandex_360 = ["__http", "__rrsets", "__record_text"]
+yandex_cloud = ["__http", "__crypto", "__rrsets", "__record_text"]
 
 # Internal: groups of optional dependencies. Not part of the public feature set.
 __http = [
@@ -63,6 +63,21 @@ __http = [
 ]
 __crypto = ["dep:aws-lc-rs"]
 __xml = ["dep:roxmltree"]
+
+# Internal: the shared code a provider client is built on. Not part of the public feature set.
+# Every provider feature enables the layers its client uses, and the shared code is gated on
+# these features instead of on lists of provider features.
+#
+# Any provider client: the guard of the per-name locks, the operation event (hence `tracing`), the
+# settings error and the TXT value layer (`values.rs`). Every provider feature enables it,
+# directly or through `__rrsets`.
+__provider = ["dep:tracing"]
+# The record-level layer (`rrsets.rs`): a client with record-level operations.
+__rrsets = ["__provider"]
+# `TxtDialect`: a client that reads or writes TXT data as text in a provider's spelling.
+__txt_dialect = []
+# `RecordData::from_provider`: a client that reads record data of any type from a provider's text.
+__record_text = ["__txt_dialect"]
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
@@ -73,7 +88,8 @@ idna = "1.1.0"
 base64 = "0.23.1"
 tokio = { version = "1.54.1", features = ["sync", "time"] }
 
-# __http (serde_json and tracing also serve rfc2136; tracing also serves the inspector)
+# __http (serde_json and tracing also serve rfc2136; tracing also serves __provider and the
+# inspector)
 serde_json = { version = "1.0.154", optional = true }
 tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
 # `rustls-no-provider` also links `rustls-platform-verifier`: `reqwest` 0.13.5 has no rustls feature

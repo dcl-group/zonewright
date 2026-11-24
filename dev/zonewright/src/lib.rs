@@ -81,90 +81,21 @@ mod provider;
 
 mod locks;
 mod redact;
-// The TXT value layer is the shared implementation of the clients' TXT value operations.
-#[cfg(any(
-    feature = "acme_dns",
-    feature = "beget",
-    feature = "cloud_ru",
-    feature = "cloudflare",
-    feature = "digitalocean",
-    feature = "ovh",
-    feature = "google_cloud",
-    feature = "azure_dns",
-    feature = "porkbun",
-    feature = "gandi",
-    feature = "dnsimple",
-    feature = "desec",
-    feature = "edgecenter",
-    feature = "gcore",
-    feature = "hetzner",
-    feature = "nicru",
-    feature = "regru",
-    feature = "rfc2136",
-    feature = "route53",
-    feature = "selectel_v2",
-    feature = "timeweb_cloud",
-    feature = "vk_cloud",
-    feature = "yandex_360",
-    feature = "yandex_cloud"
-))]
+// Shared code of the provider clients is compiled with the internal feature that names its layer
+// (`Cargo.toml`, design section 9.1); each provider feature enables the layers its client uses.
+//
+// The TXT value layer is the shared implementation of the clients' TXT value operations;
+// compiled with every provider client.
+#[cfg(feature = "__provider")]
 mod values;
 
 // The operation event of every client's trait methods; compiled with every provider client.
-#[cfg(any(
-    feature = "acme_dns",
-    feature = "beget",
-    feature = "cloud_ru",
-    feature = "cloudflare",
-    feature = "digitalocean",
-    feature = "ovh",
-    feature = "google_cloud",
-    feature = "azure_dns",
-    feature = "porkbun",
-    feature = "gandi",
-    feature = "dnsimple",
-    feature = "desec",
-    feature = "edgecenter",
-    feature = "gcore",
-    feature = "hetzner",
-    feature = "nicru",
-    feature = "regru",
-    feature = "rfc2136",
-    feature = "route53",
-    feature = "selectel_v2",
-    feature = "timeweb_cloud",
-    feature = "vk_cloud",
-    feature = "yandex_360",
-    feature = "yandex_cloud"
-))]
+#[cfg(feature = "__provider")]
 mod operation;
 
 // The record-level layer is the shared implementation of the clients' record-level operations;
 // compiled with the providers whose clients implement them.
-#[cfg(any(
-    feature = "selectel_v2",
-    feature = "digitalocean",
-    feature = "ovh",
-    feature = "google_cloud",
-    feature = "azure_dns",
-    feature = "porkbun",
-    feature = "gandi",
-    feature = "dnsimple",
-    feature = "desec",
-    feature = "cloudflare",
-    feature = "yandex_cloud",
-    feature = "hetzner",
-    feature = "vk_cloud",
-    feature = "yandex_360",
-    feature = "timeweb_cloud",
-    feature = "regru",
-    feature = "nicru",
-    feature = "route53",
-    feature = "rfc2136",
-    feature = "cloud_ru",
-    feature = "gcore",
-    feature = "edgecenter"
-))]
+#[cfg(feature = "__rrsets")]
 mod rrsets;
 
 #[cfg(feature = "__http")]

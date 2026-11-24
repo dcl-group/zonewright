@@ -89,22 +89,10 @@ impl RecordData {
     /// absolute) and the client's reading rule for TXT; if that fails, the provider's text kept
     /// as non-canonical data, trimmed of surrounding whitespace. Never fails and never "fixes up"
     /// text the parser refuses.
-    // Used by the clients with record-level operations (`crate::rrsets`).
-    #[cfg(any(
-        feature = "selectel_v2",
-        feature = "digitalocean",
-        feature = "dnsimple",
-        feature = "ovh",
-        feature = "porkbun",
-        feature = "cloudflare",
-        feature = "yandex_cloud",
-        feature = "hetzner",
-        feature = "vk_cloud",
-        feature = "yandex_360",
-        feature = "timeweb_cloud",
-        feature = "regru",
-        feature = "nicru"
-    ))]
+    // Used by the clients with record-level operations (`crate::rrsets`) that read records as
+    // text: unused when `__record_text` is enabled without a provider (design section 9.2).
+    #[cfg(feature = "__record_text")]
+    #[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
     pub(crate) fn from_provider(
         rtype: RecordType,
         text: &str,
@@ -525,21 +513,7 @@ fn parse_generic(tokens: &[Token<'_>]) -> Result<Vec<u8>, RecordError> {
 }
 
 #[cfg(test)]
-#[cfg(any(
-    feature = "selectel_v2",
-    feature = "digitalocean",
-    feature = "dnsimple",
-    feature = "ovh",
-    feature = "porkbun",
-    feature = "cloudflare",
-    feature = "yandex_cloud",
-    feature = "hetzner",
-    feature = "vk_cloud",
-    feature = "yandex_360",
-    feature = "timeweb_cloud",
-    feature = "regru",
-    feature = "nicru"
-))]
+#[cfg(feature = "__record_text")]
 mod tests {
     use super::RecordData;
     use crate::name::DomainName;
