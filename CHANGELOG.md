@@ -186,9 +186,11 @@ of closing the connection ("Fixed").
   lists the name once. What changes for an application:
   - Cloud.ru: two zones of the project with one name were `Error::Protocol`, and `check` failed with
     that error; now operations fail with `Error::Config` and `check` succeeds with the zone reported
-    as not found.
+    as not found. A zone that the listing repeats under one identifier is one zone; before, it was
+    counted as two.
   - nic.ru: a zone listed under more than one DNS-master service was `Error::Rejected`; now
-    `Error::Config`.
+    `Error::Config`. A zone that the listing repeats under one service is one zone; before, it was
+    counted as two.
   - Selectel v2: of several zones with the name, the one of the configured project is still used.
     When the project holds more than one, or the API lists several and none of them is the
     project's, the client used the first one listed; now every operation on the name is

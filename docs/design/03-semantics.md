@@ -412,5 +412,8 @@ identifier can go stale when a zone is deleted and created again.
   client's own rule does not decide, every operation on the name is `Error::Config`, with a text
   that names the situation and, where the client has one, the setting that selects a zone; `check`
   reports the zone as not found with the same text; `list_zones` lists the name once and caches no
-  identifier for it. The rules that do decide, the setting that selects, and the clients this
-  applies to are in section 11.3. Clients whose API addresses a zone by its name have no such case.
+  identifier for it. Several zones are entries that differ in what identifies a zone at the provider
+  (the zone's identifier; at nic.ru the service, which with the name addresses the zone): an entry
+  that a listing repeats, as a paged listing can while zones are created, is one zone. The rules
+  that do decide, the setting that selects, and the clients this applies to are in section 11.3.
+  Clients whose API addresses a zone by its name have no such case.

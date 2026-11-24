@@ -1752,6 +1752,40 @@ async fn cloud_ru_several_zones_with_one_name_are_a_config_error() {
     assert_eq!(writes(&mock), 0);
 }
 
+/// A zone that the listing holds twice, under one identifier, is one zone and not a name that
+/// two zones carry: the operations work, `check` finds the zone, and `list_zones` lists the
+/// name once and caches its identifier.
+#[tokio::test]
+async fn cloud_ru_a_zone_listed_twice_is_one_zone() {
+    let (mock, client) = setup().await;
+    let id = mock.control().zone_id(ZONE);
+    let entry = serde_json::json!({
+        "id": id, "projectId": PROJECT, "name": ZONE, "domain": "example.org.",
+        "readOnly": false,
+    });
+    let body = serde_json::json!({"zones": [entry.clone(), entry]});
+    mock.faults().push(
+        Fault::on("GET", ZONES)
+            .always()
+            .respond(200, body.to_string()),
+    );
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    let report = client.check(&[zone()]).await.unwrap();
+    assert!(report.zones[0].found, "{:?}", report.zones[0]);
+    assert!(report.zones[0].detail.is_none());
+
+    // A new client, so that nothing is cached: the listing caches the identifier, and the
+    // operation after it looks nothing up.
+    let client = client_with(&mock, SECRET, &context());
+    let zones = client.list_zones().await.unwrap();
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0].name, zone());
+    let lookups = mock.log().count(Some("GET"), ZONES);
+    assert_eq!(add(&client, "BBB").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(mock.log().count(Some("GET"), ZONES), lookups);
+    assert_eq!(values(&mock), ["AAA", "BBB"]);
+}
+
 /// A read-only zone is reported as not usable by `check`, refused for writes, and left out of
 /// `list_zones`.
 #[tokio::test]

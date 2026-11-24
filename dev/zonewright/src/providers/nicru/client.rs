@@ -446,15 +446,20 @@ enum Lookup {
 }
 
 /// The zone named `zone` among `zones`: the one of a DNS-master service. The listing covers
-/// every service of the contract, so a name can appear more than once. Only the zone found is
-/// copied out of the listing.
+/// every service of the contract, so a name can appear more than once. A zone is addressed by
+/// its service and its name (`Api::zone_url`), so an entry of a service that an earlier entry
+/// of the name had is the same zone listed again, and only different services are several
+/// zones. Only the zone found is copied out of the listing.
 fn lookup(zones: &[Zone], zone: &DomainName) -> Lookup {
     let mut named = zones
         .iter()
         .filter(|z| z.name.as_ref() == Some(zone))
         .peekable();
     let any = named.peek().is_some();
-    let mut primary = named.filter(|z| z.primary);
+    let mut services = BTreeSet::new();
+    let mut primary = named
+        .filter(|z| z.primary)
+        .filter(|z| services.insert(z.service.as_str()));
     match (primary.next(), primary.next()) {
         (Some(found), None) => Lookup::Found(found.clone()),
         (Some(_), Some(_)) => Lookup::Ambiguous,

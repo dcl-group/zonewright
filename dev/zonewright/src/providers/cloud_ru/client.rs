@@ -131,12 +131,14 @@ impl CloudRu {
     /// Looks the zone up by name in the project's listing: there is no endpoint for one zone by
     /// name, and the listing's filter is not used (see `Api::zones`). Two zones of the project
     /// with the name are ambiguous: the client cannot tell which one holds the records, and
-    /// never takes the first.
+    /// never takes the first. A zone the listing repeats is one zone ([`distinct`]).
     async fn find_zone(&self, zone: &DomainName) -> Result<Lookup, Error> {
         let zones = self.api.zones(&self.config.project_id).await?;
-        let mut named = zones
-            .iter()
-            .filter(|z| self.own(z) && z.name().as_ref() == Some(zone));
+        let mut named = distinct(
+            zones
+                .iter()
+                .filter(|z| self.own(z) && z.name().as_ref() == Some(zone)),
+        );
         let Some(found) = named.next() else {
             return Ok(Lookup::Missing);
         };
@@ -181,6 +183,16 @@ impl CloudRu {
     }
 }
 
+/// The zones of `zones` that are different zones: an entry whose identifier an earlier entry
+/// had is the same zone listed again (a token-paged listing can return a zone on two pages
+/// when the set of zones changes between the requests) and is left out. Only different
+/// identifiers are several zones, as in the VK Cloud, Cloudflare and Selectel clients. An entry
+/// without an identifier cannot be recognized as a repeat and counts by itself.
+fn distinct<'a>(zones: impl Iterator<Item = &'a Zone>) -> impl Iterator<Item = &'a Zone> {
+    let mut seen = BTreeSet::new();
+    zones.filter(move |z| z.id.as_deref().is_none_or(|id| seen.insert(id)))
+}
+
 /// What a lookup by name found.
 enum Lookup {
     /// The one zone of the name.
@@ -222,7 +234,8 @@ impl Provider for CloudRu {
     /// identifiers are cached.
     ///
     /// A name that two zones of the project carry is listed, but its identifier is not cached:
-    /// an operation on it looks it up and fails with `Error::Config`.
+    /// an operation on it looks it up and fails with `Error::Config`. A zone the listing
+    /// repeats under one identifier is one zone.
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
             .observe(self, async {
@@ -234,10 +247,12 @@ impl Provider for CloudRu {
                     else {
                         continue;
                     };
-                    let carriers = own
-                        .iter()
-                        .filter(|z| z.name().as_ref() == Some(&name))
-                        .count();
+                    let carriers = distinct(
+                        own.iter()
+                            .copied()
+                            .filter(|z| z.name().as_ref() == Some(&name)),
+                    )
+                    .count();
                     if carriers == 1 {
                         self.zones.insert(&name, id);
                     }

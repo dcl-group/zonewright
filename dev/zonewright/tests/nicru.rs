@@ -1558,6 +1558,26 @@ async fn nicru_secondary_and_ambiguous_zones_are_refused() {
     assert_eq!(listed.iter().filter(|z| z.name == zone()).count(), 1);
 }
 
+/// A zone that the listing holds twice under one service is one zone, not a name that two
+/// DNS-master services carry: a zone is addressed by its service and its name, so the two
+/// entries are the same zone.
+#[tokio::test]
+async fn nicru_a_zone_listed_twice_is_one_zone() {
+    let (mock, client) = setup().await;
+    mock.control().insert_zone("example.org", "zwservice", true);
+    assert_eq!(add(&client, "v1").await.unwrap(), AddOutcome::Created);
+    assert_eq!(mock.control().published_txt(REL), ["v1"]);
+    let report = client.check(&[zone()]).await.unwrap();
+    assert!(report.zones[0].found, "{:?}", report.zones[0]);
+    assert!(report.zones[0].detail.is_none());
+    let listed = client.list_zones().await.unwrap();
+    assert_eq!(listed.iter().filter(|z| z.name == zone()).count(), 1);
+    assert_eq!(
+        remove(&client, "v1").await.unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
+}
+
 // ---- Requests ----------------------------------------------------------------------------------
 
 /// The token request is the documented password grant, form-encoded, with the application's
