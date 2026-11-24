@@ -22,8 +22,9 @@
 //! ([`Op`]), not to whatever the cache holds by then: another operation of the client can evict
 //! the entry and look the zone up again between this operation's read and its write, and a
 //! write under the new identifier would change a zone this operation never read (one deleted
-//! and created again). Under the old identifier such a write is answered "not found", which
-//! each write handles as described above.
+//! and created again). Under the old identifier such a write is refused; when the refusal is a
+//! `404` (documented for the delete; for the create an assumption, see `api.rs`), each write
+//! handles it as described above, and any other refusal is returned as it is.
 //!
 //! Names are relative to the zone, `@` for the apex (lego sends the relative name; the
 //! OpenAPI's example of `name` is `@`). A listed name is read the zone-file way: `@` or empty

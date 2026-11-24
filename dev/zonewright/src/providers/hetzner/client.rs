@@ -27,6 +27,7 @@ use crate::{rrsets, values};
 
 use super::api::{self, Api, PRIMARY};
 use super::config::{self, ACTION_POLLS, HetznerConfig, HetznerCredentials};
+use super::txt::Op;
 
 /// Why a zone that exists cannot be used.
 const NOT_PRIMARY: &str = "the zone is not in primary mode; only primary zones can be read or \
@@ -147,19 +148,6 @@ impl Hetzner {
         }
     }
 
-    /// The identifier a write goes to: the cached one (the read of the same operation has just
-    /// resolved or confirmed it), else a fresh lookup.
-    pub(super) async fn write_zone_id(&self, zone: &DomainName) -> Result<String, Error> {
-        match self.zones.get(zone) {
-            Some(id) => Ok(id),
-            None => {
-                let id = self.resolve_zone(zone).await?;
-                self.zones.insert(zone, &id);
-                Ok(id)
-            }
-        }
-    }
-
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
         self.zones.forget(zone);
         Ok(match self.lookup_zone(zone).await? {
@@ -274,7 +262,10 @@ impl Provider for Hetzner {
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
         Call::add_txt_value(zone, name)
-            .observe(self, values::add_value_calls(self, zone, name, value, ttl))
+            .observe(
+                self,
+                values::add_value_calls(&Op::new(self), zone, name, value, ttl),
+            )
             .await
     }
 
@@ -285,7 +276,10 @@ impl Provider for Hetzner {
         value: &Txt,
     ) -> Result<RemoveOutcome, Error> {
         Call::remove_txt_value(zone, name)
-            .observe(self, values::remove_value_calls(self, zone, name, value))
+            .observe(
+                self,
+                values::remove_value_calls(&Op::new(self), zone, name, value),
+            )
             .await
     }
 }

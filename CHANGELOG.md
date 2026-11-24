@@ -377,13 +377,18 @@ of closing the connection ("Fixed").
   label in two (`é\.x.example.org.` was read as `xn--9ca.x.example.org.`), and any other escaped
   octet was mapped or rejected by IDNA. A label with only escapes, or with only non-ASCII
   characters, is read as before.
-- VK Cloud: `add_txt_value` and `remove_txt_value` send their write to the zone identifier their
-  read was made under. Before, the write took the identifier from the client's cache again; when
-  another operation of the same client had looked the zone up again between the read and the write,
-  which happens when a zone is deleted and created again, an add created its value in a zone the
-  operation had not read. Such a write is now answered "not found" by the provider and reported as
-  `Error::Conflict`; the repeat reads the new zone. The record-level operations already worked this
-  way.
+- VK Cloud, Cloudflare, Hetzner: `add_txt_value` and `remove_txt_value` send their write to the zone
+  identifier their read was made under. Before, the write took the identifier from the client's
+  cache again; when another operation of the same client had looked the zone up again between the
+  read and the write, which happens when a zone is deleted and created again, an add created its
+  value in a zone the operation had not read, and at Hetzner, whose removal names the value, a
+  removal took it out of that zone. The write now names the identifier that was read. If the
+  provider answers such a write with 404, it is reported as `Error::Conflict` and the repeat reads
+  the new zone; any other refusal is returned as it is. What the providers document for that answer
+  differs: VK Cloud's OpenAPI lists a 404 for the delete and none for the create (400, 401 and 409);
+  Cloudflare's schema names only the class `4XX` for both calls; Hetzner's reference has 404
+  `not_found` ("Entity not found") in its general table of error codes and names no status of its
+  own for a missing zone under the two actions. The record-level operations already worked this way.
 - DigitalOcean: a TXT value added to a name whose TXT records the listing reports without a TTL is
   created with the client's `ttl` setting, as a record that `set_rrset` adds to such a set is.
   Before, that create carried no TTL, and the record got whatever the provider applies to a record

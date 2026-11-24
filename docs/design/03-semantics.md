@@ -397,9 +397,14 @@ identifier can go stale when a zone is deleted and created again.
 - A write goes to the identifier its read was made under, which the read hands to it, and not to
   what the cache holds by then: another operation of the same client can evict the entry and resolve
   the zone again in between, and the write would then change a zone the operation never read. The
-  record level works this way in every client; the TXT value operations of VK Cloud do since
-  2026-11-24 (decided by the maintainer), through an operation-scoped object that keeps the read's
-  identifier.
+  record level works this way in every client, and so do the TXT value operations. Where the value
+  layer's calls carry no context from the read to the write (VK Cloud, Cloudflare, Hetzner), an
+  operation runs on an operation-scoped object that keeps the read's identifier (VK Cloud: decided
+  by the maintainer on 2026-11-24; Cloudflare and Hetzner were brought in line with the rule the
+  same day). In the other clients with a cache the read hands the identifier over as its context. No
+  client takes the identifier for a write from the cache. A write under an identifier that is gone
+  is refused by the provider: a 404 is reported as `Conflict`, any other refusal as it is. That 404
+  is documented for some of these calls and assumed for others; each client's `api.rs` says which.
 - `check` always resolves zones afresh and refreshes the cache.
 - A zone name that resolves to more than one zone is never resolved to "the first one" (decided by
   the maintainer on 2026-11-24, decision 85 of section 13.3). Where a client finds a zone's

@@ -13,6 +13,14 @@
 //!   when a new read, under a freshly looked-up zone, no longer finds the value: the answer can
 //!   also mean that the zone identifier went stale while the record is still published.
 //!
+//! Both writes go to the zone identifier the read of the same operation was made under
+//! ([`Op`]), not to whatever the cache holds by then: another operation of the client can evict
+//! the entry and look the zone up again between this operation's read and its write, and a
+//! write under the new identifier would change a zone this operation never read (one deleted
+//! and created again). Under the old identifier such a write is refused; when the refusal is a
+//! `404` (an assumption, see `api.rs`: the schema names the failure class `4XX` only), each
+//! write handles it as described above, and any other refusal is returned as it is.
+//!
 //! TXT dialect (design sections 4.4 and 11.2): read `Auto`, write `Presentation`. The API
 //! documents TXT content as quoted character strings, and plain values, the only ones the
 //! capabilities accept, need no escape.
@@ -21,6 +29,8 @@
 //! provider's default (design section 3.6). A record added to an existing set gets the smallest
 //! explicit TTL read; when there is none, the set is automatic and the record is created with
 //! `1`. A new set asked to have the provider's default is created with `1` as well.
+
+use std::sync::{Mutex, PoisonError};
 
 use crate::error::Error;
 use crate::http::{Attempt, ZoneId};
@@ -43,7 +53,38 @@ const READ: TxtDialect = TxtDialect::Auto;
 /// How a value being added is written.
 const WRITE: TxtDialect = TxtDialect::Presentation;
 
-impl TxtBase for Cloudflare {
+/// One TXT value operation: the client, and the zone identifier the operation's read was made
+/// under, which its writes go to (see the module documentation). The record level hands the
+/// read's identifier to its writes the same way (`records.rs`, the context of a read).
+pub(super) struct Op<'a> {
+    client: &'a Cloudflare,
+    /// The identifier the last read of this operation ended with.
+    zone_id: Mutex<Option<String>>,
+}
+
+impl<'a> Op<'a> {
+    pub(super) fn new(client: &'a Cloudflare) -> Self {
+        Op {
+            client,
+            zone_id: Mutex::new(None),
+        }
+    }
+
+    /// The zone identifier this operation's read was made under. The value layer reads before
+    /// every write, so a write without one is a defect of the caller, reported as an error.
+    fn zone_id(&self) -> Result<String, Error> {
+        self.zone_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(Error::Protocol {
+                detail: Detail::constant("a write was attempted before the zone was read"),
+                maybe_applied: false,
+            })
+    }
+}
+
+impl TxtBase for Op<'_> {
     fn provider(&self) -> ProviderId {
         ProviderId::Cloudflare
     }
@@ -53,11 +94,11 @@ impl TxtBase for Cloudflare {
     }
 
     fn locks(&self) -> &NameLocks {
-        &self.locks
+        &self.client.locks
     }
 }
 
-impl PerRecord for Cloudflare {
+impl PerRecord for Op<'_> {
     /// The record's identifier.
     type Handle = String;
 
@@ -66,14 +107,16 @@ impl PerRecord for Cloudflare {
         zone: &DomainName,
         name: &DomainName,
     ) -> Result<PerRecordRead<String>, Error> {
-        let (_, records) = self
+        let client = self.client;
+        let (id, records) = client
             .zones
             .read_zone(
                 zone,
-                || self.resolve_zone(zone),
-                |id| self.read_txt(zone, name, id),
+                || client.resolve_zone(zone),
+                |id| client.read_txt(zone, name, id),
             )
             .await?;
+        *self.zone_id.lock().unwrap_or_else(PoisonError::into_inner) = Some(id.id);
         Ok(PerRecordRead::Records(records))
     }
 
@@ -89,22 +132,22 @@ impl PerRecord for Cloudflare {
             code: None,
             maybe_applied: false,
         })?;
-        let zone_id = self.write_zone_id(zone).await?;
+        let zone_id = self.zone_id()?;
         let record = NewRecord {
             rtype: TXT,
             name: name.without_dot(),
             content: Some(&content),
             priority: None,
             data: None,
-            ttl: self.new_ttl(ttl),
+            ttl: self.client.new_ttl(ttl),
             proxied: None,
             private_routing: None,
             settings: None,
         };
-        match self.api.create_record(&zone_id, &record).await? {
+        match self.client.api.create_record(&zone_id, &record).await? {
             Written::Done => Ok(()),
             Written::NotFound => {
-                self.zones.forget(zone);
+                self.client.zones.forget(zone);
                 Err(vanished())
             }
             // The API documents no refusal for a record that exists already, so a refused
@@ -141,13 +184,18 @@ impl PerRecord for Cloudflare {
         name: &DomainName,
         record: &TxtRecord<String>,
     ) -> Result<(), Error> {
-        let zone_id = self.write_zone_id(zone).await?;
-        match self.api.delete_record(&zone_id, &record.handle).await? {
+        let zone_id = self.zone_id()?;
+        match self
+            .client
+            .api
+            .delete_record(&zone_id, &record.handle)
+            .await?
+        {
             Written::Done => Ok(()),
             // The record is gone, or the zone identifier is (a zone recreated with the record
             // in it). Only a new read under a freshly looked-up zone tells them apart.
             Written::NotFound => {
-                self.zones.forget(zone);
+                self.client.zones.forget(zone);
                 let PerRecordRead::Records(records) = self.read(zone, name).await? else {
                     return Err(vanished());
                 };

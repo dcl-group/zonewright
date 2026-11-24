@@ -1002,6 +1002,81 @@ async fn hetzner_remove_not_found_reads_again() {
     assert!(control.rrsets().is_empty());
 }
 
+/// The writes of a TXT value operation go to the zone identifier its read was made under, not
+/// to what the client's cache holds by the time of the write. While the read of an add and of
+/// a remove is being answered (with the rrset of the zone as it was), the zone is deleted and
+/// created again and a `check` on the same client puts the new identifier into the cache. The
+/// write then goes to the identifier that was read, is answered "not found" and reported as a
+/// retryable conflict, and no write request names the new zone, which the operation never
+/// read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hetzner_txt_writes_go_to_the_zone_the_read_used() {
+    for write in [Write::Add, Write::Remove] {
+        let (mock, client) = setup().await;
+        let client = Arc::new(client);
+        let control = mock.control().clone();
+        control.insert_rrset("example.org", NAME, "TXT", Some(60), &[&quoted("ours")]);
+        // The identifier is cached.
+        client.check(&[zone()]).await.unwrap();
+        let old = control.zone_id("example.org").unwrap();
+
+        let rrset = serde_json::json!({"rrset": {
+            "id": format!("{RR}/TXT"), "name": RR, "type": "TXT", "ttl": 60, "labels": {},
+            "protection": {"change": false}, "zone": old,
+            "records": [{"value": quoted("ours"), "comment": ""}],
+        }});
+        let (hook_client, hook_control) = (client.clone(), control.clone());
+        mock.faults()
+            .push(
+                Fault::on("GET", RRSET)
+                    .respond(200, rrset.to_string())
+                    .run(move || {
+                        // Runs in the mock before the read is answered. The worker thread is given
+                        // up for the duration, so the requests of `check` are served meanwhile.
+                        tokio::task::block_in_place(|| {
+                            hook_control.recreate_zone("example.org", true);
+                            let zones = [zone()];
+                            tokio::runtime::Handle::current()
+                                .block_on(hook_client.check(&zones))
+                                .unwrap();
+                        });
+                    }),
+            );
+        let result = match write {
+            Write::Add => add(&*client, "new").await.map(|_| ()),
+            Write::Remove => remove(&*client, "ours").await.map(|_| ()),
+        };
+        let new = control.zone_id("example.org").unwrap();
+        assert_ne!(old, new);
+
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Conflict, "{write:?}: {e:?}");
+        assert!(e.is_retryable(), "{write:?}");
+        let sent: Vec<String> = mock
+            .log()
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.method == Method::POST || entry.method == Method::DELETE)
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(sent.len(), 1, "{write:?}: {sent:?}");
+        assert!(
+            sent[0].starts_with(&format!("/v1/zones/{old}/")),
+            "{write:?}: {sent:?}"
+        );
+        // The zone created meanwhile is as it was.
+        assert_eq!(control.txt_values(RR), [quoted("ours")], "{write:?}");
+        // The repeat reads the new zone and works on it.
+        match write {
+            Write::Add => assert_eq!(add(&*client, "new").await.unwrap(), AddOutcome::Appended),
+            Write::Remove => assert_eq!(
+                remove(&*client, "ours").await.unwrap(),
+                RemoveOutcome::RrsetDeleted
+            ),
+        }
+    }
+}
+
 /// Every operation is offered. A type outside the record-level list (one whose value form no
 /// source gives, or that the API does not have) is `UnsupportedRecordType` for a read and a
 /// write, and so is a write of SOA; nothing is sent.

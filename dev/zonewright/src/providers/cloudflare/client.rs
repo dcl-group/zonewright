@@ -24,6 +24,7 @@ use crate::{rrsets, values};
 
 use super::api::{self, Api};
 use super::config::{self, CloudflareConfig, CloudflareCredentials};
+use super::txt::Op;
 
 /// Why a zone that exists cannot be used.
 const ZONE_NOT_ACTIVE: &str = "the zone is not active at the provider";
@@ -123,19 +124,6 @@ impl Cloudflare {
                 code: None,
                 maybe_applied: false,
             }),
-        }
-    }
-
-    /// The identifier a write goes to: the cached one (the read of the same operation has just
-    /// resolved or confirmed it), else a fresh lookup.
-    pub(super) async fn write_zone_id(&self, zone: &DomainName) -> Result<String, Error> {
-        match self.zones.get(zone) {
-            Some(id) => Ok(id),
-            None => {
-                let id = self.resolve_zone(zone).await?;
-                self.zones.insert(zone, &id);
-                Ok(id)
-            }
         }
     }
 
@@ -314,7 +302,10 @@ impl Provider for Cloudflare {
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
         Call::add_txt_value(zone, name)
-            .observe(self, values::add_per_record(self, zone, name, value, ttl))
+            .observe(
+                self,
+                values::add_per_record(&Op::new(self), zone, name, value, ttl),
+            )
             .await
     }
 
@@ -325,7 +316,10 @@ impl Provider for Cloudflare {
         value: &Txt,
     ) -> Result<RemoveOutcome, Error> {
         Call::remove_txt_value(zone, name)
-            .observe(self, values::remove_per_record(self, zone, name, value))
+            .observe(
+                self,
+                values::remove_per_record(&Op::new(self), zone, name, value),
+            )
             .await
     }
 }
