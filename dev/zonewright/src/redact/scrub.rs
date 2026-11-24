@@ -7,6 +7,7 @@
 #![cfg_attr(not(feature = "all-providers"), allow(dead_code))]
 
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -51,6 +52,12 @@ const _: () = assert!(DECODE_ROUNDS == 3);
 
 // The part of a text a `Detail` is made from is always decoded whole.
 const _: () = assert!(TAKEN_MAX <= DECODE_WINDOW_MAX);
+
+// The part of a text a `Detail` is made from ends more than a marker before the end of a
+// beginning of the redacted text that is long enough for the decoded check (see [`detail_reach`]),
+// so the range of a marker that the part ends in is known whole (see [`detail_from`]).
+const _: () = assert!(TAKEN_MAX + REDACTED.len() < DECODE_WINDOW_MAX);
+const _: () = assert!(REDACTED.len() < LOOKAHEAD_PER_BYTE);
 
 // Where the limit cuts the look-ahead, the head of a needle that the decoded check takes for a
 // credential whose encoding goes on behind the prefix is never empty: an empty head would be found
@@ -126,11 +133,32 @@ impl SecretSlot {
 ///    `Detail`. A text is withheld by this rule without quoting a secret only when the first
 ///    64 KiB of it, decoded, end in 35 or more bytes with which a registered secret begins.
 ///
+/// 3. A secret inside another. Both ways read the text after the replacement in place, and a
+///    marker can stand in the middle of what spells another secret. Where one registered secret
+///    is part of another (a login inside a password, an account identifier at the beginning of
+///    a key) and a text quotes the longer one in a dialect of the second way, the shorter one
+///    matches inside the encoding and its marker breaks it: no decoded layer holds the longer
+///    secret any more. For each secret that holds another one found in the text, the text is
+///    therefore also redacted for that secret alone, with everything else left as the provider
+///    wrote it, and this text is decoded and searched for the secret as above, and cleaned and
+///    searched for it once more ([`hidden_by_a_secret_inside`]). A find withholds the
+///    [`Detail`]. A client none of whose secrets is part of another never makes this check, and
+///    another client makes it only for a text that quotes the inner secret near the part shown:
+///    one more decoded prefix for each secret that holds a secret found.
+///
+///    Not found, stated plainly, is an encoding of the second way that a marker breaks for
+///    another reason: two secrets that overlap in the text without one being part of the other
+///    (the end of one is the beginning of the next), and a secret that matches inside the
+///    escapes of an encoding, as a secret `2f` does in `%2f`. And [`Scrubber::scrub`] replaces
+///    in place only, so a text taken from a body after it holds the marker already, and
+///    [`Scrubber::detail`] cannot make this check for it.
+///
 /// Only the beginning of a text is read for a [`Detail`]. What can reach its 512 bytes ends with
 /// the look-ahead of the decoded check, so [`Scrubber::detail`] searches about 64 KiB of a text
 /// and twice the longest needle behind them, whatever the length of the text, and its result is
-/// the one the whole text gives ([`redact_start`] has the argument). [`Scrubber::scrub`] reads
-/// all of its text.
+/// the one the whole text gives ([`redact_start`] has the argument). The check for a secret
+/// inside another reads as much again for each secret it is made for, behind the place where
+/// the part shown ends. [`Scrubber::scrub`] reads all of its text.
 ///
 /// [`Scrubber::code`] applies a further check of its own, described there.
 ///
@@ -147,7 +175,8 @@ impl SecretSlot {
 /// copy of the needles for each scrub, wiped at its end, would have multiplied the secrets by
 /// the scrubs under way.)
 pub(crate) struct Scrubber {
-    fixed: Vec<Zeroizing<String>>,
+    /// The spellings of each secret given at construction, one list for a secret.
+    fixed: Vec<Vec<Zeroizing<String>>>,
     /// The spellings of the fixed secrets that drop a provider code, ASCII-lowercased.
     fixed_code: Vec<Zeroizing<String>>,
     /// The list of the secrets registered at run time that is in place now.
@@ -180,10 +209,17 @@ impl fmt::Debug for Scrubber {
 impl Scrubber {
     /// A scrubber for the given secrets; empty ones are ignored.
     pub(crate) fn new<'a>(secrets: impl IntoIterator<Item = &'a str>) -> Scrubber {
-        let secrets: Vec<&str> = secrets.into_iter().collect();
-        let mut fixed: Vec<Zeroizing<String>> =
-            secrets.iter().copied().flat_map(spellings).collect();
-        sort_longest_first(&mut fixed);
+        let mut secrets: Vec<&str> = secrets.into_iter().collect();
+        // A secret given twice is one secret.
+        let mut distinct = Vec::with_capacity(secrets.len());
+        secrets.retain(|secret| {
+            let first = !secret.is_empty() && !distinct.contains(secret);
+            if first {
+                distinct.push(*secret);
+            }
+            first
+        });
+        let fixed: Vec<Vec<Zeroizing<String>>> = secrets.iter().copied().map(spellings).collect();
         let mut fixed_code: Vec<Zeroizing<String>> =
             secrets.iter().copied().flat_map(code_spellings).collect();
         sort_longest_first(&mut fixed_code);
@@ -255,7 +291,7 @@ impl Scrubber {
     /// after scrubbing; only encoded needles are replaced here. The text taken from the parsed
     /// body then goes through [`Scrubber::detail`], which applies the decoded check as well.
     pub(crate) fn scrub(&self, text: &str) -> String {
-        self.with_needles(|needles| redact(text, needles))
+        self.with_needles(|needles| redact(text, &needles.all))
     }
 
     /// A [`Detail`] from text taken from a provider's answer.
@@ -265,7 +301,9 @@ impl Scrubber {
     /// text this used, or of the look-ahead behind it (see [`window`]), return [`WITHHELD`]
     /// instead, and the same if the look-ahead was cut and ends in the head of a needle. The
     /// same when the cleaned text holds a needle that the text did not: an unsafe character
-    /// stood where the secret has a space. When the text was cut, a trailing fragment that is a
+    /// stood where the secret has a space. The same again when a secret that only decoding or
+    /// cleaning finds has another secret inside it, whose marker hides it from both checks (see
+    /// [`hidden_by_a_secret_inside`]). When the text was cut, a trailing fragment that is a
     /// prefix of any registered spelling is removed as well, so that the head of a secret cut by
     /// the limit is not exposed.
     ///
@@ -274,10 +312,10 @@ impl Scrubber {
     /// 512 bytes from an error body of megabytes costs the search of some 64 KiB of it.
     pub(crate) fn detail(&self, text: &str) -> Detail {
         self.with_needles(|needles| {
-            let longest = longest(needles);
             // Only a beginning of the text can reach the `Detail`; no more of it is searched.
-            let scrubbed = redact_start(text, needles, detail_reach(longest));
-            detail_from(&scrubbed, needles, longest)
+            let need = detail_reach(longest(&needles.all));
+            let redacted = redact_start(text, &needles.all, need);
+            detail_from(text, &redacted, needles)
         })
     }
 
@@ -326,21 +364,42 @@ impl Scrubber {
     /// Runs `f` with every needle, fixed and run-time: the secrets registered before the call.
     /// No lock is held while `f` runs; the needles are borrowed from the list that was in place
     /// when the call began, which lives until `f` returns.
-    fn with_needles<R>(&self, f: impl FnOnce(&[&str]) -> R) -> R {
+    fn with_needles<R>(&self, f: impl FnOnce(&Needles<'_>) -> R) -> R {
         let runtime = self.registered();
-        let needles: Vec<&str> = self
-            .fixed
-            .iter()
-            .chain(runtime.iter().flat_map(|entry| {
-                entry
-                    .current
-                    .spellings
-                    .iter()
-                    .chain(entry.previous.iter().flat_map(|p| p.spellings.iter()))
-            }))
-            .map(|needle| needle.as_str())
-            .collect();
+        let mut needles = Needles {
+            all: Vec::new(),
+            secrets: Vec::new(),
+        };
+        let lists = self.fixed.iter().chain(runtime.iter().flat_map(|entry| {
+            std::iter::once(&entry.current.spellings)
+                .chain(entry.previous.iter().map(|previous| &previous.spellings))
+        }));
+        for spellings in lists {
+            let from = needles.all.len();
+            needles
+                .all
+                .extend(spellings.iter().map(|needle| needle.as_str()));
+            needles.secrets.push(from..needles.all.len());
+        }
         f(&needles)
+    }
+}
+
+/// The needles of one scrub: the spellings of every registered secret.
+struct Needles<'a> {
+    /// Every spelling of every secret. The same spelling can stand here more than once, for
+    /// two secrets that share it; the search finds the same either way.
+    all: Vec<&'a str>,
+    /// For each secret, where its spellings stand in `all`.
+    secrets: Vec<Range<usize>>,
+}
+
+impl<'a> Needles<'a> {
+    /// The spellings of each secret, one slice for a secret.
+    fn by_secret(&self) -> impl Iterator<Item = &[&'a str]> {
+        self.secrets
+            .iter()
+            .map(|place| self.all.get(place.clone()).unwrap_or(&[]))
     }
 }
 
@@ -361,36 +420,174 @@ fn longest(needles: &[&str]) -> usize {
 /// [`redact_start`] adds what it takes to know that much of the redacted text.
 fn detail_reach(longest_needle: usize) -> usize {
     TAKEN_MAX
-        .saturating_add(longest_needle.saturating_mul(LOOKAHEAD_PER_BYTE))
+        .saturating_add(look_ahead(longest_needle))
         .min(DECODE_WINDOW_MAX)
         .saturating_add(1)
 }
 
 /// The steps of [`Scrubber::detail`] behind the replacement of the encoded needles.
 ///
-/// `scrubbed` is what [`redact`] made of a text, or a beginning of that at least
-/// [`detail_reach`] bytes long. The result is the same for both: the bounding step reads at
-/// most [`TAKEN_MAX`] bytes and one character behind them, the decoded check reads the
-/// [`window`], and each of the two asks otherwise only whether the text goes on behind what it
-/// read.
-fn detail_from(scrubbed: &str, needles: &[&str], longest: usize) -> Detail {
+/// `redacted` is what [`redact`] made of `text`, or a beginning of that at least
+/// [`detail_reach`] bytes long, with the ranges it replaced. The result is the same for both:
+/// the bounding step reads at most [`TAKEN_MAX`] bytes and one character behind them, the
+/// decoded check reads the [`window`], and each of the two asks otherwise only whether the text
+/// goes on behind what it read. The check for a secret inside another reads `text` itself, and
+/// takes from `redacted` only the place where the part shown ends (see
+/// [`hidden_by_a_secret_inside`]).
+fn detail_from(text: &str, redacted: &Redacted, needles: &Needles<'_>) -> Detail {
+    let all = needles.all.as_slice();
+    let scrubbed = redacted.text.as_str();
     // The decoded check covers the bytes of the text the `Detail` is made from, and the
     // bounding step is what counts them: there is no second count that could differ.
     let (mut out, taken) = bound(scrubbed);
-    if hidden_in_decoded(&window(scrubbed, taken, longest), needles) {
+    if hidden_in_decoded(&window(scrubbed, taken, longest(all)), all) {
         return Detail::constant(WITHHELD);
     }
     // Cleaning can spell a needle that was not in the text: a secret with a space in it, quoted
     // with a line break or another unsafe character in the place of that space, is no needle
     // until the character becomes a space. Every needle that was in the text is a marker by
     // now, so one found between the markers was made here.
-    if formed_by_cleaning(&out, needles) {
+    if formed_by_cleaning(&out, all) {
         return Detail::constant(WITHHELD);
     }
+    // Both checks read the text after the replacement, and a marker in the place of one secret
+    // can stand in the middle of what spells another. Without a replacement there is no marker.
+    // The part shown ends at most `TAKEN_MAX` bytes into the redacted text, more than a marker
+    // before the end of a beginning of it, so every range up to there is one of the whole text.
+    if !redacted.ranges.is_empty() {
+        let shown = source_end(&redacted.ranges, taken);
+        if hidden_by_a_secret_inside(text, shown, needles) {
+            return Detail::constant(WITHHELD);
+        }
+    }
     if taken < scrubbed.len() {
-        strip_cut_prefix(&mut out, needles);
+        strip_cut_prefix(&mut out, all);
     }
     Detail(out.into_boxed_str())
+}
+
+/// How many leading bytes of a text its redacted form was made from, up to the first `len`
+/// bytes of that form. `ranges` are the ranges of the text that were replaced, in order (see
+/// [`Redacted`]). A marker that the `len` bytes hold in part or whole counts with all of its
+/// range, and a marker that begins where they end counts with none of it.
+fn source_end(ranges: &[(usize, usize)], len: usize) -> usize {
+    // What was read of the text, and what that made of the redacted form.
+    let mut read = 0_usize;
+    let mut made = 0_usize;
+    for &(start, end) in ranges {
+        let kept = start.saturating_sub(read);
+        if made.saturating_add(kept) >= len {
+            break;
+        }
+        made = made.saturating_add(kept).saturating_add(REDACTED.len());
+        read = end;
+        if made >= len {
+            return read;
+        }
+    }
+    read.saturating_add(len.saturating_sub(made))
+}
+
+/// True when a secret that is quoted in an encoding only the decoded check finds, or that only
+/// cleaning spells, would be shown in part because another secret stands inside it and was
+/// replaced in place. `shown` is how many leading bytes of `text` the [`Detail`] is made from
+/// (see [`source_end`]).
+///
+/// The case: two registered secrets of which one is part of the other, such as a login inside
+/// a password or an account identifier at the beginning of a key, and a text that quotes the
+/// longer one with lowercase percent escapes. No spelling of the longer one matches, the
+/// shorter one matches inside it, and the marker that takes its place breaks the encoding: no
+/// decoded layer of the redacted text holds the longer secret any more, and what is left of it
+/// on both sides of the marker would be shown.
+///
+/// The check, for every secret that has a spelling with a spelling of another secret inside it,
+/// where that other spelling occurs near the part shown: the text is redacted with the
+/// spellings of this one secret alone, so that everything else stands as the provider wrote it,
+/// and the decoded check is made on that text for this secret. The same text, cleaned, is
+/// searched for it between the markers, for the secret that only cleaning spells. The window
+/// is the one of [`window`], measured from the place in that text where the part shown ends,
+/// and a look-ahead that the limit cuts is searched for the head of the secret as there.
+///
+/// Why this finds the case. Take an encoding of a secret that begins in the part shown, with
+/// spellings of other secrets inside it. With the other secrets left standing it is whole, and
+/// it begins in the part shown of the text redacted for this secret alone, so the argument of
+/// [`window`] and [`ends_in_needle_head`] applies to that text as it applies to the redacted
+/// text when no secret is inside another. Where the part shown is too long for the window,
+/// because much of it is other secrets left standing, the head to search for becomes short or
+/// empty and the answer is that a secret is hidden.
+///
+/// Whether the check is made for a secret is decided from the text, not from the registered
+/// secrets alone, so that a client pays for it only when an answer quotes a secret that is part
+/// of another: the spellings found in the text up to the end of the look-ahead behind the part
+/// shown, and one longest needle more for an occurrence that begins there. A marker further on
+/// leaves the redacted text as it was up to the end of its window, and the decoded check of
+/// [`detail_from`] has found the encoding or its head. Every encoding of this module maps a
+/// character to its escape without regard to its neighbors, so a secret that is part of
+/// another has, for each spelling that can be found, a spelling of the other around it.
+///
+/// What it does not find is stated on [`Scrubber`]: two secrets that overlap without one being
+/// part of the other, and a secret that matches inside the escapes of an encoding.
+fn hidden_by_a_secret_inside(text: &str, shown: usize, needles: &Needles<'_>) -> bool {
+    let all = needles.all.as_slice();
+    let near = shown
+        .saturating_add(look_ahead(longest(all)).min(DECODE_WINDOW_MAX))
+        .saturating_add(longest(all));
+    let near = text.get(..text.floor_char_boundary(near)).unwrap_or(text);
+    let found: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|needle| !needle.is_empty() && near.contains(needle))
+        .collect();
+    let part_shown = text.get(..shown).unwrap_or(text);
+    holding_another(needles, &found).any(|own| {
+        // No occurrence straddles the end of the part shown: it would be inside a range the
+        // `Detail` was made from, and the part shown ends where such a range ends.
+        let replaced = occurrences(part_shown, own);
+        let removed: usize = replaced
+            .iter()
+            .map(|&(start, end)| end.saturating_sub(start))
+            .sum();
+        // The length of the part shown once it is redacted for this secret alone.
+        let taken = part_shown
+            .len()
+            .saturating_sub(removed)
+            .saturating_add(replaced.len().saturating_mul(REDACTED.len()));
+        let longest = longest(own);
+        let need = taken
+            .saturating_add(look_ahead(longest))
+            .min(DECODE_WINDOW_MAX)
+            .saturating_add(1);
+        let redacted = redact_start(text, own, need);
+        let window = window(&redacted.text, taken, longest);
+        if hidden_in_decoded(&window, own) {
+            return true;
+        }
+        let cleaned = clean(window.text);
+        formed_by_cleaning(&cleaned, own)
+            || window
+                .cut_head
+                .is_some_and(|min| ends_in_needle_head(&cleaned, own, min))
+    })
+}
+
+/// The secrets, each as its spellings, that have a spelling with one of `found` inside it
+/// which is not a spelling of the same secret.
+fn holding_another<'n, 'a>(
+    needles: &'n Needles<'a>,
+    found: &'n [&'a str],
+) -> impl Iterator<Item = &'n [&'a str]> {
+    needles.by_secret().filter(|own| {
+        found
+            .iter()
+            .filter(|inner| !own.contains(inner))
+            .any(|inner| own.iter().any(|needle| needle.contains(inner)))
+    })
+}
+
+/// The look-ahead of the decoded check for a needle of `longest_needle` bytes, before the limit
+/// of [`DECODE_WINDOW_MAX`] is applied to it and the part in front of it.
+fn look_ahead(longest_needle: usize) -> usize {
+    longest_needle.saturating_mul(LOOKAHEAD_PER_BYTE)
 }
 
 /// The part of a scrubbed text that the decoded check reads (see [`window`]).
@@ -409,10 +606,17 @@ struct Window<'a> {
 /// everything the `Detail` shows has been decoded, and behind them [`LOOKAHEAD_PER_BYTE`] bytes
 /// per byte of the longest needle, so that an encoding of a needle that begins in the part taken
 /// is inside the prefix up to its end. The whole is at most [`DECODE_WINDOW_MAX`], which cuts
-/// the look-ahead only: the part taken is always shorter. Where it does cut the look-ahead of a
-/// text that goes on, the result says so with the length of the head to search for.
+/// the look-ahead only: the part a `Detail` is taken from is always shorter. Where it does cut
+/// the look-ahead of a text that goes on, the result says so with the length of the head to
+/// search for.
+///
+/// [`hidden_by_a_secret_inside`] asks for the prefix of a text in which secrets were left
+/// standing, where `taken` can be longer than [`TAKEN_MAX`] and than the limit. The head is
+/// then shorter than [`ends_in_needle_head`] states, down to no byte at all when the limit
+/// leaves no look-ahead, and a head of no bytes is found at the end of every text: the answer
+/// errs toward a secret that is hidden.
 fn window(text: &str, taken: usize, longest_needle: usize) -> Window<'_> {
-    let reach = taken.saturating_add(longest_needle.saturating_mul(LOOKAHEAD_PER_BYTE));
+    let reach = taken.saturating_add(look_ahead(longest_needle));
     let want = reach.min(DECODE_WINDOW_MAX);
     if text.len() <= want {
         return Window {
@@ -967,8 +1171,9 @@ fn redact(text: &str, needles: &[&str]) -> String {
     replace(text, &ranges, text.len())
 }
 
-/// A beginning of what [`redact`] makes of `text`: all of it, or at least `need` bytes of it.
-/// As little of the text is searched as that takes.
+/// A beginning of what [`redact`] makes of `text`: all of it, or at least `need` bytes of it,
+/// with the ranges of the text that were found to replace. As little of the text is searched as
+/// that takes.
 ///
 /// A part of the text is searched first: `need` bytes, behind them the longest needle for an
 /// occurrence that begins in those bytes and ends behind them, and the longest needle once
@@ -993,7 +1198,7 @@ fn redact(text: &str, needles: &[&str]) -> String {
 ///
 /// So the text up to `sure`, with its ranges replaced and nothing behind the marker of a range
 /// that reaches `sure`, is the same for the part and the whole text.
-fn redact_start(text: &str, needles: &[&str], need: usize) -> String {
+fn redact_start(text: &str, needles: &[&str], need: usize) -> Redacted {
     let longest = longest(needles);
     // Two ends are moved back to a character boundary below, by at most 3 bytes each.
     let mut read = need
@@ -1002,13 +1207,29 @@ fn redact_start(text: &str, needles: &[&str], need: usize) -> String {
     while read < text.len() {
         let part = text.get(..text.floor_char_boundary(read)).unwrap_or(text);
         let sure = part.floor_char_boundary(part.len().saturating_sub(longest));
-        let out = replace(part, &occurrences(part, needles), sure);
+        let ranges = occurrences(part, needles);
+        let out = replace(part, &ranges, sure);
         if out.len() >= need {
-            return out;
+            return Redacted { text: out, ranges };
         }
         read = read.saturating_mul(2);
     }
-    redact(text, needles)
+    let ranges = occurrences(text, needles);
+    Redacted {
+        text: replace(text, &ranges, text.len()),
+        ranges,
+    }
+}
+
+/// A beginning of what [`redact`] makes of a text (see [`redact_start`]), or all of it.
+struct Redacted {
+    /// The redacted text.
+    text: String,
+    /// The ranges of the text that were found to replace, in order. Each marker in `text`
+    /// stands for one of them, the first marker for the first range. A range that ends before
+    /// the last marker of `text` is a range of the whole text; the last one can end later in
+    /// the whole text than it does here, and ranges behind it were not looked for to their end.
+    ranges: Vec<(usize, usize)>,
 }
 
 /// Where the needles occur in `text`: every occurrence of every non-empty needle, overlapping
@@ -1411,7 +1632,7 @@ mod tests {
             scrubber.remember(&slot, "tok-bbbb");
             scrubber.remember(&slot, "tok-cccc");
             scrubber.remember(&SecretSlot::new(), "tok-dddd");
-            redact("pw-1 tok-aaaa tok-bbbb tok-cccc tok-dddd", needles)
+            redact("pw-1 tok-aaaa tok-bbbb tok-cccc tok-dddd", &needles.all)
         });
         assert_eq!(during, "[redacted] [redacted] tok-bbbb tok-cccc tok-dddd");
         assert_eq!(
@@ -1439,7 +1660,7 @@ mod tests {
             wait_registered
                 .recv_timeout(wait)
                 .expect("a registration waited for the scrub to end");
-            redact("pw-1 tok-late", needles)
+            redact("pw-1 tok-late", &needles.all)
         });
         registrar.join().unwrap();
         assert_eq!(during, "[redacted] tok-late");
@@ -1810,6 +2031,386 @@ mod tests {
         assert_eq!(scrubber.detail(&text), Detail::new(&body));
     }
 
+    /// One secret inside another: the marker of the shorter one must not break the encoding of
+    /// the longer one in a dialect that only decoding finds, and leave the rest of it standing.
+    #[test]
+    fn a_secret_inside_another_does_not_uncover_the_rest_of_it() {
+        // An account identifier at the beginning of a key, quoted in lowercase percent-hex.
+        for secrets in [
+            ["acct-42", "acct-42/Zk9+secretpart=="],
+            ["acct-42/Zk9+secretpart==", "acct-42"],
+        ] {
+            let scrubber = Scrubber::new(secrets);
+            let detail = scrubber.detail("bad key acct-42%2fZk9%2bsecretpart%3d%3d");
+            assert_eq!(detail.as_str(), WITHHELD);
+        }
+        // A login inside a password.
+        let scrubber = Scrubber::new(["bob", "Xbob/2024+pw=="]);
+        let detail = scrubber.detail("the password is not Xbob%2f2024%2bpw%3d%3d");
+        assert_eq!(detail.as_str(), WITHHELD);
+        // Other dialects of the longer secret: character references, JSON escapes.
+        for quoted in ["Xbob&#47;2024&#x2b;pw==", "Xbob\\u002f2024\\u002Bpw=="] {
+            let detail = scrubber.detail(&format!("refused: {quoted} end"));
+            assert_eq!(detail.as_str(), WITHHELD, "{quoted}");
+        }
+
+        // The longer secret as it is, or in a spelling that is replaced in place, is replaced
+        // in place and nothing is withheld, also in a text with escapes of its own.
+        for quoted in [
+            "Xbob/2024+pw==",
+            "Xbob%2F2024%2Bpw%3D%3D",
+            "Xbob\\/2024+pw==",
+        ] {
+            let detail = scrubber.detail(&format!("bad key {quoted} given"));
+            assert_eq!(detail.as_str(), "bad key [redacted] given", "{quoted}");
+            let text = format!("bad key {quoted} given &amp; a%2fb \\u0041 c+d");
+            assert_eq!(
+                scrubber.detail(&text).as_str(),
+                "bad key [redacted] given &amp; a%2fb \\u0041 c+d",
+                "{quoted}"
+            );
+        }
+        // A text that holds the shorter secret alone: replaced in place as well.
+        assert_eq!(
+            scrubber.detail("user bob is unknown").as_str(),
+            "user [redacted] is unknown"
+        );
+        assert_eq!(
+            scrubber
+                .detail("user bob is unknown &amp; a%2fb \\u0041 c+d")
+                .as_str(),
+            "user [redacted] is unknown &amp; a%2fb \\u0041 c+d"
+        );
+        // Both in one text, each as it is.
+        assert_eq!(
+            scrubber
+                .detail("user bob, key Xbob/2024+pw==, &lt;refused&gt;")
+                .as_str(),
+            "user [redacted], key [redacted], &lt;refused&gt;"
+        );
+        // The shorter one next to an encoding of the longer one, not inside it.
+        let detail = scrubber.detail("user bob, key X%62ob%2f2024%2bpw%3d%3d");
+        assert_eq!(detail.as_str(), WITHHELD);
+
+        // A secret registered at run time that holds a fixed one, while it is registered.
+        let scrubber = Scrubber::new(["acct-42"]);
+        let slot = SecretSlot::new();
+        let text = "bad token acct-42%2fZk9%2bsecretpart%3d%3d";
+        assert_eq!(
+            scrubber.detail(text).as_str(),
+            "bad token [redacted]%2fZk9%2bsecretpart%3d%3d"
+        );
+        scrubber.remember(&slot, "acct-42/Zk9+secretpart==");
+        assert_eq!(scrubber.detail(text).as_str(), WITHHELD);
+        scrubber.remember(&slot, "tok-2");
+        assert_eq!(scrubber.detail(text).as_str(), WITHHELD);
+        scrubber.remember(&slot, "tok-3");
+        assert_eq!(
+            scrubber.detail(text).as_str(),
+            "bad token [redacted]%2fZk9%2bsecretpart%3d%3d"
+        );
+    }
+
+    /// Three secrets, each inside the next: a marker of the middle one breaks an encoding of
+    /// the longest as a marker of the shortest does, and the middle one quoted as it is stays a
+    /// marker.
+    #[test]
+    fn secrets_inside_one_another_three_deep() {
+        let scrubber = Scrubber::new(["bob", "Xbob/", "Xbob/2024+pw=="]);
+        for quoted in [
+            // Only the shortest stands inside the encoding as it is.
+            "Xbob%2f2024%2bpw%3d%3d",
+            // The middle one does, with the shortest inside it.
+            "Xbob/2024%2bpw%3d%3d",
+        ] {
+            let detail = scrubber.detail(&format!("refused: {quoted} end"));
+            assert_eq!(detail.as_str(), WITHHELD, "{quoted}");
+        }
+        // The middle one in an encoding that the shortest breaks.
+        let detail = scrubber.detail("refused: Xbob%2f end");
+        assert_eq!(detail.as_str(), WITHHELD);
+        // Each of them as it is, in a text with escapes.
+        for quoted in ["bob", "Xbob/", "Xbob/2024+pw=="] {
+            let detail = scrubber.detail(&format!("dir {quoted} &amp; a%2fb c+d"));
+            assert_eq!(
+                detail.as_str(),
+                "dir [redacted] &amp; a%2fb c+d",
+                "{quoted}"
+            );
+        }
+    }
+
+    /// The inner secret has a character that the encodings change. The text quotes the outer
+    /// one in a dialect that spells the inner part in a way that is replaced in place, and the
+    /// layer that holds the outer secret holds it in another spelling than the one the inner
+    /// spelling stands in.
+    #[test]
+    fn a_secret_inside_another_is_found_in_every_spelling() {
+        let scrubber = Scrubber::new(["a b", "xa b/c+d-0123456789"]);
+        for quoted in [
+            // `%20` for the space is a spelling of the inner secret; the `/` is kept and the
+            // `+` is lowercase percent-hex, which is no spelling of the outer one.
+            "xa%20b/c%2bd-0123456789",
+            "xa+b/c%2bd-0123456789",
+            "xa b%2fc+d-0123456789",
+            // Encoded twice.
+            "xa%2520b%252fc%252bd-0123456789",
+        ] {
+            let detail = scrubber.detail(&format!("refused: {quoted} end"));
+            assert_eq!(detail.as_str(), WITHHELD, "{quoted}");
+        }
+        for quoted in [
+            "a b",
+            "a%20b",
+            "a+b",
+            "xa b/c+d-0123456789",
+            "xa%20b%2Fc%2Bd-0123456789",
+        ] {
+            let detail = scrubber.detail(&format!("refused: {quoted} end &lt;"));
+            assert_eq!(detail.as_str(), "refused: [redacted] end &lt;", "{quoted}");
+        }
+    }
+
+    /// The same for a secret that only cleaning spells: a line break where the outer secret has
+    /// a space, and the inner secret behind it.
+    #[test]
+    fn a_secret_inside_another_that_cleaning_spells_is_withheld() {
+        let scrubber = Scrubber::new(["RET-0123", "SEC RET-0123456789"]);
+        for separator in ["\n", "\u{2028}", "\u{85}"] {
+            let text = format!("error: SEC{separator}RET-0123456789 end");
+            assert_eq!(scrubber.detail(&text).as_str(), WITHHELD, "{separator:?}");
+        }
+        assert_eq!(
+            scrubber.detail("error:\nSEC RET-0123456789 end").as_str(),
+            "error: [redacted] end"
+        );
+        assert_eq!(
+            scrubber.detail("error:\nSEC RET-0123 end").as_str(),
+            "error: SEC [redacted] end"
+        );
+    }
+
+    /// The check for a secret inside another covers what the detail shows and the look-ahead
+    /// behind it, as the decoded check does, and nothing further.
+    #[test]
+    fn a_secret_inside_another_at_the_cut() {
+        let inner = "acct-42";
+        // The inner secret at the beginning of the outer one and at its end.
+        for (outer, encoded) in [
+            (
+                "acct-42/Zk9+secretpart==",
+                "acct-42%2fZk9%2bsecretpart%3d%3d",
+            ),
+            (
+                "Zk9+secretpart==/acct-42",
+                "Zk9%2bsecretpart%3d%3d%2facct-42",
+            ),
+        ] {
+            let scrubber = Scrubber::new([inner, outer]);
+            // The encoding begins in the part shown, at every place where the cut falls into
+            // it, and one byte in front of the cut.
+            for fill in DETAIL_MAX_BYTES - encoded.len() - 12..DETAIL_MAX_BYTES {
+                let text = format!("{}{encoded} tail", "y".repeat(fill));
+                assert_eq!(scrubber.detail(&text).as_str(), WITHHELD, "{outer} {fill}");
+                // Behind markers that stand for more text than they are long, and for less.
+                for front in [outer.repeat(3), format!("{inner} ").repeat(5)] {
+                    let text = format!("{front}{}{encoded} tail", "y".repeat(fill));
+                    let detail = scrubber.detail(&text);
+                    assert_bounded(&detail);
+                    assert!(
+                        !detail.as_str().contains('%') && !detail.as_str().contains("Zk9"),
+                        "{outer} {fill}: {detail}"
+                    );
+                }
+            }
+            // Behind three-byte characters that become spaces, so that the part shown is
+            // longer than the detail.
+            let text = format!("{}{encoded} tail", "\u{2028}".repeat(DETAIL_MAX_BYTES - 3));
+            assert_eq!(scrubber.detail(&text).as_str(), WITHHELD, "{outer}");
+            // Far behind what the detail shows: no effect.
+            let text = format!("{}{encoded}", "y".repeat(2 * DECODE_WINDOW_MAX));
+            assert_eq!(
+                scrubber.detail(&text).as_str(),
+                "y".repeat(DETAIL_MAX_BYTES)
+            );
+        }
+
+        // An outer secret whose encoding ends behind the 64 KiB that are decoded is found by
+        // its head, which the marker of the inner secret would have broken.
+        let outer = format!("{}/{inner}/{}", long_secret(30), long_secret(170));
+        let scrubber = Scrubber::new([inner, outer.as_str()]);
+        let (head, tail) = outer.split_at(30 + 1 + inner.len() + 5);
+        let encoding = format!(
+            "{head}{}",
+            wide_reference(&wide_reference(&wide_reference(tail)))
+        );
+        assert!(encoding.len() > 2 * DECODE_WINDOW_MAX);
+        for fill in [0, 100, 400] {
+            let text = format!("{}{encoding} end", "y".repeat(fill));
+            assert_eq!(scrubber.detail(&text).as_str(), WITHHELD, "fill {fill}");
+        }
+    }
+
+    /// Texts put together at random from harmless pieces with escapes, the secrets as they are
+    /// and encodings of the outer secret in which every character is written as it is or as one
+    /// of four escapes, at random, so that the inner secret stands in them whole, in part or
+    /// not at all. A text with such an encoding is withheld; any other is redacted in place.
+    #[test]
+    fn a_secret_inside_another_in_texts_put_together_at_random() {
+        let mut state: u32 = 0x9e37_79b9;
+        let mut next = move |below: usize| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as usize % below
+        };
+        let harmless = [
+            "error ",
+            "a%2fb ",
+            "&amp;lt; ",
+            "\\u0041\\n ",
+            "x+y ",
+            "100% ",
+            "; ",
+        ];
+        for (inner, outer) in [
+            ("bob", "Xbob/2024+pw=="),
+            ("acct-42", "acct-42/Zk9+secretpart=="),
+            ("a b", "key<a b>/Zk9+x"),
+            ("k&y", "0123/k&y"),
+        ] {
+            let scrubber = Scrubber::new([inner, outer]);
+            let in_place = spellings(outer);
+            let (mut withheld, mut kept) = (0, 0);
+            for _ in 0..400 {
+                let mut text = String::new();
+                let mut expected = String::new();
+                let mut encoded = false;
+                for _ in 0..1 + next(6) {
+                    let piece = harmless[next(harmless.len())];
+                    text.push_str(piece);
+                    expected.push_str(piece);
+                    match next(5) {
+                        0 => {
+                            text.push_str(inner);
+                            expected.push_str(REDACTED);
+                        }
+                        1 => {
+                            text.push_str(outer);
+                            expected.push_str(REDACTED);
+                        }
+                        2 | 3 => {
+                            let quoted: String = outer
+                                .chars()
+                                .map(|c| match next(8) {
+                                    0 => format!("%{:02x}", u32::from(c)),
+                                    1 => format!("&#{};", u32::from(c)),
+                                    2 => format!("&#x{:X};", u32::from(c)),
+                                    3 => format!("\\u{:04X}", u32::from(c)),
+                                    _ => c.to_string(),
+                                })
+                                .collect();
+                            if in_place.iter().any(|spelling| spelling.as_str() == quoted) {
+                                expected.push_str(REDACTED);
+                            } else {
+                                encoded = true;
+                            }
+                            text.push_str(&quoted);
+                        }
+                        _ => {}
+                    }
+                    text.push(' ');
+                    expected.push(' ');
+                }
+                assert!(text.len() <= DETAIL_MAX_BYTES, "{}", text.len());
+                let detail = scrubber.detail(&text);
+                if encoded {
+                    assert_eq!(detail.as_str(), WITHHELD, "{text:?}");
+                    withheld += 1;
+                } else {
+                    assert_eq!(detail, Detail::new(&expected), "{text:?}");
+                    kept += 1;
+                }
+            }
+            assert!(
+                withheld > 50 && kept > 50,
+                "{withheld} withheld, {kept} kept"
+            );
+        }
+    }
+
+    /// The check is made for a secret that has another one inside it which the text quotes, and
+    /// for no other: a client without such secrets pays nothing for it.
+    #[test]
+    fn the_check_for_a_secret_inside_another_is_made_only_where_one_is() {
+        let scrubber = Scrubber::new([
+            "login-1",
+            "pass/word+1",
+            "acct-42",
+            "acct-42/Zk9+secretpart==",
+            // A secret given twice is one secret.
+            "login-1",
+        ]);
+        scrubber.remember(&SecretSlot::new(), "tok-0123456789");
+        scrubber.with_needles(|needles| {
+            assert_eq!(needles.secrets.len(), 5);
+            let checked = |found: &[&str]| holding_another(needles, found).count();
+            assert_eq!(checked(&[]), 0);
+            // Secrets none of which is part of another, in any spelling.
+            assert_eq!(
+                checked(&[
+                    "login-1",
+                    "pass/word+1",
+                    "pass%2Fword%2B1",
+                    "tok-0123456789"
+                ]),
+                0
+            );
+            // The outer secret alone.
+            assert_eq!(checked(&["acct-42/Zk9+secretpart=="]), 0);
+            // The inner one: the check is made for the outer one and for that alone.
+            let outer: Vec<&[&str]> = holding_another(needles, &["acct-42"]).collect();
+            assert_eq!(outer.len(), 1);
+            assert!(outer[0].contains(&"acct-42/Zk9+secretpart=="));
+            assert!(outer[0].contains(&"acct-42%2FZk9%2Bsecretpart%3D%3D"));
+        });
+        // Two secrets that share a spelling are not inside one another.
+        let scrubber = Scrubber::new(["a b", "a+b"]);
+        scrubber.with_needles(|needles| {
+            assert_eq!(holding_another(needles, &["a+b"]).count(), 0);
+        });
+    }
+
+    /// Where the part shown ends in the text: every marker in it counts with the range it
+    /// stands for, a marker that is cut included.
+    #[test]
+    fn the_part_of_a_text_a_redacted_beginning_was_made_from() {
+        // "ab[redacted]cd[redacted]e" from a text with ranges 2..5 and 7..30.
+        let ranges = [(2, 5), (7, 30)];
+        assert_eq!(source_end(&ranges, 0), 0);
+        assert_eq!(source_end(&ranges, 1), 1);
+        // The marker begins where the part ends: none of its range.
+        assert_eq!(source_end(&ranges, 2), 2);
+        // Inside the marker and at its end: all of its range.
+        assert_eq!(source_end(&ranges, 3), 5);
+        assert_eq!(source_end(&ranges, 12), 5);
+        assert_eq!(source_end(&ranges, 13), 6);
+        assert_eq!(source_end(&ranges, 14), 7);
+        assert_eq!(source_end(&ranges, 15), 30);
+        assert_eq!(source_end(&ranges, 24), 30);
+        assert_eq!(source_end(&ranges, 25), 31);
+        assert_eq!(source_end(&[], 7), 7);
+        // It agrees with the replacement itself.
+        let text = "ab-ab-ab-ab ключ q yyyyyyyyyyyyyyyy ab q";
+        let needles = ["ab", "q", "ключ", "ab-ab-ab-ab"];
+        let ranges = occurrences(text, &needles);
+        let whole = redact(text, &needles);
+        for len in (0..=whole.len()).filter(|&len| whole.is_char_boundary(len)) {
+            let end = source_end(&ranges, len);
+            let made = replace(text, &ranges, end);
+            assert!(made.len() >= len && whole.starts_with(&made), "{len}");
+            assert!(made.len() < len + REDACTED.len(), "{len}");
+        }
+    }
+
     /// What the search for a head rests on: a decoder makes of a prefix of a text what it makes
     /// of the whole text, but for at most eleven bytes at the end in each round.
     #[test]
@@ -1896,8 +2497,15 @@ mod tests {
 
     /// `Scrubber::detail` as it is defined: its steps applied to the whole text, redacted whole.
     fn detail_of_whole(scrubber: &Scrubber, text: &str) -> Detail {
-        scrubber
-            .with_needles(|needles| detail_from(&redact(text, needles), needles, longest(needles)))
+        scrubber.with_needles(|needles| {
+            let ranges = occurrences(text, &needles.all);
+            let redacted = Redacted {
+                text: replace(text, &ranges, text.len()),
+                ranges,
+            };
+            assert_eq!(redacted.text, redact(text, &needles.all));
+            detail_from(text, &redacted, needles)
+        })
     }
 
     /// `len` bytes of text that holds no escape and no letter `Q`.
@@ -1943,7 +2551,7 @@ mod tests {
                 .collect();
             let whole = redact(&text, &needles);
             for need in 0..whole.len() + 2 {
-                let start = redact_start(&text, &needles, need);
+                let start = redact_start(&text, &needles, need).text;
                 assert!(whole.starts_with(&start), "{need}: {text:?}");
                 assert!(start.len() >= need || start == whole, "{need}: {text:?}");
                 cut_short += usize::from(start.len() < whole.len());
@@ -1953,9 +2561,9 @@ mod tests {
         assert!(cut_short > 1_000, "{cut_short}");
         // A text made of needles is read to its end, and the result is that of the whole.
         let text = "q".repeat(300_000);
-        assert_eq!(redact_start(&text, &needles, 100), REDACTED);
+        assert_eq!(redact_start(&text, &needles, 100).text, REDACTED);
         let text = format!("{}tail", "ab".repeat(100_000));
-        assert_eq!(redact_start(&text, &needles, 12), "[redacted]tail");
+        assert_eq!(redact_start(&text, &needles, 12).text, "[redacted]tail");
     }
 
     /// Only the beginning of a long text is searched: a secret far behind what can reach the
@@ -1966,7 +2574,7 @@ mod tests {
         let need = detail_reach(secret.len());
         assert_eq!(need, TAKEN_MAX + secret.len() * LOOKAHEAD_PER_BYTE + 1);
         let text = format!("{}{secret}", filler(4 * 1024 * 1024));
-        let start = redact_start(&text, &[secret], need);
+        let start = redact_start(&text, &[secret], need).text;
         assert!(start.len() >= need, "{}", start.len());
         assert!(
             start.len() <= need + 2 * secret.len() + 6,
@@ -2087,6 +2695,90 @@ mod tests {
         let text = format!("{}\u{2028}{}", "\u{85}".repeat(700), filler(total));
         assert_eq!(scrubber.detail(&text), detail_of_whole(&scrubber, &text));
         assert_eq!(scrubber.detail(&text), Detail::new(&text));
+    }
+
+    /// The same with one secret inside another: the check made for the outer secret reads the
+    /// text and not the beginning that was redacted, and gives what the whole text gives.
+    #[test]
+    fn a_detail_from_the_start_of_a_text_with_a_secret_inside_another() {
+        let inner = format!("Q{}", long_secret(5));
+        let (before, behind) = (long_secret(20), long_secret(23));
+        let outer = format!("{before}/{inner}+{behind}");
+        let scrubber = Scrubber::new([inner.as_str(), outer.as_str()]);
+        let need = detail_reach(outer.len());
+        assert_eq!(need, DECODE_WINDOW_MAX + 1);
+        let read = need + 2 * outer.len() + 6;
+        let total = 3 * DECODE_WINDOW_MAX;
+        // The outer secret in lowercase percent-hex around the inner one as it is.
+        let broken = format!(
+            "{}{inner}{}",
+            percent_lower(&format!("{before}/")),
+            percent_lower(&format!("+{behind}"))
+        );
+        let encoded = percent_lower(&outer);
+        let quotes = [
+            inner.as_str(),
+            outer.as_str(),
+            broken.as_str(),
+            encoded.as_str(),
+        ];
+        let mut withheld = 0;
+        let mut kept = 0;
+        let mut check = |text: &str| {
+            let detail = scrubber.detail(text);
+            assert_eq!(detail, detail_of_whole(&scrubber, text));
+            assert!(!detail.as_str().contains('%'), "{detail}");
+            if detail.as_str() == WITHHELD {
+                withheld += 1;
+            } else {
+                kept += 1;
+            }
+        };
+        // In front: nothing; outer secrets, whose markers stand for more text than they are
+        // long; inner ones, whose markers stand for less.
+        assert!(inner.len() < REDACTED.len() && REDACTED.len() < outer.len());
+        let fronts = [
+            String::new(),
+            format!("{} ", outer.repeat(20)),
+            format!("{inner} ").repeat(40),
+        ];
+        for front in &fronts {
+            // The front is this much longer in the text than in the redacted text, or shorter:
+            // the places where the part that is decoded and the part that is searched first
+            // end are that much further in the text, or nearer.
+            let redacted_front = scrubber.scrub(front).len();
+            let mut places = vec![
+                front.len(),
+                front.len() + 100,
+                front.len() + DETAIL_MAX_BYTES - 20,
+                front.len() + DETAIL_MAX_BYTES + 5,
+                DETAIL_MAX_BYTES - 20,
+                DETAIL_MAX_BYTES + 5,
+                2 * need,
+            ];
+            for edge in [DECODE_WINDOW_MAX, need, read - outer.len(), read] {
+                for edge in [edge, edge + front.len() - redacted_front] {
+                    places.extend((edge - 12..edge + 4).step_by(5));
+                    places.push(edge - broken.len() - 1);
+                    places.push(edge - broken.len() / 2);
+                }
+            }
+            places.retain(|&place| place >= front.len());
+            for quoted in quotes {
+                for &place in &places {
+                    let text = format!(
+                        "{front}{}{quoted}{}",
+                        filler(place - front.len()),
+                        filler(total - place - quoted.len())
+                    );
+                    check(&text);
+                }
+            }
+        }
+        assert!(
+            withheld > 50 && kept > 50,
+            "{withheld} withheld, {kept} kept"
+        );
     }
 
     /// The look-ahead of the decoded check rests on no decoder making one byte from more than

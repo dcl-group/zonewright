@@ -333,6 +333,21 @@ of closing the connection ("Fixed").
   message is replaced by the "withheld" text. The limit that the documentation stated for this case
   is gone. A message is withheld by this rule without quoting a credential only when the first 64
   KiB of an answer end in 35 or more bytes with which a credential of the client begins.
+- Error details: with two credentials of which one is part of the other (a login inside a password,
+  an account identifier at the beginning of a key), part of the longer one appeared in the `Detail`
+  of an error when a provider's answer quoted it in an encoding the scrubber detects only by
+  decoding. The shorter one was replaced inside the encoding, the decoding then no longer found the
+  longer one, and what stood on both sides of the marker was shown: with the credentials `acct-42`
+  and `acct-42/Zk9+secretpart==`, the answer `bad key acct-42%2fZk9%2bsecretpart%3d%3d` gave
+  `bad key [redacted]%2fZk9%2bsecretpart%3d%3d`. The same happened to a longer credential quoted
+  with a line break in the place of a space. Such an answer is now checked once more for each
+  credential that has another one inside it, with the other one left standing, and the message is
+  replaced by the "withheld" text. A credential quoted as it is, or in a spelling that is replaced
+  in place, is replaced in place as before, and the additional check is never made for a client none
+  of whose credentials is part of another. Not covered: two credentials that overlap in an answer
+  without one being part of the other, a credential that matches inside the escapes of an encoding
+  of another (a credential `2f` inside `%2f`), and Route 53, whose answers are searched before they
+  are parsed.
 - Error details: making the `Detail` of an error from an answer that holds very many `&` characters
   without a `;` behind them took time that grew with the square of the part that is checked, seconds
   of processor time for an answer of 64 KiB made of `&`, spent inside the failing call. The check

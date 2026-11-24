@@ -431,8 +431,8 @@ holds. It is the only way to make a `Detail` from dynamic text.
   percent-encoding (the crate's own URL encoding); as the inside of a JSON string; JSON with `\/`
   and lowercase `\uXXXX` escapes for non-ASCII characters; XML-escaped. Each occurrence is replaced
   by `[redacted]`. Occurrences are found in the original text, overlapping ones included, and
-  overlapping or adjacent occurrences become one marker. The spellings are searched longest first.
-  Empty secrets are ignored.
+  overlapping or adjacent occurrences become one marker, so the order in which the spellings are
+  searched does not matter. Empty secrets are ignored, and a secret given twice is one secret.
 - A decoded haystack, for every other dialect: lowercase percent-hex, other percent-encoding safe
   sets (Python, JavaScript, Go), numeric XML character references, escaping of `&` and `<` only,
   uppercase or additional JSON `\u` escapes (Go, .NET), JSON inside JSON, form-encoded JSON. After
@@ -491,14 +491,61 @@ holds. It is the only way to make a `Detail` from dynamic text.
   line break or another unsafe character in the place of that space, matches no needle until the
   character becomes a space. After cleaning, the text between the markers is searched for the
   needles once more, and a needle found there withholds the `Detail`.
+- A secret inside another. The decoded check and the search after cleaning read the text after the
+  replacement in place, and a marker can stand in the middle of what spells another secret. Where
+  one registered secret is part of another (a login inside a password, which Beget, reg.ru and
+  nic.ru register side by side; an account identifier at the beginning of a key) and an answer
+  quotes the longer one in a dialect that only decoding finds, the shorter one matches inside the
+  encoding and its marker breaks it. No decoded layer then holds the longer secret, and what is left
+  of it stood in the `Detail` on both sides of the marker: with the secrets `acct-42` and
+  `acct-42/Zk9+secretpart==`, the text `bad key acct-42%2fZk9%2bsecretpart%3d%3d` gave
+  `bad key [redacted]%2fZk9%2bsecretpart%3d%3d`. The scrubber therefore keeps its needles by secret,
+  and makes one more check for every secret that has a spelling of another secret inside one of its
+  own, when that spelling occurs in the text up to the end of the look-ahead behind the part shown.
+  The text is redacted for this one secret alone, so that everything else stands as the provider
+  wrote it; the decoded layers of that text are searched for the secret, and so is that text after
+  cleaning, for the secret that only cleaning spells. A find withholds the `Detail`.
+  - The prefix that is decoded is measured in that text from the place where the part shown ends,
+    with the look-ahead of this secret and the same limit of 64 KiB, and a look-ahead that the limit
+    cuts is searched for the head of the secret as above. With other secrets left standing, the part
+    shown can be longer there than the 2048 bytes it has in the redacted text; where it leaves less
+    look-ahead inside the limit, the head that is searched for is shorter, and with none left the
+    `Detail` is withheld.
+  - Why it finds the case: an encoding that begins in the part shown is whole in the text in which
+    the secrets inside it stand, and it begins in the part shown of that text, so the argument above
+    holds for it as it holds for the redacted text of a client without such secrets. Every encoding
+    the scrubber writes maps a character to its escape without regard to its neighbors, so a secret
+    that is part of another has, for each of its spellings, a spelling of the other around it, and
+    the check is made for the outer secret in whatever spelling the inner one is found.
+  - Cost: a client none of whose secrets is part of another never makes the check, and another
+    client makes it only for an answer that quotes the inner secret there, as it is or inside the
+    outer one: one more decoded prefix for each secret that holds a secret found. Whether to make it
+    is decided from the text; for a text in which something was replaced, each needle is searched
+    for once more in the beginning of the text, which is small next to the decoded check.
+  - A longer secret quoted as it is, or in a spelling that is replaced in place, is replaced in
+    place as before: its marker is in the text that is checked for it.
+  - Rejected: replacing the secrets that hold another one, leaving the inner ones, and checking the
+    result for all the outer ones in one pass, which fails for three secrets each inside the next
+    (the middle one is replaced inside an encoding of the longest); decoding the text before any
+    replacement, which withholds every answer that quotes a secret in place next to any escape;
+    making the check for every secret whenever a text quotes any other, which would also cover the
+    two cases below but costs every client a decoded prefix for each of its secrets on every answer
+    that quotes its login.
+  - Not covered, stated plainly: an encoding that a marker breaks for another reason. Two secrets
+    that overlap in the text without one being part of the other (the end of one is the beginning of
+    the next), and a secret that matches inside the escapes of an encoding of another, as a secret
+    `2f` does in `%2f`. Both take secrets that share material by coincidence. And a text taken from
+    a body that was scrubbed before parsing (Route 53, below) holds the marker already, so the check
+    cannot be made for it; the credentials of that client are generated independently of one
+    another.
 - Text from a JSON body: the client's message field where the body has a known shape; otherwise the
   decoded string values of the JSON document, never its raw text.
 - Order: replace encoded needles; replace control characters by spaces and truncate to 512 bytes on
   a character boundary; check the decoded layers of the part of the text this used and of the
   look-ahead, and withhold the whole text when a needle is found, or when the look-ahead was cut and
-  a layer ends in the head of a needle. Because truncation could otherwise expose the head of a
-  secret cut by the limit, a trailing fragment that is a prefix of any registered spelling is
-  removed as well.
+  a layer ends in the head of a needle; search the cleaned text between the markers; make the check
+  for a secret inside another. Because truncation could otherwise expose the head of a secret cut by
+  the limit, a trailing fragment that is a prefix of any registered spelling is removed as well.
 - Only the beginning of a text is read for a `Detail` (decided by the maintainer on 2026-11-24). An
   error body can be 4 MiB; before, all of it was copied and searched for every needle to make 512
   bytes. What can reach a `Detail` is stated in one place (`detail_reach`): the part it is made
@@ -537,8 +584,10 @@ holds. It is the only way to make a `Detail` from dynamic text.
   and adds an allocation for every spelling to every error.
 - Limit, stated plainly: redaction is by substring, on the text and its decoded layers. A secret
   echoed in a transformation not listed above (base64, a hash, a partial value, more than three
-  layers of encoding) is not recognized. The defense for those cases is that request bodies and
-  headers never enter error text at all; the scrubber covers what the provider sends back.
+  layers of encoding) is not recognized, and neither is an encoding that the marker of another
+  secret breaks in one of the ways named under "A secret inside another". The defense for those
+  cases is that request bodies and headers never enter error text at all; the scrubber covers what
+  the provider sends back.
 - No minimum length: a registered value is searched for whatever its length. Besides the
   credentials, four clients register the login they send next to the secret, which comes from the
   settings: Beget (`login`), reg.ru and nic.ru (`username`), Cloud.ru (`key_id`). A very short value
