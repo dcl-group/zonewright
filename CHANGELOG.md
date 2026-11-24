@@ -268,6 +268,9 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   - nic.ru: a zone listed under more than one DNS-master service was `Error::Rejected`; now
     `Error::Config`. A zone that the listing repeats under one service is one zone; before, it was
     counted as two.
+  - Yandex Cloud and Google Cloud DNS: several public zones of one name were `Error::Config`
+    already. A zone that the listing repeats under one identifier is one zone; before, it was
+    counted as two, and `list_zones` cached no identifier for it.
   - Selectel v2: of several zones with the name, the one of the configured project is still used.
     When the project holds more than one, or the API lists several and none of them is the
     project's, the client used the first one listed; now every operation on the name is

@@ -181,7 +181,16 @@ impl GoogleCloud {
                 maybe_applied: false,
             });
         }
-        let usable: Vec<&ManagedZone> = named.iter().filter(|z| z.usable()).collect();
+        // An entry addressed like an earlier one is the same managed zone listed again (a
+        // token-paged listing can return a zone on two pages when the set of zones changes
+        // between the requests) and is left out: only zones with different addresses are
+        // several zones. An entry without a usable address counts by itself.
+        let mut seen = BTreeSet::new();
+        let usable: Vec<&ManagedZone> = named
+            .iter()
+            .filter(|z| z.usable())
+            .filter(|z| z.address().map_or(true, |address| seen.insert(address)))
+            .collect();
         match usable.as_slice() {
             [] if named.is_empty() => Ok(Lookup::Missing(None)),
             [] => Ok(Lookup::Missing(Some(ONLY_PRIVATE))),
@@ -265,7 +274,11 @@ impl Provider for GoogleCloud {
                     let (Some(name), Ok(id)) = (dns_name(&zone), zone.address()) else {
                         continue;
                     };
-                    found.entry(name).or_default().push(id);
+                    // A zone the listing repeats is one zone.
+                    let ids = found.entry(name).or_default();
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
                 }
                 for (name, configured) in &self.configured {
                     if let Some(zone) = self.api.managed_zone(configured).await?

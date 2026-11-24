@@ -171,12 +171,17 @@ impl YandexCloud {
         let Some(folder) = &self.folder else {
             return Ok(Lookup::Missing(Some(NOT_CONFIGURED)));
         };
+        // An entry whose identifier an earlier entry had is the same zone listed again (a
+        // token-paged listing can return a zone on two pages when the set of zones changes
+        // between the requests) and is left out: only different identifiers are several zones.
+        let mut seen = BTreeSet::new();
         let named: Vec<api::Zone> = self
             .api
             .zones(folder)
             .await?
             .into_iter()
             .filter(|z| z.zone_name().as_ref() == Some(zone))
+            .filter(|z| seen.insert(z.id.clone()))
             .collect();
         let public: Vec<&api::Zone> = named.iter().filter(|z| z.is_public()).collect();
         match public.as_slice() {
@@ -251,7 +256,11 @@ impl Provider for YandexCloud {
                         let (Some(name), Ok(id)) = (zone.zone_name(), path_id(&zone.id)) else {
                             continue;
                         };
-                        found.entry(name).or_default().push(id.to_owned());
+                        // A zone the listing repeats is one zone.
+                        let ids = found.entry(name).or_default();
+                        if !ids.iter().any(|known| known == id) {
+                            ids.push(id.to_owned());
+                        }
                     }
                 }
                 for (name, id) in &self.configured {

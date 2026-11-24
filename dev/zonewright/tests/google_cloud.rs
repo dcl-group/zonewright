@@ -1548,6 +1548,40 @@ async fn google_cloud_zone_selection() {
     assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
 }
 
+/// A managed zone that the listing holds twice, under one identifier, is one zone and not a
+/// name that two zones carry: the operations work, `check` finds the zone, and `list_zones`
+/// lists the name once and caches its address.
+#[tokio::test]
+async fn google_cloud_a_zone_listed_twice_is_one_zone() {
+    let (mock, client) = setup().await;
+    let id = mock.control().zone_id(ZONE);
+    let entry = serde_json::json!({
+        "kind": "dns#managedZone", "id": id, "name": "example-org",
+        "dnsName": "example.org.", "visibility": "public",
+    });
+    let body = serde_json::json!({"managedZones": [entry.clone(), entry]});
+    mock.faults().push(
+        Fault::on("GET", ZONES)
+            .always()
+            .respond(200, body.to_string()),
+    );
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    let report = client.check(&[zone()]).await.unwrap();
+    assert!(report.zones[0].found, "{:?}", report.zones[0]);
+    assert!(report.zones[0].detail.is_none());
+
+    // A new client, so that nothing is cached: the listing caches the address, and the
+    // operation after it looks nothing up.
+    let client = client_with(&mock, &context());
+    let zones = client.list_zones().await.unwrap();
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0].name, zone());
+    let lookups = mock.log().count(Some("GET"), ZONES);
+    assert_eq!(add(&client, "BBB").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(mock.log().count(Some("GET"), ZONES), lookups);
+    assert_eq!(mock.control().txt(ZONE, NAME).len(), 2);
+}
+
 /// Managed zones configured by name or ID are used after they were verified against the zone's
 /// DNS name, without a project-wide lookup; one of another name is `Config`; a private one is
 /// not found.
