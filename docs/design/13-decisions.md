@@ -333,5 +333,11 @@ Added later:
     secrets are shared by counted pointers, so there is still one copy of each secret and it is
     wiped when the last list that holds it is dropped. Rejected: a per-scrub copy of the needles,
     for the copies of secret material it makes.
+81. **A wire-format name that cannot be read says why.** Decided by the maintainer on 2026-11-24.
+    Section 2.1. `TargetName::from_wire` reported a name cut short, a compression pointer or
+    reserved label type, and octets after the root label as `BadLabelLength`, the error of a label
+    that is empty or longer than 63 octets, which a wire-format name cannot have. `NameError` has
+    the variants `Truncated`, `BadLabelType` and `TrailingData` for them. Rejected: rewording
+    `BadLabelLength` to cover all four, which leaves a caller unable to tell them apart.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

@@ -55,8 +55,11 @@ Not stated in the rustdoc: `Display`, `Debug`, `FromStr`, `Serialize` and `Deser
 for `DomainName`; `Debug` prints `TargetName("…")`.
 
 `TargetName` accepts labels of 1 to 63 arbitrary octets and names of at most 255 octets in wire
-form. Its canonical text and the one rule that serves both wire data and provider text are in
-section 4.2. A `DomainName` is always a valid `TargetName`; the reverse conversion can fail.
+form. `TargetName::from_wire` reads exactly one uncompressed name and says what is wrong with
+anything else: `Truncated`, `BadLabelType` (a compression pointer or a reserved label type),
+`TrailingData`, `TooLong`, and `Empty` for no input. Its canonical text and the one rule that serves
+both wire data and provider text are in section 4.2. A `DomainName` is always a valid `TargetName`;
+the reverse conversion can fail.
 
 ### 2.2 Record model
 
