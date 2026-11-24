@@ -22,13 +22,13 @@ Before 1.0 a breaking change raises the second number. To keep that rare:
   `Operation`, `NameError`, `RecordError`, `RrsetTtl`, `FieldKind`, `TypeSet`, `Preconditions`,
   `TtlSupport`, `ProviderDefaultTtl`, `ValueGuarantee`, `SkipReason`, `Expect`, `SetOutcome`,
   `DeleteOutcome`, `AddOutcome`, `RemoveOutcome`, `SvcParam`, `AnyProvider`, `CnameError`, and in
-  the inspector `Answer`, `Condition`, `NsDiscovery`, `IpFamilies`, `NotAsked`, `AddressRefusal`,
-  `InspectorError`.
+  the inspector `Answer` and its variant `Records`, `Condition`, `NsDiscovery`, `IpFamilies`,
+  `NotAsked`, `AddressRefusal`, `InspectorError` and each of its variants.
 - `#[non_exhaustive]` structs: `ProviderMeta`, `ConfigField`, `Capabilities`, `CheckReport`,
   `ZoneCheck`, `ZoneInfo`, `ZoneListing`, `SkippedRrset`, `ContextOptions`, `HttpProxy`, every
   `…Config` and `…Credentials`, `yandex_cloud::AuthorizedKey`, `CnameChain`, `InspectorConfig`,
-  `NameServer`, `WaitOptions`, `ServerReport`, `Report`.
-- Exhaustive on purpose: `Mx`, `Srv`, `Caa`, `Tlsa`, `Svcb`, `Question`, `Expectation`.
+  `NameServer`, `WaitOptions`, `ServerReport`, `Report`, `Question`, `Expectation`.
+- Exhaustive on purpose: `Mx`, `Srv`, `Caa`, `Tlsa`, `Svcb`.
 - The `#[non_exhaustive]` structs that an implementation of `Provider` has to return (`CheckReport`,
   `ZoneCheck`, `ZoneInfo`, `ZoneListing`, `SkippedRrset`) have `new` constructors taking today's
   fields. A field added later gets a default in `new` and a setter, so existing callers keep
@@ -407,5 +407,22 @@ Added later:
     Rejected: tasks (a `JoinSet`), which outlive a dropped operation and report to no call;
     `futures-util`, which only the inspector depends on, for one bounded join of a few lines; a
     setting, until someone needs another number.
+89. **The inspector's public types can all gain fields, and its error says whether a repeat can
+    help.** Decided by the maintainer on 2026-11-24. Section 8.2. `Question` and `Expectation` were
+    exhaustive on purpose, as two-field values an application writes down; the variants of
+    `InspectorError` and `Answer::Records` were simply not marked. Each of them would have made a
+    new field (a query class, an option of one expectation, the resolver an error came from, a flag
+    of an answer) a breaking change, in the one part of the crate that is still growing.
+    `Question::new` and `Expectation::new` already existed and stay the way to build them;
+    `Answer::records` is added so that an application's test of its own code can still build an
+    answer. `InspectorError` gets no constructors: only the inspector produces it, and its `Timeout`
+    carries a `Report`, which has none either. `InspectorError::is_retryable` puts the rule an
+    application otherwise copies from the documentation in one place; for `Timeout` it reads the
+    report, because a wait over a server that cannot be asked fails the same way however often it is
+    repeated. The other public types of the inspector were already `#[non_exhaustive]`; the variants
+    of `Answer`, `Condition` and `NsDiscovery` that carry one value, and `NotAsked`,
+    `AddressRefusal` and `IpFamilies`, stay as they are: what is added to one of those is a new
+    variant, which the enums already allow. Rejected: an `InspectorErrorKind` beside the enum, which
+    five variants do not need.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

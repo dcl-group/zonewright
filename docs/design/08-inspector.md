@@ -41,9 +41,14 @@ source file under `dev/zonewright/src/inspector/`:
 
 - `src/inspector/mod.rs`:
   - `Inspector` with `new`, `name_servers`, `query_server`, `query_recursive`, `observe` and `wait`.
-  - `Question`, `Answer`, `Condition`, `Expectation`.
+  - `Question` (`new`), `Answer` (`records`), `Condition`, `Expectation` (`new`). `Question` and
+    `Expectation` are `#[non_exhaustive]` structs with public fields: an application builds them
+    with `new` and reads the fields. `Answer::Records` is a `#[non_exhaustive]` variant;
+    `Answer::records` builds one, sorted and without duplicates, for an application's tests of its
+    own code.
   - `InspectorError` (variants `Config`, `InvalidInput`, `NoNameServers`, `TooManyNameServers`,
-    `Timeout`).
+    `Timeout`, each `#[non_exhaustive]`) with `is_retryable`. The errors are produced by the
+    inspector only, so they have no public constructors.
 - `src/inspector/config.rs`:
   - `InspectorConfig` and its `Default`. Every field carries its default and its range in its
     rustdoc; the limits of the section 8.8 table are the fields `resolvers`, `query_timeout`,
@@ -65,6 +70,24 @@ Not stated in the rustdoc:
 
 All durations are `std::time::Duration`. Strings in `Answer::Failed` and in the error details are at
 most 512 bytes without control characters.
+
+`InspectorError::is_retryable` answers whether repeating the same call later can succeed without a
+change of the configuration, the request or the zone's delegation:
+
+| Variant              | Retryable                                                                  |
+| -------------------- | -------------------------------------------------------------------------- |
+| `Config`             | no: the configuration has to change                                        |
+| `InvalidInput`       | no: the request has to change                                              |
+| `NoNameServers`      | yes: the usual causes pass, and a failed discovery is not cached           |
+| `TooManyNameServers` | no: the delegation or the limits have to change                            |
+| `Timeout`            | yes, unless the report holds a server that was waited for and is not asked |
+
+`NoNameServers` is also what a name that is not a delegated zone produces, every time; the error
+does not tell that from a resolver that did not answer, so an application bounds its repeats. A
+`Timeout` is not retryable when a later wait cannot succeed either: with
+`ignore_unaskable_name_servers` off, when any row of the report is a server that is not asked; with
+it on, when every row is. The rule reads the report and nothing else, so it describes the servers
+that wait started with.
 
 A server that is not asked is a row, not an omission. `observe` gives it an `Answer::NotAsked` per
 question and sends nothing to it; `wait` gives it a `ServerReport` whose answers are

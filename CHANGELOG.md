@@ -37,8 +37,34 @@ All notable changes to this crate are recorded in this file. The format follows
   MiB were constants, so a zone that did not fit could not be listed and the bound could not be
   lowered. A stored configuration without the key behaves as before. `Rfc2136Config` is
   `#[non_exhaustive]`, so the new field breaks no build.
+- Inspector: `InspectorError::is_retryable()` says whether repeating the same call later can succeed
+  without a change of the configuration, the request or the zone's delegation. `Config`,
+  `InvalidInput` and `TooManyNameServers` answer `false`. `NoNameServers` answers `true`: a resolver
+  that did not answer and the discovery timeout pass, and a failed discovery is not cached; a name
+  that is not a delegated zone fails the same way every time, so an application bounds its repeats.
+  `Timeout` answers `true` when every name server the wait waited for was asked, and `false` when
+  its report holds a server that was waited for and cannot be asked (any such server with
+  `WaitOptions::ignore_unaskable_name_servers` off; with it on, the case that no server of the zone
+  can be asked): no wait on the zone succeeds while discovery finds the same servers.
+- Inspector: `Answer::records(ttl, records)` builds an `Answer::Records`, sorted and without
+  duplicates as the inspector reports one, for an application's tests of its own code.
 
 ### Changed
+
+- Inspector: `Question`, `Expectation`, every variant of `InspectorError` (`Config`, `InvalidInput`,
+  `NoNameServers`, `TooManyNameServers`, `Timeout`) and the variant `Answer::Records` are
+  `#[non_exhaustive]`, so that a field added to one of them later breaks no build. This breaks code
+  written against 0.2 in two places:
+  - A pattern that names one of these variants has to end in `..`:
+    `Err(InspectorError::Timeout { report, .. })`, `InspectorError::Config { detail, .. }`,
+    `Answer::Records { ttl, records, .. }`. A pattern that already ended in `..` is unchanged.
+  - A struct literal no longer compiles outside the crate. `Question { name, rtype }` becomes
+    `Question::new(name, rtype)`, `Expectation { question, condition }` becomes
+    `Expectation::new(question, condition)`, and `Answer::Records { ttl, records }` becomes
+    `Answer::records(ttl, records)`. The fields stay public and can be read and assigned.
+
+  `InspectorError` values come from the inspector only and have no constructors; an application that
+  built one in a test has to obtain it from a call instead.
 
 - `Error::Transient` and `Error::Protocol` have a new field, `maybe_applied: bool`. Both variants
   are `#[non_exhaustive]`, so a pattern that names them already ends in `..` and keeps compiling.

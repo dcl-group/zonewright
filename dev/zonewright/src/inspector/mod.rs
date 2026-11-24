@@ -82,7 +82,30 @@ impl fmt::Debug for Inspector {
 }
 
 /// A question: a name and a record type.
+///
+/// Built with [`Question::new`]; the struct can gain fields, so it has no literal form outside
+/// the crate.
+///
+/// ```
+/// use zonewright::inspector::Question;
+/// use zonewright::{DomainName, RecordType};
+///
+/// let name = DomainName::parse("_acme-challenge.example.org")?;
+/// let question = Question::new(name.clone(), RecordType::TXT);
+/// assert_eq!(question.name, name);
+/// # Ok::<(), zonewright::NameError>(())
+/// ```
+///
+/// ```compile_fail
+/// use zonewright::inspector::Question;
+/// use zonewright::{DomainName, RecordType};
+///
+/// let name = DomainName::parse("_acme-challenge.example.org")?;
+/// let question = Question { name, rtype: RecordType::TXT };
+/// # Ok::<(), zonewright::NameError>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Question {
     /// The name asked about.
     pub name: DomainName,
@@ -103,7 +126,9 @@ impl Question {
 #[non_exhaustive]
 pub enum Answer {
     /// The rrset, normalized: values in canonical form, deduplicated, sorted. `ttl` is the
-    /// smallest TTL among its records.
+    /// smallest TTL among its records. The variant can gain fields: a pattern names the ones it
+    /// reads and ends in `..`, and a value is built with [`Answer::records`].
+    #[non_exhaustive]
     Records {
         /// The smallest TTL of the records.
         ttl: Ttl,
@@ -133,6 +158,16 @@ pub enum Answer {
 }
 
 impl Answer {
+    /// An [`Answer::Records`] with this TTL and these values, sorted and without duplicates as
+    /// the inspector reports them. For an application's own tests of code that reads answers;
+    /// the inspector builds its answers itself.
+    #[must_use]
+    pub fn records(ttl: Ttl, mut records: Vec<RecordData>) -> Answer {
+        records.sort();
+        records.dedup();
+        Answer::Records { ttl, records }
+    }
+
     /// A short name of the variant, for events.
     fn kind(&self) -> &'static str {
         match self {
@@ -163,7 +198,30 @@ pub enum Condition {
 }
 
 /// A question and the condition its answer must satisfy.
+///
+/// Built with [`Expectation::new`]; the struct can gain fields, so it has no literal form
+/// outside the crate.
+///
+/// ```
+/// use zonewright::inspector::{Condition, Expectation, Question};
+/// use zonewright::{DomainName, RecordType};
+///
+/// let question = Question::new(DomainName::parse("www.example.org")?, RecordType::A);
+/// let gone = Expectation::new(question, Condition::Exact(Vec::new()));
+/// assert_eq!(gone.condition, Condition::Exact(Vec::new()));
+/// # Ok::<(), zonewright::NameError>(())
+/// ```
+///
+/// ```compile_fail
+/// use zonewright::inspector::{Condition, Expectation, Question};
+/// use zonewright::{DomainName, RecordType};
+///
+/// let question = Question::new(DomainName::parse("www.example.org")?, RecordType::A);
+/// let gone = Expectation { question, condition: Condition::Exact(Vec::new()) };
+/// # Ok::<(), zonewright::NameError>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Expectation {
     /// The question asked at every server.
     pub question: Question,
@@ -183,11 +241,44 @@ impl Expectation {
 }
 
 /// An error of the inspector. Details are at most 512 bytes without control characters.
+///
+/// The enum can gain variants and every variant can gain fields: a `match` has a wildcard arm,
+/// and a pattern that names a variant ends in `..`. [`InspectorError::is_retryable`] says
+/// whether repeating the call can help.
+///
+/// ```
+/// use zonewright::inspector::{Inspector, InspectorConfig, InspectorError};
+///
+/// let mut config = InspectorConfig::default();
+/// config.max_servers = 0;
+/// let Err(err) = Inspector::new(config) else {
+///     return;
+/// };
+/// if let InspectorError::Config { detail, .. } = &err {
+///     assert!(detail.contains("max_servers"));
+/// }
+/// assert!(!err.is_retryable());
+/// ```
+///
+/// ```compile_fail
+/// use zonewright::inspector::{Inspector, InspectorConfig, InspectorError};
+///
+/// let mut config = InspectorConfig::default();
+/// config.max_servers = 0;
+/// let Err(err) = Inspector::new(config) else {
+///     return;
+/// };
+/// if let InspectorError::Config { detail } = &err {
+///     assert!(detail.contains("max_servers"));
+/// }
+/// assert!(!err.is_retryable());
+/// ```
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum InspectorError {
     /// The configuration is not usable.
     #[error("invalid inspector configuration: {detail}")]
+    #[non_exhaustive]
     Config {
         /// What is wrong.
         detail: String,
@@ -195,6 +286,7 @@ pub enum InspectorError {
     /// The request is not valid: no or too many questions, a name outside the zone, a
     /// non-canonical expected value, a type that cannot be asked.
     #[error("invalid request: {detail}")]
+    #[non_exhaustive]
     InvalidInput {
         /// What is wrong.
         detail: String,
@@ -205,6 +297,7 @@ pub enum InspectorError {
     /// an unreadable value, or the discovery timeout passed. Usually transient; nothing is
     /// cached.
     #[error("no usable name servers for zone {zone}: {detail}")]
+    #[non_exhaustive]
     NoNameServers {
         /// The zone.
         zone: DomainName,
@@ -213,6 +306,7 @@ pub enum InspectorError {
     },
     /// The zone has more name servers than the limits allow; the list is never truncated.
     #[error("zone {zone} has {count} name server addresses, more than the configured limit")]
+    #[non_exhaustive]
     TooManyNameServers {
         /// The zone.
         zone: DomainName,
@@ -223,6 +317,7 @@ pub enum InspectorError {
     },
     /// The expectations were not met within the timeout.
     #[error("expectations not met within the timeout")]
+    #[non_exhaustive]
     Timeout {
         /// The report of the last round.
         report: Report,
@@ -230,6 +325,47 @@ pub enum InspectorError {
 }
 
 impl InspectorError {
+    /// Whether repeating the same call later can succeed without anyone changing anything:
+    /// not the configuration, not the request, not the zone's delegation.
+    ///
+    /// - [`Config`](InspectorError::Config) and [`InvalidInput`](InspectorError::InvalidInput):
+    ///   false. The configuration or the request has to change.
+    /// - [`NoNameServers`](InspectorError::NoNameServers): true. Its usual causes pass (a
+    ///   resolver that did not answer, a failed address lookup, the discovery timeout), and a
+    ///   failed discovery is not cached, so a repeat discovers anew. A name that is not a
+    ///   delegated zone fails the same way every time and the error does not tell the two
+    ///   apart: bound the repeats.
+    /// - [`TooManyNameServers`](InspectorError::TooManyNameServers): false. The delegation or
+    ///   the configured limits have to change.
+    /// - [`Timeout`](InspectorError::Timeout): true when every name server the wait waited for
+    ///   was asked; a later wait can find the expectations met. False when the report holds a
+    ///   server that was waited for and cannot be asked ([`NameServer::not_asked`]): with
+    ///   [`WaitOptions::ignore_unaskable_name_servers`] off, any such server; with it on, the
+    ///   case that no server of the zone can be asked. While discovery finds the same servers,
+    ///   no wait on the zone succeeds, however long it runs.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            InspectorError::Config { .. }
+            | InspectorError::InvalidInput { .. }
+            | InspectorError::TooManyNameServers { .. } => false,
+            InspectorError::NoNameServers { .. } => true,
+            InspectorError::Timeout { report } => {
+                let unasked = report
+                    .servers
+                    .iter()
+                    .filter(|row| row.server.reason().is_some())
+                    .count();
+                if report.unaskable_ignored > 0 {
+                    // Left out of the condition; the wait needs one server that is asked.
+                    unasked < report.servers.len()
+                } else {
+                    unasked == 0
+                }
+            }
+        }
+    }
+
     fn config(detail: &str) -> InspectorError {
         InspectorError::Config {
             detail: bounded(detail),

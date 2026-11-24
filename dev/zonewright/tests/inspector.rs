@@ -275,7 +275,7 @@ async fn rrsets_are_deduplicated_sorted_and_carry_the_smallest_ttl() {
     let answer = inspector
         .query_server(mock.addr(), &question(CHALLENGE, RecordType::TXT))
         .await;
-    let Answer::Records { ttl, records } = answer else {
+    let Answer::Records { ttl, records, .. } = answer else {
         panic!("expected records");
     };
     assert_eq!(ttl.as_secs(), 60);
@@ -869,7 +869,7 @@ async fn a_wait_over_servers_that_cannot_be_asked_runs_to_its_timeout_and_says_w
         )
         .await;
     let elapsed = started.elapsed();
-    let Err(InspectorError::Timeout { report }) = result else {
+    let Err(InspectorError::Timeout { report, .. }) = result else {
         panic!("expected a timeout, got {result:?}");
     };
     assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
@@ -935,7 +935,7 @@ async fn ignoring_unaskable_servers_never_satisfies_a_zone_none_of_whose_servers
         )
         .await;
     let elapsed = started.elapsed();
-    let Err(InspectorError::Timeout { report }) = result else {
+    let Err(InspectorError::Timeout { report, .. }) = result else {
         panic!("expected a timeout, got {result:?}");
     };
     assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
@@ -977,7 +977,7 @@ async fn by_default_unaskable_servers_are_waited_for_and_nothing_is_counted_igno
             &options,
         )
         .await;
-    let Err(InspectorError::Timeout { report }) = result else {
+    let Err(InspectorError::Timeout { report, .. }) = result else {
         panic!("expected a timeout, got {result:?}");
     };
     assert_eq!(report.rounds, 1);
@@ -1008,7 +1008,7 @@ async fn ignoring_unaskable_servers_does_not_change_a_static_list() {
             &options,
         )
         .await;
-    let Err(InspectorError::Timeout { report }) = result else {
+    let Err(InspectorError::Timeout { report, .. }) = result else {
         panic!("expected a timeout, got {result:?}");
     };
     assert_eq!(report.unaskable_ignored, 0);
@@ -1158,6 +1158,86 @@ fn invalid_configurations_are_refused() {
     assert!(Inspector::new(InspectorConfig::default()).is_ok());
 }
 
+/// What an application writes against the inspector's types: constructors for what it builds,
+/// patterns that end in `..` for what it reads, and `is_retryable` instead of a list of variants.
+#[tokio::test]
+async fn the_public_types_are_built_by_constructors_and_read_with_open_patterns() {
+    let question = Question::new(name(CHALLENGE), RecordType::TXT);
+    assert_eq!(question.name, name(CHALLENGE));
+    assert_eq!(question.rtype, RecordType::TXT);
+    let expectation = Expectation::new(question.clone(), Condition::Present(vec![txt("v")]));
+    assert_eq!(expectation.question, question);
+    assert_eq!(expectation.condition, Condition::Present(vec![txt("v")]));
+
+    // An answer built for a test double is in the form the inspector reports.
+    let ttl = zonewright::Ttl::from_secs(60).unwrap();
+    let built = Answer::records(ttl, vec![txt("b"), txt("a"), txt("b")]);
+    let Answer::Records {
+        ttl: seen, records, ..
+    } = &built
+    else {
+        panic!("expected records");
+    };
+    assert_eq!(*seen, ttl);
+    assert_eq!(records, &vec![txt("a"), txt("b")]);
+
+    let mock = authoritative().await;
+    mock.add(CHALLENGE, TYPE_TXT, 60, Data::txt(&[b"a"]));
+    mock.add(CHALLENGE, TYPE_TXT, 60, Data::txt(&[b"b"]));
+    let inspector = static_inspector(&[mock.addr()]);
+    assert_eq!(inspector.query_server(mock.addr(), &question).await, built);
+
+    // Each variant read the way an application reads it, and the retry rule of each.
+    let mut config = InspectorConfig::default();
+    config.max_servers = 0;
+    let err = Inspector::new(config).unwrap_err();
+    assert!(
+        matches!(&err, InspectorError::Config { detail, .. } if detail.contains("max_servers"))
+    );
+    assert!(!err.is_retryable());
+
+    let err = inspector.observe(&name(ZONE), &[]).await.unwrap_err();
+    assert!(matches!(&err, InspectorError::InvalidInput { detail, .. } if !detail.is_empty()));
+    assert!(!err.is_retryable());
+
+    let mut options = WaitOptions::new(Duration::ZERO);
+    options.interval = Duration::from_secs(1);
+    let err = inspector
+        .wait(&name(ZONE), &[expectation], &options)
+        .await
+        .unwrap_err();
+    let InspectorError::Timeout { report, .. } = &err else {
+        panic!("expected a timeout, got {err:?}");
+    };
+    assert_eq!(report.rounds, 1);
+    assert!(err.is_retryable(), "the server was asked and is behind");
+
+    let resolver = DnsMock::start(Role::Recursive).await;
+    let discovering = resolver_inspector(&[resolver.addr()]);
+    let err = discovering.name_servers(&name(ZONE)).await.unwrap_err();
+    assert!(matches!(
+        &err,
+        InspectorError::NoNameServers { zone, detail, .. }
+            if *zone == name(ZONE) && !detail.is_empty()
+    ));
+    assert!(err.is_retryable());
+
+    for index in 1..=17u8 {
+        resolver.add(
+            ZONE,
+            TYPE_NS,
+            300,
+            Data::name(&format!("ns{index}.example.net")),
+        );
+    }
+    let err = discovering.name_servers(&name(ZONE)).await.unwrap_err();
+    assert!(matches!(
+        &err,
+        InspectorError::TooManyNameServers { zone, count: 17, .. } if *zone == name(ZONE)
+    ));
+    assert!(!err.is_retryable());
+}
+
 // ---------------------------------------------------------------------------------------------
 // Waiting
 
@@ -1256,7 +1336,7 @@ async fn check(case: Case) {
         (Scenario::OneLame, Answer::NotAuthoritative),
     ] {
         let (result, _) = run(&case, scenario).await;
-        let Err(InspectorError::Timeout { report }) = result else {
+        let Err(InspectorError::Timeout { report, .. }) = result else {
             panic!("{scenario:?}: expected a timeout, got {result:?}");
         };
         assert!(report.servers[0].satisfied && report.servers[1].satisfied);
@@ -1331,7 +1411,7 @@ async fn the_total_wait_is_bounded_by_timeout_plus_one_query() {
         .await
         .unwrap_err();
     let elapsed = started.elapsed();
-    let InspectorError::Timeout { report } = err else {
+    let InspectorError::Timeout { report, .. } = err else {
         panic!("expected a timeout");
     };
     assert!(elapsed >= Duration::from_millis(1400), "{elapsed:?}");
@@ -1950,7 +2030,7 @@ async fn by_default_a_static_server_without_aa_satisfies_nothing() {
         .wait(&name(ZONE), &unflagged_expectations(), &quick())
         .await
         .unwrap_err();
-    let InspectorError::Timeout { report } = err else {
+    let InspectorError::Timeout { report, .. } = err else {
         panic!("expected a timeout");
     };
     assert_eq!(report.servers[0].answers, vec![Answer::NotAuthoritative; 3]);
@@ -1981,7 +2061,7 @@ async fn with_the_option_a_static_server_without_aa_is_read_by_its_content() {
         .wait(&name(ZONE), &referral, &quick())
         .await
         .unwrap_err();
-    let InspectorError::Timeout { report } = err else {
+    let InspectorError::Timeout { report, .. } = err else {
         panic!("expected a timeout");
     };
     assert_eq!(report.servers[0].answers, vec![Answer::NotAuthoritative]);
@@ -2032,7 +2112,7 @@ fn question_limits_are_settings_with_ceilings() {
             "{questions} {per_round} {result:?}"
         );
     }
-    let Err(InspectorError::Config { detail }) = with(257, 8192) else {
+    let Err(InspectorError::Config { detail, .. }) = with(257, 8192) else {
         panic!("expected a configuration error");
     };
     assert!(detail.contains("256"), "{detail}");
@@ -2070,7 +2150,7 @@ async fn a_hundred_names_of_one_zone_in_one_call() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, InspectorError::InvalidInput { detail } if detail.contains("100")),
+        matches!(&err, InspectorError::InvalidInput { detail, .. } if detail.contains("100")),
         "{err:?}"
     );
     let questions: Vec<Question> = expectations.iter().map(|e| e.question.clone()).collect();
@@ -2119,7 +2199,7 @@ async fn the_round_limit_is_enforced_before_anything_is_sent() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, InspectorError::InvalidInput { detail }
+        matches!(&err, InspectorError::InvalidInput { detail, .. }
             if detail.contains("152") && detail.contains("150")),
         "{err:?}"
     );

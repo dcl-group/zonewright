@@ -1303,6 +1303,53 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn is_retryable_follows_the_rule_of_each_variant() {
+        assert!(!InspectorError::config("c").is_retryable());
+        assert!(!InspectorError::invalid("i").is_retryable());
+        assert!(InspectorError::no_servers(&zone(), "n").is_retryable());
+        let too_many = InspectorError::TooManyNameServers {
+            zone: zone(),
+            count: 33,
+        };
+        assert!(!too_many.is_retryable());
+
+        let timeout = |e: Engine<Fake>, options: WaitOptions| async move {
+            let err = e.wait(&zone(), &present_v(), &options).await.unwrap_err();
+            assert!(matches!(err, InspectorError::Timeout { .. }), "{err:?}");
+            err
+        };
+        let mut waiting = WaitOptions::new(Duration::from_secs(5));
+        waiting.jitter_percent = 0;
+
+        // Every server was asked and one does not have the value yet: a later wait can succeed.
+        let e = engine(&[addr(1), addr(2)]);
+        e.transport
+            .reply(addr(1), name(), RecordType::TXT, txt_reply(&["v"]));
+        e.transport
+            .reply(addr(2), name(), RecordType::TXT, nodata());
+        assert!(timeout(e, waiting.clone()).await.is_retryable());
+
+        // A server that is waited for cannot be asked: no wait succeeds while that holds.
+        let err = timeout(engine_with_unasked_servers(), waiting.clone()).await;
+        assert!(!err.is_retryable());
+
+        // The same servers with the unaskable ones left out, and the asked one behind.
+        let e = engine_with(&[Some("192.0.2.53"), None]);
+        e.transport
+            .reply(addr(53), name(), RecordType::TXT, nodata());
+        let err = timeout(e, ignoring(Duration::from_secs(5))).await;
+        assert!(
+            matches!(&err, InspectorError::Timeout { report } if report.unaskable_ignored == 1)
+        );
+        assert!(err.is_retryable());
+
+        // Left out, but nothing else could be asked.
+        let e = engine_with(&[Some("127.0.0.1"), None]);
+        let err = timeout(e, ignoring(Duration::from_secs(5))).await;
+        assert!(!err.is_retryable());
+    }
+
     #[test]
     fn not_asked_satisfies_no_condition() {
         use crate::inspector::NotAsked;

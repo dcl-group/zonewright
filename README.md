@@ -200,7 +200,7 @@ match inspector
     .await
 {
     Ok(report) => println!("every name server agrees after {:?}", report.elapsed),
-    Err(InspectorError::Timeout { report }) => {
+    Err(InspectorError::Timeout { report, .. }) => {
         for server in &report.servers {
             match server.server.not_asked {
                 Some(reason) => println!("{:?}: not asked: {reason}", server.server.name),
@@ -218,6 +218,12 @@ A name server that cannot be asked (no address in the configured address familie
 policy refuses) is reported with its reason and, by default, keeps the wait from succeeding. Set
 `WaitOptions::ignore_unaskable_name_servers` to wait only for the name servers that can be asked;
 `Report::unaskable_ignored` then says how many were left out.
+
+The inspector's types can gain fields: `Question` and `Expectation` are built with `new`, and a
+pattern that names a variant of `InspectorError`, or `Answer::Records`, ends in `..`.
+`InspectorError::is_retryable()` says whether repeating the call can succeed without a change of the
+configuration, the request or the zone's delegation; for a `Timeout` it is false when the report
+holds a name server that was waited for and cannot be asked.
 
 `InspectorConfig` bounds what one call may ask: `max_questions` (default 32, at most 256) per call
 and `max_questions_per_round` (default 1024) for the servers × questions of one round. Answers must
