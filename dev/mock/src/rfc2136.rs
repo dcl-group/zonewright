@@ -354,7 +354,7 @@ pub struct Call {
 /// single answer ([`Fault::unsigned`], [`Fault::corrupt_mac`], [`Fault::wrong_id`],
 /// [`Fault::wrong_question`], [`Fault::omit_question`], [`Fault::clear_qr`],
 /// [`Fault::set_tc`], [`Fault::clear_aa`], [`Fault::other_key`], [`Fault::tsig_error`],
-/// [`Fault::truncate`], [`Fault::short_length`]) do not apply to the messages of a transfer;
+/// [`Fault::empty_mac`], [`Fault::truncate`], [`Fault::short_length`]) do not apply to the messages of a transfer;
 /// with [`Fault::rcode`] the one answer is built as for any other request, and they apply to it.
 #[derive(Clone, Debug, Default)]
 pub struct Fault {
@@ -366,6 +366,7 @@ pub struct Fault {
     close: bool,
     rcode: Option<u8>,
     unsigned: bool,
+    empty_mac: bool,
     corrupt_mac: bool,
     wrong_id: bool,
     wrong_question: bool,
@@ -461,6 +462,15 @@ impl Fault {
     /// Sends the answer without a TSIG record.
     pub fn unsigned(mut self) -> Fault {
         self.unsigned = true;
+        self
+    }
+
+    /// Sends the answer's TSIG record with an empty MAC, as a server answers a request whose
+    /// key it does not know or whose MAC does not verify (RFC 8945 section 5.3.2). Combined with
+    /// [`Fault::rcode`] and [`Fault::tsig_error`], it produces the unsigned BADKEY or BADSIG
+    /// answer for a request the mock would have accepted.
+    pub fn empty_mac(mut self) -> Fault {
+        self.empty_mac = true;
         self
     }
 
@@ -1775,7 +1785,7 @@ async fn handle_on(b: &[u8], control: &Control, transport: Transport) -> Reply {
             tsig.key_name.clone()
         },
         algorithm: &tsig.algorithm,
-        secret: Some(&key.secret),
+        secret: (!fault.empty_mac).then_some(key.secret.as_slice()),
         request_mac: &tsig.mac,
         time: now(skew + fault.time_offset),
         fudge: FUDGE,

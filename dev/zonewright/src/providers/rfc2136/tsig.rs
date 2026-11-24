@@ -264,11 +264,13 @@ pub(super) fn sign(msg: &mut Vec<u8>, key: &Key, now: u64) -> Result<Vec<u8>, Er
 pub(super) enum Verdict {
     /// The MAC verifies and the time is within the fudge; no TSIG error.
     Ok,
-    /// The server reports a TSIG error: BADKEY or BADSIG with an empty MAC (RFC 8945 sections
-    /// 5.2.1, 5.2.2 and 5.3.2: these answers are unsigned and cannot be verified), or any TSIG
-    /// error in an answer whose MAC verifies against the request MAC (BADTIME, section 5.2.3).
-    /// The time check is not applied to it.
+    /// The server reports a TSIG error in an answer whose MAC verifies against the request MAC
+    /// (BADTIME, RFC 8945 section 5.2.3). The time check is not applied to it.
     ServerError(u16),
+    /// The answer reports BADKEY or BADSIG with an empty MAC (RFC 8945 sections 5.2.1, 5.2.2
+    /// and 5.3.2: these answers are unsigned). It is honored as the server's error although it
+    /// cannot be verified: nothing shows that the server sent it.
+    UnverifiedError(u16),
     /// The response has no TSIG record.
     Unsigned,
     /// The TSIG record is malformed, of another key or algorithm, truncated, does not verify,
@@ -379,7 +381,7 @@ fn check(buf: &[u8], response: &Response, key: &Key, now: u64, chain: Chain<'_>)
     // server checks the key and the MAC of the request, so only the first message of an answer
     // can be such an error.
     if first && (error == BADKEY || error == BADSIG) && mac.is_empty() {
-        return fail(Verdict::ServerError(error));
+        return fail(Verdict::UnverifiedError(error));
     }
     // Every other answer, including one with another TSIG error (BADTIME must be signed, section
     // 5.2.3), must carry a full MAC that verifies (section 5.4).
@@ -785,11 +787,11 @@ mod tests {
         // Unsigned BADKEY and BADSIG.
         assert_eq!(
             check(BADKEY, now, &[], Mac::Empty, &request_mac),
-            Verdict::ServerError(BADKEY)
+            Verdict::UnverifiedError(BADKEY)
         );
         assert_eq!(
             check(BADSIG, now, &[], Mac::Empty, &request_mac),
-            Verdict::ServerError(BADSIG)
+            Verdict::UnverifiedError(BADSIG)
         );
         // BADTIME signed over the request MAC with the client's time, and with a Time Signed
         // outside the fudge.
@@ -1162,7 +1164,7 @@ mod tests {
         let mut stream = Stream::new(&k, request_mac.to_vec());
         assert_eq!(
             take(&mut stream, &badsig, now),
-            Err(Verdict::ServerError(BADSIG))
+            Err(Verdict::UnverifiedError(BADSIG))
         );
         // A later message with an empty MAC is not a server error.
         let mut stream = Stream::new(&k, request_mac.to_vec());

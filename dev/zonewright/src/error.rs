@@ -306,7 +306,11 @@ impl Error {
     /// A refusal is recognized by the status of the answer (the 4xx class), or by the RCODE of
     /// a DNS update. Beget, reg.ru and nic.ru answer a refused write with status 200 and state
     /// the error in the body; a refusal of a write at these three therefore answers `true`,
-    /// unknown, like every other error their body states.
+    /// unknown, like every other error their body states. An RFC 2136 update answered with the
+    /// TSIG error BADKEY or BADSIG and an empty MAC answers `true` as well: RFC 8945 requires
+    /// that answer to be unsigned, so nothing verifies that the server sent it, and an applied
+    /// update can be made to look refused by whoever can write into the connection. A TSIG
+    /// error in an answer whose MAC verifies is a refusal.
     ///
     /// Whatever the answer, repeating the call is safe: it reads the state first and converges
     /// on the same result. The flag is for an application that has to know whether a failed

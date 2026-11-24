@@ -15,7 +15,9 @@
 //!   turn a removal into "not present". The one exception is a NOTAUTH answer with TSIG error
 //!   BADKEY or BADSIG and an empty MAC, which RFC 8945 (sections 5.2.1, 5.2.2, 5.3.2) requires to
 //!   be unsigned: it is `Error::Auth` unverified, so someone who can inject into the connection
-//!   can make an applied update look refused. Other TSIG errors (BADTIME, BADTRUNC) are
+//!   can make an applied update look refused. The error of an update answered this way
+//!   therefore says that the update may have been applied (`Error::maybe_applied`); a TSIG
+//!   error whose MAC verifies is the server's refusal. Other TSIG errors (BADTIME, BADTRUNC) are
 //!   `Error::Auth` only when their MAC verifies. The client does not wait for a further answer
 //!   after one that fails verification (section 5.4): the connection carries one exchange and is
 //!   closed (section 5.3.1).
@@ -156,9 +158,9 @@ impl Transport {
         let mut attempt = 1;
         loop {
             let started = Instant::now();
-            let mut connected = false;
-            let result = self.exchange_once(request, &mut connected).await;
-            if changes && connected && may_have_been_applied(&result) {
+            let mut sent = Sent::default();
+            let result = self.exchange_once(request, &mut sent).await;
+            if changes && sent.connected && (sent.unverified || may_have_been_applied(&result)) {
                 crate::applied::note();
             }
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -185,23 +187,19 @@ impl Transport {
         }
     }
 
-    /// One exchange. `connected` becomes true once the connection stands: before that nothing
-    /// of the request can have reached the server.
-    async fn exchange_once(
-        &self,
-        request: &Request,
-        connected: &mut bool,
-    ) -> Result<Answer, Error> {
+    /// One exchange. `sent` says what the result alone does not (see [`Sent`]).
+    async fn exchange_once(&self, request: &Request, sent: &mut Sent) -> Result<Answer, Error> {
         let id = fastrand::u16(..);
         let mut message = request.with_id(id);
         let request_mac = tsig::sign(&mut message, &self.key, unix_now()?)?;
-        let buf = self.round_trip(&message, connected).await?;
+        let buf = self.round_trip(&message, &mut sent.connected).await?;
         let response = wire::parse(&buf)
             .map_err(|_| protocol("the answer is not a well-formed DNS message"))?;
         if response.id != id || !response.is_response() || response.opcode() != request.opcode {
             return Err(protocol("the answer does not match the request"));
         }
         let verdict = tsig::verify(&buf, &response, &request_mac, &self.key, unix_now()?);
+        sent.unverified = matches!(verdict, Verdict::UnverifiedError(_));
         if let Some(error) = verdict_error(verdict, response.rcode()) {
             return Err(error);
         }
@@ -356,11 +354,23 @@ where
     Err(failure)
 }
 
+/// What one exchange did, beside its result.
+#[derive(Default)]
+struct Sent {
+    /// The connection stood: before that nothing of the request can have reached the server.
+    connected: bool,
+    /// The answer reports BADKEY or BADSIG with an empty MAC ([`Verdict::UnverifiedError`]). It
+    /// is honored as `Error::Auth`, but it is no proof that the server refused the request:
+    /// whoever can write into the connection can send it in front of the server's answer.
+    unverified: bool,
+}
+
 /// True when the server may have carried out the update of an exchange that got as far as a
 /// connection: the answer accepts it (NOERROR), or nothing says that it was refused (SERVFAIL,
 /// no answer, an answer that cannot be read or verified). A verified answer with any other
 /// RCODE is the server's refusal, as the client's own mapping of the RCODEs of RFC 2136 section
-/// 2.2 has it, and so is a TSIG error the server reports (`Error::Auth`).
+/// 2.2 has it, and so is a TSIG error in an answer whose MAC verifies (`Error::Auth`). The
+/// caller sets apart the one `Error::Auth` that is not verified ([`Sent::unverified`]).
 fn may_have_been_applied(result: &Result<Answer, Error>) -> bool {
     match result {
         Ok(answer) => matches!(answer.rcode(), rcode::NOERROR | rcode::SERVFAIL),
@@ -391,11 +401,13 @@ pub(super) fn verdict_error(verdict: Verdict, code: u8) -> Option<Error> {
         )),
         Verdict::Invalid(why) => Some(protocol(why)),
         // RFC 8945 section 5.2: every TSIG error is answered with RCODE NOTAUTH.
-        Verdict::ServerError(error) if code == rcode::NOTAUTH => Some(Error::Auth {
-            detail: Detail::constant(tsig::error_text(error)),
-            maybe_applied: false,
-        }),
-        Verdict::ServerError(_) => Some(protocol(
+        Verdict::ServerError(error) | Verdict::UnverifiedError(error) if code == rcode::NOTAUTH => {
+            Some(Error::Auth {
+                detail: Detail::constant(tsig::error_text(error)),
+                maybe_applied: false,
+            })
+        }
+        Verdict::ServerError(_) | Verdict::UnverifiedError(_) => Some(protocol(
             "the answer reports a TSIG error with an RCODE other than NOTAUTH",
         )),
     }

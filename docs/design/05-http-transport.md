@@ -362,8 +362,13 @@ a whole rrset, which can hold values another writer added after the read: it is 
   - What the RFC 2136 transport reports: an update that changes the zone, when the connection was
     established and the server did not refuse it. NOERROR, SERVFAIL, no answer, and an answer that
     cannot be read or verified leave it open; a verified answer with any other RCODE, and a TSIG
-    error the server reports, are refusals. The update of `check`, which holds a prerequisite and no
-    change, is not reported.
+    error in an answer whose MAC verifies, are refusals. A NOTAUTH answer with BADKEY or BADSIG and
+    an empty MAC is `Error::Auth` although it cannot be verified (section 11.3), so it leaves the
+    outcome open too: whoever can write into the connection can send it in front of the answer of a
+    server that applied the update, and the flag must not rest on a message nothing authenticates.
+    The cost is that a server which answers an update, and not the query before it, with one of the
+    two is reported as unknown where it refused. The update of `check`, which holds a prerequisite
+    and no change, is not reported.
   - An error keeps a flag its origin set by itself: the poller, whose every failure follows an
     accepted write (section 3.7), the clients' "accepted but unreadable" errors, nic.ru's failed
     commit or rollback, OVHcloud's failed refresh, which sets it on an error of any kind because the

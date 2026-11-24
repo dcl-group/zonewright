@@ -1413,8 +1413,9 @@ async fn rfc2136_connection_failures_are_retried_and_bounded() {
 
 /// What a failed call says about its write (`Error::maybe_applied`): nothing may have been
 /// applied when the query fails, when no connection can be made or when the server refuses the
-/// update; the outcome is unknown when the update gets no answer, a cut answer, SERVFAIL or an
-/// answer that does not verify.
+/// update, with an RCODE or with a TSIG error whose MAC verifies; the outcome is unknown when
+/// the update gets no answer, a cut answer, SERVFAIL, an answer that does not verify, or the
+/// unsigned BADKEY or BADSIG answer, which cannot be verified.
 #[tokio::test]
 async fn rfc2136_failed_call_says_whether_the_update_may_have_been_applied() {
     let (mock, client) = setup().await;
@@ -1442,6 +1443,36 @@ async fn rfc2136_failed_call_says_whether_the_update_may_have_been_applied() {
     control.push(Fault::on(Op::Update).rcode(REFUSED));
     let e = add(&client, "AAA").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Forbidden, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+
+    // So is a TSIG error the server reports in an answer whose MAC verifies.
+    control.push(Fault::on(Op::Update).rcode(NOTAUTH).tsig_error(BADSIG));
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Auth, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+
+    // BADKEY or BADSIG with an empty MAC is the same error, but nothing verifies that the
+    // server sent it: the update may have been applied.
+    for error in [BADKEY, BADSIG] {
+        control.push(
+            Fault::on(Op::Update)
+                .rcode(NOTAUTH)
+                .tsig_error(error)
+                .empty_mac(),
+        );
+        let e = add(&client, "AAA").await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Auth, "{e:?}");
+        assert!(e.maybe_applied(), "{error}: {e:?}");
+    }
+    // The same answer to the query, before any update, has no flag.
+    control.push(
+        Fault::on(Op::Query)
+            .rcode(NOTAUTH)
+            .tsig_error(BADSIG)
+            .empty_mac(),
+    );
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Auth, "{e:?}");
     assert!(!e.maybe_applied(), "{e:?}");
 
     // The update gets no answer, a cut answer or SERVFAIL with every attempt.

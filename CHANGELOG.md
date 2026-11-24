@@ -93,7 +93,9 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   (`Capabilities::atomic_rrset_write` is false), and for a delete the client repeats whose first
   attempt got no answer and whose repeat is answered 429, 401 or 403. Beget, reg.ru and nic.ru
   answer a refused write with status 200 and state the error in the body; at these three a refusal
-  of a write says `true` as well. `Error::with_maybe_applied` sets the flag for an implementation of
+  of a write says `true` as well. So does an RFC 2136 update answered with the TSIG error BADKEY or
+  BADSIG and an empty MAC: RFC 8945 requires that answer to be unsigned, so the client cannot verify
+  that the server sent it. `Error::with_maybe_applied` sets the flag for an implementation of
   `Provider` outside the crate; of the constructors, `Error::transient` and `Error::protocol` build
   the error with the flag set and the others with it unset.
 - `rfc2136`: the setting `max_transfer_mib` (`Rfc2136Config::max_transfer_mib`, 1 to 1024,
@@ -127,6 +129,9 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   that use it. Before, the crate had no features and every dependent compiled all of it. An
   application that already names the crate with `default-features = false` has to add the features
   of the mocks it uses.
+- `zonewright-mock`: `rfc2136::Fault::empty_mac` sends the TSIG record of an answer with an empty
+  MAC. With `rcode(NOTAUTH)` and `tsig_error(BADKEY)` or `tsig_error(BADSIG)` it is the unsigned
+  error answer of RFC 8945 section 5.3.2 for a request the mock would have accepted.
 
 ### Changed
 
