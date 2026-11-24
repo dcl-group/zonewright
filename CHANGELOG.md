@@ -6,6 +6,18 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
+Incompatible with 0.2. One change can break a build: the inspector's `Question` and `Expectation`,
+the variants of `InspectorError` and the variant `Answer::Records` are `#[non_exhaustive]`. The
+others change what an application observes: the addresses `Inspector::new` refuses, the text and the
+wire data `RecordData` refuses, the errors of `TargetName::from_wire`, the equality of `Caa`, the
+error kind for several zones of one name, how the RFC 2136 client divides `connect_timeout` among
+the addresses of its server, and the target of the acme-dns `WARN` event. Each is described under
+"Changed" with what to change in the application. A subscriber of the operation event meets a new
+`outcome`, `canceled` ("Added"). For `zonewright-mock`: a dependency written with
+`default-features = false` has to name the features it needs ("Added"), a dropped DNS, RFC 2136 or
+proxy mock closes its open connections ("Changed"), and a panic in a mock is answered `500` instead
+of closing the connection ("Fixed").
+
 ### Added
 
 - The operation event (`DEBUG`, target `zonewright::operation`) is also emitted for a call whose
@@ -28,7 +40,6 @@ All notable changes to this crate are recorded in this file. The format follows
   (`Capabilities::atomic_rrset_write` is false), which is returned as it is although the earlier
   requests were applied. `Error::with_maybe_applied` sets the flag for an implementation of
   `Provider` outside the crate.
-
 - `rfc2136`: the setting `max_transfer_mib` (`Rfc2136Config::max_transfer_mib`, 1 to 1024,
   default 64) is the most a zone transfer, which is how `list_rrsets` reads a zone, may take on the
   wire, in MiB: every octet read from the connection in one attempt counts, the length prefix of
@@ -111,7 +122,6 @@ All notable changes to this crate are recorded in this file. The format follows
   an error, and an answer that cannot be read or holds two targets ends the lookup when it is
   counted. What an application can observe: every resolver receives one question per lookup, where
   the resolvers behind the two that agreed received none; and the error texts are as before.
-
 - `Error::Transient` and `Error::Protocol` have a new field, `maybe_applied: bool`. Both variants
   are `#[non_exhaustive]`, so a pattern that names them already ends in `..` and keeps compiling.
   The constructors `Error::transient` and `Error::protocol` build the error with the field set to
@@ -158,6 +168,11 @@ All notable changes to this crate are recorded in this file. The format follows
   EdgeCenter and Azure DNS, whose APIs return the tag as a field of its own, read a CAA record whose
   tag has upper-case letters as canonical data with the tag in lower case, as Cloudflare and
   DigitalOcean already did; before, such a record was non-canonical data.
+- `SkippedRrset::type_name` (and `SkippedRrset::new`): every character outside printable ASCII (0x21
+  to 0x7E) is replaced with U+FFFD before the name is cut to 32 characters. Before, control
+  characters were removed and everything else was kept, so a type name in a provider's answer could
+  carry bidirectional formatting, zero-width and whitespace characters into an application's log or
+  user interface.
 - Several zones of one name: every client that finds a zone by its name answers `Error::Config` when
   the credentials see more than one zone of that name and the client's rule does not decide between
   them, and no client picks one. The text names the situation and, where there is one, the setting
@@ -191,27 +206,24 @@ All notable changes to this crate are recorded in this file. The format follows
   stated expiry look past or close. The `WARN` event for an implausibly short lifetime is unchanged.
   A token that the provider refuses is discarded at once, as before, so a token that really expired
   within those 30 seconds costs one refused request.
-- Listings read page by page: one listing reads at most 64 MiB of answers over all its pages; a
-  larger one fails with `Error::Protocol` ("the listing is larger than 64 MiB, the limit of the
-  client") instead of being returned in part. Before, only the number of pages was bounded, at 1000
-  answers of up to 4 MiB each, so a provider that kept naming a next page could make a client read
-  and hold about 4 GiB. No listing of a real zone is near the limit.
-- `rfc2136`: when the name in `server` resolves to several addresses, each connection attempt gets a
-  share of `ContextOptions::connect_timeout`: the time left divided by the addresses not yet tried,
-  so the last one gets all that remains. Before, the attempts had one bound together, and a first
-  address that silently dropped the attempt (an IPv6 address without a route, for example) used up
-  the whole timeout, so a reachable second address was never tried and every operation failed with
-  `Error::Transient`. The first of `n` addresses now has `1/n` of the timeout where it had all of
-  it: a server that needs longer than that to accept a connection needs a longer `connect_timeout`,
-  or its IP address in `server`. A `server` given as an IP address is not affected.
-- OVHcloud: the requests for the records of one read are made four at a time instead of one after
-  another. The API lists identifiers only, so a read of N records is N + 1 requests; `list_rrsets`
-  of a zone with a few hundred records, and every read at the apex, now take about a quarter of the
-  round trips in a row, and hold the name lock that much shorter. Each request keeps its timeout and
-  repeats, the first one that fails ends the read as before, and the limit of 1000 records per read
-  is unchanged. An application that counted on at most one request to the API at a time per
-  operation now sees up to four; the sources the client is built from state no rate limit of the
-  API.
+- Clients that exchange their credentials for a token (Selectel v2, VK Cloud, Yandex Cloud,
+  Cloud.ru, nic.ru, Google Cloud DNS, Azure DNS): `check` no longer discards the token the client
+  has cached when its own exchange fails for a reason other than a refusal of the credentials, or
+  when the check is canceled. `check` returns the same error as before, and operations on the same
+  client keep using the cached token until it is due for renewal; before, they had to obtain a new
+  one, and failed while the identity service could not be reached. A refusal of the credentials
+  (`Error::Auth` or `Error::Forbidden`) discards the cached token as before.
+- Listings read page by page: a listing that does not end is cut short in two more ways, by
+  `Error::Protocol` in both. A next cursor (page number, offset or token) that repeats any earlier
+  cursor of the same listing is refused as soon as it is seen. Before, only a cursor equal to the
+  current one was refused, and a provider answering with a circle of two or more cursors was
+  followed for 1000 pages, with every repeated entry held in memory, before the listing failed with
+  the page limit. And one listing reads at most 64 MiB of answers over all its pages ("the listing
+  is larger than 64 MiB, the limit of the client"). Before, only the number of pages was bounded, at
+  1000 answers of up to 4 MiB each, so a provider that kept naming a new next page could make a
+  client read and hold about 4 GiB. Both hold for every listing of every client, Route 53's three
+  included (its hosted zones, the zones of one name, the rrsets of a zone). No listing of a real
+  zone is near either limit.
 - HTTP clients: `Retry-After` on a `503` answer is honored. A request the transport repeats by
   itself (a read, a delete by identifier, a conditional write) waits for the stated time before the
   next attempt when that is longer than the back-off and at most 30 seconds; before, the header was
@@ -234,7 +246,27 @@ All notable changes to this crate are recorded in this file. The format follows
   refused in any other way, a rate-limit answer that asks for more than 30 seconds, and the failure
   of the last poll are `Error::Transient` as before. One wait can now be up to 30 seconds where the
   interval is shorter.
-
+- `rfc2136`: when the name in `server` resolves to several addresses, each connection attempt gets a
+  share of `ContextOptions::connect_timeout`: the time left divided by the addresses not yet tried,
+  so the last one gets all that remains. Before, the attempts had one bound together, and a first
+  address that silently dropped the attempt (an IPv6 address without a route, for example) used up
+  the whole timeout, so a reachable second address was never tried and every operation failed with
+  `Error::Transient`. The first of `n` addresses now has `1/n` of the timeout where it had all of
+  it: a server that needs longer than that to accept a connection needs a longer `connect_timeout`,
+  or its IP address in `server`. A `server` given as an IP address is not affected.
+- OVHcloud: the requests for the records of one read are made four at a time instead of one after
+  another. The API lists identifiers only, so a read of N records is N + 1 requests; `list_rrsets`
+  of a zone with a few hundred records, and every read at the apex, now take about a quarter of the
+  round trips in a row, and hold the name lock that much shorter. Each request keeps its timeout and
+  repeats, the first one that fails ends the read as before, and the limit of 1000 records per read
+  is unchanged. An application that counted on at most one request to the API at a time per
+  operation now sees up to four; the sources the client is built from state no rate limit of the
+  API.
+- acme-dns: the `WARN` event of a send that displaces the oldest value this process sent for the
+  name has the target `zonewright::acme_dns`. Before, it had no explicit target, so its target was
+  the path of a private module (`zonewright::providers::acme_dns::client`); a subscriber that
+  filters on that path has to name the new target. The crate documentation now lists the targets of
+  the `WARN` events.
 - `zonewright-mock`: dropping `dns::DnsMock`, `rfc2136::Rfc2136Mock`, `proxy::ProxyServer` or
   `socks::SocksServer` closes the connections the server has open and ends what it was doing for
   them. Before, only the listening sockets were closed: an accepted TCP connection was served until
@@ -245,23 +277,6 @@ All notable changes to this crate are recorded in this file. The format follows
   sent, and a delayed update is not applied. A test that drops one of these servers while a client
   still uses a connection through it keeps the handle for as long as the connection is needed. The
   HTTP mocks are unchanged: a `MockServer` closes a connection once its current request is done.
-- Clients that exchange their credentials for a token (Selectel v2, VK Cloud, Yandex Cloud,
-  Cloud.ru, nic.ru, Google Cloud DNS, Azure DNS): `check` no longer discards the token the client
-  has cached when its own exchange fails for a reason other than a refusal of the credentials, or
-  when the check is canceled. `check` returns the same error as before, and operations on the same
-  client keep using the cached token until it is due for renewal; before, they had to obtain a new
-  one, and failed while the identity service could not be reached. A refusal of the credentials
-  (`Error::Auth` or `Error::Forbidden`) discards the cached token as before.
-- `SkippedRrset::type_name` (and `SkippedRrset::new`): every character outside printable ASCII (0x21
-  to 0x7E) is replaced with U+FFFD before the name is cut to 32 characters. Before, control
-  characters were removed and everything else was kept, so a type name in a provider's answer could
-  carry bidirectional formatting, zero-width and whitespace characters into an application's log or
-  user interface.
-- acme-dns: the `WARN` event of a send that displaces the oldest value this process sent for the
-  name has the target `zonewright::acme_dns`. Before, it had no explicit target, so its target was
-  the path of a private module (`zonewright::providers::acme_dns::client`); a subscriber that
-  filters on that path has to name the new target. The crate documentation now lists the targets of
-  the `WARN` events.
 - Documentation: the rustdoc now states what an application had to take from the design document.
   `Provider::set_rrset` and `delete_rrset`: where `Capabilities::atomic_rrset_write` is false a
   write is several requests, an error or a dropped future can leave a mixture of old and new values,
@@ -298,13 +313,11 @@ All notable changes to this crate are recorded in this file. The format follows
 - Error details: a credential that a provider's answer quoted in an encoding the scrubber detects
   only by decoding (lowercase percent-hex, character references, additional JSON escapes) was not
   detected, and appeared in the `Detail` of the error, when the text in front of it held enough
-  control, line-separator or bidirectional formatting characters of two or three bytes. Each of them
-  becomes a one-byte space, so a `Detail` is made from up to 1536 bytes of text, and the check
-  decoded a prefix measured from 512. The check now decodes everything a `Detail` is made from, and
-  behind it 1728 bytes (12 before) per byte of the longest secret for an encoding that begins before
-  the cut and ends after it, within the same limit of 64 KiB. More messages are replaced by the
-  "withheld" text as a result: a credential in such an encoding anywhere in the decoded part
-  withholds the message.
+  control, line-separator or bidirectional formatting characters of two or three bytes: the check
+  did not reach as far into the answer as the text a `Detail` is made from. It now covers all of
+  that text, and the text behind it in which an encoding that begins there ends. More messages are
+  replaced by the "withheld" text as a result: a credential in such an encoding anywhere in the part
+  that is checked withholds the message.
 - Error details: a credential that contains a space appeared in the `Detail` of an error when a
   provider's answer quoted it with a control, line-separator or bidirectional formatting character
   in the place of that space (a line break in a wrapped message, for example). No spelling of the
@@ -315,22 +328,16 @@ All notable changes to this crate are recorded in this file. The format follows
   `Detail` shows and ended behind the first 64 KiB of the answer was not detected, and the beginning
   of the encoding stood at the end of the `Detail`. That takes an answer longer than 64 KiB and an
   encoding the scrubber detects only by decoding: a credential of 21 KiB in lowercase percent-hex,
-  or a shorter one, down to 38 bytes, in escapes nested two or three deep. Where the text goes on
-  behind the decoded part, the end of that part and of each of its decoded layers is now searched
-  for the first bytes of a credential, 35 or more of them, and the message is replaced by the
-  "withheld" text on a find. The limit that the documentation stated for this case is gone. A
-  message is withheld by this rule without quoting a credential only when the first 64 KiB of an
-  answer end in 35 or more bytes with which a registered credential begins.
-- Listings read page by page: a next cursor (page number, offset or token) that repeats any earlier
-  cursor of the same listing is `Error::Protocol` as soon as it is seen. Before, only a cursor equal
-  to the current one was refused, and a provider answering with a circle of two or more cursors was
-  followed for 1000 pages, with every repeated entry held in memory, before the listing failed with
-  the page limit. This holds for every listing of every client, Route 53's three included (its
-  hosted zones, the zones of one name, the rrsets of a zone).
-- `rfc2136`: a record held during a zone transfer no longer keeps up to 255 unused octets next to
-  its data when its type has a domain name inside (NS, CNAME, SOA, MX, SRV and the like). The bound
-  of 256 MiB on the records one attempt holds counts the data, so a transfer of very many such
-  records could take several times that much memory before it reached the bound.
+  or a shorter one, down to 38 bytes, in escapes nested two or three deep. Such an answer is now
+  recognized by the beginning of the credential at the end of the part that is checked, and the
+  message is replaced by the "withheld" text. The limit that the documentation stated for this case
+  is gone. A message is withheld by this rule without quoting a credential only when the first 64
+  KiB of an answer end in 35 or more bytes with which a credential of the client begins.
+- `rfc2136`: `list_rrsets` of a zone with very many records that have a domain name inside (NS,
+  CNAME, SOA, MX, SRV and the like) could take several times the bound on the records one attempt
+  holds (four times `max_transfer_mib`, 256 MiB by default) in memory before it reached that bound:
+  each such record kept up to 255 unused octets next to its data, and the bound counts the data. A
+  record is now held at its exact size.
 - `TargetName::parse` and `TargetName::from_relative`: a label that has both a literal non-ASCII
   character and an escape is refused with `NameError::BadEscape`. Before, the octets of the escapes
   went through the IDNA conversion together with the rest of the label, so an escaped dot split the
@@ -371,10 +378,10 @@ All notable changes to this crate are recorded in this file. The format follows
 - `zonewright-mock`: the Route 53 mock refuses an `UPSERT` of a CNAME at the zone apex with
   `InvalidChangeBatch`, as it refuses a `CREATE` of one. Before, such an `UPSERT` was accepted when
   the apex held no other record set.
-- `zonewright-mock`: the Selectel v2 mock looks up, checks and replaces the rrset of a `PATCH` under
-  one lock. Before, an rrset that another request deleted between the check and the write was
-  answered `204` for an update that was not applied, and one that another request changed was
-  checked against its earlier records.
+- `zonewright-mock`: the Selectel v2 mock applies a `PATCH` in one step. Before, an rrset that
+  another request deleted between the mock's check and its write was answered `204` for an update
+  that was not applied, and one that another request changed was checked against its earlier
+  records.
 
 ## 0.2.3 - 2026-11-16
 
