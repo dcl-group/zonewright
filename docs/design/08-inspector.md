@@ -181,6 +181,17 @@ the application chose those addresses. It serves hidden primaries, split-horizon
 More entries than `max_servers`, or an entry that is not asked (no address, or `not_asked` set), is
 `InspectorError::Config`.
 
+The addresses the application configures, `resolvers` and the static list, are not subject to the
+address policy of step 4: loopback, link-local and private addresses are accepted, which is what a
+local resolver, an internal name server and the tests need. Three things are refused at construction
+with `InspectorError::Config`, because none of them can be the address of one server and each is
+more likely a typing error or an unset value than a choice: port 0, the unspecified address
+(`0.0.0.0`, `::`) and a multicast address, each also as an IPv4-mapped IPv6 address. Before, such an
+address was accepted and every question to it failed or timed out, one `query_timeout` at a time. On
+some systems a datagram to `0.0.0.0` reaches the host itself; a resolver on the same host is
+configured as `127.0.0.1` or `::1`. `query_server` takes its address per call and checks nothing: an
+address that cannot be asked is an `Answer::Failed` or an `Answer::Timeout` there.
+
 ### 8.4 Queries
 
 - UDP first, with EDNS and a 1232-octet payload size. A truncated answer is repeated over TCP, also
@@ -345,7 +356,8 @@ Points this section left open, as implemented:
   errors: zero timeouts, `max_servers` of zero, `max_questions` outside 1 to 256,
   `max_questions_per_round` below `max_questions` or above 8192, more than 16 resolvers, a resolver
   listed twice, recursive discovery without resolvers, an empty static list, a static list longer
-  than `max_servers` or with an entry that is not asked.
+  than `max_servers` or with an entry that is not asked, and a resolver or static name-server
+  address with port 0, the unspecified address or a multicast address (section 8.3).
 - The values of an answer are deduplicated and sorted; a TTL with the high bit set is read as zero
   (RFC 2181 section 8); in `wait`, identical questions are asked once per round (`observe` asks each
   question it is given).

@@ -391,8 +391,11 @@ impl Inspector {
     /// timeout, `max_servers` of zero, `max_questions` of zero or above
     /// [`InspectorConfig::QUESTIONS_CEILING`], `max_questions_per_round` above
     /// [`InspectorConfig::QUESTIONS_PER_ROUND_CEILING`] or below `max_questions`, more than 16
-    /// resolvers, a resolver listed twice, recursive discovery without resolvers, or a static
-    /// list that is empty or longer than `max_servers`.
+    /// resolvers, a resolver listed twice, recursive discovery without resolvers, a static
+    /// list that is empty or longer than `max_servers` or holds a server that is not asked, or
+    /// a resolver or static name-server address no query can be sent to: port 0, the
+    /// unspecified address (`0.0.0.0`, `::`) or a multicast address. Loopback and private
+    /// addresses are accepted in both lists.
     ///
     /// No socket is opened here.
     pub fn new(config: InspectorConfig) -> Result<Inspector, InspectorError> {

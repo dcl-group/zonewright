@@ -424,5 +424,15 @@ Added later:
     `AddressRefusal` and `IpFamilies`, stay as they are: what is added to one of those is a new
     variant, which the enums already allow. Rejected: an `InspectorErrorKind` beside the enum, which
     five variants do not need.
+90. **A configured address no query can be sent to is a `Config` error.** Decided by the maintainer
+    on 2026-11-24. Section 8.3. A resolver or static name-server address with port 0, the
+    unspecified address or a multicast address was accepted, and the mistake showed only as
+    questions that failed or timed out. These three are refused at construction, since none can be
+    the address of one server. The addresses stay the application's choice otherwise: loopback,
+    link-local and private addresses are accepted, and the address policy of discovery is not
+    applied to them. Rejected: applying that policy to configured addresses, which would refuse the
+    local resolver and the internal name server the lists exist for; refusing the limited broadcast
+    address and the reserved blocks as well, which nobody types by accident and which the three
+    checks do not need.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

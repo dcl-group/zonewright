@@ -66,6 +66,17 @@ All notable changes to this crate are recorded in this file. The format follows
   `InspectorError` values come from the inspector only and have no constructors; an application that
   built one in a test has to obtain it from a call instead.
 
+- Inspector: `Inspector::new` refuses a configured address no query can be sent to, with
+  `InspectorError::Config` naming the address: an entry of `InspectorConfig::resolvers` or of
+  `NsDiscovery::Static` with port 0, the unspecified address (`0.0.0.0`, `::`) or a multicast
+  address, also when written as an IPv4-mapped IPv6 address. Before, such a configuration was
+  accepted and every question to that address failed or ran to `query_timeout`, so a mistyped or
+  unset address showed only as a discovery that failed or a wait that timed out. Loopback,
+  link-local and private addresses are accepted as before. On Linux a query to `0.0.0.0` reaches the
+  host itself, so a configuration that named a resolver on the same host that way worked; it has to
+  name `127.0.0.1` or `::1` instead. `Inspector::query_server` takes its address per call and is
+  unchanged.
+
 - `Error::Transient` and `Error::Protocol` have a new field, `maybe_applied: bool`. Both variants
   are `#[non_exhaustive]`, so a pattern that names them already ends in `..` and keeps compiling.
   The constructors `Error::transient` and `Error::protocol` build the error with the field set to

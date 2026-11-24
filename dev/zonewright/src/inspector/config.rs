@@ -27,6 +27,10 @@ pub enum NsDiscovery {
     /// Use exactly these servers for every zone. The list is used as given: no address filter
     /// and no cache apply, because the application chose the addresses. Their answers need the
     /// AA flag unless [`InspectorConfig::accept_static_without_aa`] is set.
+    ///
+    /// Loopback and private addresses are accepted. An address no query can be sent to is
+    /// [`InspectorError::Config`] at construction: port 0, the unspecified address (`0.0.0.0`,
+    /// `::`) or a multicast address, also as an IPv4-mapped IPv6 address.
     Static(Vec<NameServer>),
 }
 
@@ -234,6 +238,12 @@ impl std::fmt::Display for AddressRefusal {
 pub struct InspectorConfig {
     /// Recursive resolvers, tried in order. Default: [`PUBLIC_RESOLVERS`]. At most 16, each
     /// address once.
+    ///
+    /// The addresses are the application's choice and no address policy applies to them:
+    /// loopback and private addresses are accepted. An address no query can be sent to is
+    /// [`InspectorError::Config`](super::InspectorError::Config) at construction: port 0, the
+    /// unspecified address (`0.0.0.0`, `::`) or a multicast address, also as an IPv4-mapped
+    /// IPv6 address. A resolver on this host is `127.0.0.1` or `::1`, not `0.0.0.0`.
     pub resolvers: Vec<SocketAddr>,
     /// How name servers are found. Default: [`NsDiscovery::Recursive`].
     pub discovery: NsDiscovery,
@@ -398,6 +408,13 @@ impl InspectorConfig {
         if self.resolvers.len() > MAX_RESOLVERS {
             return fail("more than 16 resolvers");
         }
+        for resolver in &self.resolvers {
+            if let Some(why) = unusable(*resolver) {
+                return Err(InspectorError::config(&format!(
+                    "resolver {resolver} {why}"
+                )));
+            }
+        }
         // A resolver listed twice would count twice toward the CNAME quorum (design 8.7).
         for (at, resolver) in self.resolvers.iter().enumerate() {
             if self
@@ -423,11 +440,136 @@ impl InspectorConfig {
                     return fail("the static name-server list is longer than max_servers");
                 }
                 // The application chose these servers to be asked.
-                if servers.iter().any(|server| server.query_addr().is_none()) {
-                    return fail("a static name server has no address or is marked not asked");
+                for server in servers {
+                    let Some(addr) = server.query_addr() else {
+                        return fail("a static name server has no address or is marked not asked");
+                    };
+                    if let Some(why) = unusable(addr) {
+                        return Err(InspectorError::config(&format!(
+                            "static name server {addr} {why}"
+                        )));
+                    }
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// Why no query can be sent to `addr`, an address the application configured; `None` for an
+/// address that can be asked. This is not the address policy of discovery (design section 8.3,
+/// step 4): loopback, link-local and private addresses are the application's to choose. Only
+/// what cannot be the address of one server is refused: no port, the unspecified address, and
+/// a multicast group. An IPv4-mapped IPv6 address is judged as its IPv4 address.
+fn unusable(addr: SocketAddr) -> Option<&'static str> {
+    let ip = addr.ip().to_canonical();
+    if addr.port() == 0 {
+        Some("has port 0")
+    } else if ip.is_unspecified() {
+        Some("is the unspecified address")
+    } else if ip.is_multicast() {
+        Some("is a multicast address")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_resolver(addr: &str) -> InspectorConfig {
+        InspectorConfig {
+            resolvers: vec![addr.parse().unwrap()],
+            ..InspectorConfig::default()
+        }
+    }
+
+    fn with_static(addr: &str) -> InspectorConfig {
+        InspectorConfig {
+            resolvers: Vec::new(),
+            discovery: NsDiscovery::Static(vec![NameServer::new(None, addr.parse().unwrap())]),
+            ..InspectorConfig::default()
+        }
+    }
+
+    fn refusal(config: &InspectorConfig) -> Option<String> {
+        match config.validate() {
+            Ok(()) => None,
+            Err(InspectorError::Config { detail }) => Some(detail),
+            Err(other) => panic!("expected a configuration error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_address_no_query_can_be_sent_to_is_a_configuration_error() {
+        let cases = [
+            ("192.0.2.1:0", "has port 0"),
+            ("[2001:db8::1]:0", "has port 0"),
+            ("127.0.0.1:0", "has port 0"),
+            ("0.0.0.0:53", "is the unspecified address"),
+            ("[::]:53", "is the unspecified address"),
+            ("[::ffff:0.0.0.0]:53", "is the unspecified address"),
+            ("224.0.0.251:5353", "is a multicast address"),
+            ("239.255.255.250:53", "is a multicast address"),
+            ("[ff02::fb]:5353", "is a multicast address"),
+            ("[::ffff:224.0.0.1]:53", "is a multicast address"),
+        ];
+        for (addr, why) in cases {
+            let shown: SocketAddr = addr.parse().unwrap();
+            assert_eq!(
+                refusal(&with_resolver(addr)),
+                Some(format!("resolver {shown} {why}")),
+                "{addr}"
+            );
+            assert_eq!(
+                refusal(&with_static(addr)),
+                Some(format!("static name server {shown} {why}")),
+                "{addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_address_anywhere_in_a_list_is_found() {
+        let mut config = InspectorConfig::default();
+        config.resolvers.push("0.0.0.0:53".parse().unwrap());
+        assert_eq!(
+            refusal(&config).as_deref(),
+            Some("resolver 0.0.0.0:53 is the unspecified address")
+        );
+        let good = NameServer::new(None, "192.0.2.1:53".parse().unwrap());
+        let bad = NameServer::new(None, "192.0.2.2:0".parse().unwrap());
+        let config = InspectorConfig {
+            discovery: NsDiscovery::Static(vec![good, bad]),
+            ..InspectorConfig::default()
+        };
+        assert_eq!(
+            refusal(&config).as_deref(),
+            Some("static name server 192.0.2.2:0 has port 0")
+        );
+    }
+
+    #[test]
+    fn loopback_private_and_link_local_addresses_stay_the_applications_choice() {
+        for addr in [
+            "127.0.0.1:53",
+            "127.0.0.1:5353",
+            "[::1]:53",
+            "10.0.0.53:53",
+            "192.168.1.1:53",
+            "100.64.0.1:53",
+            "169.254.1.1:53",
+            "[fd00::53]:53",
+            "[fe80::1]:53",
+            "255.255.255.255:53",
+            "[::ffff:127.0.0.1]:53",
+            "192.0.2.1:1",
+            "192.0.2.1:65535",
+        ] {
+            assert_eq!(refusal(&with_resolver(addr)), None, "{addr}");
+            assert_eq!(refusal(&with_static(addr)), None, "{addr}");
+        }
+        assert_eq!(refusal(&InspectorConfig::default()), None);
     }
 }

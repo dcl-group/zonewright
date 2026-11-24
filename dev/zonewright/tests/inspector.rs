@@ -1151,6 +1151,41 @@ fn invalid_configurations_are_refused() {
     let mut c = InspectorConfig::default();
     c.discovery = NsDiscovery::Static(vec![no_address]);
     assert!(refused(c));
+    // An address no query can be sent to, as a resolver and in a static list.
+    for (addr, why) in [
+        ("192.0.2.1:0", "has port 0"),
+        ("0.0.0.0:53", "is the unspecified address"),
+        ("[::]:53", "is the unspecified address"),
+        ("224.0.0.251:5353", "is a multicast address"),
+        ("[ff02::fb]:5353", "is a multicast address"),
+    ] {
+        let addr: SocketAddr = addr.parse().unwrap();
+        let mut c = InspectorConfig::default();
+        c.resolvers = vec!["192.0.2.53:53".parse().unwrap(), addr];
+        let Err(InspectorError::Config { detail, .. }) = Inspector::new(c) else {
+            panic!("resolver {addr} was accepted");
+        };
+        assert_eq!(detail, format!("resolver {addr} {why}"));
+        let mut c = InspectorConfig::default();
+        c.discovery = NsDiscovery::Static(vec![server.clone(), NameServer::new(None, addr)]);
+        let Err(InspectorError::Config { detail, .. }) = Inspector::new(c) else {
+            panic!("static name server {addr} was accepted");
+        };
+        assert_eq!(detail, format!("static name server {addr} {why}"));
+    }
+    // Loopback and private addresses stay the application's choice.
+    for addr in [
+        "127.0.0.1:5353",
+        "[::1]:53",
+        "10.0.0.53:53",
+        "[fd00::53]:53",
+    ] {
+        let addr: SocketAddr = addr.parse().unwrap();
+        let mut c = InspectorConfig::default();
+        c.resolvers = vec![addr];
+        c.discovery = NsDiscovery::Static(vec![NameServer::new(None, addr)]);
+        assert!(Inspector::new(c).is_ok(), "{addr}");
+    }
     let mut c = InspectorConfig::default();
     c.resolvers.clear();
     c.discovery = NsDiscovery::Static(vec![server]);
