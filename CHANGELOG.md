@@ -6,18 +6,59 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
-Incompatible with 0.2. One change can break a build: the inspector's `Question` and `Expectation`,
-the variants of `InspectorError` and the variant `Answer::Records` are `#[non_exhaustive]`. The
-others change what an application observes: the addresses `Inspector::new` refuses, the text and the
-wire data `RecordData` refuses, the errors of `TargetName::from_wire`, the equality of `Caa`, the
-error kind for several zones of one name, how the RFC 2136 client divides `connect_timeout` among
-the addresses of its server, a stored configuration written as a JSON array, and the target of the
-acme-dns `WARN` event. Each is described under "Changed" with what to change in the application. A
-subscriber of the operation event meets a new `outcome`, `canceled` ("Added"). For
-`zonewright-mock`: a dependency written with `default-features = false` has to name the features it
-needs ("Added"), a dropped DNS, RFC 2136 or proxy mock closes its open connections ("Changed"), and
+Incompatible with 0.2. This summary names the changes an application may have to act on; each is
+described under the heading given, "Changed" where none is given, with what to change.
+
+What can break a build. In `zonewright`, one change: the inspector's `Question` and `Expectation`,
+the variants of `InspectorError` and the variant `Answer::Records` are `#[non_exhaustive]`, so a
+pattern that names one of the variants ends in `..`, and a struct literal of `Question`,
+`Expectation` or `Answer::Records` becomes `Question::new`, `Expectation::new` or `Answer::records`.
+The field `maybe_applied` that the variants of `Error` gain breaks no build: the variants were
+`#[non_exhaustive]` already. In `zonewright-mock`, one: a dependency written with
+`default-features = false` has to name the features it needs ("Added").
+
+Input that is now refused. `Inspector::new` refuses a resolver or static name-server address with
+port 0, the unspecified address or a multicast address, and a resolver listed both as an IPv4
+address and as its IPv4-mapped IPv6 form. `RecordData::parse` refuses text in which a closing quote
+is directly followed by another character, and `RecordData::from_wire` refuses SVCB and HTTPS data
+whose `mandatory` keys are out of order. `TargetName::parse` refuses a label that mixes a literal
+non-ASCII character with an escape ("Fixed"). A stored configuration written as a JSON array is
+refused.
+
+Another error or result for the same situation. `TargetName::from_wire` reports a truncated name, a
+compression pointer and trailing data with variants of their own, no longer as `BadLabelLength`.
+Several zones of one name are `Error::Config` in every client: they were `Error::Protocol` at
+Cloud.ru and `Error::Rejected` at nic.ru, and Selectel v2 and Cloudflare used the first zone listed.
+An HTTP answer over the size limit is `Error::Transient` when its status is 5xx and
+`Error::RateLimited` when it is `429`; both were `Error::Protocol`. A `503` that asks for a wait of
+more than 30 seconds is not repeated, and a shorter wait it states is kept. A listing fails with
+`Error::Protocol` when it passes 64 MiB or names a cursor it named before. The inspector's CNAME
+lookup fails on an answer of a resolver that arrives and cannot be read, where it passed that
+resolver over. Two `Caa` values whose tags differ only in case are equal, and Gcore, EdgeCenter and
+Azure DNS read a CAA record with an upper-case tag as canonical data. `SkippedRrset::type_name`
+replaces every character outside printable ASCII, where it removed control characters only. Three
+clients name a missing settings key in another error text. Under "Fixed": DigitalOcean creates a TXT
+value in a set whose listing states no TTL with the client's `ttl`, and more answers that quote a
+credential in an encoding have their error detail replaced by the "withheld" text.
+
+Timing and load. The RFC 2136 client divides `connect_timeout` among the addresses of its server, so
+the first address has a share of it. A write that completes through a polled operation (Hetzner,
+Route 53, Google Cloud DNS, Yandex Cloud, Cloud.ru) goes on through a poll that is throttled or
+lost, where it ended with `Error::Transient`, and one wait between polls can be 30 seconds: an
+operation whose every poll is told to wait can last 29.5 or 59.5 minutes. OVHcloud makes four
+requests at a time for the records of a read. The inspector sends a question a second time when half
+of `query_timeout` has passed without an answer, so a slow server receives it twice, and its CNAME
+lookup asks every resolver at once, where it stopped at the first two that agreed. A token a client
+obtained is kept for at least 30 seconds, whatever lifetime is stated for it.
+
+Events. The operation event has a new `outcome`, `canceled`, and the inspector's query event a new
+`answer`, `canceled`, both for a call or question that is dropped ("Added"). The acme-dns `WARN`
+event has the target `zonewright::acme_dns`.
+
+`zonewright-mock`. A dropped DNS, RFC 2136 or proxy mock closes its open connections. Under "Fixed":
 a panic in an HTTP mock is answered `500`, and one in the RFC 2136 or the DNS mock `SERVFAIL`,
-instead of closing the connection ("Fixed").
+instead of closing the connection; the Route 53 mock refuses an `UPSERT` of a CNAME at the zone
+apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not apply.
 
 ### Added
 
@@ -156,12 +197,13 @@ instead of closing the connection ("Fixed").
   one whose answer over TCP is truncated or belongs to another question. An answer with two
   different CNAME targets ends the lookup as before. What `Inspector::observe`, `wait`,
   `query_server` and `query_recursive` report is unchanged (`Answer::Failed`).
-- `Error::Transient` and `Error::Protocol` have a new field, `maybe_applied: bool`. Both variants
-  are `#[non_exhaustive]`, so a pattern that names them already ends in `..` and keeps compiling.
-  The constructors `Error::transient` and `Error::protocol` build the error with the field set to
-  `true`, "unknown", which claims nothing; an implementation of `Provider` outside the crate (a test
-  double, for example) that wants its error to say "certainly not applied" adds
-  `.with_maybe_applied(false)`.
+- Every variant of `Error` that a call can return has a new field, `maybe_applied: bool`;
+  `Error::NotCompiled` has none. The variants are `#[non_exhaustive]`, as they were in 0.2, so a
+  pattern that names one already ends in `..` and keeps compiling. The constructors
+  `Error::transient` and `Error::protocol` build the error with the field set to `true`, "unknown",
+  which claims nothing, and the other constructors with `false`; an implementation of `Provider`
+  outside the crate (a test double, for example) that wants its transient error to say "certainly
+  not applied" adds `.with_maybe_applied(false)`.
 - `TargetName::from_wire` says what is wrong with a wire-format name. Data that ends inside the name
   is `NameError::Truncated`, a compression pointer or a reserved label type is
   `NameError::BadLabelType`, and octets after the root label are `NameError::TrailingData`; the
