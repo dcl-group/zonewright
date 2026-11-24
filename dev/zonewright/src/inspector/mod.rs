@@ -26,8 +26,11 @@
 //!
 //! Events go to the `tracing` target `zonewright::inspector`: one `DEBUG` event per question
 //! with the server address, the record type, the recursion flag, the kind of answer and the
-//! duration — no question name and no record value — and one `WARN` event per discovered
-//! name server that is not asked (an address the policy refuses, or an NS name without an
+//! duration — no question name and no record value. A question that is dropped before it has
+//! an answer emits the event too, with the kind `canceled` and the time up to the drop: the
+//! questions still under way when a CNAME lookup is decided, and those of a call whose future
+//! the application drops. Its query may have reached the server by then. The other events are
+//! one `WARN` event per discovered name server that is not asked (an address the policy refuses, or an NS name without an
 //! address in the configured families), with the zone, the NS name, the address when there is
 //! one and the reason — and one `WARN` event when a wait is satisfied with servers that cannot
 //! be asked left out ([`WaitOptions::ignore_unaskable_name_servers`]), with the zone, the
@@ -66,6 +69,10 @@ use crate::record::{RecordData, RecordType, Ttl};
 
 /// The `tracing` target of the inspector's events.
 const TARGET: &str = "zonewright::inspector";
+
+/// The kind of answer in the event of a question that was dropped before it had an answer. Not
+/// the name of an [`Answer`] variant: nothing was returned.
+const CANCELED: &str = "canceled";
 
 /// Observes DNS: discovers name servers, asks questions, waits for expectations.
 ///
@@ -526,23 +533,22 @@ impl<T: Transport> Engine<T> {
         ask: &Ask,
         mode: Mode,
     ) -> Classified {
-        let started = Instant::now();
+        let mut unanswered = Unanswered {
+            server,
+            rtype: ask.rtype,
+            recursion: ask.recursion,
+            started: Instant::now(),
+            armed: true,
+        };
         let outcome = tokio::time::timeout(
             self.config.query_timeout,
             self.transport.exchange(server, ask),
         )
         .await
         .unwrap_or(Err(exchange::Failure::Timeout));
+        unanswered.armed = false;
         let classified = classify(outcome, ask, mode);
-        tracing::debug!(
-            target: TARGET,
-            server = %server,
-            rtype = %RecordType::from_code(ask.rtype),
-            recursion = ask.recursion,
-            answer = classified.answer.kind(),
-            duration_ms = duration_ms(started.elapsed()),
-            "dns query"
-        );
+        unanswered.emit(classified.answer.kind());
         classified
     }
 
@@ -566,6 +572,43 @@ impl<T: Transport> Engine<T> {
             (*resolver, answer)
         }))
         .await
+    }
+}
+
+/// A question that is out and has no answer yet. Dropped while armed, which is what dropping
+/// the future of the question does, it emits the query event with the kind [`CANCELED`];
+/// [`Engine::ask_classified`] disarms it when the exchange returns. A future that is never
+/// polled has asked nothing and emits nothing.
+struct Unanswered {
+    server: SocketAddr,
+    rtype: u16,
+    recursion: bool,
+    started: Instant,
+    armed: bool,
+}
+
+impl Unanswered {
+    /// Emits the event of the question, which ended with an answer of this kind.
+    fn emit(&self, answer: &'static str) {
+        tracing::debug!(
+            target: TARGET,
+            server = %self.server,
+            rtype = %RecordType::from_code(self.rtype),
+            recursion = self.recursion,
+            answer,
+            duration_ms = duration_ms(self.started.elapsed()),
+            "dns query"
+        );
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        // A panic that unwinds through the question is not a cancellation, and an event
+        // emitted while unwinding could panic again.
+        if self.armed && !std::thread::panicking() {
+            self.emit(CANCELED);
+        }
     }
 }
 

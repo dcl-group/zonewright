@@ -27,6 +27,14 @@ a panic in a mock is answered `500` instead of closing the connection ("Fixed").
   `canceled` is a new value of the `outcome` field, next to `ok` and the identifiers of `ErrorKind`;
   a subscriber that maps every outcome to an error kind has to let it through. A future that is
   dropped without ever being polled emits nothing.
+- Inspector: the query event (`DEBUG`, target `zonewright::inspector`, message `dns query`) is also
+  emitted for a question that is dropped before it has an answer: at the drop, with `answer`
+  `canceled` and the time up to the drop. Such a question is the one to a resolver that a CNAME
+  lookup no longer waits for once its result is known, and every question in flight when the
+  application drops a call. Before, it had no event, although the server may have received its
+  query; since the CNAME lookup asks every resolver at once, that was the usual case for the
+  resolvers behind the two that decide. `canceled` is a new value of the `answer` field, next to the
+  kinds of `Answer`; a subscriber that maps the field to those has to let it through.
 - `Error::maybe_applied()`: whether the call that failed may have changed the provider's state.
   `false` means that it certainly changed nothing: the failure came before the write, the write was
   never sent (no connection could be established), or the provider refused it and no request of the

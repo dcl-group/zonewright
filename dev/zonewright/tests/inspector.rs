@@ -1947,6 +1947,87 @@ async fn events_carry_the_server_type_kind_and_duration_but_no_values_or_names()
     );
 }
 
+/// The lines of the capture written since `offset` by the inspector's query event for `server`.
+fn query_events(capture: &Capture, offset: usize, server: SocketAddr) -> Vec<String> {
+    let text = String::from_utf8_lossy(&capture.0.lock().unwrap()[offset..]).into_owned();
+    let server = format!("server={server} ");
+    text.lines()
+        .filter(|line| {
+            line.contains("zonewright::inspector")
+                && line.contains("dns query")
+                && line.contains(&server)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A question that is dropped before it has an answer emits its event at the drop, with the
+/// kind `canceled`: the question to the resolver a decided CNAME lookup no longer waits for,
+/// and the question of a call the application drops. Without it the query the server received
+/// had no event at all.
+#[tokio::test]
+async fn a_dropped_question_emits_its_event_with_the_kind_canceled() {
+    let capture = capture();
+    let [r1, r2, r3] = agreeing_resolvers().await;
+    let offset = capture.0.lock().unwrap().len();
+    let inspector = resolver_inspector(&[r1.addr(), r2.addr(), r3.addr()]);
+
+    // The first two resolvers decide; the third does not answer and is dropped.
+    r3.set_silent(true);
+    let target = inspector.cname(&name(CHALLENGE)).await.unwrap();
+    assert_eq!(target, Some(name("challenges.example.net")));
+    for answered in [&r1, &r2] {
+        let lines = query_events(capture, offset, answered.addr());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("answer=\"records\""), "{lines:?}");
+    }
+    let lines = query_events(capture, offset, r3.addr());
+    assert_eq!(
+        lines.len(),
+        1,
+        "one event for the dropped question: {lines:?}"
+    );
+    let line = &lines[0];
+    assert!(line.contains("DEBUG"), "{line}");
+    assert!(line.contains("rtype=CNAME"), "{line}");
+    assert!(line.contains("recursion=true"), "{line}");
+    assert!(line.contains("answer=\"canceled\""), "{line}");
+    assert!(line.contains("duration_ms="), "{line}");
+    assert!(!line.contains("_acme-challenge"), "{line}");
+    assert!(settled_log_len(&r3).await >= 1, "the third was asked");
+
+    // A call the application drops: its own timeout, well inside the query timeout.
+    let silent = silent_socket().await;
+    let server = silent.local_addr().unwrap();
+    let question = question(CHALLENGE, RecordType::TXT);
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(50),
+        inspector.query_server(server, &question),
+    )
+    .await;
+    assert!(dropped.is_err(), "the call was dropped: {dropped:?}");
+    let lines = query_events(capture, offset, server);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("rtype=TXT"), "{lines:?}");
+    assert!(lines[0].contains("recursion=false"), "{lines:?}");
+    assert!(lines[0].contains("answer=\"canceled\""), "{lines:?}");
+
+    // A question that runs to its timeout is a timeout, not canceled, and one that is never
+    // asked has no event.
+    let other = silent_socket().await;
+    let server = other.local_addr().unwrap();
+    let never_polled = inspector.query_server(server, &question);
+    drop(never_polled);
+    assert!(query_events(capture, offset, server).is_empty());
+    assert_eq!(
+        inspector.query_server(server, &question).await,
+        Answer::Timeout
+    );
+    let lines = query_events(capture, offset, server);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("answer=\"timeout\""), "{lines:?}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Answer acceptance over the wire
 

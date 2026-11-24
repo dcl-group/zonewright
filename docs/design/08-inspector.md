@@ -458,8 +458,15 @@ Points this section left open, as implemented:
 
 Events, target `zonewright::inspector`:
 
-- `DEBUG`, one per query: server address, record type, recursion flag, answer kind and duration. No
-  question name and no record value.
+- `DEBUG`, one per question: server address, record type, recursion flag, answer kind and duration.
+  No question name and no record value. A question that is dropped before it has an answer emits the
+  event at the drop, with the kind `canceled` and the time up to the drop, from a guard the question
+  holds while its exchange runs, as the operation event does for a dropped call (section 5.6). Such
+  questions are the ones still under way when a CNAME lookup is decided (section 8.7), which since
+  the lookup asks every resolver at once is the usual case for the resolvers behind the two that
+  decide, and the ones in flight when the application drops a call. The query may have reached the
+  server, so its log has an entry the events would otherwise not explain. A question whose future is
+  never polled has sent nothing and emits nothing.
 - `WARN`, one per discovered name server that is not asked: the zone, the NS name, the address when
   there is one, and the reason.
 - `WARN`, one per wait that succeeds with servers that are not asked left out (section 8.6): the
