@@ -402,7 +402,9 @@ mod tests {
         Silent,
         /// Answers with a message that cannot be read.
         Undecodable,
-        /// Answers a CNAME record whose data is malformed.
+        /// Answers a CNAME record whose data is marked malformed. The transport does not produce
+        /// this for a CNAME today (the DNS library refuses the whole message, which is
+        /// [`Does::Undecodable`]); the case checks the defense in the classification.
         BrokenData,
         /// Answers over TCP with a message that is not the answer to the question: no vote.
         OffTopic,

@@ -205,6 +205,13 @@ fn classify_reply(reply: &Reply, ask: &Ask, mode: Mode) -> Classified {
 /// The target of the CNAME owned by `owner`, if the answer has one. The error is the
 /// classification of an answer whose CNAME cannot be used: unreadable when the RDATA of the
 /// record is malformed, a failure when the answer holds more than one distinct target.
+///
+/// For a CNAME the unreadable case is a defense the transport does not reach today: the DNS
+/// library refuses a whole message that holds a CNAME record with malformed RDATA, and the
+/// answer is unreadable at the level of the message (`Failure::Unreadable` in `exchange.rs`)
+/// before a record is looked at. A record with its data marked malformed arrives here only for
+/// the types whose RDATA the library keeps undecoded. The case stays, like the parse of the
+/// target below it, so that the lookup still ends if the library ever passes such a record on.
 fn cname_at(reply: &Reply, owner: &[u8]) -> Result<Option<TargetName>, Classified> {
     let mut found: Option<TargetName> = None;
     for record in reply

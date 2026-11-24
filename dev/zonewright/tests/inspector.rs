@@ -1725,6 +1725,13 @@ async fn agreeing_resolvers() -> [DnsMock; 3] {
 /// error that names its resolver; the two resolvers that agree do not outvote it (design
 /// section 8.7). Such an answer is a message that does not decode, a UDP answer larger than
 /// the inspector reads, or a CNAME record of the name whose data is not a name.
+///
+/// The third case takes the path of the first today: the DNS library refuses a whole message
+/// that holds a CNAME record with malformed data, so the transport reports "the answer could
+/// not be decoded" before any record is classified. The case is kept for what an application
+/// sees, a malformed CNAME ending the lookup, whichever layer finds it. The classification of a
+/// record with malformed data, which the transport does not reach for a CNAME, is covered by
+/// the unit tests of `inspector::answer` and `inspector::cname`.
 #[tokio::test]
 async fn an_unreadable_cname_answer_from_one_resolver_ends_the_lookup() {
     let [r1, r2, r3] = agreeing_resolvers().await;
@@ -1741,7 +1748,7 @@ async fn an_unreadable_cname_answer_from_one_resolver_ends_the_lookup() {
         ("a message that does not decode", Action::Malformed),
         ("an oversized UDP answer", Action::Oversized),
         (
-            "a CNAME record with broken data",
+            "a CNAME record with broken data (refused as a whole message)",
             Action::Extra(vec![broken_data]),
         ),
     ];

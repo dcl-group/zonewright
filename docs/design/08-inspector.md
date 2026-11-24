@@ -349,7 +349,13 @@ could not decode (decision 100):
   decoded at all);
 - over TCP, the message on the connection of the query which does not decode;
 - over either, a message whose answer section is not what its header announces, or a CNAME record
-  owned by the asked name whose RDATA is malformed for its type.
+  owned by the asked name whose RDATA is malformed for its type. The last is reached at the level of
+  the message today: the DNS library refuses a whole message that holds a CNAME record with
+  malformed RDATA, so the transport reports it as a message that does not decode, and the
+  classification of a single record with malformed data (`cname_at` in `answer.rs`) is a defense
+  that no answer on the wire reaches for a CNAME. It stays for the case that the library passes such
+  a record on, and it is tested with a record built by hand; the integration test of a malformed
+  CNAME runs the message path.
 
 The transport keeps these apart from its other failures (`Failure::Unreadable` in `exchange.rs`),
 and the classification passes the distinction to the lookup beside the public `Answer`, which is
