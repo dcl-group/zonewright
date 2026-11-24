@@ -1,6 +1,6 @@
 //! Configuration of the inspector (design section 8.2).
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use super::InspectorError;
@@ -236,7 +236,11 @@ impl std::fmt::Display for AddressRefusal {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct InspectorConfig {
-    /// Recursive resolvers. Default: [`PUBLIC_RESOLVERS`]. At most 16, each address once.
+    /// Recursive resolvers. Default: [`PUBLIC_RESOLVERS`]. At most 16, each server once: a
+    /// second entry for an address already listed is
+    /// [`InspectorError::Config`](super::InspectorError::Config), so that one resolver cannot
+    /// give both answers of the CNAME quorum. An IPv4-mapped IPv6 address is compared as its
+    /// IPv4 address: `192.0.2.1:53` and `[::ffff:192.0.2.1]:53` are one server listed twice.
     ///
     /// The order matters. Discovery tries them one after another and takes the first usable
     /// answer. The CNAME lookup ([`CnameLookup`](crate::dns01::CnameLookup)) asks all of them
@@ -431,7 +435,7 @@ impl InspectorConfig {
                 .resolvers
                 .iter()
                 .skip(at + 1)
-                .any(|other| other == resolver)
+                .any(|other| server_of(*other) == server_of(*resolver))
             {
                 return fail("a resolver is listed more than once");
             }
@@ -464,6 +468,18 @@ impl InspectorConfig {
         }
         Ok(())
     }
+}
+
+/// What tells one configured server from another: the address in canonical form, so that an
+/// IPv4-mapped IPv6 address is its IPv4 address as in [`unusable`], the port, and the scope of
+/// an IPv6 address. Two spellings of one socket address give the same value; the flow label of
+/// an IPv6 address is not part of it.
+fn server_of(addr: SocketAddr) -> (IpAddr, u16, u32) {
+    let scope = match addr {
+        SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_none() => v6.scope_id(),
+        _ => 0,
+    };
+    (addr.ip().to_canonical(), addr.port(), scope)
 }
 
 /// Why no query can be sent to `addr`, an address the application configured; `None` for an
@@ -537,6 +553,44 @@ mod tests {
                 Some(format!("static name server {shown} {why}")),
                 "{addr}"
             );
+        }
+    }
+
+    /// One server under two spellings is one resolver: the duplicate check reads an
+    /// IPv4-mapped IPv6 address as its IPv4 address, as the address check does.
+    #[test]
+    fn a_resolver_under_two_spellings_is_listed_twice() {
+        let config = |resolvers: &[&str]| InspectorConfig {
+            resolvers: resolvers.iter().map(|addr| addr.parse().unwrap()).collect(),
+            ..InspectorConfig::default()
+        };
+        let twice = Some("a resolver is listed more than once".to_owned());
+        for resolvers in [
+            ["192.0.2.1:53", "[::ffff:192.0.2.1]:53"],
+            ["[::ffff:192.0.2.1]:53", "192.0.2.1:53"],
+            ["[::ffff:192.0.2.1]:53", "[::ffff:c000:201]:53"],
+            ["[2001:db8::1]:53", "[2001:db8:0:0::1]:53"],
+        ] {
+            assert_eq!(refusal(&config(&resolvers)), twice, "{resolvers:?}");
+            // Also with another resolver between the two.
+            let apart = [resolvers[0], "198.51.100.7:53", resolvers[1]];
+            assert_eq!(refusal(&config(&apart)), twice, "{apart:?}");
+        }
+        // The flow label is not part of an address.
+        let labeled = std::net::SocketAddrV6::new("2001:db8::1".parse().unwrap(), 53, 7, 0);
+        let mut flow = config(&["[2001:db8::1]:53"]);
+        flow.resolvers.push(labeled.into());
+        assert_eq!(refusal(&flow), twice);
+
+        // Different servers: another port, another address, the IPv4-compatible form (which is
+        // not the IPv4 address), and one link-local address on two links.
+        for resolvers in [
+            ["192.0.2.1:53", "192.0.2.1:5353"],
+            ["192.0.2.1:53", "[::ffff:192.0.2.2]:53"],
+            ["192.0.2.1:53", "[::192.0.2.1]:53"],
+            ["[fe80::1%1]:53", "[fe80::1%2]:53"],
+        ] {
+            assert_eq!(refusal(&config(&resolvers)), None, "{resolvers:?}");
         }
     }
 

@@ -309,7 +309,15 @@ mod tests {
     #[test]
     fn a_resolver_listed_twice_cannot_make_a_quorum_alone() {
         let (r1, r2) = (addr(1), addr(2));
-        for resolvers in [vec![r1, r1], vec![r1, r2, r1]] {
+        // The first resolver again, written as an IPv4-mapped IPv6 address.
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:53".parse().unwrap();
+        assert_eq!(mapped.ip().to_canonical(), r1.ip());
+        for resolvers in [
+            vec![r1, r1],
+            vec![r1, r2, r1],
+            vec![r1, mapped],
+            vec![mapped, r2, r1],
+        ] {
             assert!(
                 matches!(
                     Engine::new(config_with(resolvers.clone()), Fake::default()),

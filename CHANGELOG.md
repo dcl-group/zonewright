@@ -105,6 +105,12 @@ a panic in a mock is answered `500` instead of closing the connection ("Fixed").
   host itself, so a configuration that named a resolver on the same host that way worked; it has to
   name `127.0.0.1` or `::1` instead. `Inspector::query_server` takes its address per call and is
   unchanged.
+- `Inspector::new` answers `InspectorError::Config` ("a resolver is listed more than once") when
+  `InspectorConfig::resolvers` holds one resolver both as an IPv4 address and as the IPv4-mapped
+  IPv6 form of it, `192.0.2.1:53` and `[::ffff:192.0.2.1]:53`. The check that every resolver is
+  listed once compared the addresses as written, so the two spellings passed as two resolvers, and
+  one resolver could give both answers the CNAME lookup needs. A configuration that lists a resolver
+  in both forms has to drop one of them.
 - Inspector: a question that has no answer when half of `InspectorConfig::query_timeout` has passed
   is sent once more, without EDNS, and an answer to either datagram is taken. Before, a question was
   one UDP datagram: a datagram lost on the way, or a server (or a firewall in front of it) that

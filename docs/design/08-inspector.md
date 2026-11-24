@@ -320,8 +320,13 @@ be consumed). A wait for several zones is several calls, which the application m
 `Inspector` implements `dns01::CnameLookup` over the resolvers. It asks all of them for the CNAME of
 the name at the same time, at most 16 questions, and counts their answers in the order of the
 configuration until two agree (or until all have answered, if fewer than two are configured). A
-resolver address may appear only once in the configuration (`Config` error otherwise), so one
-resolver cannot make a quorum alone.
+resolver may appear only once in the configuration (`Config` error otherwise), so one resolver
+cannot make a quorum alone. The check compares the address in canonical form, the port and, for
+IPv6, the scope: an IPv4-mapped IPv6 address is its IPv4 address, as in the address check of section
+8.3, so `192.0.2.1:53` and `[::ffff:192.0.2.1]:53` are one resolver listed twice. Compared as
+written, the two passed as two resolvers and reached one server. The static name-server list has no
+such rule and needs none: a server listed twice there is asked twice and has to satisfy the
+expectations twice, which decides nothing in its favor.
 
 What one resolver's answer counts as:
 

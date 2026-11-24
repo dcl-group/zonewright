@@ -2246,6 +2246,21 @@ async fn duplicate_resolvers_are_a_configuration_error() {
         matches!(result, Err(InspectorError::Config { .. })),
         "{result:?}"
     );
+    // The same resolver written as an IPv4-mapped IPv6 address is the same resolver: listed
+    // next to its IPv4 form it would give both answers of the CNAME quorum.
+    let std::net::IpAddr::V4(v4) = resolver.addr().ip() else {
+        panic!("the mock listens on IPv4");
+    };
+    let mapped = SocketAddr::new(v4.to_ipv6_mapped().into(), resolver.addr().port());
+    for resolvers in [[resolver.addr(), mapped], [mapped, resolver.addr()]] {
+        let result = Inspector::new(resolver_config(&resolvers));
+        assert!(
+            matches!(&result, Err(InspectorError::Config { detail, .. })
+                if detail.contains("more than once")),
+            "{resolvers:?}: {result:?}"
+        );
+    }
+    assert!(resolver.log().is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------
