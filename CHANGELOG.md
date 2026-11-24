@@ -285,11 +285,13 @@ All notable changes to this crate are recorded in this file. The format follows
   rollback cover the whole zone, changes staged by another writer included. Timeweb Cloud: a TTL
   change sends the record's type, value and TTL only. Yandex 360: a record created in a set whose
   listing states no TTL gets the configured `ttl`. DigitalOcean: `check` needs the `account:read`
-  scope. Porkbun: a zone is read whole and has to fit the 4 MiB response limit. `BegetConfig` no
-  longer says that the login is kept out of everything printed: the client's `Debug` and the error
-  texts leave it out, the settings struct shows it. The README says that a very short credential
-  value, or login where a client registers one, also removes matching fragments of unrelated error
-  text.
+  scope. Porkbun: a zone is read whole and has to fit the 4 MiB response limit. For DNSimple,
+  Cloud.ru, Timeweb Cloud and Azure DNS, `PROVIDERS.md` says what a read costs in requests (all
+  records of the type, all records of the zone and twice before a write, one listing per subdomain,
+  a second request when no record set is found). `BegetConfig` no longer says that the login is kept
+  out of everything printed: the client's `Debug` and the error texts leave it out, the settings
+  struct shows it. The README says that a very short credential value, or login where a client
+  registers one, also removes matching fragments of unrelated error text.
 
 ### Fixed
 
