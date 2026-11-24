@@ -54,19 +54,20 @@ All notable changes to this crate are recorded in this file. The format follows
   result of `from_wire` has to match the new variants instead; `NameError` is `#[non_exhaustive]`,
   so a `match` on it keeps compiling. Names parsed from text report the same errors as before.
 - `RecordData::parse` and `RecordData::parse_relative` refuse text in which a closing quote is
-  directly followed by another character: `"a""b"` and `"a"b` for TXT, `0 issue "ca.example.net"x`
-  for CAA, `1 . alpn="h2"port=443` for SVCB and HTTPS are `RecordError::Syntax` ("no whitespace
-  after the closing quote at offset N"). Before, the quote ended the field and the text behind it
-  was read as the next field, so `"a""b"` was the TXT value `ab`. An application that builds such
-  text writes a space between the fields; text the crate produced always has one, so a stored
-  `RrSet` deserializes as before. The clients read a provider's text with the same parser, and what
-  it refuses is kept as non-canonical data, never an error. A TXT record that a provider returns as
-  quoted strings with nothing between them is therefore no longer read as the strings joined:
-  `list_rrsets` and `get_rrset` report it with `RecordData::is_canonical()` false and the provider's
-  text, `add_txt_value` of the joined value puts it next to the record instead of answering
-  `AlreadyPresent`, `remove_txt_value` answers `NotPresent`, and a write keeps the record as it is.
-  The same holds for a value of another type in which a quoted field runs into the next one. Yandex
-  Cloud, and Route 53 in `list_rrsets` and `get_rrset`, already read such text this way.
+  directly followed by another character: `RecordError::Syntax`, "no whitespace after the closing
+  quote at offset N". Before, the quote ended the field and the text behind it was read as the next
+  field: `"a""b"` was the TXT value `ab`, and `1 . alpn="h2"port=443` was SVCB or HTTPS data with
+  two parameters. Both are now refused. Text of this shape that was refused for another reason
+  (`"a"b` for TXT, `0 issue "ca.example.net"x` for CAA) is refused with the new text. An application
+  that builds such text writes a space between the fields; text the crate produced always has one,
+  so a stored `RrSet` deserializes as before. The clients read a provider's text with the same
+  parser, and what it refuses is kept as non-canonical data, never an error. A TXT record that a
+  provider returns as quoted strings with nothing between them is therefore no longer read as the
+  strings joined: `list_rrsets` and `get_rrset` report it with `RecordData::is_canonical()` false
+  and the provider's text, `add_txt_value` of the joined value puts it next to the record instead of
+  answering `AlreadyPresent`, `remove_txt_value` answers `NotPresent`, and a write keeps the record
+  as it is. The same holds for a value of another type in which a quoted field runs into the next
+  one. Yandex Cloud, and Route 53 in `list_rrsets` and `get_rrset`, already read such text this way.
 - `RecordData::from_wire` refuses SVCB and HTTPS data whose `mandatory` parameter lists its keys out
   of strictly increasing order or lists one twice (RFC 9460 section 8; section 2.2 calls such a
   record malformed): `RecordError::Syntax`, "the keys of the mandatory parameter are not in strictly
