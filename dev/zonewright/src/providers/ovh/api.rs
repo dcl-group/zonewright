@@ -734,18 +734,29 @@ impl Api {
     }
 
     /// The error of a refresh that failed after the operation's record changes were stored:
-    /// `error` with that said first. Kinds without a text of their own (`RateLimited`,
-    /// `ZoneNotFound`, `ProxyAuth` and the kinds no refresh returns) keep what they say. Every
-    /// kind says that the call may have changed the provider's state (`Error::maybe_applied`):
-    /// the record changes are stored, whatever became of the refresh.
+    /// `error` with that said first ([`Api::unpublished_notice`]). Every kind says that the call
+    /// may have changed the provider's state (`Error::maybe_applied`): the record changes are
+    /// stored, whatever became of the refresh.
     pub(super) fn unpublished(&self, error: Error) -> Error {
+        self.unpublished_notice(error).with_maybe_applied(true)
+    }
+
+    /// `error`, the error of a failed refresh, with the notice in front that record changes are
+    /// stored and not published. Kinds without a text of their own (`RateLimited`,
+    /// `ZoneNotFound`, `ProxyAuth` and the kinds no refresh returns) keep what they say. What
+    /// the error says of the call (`Error::maybe_applied`) is left as it is: for a read that
+    /// sends the refresh an earlier write owes, the refresh is the only request of the call
+    /// that changes anything, and its own answer says whether it may have been applied.
+    pub(super) fn unpublished_notice(&self, error: Error) -> Error {
         let prefixed = |detail: &Detail| {
             self.http
                 .detail(&format!("{UNPUBLISHED}: {}", detail.as_str()))
         };
-        let maybe_applied = true;
         match error {
-            Error::Transient { detail, .. } => Error::Transient {
+            Error::Transient {
+                detail,
+                maybe_applied,
+            } => Error::Transient {
                 detail: prefixed(&detail),
                 maybe_applied,
             },
@@ -753,43 +764,65 @@ impl Api {
                 status,
                 detail,
                 code,
-                ..
+                maybe_applied,
             } => Error::Rejected {
                 status,
                 detail: prefixed(&detail),
                 code,
                 maybe_applied,
             },
-            Error::InvalidInput { detail, code, .. } => Error::InvalidInput {
+            Error::InvalidInput {
+                detail,
+                code,
+                maybe_applied,
+            } => Error::InvalidInput {
                 detail: prefixed(&detail),
                 code,
                 maybe_applied,
             },
-            Error::Forbidden { detail, .. } => Error::Forbidden {
+            Error::Forbidden {
+                detail,
+                maybe_applied,
+            } => Error::Forbidden {
                 detail: prefixed(&detail),
                 maybe_applied,
             },
-            Error::Auth { detail, .. } => Error::Auth {
+            Error::Auth {
+                detail,
+                maybe_applied,
+            } => Error::Auth {
                 detail: prefixed(&detail),
                 maybe_applied,
             },
-            Error::Protocol { detail, .. } => Error::Protocol {
+            Error::Protocol {
+                detail,
+                maybe_applied,
+            } => Error::Protocol {
                 detail: prefixed(&detail),
                 maybe_applied,
             },
-            Error::Conflict { detail, .. } => Error::Conflict {
+            Error::Conflict {
+                detail,
+                maybe_applied,
+            } => Error::Conflict {
                 detail: prefixed(&detail),
                 maybe_applied,
             },
-            Error::PreconditionFailed { detail, .. } => Error::PreconditionFailed {
+            Error::PreconditionFailed {
+                detail,
+                maybe_applied,
+            } => Error::PreconditionFailed {
                 detail: prefixed(&detail),
                 maybe_applied,
             },
-            Error::Config { detail, .. } => Error::Config {
+            Error::Config {
+                detail,
+                maybe_applied,
+            } => Error::Config {
                 detail: prefixed(&detail),
                 maybe_applied,
             },
-            other => other.with_maybe_applied(maybe_applied),
+            other => other,
         }
     }
 }

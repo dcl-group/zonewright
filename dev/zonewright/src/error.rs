@@ -280,8 +280,11 @@ impl Error {
     ///   could be established, a connect timeout included), or the provider answered it with a
     ///   refusal, and no request before it in the same call may have been applied. A failure of
     ///   an operation that only reads (`check`, `list_zones`, `list_rrsets`, `get_rrset`) is of
-    ///   this kind; nic.ru's reads are the exception, since they first commit or roll back what
-    ///   an unfinished write of this process left staged.
+    ///   this kind, with two exceptions. nic.ru's reads first commit or roll back what an
+    ///   unfinished write of this process left staged, and OVHcloud's `get_rrset` and
+    ///   `list_rrsets` first send the zone refresh that an earlier write of this client still
+    ///   owes. That request is judged like any other: a read whose refresh the provider refused
+    ///   answers `false`, and one whose refresh may have been carried out answers `true`.
     /// - `true`: unknown. A request that changes the provider's state may have been carried
     ///   out, by this failure or before it in the same call: a timeout or a broken connection
     ///   after the connection was established, a 5xx answer, a redirect in answer to a write,

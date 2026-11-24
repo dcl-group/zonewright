@@ -238,6 +238,11 @@ impl Ovh {
     }
 
     /// Runs the read `work` in `zone`, after a refresh when one is owed.
+    ///
+    /// The record changes that the refresh would publish were stored by an earlier call, which
+    /// reported them. This call sends the refresh and nothing else that changes state, so a
+    /// failed refresh says of it what its own answer says (`Error::maybe_applied`): false when
+    /// the provider refused it, true when it may have been carried out.
     async fn settled<T>(
         &self,
         zone: &DomainName,
@@ -247,7 +252,7 @@ impl Ovh {
             self.api
                 .refresh(zone)
                 .await
-                .map_err(|e| self.api.unpublished(e))?;
+                .map_err(|e| self.api.unpublished_notice(e))?;
         }
         work.await
     }

@@ -93,9 +93,13 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   (`Capabilities::atomic_rrset_write` is false), and for a delete the client repeats whose first
   attempt got no answer and whose repeat is answered 429, 401 or 403. Beget, reg.ru and nic.ru
   answer a refused write with status 200 and state the error in the body; at these three a refusal
-  of a write says `true` as well. So does an RFC 2136 update answered with the TSIG error BADKEY or
-  BADSIG and an empty MAC: RFC 8945 requires that answer to be unsigned, so the client cannot verify
-  that the server sent it. `Error::with_maybe_applied` sets the flag for an implementation of
+  of a write says `true` as well. A failed read answers `false`, with two exceptions: nic.ru's reads
+  first commit or roll back what an unfinished write of the same process left staged, and OVHcloud's
+  `get_rrset` and `list_rrsets` first send the zone refresh an earlier write of the same client
+  still owes; such a read answers `true` when that request may have been carried out and `false`
+  when the provider refused it. An RFC 2136 update answered with the TSIG error BADKEY or BADSIG and
+  an empty MAC says `true` too: RFC 8945 requires that answer to be unsigned, so the client cannot
+  verify that the server sent it. `Error::with_maybe_applied` sets the flag for an implementation of
   `Provider` outside the crate; of the constructors, `Error::transient` and `Error::protocol` build
   the error with the flag set and the others with it unset.
 - `rfc2136`: the setting `max_transfer_mib` (`Rfc2136Config::max_transfer_mib`, 1 to 1024,

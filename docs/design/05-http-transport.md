@@ -371,12 +371,18 @@ a whole rrset, which can hold values another writer added after the read: it is 
     and no change, is not reported.
   - An error keeps a flag its origin set by itself: the poller, whose every failure follows an
     accepted write (section 3.7), the clients' "accepted but unreadable" errors, nic.ru's failed
-    commit or rollback, OVHcloud's failed refresh, which sets it on an error of any kind because the
-    record changes are stored by then.
+    commit or rollback, OVHcloud's failed refresh at the end of a write, which sets it on an error
+    of any kind because the record changes are stored by then.
   - The rule does not ask which method was called. An operation that only reads sends no request
-    that changes state, so its errors have no flag. nic.ru's reads are the exception, because they
-    first commit or roll back what an unfinished write of the same process left staged (section
-    11.3); such a request is reported like any other.
+    that changes state, so its errors have no flag. There are two exceptions. nic.ru's reads first
+    commit or roll back what an unfinished write of the same process left staged (section 11.3), and
+    OVHcloud's `get_rrset` and `list_rrsets` first send the zone refresh an earlier write of the
+    same client still owes. Such a request is reported like any other. For OVHcloud's reads that
+    means the refresh's own answer decides: a refusal of it says `false`, a refresh that may have
+    been carried out says `true`. The read does not force the flag as the write does: the record
+    changes the refresh would publish were stored and reported by the earlier call, and the refresh
+    is the only request of the read that changes anything. The error text still says that changes
+    are stored and not published.
   - Which variants have the field: all that a call can return. The checks made before any request
     (`Unsupported`, `UnsupportedRecordType`, `NameOutsideZone`, a local `InvalidInput`, `Config`)
     normally come first and answer `false`, but nothing in the type keeps a client from deciding one

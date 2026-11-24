@@ -986,6 +986,68 @@ async fn ovh_failed_refresh_is_reported_and_repeated() {
     assert_eq!(published_txt(&mock), ["\"AAA\"", "\"BBB\""]);
 }
 
+/// A read sends the refresh an earlier write owes, and that refresh is the only request of the
+/// read that changes anything. When the provider refuses it, the read's error says that the
+/// call changed nothing (`Error::maybe_applied`); when its outcome is unknown, the error says
+/// so. The write whose own record change is stored says that it may have changed the state
+/// whatever became of its refresh.
+#[tokio::test]
+async fn ovh_read_with_a_refused_refresh_says_it_changed_nothing() {
+    let (mock, client) = setup().await;
+    let refused = || {
+        Fault::on("POST", REFRESH).respond(
+            403,
+            r#"{"class":"Client::Forbidden","message":"User not granted for this request"}"#,
+        )
+    };
+    mock.faults().push(refused());
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Forbidden, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    mock.faults().clear();
+
+    // The reads refresh first; the refresh is refused again.
+    for list in [false, true] {
+        mock.faults().push(refused());
+        let before = refreshes(&mock);
+        let e = if list {
+            client.list_rrsets(&zone()).await.unwrap_err()
+        } else {
+            client
+                .get_rrset(&zone(), &name(), RecordType::TXT)
+                .await
+                .unwrap_err()
+        };
+        mock.faults().clear();
+        assert_eq!(e.kind(), ErrorKind::Forbidden, "{e:?}");
+        assert!(e.to_string().contains("not published"), "{e}");
+        assert_eq!(refreshes(&mock), before + 1);
+        assert!(!e.maybe_applied(), "{e:?}");
+        assert!(!settled(&mock));
+    }
+
+    // A refresh whose outcome is unknown: every attempt is answered 503.
+    for _ in 0..3 {
+        mock.faults().push(Fault::on("POST", REFRESH).status(503));
+    }
+    let e = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap_err();
+    mock.faults().clear();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.to_string().contains("not published"), "{e}");
+    assert!(e.maybe_applied(), "{e:?}");
+
+    // Without the fault the read publishes and answers.
+    let found = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap();
+    assert!(found.is_some());
+    assert!(settled(&mock));
+}
+
 /// A changed value staged by another writer that did not refresh is published by the next
 /// operation in the zone, even one that writes nothing: a refresh covers the whole zone. An
 /// operation that fails after it reached the provider refreshes; one that fails before any
