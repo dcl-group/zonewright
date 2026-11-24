@@ -9,15 +9,34 @@ use super::{RecordData, RecordError, RecordType};
 const MAX_TAG: usize = 255;
 
 /// CAA data: `<flags> <tag> "<value>"`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Tags are case-insensitive (RFC 8659 section 4.1: "Matching of tags is case insensitive") and
+/// canonical data holds them in lower case, whichever way the data was made: [`Caa::to_data`],
+/// the text parser and the wire decoder all lower-case the tag, so `Issue` and `issue` give the
+/// same [`RecordData`]. Two `Caa` values are equal when their flags and values are equal and
+/// their tags differ at most in the case of ASCII letters; `Caa::from_data(&caa.to_data()?)?`
+/// is therefore always equal to `caa`, with its tag in lower case.
+#[derive(Clone, Debug)]
 pub struct Caa {
     /// Flags; see [`Caa::CRITICAL`].
     pub flags: u8,
-    /// The property tag: 1 to 255 characters of `[a-z0-9]`.
+    /// The property tag: 1 to 255 characters of `[A-Za-z0-9]`, in either case. A value read by
+    /// [`Caa::from_data`] has it in lower case.
     pub tag: String,
     /// The property value, not case-folded and not interpreted.
     pub value: Vec<u8>,
 }
+
+impl PartialEq for Caa {
+    /// Tags are compared without regard to the case of ASCII letters; flags and values exactly.
+    fn eq(&self, other: &Caa) -> bool {
+        self.flags == other.flags
+            && self.tag.eq_ignore_ascii_case(&other.tag)
+            && self.value == other.value
+    }
+}
+
+impl Eq for Caa {}
 
 impl Caa {
     /// The issuer critical flag.
@@ -28,18 +47,26 @@ impl Caa {
         self.flags & Caa::CRITICAL != 0
     }
 
-    /// The canonical `RecordData`. Fails for a tag outside `[a-z0-9]` or longer than 255
-    /// characters.
+    /// The canonical `RecordData`, with the tag in lower case. Fails for a tag that is empty,
+    /// longer than 255 characters or has a character outside `[A-Za-z0-9]`.
     pub fn to_data(&self) -> Result<RecordData, RecordError> {
         Rdata::Caa(self.clone()).into_data()
     }
 
-    /// Reads canonical CAA data; `NotCanonical` for raw provider text.
+    /// Reads canonical CAA data; `NotCanonical` for raw provider text. The tag is in lower
+    /// case.
     pub fn from_data(data: &RecordData) -> Result<Caa, RecordError> {
         match data.rdata(RecordType::CAA)? {
             Rdata::Caa(caa) => Ok(caa),
             _ => Err(syntax("not CAA data")),
         }
+    }
+
+    /// The value with its tag in lower case, the canonical shape. The characters of the tag
+    /// are checked when the value is encoded.
+    pub(crate) fn normalized(mut self) -> Caa {
+        self.tag.make_ascii_lowercase();
+        self
     }
 
     pub(crate) fn parse_tokens(tokens: &[Token<'_>]) -> Result<Caa, RecordError> {
@@ -81,7 +108,8 @@ impl Caa {
     }
 }
 
-/// A tag is 1 to 255 octets of `[a-z0-9]`.
+/// A tag in canonical shape is 1 to 255 octets of `[a-z0-9]`: the letters RFC 8659 section 4.1
+/// allows in either case, lower-cased by every path that builds a value.
 fn check_tag(tag: &[u8]) -> Result<(), RecordError> {
     if tag.is_empty() {
         return Err(syntax("the CAA tag is empty"));
@@ -93,7 +121,7 @@ fn check_tag(tag: &[u8]) -> Result<(), RecordError> {
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     {
-        return Err(syntax("the CAA tag must consist of a-z and 0-9"));
+        return Err(syntax("the CAA tag must consist of letters a-z and digits"));
     }
     Ok(())
 }

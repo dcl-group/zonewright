@@ -420,11 +420,12 @@ impl Rdata {
         rdata.normalize()
     }
 
-    /// Brings typed values into canonical shape (SVCB parameter order and named keys) and
-    /// checks field values that text and wire parsing cannot produce.
+    /// Brings typed values into canonical shape (SVCB parameter order and named keys, the CAA
+    /// tag in lower case) and checks field values that text and wire parsing cannot produce.
     pub(crate) fn normalize(self) -> Result<Rdata, RecordError> {
         Ok(match self {
             Rdata::Svcb(svcb) => Rdata::Svcb(svcb.normalized()?),
+            Rdata::Caa(caa) => Rdata::Caa(caa.normalized()),
             other => other,
         })
     }

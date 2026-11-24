@@ -356,5 +356,12 @@ Added later:
     typed input may list the keys in any order (section 8) and keep being sorted, by the one
     function that also normalizes them. Rejected: refusing an unsorted list everywhere, which would
     refuse valid zone-file text.
+84. **The typed CAA API lower-cases the tag.** Decided by the maintainer on 2026-11-24. Section 4.5.
+    `Caa::to_data` refused a tag with an uppercase letter that the text parser and the wire decoder
+    accept and lower-case, so the same record could be built two ways and not the third. It now
+    lower-cases as they do. `Caa` has public fields and no constructor, so the struct can still hold
+    a tag in either case; its equality ignores the case of the tag, which keeps
+    `from_data(to_data(x)) == x` and is how RFC 8659 section 4.1 matches tags. Rejected: only a
+    clearer error text, which leaves the three paths disagreeing.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

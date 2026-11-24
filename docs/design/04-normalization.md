@@ -149,8 +149,12 @@ select a value to change.
 `<flags> <tag> "<value>"`:
 
 - flags: `u8` decimal;
-- tag: 1 to 255 characters of `[a-z0-9]`, written lowercase; parsing accepts uppercase (RFC 8659
-  section 4.1: tags are matched case-insensitively);
+- tag: 1 to 255 characters of `[a-z0-9]`, written lowercase; text parsing, wire decoding and the
+  typed `Caa::to_data` all accept uppercase and lower-case it (RFC 8659 section 4.1: tags are
+  matched case-insensitively), so the three ways to make CAA data give the same value for the same
+  tag (decided by the maintainer on 2026-11-24, decision 84 of section 13.3; before, `Caa::to_data`
+  refused an uppercase letter). Two `Caa` values compare equal when their tags differ only in case,
+  so `from_data(to_data(x))` equals `x`;
 - value: always written as one quoted string with the escapes of section 4.4 and no length limit
   other than the RDATA size; parsing accepts a quoted or an unquoted value. The value is not
   case-folded and not interpreted.

@@ -515,6 +515,20 @@ mod tests {
         }
     }
 
+    /// A CAA tag matches without regard to case (RFC 8659 section 4.1): a tag the API returns
+    /// with upper-case letters is the same canonical value as the tag in lower case.
+    #[test]
+    fn a_caa_tag_in_upper_case_is_read() {
+        let caa = RecordData::parse(RecordType::CAA, "0 issue \"ca.example.net\"").unwrap();
+        assert_eq!(
+            read(
+                RecordType::CAA,
+                &json!({"flags": 0, "tag": "Issue", "value": "ca.example.net"})
+            ),
+            caa
+        );
+    }
+
     #[test]
     fn records_are_written_in_the_documented_form() {
         for (rtype, text, item) in [

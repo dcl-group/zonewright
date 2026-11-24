@@ -67,6 +67,15 @@ All notable changes to this crate are recorded in this file. The format follows
   client lists the record as non-canonical data in the generic form; both are what they do with any
   RDATA they cannot read. Text and typed input are unchanged: `mandatory=port,alpn` and
   `SvcParam::Mandatory(vec![3, 1])` list the keys in any order and are sorted.
+- `Caa::to_data` accepts a tag with upper-case letters and writes it in lower case, as
+  `RecordData::parse` and `RecordData::from_wire` do (RFC 8659 section 4.1: "Matching of tags is
+  case insensitive"). Before, it failed with `RecordError::Syntax` for such a tag. Two `Caa` values
+  are now equal when their tags differ only in the case of ASCII letters, so
+  `Caa::from_data(&caa.to_data()?)?` equals `caa` and has the tag in lower case; code that compares
+  two `Caa` values to tell `Issue` from `issue` compares their `tag` fields instead. Gcore,
+  EdgeCenter and Azure DNS, whose APIs return the tag as a field of its own, read a CAA record whose
+  tag has upper-case letters as canonical data with the tag in lower case, as Cloudflare and
+  DigitalOcean already did; before, such a record was non-canonical data.
 
 - Clients that exchange their credentials for a token (Selectel v2, VK Cloud, Yandex Cloud,
   Cloud.ru, nic.ru, Google Cloud DNS, Azure DNS): a token is kept for at least 30 seconds, whatever

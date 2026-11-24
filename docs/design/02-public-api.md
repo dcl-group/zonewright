@@ -155,12 +155,12 @@ TLSA are fixed by their RFCs, so these structs are exhaustive.
 
 Each has `to_data` and `from_data`. `SvcParam` is `#[non_exhaustive]`.
 
-`to_data` fails only for field values that have no valid encoding (a CAA tag outside `[a-z0-9]`,
-duplicate SVCB parameter keys, data too long). `from_data` fails with `NotCanonical` for raw
-provider text and with `Syntax` when the text is not valid RDATA of the struct's type. Because
-`RecordData` carries no type, data of another type whose text happens to parse is accepted; taking
-the data from an `RrSet` of the right type is what makes the conversion meaningful. `Svcb::to_data`
-produces data valid for both `RecordType::SVCB` and `RecordType::HTTPS`.
+`to_data` fails only for field values that have no valid encoding (a CAA tag with a character that
+is not an ASCII letter or digit, duplicate SVCB parameter keys, data too long). `from_data` fails
+with `NotCanonical` for raw provider text and with `Syntax` when the text is not valid RDATA of the
+struct's type. Because `RecordData` carries no type, data of another type whose text happens to
+parse is accepted; taking the data from an `RrSet` of the right type is what makes the conversion
+meaningful. `Svcb::to_data` produces data valid for both `RecordType::SVCB` and `RecordType::HTTPS`.
 
 ### 2.4 Provider identifiers
 

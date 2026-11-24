@@ -636,13 +636,77 @@ fn caa_typed() {
     let data = caa.to_data().unwrap();
     assert_eq!(data.as_str(), "128 issuewild \"ca.example.net\"");
     assert_eq!(Caa::from_data(&data).unwrap(), caa);
+    // RFC 8659 section 4.1: "Matching of tags is case insensitive". A tag in upper case is
+    // lower-cased, as the text parser and the wire decoder lower-case it, so the three ways to
+    // make CAA data agree.
     let upper = Caa {
         flags: 0,
-        tag: "Issue".to_owned(),
-        value: Vec::new(),
+        tag: "IssueWild".to_owned(),
+        value: b"CA.example.net".to_vec(),
     };
     assert!(!upper.is_critical());
-    assert!(matches!(upper.to_data(), Err(RecordError::Syntax { .. })));
+    let data = upper.to_data().unwrap();
+    assert_eq!(data.as_str(), "0 issuewild \"CA.example.net\"");
+    assert_eq!(
+        data,
+        parse(RecordType::CAA, "0 ISSUEWILD \"CA.example.net\"")
+    );
+    assert_eq!(
+        data,
+        RecordData::from_wire(RecordType::CAA, b"\x00\x09ISSUEWILDCA.example.net").unwrap()
+    );
+    // The round trip gives an equal value, with the tag in lower case.
+    let read = Caa::from_data(&data).unwrap();
+    assert_eq!(read, upper);
+    assert_eq!(read.tag, "issuewild");
+    assert_eq!(read.value, upper.value);
+    assert_eq!(read.to_data().unwrap(), data);
+    // Equality ignores the case of the tag and nothing else.
+    assert_ne!(
+        upper,
+        Caa {
+            value: b"ca.example.net".to_vec(),
+            ..upper.clone()
+        }
+    );
+    assert_ne!(
+        upper,
+        Caa {
+            flags: Caa::CRITICAL,
+            ..upper.clone()
+        }
+    );
+    assert_ne!(
+        upper,
+        Caa {
+            tag: "issue".to_owned(),
+            ..upper.clone()
+        }
+    );
+    // What is not a tag in either case stays refused.
+    for tag in ["is-sue", "issue ", "\u{130}ssue", "\u{212a}"] {
+        let bad = Caa {
+            tag: tag.to_owned(),
+            ..upper.clone()
+        };
+        assert!(
+            matches!(bad.to_data(), Err(RecordError::Syntax { .. })),
+            "{tag:?}"
+        );
+    }
+    let long = Caa {
+        tag: "A".repeat(256),
+        ..upper.clone()
+    };
+    assert_eq!(long.to_data(), Err(RecordError::TooLong));
+    let longest = Caa {
+        tag: "A".repeat(255),
+        ..upper.clone()
+    };
+    assert_eq!(
+        Caa::from_data(&longest.to_data().unwrap()).unwrap().tag,
+        "a".repeat(255)
+    );
     let empty = Caa {
         flags: 0,
         tag: String::new(),
