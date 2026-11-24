@@ -160,6 +160,16 @@ impl Request {
         Request::new(Method::GET, url).idempotent()
     }
 
+    /// A `GET` request that is sent once: the status request of one look at a provider-side
+    /// operation (design section 3.7). The transport repeats nothing and waits for nothing, so
+    /// one look is one request, and the poller alone decides when the next one is made: a look
+    /// that is throttled or lost is followed by the next look after the poller's wait. With
+    /// [`Request::get`] the transport would repeat such a request up to twice inside one look
+    /// and sleep the stated wait each time, outside the bound the poller keeps.
+    pub(crate) fn look(url: Url) -> Request {
+        Request::new(Method::GET, url)
+    }
+
     /// Marks the request idempotent: it is retried after a connection error, a timeout, a 5xx
     /// answer and a 429 answer, at most three attempts in all.
     pub(crate) fn idempotent(mut self) -> Request {

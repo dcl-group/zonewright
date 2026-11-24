@@ -607,5 +607,16 @@ Added later:
       answer that is truncated or for another question, which was decoded and is not an answer to
       the question, so that "cannot be read" would stop meaning what it says; a new variant of
       `Answer`, a change of the public type for a distinction one caller needs.
+101.  **One poll of a provider-side operation is one status request.** 2026-11-24. Section 3.7. The
+      status request is a `GET`, and the transport repeated it like any idempotent request: up to
+      three requests in one poll, with a sleep of up to 30 s before each repeat when the answer
+      stated a wait. The bound that decision 72 and the rustdoc of the five polling settings state
+      (59 or 119 waits of at most 30 s, 29.5 or 59.5 minutes) counted the poller's waits only, so
+      under sustained throttling an operation could take three times as long and send three times
+      the status requests. The five clients now send the status request once (`Request::look`), and
+      the poller, which follows a throttled or lost poll with the next one since decision 72, is the
+      only place that waits. Rejected: stating the larger bound, which keeps two layers that each
+      wait for the same answer; a setting, for a choice no application has a reason to make
+      differently.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

@@ -63,7 +63,8 @@ pub struct HetznerConfig {
     ///
     /// The number of looks is bounded, and through it the time: an action still running after 120
     /// looks is `Error::Transient`, and a look the provider throttles, or one that gets no answer
-    /// or a server error, counts as a look and is followed by another. Between two looks the client
+    /// or a server error, counts as a look and is followed by another. A look is one status
+    /// request: it is sent once and not repeated inside the look. Between two looks the client
     /// waits for the interval, or, after a look whose answer states a wait (a rate-limit answer, or
     /// a 503 with `Retry-After`), for that time when it is longer, up to 30 seconds; a stated wait
     /// over 30 seconds ends the waiting with `Error::Transient`.

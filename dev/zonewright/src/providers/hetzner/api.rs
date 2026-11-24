@@ -675,7 +675,8 @@ impl Api {
             .path("/actions")
             .id(&id.to_string())
             .build()?;
-        let response = self.http.send(&Request::get(url)).await?;
+        // One look is one request: the poller decides when to look again.
+        let response = self.http.send(&Request::look(url)).await?;
         if !response.is_success() {
             return Err(self.refusal(&response));
         }

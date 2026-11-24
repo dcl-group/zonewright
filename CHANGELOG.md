@@ -325,17 +325,20 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   oversized answer is `Error::Protocol` as before.
 - Hetzner, Route 53, Google Cloud DNS, Yandex Cloud and Cloud.ru, whose writes complete through an
   operation the client polls: a poll that fails with a rate-limit answer, or with no answer or a 5xx
-  answer after the transport's attempts, no longer ends the operation while polls remain. The client
-  waits for the polling interval, or for the time the answer states when that is longer and at most
-  30 seconds (a rate-limit answer, or a `503` with `Retry-After`), and polls again; before, the
-  operation ended with `Error::Transient` although the provider had accepted the write, which under
-  throttling of the status request (Route 53's `GetChange`) made an application repeat writes that
-  had succeeded. The failed poll counts toward the maximum number of polls, so one operation makes
-  no more status requests than before; a poll refused in any other way, a rate-limit answer or a
-  `503` that asks for more than 30 seconds, and the failure of the last poll are `Error::Transient`
-  as before. The two answers that state a wait follow one rule: the client neither polls again
-  sooner than the provider asked nor waits longer than 30 seconds for one poll. One wait can now be
-  up to 30 seconds where the interval is shorter.
+  answer, no longer ends the operation while polls remain. The client waits for the polling
+  interval, or for the time the answer states when that is longer and at most 30 seconds (a
+  rate-limit answer, or a `503` with `Retry-After`), and polls again; before, the operation ended
+  with `Error::Transient` although the provider had accepted the write, which under throttling of
+  the status request (Route 53's `GetChange`) made an application repeat writes that had succeeded.
+  The failed poll counts toward the maximum number of polls, and a poll is now one status request:
+  the request is sent once, where the transport repeated a throttled or failed one up to twice
+  inside a poll and waited up to 30 seconds each time. So one operation makes no more status
+  requests than its maximum number of polls, fewer than before under throttling, and the time
+  between two status requests is the client's wait alone; a poll refused in any other way, a
+  rate-limit answer or a `503` that asks for more than 30 seconds, and the failure of the last poll
+  are `Error::Transient` as before. The two answers that state a wait follow one rule: the client
+  neither polls again sooner than the provider asked nor waits longer than 30 seconds for one poll.
+  One wait can now be up to 30 seconds where the interval is shorter.
 - Stored configuration (`AnyProvider::from_json` and the `from_json` of each client):
   - A settings or credentials text that is a JSON array is refused with `Error::Config`. Every error
     text said that each of the two has to be a JSON object, but an array was read as the object with

@@ -828,9 +828,10 @@ impl Api {
     // the changes in this request have not propagated"; "INSYNC indicates that the changes have
     // propagated to all Route 53 DNS servers"; `NoSuchChange`, 404.
     async fn change_status(&self, id: &str) -> Result<PollStep<()>, Error> {
-        let response = self
-            .get(|u| u.path("/2013-04-01/change").id(id), &mut [])
-            .await?;
+        // One look is one request, signed and sent once: the transport repeats nothing, and
+        // the poller decides when to look again.
+        let url = self.url(|u| u.path("/2013-04-01/change").id(id), &mut [])?;
+        let response = self.http.send(&self.signed(Method::GET, url, None)).await?;
         if !response.is_success() {
             return Err(self.refusal(&response));
         }
@@ -1379,5 +1380,38 @@ mod tests {
                 .count(Some("POST"), "/2013-04-01/hostedzone/*/rrset/"),
             1
         );
+
+        // A status request that is throttled or fails is not repeated by the transport: one look
+        // is one request, so the number of status requests and the wait between them are the
+        // poller's, as the documented bound on the wait says.
+        for (value, fault) in [
+            (
+                "t503",
+                zonewright_mock::Fault::on("GET", "/2013-04-01/change/*")
+                    .always()
+                    .status(503),
+            ),
+            (
+                "t429",
+                zonewright_mock::Fault::on("GET", "/2013-04-01/change/*")
+                    .always()
+                    .rate_limited("1"),
+            ),
+        ] {
+            mock.log().clear();
+            mock.faults().push(fault);
+            let e = client
+                .add_txt_value(&zone, &name, &Txt::new(value).unwrap(), None)
+                .await
+                .unwrap_err();
+            mock.faults().clear();
+            assert_eq!(e.kind(), ErrorKind::Transient, "{value}: {e:?}");
+            assert!(e.maybe_applied(), "{value}: {e:?}");
+            assert_eq!(
+                mock.log().count(Some("GET"), "/2013-04-01/change/*"),
+                3,
+                "{value}"
+            );
+        }
     }
 }

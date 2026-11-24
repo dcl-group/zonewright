@@ -347,5 +347,34 @@ mod tests {
                 .count(Some("POST"), "/v1/zones/*/rrsets/*/TXT/actions/add_records"),
             1
         );
+
+        // A status request that is throttled or fails is not repeated by the transport: one look
+        // is one request, so the number of status requests and the wait between them are the
+        // poller's, as the documented bound on the wait says.
+        for (value, fault) in [
+            (
+                "t503",
+                zonewright_mock::Fault::on("GET", "/v1/actions/*")
+                    .always()
+                    .status(503),
+            ),
+            (
+                "t429",
+                zonewright_mock::Fault::on("GET", "/v1/actions/*")
+                    .always()
+                    .rate_limited("1"),
+            ),
+        ] {
+            mock.log().clear();
+            mock.faults().push(fault);
+            let e = client
+                .add_txt_value(&zone, &name, &Txt::new(value).unwrap(), None)
+                .await
+                .unwrap_err();
+            mock.faults().clear();
+            assert_eq!(e.kind(), ErrorKind::Transient, "{value}: {e:?}");
+            assert!(e.maybe_applied(), "{value}: {e:?}");
+            assert_eq!(mock.log().count(Some("GET"), "/v1/actions/*"), 3, "{value}");
+        }
     }
 }

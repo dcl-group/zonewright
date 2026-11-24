@@ -349,12 +349,21 @@ Every network call has a timeout, retries are bounded (section 5.3), and polling
   down the conditional-write path of section 3.4 (one re-run, then `Error::Conflict`) when the
   provider reports that its condition on the old set did not hold.
 - A poll that fails with `Error::RateLimited` or `Error::Transient` (the provider throttles the
-  status request, or the request gets no answer or a 5xx after the transport's attempts) does not
-  end the operation while polls remain: such a failure says nothing about the write, and ending
-  there turned an accepted write into an error whenever the status request was throttled (decided by
-  the maintainer on 2026-11-24). The failed poll counts toward the maximum, and the next one is made
-  after the interval, or after the wait the answer states when that is longer. A stated wait over 30
-  s, the longest the transport sleeps through itself (section 5.3), ends the polling instead.
+  status request, or the request gets no answer or a 5xx) does not end the operation while polls
+  remain: such a failure says nothing about the write, and ending there turned an accepted write
+  into an error whenever the status request was throttled (decided by the maintainer on 2026-11-24).
+  The failed poll counts toward the maximum, and the next one is made after the interval, or after
+  the wait the answer states when that is longer. A stated wait over 30 s, the longest the transport
+  sleeps through itself (section 5.3), ends the polling instead.
+- One poll is one status request. The request is a `GET`, which the transport would repeat up to
+  twice like any idempotent request (section 5.3), sleeping through a stated wait of up to 30 s each
+  time: a throttled poll was then three status requests and up to 60 s inside the transport before
+  the poller waited once more, three times the bound stated below. The five clients therefore send
+  the status request as a request that is sent once (`Request::look`), and the poller alone decides
+  when the next one is made. Nothing is lost by that: a poll that is throttled or gets no answer is
+  followed by the next poll, which is the repeat, and a cached token the provider rejects is
+  replaced before the next poll. What it costs is that such a poll uses up one of the 60 or 120
+  where the transport's repeat used none.
 - The two answers that state a wait follow one rule: a rate-limit answer, whose wait
   `Error::RateLimited` carries, and a 503 with `Retry-After`. The transport does not repeat a 503
   that asks for more than 30 s and returns `Error::Transient`, which carries no wait; a poller that
@@ -363,11 +372,11 @@ Every network call has a timeout, retries are bounded (section 5.3), and polling
   transport therefore reports the stated wait of a 503 it returns as an error to the poll that is
   under way, through a value the poll's future carries (the private module `scoped`, as for the
   listing of section 5.4), and the poller treats it as it treats the wait of a rate-limit answer:
-  the longer of it and the interval up to 30 s, the end of the polling above that. This holds also
-  where the transport does not repeat the status request at all, and for the last 503 of a request
-  it did repeat. A 503 without `Retry-After` states nothing and is followed by a poll after the
-  interval. The public error is unchanged: an ended polling is `Error::Transient` with
-  `maybe_applied` set, as for every poll that fails.
+  the longer of it and the interval up to 30 s, the end of the polling above that. The transport
+  does not repeat the status request, so every 503 answer to it reaches the poller this way. A 503
+  without `Retry-After` states nothing and is followed by a poll after the interval. The public
+  error is unchanged: an ended polling is `Error::Transient` with `maybe_applied` set, as for every
+  poll that fails.
 - An operation still running after the last poll, a poll that fails in any other way, the failure of
   the last poll, or an accepted write whose answer cannot be read (no operation, change or action in
   the expected form, or a status the client does not know) is `Error::Transient`: the write was
@@ -389,13 +398,14 @@ Every network call has a timeout, retries are bounded (section 5.3), and polling
   operation is done, and their sources say nothing of name servers.
 
 The worst-case duration of one operation is therefore a sum of bounded terms: lock wait, at most
-three attempts of each idempotent request at `request_timeout` each plus back-off, pacing delays
-(section 5.7), and the waits between the polls: one fewer than the maximum number of polls, each the
-interval or, after a poll whose answer states a wait (a rate-limit answer or a 503), that wait of up
-to 30 s when it is longer. With the default intervals that is at most 59 or 119 waits of 30 s, 29.5
-or 59.5 minutes, when every poll is told to wait; the rustdoc of the five settings states the
-figures. The crate does not impose a single deadline on top, because cutting an operation at an
-arbitrary point is exactly what the caller can already do by dropping the future.
+three attempts of each idempotent request at `request_timeout` each plus back-off, one attempt of
+each status request, pacing delays (section 5.7), and the waits between the polls: one fewer than
+the maximum number of polls, each the interval or, after a poll whose answer states a wait (a
+rate-limit answer or a 503), that wait of up to 30 s when it is longer. With the default intervals
+that is at most 59 or 119 waits of 30 s, 29.5 or 59.5 minutes, when every poll is told to wait; the
+rustdoc of the five settings states the figures. The crate does not impose a single deadline on top,
+because cutting an operation at an arbitrary point is exactly what the caller can already do by
+dropping the future.
 
 ### 3.8 Zone identifiers and stale caches
 

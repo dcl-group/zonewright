@@ -611,7 +611,8 @@ impl Api {
     // Source: the OpenAPI, `GET /v1/operations/{operationId}` (200 with a `dnsv1Operation`).
     async fn operation(&self, id: &str) -> Result<Operation, Error> {
         let url = self.dns.url().path("/v1/operations").id(id).build()?;
-        let response = self.send(&Request::get(url)).await?;
+        // One look is one request: the poller decides when to look again.
+        let response = self.send(&Request::look(url)).await?;
         if !response.is_success() {
             return Err(self.refuse(&response));
         }
@@ -784,5 +785,38 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
         assert_eq!(mock.log().count(Some("GET"), "/v1/operations/*"), 3);
         assert_eq!(mock.log().count(Some("POST"), "/v1/publicRecordsSole"), 1);
+
+        // A status request that is throttled or fails is not repeated by the transport: one look
+        // is one request, so the number of status requests and the wait between them are the
+        // poller's, as the documented bound on the wait says.
+        for (value, fault) in [
+            (
+                "t503",
+                zonewright_mock::Fault::on("GET", "/v1/operations/*")
+                    .always()
+                    .status(503),
+            ),
+            (
+                "t429",
+                zonewright_mock::Fault::on("GET", "/v1/operations/*")
+                    .always()
+                    .rate_limited("1"),
+            ),
+        ] {
+            mock.log().clear();
+            mock.faults().push(fault);
+            let e = client
+                .add_txt_value(&zone, &name, &Txt::new(value).unwrap(), None)
+                .await
+                .unwrap_err();
+            mock.faults().clear();
+            assert_eq!(e.kind(), ErrorKind::Transient, "{value}: {e:?}");
+            assert!(e.maybe_applied(), "{value}: {e:?}");
+            assert_eq!(
+                mock.log().count(Some("GET"), "/v1/operations/*"),
+                3,
+                "{value}"
+            );
+        }
     }
 }

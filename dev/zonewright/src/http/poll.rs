@@ -69,7 +69,9 @@ pub(crate) enum PollStep<T> {
 /// A failed look counts as a look, so the total time stays bounded: at most `max_polls − 1`
 /// waits, each the interval or, after a look whose answer stated a wait, at most the longer of
 /// the interval and [`MAX_INLINE_WAIT`], plus the looks themselves, each of which is bounded by
-/// the transport's timeouts.
+/// the transport's timeouts. For the bound to be the poller's, a look sends its status request
+/// with `Request::look`, which the transport sends once: a request it repeated would be up to
+/// three requests and two waits of its own inside one look.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Poller {
     interval: Duration,

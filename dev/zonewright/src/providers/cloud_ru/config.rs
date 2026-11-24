@@ -62,7 +62,8 @@ pub struct CloudRuConfig {
     ///
     /// The number of polls is bounded, and through it the time: an operation still running after 60
     /// polls is `Error::Transient`, and a poll the provider throttles, or one that gets no answer
-    /// or a server error, counts as a poll and is followed by another. Between two polls the client
+    /// or a server error, counts as a poll and is followed by another. A poll is one status
+    /// request: it is sent once and not repeated inside the poll. Between two polls the client
     /// waits for the interval, or, after a poll whose answer states a wait (a rate-limit answer, or
     /// a 503 with `Retry-After`), for that time when it is longer, up to 30 seconds; a stated wait
     /// over 30 seconds ends the polling with `Error::Transient`.
