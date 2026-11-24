@@ -37,6 +37,13 @@ All notable changes to this crate are recorded in this file. The format follows
   `true`, "unknown", which claims nothing; an implementation of `Provider` outside the crate (a test
   double, for example) that wants its error to say "certainly not applied" adds
   `.with_maybe_applied(false)`.
+- `TargetName::from_wire` says what is wrong with a wire-format name. Data that ends inside the name
+  is `NameError::Truncated`, a compression pointer or a reserved label type is
+  `NameError::BadLabelType`, and octets after the root label are `NameError::TrailingData`; the
+  three variants are new. Before, all three were `NameError::BadLabelLength`, whose text describes a
+  label that is empty or longer than 63 octets. An application that matches `BadLabelLength` on the
+  result of `from_wire` has to match the new variants instead; `NameError` is `#[non_exhaustive]`,
+  so a `match` on it keeps compiling. Names parsed from text report the same errors as before.
 
 - Clients that exchange their credentials for a token (Selectel v2, VK Cloud, Yandex Cloud,
   Cloud.ru, nic.ru, Google Cloud DNS, Azure DNS): a token is kept for at least 30 seconds, whatever

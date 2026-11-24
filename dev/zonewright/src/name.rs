@@ -44,6 +44,18 @@ pub enum NameError {
     /// literal non-ASCII character ([`TargetName`] only).
     #[error("the domain name contains a malformed escape")]
     BadEscape,
+    /// The wire-format data ends inside the name: in the middle of a label, or before the root
+    /// label that ends a name ([`TargetName::from_wire`] only).
+    #[error("the wire-format domain name ends before its root label")]
+    Truncated,
+    /// The wire-format name has a compression pointer or a label of a reserved type, that is a
+    /// length octet above 63 ([`TargetName::from_wire`] only, which reads an uncompressed name).
+    #[error("the wire-format domain name has a compression pointer or a reserved label type")]
+    BadLabelType,
+    /// There are octets after the root label that ends the wire-format name
+    /// ([`TargetName::from_wire`] only, which reads exactly one name).
+    #[error("there is data after the wire-format domain name")]
+    TrailingData,
 }
 
 /// An absolute domain name in canonical form: lowercase ASCII (A-labels), every label valid,
@@ -306,7 +318,8 @@ pub(crate) enum WireNameError {
 impl WireNameError {
     fn to_name_error(self) -> NameError {
         match self {
-            WireNameError::Truncated | WireNameError::Pointer => NameError::BadLabelLength,
+            WireNameError::Truncated => NameError::Truncated,
+            WireNameError::Pointer => NameError::BadLabelType,
             WireNameError::TooLong => NameError::TooLong,
         }
     }
@@ -341,13 +354,18 @@ impl TargetName {
     }
 
     /// From one uncompressed wire-format name. The input must hold exactly one name.
+    ///
+    /// Errors: [`NameError::Empty`] for no input at all, [`NameError::Truncated`] when the input
+    /// ends inside a label or before the root label, [`NameError::BadLabelType`] for a
+    /// compression pointer or a reserved label type, [`NameError::TrailingData`] for octets after
+    /// the root label, and [`NameError::TooLong`] for more than 255 octets.
     pub fn from_wire(name: &[u8]) -> Result<TargetName, NameError> {
         if name.is_empty() {
             return Err(NameError::Empty);
         }
         let (target, used) = Self::from_wire_prefix(name).map_err(WireNameError::to_name_error)?;
         if used != name.len() {
-            return Err(NameError::BadLabelLength);
+            return Err(NameError::TrailingData);
         }
         Ok(target)
     }

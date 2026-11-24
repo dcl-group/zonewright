@@ -476,13 +476,54 @@ fn target_from_wire() {
 
     assert_eq!(TargetName::from_wire(b"\x00").unwrap(), TargetName::root());
     assert_eq!(TargetName::from_wire(b""), Err(NameError::Empty));
-    // Compression pointer.
-    assert!(TargetName::from_wire(b"\x03www\xc0\x0c").is_err());
-    // Truncated.
-    assert!(TargetName::from_wire(b"\x05ab").is_err());
-    assert!(TargetName::from_wire(b"\x03www").is_err());
-    // Bytes after the root label.
-    assert!(TargetName::from_wire(b"\x01a\x00\x00").is_err());
+    // A compression pointer, and the label types RFC 1035 section 4.1.4 reserves.
+    assert_eq!(
+        TargetName::from_wire(b"\x03www\xc0\x0c"),
+        Err(NameError::BadLabelType)
+    );
+    assert_eq!(
+        TargetName::from_wire(b"\x40a\x00"),
+        Err(NameError::BadLabelType)
+    );
+    assert_eq!(
+        TargetName::from_wire(b"\x80a\x00"),
+        Err(NameError::BadLabelType)
+    );
+    // The data ends inside a label, or before the root label.
+    assert_eq!(TargetName::from_wire(b"\x05ab"), Err(NameError::Truncated));
+    assert_eq!(TargetName::from_wire(b"\x03www"), Err(NameError::Truncated));
+    assert_eq!(TargetName::from_wire(b"\x03"), Err(NameError::Truncated));
+    // Octets after the root label.
+    assert_eq!(
+        TargetName::from_wire(b"\x01a\x00\x00"),
+        Err(NameError::TrailingData)
+    );
+    assert_eq!(
+        TargetName::from_wire(b"\x00\x01a\x00"),
+        Err(NameError::TrailingData)
+    );
+    // More than 255 octets: four labels of 63 octets and the root label are 257.
+    let mut long = Vec::new();
+    for _ in 0..4 {
+        long.push(63);
+        long.extend_from_slice(&[b'a'; 63]);
+    }
+    long.push(0);
+    assert_eq!(TargetName::from_wire(&long), Err(NameError::TooLong));
+    // None of these is reported as a label of a wrong length, which a wire-format name cannot
+    // have: a length octet is 1 to 63 or it is not a length.
+    assert_eq!(
+        NameError::Truncated.to_string(),
+        "the wire-format domain name ends before its root label"
+    );
+    assert_eq!(
+        NameError::BadLabelType.to_string(),
+        "the wire-format domain name has a compression pointer or a reserved label type"
+    );
+    assert_eq!(
+        NameError::TrailingData.to_string(),
+        "there is data after the wire-format domain name"
+    );
 }
 
 #[test]
