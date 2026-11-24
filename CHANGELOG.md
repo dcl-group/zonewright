@@ -8,6 +8,18 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ### Changed
 
+- Hetzner, Route 53, Google Cloud DNS, Yandex Cloud and Cloud.ru, whose writes complete through an
+  operation the client polls: a poll that fails with a rate-limit answer, or with no answer or a 5xx
+  answer after the transport's attempts, no longer ends the operation while polls remain. The client
+  waits for the polling interval, or for the time a rate-limit answer states when that is longer and
+  at most 30 seconds, and polls again; before, the operation ended with `Error::Transient` although
+  the provider had accepted the write, which under throttling of the status request (Route 53's
+  `GetChange`) made an application repeat writes that had succeeded. The failed poll counts toward
+  the maximum number of polls, so one operation makes no more status requests than before; a poll
+  refused in any other way, a rate-limit answer that asks for more than 30 seconds, and the failure
+  of the last poll are `Error::Transient` as before. One wait can now be up to 30 seconds where the
+  interval is shorter.
+
 - Clients that exchange their credentials for a token (Selectel v2, VK Cloud, Yandex Cloud,
   Cloud.ru, nic.ru, Google Cloud DNS, Azure DNS): `check` no longer discards the token the client
   has cached when its own exchange fails for a reason other than a refusal of the credentials, or

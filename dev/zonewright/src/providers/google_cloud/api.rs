@@ -562,7 +562,8 @@ impl Api {
     }
 
     /// Waits until `change` is `done` (design section 3.7). A change still pending after the
-    /// last look, a look that fails, or a status the client does not know is `Error::Transient`.
+    /// last look, or a status the client does not know, is `Error::Transient`, and so is a look
+    /// that fails, unless the failure is one the poller follows with another look.
     // Source: Discovery document, `changes.get`; lego googlecloud.go:275-303 polls `Changes.Get`
     // until the status is `done`.
     async fn finish(&self, zone: &str, change: Change) -> Result<Written, Error> {

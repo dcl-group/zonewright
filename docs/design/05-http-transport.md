@@ -475,7 +475,9 @@ canary credentials, and asserts that the log is not empty and contains none of t
   assumptions, marked in the code, and neither can cause a write.
 - `RateGate`: at most one request per configured interval per client, for providers with
   undocumented limits (reg.ru 1000 ms, Beget 1000 ms, nic.ru 500 ms; `min_request_interval_ms`).
-- `Poller`: the bounded polling of section 3.7.
+- `Poller`: the bounded polling of section 3.7. A look that fails with `RateLimited` or `Transient`
+  is followed by another while looks remain; a client's look therefore reports a status it cannot
+  read as the end of the polling (`PollStep::Failed`), not as a failed look.
 - `pager::collect`: one page loop over a cursor the client defines (page number, offset, token),
   with the hard limit `MAX_PAGES` = 1000 and `Error::Protocol` for a cursor that does not advance;
   the helpers `next_page_of_total` and `next_token` compute the common cursors. Route 53, whose

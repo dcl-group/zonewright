@@ -559,15 +559,15 @@ Behavior that the design fixes because the generic sections cannot:
   the API's deletion match is exact) or a zone under another ID is `Conflict`, which both layers
   repeat once; a delete whose rrset is gone is done. lego's two-change replacement and its
   whole-rrset cleanup are not copied, nor its treatment of a `404` to a change as success. A
-  `pending` change is polled with `changes.get` (section 3.7); a look that fails, a change still
-  pending or an unknown status is `Transient`. Errors: the message is `error.message` (token
-  endpoint `error_description`), the provider code `error.errors[0].reason` (the body shape of
-  google-api-go-client, which lego uses; no Cloud DNS page shows it); `413` (the quotas page) is a
-  rate limit like `429`, except that either status with the reason `quotaExceeded` (a resource
-  quota, "an impending change would exceed your current quota") is `Rejected` with that code and is
-  not repeated. rrdata are presentation format (RFC 1035 section 5, per the discovery document):
-  names with the trailing dot, a dotless name or `@` is non-canonical data; TXT is read by the
-  strict parser (quoted strings, or one unquoted string as lego writes) and written quoted;
+  `pending` change is polled with `changes.get` (section 3.7); a look that fails and is not followed
+  by another, a change still pending or an unknown status is `Transient`. Errors: the message is
+  `error.message` (token endpoint `error_description`), the provider code `error.errors[0].reason`
+  (the body shape of google-api-go-client, which lego uses; no Cloud DNS page shows it); `413` (the
+  quotas page) is a rate limit like `429`, except that either status with the reason `quotaExceeded`
+  (a resource quota, "an impending change would exceed your current quota") is `Rejected` with that
+  code and is not repeated. rrdata are presentation format (RFC 1035 section 5, per the discovery
+  document): names with the trailing dot, a dotless name or `@` is non-canonical data; TXT is read
+  by the strict parser (quoted strings, or one unquoted string as lego writes) and written quoted;
   canonical text with a backslash is not sent, nor TXT rrdata over 1000 characters (counted on the
   text sent). An rrset with `routingPolicy` or `signatureRrdatas` is skipped (`NotPlainRecords`) and
   refused (`Rejected`). TTL 1 to 2147483647 (int32, "positive integer"); default 120 (lego);

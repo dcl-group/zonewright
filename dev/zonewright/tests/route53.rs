@@ -1141,8 +1141,8 @@ async fn route53_rrset_record_limit() {
     assert_eq!(remove(&client, "v7").await.unwrap(), RemoveOutcome::Removed);
 }
 
-/// The change is polled until `INSYNC`; a poll that fails is `Transient` (the write was accepted,
-/// its outcome is unknown); a change that stays `PENDING` keeps the add waiting through look
+/// The change is polled until `INSYNC`; a poll that is refused is `Transient` (the write was
+/// accepted, its outcome is unknown); a change that stays `PENDING` keeps the add waiting through look
 /// after look, with the batch sent once. That the looks are bounded, and that the add then ends
 /// with `Transient`, is the unit test `a_change_that_stays_pending_is_transient_after_the_last_look`
 /// in `src/providers/route53/api.rs` with a lowered bound: the production bound of 60 looks at
@@ -1728,6 +1728,27 @@ async fn route53_throttled_read_is_retried() {
     add(&client, "BBB").await.unwrap();
     assert_eq!(mock.log().count(Some("GET"), RRSETS), 4);
     assert_eq!(mock.control().txt_values(NAME), ["AAA", "BBB"]);
+}
+
+/// Route 53 throttles `GetChange` like any other request. A look at an accepted change that is
+/// throttled through all its attempts does not end the write: the next look is made after the
+/// interval and finds the change `INSYNC`, and the batch is sent once.
+#[tokio::test]
+async fn route53_throttled_look_is_followed_by_another() {
+    let (mock, client) = setup().await;
+    mock.control().set_pending_polls(1);
+    mock.faults().push(
+        Fault::on("GET", STATUS)
+            .skip(1)
+            .times(3)
+            .respond(400, error_body("Throttling", "Rate exceeded")),
+    );
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    // One look that finds the change pending, three throttled attempts of the second look,
+    // and the look that finds it done.
+    assert_eq!(mock.log().count(Some("GET"), STATUS), 5);
+    assert_eq!(writes(&mock), 1);
+    assert_eq!(mock.control().txt_values(NAME), ["AAA"]);
 }
 
 /// A throttled change batch is not repeated: it is sent once and the result is

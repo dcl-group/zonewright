@@ -66,6 +66,10 @@ pub struct HetznerConfig {
     /// the default interval, 119 minutes with the largest. The operation keeps the lock of its
     /// name while it waits, and one that changes both the records and the TTL of an rrset waits
     /// for two actions.
+    ///
+    /// A look the provider throttles, or one that gets no answer or a server error, counts as
+    /// a look and is followed by another; after a throttled look the client waits for the time
+    /// the provider states, up to 30 seconds, when that is longer than the interval.
     pub action_poll_ms: u64,
 }
 

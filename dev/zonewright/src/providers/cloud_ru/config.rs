@@ -64,6 +64,10 @@ pub struct CloudRuConfig {
     /// one provider-side operation at most 59 intervals plus the time of the polls themselves:
     /// 59 seconds with the default interval, 59 minutes with the largest. The write keeps the
     /// lock of its name while it waits.
+    ///
+    /// A poll the provider throttles, or one that gets no answer or a server error, counts as
+    /// a poll and is followed by another; after a throttled poll the client waits for the time
+    /// the provider states, up to 30 seconds, when that is longer than the interval.
     #[serde(default = "default_poll_ms")]
     pub operation_poll_ms: u64,
     /// DNS API endpoint; default `https://dns.api.cloud.ru`.

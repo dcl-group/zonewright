@@ -1116,7 +1116,8 @@ async fn cloud_ru_provider_code_never_carries_a_credential() {
 
 /// The operation is polled until it is done; an operation done in the write's answer is not
 /// polled; one that finishes with an error is `Rejected` with the provider's message and nothing
-/// changed; a poll that keeps failing is `Transient`, and the repeat converges.
+/// changed; a poll that fails with a server error is followed by another; a poll that is refused
+/// is `Transient`, and the repeat converges.
 #[tokio::test]
 async fn cloud_ru_operations_are_polled() {
     let (mock, client) = setup().await;
@@ -1140,13 +1141,23 @@ async fn cloud_ru_operations_are_polled() {
     }
     assert_eq!(values(&mock), ["AAA", "BBB"]);
 
+    // One look fails with all its attempts (three answers 500): the polling goes on, and the
+    // next look finds the operation done.
+    let before = polls();
     mock.faults()
         .push(Fault::on("GET", OPERATIONS).times(3).status(500));
-    let e = add(&client, "CCC").await.unwrap_err();
+    assert_eq!(add(&client, "CCC").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(polls(), before + 4, "three failed attempts and one look");
+
+    // A look that fails in a way another look cannot cure ends the polling at once.
+    let before = polls();
+    mock.faults().push(Fault::on("GET", OPERATIONS).status(403));
+    let e = add(&client, "DDD").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert_eq!(polls(), before + 1);
     // The write was accepted; its outcome is unknown to the client. A repeat converges.
     assert_eq!(
-        add(&client, "CCC").await.unwrap(),
+        add(&client, "DDD").await.unwrap(),
         AddOutcome::AlreadyPresent
     );
 }

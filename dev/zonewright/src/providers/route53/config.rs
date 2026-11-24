@@ -71,6 +71,10 @@ pub struct Route53Config {
     /// change at most 59 intervals plus the time of the polls themselves: 118 seconds with the
     /// default interval, 59 minutes with the largest. The operation keeps the lock of its name
     /// while it waits.
+    ///
+    /// A poll the provider throttles, or one that gets no answer or a server error, counts as
+    /// a poll and is followed by another; after a throttled poll the client waits for the time
+    /// the provider states, up to 30 seconds, when that is longer than the interval.
     #[serde(default = "default_change_poll_ms")]
     pub change_poll_ms: u64,
     /// API endpoint: scheme and host only; default `https://route53.amazonaws.com`.

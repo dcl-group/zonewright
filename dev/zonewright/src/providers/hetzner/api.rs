@@ -690,7 +690,8 @@ impl Api {
 
     /// Waits until the action has finished, looking at it again as `poller` says. An action
     /// that failed is `Error::Rejected` with the provider's message; one still running after
-    /// the last look, or a look that fails, is `Error::Transient` (design section 3.7).
+    /// the last look is `Error::Transient`, and so is a look that fails, unless the failure is
+    /// one the poller follows with another look (design section 3.7).
     // Source: the reference, Actions: "An action should be waited upon, until it reaches either
     // the `success` or `error` state. Avoid polling the action's state too frequently"; lego
     // hetznerv1.go:187 to 209.
@@ -708,9 +709,9 @@ impl Api {
     }
 
     /// What one look at an action says. An action whose status is none of `running`,
-    /// `success` and `error` is `Error::Transient`: the write was accepted and its state cannot
-    /// be read, so the outcome is unknown (design section 3.7). It is built as `Transient` here
-    /// because the action the write returned is evaluated outside the poller.
+    /// `success` and `error` ends the wait with `Error::Transient`: the write was accepted and
+    /// its state cannot be read, so the outcome is unknown (design section 3.7). It is built as
+    /// `Transient` here because the action the write returned is evaluated outside the poller.
     fn step(&self, action: Action) -> Result<PollStep<()>, Error> {
         Ok(match action.status.as_str() {
             "running" => PollStep::Pending,
@@ -730,14 +731,14 @@ impl Api {
                     code: provider_code,
                 })
             }
-            _ => {
-                return Err(Error::Transient {
-                    detail: Detail::constant(
-                        "the provider accepted the change, but its action has an unknown \
-                         status; the outcome is unknown",
-                    ),
-                });
-            }
+            // `Failed`, not `Err`: another look would read the same status, so the wait ends
+            // here, while a look that could not be made is followed by another.
+            _ => PollStep::Failed(Error::Transient {
+                detail: Detail::constant(
+                    "the provider accepted the change, but its action has an unknown \
+                     status; the outcome is unknown",
+                ),
+            }),
         })
     }
 

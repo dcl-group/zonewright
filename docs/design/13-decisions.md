@@ -271,5 +271,12 @@ Added later:
     `from_json`, which names its type. The error texts did not change. Code that a provider's API
     decides (the error-message extractor, zone lookup and `check`) is not merged, also where the
     versions of two clients look alike.
+72. **Polling goes on through a look that is throttled or lost.** Decided by the maintainer on
+    2026-11-24. Section 3.7. A look that fails with `RateLimited` or `Transient` says nothing about
+    the write the provider accepted; ending the operation there made the application repeat a write
+    that had succeeded, and under throttling of the status request that was the common outcome. The
+    failed look counts toward the maximum number of looks, so the duration stays bounded; a stated
+    wait over 30 s ends the polling, as it ends the transport's own waiting. Any other failure of a
+    look still ends it at once.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

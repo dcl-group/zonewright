@@ -1303,8 +1303,8 @@ async fn google_cloud_provider_code_never_carries_a_credential() {
 }
 
 /// A pending change is looked at until it is done; a change done at once is not looked at; a
-/// look that keeps failing, and a status the client does not know, are `Transient`, and a repeat
-/// converges.
+/// look that fails with a server error is followed by another; a look that is refused, and a
+/// status the client does not know, are `Transient`, and a repeat converges.
 #[tokio::test]
 async fn google_cloud_changes_are_polled() {
     let (mock, client) = setup().await;
@@ -1322,14 +1322,24 @@ async fn google_cloud_changes_are_polled() {
     add(&client, "BBB").await.unwrap();
     assert_eq!(mock.log().count(Some("GET"), CHANGE_GET), 3, "done at once");
 
+    // One look fails with all its attempts (three answers 500): the polling goes on, and the
+    // next look finds the change done.
     mock.control().set_change_polls(1);
+    let looks = mock.log().count(Some("GET"), CHANGE_GET);
     mock.faults()
         .push(Fault::on("GET", CHANGE_GET).times(3).status(500));
-    let e = add(&client, "CCC").await.unwrap_err();
+    assert_eq!(add(&client, "CCC").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(mock.log().count(Some("GET"), CHANGE_GET), looks + 4);
+
+    // A look that fails in a way another look cannot cure ends the polling at once.
+    let looks = mock.log().count(Some("GET"), CHANGE_GET);
+    mock.faults().push(Fault::on("GET", CHANGE_GET).status(403));
+    let e = add(&client, "EEE").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert_eq!(mock.log().count(Some("GET"), CHANGE_GET), looks + 1);
     // The change was accepted; its outcome is unknown to the client. A repeat converges.
     assert_eq!(
-        add(&client, "CCC").await.unwrap(),
+        add(&client, "EEE").await.unwrap(),
         AddOutcome::AlreadyPresent
     );
 

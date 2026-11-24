@@ -565,7 +565,8 @@ impl Api {
     }
 
     /// Waits until `operation` is done (design section 3.7). An operation still running after
-    /// the last poll, or a poll that fails, is `Error::Transient`.
+    /// the last poll is `Error::Transient`, and so is a poll that fails, unless the failure is
+    /// one the poller follows with another poll.
     async fn finish(&self, operation: Operation) -> Result<Written, Error> {
         if operation.done {
             return Ok(self.outcome(operation));

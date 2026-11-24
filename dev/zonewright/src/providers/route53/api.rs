@@ -835,12 +835,14 @@ impl Api {
         match status.as_deref() {
             Some(INSYNC) => Ok(PollStep::Done(())),
             Some(PENDING) => Ok(PollStep::Pending),
-            _ => Err(Error::Transient {
+            // `Failed`, not `Err`: another look would read the same answer, so polling stops
+            // here, while a look that could not be made is followed by another.
+            _ => Ok(PollStep::Failed(Error::Transient {
                 detail: Detail::constant(
                     "the provider accepted the change, but its change status is not in the \
                      expected form; the outcome is unknown",
                 ),
-            }),
+            })),
         }
     }
 

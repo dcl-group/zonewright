@@ -346,18 +346,27 @@ Every network call has a timeout, retries are bounded (section 5.3), and polling
 - An operation that finished with an error is `Error::Rejected` with the provider's message, or goes
   down the conditional-write path of section 3.4 (one re-run, then `Error::Conflict`) when the
   provider reports that its condition on the old set did not hold.
-- An operation still running after the last poll, a poll that fails, or an accepted write whose
-  answer cannot be read (no operation, change or action in the expected form, or a status the client
-  does not know) is `Error::Transient`: the write was accepted and its outcome is unknown. Repeating
-  the call is safe.
+- A poll that fails with `Error::RateLimited` or `Error::Transient` (the provider throttles the
+  status request, or the request gets no answer or a 5xx after the transport's attempts) does not
+  end the operation while polls remain: such a failure says nothing about the write, and ending
+  there turned an accepted write into an error whenever the status request was throttled (decided by
+  the maintainer on 2026-11-24). The failed poll counts toward the maximum, and the next one is made
+  after the interval, or after the wait the rate-limit answer states when that is longer. A stated
+  wait over 30 s, the longest the transport sleeps through itself (section 5.3), ends the polling
+  instead.
+- An operation still running after the last poll, a poll that fails in any other way, the failure of
+  the last poll, or an accepted write whose answer cannot be read (no operation, change or action in
+  the expected form, or a status the client does not know) is `Error::Transient`: the write was
+  accepted and its outcome is unknown. Repeating the call is safe.
 - The operation returns only after the provider-side operation is done. It never waits for DNS
   propagation.
 
 The worst-case duration of one operation is therefore a sum of bounded terms: lock wait, at most
 three attempts of each idempotent request at `request_timeout` each plus back-off, pacing delays
-(section 5.7), and `interval × maximum polls`. The crate does not impose a single deadline on top,
-because cutting an operation at an arbitrary point is exactly what the caller can already do by
-dropping the future.
+(section 5.7), and `interval × maximum polls`, where the wait after a throttled poll can be the
+provider's stated wait of up to 30 s instead of the interval. The crate does not impose a single
+deadline on top, because cutting an operation at an arbitrary point is exactly what the caller can
+already do by dropping the future.
 
 ### 3.8 Zone identifiers and stale caches
 
