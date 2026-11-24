@@ -31,6 +31,17 @@ pub(super) const DEFAULT_TTL: u32 = 60;
 pub(super) const TTL_MIN: u32 = 1;
 pub(super) const TTL_MAX: u32 = 86_400;
 
+/// The most a zone transfer may take on the wire when the setting is not given, in MiB: a
+/// thousand messages of the largest size the framing carries (65535 octets, RFC 1035 section
+/// 4.2.2), several hundred thousand records of a typical zone. This was the client's fixed
+/// bound before it became a setting.
+pub(super) const DEFAULT_TRANSFER_MIB: u32 = 64;
+
+/// The range of `max_transfer_mib`. The lower bound holds any single message; the upper bound
+/// is the client's own: four times it, the bound on the records held once decoded, is 4 GiB.
+pub(super) const TRANSFER_MIB_MIN: u32 = 1;
+pub(super) const TRANSFER_MIB_MAX: u32 = 1024;
+
 /// The DNS port (RFC 1035 section 4.2.2; lego appends 53 when the configured nameserver has no
 /// port, providers/dns/rfc2136/rfc2136.go, `NewDNSProviderConfig`).
 pub(super) const DEFAULT_PORT: u16 = 53;
@@ -70,6 +81,24 @@ pub struct Rfc2136Config {
     /// carries a TTL on the wire.
     #[serde(default = "default_ttl", deserialize_with = "ttl_or_default")]
     pub ttl: RrsetTtl,
+    /// The most a zone transfer may take on the wire, in MiB: 1 to 1024; default 64. An absent
+    /// key and `null` mean the default.
+    ///
+    /// `list_rrsets` reads the zone by a transfer (AXFR). What is counted is every octet read
+    /// from the connection in one attempt of the transfer, the two-octet length prefix of each
+    /// message included; a transfer that goes beyond it ends with
+    /// [`Error::Protocol`](crate::Error::Protocol) and nothing is returned. The value also
+    /// bounds the memory of a listing: the records held once decoded, counted as a fixed part
+    /// per record plus its owner name and its data as held, are bounded at four times the
+    /// value (256 MiB by default, 4 GiB at the largest setting), and the listing built from
+    /// them takes memory of the same order again. Lower the value to bound what a server can
+    /// make the application hold; raise it for a zone that does not fit. The other bounds of
+    /// a transfer (100 000 messages, the time limits) are not settings.
+    #[serde(
+        default = "default_max_transfer_mib",
+        deserialize_with = "max_transfer_mib_or_default"
+    )]
+    pub max_transfer_mib: u32,
 }
 
 /// The default of `algorithm`.
@@ -80,6 +109,16 @@ fn default_algorithm() -> String {
 /// The default of `ttl`.
 fn default_ttl() -> RrsetTtl {
     RrsetTtl::Explicit(Ttl::clamped(DEFAULT_TTL))
+}
+
+/// The default of `max_transfer_mib`.
+fn default_max_transfer_mib() -> u32 {
+    DEFAULT_TRANSFER_MIB
+}
+
+/// `max_transfer_mib`, with `null` read as the default.
+fn max_transfer_mib_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(Option::<u32>::deserialize(d)?.unwrap_or_else(default_max_transfer_mib))
 }
 
 /// `algorithm`, with `null` read as the default.
@@ -101,6 +140,7 @@ impl Rfc2136Config {
             key_name,
             algorithm: default_algorithm(),
             ttl: default_ttl(),
+            max_transfer_mib: default_max_transfer_mib(),
         }
     }
 
@@ -142,11 +182,18 @@ impl Rfc2136Config {
                 ));
             }
         };
+        if !(TRANSFER_MIB_MIN..=TRANSFER_MIB_MAX).contains(&self.max_transfer_mib) {
+            return Err(config("max_transfer_mib must be between 1 and 1024"));
+        }
+        let max_transfer_octets = usize::try_from(self.max_transfer_mib)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(1024 * 1024);
         let secret = decode_secret(&credentials.secret)?;
         Ok(Settings {
             server,
             key: Key::new(key_name, algorithm, secret),
             ttl,
+            max_transfer_octets,
         })
     }
 }
@@ -157,6 +204,8 @@ pub(super) struct Settings {
     pub(super) server: Server,
     pub(super) key: Key,
     pub(super) ttl: u32,
+    /// `max_transfer_mib` in octets.
+    pub(super) max_transfer_octets: usize,
 }
 
 /// Where the server is.
@@ -267,6 +316,40 @@ mod tests {
             host: h.to_owned(),
             port,
         }
+    }
+
+    /// `max_transfer_mib`: 64 when absent or `null`, the number otherwise; what is not a
+    /// non-negative integer is refused by the parser.
+    #[test]
+    fn transfer_limit_key() {
+        let parse = |extra: &str| {
+            serde_json::from_str::<Rfc2136Config>(&format!(
+                r#"{{"server":"192.0.2.1","key_name":"k"{extra}}}"#
+            ))
+        };
+        assert_eq!(parse("").unwrap().max_transfer_mib, DEFAULT_TRANSFER_MIB);
+        assert_eq!(DEFAULT_TRANSFER_MIB, 64);
+        assert_eq!(
+            parse(r#","max_transfer_mib":null"#)
+                .unwrap()
+                .max_transfer_mib,
+            64
+        );
+        assert_eq!(
+            parse(r#","max_transfer_mib":8"#).unwrap().max_transfer_mib,
+            8
+        );
+        for bad in [r#""8""#, "-1", "1.5", "4294967296"] {
+            assert!(
+                parse(&format!(r#","max_transfer_mib":{bad}"#)).is_err(),
+                "{bad}"
+            );
+        }
+        let config = Rfc2136Config::new("192.0.2.1".to_owned(), "k".to_owned());
+        assert_eq!(config.max_transfer_mib, 64);
+        // The setting is written back as a number.
+        let stored = serde_json::to_value(&config).unwrap();
+        assert_eq!(stored["max_transfer_mib"], 64);
     }
 
     #[test]

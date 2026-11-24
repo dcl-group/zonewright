@@ -1668,6 +1668,16 @@ async fn rfc2136_config_validation() {
         ),
         (serde_json::json!({ "ttl": 0 }), good.clone(), "ttl"),
         (serde_json::json!({ "ttl": 86401 }), good.clone(), "ttl"),
+        (
+            serde_json::json!({ "max_transfer_mib": 0 }),
+            good.clone(),
+            "max_transfer_mib",
+        ),
+        (
+            serde_json::json!({ "max_transfer_mib": 1025 }),
+            good.clone(),
+            "max_transfer_mib",
+        ),
         // The context refuses anything but loopback addresses.
         (
             serde_json::json!({ "server": "ns1.example.org" }),
@@ -1740,7 +1750,7 @@ async fn rfc2136_config_validation() {
     }
     // `null` for the optional keys means the default; IPv6 loopback is a loopback address.
     let settings = format!(
-        r#"{{"server":"{}","key_name":"{KEY}","algorithm":null,"ttl":null}}"#,
+        r#"{{"server":"{}","key_name":"{KEY}","algorithm":null,"ttl":null,"max_transfer_mib":null}}"#,
         mock.server()
     );
     let client = AnyProvider::from_json(
@@ -3454,6 +3464,66 @@ async fn rfc2136_listing_reads_what_a_server_may_send() {
     assert_eq!(dname.len(), 1);
     assert!(!dname[0].is_canonical());
     assert_eq!(dname[0].as_str(), "\\# 6 03737562c00c");
+}
+
+/// The size limit of a zone transfer is the setting `max_transfer_mib`: a zone of about 1.3 MiB
+/// on the wire is listed with the default (64) and with 2, and with 1 the listing fails with
+/// `Protocol` naming the setting, after one transfer (the failure is not transient) and with
+/// nothing returned. The bounds of the setting are 1 and 1024.
+#[tokio::test]
+async fn rfc2136_transfer_limit_is_a_setting() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    control.add_record(soa_record());
+    // 28 TXT records of 49980 octets of data each (196 character-strings of 255 octets): about
+    // 1.3 MiB of RDATA.
+    const BULK: usize = 28;
+    for i in 0..BULK {
+        let mut rdata = Vec::new();
+        for chunk in 0..196 {
+            rdata.push(255);
+            rdata.extend_from_slice(format!("{i:03}-{chunk:03}-").as_bytes());
+            rdata.extend_from_slice(&[b'x'; 247]);
+        }
+        control.add_record(MockRecord {
+            name: "bulk.example.org.".to_owned(),
+            rtype: RecordType::TXT.code().unwrap(),
+            ttl: 300,
+            rdata,
+        });
+    }
+    let with_limit = |mib: u32| {
+        let mut config = settings(&mock, KEY);
+        config.max_transfer_mib = mib;
+        Rfc2136::new(config, credentials(STANDARD_SECRET), &context())
+    };
+    assert_eq!(settings(&mock, KEY).max_transfer_mib, 64);
+
+    let listed = list(&client).await.unwrap();
+    let bulk = listed
+        .rrsets
+        .iter()
+        .find(|set| set.name() == &dn("bulk.example.org"))
+        .unwrap();
+    assert_eq!(bulk.records().len(), BULK);
+    let two = with_limit(2).unwrap();
+    assert_eq!(list(&two).await.unwrap().rrsets.len(), listed.rrsets.len());
+
+    let one = with_limit(1).unwrap();
+    let before = transfers(&mock);
+    let err = list(&one).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Protocol, "{err:?}");
+    assert!(err.to_string().contains("max_transfer_mib"), "{err}");
+    assert_eq!(transfers(&mock) - before, 1, "not repeated");
+    // The other operations of the same client are not affected.
+    assert_eq!(add(&one, "v1").await.unwrap(), AddOutcome::Created);
+
+    for mib in [0, 1025, u32::MAX] {
+        let err = with_limit(mib).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Config, "{mib}: {err:?}");
+        assert!(err.to_string().contains("max_transfer_mib"), "{mib}: {err}");
+    }
+    assert!(with_limit(1024).is_ok());
 }
 
 /// Every way a transfer can fail ends the listing with an error and no records: a forged MAC in

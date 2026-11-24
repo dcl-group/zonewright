@@ -29,6 +29,15 @@ All notable changes to this crate are recorded in this file. The format follows
   requests were applied. `Error::with_maybe_applied` sets the flag for an implementation of
   `Provider` outside the crate.
 
+- `rfc2136`: the setting `max_transfer_mib` (`Rfc2136Config::max_transfer_mib`, 1 to 1024,
+  default 64) is the most a zone transfer, which is how `list_rrsets` reads a zone, may take on the
+  wire, in MiB: every octet read from the connection in one attempt counts, the length prefix of
+  each message included. A transfer that goes beyond it fails with `Error::Protocol` naming the
+  setting. The records held once decoded are bounded at four times the value. Before, 64 MiB and 256
+  MiB were constants, so a zone that did not fit could not be listed and the bound could not be
+  lowered. A stored configuration without the key behaves as before. `Rfc2136Config` is
+  `#[non_exhaustive]`, so the new field breaks no build.
+
 ### Changed
 
 - `Error::Transient` and `Error::Protocol` have a new field, `maybe_applied: bool`. Both variants

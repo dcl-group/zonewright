@@ -387,5 +387,14 @@ Added later:
     (RFC 8305), which opens connections that are then thrown away and is more than one exchange per
     attempt needs; a fixed per-address timeout, which is one more setting and does not adapt to the
     number of addresses.
+87. **RFC 2136: the size limit of a zone transfer is a setting, `max_transfer_mib`.** Decided by the
+    maintainer on 2026-11-24. Section 11.3. The bound of 64 MiB on the wire was a constant: an
+    application with a larger zone could not list it, and one that wanted to bound what a server
+    makes it hold could not lower it. The setting is 1 to 1024 MiB with 64 as the default, so stored
+    configurations behave as before; the bound on the decoded records stays four times the limit,
+    one number for both, since the ratio is a property of the format. Rejected: separate settings
+    for the decoded size, the message count and the deadline factor, which no application has asked
+    for and which interact (a limit on decoded size below the wire limit makes the wire limit
+    unreachable).
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

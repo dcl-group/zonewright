@@ -52,7 +52,7 @@ impl Rfc2136 {
     /// record-level read takes none.
     pub(super) async fn list_zone(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         rrsets::check_list(self, zone)?;
-        let records = axfr::transfer(&self.transport, zone).await?;
+        let records = axfr::transfer(&self.transport, zone, self.transfer_limits).await?;
         build(zone, records)
     }
 }

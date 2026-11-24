@@ -132,6 +132,7 @@ differences:
   zone's name before first use and serves accounts whose role is granted on a zone rather than on
   the folder. Zones without a configured ID are looked up in the folder; of several zones with the
   same name only a public one is used, and two public ones are `Error::Config`.
+- `rfc2136`: `max_transfer_mib` is added, the size limit of a zone transfer (below).
 
 Behavior that the design fixes because the generic sections cannot:
 
@@ -260,11 +261,17 @@ Behavior that the design fixes because the generic sections cannot:
     SOA; another serial in a signed closing message is `Transient`, as are a cut connection,
     SERVFAIL, a read timeout and the deadline, repeated as a query is. Section 3.7 sets no overall
     deadline because every part of an operation is bounded; a transfer has up to 100 000 parts, so
-    one attempt is bounded at 20 times `request_timeout`. Each attempt is also bounded at 64 MiB on
-    the wire, 100 000 messages and 256 MiB of records held once decoded; reaching one is `Protocol`
-    naming it. Values are read as `get_rrset` reads them, so a listed set the record-level
-    operations can address is `Unchanged` when written back; glue and occluded sets are listed but
-    answer `Rejected`, and SOA and apex NS are listed but not writable. DNSKEY, RRSIG, NSEC, NSEC3,
+    one attempt is bounded at 20 times `request_timeout`. Each attempt is also bounded in size: on
+    the wire by the setting `max_transfer_mib` (1 to 1024 MiB, default 64; every octet read from the
+    connection counts, length prefixes included), at 100 000 messages, and at four times the setting
+    for the records held once decoded (256 MiB by default); reaching one is `Protocol` naming it.
+    The size limit is a setting since 2026-11-24 (decided by the maintainer, decision 87 of section
+    13.3); before, 64 MiB was a constant. It is in MiB because a finer unit says nothing about a
+    zone, and the other bounds stay constants: the message count bounds work per message, which does
+    not grow with the zone an application expects, and the time bounds follow `request_timeout`.
+    Values are read as `get_rrset` reads them, so a listed set the record-level operations can
+    address is `Unchanged` when written back; glue and occluded sets are listed but answer
+    `Rejected`, and SOA and apex NS are listed but not writable. DNSKEY, RRSIG, NSEC, NSEC3,
     NSEC3PARAM and query or meta types are skipped as `NotPlainRecords`; CDS, CDNSKEY, ZONEMD and
     private types are listed.
   - `ContextOptions::loopback_only`: a `server` that is not a loopback IP literal is `Error::Config`

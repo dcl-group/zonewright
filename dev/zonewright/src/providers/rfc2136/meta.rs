@@ -83,6 +83,16 @@ const FIELDS: &[ConfigField] = &[
         help: "TTL of new records, in seconds.",
         advanced: true,
     },
+    ConfigField {
+        key: "max_transfer_mib",
+        secret: false,
+        required: false,
+        kind: FieldKind::Integer { min: 1, max: 1024 },
+        default: Some("64"),
+        label: "Zone transfer limit, MiB",
+        help: "The most a zone transfer (the record listing) may take on the wire, in MiB; the records held once decoded are bounded at four times this.",
+        advanced: true,
+    },
 ];
 
 /// What this version of the crate implements for RFC 2136.

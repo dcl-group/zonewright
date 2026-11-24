@@ -29,6 +29,7 @@ use crate::redact::Detail;
 use crate::rrsets;
 use crate::values;
 
+use super::axfr::Limits;
 use super::config::{self, Rfc2136Config, Rfc2136Credentials};
 use super::transport::Transport;
 use super::txt::{rcode_error, rcode_text};
@@ -48,9 +49,10 @@ use super::wire::{Builder, TYPE_SOA, rcode};
 /// SOA and the apex NS set are listed but not writable. The records a DNSSEC signer keeps
 /// (DNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM) are reported in `ZoneListing::skipped`; CDS,
 /// CDNSKEY, ZONEMD and private types are listed as plain sets, even where a signer maintains
-/// them. One attempt of a transfer is bounded at 64 MiB on the wire, 100 000 messages,
-/// 256 MiB of records held once decoded, `request_timeout` per message and 20 times
-/// `request_timeout` as a whole; up to 3 attempts are made for a transient failure, and an
+/// them. One attempt of a transfer is bounded at the setting
+/// [`max_transfer_mib`](Rfc2136Config::max_transfer_mib) on the wire (64 MiB by default),
+/// 100 000 messages, four times that setting of records held once decoded (256 MiB by
+/// default), `request_timeout` per message and 20 times `request_timeout` as a whole; up to 3 attempts are made for a transient failure, and an
 /// attempt that runs out of time is such a failure. One `list_rrsets` can therefore take up to
 /// 3 × (`connect_timeout` + 20 × `request_timeout`) plus less than 2 seconds of back-off
 /// between the attempts: 30 minutes 30 seconds, plus that back-off, with the default timeouts
@@ -73,6 +75,8 @@ pub struct Rfc2136 {
     pub(super) locks: NameLocks,
     /// TTL of new records.
     pub(super) ttl: u32,
+    /// The limits of a zone transfer, from the setting `max_transfer_mib`.
+    pub(super) transfer_limits: Limits,
 }
 
 impl fmt::Debug for Rfc2136 {
@@ -97,6 +101,7 @@ impl Rfc2136 {
             transport: Transport::new(settings.server, settings.key, ctx),
             locks: ctx.locks().clone(),
             ttl: settings.ttl,
+            transfer_limits: Limits::new(settings.max_transfer_octets),
             config,
         })
     }

@@ -46,10 +46,12 @@
 //!   - time: each read of a message has `ContextOptions::request_timeout` (the first one from
 //!     sending the query), and the attempt as a whole [`DEADLINE_FACTOR`] times that;
 //!   - octets on the wire: a length prefix below the size of a header is refused, and every
-//!     prefix is checked against [`MAX_OCTETS`] before the message is allocated;
+//!     prefix is checked against the octet limit, the setting `max_transfer_mib` (64 MiB by
+//!     default), before the message is allocated;
 //!   - messages: at most [`MAX_MESSAGES`];
 //!   - records held: their decoded size, counted as [`decoded_size`] says, at most
-//!     [`MAX_DECODED`]. The listing built from them afterwards takes memory of the same order.
+//!     [`DECODED_FACTOR`] times the octet limit. The listing built from them afterwards takes
+//!     memory of the same order.
 //!
 //!   Reaching a limit of octets, messages or records is `Error::Protocol` naming the limit; the
 //!   deadline and a read timeout are `Error::Transient`. A connection that ends before the
@@ -82,51 +84,60 @@ use super::wire::{
     self, CLASS_IN, HEADER_LEN, OPCODE_QUERY, Request, Response, TYPE_AXFR, TYPE_SOA, rcode,
 };
 
-/// The most octets a transfer may take on the wire, length prefixes included: 64 MiB. Design
-/// section 5.4 bounds an HTTP listing by pages of at most 4 MiB; a transfer has no pages, so the
-/// bound is on the whole. 64 MiB is a thousand messages of the largest size the framing carries
-/// (65535 octets, RFC 1035 section 4.2.2), several hundred thousand records of a typical zone,
-/// far more than the 10 000 entries section 5.4 guarantees for every listing. It bounds the
-/// octets read, not the memory the records take once decoded: that is [`MAX_DECODED`].
-pub(super) const MAX_OCTETS: usize = 64 * 1024 * 1024;
-
 /// The most messages a transfer may take: 100 000. A server may send one record per message
 /// (RFC 5936 section 2.2), so this covers a zone of 100 000 records even then, ten times the
 /// 10 000 entries of design section 5.4, and bounds the per-message work (parsing, HMAC) a
 /// server can cause with small messages.
 pub(super) const MAX_MESSAGES: usize = 100_000;
 
-/// The most the records of one transfer may take once decoded, counted by [`decoded_size`]:
-/// 256 MiB, four times [`MAX_OCTETS`]. A record decodes to more than its wire form: the owner
-/// name is expanded from a compression pointer into text, names inside RDATA are expanded, and
-/// each record has a fixed part. A typical record (a compressed owner of a few octets on the
-/// wire, a name of 20 to 40 characters held) takes about three times its wire size, so a zone
-/// that fits [`MAX_OCTETS`] fits this too; a transfer shaped to expand (long names behind
-/// two-octet pointers) ends here instead of taking memory.
-pub(super) const MAX_DECODED: usize = 256 * 1024 * 1024;
+/// The records of one transfer may take at most this many times the octet limit once decoded,
+/// counted by [`decoded_size`]: 256 MiB with the default limit. A record decodes to more than
+/// its wire form: the owner name is expanded from a compression pointer into text, names inside
+/// RDATA are expanded, and each record has a fixed part. A typical record (a compressed owner of
+/// a few octets on the wire, a name of 20 to 40 characters held) takes about three times its
+/// wire size, so a zone that fits the octet limit fits this too; a transfer shaped to expand
+/// (long names behind two-octet pointers) ends here instead of taking memory.
+pub(super) const DECODED_FACTOR: usize = 4;
 
 /// One attempt may take at most this many times `ContextOptions::request_timeout`, from sending
 /// the query to the closing SOA. Design section 3.7 sets no deadline over an operation because
 /// each of its parts is bounded and there are few of them; a transfer has up to [`MAX_MESSAGES`]
 /// parts, each allowed `request_timeout`, so without its own bound a server (or anyone on the
 /// path, for the unsigned messages it may insert) could keep one call open for days. With the
-/// default `request_timeout` of 30 s the factor gives 10 minutes, the time [`MAX_OCTETS`] takes
-/// at about 1 Mbit/s.
+/// default `request_timeout` of 30 s the factor gives 10 minutes, the time the default octet
+/// limit of 64 MiB takes at about 1 Mbit/s.
 pub(super) const DEADLINE_FACTOR: u32 = 20;
 
-/// The limits of one transfer; the constants above except in unit tests.
+/// The limits of one transfer: the octet limit of the settings and what follows from it, and
+/// the constants above.
 #[derive(Clone, Copy, Debug)]
-struct Limits {
+pub(super) struct Limits {
+    /// The most octets the transfer may take on the wire. What is counted is every octet read
+    /// from the connection, the length prefixes included. Design section 5.4 bounds an HTTP
+    /// listing by pages of at most 4 MiB; a transfer has no pages, so the bound is on the
+    /// whole. The limit is the setting `max_transfer_mib` (`config.rs`), 64 MiB by default: a
+    /// thousand messages of the largest size the framing carries (65535 octets, RFC 1035
+    /// section 4.2.2), several hundred thousand records of a typical zone, far more than the
+    /// 10 000 entries section 5.4 guarantees for every listing. It bounds the octets read, not
+    /// the memory the records take once decoded: that is `decoded`.
     octets: usize,
+    /// The most messages: [`MAX_MESSAGES`].
     messages: usize,
+    /// The most the records may take once decoded: [`DECODED_FACTOR`] times `octets`.
     decoded: usize,
 }
 
-const LIMITS: Limits = Limits {
-    octets: MAX_OCTETS,
-    messages: MAX_MESSAGES,
-    decoded: MAX_DECODED,
-};
+impl Limits {
+    /// The limits for a transfer of at most `octets` on the wire (the setting
+    /// `max_transfer_mib`, in octets).
+    pub(super) const fn new(octets: usize) -> Limits {
+        Limits {
+            octets,
+            messages: MAX_MESSAGES,
+            decoded: octets.saturating_mul(DECODED_FACTOR),
+        }
+    }
+}
 
 /// One record of a transfer: owner in the spelling of `wire::Reader::name`, type, TTL and the
 /// uncompressed RDATA. The closing SOA is not among them.
@@ -138,7 +149,7 @@ pub(super) struct Transferred {
     pub(super) rdata: Vec<u8>,
 }
 
-/// What a record held counts against [`MAX_DECODED`]: the size of [`Transferred`] plus the
+/// What a record held counts against the decoded limit: the size of [`Transferred`] plus the
 /// octets of its owner name text and of its RDATA as held.
 fn decoded_size(record: &Transferred) -> usize {
     size_of::<Transferred>()
@@ -151,13 +162,14 @@ fn decoded_size(record: &Transferred) -> usize {
 pub(super) async fn transfer(
     transport: &Transport,
     zone: &DomainName,
+    limits: Limits,
 ) -> Result<Vec<Transferred>, Error> {
     let request = wire::Builder::query(zone, TYPE_AXFR).finish()?;
     let mut attempt = 1;
     loop {
         let started = Instant::now();
         let mut first_rcode = None;
-        let result = transfer_once(transport, zone, &request, &mut first_rcode).await;
+        let result = transfer_once(transport, zone, &request, limits, &mut first_rcode).await;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match first_rcode {
             Some(rcode) => {
@@ -180,6 +192,7 @@ async fn transfer_once(
     transport: &Transport,
     zone: &DomainName,
     request: &Request,
+    limits: Limits,
     first_rcode: &mut Option<u8>,
 ) -> Result<Vec<Transferred>, Error> {
     let id = fastrand::u16(..);
@@ -196,7 +209,7 @@ async fn transfer_once(
         timeout: per_message,
         whole: per_message.saturating_mul(DEADLINE_FACTOR),
     };
-    read_transfer(&mut stream, &message, query, LIMITS, first_rcode).await
+    read_transfer(&mut stream, &message, query, limits, first_rcode).await
 }
 
 /// What the answer is checked against.
@@ -313,8 +326,8 @@ impl Collected<'_> {
             self.decoded = self.decoded.saturating_add(decoded_size(&kept));
             if self.decoded > self.limit {
                 return Err(protocol(
-                    "the records of the zone transfer take more than the client's limit of \
-                     256 MiB once decoded",
+                    "the records of the zone transfer take more than four times the limit set \
+                     by max_transfer_mib once decoded (256 MiB by default)",
                 ));
             }
             self.out.push(kept);
@@ -366,7 +379,8 @@ async fn read_messages<S: AsyncRead + AsyncWrite + Unpin>(
             octets = octets.saturating_add(len).saturating_add(2);
             if octets > limits.octets {
                 return Err(protocol(
-                    "the zone transfer is longer than the client's limit of 64 MiB",
+                    "the zone transfer is longer than the limit set by max_transfer_mib (64 MiB \
+                     by default)",
                 ));
             }
             messages += 1;
@@ -522,7 +536,8 @@ mod tests {
         key_named("zw-key")
     }
 
-    const UNLIMITED: Limits = LIMITS;
+    /// The limits of the default settings.
+    const UNLIMITED: Limits = Limits::new(64 * 1024 * 1024);
 
     /// One resource record, TTL 300.
     fn rr(owner: &[u8], rtype: u16, rdata: &[u8]) -> Vec<u8> {
@@ -925,6 +940,20 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Transient, "{err:?}");
         assert!(err.to_string().contains("time limit"), "{err}");
         assert!(started.elapsed() >= whole && started.elapsed() < whole + per);
+    }
+
+    /// The limits follow from the octet limit of the settings: the records held once decoded
+    /// may take four times it, and the message limit does not depend on it.
+    #[test]
+    fn limits_follow_from_the_octet_limit() {
+        let mib = 1024 * 1024;
+        for octets in [mib, 64 * mib, 1024 * mib] {
+            let limits = Limits::new(octets);
+            assert_eq!(limits.octets, octets);
+            assert_eq!(limits.decoded, octets.saturating_mul(4));
+            assert_eq!(limits.messages, MAX_MESSAGES);
+        }
+        assert_eq!(Limits::new(usize::MAX).decoded, usize::MAX);
     }
 
     /// A length prefix is checked against the octet limit before anything is allocated, and the
