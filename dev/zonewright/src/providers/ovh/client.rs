@@ -105,6 +105,13 @@ use super::records::Unstated;
 /// listing costs the zone's records plus one. A read of more than 1000 records fails with
 /// `Error::Protocol` instead of returning part of them. The type and name of every record are
 /// compared exactly on the client's side. Reads report the staged state (see above).
+///
+/// The requests for the records of one read are made four at a time, each with its own
+/// timeout and repeats, inside the operation that reads (under its name lock, and canceled
+/// with it): a read of N records takes about N / 4 round trips in a row instead of N. The
+/// sources this client is built from (the API's schema, the provider's guides and its own
+/// clients) state no rate limit of the API, so four is the client's own choice of a small
+/// number; the first record read that fails ends the read.
 pub struct Ovh {
     config: OvhConfig,
     /// The API.

@@ -65,7 +65,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::poll_fn;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderName, HeaderValue};
@@ -96,6 +99,12 @@ const X_OVH_SIGNATURE: HeaderName = HeaderName::from_static("x-ovh-signature");
 /// every record costs a request of its own (dns-update `list_at`); a zone or a name with more
 /// records than this cannot be read, which is `Error::Protocol` rather than a partial read.
 pub(super) const MAX_RECORDS: usize = 1000;
+
+/// How many records of one listing are read at a time. A read of `n` records is `n + 1`
+/// requests; made one after another under the per-name lock they took `n + 1` round trips.
+// None of the sources in the module documentation states a rate limit of the API, so the number
+// is the client's own choice: small enough that one read looks like a few clients, not a burst.
+pub(super) const READS_AT_ONCE: usize = 4;
 
 /// How many times a record whose identifier is still listed is read before the read gives up.
 // Source: Terraform, `ovhDomainZoneRecord`: a record read right after its create may answer
@@ -550,21 +559,24 @@ impl Api {
         Ok(ids)
     }
 
-    /// Every record the listing with `filter` answers, read one by one, in the listing's order.
-    /// A record that disappears between the listing and its read is left out.
+    /// Every record the listing with `filter` answers, each read by a request of its own, in
+    /// the listing's order. At most [`READS_AT_ONCE`] of these requests are under way at a time;
+    /// each is the request it was when they were made one after another, with its own timeout,
+    /// repeats and handling of a `404` ([`Api::record`]). A record that disappears between the
+    /// listing and its read is left out. The first read that fails ends the whole read with its
+    /// error, and the reads still under way are dropped.
+    ///
+    /// The reads run inside this future, not in tasks of their own: they end when the caller's
+    /// future is dropped, they stay inside whatever lock the caller holds, and what they report
+    /// to the call (`crate::applied`) reaches it.
     pub(super) async fn records(
         &self,
         zone: &DomainName,
         filter: Filter<'_>,
     ) -> Result<Vec<Record>, Error> {
         let ids = self.record_ids(zone, filter).await?;
-        let mut records = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(record) = self.record(zone, id, filter).await? {
-                records.push(record);
-            }
-        }
-        Ok(records)
+        let records = at_once(ids, READS_AT_ONCE, |id| self.record(zone, id, filter)).await?;
+        Ok(records.into_iter().flatten().collect())
     }
 
     /// `GET /domain/zone/{zone}/record/{id}`, checked against the request. `None` when the read
@@ -828,6 +840,63 @@ fn protocol(text: &'static str) -> Error {
     }
 }
 
+/// Runs `work` for every item, at most `limit` of them at a time, and returns the outputs in
+/// the order of the items. Work for an item starts when fewer than `limit` are under way, in
+/// the order of the items. The first error ends the whole: it is returned, and the work still
+/// under way is dropped.
+///
+/// Everything runs inside the returned future (no task is spawned), so it is canceled with it
+/// and polled wherever the caller is polled. The futures under way are all polled whenever one
+/// of them wakes the task, which is the cheap choice for a handful of them.
+async fn at_once<I, T, F, Fut>(items: Vec<I>, limit: usize, work: F) -> Result<Vec<T>, Error>
+where
+    F: Fn(I) -> Fut,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    let limit = limit.max(1);
+    let mut outputs: Vec<Option<T>> = Vec::new();
+    outputs.resize_with(items.len(), || None);
+    let mut waiting = items.into_iter().enumerate();
+    let mut running: Vec<(usize, Pin<Box<Fut>>)> = Vec::with_capacity(limit);
+    poll_fn(|cx| {
+        loop {
+            while running.len() < limit {
+                let Some((index, item)) = waiting.next() else {
+                    break;
+                };
+                running.push((index, Box::pin(work(item))));
+            }
+            if running.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            // Every future under way is polled, so each has registered the task's waker when
+            // this returns `Pending`.
+            let mut finished = false;
+            let mut at = 0;
+            while let Some((index, future)) = running.get_mut(at) {
+                match future.as_mut().poll(cx) {
+                    Poll::Pending => at += 1,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(output)) => {
+                        if let Some(slot) = outputs.get_mut(*index) {
+                            *slot = Some(output);
+                        }
+                        // The last one takes this place and is polled next.
+                        drop(running.swap_remove(at));
+                        finished = true;
+                    }
+                }
+            }
+            if !finished {
+                return Poll::Pending;
+            }
+            // Places are free: start the next items and poll them at once.
+        }
+    })
+    .await?;
+    Ok(outputs.into_iter().flatten().collect())
+}
+
 /// The owner name a record's `subDomain` states, as an absolute name: `null`, a missing member
 /// and `""` are the zone itself, any other name is relative to the zone. `None` for a name the
 /// sources do not describe (one with a trailing dot, `@`) or that is not a valid name.
@@ -899,15 +968,139 @@ pub(super) fn error_class(body: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CLOCK_MAX_AGE, Filter, Outgoing, ServerClock, Signer, WireRecord, checked, error_class,
-        error_message, filter_for, owner, stated_ttl,
+        CLOCK_MAX_AGE, Filter, Outgoing, ServerClock, Signer, WireRecord, at_once, checked,
+        error_class, error_message, filter_for, owner, stated_ttl,
     };
+    use crate::error::Error;
     use crate::name::DomainName;
+    use crate::redact::Detail;
     use reqwest::header::HeaderValue;
     use reqwest::{Method, Url};
     use secrecy::SecretString;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+
+    /// Counts the work under way and remembers the most there was at once; a piece of work
+    /// that is dropped before it ends is counted out as well.
+    #[derive(Default)]
+    struct Meter {
+        now: AtomicUsize,
+        most: AtomicUsize,
+        started: AtomicUsize,
+    }
+
+    struct Running<'a>(&'a Meter);
+
+    impl Meter {
+        fn enter(&self) -> Running<'_> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            Running(self)
+        }
+    }
+
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            self.0.now.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn failed() -> Error {
+        Error::Transient {
+            detail: Detail::constant("test failure"),
+            maybe_applied: false,
+        }
+    }
+
+    /// The outputs come in the order of the items whatever order the work ends in, never more
+    /// than the limit is under way, and the limit is reached: ten pieces of one second each
+    /// take three seconds four at a time.
+    #[tokio::test(start_paused = true)]
+    async fn at_once_keeps_the_order_and_the_limit() {
+        let meter = Meter::default();
+        let started = tokio::time::Instant::now();
+        // The later an item, the sooner its work ends.
+        let out = at_once((0..10u64).collect(), 4, |i| {
+            let meter = &meter;
+            async move {
+                let _running = meter.enter();
+                tokio::time::sleep(Duration::from_millis(1000 - i * 10)).await;
+                Ok(i * 2)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(out, (0..10).map(|i| i * 2).collect::<Vec<u64>>());
+        assert_eq!(meter.most.load(Ordering::SeqCst), 4);
+        assert_eq!(meter.now.load(Ordering::SeqCst), 0);
+        assert_eq!(meter.started.load(Ordering::SeqCst), 10);
+        // Places are refilled as they free up, so the whole takes less than three full waves
+        // and more than two.
+        let took = started.elapsed();
+        assert!(
+            took > Duration::from_secs(2) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
+
+        // One at a time is the sequential read; a limit of zero is read as one.
+        for limit in [1, 0] {
+            let meter = Meter::default();
+            let started = tokio::time::Instant::now();
+            let out = at_once(vec![1u64, 2, 3], limit, |i| {
+                let meter = &meter;
+                async move {
+                    let _running = meter.enter();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Ok(i)
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(out, [1, 2, 3]);
+            assert_eq!(meter.most.load(Ordering::SeqCst), 1);
+            assert_eq!(started.elapsed(), Duration::from_secs(3));
+        }
+
+        // Nothing to do, and fewer items than the limit.
+        let none: Vec<u64> = at_once(Vec::<u64>::new(), 4, |i| async move { Ok(i) })
+            .await
+            .unwrap();
+        assert!(none.is_empty());
+        let few = at_once(vec![7u64, 8], 4, |i| async move { Ok(i) })
+            .await
+            .unwrap();
+        assert_eq!(few, [7, 8]);
+    }
+
+    /// The first failure ends the whole with its error: the work under way is dropped, and
+    /// the items behind it are never started.
+    #[tokio::test(start_paused = true)]
+    async fn at_once_ends_at_the_first_error() {
+        let meter = Meter::default();
+        let started = tokio::time::Instant::now();
+        let result = at_once((0..20u64).collect(), 4, |i| {
+            let meter = &meter;
+            async move {
+                let _running = meter.enter();
+                // Item 5 fails half a second after it starts; everything else takes a second.
+                if i == 5 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    return Err(failed());
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(i)
+            }
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Transient { .. })), "{result:?}");
+        // Items 0 to 3 ran for the first second, 4 to 7 started then, and 5 failed at 1.5 s.
+        assert_eq!(started.elapsed(), Duration::from_millis(1500));
+        assert_eq!(meter.started.load(Ordering::SeqCst), 8);
+        assert_eq!(meter.now.load(Ordering::SeqCst), 0, "the rest was dropped");
+        assert_eq!(meter.most.load(Ordering::SeqCst), 4);
+    }
 
     /// A timestamp is the server's reading plus the monotonic time elapsed since; the reading is
     /// stale after the bound.

@@ -396,5 +396,16 @@ Added later:
     for the decoded size, the message count and the deadline factor, which no application has asked
     for and which interact (a limit on decoded size below the wire limit makes the wire limit
     unreachable).
+88. **OVHcloud: the records of a read are fetched four at a time.** Decided by the maintainer on
+    2026-11-24. Section 11.3. The API lists identifiers only, so a read of N records is N + 1
+    requests, and they were made one after another while the name lock was held: a zone listing of a
+    few hundred records took as many round trips in a row. Four requests are now under way at a
+    time, in the order of the listing, joined inside the operation's future so that cancellation,
+    the name lock and the per-call record of what was sent work as before. Four is the client's own
+    number: the sources the client is built from state no rate limit, and a handful of parallel
+    requests is what a few clients of one account would send anyway. The cap of 1000 records stays.
+    Rejected: tasks (a `JoinSet`), which outlive a dropped operation and report to no call;
+    `futures-util`, which only the inspector depends on, for one bounded join of a few lines; a
+    setting, until someone needs another number.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

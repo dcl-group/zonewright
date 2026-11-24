@@ -11,6 +11,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use secrecy::SecretString;
@@ -1424,6 +1425,118 @@ async fn ovh_listed_record_not_yet_readable_is_read_again() {
     );
     assert_eq!(mock.log().count(Some("GET"), RECORD), 1);
     assert_eq!(mock.log().count(Some("GET"), RECORDS), 2);
+}
+
+/// A read of several records is the listing and one request per record, and the requests for
+/// the records overlap: at most four are under way at a time, never more. Every record read is
+/// held by the mock for a while and counts the record reads that are under way when it is let
+/// go. The values come back complete.
+#[tokio::test]
+async fn ovh_records_of_a_read_are_fetched_four_at_a_time() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let values: Vec<String> = (0..10).map(|i| format!("value-{i:02}")).collect();
+    for value in &values {
+        control.insert_record(
+            "example.org",
+            NAME,
+            "TXT",
+            &format!("\"{value}\""),
+            Some(120),
+        );
+    }
+    let most = Arc::new(AtomicUsize::new(0));
+    let (log, seen) = (mock.log().clone(), most.clone());
+    mock.faults().push(
+        Fault::on("GET", RECORD)
+            .always()
+            .pass()
+            .delay(Duration::from_millis(100))
+            .run(move || {
+                let under_way = log
+                    .matching(Some("GET"), RECORD)
+                    .iter()
+                    .filter(|entry| entry.status.is_none())
+                    .count();
+                seen.fetch_max(under_way, Ordering::SeqCst);
+            }),
+    );
+    let set = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut read: Vec<String> = set
+        .records()
+        .iter()
+        .map(|data| String::from_utf8(Txt::from_data(data).unwrap().as_bytes().to_vec()).unwrap())
+        .collect();
+    read.sort();
+    assert_eq!(read, values);
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 1);
+    assert_eq!(mock.log().count(Some("GET"), RECORD), values.len());
+    let at_once = most.swap(0, Ordering::SeqCst);
+    assert!(
+        at_once <= 4,
+        "{at_once} record reads were under way at once"
+    );
+    assert!(at_once >= 2, "the record reads did not overlap");
+
+    // The whole-zone listing reads its records the same way.
+    mock.log().clear();
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    let txt_set = listing
+        .rrsets
+        .iter()
+        .find(|set| set.name() == &name() && set.rtype() == RecordType::TXT)
+        .unwrap();
+    assert_eq!(txt_set.records().len(), values.len());
+    let at_once = most.load(Ordering::SeqCst);
+    assert!(
+        at_once <= 4,
+        "{at_once} record reads were under way at once"
+    );
+    assert!(at_once >= 2, "the record reads did not overlap");
+}
+
+/// The read of one record that fails ends the whole read with that error, as when the records
+/// were read one after another, and nothing is written.
+#[tokio::test]
+async fn ovh_a_failed_record_read_fails_the_read() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let ids: Vec<u64> = (0..9)
+        .map(|i| {
+            control.insert_record(
+                "example.org",
+                NAME,
+                "TXT",
+                &format!("\"value-{i}\""),
+                Some(120),
+            )
+        })
+        .collect();
+    // The seventh record of the listing is refused.
+    let refused = format!("/1.0/domain/zone/example.org/record/{}", ids[6]);
+    mock.faults()
+        .push(Fault::on("GET", &refused).always().respond(
+            403,
+            r#"{"class":"Client::Forbidden","message":"not granted"}"#,
+        ));
+    for result in [
+        add(&client, "new").await.map(|_| ()),
+        remove(&client, "value-0").await.map(|_| ()),
+        client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .map(|_| ()),
+        client.list_rrsets(&zone()).await.map(|_| ()),
+    ] {
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Forbidden, "{e:?}");
+    }
+    assert_eq!(writes(&mock), 0);
+    assert_eq!(control.records().len(), ids.len());
 }
 
 /// A listed record that stays unreadable ends the read with `Transient` after the bounded

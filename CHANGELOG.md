@@ -131,6 +131,14 @@ All notable changes to this crate are recorded in this file. The format follows
   `Error::Transient`. The first of `n` addresses now has `1/n` of the timeout where it had all of
   it: a server that needs longer than that to accept a connection needs a longer `connect_timeout`,
   or its IP address in `server`. A `server` given as an IP address is not affected.
+- OVHcloud: the requests for the records of one read are made four at a time instead of one after
+  another. The API lists identifiers only, so a read of N records is N + 1 requests; `list_rrsets`
+  of a zone with a few hundred records, and every read at the apex, now take about a quarter of the
+  round trips in a row, and hold the name lock that much shorter. Each request keeps its timeout and
+  repeats, the first one that fails ends the read as before, and the limit of 1000 records per read
+  is unchanged. An application that counted on at most one request to the API at a time per
+  operation now sees up to four; the sources the client is built from state no rate limit of the
+  API.
 - HTTP clients: `Retry-After` on a `503` answer is honored. A request the transport repeats by
   itself (a read, a delete by identifier, a conditional write) waits for the stated time before the
   next attempt when that is longer than the back-off and at most 30 seconds; before, the header was
