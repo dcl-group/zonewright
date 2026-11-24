@@ -3,8 +3,10 @@
 //! - Framing: a two-octet length before each message (RFC 1035 section 4.2.2; RFC 7766 section
 //!   8). One new connection per attempt; the connection is closed after the answer.
 //! - Timeouts (design section 11.3): `ContextOptions::connect_timeout` covers name resolution and
-//!   the TCP connect, `ContextOptions::request_timeout` one exchange from sending the request to
-//!   having read the whole answer. A length prefix below the size of a DNS header is refused;
+//!   the TCP connect. When the server's name resolves to several addresses they are tried in
+//!   order, each within the time left divided by the addresses not yet tried, so one address
+//!   that does not answer cannot use up the time of the others. `ContextOptions::request_timeout`
+//!   covers one exchange from sending the request to having read the whole answer. A length prefix below the size of a DNS header is refused;
 //!   the framing itself bounds an answer at 65535 octets.
 //! - Every request is signed, and every answer must carry a TSIG of the key that verifies
 //!   against the request MAC (RFC 8945 sections 5.1 and 5.4); its ID, QR bit, opcode and
@@ -31,11 +33,12 @@
 //!   the RCODE when an answer was read, and the duration. No message content, no key, no MAC.
 
 use std::io::ErrorKind as IoErrorKind;
+use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::context::Context;
 use crate::error::Error;
@@ -233,11 +236,14 @@ impl Transport {
         self.request_timeout
     }
 
-    /// Resolves the server's name and connects, within `ContextOptions::connect_timeout`.
+    /// Resolves the server's name and connects, within `ContextOptions::connect_timeout`. The
+    /// addresses a name resolves to are tried in the order the resolver gave them, each within
+    /// its share of the time that is left ([`connect_any`]).
     pub(super) async fn open(&self) -> Result<TcpStream, Error> {
-        match timeout(self.connect_timeout, self.connect()).await {
+        let deadline = Instant::now() + self.connect_timeout;
+        match timeout_at(deadline, self.connect(deadline)).await {
             Ok(result) => result,
-            Err(_) => Err(transient("connecting to the DNS server timed out")),
+            Err(_) => Err(timed_out()),
         }
     }
 
@@ -265,23 +271,76 @@ impl Transport {
         }
     }
 
-    async fn connect(&self) -> Result<TcpStream, Error> {
+    /// Connects before `deadline`, which [`Transport::open`] also enforces around the whole
+    /// of this function, name resolution included.
+    async fn connect(&self, deadline: Instant) -> Result<TcpStream, Error> {
         let failed = || transient("could not connect to the DNS server");
         match &self.server {
             Server::Addr(addr) => TcpStream::connect(addr).await.map_err(|_| failed()),
             Server::Host { host, port } => {
-                let addrs = tokio::net::lookup_host((host.as_str(), *port))
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), *port))
                     .await
-                    .map_err(|_| transient("could not resolve the DNS server's name"))?;
-                for addr in addrs {
-                    if let Ok(stream) = TcpStream::connect(addr).await {
-                        return Ok(stream);
-                    }
+                    .map_err(|_| transient("could not resolve the DNS server's name"))?
+                    .collect();
+                match connect_any(addrs, deadline, TcpStream::connect).await {
+                    Ok(stream) => Ok(stream),
+                    Err(NotConnected::Refused) => Err(failed()),
+                    Err(NotConnected::TimedOut) => Err(timed_out()),
                 }
-                Err(failed())
             }
         }
     }
+}
+
+fn timed_out() -> Error {
+    transient("connecting to the DNS server timed out")
+}
+
+/// Why none of the addresses gave a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotConnected {
+    /// Every attempt failed by itself (refused, unreachable), or there was no address.
+    Refused,
+    /// At least one attempt was ended by its time share: that address may be reachable, and a
+    /// longer `connect_timeout` may connect.
+    TimedOut,
+}
+
+/// Tries `addrs` in order with `connect` and returns the first connection.
+///
+/// Every attempt is bounded: an address gets the time left until `deadline` divided by the
+/// number of addresses not yet tried, so the last one gets all that remains. An address that
+/// silently drops the connection attempt therefore costs its share and not the whole budget,
+/// and the addresses behind it are still tried; what an attempt does not use (a refusal comes
+/// back at once) is left to the later ones. The price is that the first of `n` addresses has
+/// `1/n` of the budget where it had all of it when attempts were unbounded: a server whose
+/// name has several addresses and that takes longer than its share to accept needs a longer
+/// `connect_timeout`. No attempt runs past `deadline`.
+///
+/// `connect` is a parameter so that the schedule can be tested without a network.
+async fn connect_any<A, S, F, Fut>(
+    addrs: Vec<A>,
+    deadline: Instant,
+    mut connect: F,
+) -> Result<S, NotConnected>
+where
+    F: FnMut(A) -> Fut,
+    Fut: Future<Output = std::io::Result<S>>,
+{
+    let mut failure = NotConnected::Refused;
+    let mut left = u32::try_from(addrs.len()).unwrap_or(u32::MAX);
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // `left` is at least 1 here: it counts this address.
+        let share = remaining.checked_div(left).unwrap_or(remaining);
+        left = left.saturating_sub(1);
+        match timeout(share, connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(_)) => {}
+            Err(_) => failure = NotConnected::TimedOut,
+        }
+    }
+    Err(failure)
 }
 
 /// True when the server may have carried out the update of an exchange that got as far as a
@@ -347,4 +406,135 @@ pub(super) fn unix_now() -> Result<u64, Error> {
 pub(super) fn backoff(attempt: u32) -> Duration {
     let base = BACKOFF_STEP_MS.saturating_mul(u64::from(attempt));
     Duration::from_millis(base.saturating_add(fastrand::u64(0..=base / 4)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// What a scripted address does when it is connected to.
+    #[derive(Clone, Copy)]
+    enum Peer {
+        /// Never answers: the connection attempt stays pending.
+        Silent,
+        /// Refuses at once.
+        Refuses,
+        /// Accepts after this long.
+        Accepts(Duration),
+    }
+
+    /// Runs `connect_any` over `peers` with `budget` and returns its result (the index of the
+    /// peer connected to), the time it took, and when each attempt started.
+    async fn run(
+        peers: &[Peer],
+        budget: Duration,
+    ) -> (Result<usize, NotConnected>, Duration, Vec<Duration>) {
+        let started = Instant::now();
+        let attempts = Mutex::new(Vec::new());
+        let result = connect_any(
+            (0..peers.len()).collect(),
+            started + budget,
+            |index: usize| {
+                attempts.lock().unwrap().push(started.elapsed());
+                let peer = peers[index];
+                async move {
+                    match peer {
+                        Peer::Silent => std::future::pending().await,
+                        Peer::Refuses => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+                        Peer::Accepts(after) => {
+                            tokio::time::sleep(after).await;
+                            Ok(index)
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        (result, started.elapsed(), attempts.into_inner().unwrap())
+    }
+
+    const fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    /// An address that never answers costs its share of the budget, not all of it: the next
+    /// address is tried and connects.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_address_costs_its_share_only() {
+        let peers = [Peer::Silent, Peer::Accepts(secs(1)), Peer::Silent];
+        let (result, took, attempts) = run(&peers, secs(9)).await;
+        assert_eq!(result, Ok(1));
+        // A third of nine seconds for the first, then one second to connect to the second.
+        assert_eq!(took, secs(4));
+        assert_eq!(attempts, [secs(0), secs(3)]);
+    }
+
+    /// The share is the time left divided by the addresses left: what a refusal does not use
+    /// goes to the later addresses, and the last one gets all that remains.
+    #[tokio::test(start_paused = true)]
+    async fn unused_time_is_left_to_the_later_addresses() {
+        let peers = [Peer::Refuses, Peer::Silent, Peer::Refuses, Peer::Silent];
+        let (result, took, attempts) = run(&peers, secs(12)).await;
+        assert_eq!(result, Err(NotConnected::TimedOut));
+        // 0 s: refused. 12 s left for three: 4 s. At 4 s refused. 8 s left for one.
+        assert_eq!(attempts, [secs(0), secs(0), secs(4), secs(4)]);
+        assert_eq!(took, secs(12));
+
+        let peers = [Peer::Refuses, Peer::Accepts(secs(9))];
+        let (result, took, _) = run(&peers, secs(10)).await;
+        assert_eq!(result, Ok(1));
+        assert_eq!(took, secs(9));
+    }
+
+    /// The price of the share: with several addresses the first one no longer has the whole
+    /// budget. One that needs longer than its share is given up, and the result says that
+    /// time ran out, not that the server refused.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_slower_than_its_share_is_given_up() {
+        let peers = [Peer::Accepts(secs(6)), Peer::Refuses];
+        let (result, took, attempts) = run(&peers, secs(10)).await;
+        assert_eq!(result, Err(NotConnected::TimedOut));
+        assert_eq!(attempts, [secs(0), secs(5)]);
+        assert_eq!(took, secs(5));
+        // Alone, the same address has the whole budget.
+        let (result, took, _) = run(&[Peer::Accepts(secs(6))], secs(10)).await;
+        assert_eq!(result, Ok(0));
+        assert_eq!(took, secs(6));
+    }
+
+    /// Refusals alone are reported as such and take no time; so is an empty address list.
+    #[tokio::test(start_paused = true)]
+    async fn refusals_are_not_a_timeout() {
+        let (result, took, attempts) = run(&[Peer::Refuses, Peer::Refuses], secs(10)).await;
+        assert_eq!(result, Err(NotConnected::Refused));
+        assert_eq!(took, secs(0));
+        assert_eq!(attempts.len(), 2);
+        let (result, took, attempts) = run(&[], secs(10)).await;
+        assert_eq!(result, Err(NotConnected::Refused));
+        assert_eq!(took, secs(0));
+        assert!(attempts.is_empty());
+    }
+
+    /// No attempt runs past the deadline: with no time left every address is still tried
+    /// once, which only an attempt that completes at once can win.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_runs_past_the_deadline() {
+        let peers = [Peer::Silent, Peer::Accepts(secs(1)), Peer::Silent];
+        let (result, took, attempts) = run(&peers, secs(0)).await;
+        assert_eq!(result, Err(NotConnected::TimedOut));
+        assert_eq!(took, secs(0));
+        assert_eq!(attempts.len(), 3);
+        let (result, took, _) = run(&[Peer::Silent, Peer::Accepts(secs(0))], secs(0)).await;
+        assert_eq!(result, Ok(1));
+        assert_eq!(took, secs(0));
+        // Many addresses and a small budget: the sum of the shares is the budget.
+        let peers = [Peer::Silent; 7];
+        let (result, took, attempts) = run(&peers, Duration::from_millis(10)).await;
+        assert_eq!(result, Err(NotConnected::TimedOut));
+        assert_eq!(took, Duration::from_millis(10));
+        assert_eq!(attempts.len(), 7);
+    }
 }

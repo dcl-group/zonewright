@@ -114,6 +114,14 @@ All notable changes to this crate are recorded in this file. The format follows
   client") instead of being returned in part. Before, only the number of pages was bounded, at 1000
   answers of up to 4 MiB each, so a provider that kept naming a next page could make a client read
   and hold about 4 GiB. No listing of a real zone is near the limit.
+- `rfc2136`: when the name in `server` resolves to several addresses, each connection attempt gets a
+  share of `ContextOptions::connect_timeout`: the time left divided by the addresses not yet tried,
+  so the last one gets all that remains. Before, the attempts had one bound together, and a first
+  address that silently dropped the attempt (an IPv6 address without a route, for example) used up
+  the whole timeout, so a reachable second address was never tried and every operation failed with
+  `Error::Transient`. The first of `n` addresses now has `1/n` of the timeout where it had all of
+  it: a server that needs longer than that to accept a connection needs a longer `connect_timeout`,
+  or its IP address in `server`. A `server` given as an IP address is not affected.
 - HTTP clients: `Retry-After` on a `503` answer is honored. A request the transport repeats by
   itself (a read, a delete by identifier, a conditional write) waits for the stated time before the
   next attempt when that is longer than the back-off and at most 30 seconds; before, the header was

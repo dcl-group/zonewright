@@ -235,7 +235,13 @@ Behavior that the design fixes because the generic sections cannot:
   and password; `credentials_verified` is true also with an empty zone list.
 - `rfc2136`. DNS over TCP to the configured `server` (an IP literal or a host name, with an optional
   port, default 53).
-  - Timeouts: `ContextOptions::connect_timeout` covers name resolution and the TCP connect;
+  - Timeouts: `ContextOptions::connect_timeout` covers name resolution and the TCP connect. The
+    addresses a host name resolves to are tried in order, each within the time left divided by the
+    addresses not yet tried, so the last one gets all that remains and no attempt runs past the
+    timeout (decided by the maintainer on 2026-11-24, decision 86 of section 13.3; before, an
+    attempt had no bound of its own, and a first address that dropped the connection attempt
+    silently used up the whole timeout). An attempt ended by its share makes the failure "timed
+    out"; refusals alone are "could not connect"; both are `Transient`.
     `ContextOptions::request_timeout` covers one exchange, from sending a message to having read the
     whole response. A response is at most 65535 octets by the framing. Queries and the single-RR add
     and delete of the TXT value operations are idempotent on the server (RFC 2136 section 3.4.2) and

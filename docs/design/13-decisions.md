@@ -377,5 +377,15 @@ Added later:
     domains in the answer to an exact-match request, which its specification rules out. Rejected:
     `Protocol`, which says the provider's answer is wrong; a new error kind, which no application
     would handle differently from `Config`.
+86. **RFC 2136: every address of the server gets a share of the connect timeout.** Decided by the
+    maintainer on 2026-11-24. Section 11.3. The addresses of the server's name were tried one after
+    another under one bound, so a first address that silently dropped the attempt (an IPv6 address
+    without a route, for example) took all of `connect_timeout` and a reachable second address was
+    never tried, on every attempt. An address now gets the time left divided by the addresses left.
+    The first of `n` addresses has `1/n` of the timeout where it had all of it; a server that needs
+    longer is given a longer `connect_timeout` or its IP address. Rejected: racing the addresses
+    (RFC 8305), which opens connections that are then thrown away and is more than one exchange per
+    attempt needs; a fixed per-address timeout, which is one more setting and does not adapt to the
+    number of addresses.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

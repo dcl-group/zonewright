@@ -47,6 +47,14 @@ pub(super) const MIN_SECRET_LEN: usize = 16;
 pub struct Rfc2136Config {
     /// The primary server of the zone, reached over TCP: `host`, `host:port`, `IPv4`,
     /// `IPv4:port`, `IPv6` or `[IPv6]:port`; port 53 by default.
+    ///
+    /// A host name is resolved for every connection. When it has several addresses they are
+    /// tried in the order the resolver gives them, each within its share of
+    /// [`ContextOptions::connect_timeout`](crate::ContextOptions::connect_timeout): the time
+    /// left divided by the addresses not yet tried. An address that does not answer therefore
+    /// leaves time for the others, and the first of `n` addresses has `1/n` of the timeout: a
+    /// server that needs longer than that to accept a connection needs a longer timeout, or its
+    /// IP address here.
     pub server: String,
     /// The name of the TSIG key, as configured on the server.
     pub key_name: String,
