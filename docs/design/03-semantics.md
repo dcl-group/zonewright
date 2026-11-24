@@ -378,10 +378,12 @@ Every network call has a timeout, retries are bounded (section 5.3), and polling
 
 The worst-case duration of one operation is therefore a sum of bounded terms: lock wait, at most
 three attempts of each idempotent request at `request_timeout` each plus back-off, pacing delays
-(section 5.7), and `interval × maximum polls`, where the wait after a throttled poll can be the
-provider's stated wait of up to 30 s instead of the interval. The crate does not impose a single
-deadline on top, because cutting an operation at an arbitrary point is exactly what the caller can
-already do by dropping the future.
+(section 5.7), and the waits between the polls: one fewer than the maximum number of polls, each the
+interval or, after a poll whose answer states a wait (a rate-limit answer or a 503), that wait of up
+to 30 s when it is longer. With the default intervals that is at most 59 or 119 waits of 30 s, 29.5
+or 59.5 minutes, when every poll is told to wait; the rustdoc of the five settings states the
+figures. The crate does not impose a single deadline on top, because cutting an operation at an
+arbitrary point is exactly what the caller can already do by dropping the future.
 
 ### 3.8 Zone identifiers and stale caches
 

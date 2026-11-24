@@ -79,14 +79,17 @@ pub struct YandexCloudConfig {
     /// Interval between two polls of a provider-side operation, in milliseconds: 250 to 60000,
     /// default 1000.
     ///
-    /// An operation still running after 60 polls is `Error::Transient`, so the client waits for
-    /// one provider-side operation at most 59 intervals plus the time of the polls themselves:
-    /// 59 seconds with the default interval, 59 minutes with the largest. The write keeps the
-    /// lock of its name while it waits.
+    /// The number of polls is bounded, and through it the time: an operation still running after 60
+    /// polls is `Error::Transient`, and a poll the provider throttles, or one that gets no answer
+    /// or a server error, counts as a poll and is followed by another. Between two polls the client
+    /// waits for the interval, or, after a poll whose answer states a wait (a rate-limit answer, or
+    /// a 503 with `Retry-After`), for that time when it is longer, up to 30 seconds; a stated wait
+    /// over 30 seconds ends the polling with `Error::Transient`.
     ///
-    /// A poll the provider throttles, or one that gets no answer or a server error, counts as
-    /// a poll and is followed by another; after a throttled poll the client waits for the time
-    /// the provider states, up to 30 seconds, when that is longer than the interval.
+    /// So the client waits at most 59 times for one provider-side operation, plus the time of the
+    /// polls themselves: 59 seconds with the default interval when no poll is told to wait, at most
+    /// 29.5 minutes (59 waits of 30 seconds) when every one is, and 59 minutes with the largest
+    /// interval. The write keeps the lock of its name while it waits.
     #[serde(default = "default_poll_ms")]
     pub operation_poll_ms: u64,
     /// DNS API endpoint; default `https://dns.api.cloud.yandex.net/dns/v1`.

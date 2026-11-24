@@ -61,15 +61,18 @@ pub struct HetznerConfig {
     /// Interval between two polls of a running action, in milliseconds: 250 to 60000, default
     /// 1000.
     ///
-    /// An action still running after 120 looks is `Error::Transient`, so the client waits for
-    /// one action at most 119 intervals plus the time of the looks themselves: 119 seconds with
-    /// the default interval, 119 minutes with the largest. The operation keeps the lock of its
-    /// name while it waits, and one that changes both the records and the TTL of an rrset waits
-    /// for two actions.
+    /// The number of looks is bounded, and through it the time: an action still running after 120
+    /// looks is `Error::Transient`, and a look the provider throttles, or one that gets no answer
+    /// or a server error, counts as a look and is followed by another. Between two looks the client
+    /// waits for the interval, or, after a look whose answer states a wait (a rate-limit answer, or
+    /// a 503 with `Retry-After`), for that time when it is longer, up to 30 seconds; a stated wait
+    /// over 30 seconds ends the waiting with `Error::Transient`.
     ///
-    /// A look the provider throttles, or one that gets no answer or a server error, counts as
-    /// a look and is followed by another; after a throttled look the client waits for the time
-    /// the provider states, up to 30 seconds, when that is longer than the interval.
+    /// So the client waits at most 119 times for one action, plus the time of the looks themselves:
+    /// 119 seconds with the default interval when no look is told to wait, at most 59.5 minutes
+    /// (119 waits of 30 seconds) when every one is, and 119 minutes with the largest interval. The
+    /// operation keeps the lock of its name while it waits, and one that changes both the records
+    /// and the TTL of an rrset waits for two actions.
     pub action_poll_ms: u64,
 }
 

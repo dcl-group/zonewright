@@ -292,11 +292,14 @@ of closing the connection ("Fixed").
   enabled record. `SkippedRrset::name` is the zone's name for `SkipReason::UnsupportedName`.
   `ContextOptions` has an example of setting options, and its timeouts say that they have no upper
   bound. The polling intervals of Hetzner, Route 53, Google Cloud DNS, Yandex Cloud and Cloud.ru
-  state the longest wait for one provider-side operation (59 or 119 intervals), and the RFC 2136
-  client the longest duration of one `list_rrsets` (about 30 minutes with the default timeouts).
-  Inspector: `Inspector::wait` keeps the name-server list it started with, a list is reused for
-  `InspectorConfig::ns_cache_ttl`, and `WaitOptions::ignore_unaskable_name_servers` says what that
-  means for a server a resolver reported without an address.
+  state what bounds the wait for one provider-side operation: 60 or 120 polls, and between two of
+  them the interval or, after a poll whose answer states a wait, that time up to 30 seconds. That is
+  one to two minutes at the default intervals, and up to 29.5 or 59.5 minutes when every poll is
+  told to wait. The RFC 2136 client states the longest duration of one `list_rrsets` (about 30
+  minutes with the default timeouts). Inspector: `Inspector::wait` keeps the name-server list it
+  started with, a list is reused for `InspectorConfig::ns_cache_ttl`, and
+  `WaitOptions::ignore_unaskable_name_servers` says what that means for a server a resolver reported
+  without an address.
 - Documentation: the README, `AnyProvider` and `AnyProvider::from_json` say to build one client per
   stored account and keep it. The zone identifiers a client looked up, its access token, the spacing
   of its requests and OVHcloud's record of writes not yet published live in the client, and a new
