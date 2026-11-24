@@ -230,6 +230,13 @@ and `max_questions_per_round` (default 1024) for the servers × questions of one
 carry the AA flag; `accept_static_without_aa` lifts that for the servers of a static list only, for
 example a test DNS server that never sets it.
 
+A question to a server is one UDP datagram, sent a second time without EDNS when half of
+`InspectorConfig::query_timeout` has passed without an answer, and asked over TCP when the answer is
+truncated; all of it stays within `query_timeout`. The resolvers and the name servers of a static
+list are the application's choice, loopback and private addresses included; `Inspector::new` refuses
+only an address no query can be sent to (port 0, the unspecified address, a multicast address), with
+`InspectorError::Config`.
+
 ### DNS-01 for a delegated challenge
 
 When `_acme-challenge.www.example.org` is a CNAME into another zone, the TXT value belongs at the
@@ -240,7 +247,11 @@ steps; none of them talks to a provider:
    dropped).
 2. `dns01::follow_cname(&lookup, &name, max_links)` follows the CNAME records and returns a
    `CnameChain`; `chain.effective()` is the name to write at. `lookup` is anything that implements
-   `dns01::CnameLookup`; with the `inspector` feature the `Inspector` does, by asking its resolvers.
+   `dns01::CnameLookup`; with the `inspector` feature the `Inspector` does. It asks all its
+   resolvers at the same time and takes the answer of the first two, in the order of
+   `InspectorConfig::resolvers`, that give one, when they agree. Two answers that differ are an
+   error, and so is a CNAME answer that cannot be read: where a challenge is published is not
+   decided on one resolver's word.
 3. `dns01::select_zone(&effective, &zones)` picks, from the application's own list of
    `(zone, payload)` pairs, the zone with the most labels that contains the name. The payload is
    whatever the application attaches to a zone, for example which account holds it.
