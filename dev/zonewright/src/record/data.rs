@@ -23,6 +23,10 @@ pub struct RecordData {
 impl RecordData {
     /// Strict parse of presentation-format RDATA. Domain names without a trailing dot are taken
     /// as absolute. Fails for text that is not valid for `rtype`.
+    ///
+    /// Fields are separated by spaces or tabs, and a closing quote ends its field: `"a" "b"` is
+    /// two strings, while `"a""b"`, `"a"b` and the SVCB parameters `alpn="h2"port=443` are
+    /// [`RecordError::Syntax`], not two fields.
     pub fn parse(rtype: RecordType, text: &str) -> Result<RecordData, RecordError> {
         Rdata::parse_text(rtype, text, None)?.into_data()
     }
@@ -549,6 +553,10 @@ mod tests {
             (RecordType::SRV, "0 0 0"),
             (RecordType::AAAA, "2001:db8::zz"),
             (RecordType::TXT, "\"open"),
+            // A closing quote that does not end its field: not read as two fields.
+            (RecordType::TXT, "\"ab\"\"c\""),
+            (RecordType::CAA, "0 issue \"ca.example.net\"\"x\""),
+            (RecordType::HTTPS, "1 . alpn=\"h2\"port=443"),
         ] {
             let data = RecordData::from_provider(rtype, text, None, TxtDialect::Auto);
             assert!(!data.is_canonical(), "{rtype} {text}");

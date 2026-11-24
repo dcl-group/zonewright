@@ -200,6 +200,10 @@ mod tests {
         assert_eq!(d.read("plain"), Some(txt("plain")));
         assert_eq!(d.read("two words"), None);
         assert_eq!(d.read(r#""open"#), None);
+        // Strings with no whitespace between them are not zone-file text: undecoded, so the
+        // client keeps the provider's text as it is.
+        assert_eq!(d.read(r#""a""b""#), None);
+        assert_eq!(d.read(r#""a"b"#), None);
     }
 
     #[test]
@@ -215,6 +219,7 @@ mod tests {
         assert_eq!(d.read(r#""a" "b""#), Some(txt("ab")));
         assert_eq!(d.read("v=spf1 -all"), Some(txt("v=spf1 -all")));
         assert_eq!(d.read(r#""broken"#), None);
+        assert_eq!(d.read(r#""a""b""#), None);
     }
 
     #[test]

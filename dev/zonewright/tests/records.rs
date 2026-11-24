@@ -406,7 +406,6 @@ fn txt_quoting_and_escapes() {
         ("\"v=spf1 mx -all\"", "\"v=spf1 mx -all\""),
         ("v=spf1", "\"v=spf1\""),
         ("\"a\" \"b\"", "\"ab\""),
-        ("\"a\"\"b\"", "\"ab\""),
         ("  \"a\"\t\"b\"  ", "\"ab\""),
         ("\"\"", "\"\""),
         ("\"say \\\"hi\\\"\"", "\"say \\\"hi\\\"\""),
@@ -433,6 +432,8 @@ fn txt_rejections() {
         "v=spf1 mx -all",
         "\"abc",
         "\"a\"b",
+        "\"a\"\"b\"",
+        "\"a\" \"b\"\"c\"",
         "ab\"c\"",
         "\"a\" ; comment",
         "( \"a\" )",
@@ -451,6 +452,50 @@ fn txt_rejections() {
             "{bad:?}"
         );
     }
+}
+
+/// A closing quote ends its field: the end of the text, a space or a tab follows it. Text
+/// that goes on without one is refused for every type, in the plain form and in the
+/// `key="value"` form of SVCB parameters, and the error says where.
+#[test]
+fn a_closing_quote_ends_its_field() {
+    let glued: &[(RecordType, &str, usize)] = &[
+        (RecordType::TXT, "\"a\"\"b\"", 2),
+        (RecordType::TXT, "\"a\"b", 2),
+        (RecordType::TXT, "\"a\" \"b\"\"c\"", 6),
+        (RecordType::TXT, "\"a\\\"\"\"b\"", 4),
+        (RecordType::CAA, "0 issue \"ca.example.net\"\"x\"", 23),
+        (RecordType::CAA, "0 issue \"ca.example.net\"x", 23),
+        (RecordType::HTTPS, "1 . alpn=\"h2\"port=443", 12),
+        (RecordType::SVCB, "1 . alpn=\"h2\"\"h3\"", 12),
+        (RecordType::SVCB, "1 . key65280=\"a\"key65281=\"b\"", 15),
+    ];
+    for &(rtype, text, close) in glued {
+        match RecordData::parse(rtype, text) {
+            Err(RecordError::Syntax { detail }) => assert_eq!(
+                detail,
+                format!("no whitespace after the closing quote at offset {close}"),
+                "{rtype} {text:?}"
+            ),
+            other => panic!("{rtype} {text:?}: {other:?}"),
+        }
+    }
+    // The same fields apart are read, whatever run of spaces and tabs separates them.
+    assert_eq!(canonical(RecordType::TXT, "\"a\"\t\"b\""), "\"ab\"");
+    assert_eq!(canonical(RecordType::TXT, "\"a\" \"b\" "), "\"ab\"");
+    assert_eq!(canonical(RecordType::TXT, "\"a\\\"\" \"b\""), "\"a\\\"b\"");
+    assert_eq!(
+        canonical(RecordType::HTTPS, "1 . alpn=\"h2\"\tport=443"),
+        "1 . alpn=\"h2\" port=443"
+    );
+    assert_eq!(
+        canonical(RecordType::SVCB, "1 . key65280=\"a\" key65281=\"b\""),
+        "1 . key65280=\"a\" key65281=\"b\""
+    );
+    // Canonical text never has a closing quote that does not end its field: what the crate
+    // writes, it reads.
+    let long = Txt::new(vec![b'"'; 600]).unwrap().to_data().unwrap();
+    assert_eq!(parse(RecordType::TXT, long.as_str()), long);
 }
 
 #[test]
@@ -1304,7 +1349,6 @@ fn presentation_variants_compare_equal() {
             &[
                 "\"hello world\"",
                 "\"hello\" \" world\"",
-                "\"hello\"\" world\"",
                 "hello\\032world",
                 "\"hello\\ world\"",
             ],

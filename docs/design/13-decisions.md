@@ -339,5 +339,14 @@ Added later:
     that is empty or longer than 63 octets, which a wire-format name cannot have. `NameError` has
     the variants `Truncated`, `BadLabelType` and `TrailingData` for them. Rejected: rewording
     `BadLabelLength` to cover all four, which leaves a caller unable to tell them apart.
+82. **A closing quote ends its field.** Decided by the maintainer on 2026-11-24. Sections 4.1 and
+    4.4. The strict parser read `"a""b"` as two strings and `alpn="h2"port=443` as two parameters,
+    where zone-file text ends a field at whitespace; the crate's own canonical text never has such a
+    field, and two clients (Yandex Cloud, and Route 53 at record level) already took strings with
+    nothing between them for text whose meaning is not established. Such text is now a syntax error
+    for every type. A provider's text of this kind therefore stops being read as a value by the
+    clients that read with the strict parser: it is non-canonical data, kept and written back as it
+    is, as any other text the parser refuses. Rejected: a lenient mode for provider text, which
+    would keep two readings of the same text in the crate.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

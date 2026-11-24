@@ -14,6 +14,12 @@ exactly when they are the same record.
   trailing whitespace, no comment, no parentheses, no `$` directive.
 - Parsing accepts any run of spaces and tabs between fields, and leading and trailing whitespace. It
   rejects parentheses, comments and line breaks.
+- A field ends at whitespace. A closing quote is followed by a space, a tab or the end of the text;
+  anything else is a syntax error, for a quoted string (`"a""b"`, `"a"b`) and for the `key="value"`
+  form of SVCB parameters (`alpn="h2"port=443`) alike (decided by the maintainer on 2026-11-24,
+  decision 82 of section 13.3; before, the quote ended the field and the text behind it was read as
+  the next one). Canonical text always has the space, so the parser reads everything the crate
+  writes.
 - Decimal integers are written without sign and without leading zeros. Parsing accepts leading zeros
   and rejects values outside the field's range (`OutOfRange`).
 - Hexadecimal data is written lowercase without spaces. Parsing accepts either case and whitespace
@@ -95,10 +101,10 @@ Canonical text:
 
 `RecordData::parse(RecordType::TXT, text)` accepts:
 
-- one or more quoted strings separated by optional whitespace (`"a" "b"`, `"a""b"`), with the
-  escapes `\DDD` (value at most 255) and `\X` for any other character `X`, and raw non-ASCII
-  characters taken as their UTF-8 bytes; a quoted string longer than 255 octets is accepted and
-  re-chunked;
+- one or more quoted strings separated by whitespace (`"a" "b"`; strings with nothing between them,
+  `"a""b"`, are a syntax error by the rule of section 4.1), with the escapes `\DDD` (value at
+  most 255) and `\X` for any other character `X`, and raw non-ASCII characters taken as their UTF-8
+  bytes; a quoted string longer than 255 octets is accepted and re-chunked;
 - or exactly one unquoted token without whitespace, with the same escapes.
 
 It rejects unquoted text that contains whitespace. Zone-file syntax would read `v=spf1 mx -all` as
@@ -117,6 +123,11 @@ rule from this private set, and the provider table records which:
   known to accept unchanged, cannot be written and is `InvalidInput`.
 - `Auto` (read only): text that starts with `"` is read as `Presentation`, anything else as `Raw`.
   For APIs observed or documented to return both spellings.
+
+`Presentation` and `Auto` read with the strict parser, so text it refuses is not decoded: quoted
+strings with nothing between them, for example. No source says what a provider means by such text,
+so the record is non-canonical data at record level (section 4.9) and a foreign value in the TXT
+value operations (section 3.5), which leave it as it is; a read never fails because of it.
 
 Two clients read by a rule of their own, shared by their record level and their TXT value operations
 so that both agree on what a record holds: Selectel v2 reads only quoted content, as `Presentation`,

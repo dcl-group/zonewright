@@ -88,10 +88,25 @@ fn read_quoted(bytes: &[u8], mut pos: usize, start: usize) -> Result<usize, Reco
     }
 }
 
+/// Fails unless the closing quote at `close` ends its field: the end of the text, a space or a
+/// tab follows it. `"a""b"` and `alpn="h2"port=443` are refused rather than read as two fields:
+/// a field ends at whitespace (RFC 1035 section 5.1: "contiguous characters without interior
+/// spaces", or a string "beginning with a `"` and ending with a `"`"), so what such text means
+/// is its writer's guess.
+fn check_after_quote(bytes: &[u8], close: usize) -> Result<(), RecordError> {
+    match bytes.get(close + 1) {
+        None | Some(b' ' | b'\t') => Ok(()),
+        Some(_) => Err(syntax(format!(
+            "no whitespace after the closing quote at offset {close}"
+        ))),
+    }
+}
+
 /// Splits presentation text into fields. Accepts any run of spaces and tabs between fields and
 /// around them; rejects parentheses, comments and line breaks outside quotes, line breaks and
-/// control characters anywhere, and a quote inside an unquoted field except directly after the
-/// first `=` (the `key="value"` form of SVCB parameters).
+/// control characters anywhere, a quote inside an unquoted field except directly after the
+/// first `=` (the `key="value"` form of SVCB parameters), and a closing quote that is not
+/// followed by a space, a tab or the end of the text.
 pub(crate) fn tokenize(input: &str) -> Result<Vec<Token<'_>>, RecordError> {
     let bytes = input.as_bytes();
     let mut tokens = Vec::new();
@@ -106,6 +121,7 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token<'_>>, RecordError> {
             b' ' | b'\t' => pos += 1,
             b'"' => {
                 let close = read_quoted(bytes, pos + 1, pos)?;
+                check_after_quote(bytes, close)?;
                 tokens.push(Token {
                     text: slice(pos + 1, close)?,
                     quoted: true,
@@ -141,6 +157,7 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token<'_>>, RecordError> {
                                 syntax(format!("quote inside an unquoted field at offset {pos}"))
                             })?;
                             let close = read_quoted(bytes, pos + 1, pos)?;
+                            check_after_quote(bytes, close)?;
                             token = Some(Token {
                                 text: slice(pos + 1, close)?,
                                 quoted: true,

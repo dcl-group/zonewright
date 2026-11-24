@@ -2825,6 +2825,38 @@ async fn hetzner_escapes_and_non_canonical_data() {
         stored(&mock, "odd.example.org", "NS"),
         [odd.clone(), "ns1.example.net.".to_owned()]
     );
+    // Quoted strings with no whitespace between them: the parser refuses the text, so it is
+    // non-canonical data like any other text it refuses, never a failed read, and is written
+    // back unchanged.
+    let glued = "\"ab\"\"c\"";
+    control.insert_rrset(
+        "example.org",
+        "glued.example.org",
+        "TXT",
+        Some(600),
+        &[glued],
+    );
+    let listed = client
+        .get_rrset(&zone(), &dn("glued.example.org"), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!listed.records()[0].is_canonical());
+    assert_eq!(listed.records()[0].as_str(), glued);
+    let mut members = listed.records().to_vec();
+    members.push(rd(RecordType::TXT, "\"plain\""));
+    let extended = RrSet::new(dn("glued.example.org"), RecordType::TXT, None, members).unwrap();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &extended, Expect::Matches(&listed))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(
+        stored(&mock, "glued.example.org", "TXT"),
+        [glued, "\"plain\""]
+    );
     // The only public way to build non-canonical data is to deserialize a stored set.
     let introduced: RrSet = serde_json::from_value(serde_json::json!({
         "name": "new.example.org.",
