@@ -599,7 +599,7 @@ async fn oversized_bodies_from_the_mock_helpers_and_error_bodies_are_protocol() 
     for fault in [
         Fault::any().oversized_body(200, BODY_LIMIT + 1),
         Fault::any().oversized_chunked_body(200, BODY_LIMIT + 1),
-        Fault::any().oversized_body(500, BODY_LIMIT + 1),
+        Fault::any().oversized_body(400, BODY_LIMIT + 1),
         Fault::any().oversized_body(401, BODY_LIMIT + 1),
     ] {
         let server = ok_server().await;
@@ -610,6 +610,94 @@ async fn oversized_bodies_from_the_mock_helpers_and_error_bodies_are_protocol() 
         );
         assert_eq!(server.log().len(), 1);
     }
+    // A status the request keeps is the client's to read; without a body it cannot.
+    for status in [429, 503] {
+        let server = ok_server().await;
+        server
+            .faults()
+            .push(Fault::any().oversized_body(status, BODY_LIMIT + 1));
+        let request = get(&server, "/big").keep_status(status);
+        assert_eq!(kind(http.send(&request).await), ErrorKind::Protocol);
+        assert_eq!(server.log().len(), 1);
+    }
+}
+
+/// The status of an answer says what it is also when its body is over the limit: a 5xx answer
+/// is repeated like any other and ends as `Transient`, never as the non-retryable `Protocol`.
+#[tokio::test]
+async fn an_oversized_5xx_answer_is_a_server_error() {
+    let http = default_http();
+    // One such answer to an idempotent request: repeated, then the answer.
+    for fault in [
+        Fault::any().oversized_body(500, BODY_LIMIT + 1),
+        Fault::any().oversized_chunked_body(503, BODY_LIMIT + 1),
+    ] {
+        let server = ok_server().await;
+        server.faults().push(fault);
+        let response = http.send(&get(&server, "/big")).await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(server.log().len(), 2);
+    }
+    // Every attempt: `Transient` after the bound, with the status and the limit as the text.
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().always().oversized_body(502, BODY_LIMIT + 1));
+    let e = http.send(&get(&server, "/big")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.is_retryable());
+    assert!(
+        e.to_string()
+            .contains("status 502: the response body exceeds the limit of 4 MiB"),
+        "{e}"
+    );
+    assert_eq!(server.log().len(), 3);
+    // A request that is not idempotent is sent once.
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().always().oversized_body(500, BODY_LIMIT + 1));
+    let e = http.send(&post(&server, "/big")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(server.log().len(), 1);
+}
+
+/// An oversized 429 is a rate-limit answer: its `Retry-After` is read from the headers, and it
+/// is waited out or reported like any other.
+#[tokio::test]
+async fn an_oversized_429_answer_is_a_rate_limit() {
+    let http = default_http();
+    // Without a stated wait an idempotent request backs off and is repeated.
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().oversized_body(429, BODY_LIMIT + 1));
+    let started = Instant::now();
+    let response = http.send(&get(&server, "/big")).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(server.log().len(), 2);
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    // A wait over the inline limit is reported with the error, and nothing is repeated.
+    let server = ok_server().await;
+    server.faults().push(
+        Fault::any()
+            .oversized_body(429, BODY_LIMIT + 1)
+            .header("retry-after", "120"),
+    );
+    let e = http.send(&get(&server, "/big")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert_eq!(e.retry_after(), Some(Duration::from_secs(120)));
+    assert_eq!(server.log().len(), 1);
+    // A request that is not idempotent is sent once.
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().always().oversized_body(429, BODY_LIMIT + 1));
+    let e = http.send(&post(&server, "/big")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert!(!e.maybe_applied());
+    assert_eq!(server.log().len(), 1);
 }
 
 #[tokio::test]
@@ -827,6 +915,85 @@ async fn retry_after_beyond_the_bound_is_rate_limited() {
         "{wait:?} after {elapsed:?}"
     );
     assert_eq!(server.log().len(), 1);
+}
+
+/// A 503 answer can state in `Retry-After` how long the service is unavailable. An idempotent
+/// request waits for that time before it is repeated.
+#[tokio::test]
+async fn retry_after_on_a_503_within_the_bound_is_honored() {
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().status(503).header("retry-after", "2"));
+    let started = Instant::now();
+    let response = default_http().send(&get(&server, "/x")).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(server.log().len(), 2);
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    // An HTTP date.
+    let server = ok_server().await;
+    let started = Instant::now();
+    server.faults().push(
+        Fault::any()
+            .status(503)
+            .header("retry-after", &http_date_in(3)),
+    );
+    let response = default_http().send(&get(&server, "/x")).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(server.log().len(), 2);
+    // The date has a resolution of one second.
+    assert!(
+        started.elapsed() >= Duration::from_millis(1900),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A 503 that asks for a longer wait than the transport sleeps through is not repeated sooner:
+/// the result is `Transient` at once. The header means nothing on another 5xx status, and a
+/// request that is not idempotent is sent once whatever the answer states.
+#[tokio::test]
+async fn retry_after_on_a_503_beyond_the_bound_ends_the_attempts() {
+    let http = default_http();
+    for wait in ["120".to_owned(), http_date_in(300)] {
+        let server = ok_server().await;
+        server.faults().push(
+            Fault::any()
+                .always()
+                .status(503)
+                .header("retry-after", &wait),
+        );
+        let started = Instant::now();
+        let e = http.send(&get(&server, "/x")).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+        assert_eq!(e.retry_after(), None);
+        assert_eq!(server.log().len(), 1, "{wait}");
+        assert!(started.elapsed() < GENEROUS);
+    }
+    // On a 500 the header is not read: the request is repeated after the back-off.
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().status(500).header("retry-after", "120"));
+    let started = Instant::now();
+    let response = http.send(&get(&server, "/x")).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(server.log().len(), 2);
+    assert!(started.elapsed() < GENEROUS);
+    // A request that is not idempotent is not repeated, and does not wait.
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().always().status(503).header("retry-after", "2"));
+    let started = Instant::now();
+    let e = http.send(&post(&server, "/x")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert_eq!(server.log().len(), 1);
+    assert!(started.elapsed() < GENEROUS);
 }
 
 #[tokio::test]

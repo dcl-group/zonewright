@@ -233,6 +233,14 @@ a whole rrset, which can hold values another writer added after the read: it is 
 - At most 3 attempts per request, counting the first.
 - An idempotent request is retried after a connection or timeout error and after a 5xx answer.
   Back-off before attempt `n + 1` is `500 ms × n` plus a random 0–25 %.
+- A 503 answer can state in `Retry-After` how long the service is unavailable (RFC 9110 section
+  10.2.3). For an idempotent request with attempts left the transport waits for that time or the
+  back-off, whichever is longer, when it is at most 30 s; when it is longer the request is not
+  repeated at all and the result is `Error::Transient` at once, since a repeat after a second would
+  be what the provider asked not to do (decided by the maintainer on 2026-11-24; before, the header
+  was ignored on a 5xx answer). `Transient` carries no wait, so the stated one is not reported. Only
+  `Retry-After` is read, and only on a 503: the rate-limit headers below say nothing about an
+  unavailable service, and no source gives the header a meaning on another 5xx status.
 - A non-idempotent request is sent once. Whatever goes wrong becomes the operation's error;
   repeating the operation is safe because it starts with a read (section 3.2).
 - 429 and other rate-limit answers: a client declares the answers it treats as rate limits besides
@@ -359,7 +367,16 @@ a whole rrset, which can hold values another writer added after the read: it is 
 ### 5.4 Responses
 
 - A response body is read up to 4 MiB; a larger one is `Error::Protocol` whose detail names the
-  limit. The cap applies to error bodies too.
+  limit. The cap applies to error bodies too, with two exceptions where the status alone says what
+  the answer is (decided by the maintainer on 2026-11-24): an oversized 5xx answer is handled as a
+  5xx (repeated for an idempotent request, then `Error::Transient` whose detail names the status and
+  the limit), and an oversized 429 as a rate-limit answer (waited out, or `Error::RateLimited` with
+  the wait its headers state). Before, both were `Protocol`, which tells an application not to
+  repeat a call that a failing or throttling server gives every reason to repeat. An oversized
+  answer with a status the request keeps for the client stays `Protocol`, because the client asked
+  to read it; and the classifiers a client declares for further rate-limit answers
+  (`HttpBuilder::rate_limit`, `not_rate_limit`) read the body and are not asked about an answer that
+  has none.
 - Listings read at most 1000 pages; reaching the page limit is `Error::Protocol` whose detail names
   it. A next cursor (page number, offset or token) equal to the current one is `Error::Protocol` at
   once, and in the shared page loop so is one equal to any earlier cursor of the same listing: the

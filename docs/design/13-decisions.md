@@ -290,5 +290,10 @@ Added later:
     turning such a refusal, or a `Protocol` error after a write, into `Transient`, which would hide
     the provider's status, code and stated wait, and would undo the clients' deliberate choice of
     `Protocol` for an answer that contradicts the write.
+74. **A 503 states its wait, and an oversized 5xx or 429 answer keeps the meaning of its status.**
+    Decided by the maintainer on 2026-11-24. Sections 5.3 and 5.4. `Retry-After` on a 503 is waited
+    out up to the inline limit of 30 s, and a longer one ends the attempts instead of being
+    undercut. A body over the 4 MiB limit no longer turns a 5xx answer or a 429 into the
+    non-retryable `Protocol`.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

@@ -31,6 +31,17 @@ All notable changes to this crate are recorded in this file. The format follows
   double, for example) that wants its error to say "certainly not applied" adds
   `.with_maybe_applied(false)`.
 
+- HTTP clients: `Retry-After` on a `503` answer is honored. A request the transport repeats by
+  itself (a read, a delete by identifier, a conditional write) waits for the stated time before the
+  next attempt when that is longer than the back-off and at most 30 seconds; before, the header was
+  read on rate-limit answers only, and a `503` was repeated after about half a second and one second
+  whatever it stated. A `503` that asks for more than 30 seconds is no longer repeated: the result
+  is `Error::Transient` after the first attempt.
+- HTTP clients: an answer whose body is over the 4 MiB limit keeps the meaning of its status where
+  the status says enough. An oversized 5xx answer is `Error::Transient`, and an oversized `429` is
+  `Error::RateLimited` with the wait its headers state; both are repeated by the transport like any
+  other 5xx or `429`. Before, both were `Error::Protocol`, which is not retryable. Every other
+  oversized answer is `Error::Protocol` as before.
 - Hetzner, Route 53, Google Cloud DNS, Yandex Cloud and Cloud.ru, whose writes complete through an
   operation the client polls: a poll that fails with a rate-limit answer, or with no answer or a 5xx
   answer after the transport's attempts, no longer ends the operation while polls remain. The client

@@ -3,7 +3,10 @@
 //!
 //! - At most [`MAX_ATTEMPTS`] attempts per request, counting the first.
 //! - An idempotent request is retried after a connection or timeout error and after a 5xx
-//!   answer. Back-off before attempt `n + 1` is `500 ms × n` plus a random 0–25 %.
+//!   answer. Back-off before attempt `n + 1` is `500 ms × n` plus a random 0–25 %. A 503 answer
+//!   can state in `Retry-After` how long the service is unavailable (RFC 9110 section 10.2.3):
+//!   the transport then waits for that time when it is longer than the back-off and at most
+//!   [`MAX_INLINE_WAIT`], and does not repeat the request at all when it is longer than that.
 //! - A request that is not idempotent is sent once; whatever goes wrong becomes the error.
 //! - 429, and any answer the client's rate-limit classifier marks (`HttpBuilder::rate_limit`):
 //!   the wait comes from `Retry-After` (seconds or an HTTP date), a header the client declares
@@ -19,6 +22,10 @@
 //!   new token.
 //! - 401 otherwise `Auth`, 403 `Forbidden`, 3xx `Rejected` (redirects are not followed), 5xx
 //!   `Transient`; every other status goes back to the client.
+//! - An answer whose body is over [`BODY_LIMIT`] has no body to read, and its status still says
+//!   what it is: a 5xx answer and a 429 are handled as above, repeats and waits included, with
+//!   the limit as the detail of a final `Transient`. Any other such answer is `Error::Protocol`,
+//!   and so is one with a status the request keeps, since the client asked for the answer.
 //! - Refusals by the URL policy at send time (`loopback_only`, no CA certificates, a plain-HTTP
 //!   URL with a proxy that is not on loopback) are never retried and contact nothing.
 //! - With the context's proxy, for a request that goes through it (its host is not excluded):
@@ -153,8 +160,12 @@ enum Failure {
         status: Option<u16>,
         unsent: bool,
     },
-    /// The answer's body is over [`BODY_LIMIT`].
-    TooLarge { status: u16 },
+    /// The answer's body is over [`BODY_LIMIT`]. The headers are kept for the wait a
+    /// rate-limit or 503 answer states.
+    TooLarge {
+        status: u16,
+        headers: Box<HeaderMap>,
+    },
     /// The request could not be built (a header value the client set is unusable).
     Build,
     /// The request's finisher failed; nothing was sent.
@@ -236,7 +247,7 @@ fn may_have_been_applied(result: &Result<Response, Failure>) -> bool {
     let refused = |status: u16| (400..500).contains(&status);
     match result {
         Ok(response) => !refused(response.status),
-        Err(Failure::TooLarge { status }) => !refused(*status),
+        Err(Failure::TooLarge { status, .. }) => !refused(*status),
         Err(Failure::Network {
             status: Some(status),
             ..
@@ -393,7 +404,7 @@ impl Http {
             }
             let status = match &result {
                 Ok(response) => Some(response.status),
-                Err(Failure::TooLarge { status }) => Some(*status),
+                Err(Failure::TooLarge { status, .. }) => Some(*status),
                 Err(Failure::Network { status, .. }) => *status,
                 Err(
                     Failure::Certificate
@@ -407,17 +418,44 @@ impl Http {
 
             let response = match result {
                 Ok(response) => response,
-                Err(Failure::TooLarge { status }) => {
+                Err(Failure::TooLarge { status, headers }) => {
                     // A rejected token is discarded even when the answer cannot be read.
                     if status == 401
                         && let (Some(token), Some(used)) = (&token, lease.take())
                     {
                         token.source.invalidate(used.generation).await;
                     }
-                    return Err(Error::Protocol {
-                        detail: Detail::constant(BODY_TOO_LARGE),
-                        maybe_applied: applied,
-                    });
+                    // The status says what the answer is although its body cannot be read. A
+                    // status the request keeps is the client's to read, which it cannot; the
+                    // client's own rate-limit classifiers need the body and are not asked.
+                    let kept = request.keep.contains(&status);
+                    match status {
+                        429 if !kept => {
+                            let wait = self.rate_limit_wait(&headers, retry_left, attempt)?;
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
+                        500..=599 if !kept => {
+                            if let Some(wait) =
+                                server_error_wait(status, &headers, retry_left, attempt)
+                            {
+                                tokio::time::sleep(wait).await;
+                                continue;
+                            }
+                            return Err(Error::Transient {
+                                detail: self
+                                    .scrubber
+                                    .detail(&format!("status {status}: {BODY_TOO_LARGE}")),
+                                maybe_applied: applied,
+                            });
+                        }
+                        _ => {
+                            return Err(Error::Protocol {
+                                detail: Detail::constant(BODY_TOO_LARGE),
+                                maybe_applied: applied,
+                            });
+                        }
+                    }
                 }
                 Err(Failure::Certificate)
                     if self
@@ -482,21 +520,8 @@ impl Http {
                     .not_rate_limit
                     .is_some_and(|classify| classify(&response));
             if rate_limited {
-                let wait = rate_wait(
-                    &response.headers,
-                    self.rate_reset_unix,
-                    jiff::Timestamp::now(),
-                )
-                .map(|wait| wait.min(MAX_REPORTED_WAIT));
-                match wait {
-                    // A zero or past wait still backs off, so that a provider answering
-                    // `Retry-After: 0` does not get three requests in a few milliseconds.
-                    Some(wait) if retry_left && wait <= MAX_INLINE_WAIT => {
-                        tokio::time::sleep(wait.max(backoff(attempt))).await;
-                    }
-                    None if retry_left => tokio::time::sleep(backoff(attempt)).await,
-                    _ => return Err(Error::RateLimited { retry_after: wait }),
-                }
+                let wait = self.rate_limit_wait(&response.headers, retry_left, attempt)?;
+                tokio::time::sleep(wait).await;
                 continue;
             }
             match status {
@@ -539,8 +564,10 @@ impl Http {
                     });
                 }
                 500..=599 => {
-                    if retry_left {
-                        tokio::time::sleep(backoff(attempt)).await;
+                    if let Some(wait) =
+                        server_error_wait(status, &response.headers, retry_left, attempt)
+                    {
+                        tokio::time::sleep(wait).await;
                         continue;
                     }
                     let message = self.body_detail(&response);
@@ -551,6 +578,26 @@ impl Http {
                 }
                 _ => return Ok(response),
             }
+        }
+    }
+
+    /// How long to sleep before the next attempt after a rate-limit answer with `headers`, or
+    /// `Error::RateLimited` when the request is not repeated: it is not idempotent, no attempt
+    /// is left, or the answer asks for a longer wait than [`MAX_INLINE_WAIT`].
+    fn rate_limit_wait(
+        &self,
+        headers: &HeaderMap,
+        retry_left: bool,
+        attempt: u32,
+    ) -> Result<Duration, Error> {
+        let wait = rate_wait(headers, self.rate_reset_unix, jiff::Timestamp::now())
+            .map(|wait| wait.min(MAX_REPORTED_WAIT));
+        match wait {
+            // A zero or past wait still backs off, so that a provider answering
+            // `Retry-After: 0` does not get three requests in a few milliseconds.
+            Some(wait) if retry_left && wait <= MAX_INLINE_WAIT => Ok(wait.max(backoff(attempt))),
+            None if retry_left => Ok(backoff(attempt)),
+            _ => Err(Error::RateLimited { retry_after: wait }),
         }
     }
 
@@ -662,7 +709,7 @@ impl Http {
             .map_err(|e| Failure::from_reqwest(&e, None, route))?;
         let status = answer.status().as_u16();
         let headers = answer.headers().clone();
-        let body = read_body(answer, status).await?;
+        let body = read_body(answer, status, &headers).await?;
         Ok(Response {
             status,
             headers,
@@ -713,11 +760,19 @@ impl Http {
 /// Reads the body of `answer`, at most [`BODY_LIMIT`] bytes. A `Content-Length` over the limit
 /// fails before anything is read; a body without one is read chunk by chunk and fails as soon
 /// as the limit is passed.
-async fn read_body(mut answer: reqwest::Response, status: u16) -> Result<Bytes, Failure> {
+async fn read_body(
+    mut answer: reqwest::Response,
+    status: u16,
+    headers: &HeaderMap,
+) -> Result<Bytes, Failure> {
+    let too_large = || Failure::TooLarge {
+        status,
+        headers: Box::new(headers.clone()),
+    };
     let limit = u64::try_from(BODY_LIMIT).unwrap_or(u64::MAX);
     let declared = answer.content_length();
     if declared.is_some_and(|len| len > limit) {
-        return Err(Failure::TooLarge { status });
+        return Err(too_large());
     }
     let capacity = declared.map_or(0, |len| usize::try_from(len).unwrap_or(0));
     // Answers can carry issued tokens. The buffer is wiped when the last reference drops; it is
@@ -730,7 +785,7 @@ async fn read_body(mut answer: reqwest::Response, status: u16) -> Result<Bytes, 
         .map_err(|e| Failure::from_reqwest(&e, Some(status), None))?
     {
         if body.len().saturating_add(chunk.len()) > BODY_LIMIT {
-            return Err(Failure::TooLarge { status });
+            return Err(too_large());
         }
         body.extend_from_slice(&chunk);
     }
@@ -741,6 +796,35 @@ async fn read_body(mut answer: reqwest::Response, status: u16) -> Result<Bytes, 
 pub(crate) fn backoff(attempt: u32) -> Duration {
     let base = 500u64.saturating_mul(u64::from(attempt));
     Duration::from_millis(base.saturating_add(fastrand::u64(0..=base / 4)))
+}
+
+/// How long to sleep before the next attempt after a 5xx answer with `status` and `headers`,
+/// or `None` when the request is not repeated: it is not idempotent, no attempt is left, or a
+/// 503 answer states in `Retry-After` a longer wait than [`MAX_INLINE_WAIT`], in which case
+/// repeating it sooner would be what the provider asked not to do.
+///
+/// Only `Retry-After` is read, and only on a 503, the status RFC 9110 section 10.2.3 gives it
+/// this meaning for; the rate-limit headers say nothing about an unavailable service. A wait
+/// shorter than the back-off, zero and a date in the past included, still backs off.
+fn server_error_wait(
+    status: u16,
+    headers: &HeaderMap,
+    retry_left: bool,
+    attempt: u32,
+) -> Option<Duration> {
+    if !retry_left {
+        return None;
+    }
+    let stated = if status == 503 {
+        retry_after(headers, jiff::Timestamp::now())
+    } else {
+        None
+    };
+    match stated {
+        Some(wait) if wait > MAX_INLINE_WAIT => None,
+        Some(wait) => Some(wait.max(backoff(attempt))),
+        None => Some(backoff(attempt)),
+    }
 }
 
 /// Values of `RateLimit-Reset` above this are Unix times (Hetzner), below it delta-seconds
@@ -756,30 +840,14 @@ pub(crate) fn rate_wait(
     reset_unix: Option<&str>,
     now: jiff::Timestamp,
 ) -> Option<Duration> {
-    let header = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-    };
-    let until =
-        |at: jiff::Timestamp| Duration::try_from(at.duration_since(now)).unwrap_or_default();
-    if let Some(value) = header(RETRY_AFTER.as_str()) {
-        if value.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(seconds) = value.parse::<u64>()
-        {
-            return Some(Duration::from_secs(seconds));
-        }
-        // RFC 9110 section 10.2.3: delay-seconds or an HTTP-date; the IMF-fixdate form of an
-        // HTTP-date is an RFC 2822 date with "GMT".
-        if let Ok(at) = jiff::fmt::rfc2822::DateTimeParser::new().parse_timestamp(value) {
-            return Some(until(at));
-        }
+    if let Some(wait) = retry_after(headers, now) {
+        return Some(wait);
     }
+    let header = |name: &str| header_text(headers, name);
     let at_unix = |value: u64| {
         jiff::Timestamp::from_second(i64::try_from(value).ok()?)
             .ok()
-            .map(until)
+            .map(|at| until(at, now))
     };
     if let Some(value) = reset_unix
         .and_then(header)
@@ -794,6 +862,36 @@ pub(crate) fn rate_wait(
     } else {
         Some(Duration::from_secs(reset))
     }
+}
+
+/// The wait `Retry-After` states, counted from `now`: delay-seconds, or an HTTP date, where a
+/// date in the past is a wait of zero. `None` when the header is absent or unusable.
+fn retry_after(headers: &HeaderMap, now: jiff::Timestamp) -> Option<Duration> {
+    let value = header_text(headers, RETRY_AFTER.as_str())?;
+    if value.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(seconds) = value.parse::<u64>()
+    {
+        return Some(Duration::from_secs(seconds));
+    }
+    // RFC 9110 section 10.2.3: delay-seconds or an HTTP-date; the IMF-fixdate form of an
+    // HTTP-date is an RFC 2822 date with "GMT".
+    jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(value)
+        .ok()
+        .map(|at| until(at, now))
+}
+
+/// The value of header `name` as trimmed text, if present and visible ASCII.
+fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+}
+
+/// The time from `now` until `at`, zero when it has passed.
+fn until(at: jiff::Timestamp, now: jiff::Timestamp) -> Duration {
+    Duration::try_from(at.duration_since(now)).unwrap_or_default()
 }
 
 fn config(text: &'static str) -> Error {
@@ -913,6 +1011,55 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_503_states_its_wait_in_retry_after() {
+        let backs_off = |wait: Option<Duration>, attempt: u32| {
+            let base = Duration::from_millis(500 * u64::from(attempt));
+            wait.is_some_and(|wait| wait >= base && wait <= base + base / 4)
+        };
+        let after = |pairs: &[(&str, &str)]| headers(pairs);
+        // A stated wait within the limit is the wait, when it is longer than the back-off.
+        assert_eq!(
+            server_error_wait(503, &after(&[("retry-after", "7")]), true, 1),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            server_error_wait(503, &after(&[("retry-after", "30")]), true, 2),
+            Some(MAX_INLINE_WAIT)
+        );
+        // Zero and a date in the past still back off.
+        for value in ["0", "Fri, 06 Nov 1998 08:49:37 GMT"] {
+            let wait = server_error_wait(503, &after(&[("retry-after", value)]), true, 2);
+            assert!(backs_off(wait, 2), "{value}: {wait:?}");
+        }
+        // Over the limit: no repeat.
+        assert_eq!(
+            server_error_wait(503, &after(&[("retry-after", "31")]), true, 1),
+            None
+        );
+        // No header, an unusable one, or only a rate-limit header: the back-off.
+        for pairs in [
+            &[][..],
+            &[("retry-after", "soon")],
+            &[("ratelimit-reset", "20")],
+            &[("x-ratelimit-reset", "20")],
+        ] {
+            let wait = server_error_wait(503, &after(pairs), true, 1);
+            assert!(backs_off(wait, 1), "{pairs:?}: {wait:?}");
+        }
+        // Another 5xx status does not read the header at all.
+        for status in [500, 502, 504] {
+            let wait = server_error_wait(status, &after(&[("retry-after", "120")]), true, 1);
+            assert!(backs_off(wait, 1), "{status}: {wait:?}");
+        }
+        // No attempt left, or a request that is not idempotent: no wait, whatever is stated.
+        assert_eq!(
+            server_error_wait(503, &after(&[("retry-after", "1")]), false, 1),
+            None
+        );
+        assert_eq!(server_error_wait(500, &after(&[]), false, 1), None);
     }
 
     #[test]
