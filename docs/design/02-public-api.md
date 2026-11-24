@@ -329,7 +329,12 @@ Rules that hold for every provider module:
   whose first character other than JSON whitespace is not `{` before it deserializes: the settings
   with the position of that character, the credentials with their fixed text. It looks at the text
   in place and parses the credentials into no value on the way, so nothing of them is left behind
-  unwiped.
+  unwiped. A credential value that is itself JSON text is held to the same rule: each registration
+  of acme-dns (`registrations`, one object or a list of objects), and the key file of Yandex Cloud
+  (`authorized_key`) and of Google Cloud DNS (`service_account_key`) given as a string. There the
+  rule is made by the deserializer: the text is read through a wrapper whose visitor takes a JSON
+  object only (`Object` in `providers/stored.rs`), which holds for each element of a list and parses
+  the text once, into the client's own type. An array there is the client's fixed credentials error.
 - No configuration error quotes a value. A settings object that does not deserialize yields
   `Error::Config` whose text is fixed apart from the line and column of the problem and, for a
   missing required key, that key's name (a constant of the crate): every client lists the required

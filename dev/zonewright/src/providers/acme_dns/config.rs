@@ -19,7 +19,7 @@ use crate::context::Context;
 use crate::error::Error;
 use crate::http::Endpoint;
 use crate::name::DomainName;
-use crate::providers::stored::StoredForm;
+use crate::providers::stored::{Object, StoredForm};
 use crate::redact::Detail;
 
 /// Longest subdomain label the server accepts.
@@ -74,7 +74,9 @@ impl AcmeDnsCredentials {
     /// Parses and validates the registrations. Every error text is fixed and quotes nothing.
     pub(super) fn parse_registrations(&self) -> Result<Vec<Registration>, Error> {
         let text = self.registrations.expose_secret().trim();
-        let raw: Vec<RawRegistration> = if text.starts_with('[') {
+        // Each registration has to be a JSON object: the derived deserializer would read an
+        // array as the four fields in the order they are declared (`Object`).
+        let raw: Vec<Object<RawRegistration>> = if text.starts_with('[') {
             serde_json::from_str(text).map_err(|_| shape())?
         } else {
             vec![serde_json::from_str(text).map_err(|_| shape())?]
@@ -83,7 +85,7 @@ impl AcmeDnsCredentials {
             return Err(shape());
         }
         let mut out: Vec<Registration> = Vec::with_capacity(raw.len());
-        for r in raw {
+        for Object(r) in raw {
             let fulldomain = DomainName::parse(&r.fulldomain)
                 .map_err(|_| config("registrations: fulldomain is not a valid domain name"))?;
             if !valid_subdomain(&r.subdomain) {

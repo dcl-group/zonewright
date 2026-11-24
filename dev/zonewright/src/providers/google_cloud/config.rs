@@ -16,7 +16,7 @@ use crate::context::Context;
 use crate::error::Error;
 use crate::http::Endpoint;
 use crate::name::DomainName;
-use crate::providers::stored::StoredForm;
+use crate::providers::stored::{Object, StoredForm};
 use crate::record::{RrsetTtl, Ttl};
 use crate::redact::Detail;
 
@@ -327,9 +327,11 @@ impl<'de> Deserialize<'de> for ServiceAccountKey {
             }
 
             fn visit_str<E: de::Error>(self, s: &str) -> Result<ServiceAccountKey, E> {
-                serde_json::from_str::<KeyFields>(s)
-                    .map_err(|_| E::custom("the service account key is not valid"))?
-                    .into_key()
+                // The text has to be a JSON object: the derived deserializer would read an
+                // array as the fields in the order they are declared (`Object`).
+                let Object(fields) = serde_json::from_str::<Object<KeyFields>>(s)
+                    .map_err(|_| E::custom("the service account key is not valid"))?;
+                fields.into_key()
             }
 
             fn visit_string<E: de::Error>(self, s: String) -> Result<ServiceAccountKey, E> {

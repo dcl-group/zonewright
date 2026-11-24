@@ -15,7 +15,7 @@ use crate::context::Context;
 use crate::error::Error;
 use crate::http::Endpoint;
 use crate::name::DomainName;
-use crate::providers::stored::StoredForm;
+use crate::providers::stored::{Object, StoredForm};
 use crate::record::{RrsetTtl, Ttl};
 use crate::redact::Detail;
 
@@ -312,8 +312,10 @@ impl<'de> Deserialize<'de> for AuthorizedKey {
             }
 
             fn visit_str<E: de::Error>(self, s: &str) -> Result<AuthorizedKey, E> {
-                serde_json::from_str::<KeyFields>(s)
-                    .map(AuthorizedKey::from)
+                // The text has to be a JSON object: the derived deserializer would read an
+                // array as the fields in the order they are declared (`Object`).
+                serde_json::from_str::<Object<KeyFields>>(s)
+                    .map(|Object(fields)| AuthorizedKey::from(fields))
                     .map_err(|_| E::custom("the authorized key is not valid"))
             }
 

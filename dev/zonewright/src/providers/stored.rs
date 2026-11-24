@@ -21,6 +21,9 @@
 //!   text for the credentials. The check looks at the characters of the text in place; the
 //!   credentials are not parsed into any value on the way.
 //!
+//! - A credential value that is itself JSON text (the registrations of acme-dns, a key file) is
+//!   held to the same rule by [`Object`].
+//!
 //! The settings are parsed first, so of two objects that do not deserialize the settings are the
 //! ones reported.
 
@@ -28,8 +31,12 @@
 // nothing does (design section 9.2).
 #![cfg_attr(not(feature = "all-providers"), allow(dead_code))]
 
+use std::fmt;
+use std::marker::PhantomData;
+
 use secrecy::{ExposeSecret as _, SecretString};
-use serde::de::DeserializeOwned;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserialize, DeserializeOwned, Deserializer, MapAccess, Visitor};
 
 use crate::error::Error;
 use crate::redact::Detail;
@@ -102,6 +109,38 @@ fn not_an_object(text: &str) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// A `T` read from a JSON object and from nothing else, for the JSON texts inside credentials
+/// (the registrations of acme-dns, a key file of Yandex Cloud or Google Cloud).
+///
+/// The same rule as for the two texts of [`parse`], and for the same reason: the derived
+/// deserializer of a struct also reads an array, its elements taken for the fields in the order
+/// they are declared. Here the rule is made by the deserializer itself, which hands an array to
+/// a visitor that takes a map only, so it holds for each element of a list of such objects, and
+/// the text is parsed once, into `T`: no other value is made of a text that holds secrets.
+pub(crate) struct Object<T>(pub(crate) T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Object<T>, D::Error> {
+        struct OnlyMap<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for OnlyMap<T> {
+            type Value = T;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer
+            .deserialize_map(OnlyMap(PhantomData))
+            .map(Object)
+    }
 }
 
 /// The error for a settings object that does not deserialize. The deserializer's message is

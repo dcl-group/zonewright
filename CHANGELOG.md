@@ -342,7 +342,11 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
     and parses nothing, so the credentials are not copied on the way. The texts of the errors are
     the existing ones; for a settings text that holds any JSON value other than an object, the
     position in "the settings are not a valid settings object (line L, column C)" is now that of the
-    value's first character.
+    value's first character. The same holds for a credential value that is itself JSON text: a
+    registration of acme-dns (`registrations`, also each element of a list), and the key file of
+    Yandex Cloud (`authorized_key`) or Google Cloud DNS (`service_account_key`) given as a string.
+    An array there was read as the object's values in order; it is refused with the client's
+    existing credentials error.
   - Azure DNS, Google Cloud DNS and OVHcloud name a required settings key that is missing, as the
     other clients with required keys do: "the settings lack the required key tenant_id" (also
     `client_id`, `subscription_id`, `resource_group`; `project_id`; `application_key`). Before,

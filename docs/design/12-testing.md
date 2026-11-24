@@ -182,19 +182,20 @@ fields equal to the keys of the corresponding types (the non-secret keys equal t
 read from its definition; and, through `AnyProvider::from_json` from the sample configuration with
 one key changed at a time, a required key is required, an optional default is accepted, a secret key
 and an unknown key are refused in the settings), the error for a settings object without a required
-key naming that key for every such key of the metadata, a JSON array refused as settings and as
-credentials (section 2.8), an unsupported operation returning `Unsupported` with zero requests
-(every endpoint of the sample configuration points at a loopback TCP listener and UDP socket that
-must see nothing), every default endpoint being `https`, a scan that no file under `src/providers/`
-calls `Detail::new` or a text-taking `Error` constructor, and a scan that every provider's test file
-defines the required test names of sections 12.2 and 12.3, derived from the provider's capabilities
-(and, for `stale_zone_id`, from whether its sources use the zone-ID cache), with one explicit
-exception: `rfc2136` has its own secret test instead of `secret_echo`. It reports every missing name
-of every provider at once. The scan is what keeps "tests cover this for every client" true when a
-provider is added. Two more checks hold the cargo features to section 9.1: the `[features]` table of
-the manifest, read as text, enables for every provider the private layer features that its
-capabilities and its sources call for, and no `cfg` condition outside a provider's own directory
-names more than eight provider features.
+key naming that key for every such key of the metadata, a JSON array refused as settings, as
+credentials and as a JSON text inside the credentials of acme-dns, Yandex Cloud and Google Cloud DNS
+(section 2.8), an unsupported operation returning `Unsupported` with zero requests (every endpoint
+of the sample configuration points at a loopback TCP listener and UDP socket that must see nothing),
+every default endpoint being `https`, a scan that no file under `src/providers/` calls `Detail::new`
+or a text-taking `Error` constructor, and a scan that every provider's test file defines the
+required test names of sections 12.2 and 12.3, derived from the provider's capabilities (and, for
+`stale_zone_id`, from whether its sources use the zone-ID cache), with one explicit exception:
+`rfc2136` has its own secret test instead of `secret_echo`. It reports every missing name of every
+provider at once. The scan is what keeps "tests cover this for every client" true when a provider is
+added. Two more checks hold the cargo features to section 9.1: the `[features]` table of the
+manifest, read as text, enables for every provider the private layer features that its capabilities
+and its sources call for, and no `cfg` condition outside a provider's own directory names more than
+eight provider features.
 
 Four of these checks compare the crate with files of the repository: the comparisons with
 `PROVIDERS.md` (identifiers, names, verified flags) and the one that the license texts in the crate

@@ -1259,6 +1259,96 @@ fn an_array_is_not_stored_configuration() {
     }
 }
 
+/// A credential value that is itself JSON text is held to the same rule: the registrations of
+/// acme-dns, one or a list, and the key file of Yandex Cloud and of Google Cloud DNS given as a
+/// string. An array that holds the values of a valid object in the order of the client's fields
+/// is refused with the client's fixed credentials text, and the same values as an object build
+/// the client.
+#[test]
+fn an_array_is_not_a_json_text_inside_credentials() {
+    let ctx = context();
+    // For each client: the key of the credentials object, whether the sample holds the value as
+    // an object (it is then given as text here), and the order of the fields the client reads.
+    let cases: [(ProviderId, &str, &[&str]); 3] = [
+        (
+            ProviderId::AcmeDns,
+            "registrations",
+            &["username", "password", "subdomain", "fulldomain"],
+        ),
+        (
+            ProviderId::YandexCloud,
+            "authorized_key",
+            &["id", "service_account_id", "private_key"],
+        ),
+        (
+            ProviderId::GoogleCloud,
+            "service_account_key",
+            &["type", "client_email", "private_key_id", "private_key"],
+        ),
+    ];
+    let mut checked = 0;
+    for (id, key, fields) in cases {
+        if !id.available() {
+            continue;
+        }
+        checked += 1;
+        let (settings, credentials) = common::sample_config(id);
+        let credentials: serde_json::Value = serde_json::from_str(credentials).unwrap();
+        // The inner object, whether the sample holds it as an object or as its text.
+        let inner: serde_json::Map<String, serde_json::Value> = match &credentials[key] {
+            serde_json::Value::String(text) => serde_json::from_str(text).unwrap(),
+            serde_json::Value::Object(object) => object.clone(),
+            other => panic!("{id}: {other}"),
+        };
+        let in_order: Vec<serde_json::Value> = fields
+            .iter()
+            .map(|field| {
+                inner
+                    .get(*field)
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            })
+            .collect();
+        assert!(
+            in_order.iter().filter(|value| value.is_string()).count() >= 3,
+            "{id}: the sample lacks the fields"
+        );
+        let object_text = serde_json::Value::Object(inner).to_string();
+        let array_text = serde_json::Value::Array(in_order.clone()).to_string();
+        let with = |text: String| serde_json::json!({ key: text }).to_string();
+
+        // The object as text builds the client: the refusals below are about the array.
+        AnyProvider::from_json(id, settings, &with(object_text.clone()).into(), &ctx)
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+
+        let mut refused = vec![array_text.clone(), format!(" \n{array_text}")];
+        if id == ProviderId::AcmeDns {
+            // A list of registrations: each element has to be an object.
+            refused.push(format!("[{array_text}]"));
+            refused.push(format!("[{object_text},{array_text}]"));
+        }
+        for text in refused {
+            let err =
+                AnyProvider::from_json(id, settings, &with(text.clone()).into(), &ctx).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Config, "{id}: {text}");
+            let shown = format!("{err} | {err:?}");
+            // The `type` of a Google key file, `service_account`, is no secret and is part of
+            // the name of the key in the fixed text.
+            for value in in_order
+                .iter()
+                .filter_map(|value| value.as_str())
+                .filter(|value| *value != "service_account")
+            {
+                assert!(!shown.contains(value), "{id}: {shown}");
+            }
+        }
+    }
+    // With every provider compiled in, all three were checked.
+    if ProviderId::ALL.iter().all(|id| id.available()) {
+        assert_eq!(checked, 3);
+    }
+}
+
 /// The futures of `AnyProvider` are `Send`, whatever is compiled in. Checked at compile time.
 #[allow(dead_code)] // Reason: only compiled, never run.
 fn any_provider_futures_are_send(client: &AnyProvider, zone: &DomainName, value: &Txt) {
