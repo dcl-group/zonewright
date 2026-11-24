@@ -58,6 +58,15 @@ All notable changes to this crate are recorded in this file. The format follows
   `AlreadyPresent`, `remove_txt_value` answers `NotPresent`, and a write keeps the record as it is.
   The same holds for a value of another type in which a quoted field runs into the next one. Yandex
   Cloud, and Route 53 in `list_rrsets` and `get_rrset`, already read such text this way.
+- `RecordData::from_wire` refuses SVCB and HTTPS data whose `mandatory` parameter lists its keys out
+  of strictly increasing order or lists one twice (RFC 9460 section 8; section 2.2 calls such a
+  record malformed): `RecordError::Syntax`, "the keys of the mandatory parameter are not in strictly
+  increasing order". Before, the list was accepted and sorted. The generic text form
+  `\# <length> <hex>` of such data is refused by `RecordData::parse` in the same way. The inspector
+  reports an answer that holds such a record as `Answer::Failed` for that server, and the RFC 2136
+  client lists the record as non-canonical data in the generic form; both are what they do with any
+  RDATA they cannot read. Text and typed input are unchanged: `mandatory=port,alpn` and
+  `SvcParam::Mandatory(vec![3, 1])` list the keys in any order and are sorted.
 
 - Clients that exchange their credentials for a token (Selectel v2, VK Cloud, Yandex Cloud,
   Cloud.ru, nic.ru, Google Cloud DNS, Azure DNS): a token is kept for at least 30 seconds, whatever

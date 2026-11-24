@@ -166,10 +166,11 @@ select a value to change.
 - Keys are written by name where RFC 9460 defines one (`mandatory`, `alpn`, `no-default-alpn`,
   `port`, `ipv4hint`, `ech`, `ipv6hint`) and as `key<number>` otherwise. Parsing accepts both forms
   for a defined key.
-- Values: `mandatory` is a comma-separated list of key names in ascending numeric order; `alpn` is
-  written quoted, comma-separated in the given order, with `,` and `\` inside an identifier escaped
-  as RFC 9460 appendix A.1 prescribes; `no-default-alpn` has no value; `port` is decimal; `ipv4hint`
-  and `ipv6hint` are comma-separated addresses in the canonical forms of section 4.3, in the given
+- Values: `mandatory` is a comma-separated list of key names in ascending numeric order (text and
+  typed input may list them in any order, RFC 9460 section 8, and are sorted); `alpn` is written
+  quoted, comma-separated in the given order, with `,` and `\` inside an identifier escaped as RFC
+  9460 appendix A.1 prescribes; `no-default-alpn` has no value; `port` is decimal; `ipv4hint` and
+  `ipv6hint` are comma-separated addresses in the canonical forms of section 4.3, in the given
   order; `ech` is base64; `key<number>` values are written as one quoted string with the escapes of
   section 4.4.
 - Self-consistency (RFC 9460 section 2.4.3) is enforced in service mode (priority not 0): every key
@@ -202,8 +203,15 @@ canonical text of that type's values and is called out in the changelog.
 
 `RecordData::from_wire` and `to_wire` implement the RDATA formats of the types in section 4.3 (RFC
 1035, 3596, 2782, 8659, 6698, 4255, 9460, 6672). `from_wire` takes uncompressed RDATA; a compression
-pointer is a syntax error. TXT wire data is the character-strings in order; `from_wire` concatenates
-them and `to_wire` emits 255-octet chunks. Pseudo-types have no wire form.
+pointer is a syntax error. Wire data that is malformed for its type is an error and is not repaired:
+for SVCB and HTTPS, parameter keys that are not in strictly increasing order (RFC 9460 section 2.2)
+and a `mandatory` value whose keys are not (section 8; decided by the maintainer on 2026-11-24,
+decision 83 of section 13.3; before, such a list was accepted and sorted). The generic form of
+section 4.7 is wire data in text and is read by the same rules. A reader of wire data treats such a
+record as any other it cannot decode: the inspector reports the answer of that server as `Failed`
+(section 8.5), and the RFC 2136 client lists the record as non-canonical data in the generic form.
+TXT wire data is the character-strings in order; `from_wire` concatenates them and `to_wire` emits
+255-octet chunks. Pseudo-types have no wire form.
 
 The inspector converts answers through the same typed constructors (section 8.5), so there is one
 definition of each canonical form.

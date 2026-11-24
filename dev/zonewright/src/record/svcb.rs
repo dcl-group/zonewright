@@ -37,7 +37,8 @@ pub struct Svcb {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SvcParam {
-    /// `mandatory` (key 0): keys a client must understand.
+    /// `mandatory` (key 0): keys a client must understand, in any order; the canonical text
+    /// lists them in ascending order.
     Mandatory(Vec<u16>),
     /// `alpn` (key 1): ALPN protocol identifiers, each 1 to 255 octets.
     Alpn(Vec<Vec<u8>>),
@@ -75,7 +76,9 @@ impl SvcParam {
     }
 
     /// Checks the value and brings it into canonical shape: a defined key given as `Other` is
-    /// decoded into its own variant, and the `mandatory` list is sorted.
+    /// decoded into its own variant, and the `mandatory` list is sorted. Sorting is for text
+    /// and typed input, where the keys may come in any order; wire data must have them in
+    /// order, which [`Svcb::decode`] checks before it gets here.
     fn normalized(self) -> Result<SvcParam, RecordError> {
         let param = match self {
             SvcParam::Other { key, value } if key <= IPV6HINT => decode_value(key, &value)?,
@@ -498,6 +501,9 @@ impl Svcb {
         .normalized()
     }
 
+    /// Reads wire form. What RFC 9460 section 2.2 calls malformed is an error, never repaired:
+    /// parameter keys that are not in strictly increasing order, and a `mandatory` value whose
+    /// keys are not (section 8).
     pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Svcb, RecordError> {
         let priority = reader.u16()?;
         let target = reader.name()?;
@@ -513,7 +519,20 @@ impl Svcb {
             previous = Some(key);
             let len = reader.u16()?;
             let value = reader.bytes(usize::from(len))?;
-            params.push(decode_value(key, value)?);
+            let param = decode_value(key, value)?;
+            // RFC 9460 section 8: in wire format the keys of `mandatory` are "concatenated in
+            // strictly increasing numeric order"; section 2.2: a record is malformed if "the
+            // SvcParamValue for a SvcParamKey does not have the expected format". Text and
+            // typed input may list the keys in any order (section 8: "Keys MAY appear in any
+            // order"), and `normalized` sorts them.
+            if let SvcParam::Mandatory(keys) = &param
+                && !keys.windows(2).all(|pair| pair.first() < pair.get(1))
+            {
+                return Err(syntax(
+                    "the keys of the mandatory parameter are not in strictly increasing order",
+                ));
+            }
+            params.push(param);
         }
         Svcb {
             priority,

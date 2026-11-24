@@ -42,6 +42,14 @@ impl RecordData {
     }
 
     /// From uncompressed wire-format RDATA. Pseudo-types have no wire form.
+    ///
+    /// Wire data that is malformed for `rtype` is an error and is never repaired. For SVCB and
+    /// HTTPS that includes parameter keys, and the keys listed by `mandatory`, that are not in
+    /// strictly increasing order (RFC 9460 sections 2.2 and 8), although text and typed input
+    /// may give both in any order. The generic form `\# <length> <hex>` in text is wire data
+    /// and is read by the same rules. The inspector reports an answer with such a record as
+    /// `Answer::Failed` for that server, as it does for any RDATA it cannot read; the RFC 2136
+    /// client lists such a record as non-canonical data in the generic form.
     pub fn from_wire(rtype: RecordType, rdata: &[u8]) -> Result<RecordData, RecordError> {
         if rtype.is_pseudo() {
             return Err(syntax("pseudo-types have no wire form"));

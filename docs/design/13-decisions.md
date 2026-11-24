@@ -348,5 +348,13 @@ Added later:
     clients that read with the strict parser: it is non-canonical data, kept and written back as it
     is, as any other text the parser refuses. Rejected: a lenient mode for provider text, which
     would keep two readings of the same text in the crate.
+83. **Wire SVCB data with `mandatory` keys out of order is malformed.** Decided by the maintainer on
+    2026-11-24. Sections 4.6 and 4.8. RFC 9460 section 8 fixes the order of the keys on the wire
+    (strictly increasing) and section 2.2 calls a value that is not in the expected format
+    malformed; the crate accepted such a list and sorted it, so the inspector reported a record no
+    conforming client would use as if it were sound. The check is on the wire path only: text and
+    typed input may list the keys in any order (section 8) and keep being sorted, by the one
+    function that also normalizes them. Rejected: refusing an unsorted list everywhere, which would
+    refuse valid zone-file text.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

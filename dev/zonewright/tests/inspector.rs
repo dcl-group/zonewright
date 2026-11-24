@@ -451,6 +451,49 @@ async fn an_inconsistent_https_record_fails_the_question_in_service_mode_only() 
     assert_eq!(records(&alias).len(), 1, "{alias:?}");
 }
 
+/// An HTTPS record whose `mandatory` value lists its keys out of the strictly increasing order
+/// the wire format requires (RFC 9460 section 8) is malformed: the answer for that question at
+/// that server is `Failed`, as for any RDATA that cannot be read, and the same record with the
+/// keys in order is read.
+#[tokio::test]
+async fn an_https_record_with_unordered_mandatory_keys_fails_the_question() {
+    let mock = authoritative().await;
+    // Priority 1, target ".", mandatory (key 0), alpn="h2" (key 1), port=443 (key 3).
+    let record = |mandatory: [u8; 4]| {
+        let mut rdata = vec![0, 1, 0, 0, 0, 0, 4];
+        rdata.extend_from_slice(&mandatory);
+        rdata.extend_from_slice(&[0, 1, 0, 3, 2, b'h', b'2', 0, 3, 0, 2, 1, 0xbb]);
+        Data::Raw(rdata)
+    };
+    mock.add("bad.example.test", TYPE_HTTPS, 60, record([0, 3, 0, 1]));
+    mock.add("good.example.test", TYPE_HTTPS, 60, record([0, 1, 0, 3]));
+    let inspector = static_inspector(&[mock.addr()]);
+    let bad = inspector
+        .query_server(
+            mock.addr(),
+            &question("bad.example.test", RecordType::HTTPS),
+        )
+        .await;
+    assert!(
+        matches!(&bad, Answer::Failed(detail) if detail.contains("mandatory")),
+        "{bad:?}"
+    );
+    let good = inspector
+        .query_server(
+            mock.addr(),
+            &question("good.example.test", RecordType::HTTPS),
+        )
+        .await;
+    assert_eq!(
+        records(&good),
+        [parse(
+            RecordType::HTTPS,
+            "1 . mandatory=alpn,port alpn=\"h2\" port=443"
+        )],
+        "{good:?}"
+    );
+}
+
 #[tokio::test]
 async fn malformed_and_oversized_answers_fail_the_question() {
     let mock = authoritative().await;

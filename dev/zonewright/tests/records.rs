@@ -1258,6 +1258,88 @@ fn wire_case_and_unusual_names() {
     );
 }
 
+/// RFC 9460 section 8: on the wire the keys of `mandatory` are in strictly increasing order,
+/// and a value that is not in the expected format makes the record malformed (section 2.2).
+/// Wire data with the keys out of order, or with one twice, is refused, also in the generic
+/// text form, which is wire data; text and typed input list the keys in any order and are
+/// sorted.
+#[test]
+fn wire_svcb_mandatory_keys_must_be_in_order() {
+    // Priority 1, target ".", mandatory (key 0, 4 octets), alpn="h2" (key 1), port=443 (key 3).
+    let wire = |mandatory: [u8; 4]| {
+        let mut out = b"\x00\x01\x00\x00\x00\x00\x04".to_vec();
+        out.extend_from_slice(&mandatory);
+        out.extend_from_slice(b"\x00\x01\x00\x03\x02h2\x00\x03\x00\x02\x01\xbb");
+        out
+    };
+    let ordered = wire([0, 1, 0, 3]);
+    let canonical_text = "1 . mandatory=alpn,port alpn=\"h2\" port=443";
+    for rtype in [RecordType::SVCB, RecordType::HTTPS] {
+        let data = RecordData::from_wire(rtype, &ordered).unwrap();
+        assert_eq!(data.as_str(), canonical_text);
+        assert_eq!(data.to_wire(rtype).unwrap(), ordered);
+        for bad in [wire([0, 3, 0, 1]), wire([0, 1, 0, 1]), wire([0, 3, 0, 3])] {
+            match RecordData::from_wire(rtype, &bad) {
+                Err(RecordError::Syntax { detail }) => assert_eq!(
+                    detail,
+                    "the keys of the mandatory parameter are not in strictly increasing order"
+                ),
+                other => panic!("{rtype} {bad:?}: {other:?}"),
+            }
+            // The generic form of RFC 3597 is wire data in text.
+            let hex: String = bad.iter().map(|b| format!("{b:02x}")).collect();
+            let generic = format!("\\# {} {hex}", bad.len());
+            assert!(is_syntax(RecordData::parse(rtype, &generic)), "{generic}");
+        }
+        // Alias mode: the parameters are ignored by recipients, the record is malformed all
+        // the same.
+        let mut alias = wire([0, 3, 0, 1]);
+        alias[1] = 0;
+        assert!(is_syntax(RecordData::from_wire(rtype, &alias)));
+
+        // Text: any order, sorted.
+        for text in [
+            "1 . mandatory=port,alpn alpn=h2 port=443",
+            "1 . mandatory=alpn,port alpn=h2 port=443",
+            "1 . mandatory=key3,key1 alpn=h2 port=443",
+        ] {
+            assert_eq!(canonical(rtype, text), canonical_text, "{text}");
+        }
+        assert!(is_syntax(RecordData::parse(
+            rtype,
+            "1 . mandatory=port,port port=443"
+        )));
+    }
+    // Typed: any order, sorted; a defined key given as `Other` holds a wire value, which
+    // typed input may also give unsorted.
+    let typed = |mandatory: SvcParam| Svcb {
+        priority: 1,
+        target: TargetName::root(),
+        params: vec![
+            SvcParam::Port(443),
+            mandatory,
+            SvcParam::Alpn(vec![b"h2".to_vec()]),
+        ],
+    };
+    for mandatory in [
+        SvcParam::Mandatory(vec![3, 1]),
+        SvcParam::Mandatory(vec![1, 3]),
+        SvcParam::Other {
+            key: 0,
+            value: vec![0, 3, 0, 1],
+        },
+    ] {
+        let data = typed(mandatory).to_data().unwrap();
+        assert_eq!(data.as_str(), canonical_text);
+        assert_eq!(data.to_wire(RecordType::SVCB).unwrap(), ordered);
+        assert_eq!(
+            Svcb::from_data(&data).unwrap().params.first(),
+            Some(&SvcParam::Mandatory(vec![1, 3]))
+        );
+    }
+    assert!(is_syntax(typed(SvcParam::Mandatory(vec![3, 3])).to_data()));
+}
+
 #[test]
 fn wire_svcb_other_key_with_defined_number_is_decoded() {
     let data = RecordData::from_wire(
