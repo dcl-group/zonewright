@@ -323,13 +323,21 @@ Rules that hold for every provider module:
   implements `Deserialize` and nothing that can print or serialize its contents; unknown keys are
   ignored. A credentials object that does not deserialize yields `Error::Config` with a fixed text
   naming the expected keys, never the deserializer's message, which can quote input.
+- Settings and credentials are each a JSON object and nothing else. The deserializer derived for a
+  struct also reads a JSON array, its elements taken for the fields in the order of their
+  declaration, so `["token"]` would be credentials. The shared function therefore refuses a text
+  whose first character other than JSON whitespace is not `{` before it deserializes: the settings
+  with the position of that character, the credentials with their fixed text. It looks at the text
+  in place and parses the credentials into no value on the way, so nothing of them is left behind
+  unwiped.
 - No configuration error quotes a value. A settings object that does not deserialize yields
   `Error::Config` whose text is fixed apart from the line and column of the problem and, for a
-  missing required key, that key's name (a constant of the crate). An unknown key is reported by
-  position, not by name. A setting that fails validation is named by its key; its value is not
-  repeated, so a `base_url` refused because it carries user info cannot leak the password in it.
-  These texts are built from constants and numbers before any scrubber exists, which is safe for
-  exactly that reason.
+  missing required key, that key's name (a constant of the crate): every client lists the required
+  keys of its settings for this (`STORED_FORM` in its `config.rs`), and a conformance test holds the
+  lists to the metadata. An unknown key is reported by position, not by name. A setting that fails
+  validation is named by its key; its value is not repeated, so a `base_url` refused because it
+  carries user info cannot leak the password in it. These texts are built from constants and numbers
+  before any scrubber exists, which is safe for exactly that reason.
 - Defaults are declared per field (`#[serde(default = "…")]`). A config in which every field has a
   default may use the container-level `#[serde(default)]` with a hand-written `Default`, as
   `CloudflareConfig` does. A config with required fields has no `Default` impl and no

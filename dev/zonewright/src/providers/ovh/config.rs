@@ -213,7 +213,7 @@ impl OvhCredentials {
 /// The form of the stored configuration, for `from_json`: the settings keys whose absence is
 /// reported by name, and the text of the error for credentials that do not parse.
 pub(super) const STORED_FORM: StoredForm = StoredForm {
-    required_keys: &[],
+    required_keys: &["application_key"],
     credentials: "the credentials must be a JSON object with the string keys application_secret \
                   and consumer_key",
 };

@@ -368,7 +368,7 @@ impl GoogleCloudCredentials {
 /// The form of the stored configuration, for `from_json`: the settings keys whose absence is
 /// reported by name, and the text of the error for credentials that do not parse.
 pub(super) const STORED_FORM: StoredForm = StoredForm {
-    required_keys: &[],
+    required_keys: &["project_id"],
     credentials: "the credentials must be a JSON object with the key service_account_key: a \
                   service account key file (an object or its JSON text) with the string keys \
                   client_email and private_key, and private_key_id",

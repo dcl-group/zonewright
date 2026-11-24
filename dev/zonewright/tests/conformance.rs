@@ -1178,6 +1178,87 @@ fn malformed_configuration_is_a_config_error_without_the_input() {
     }
 }
 
+/// A settings object that lacks a required key is refused with a text that names the key
+/// (design section 2.8), for every key the metadata marks as required and every client: the
+/// application's operator is told which key to add, not a position in the text.
+#[test]
+fn a_missing_required_setting_is_named() {
+    let ctx = context();
+    let mut misses: Vec<String> = Vec::new();
+    for &id in ProviderId::ALL.iter().filter(|id| id.available()) {
+        let (settings, credentials) = common::sample_config(id);
+        for field in id.meta().fields.iter().filter(|f| f.required && !f.secret) {
+            let without = edit_object(settings, field.key, None);
+            let wanted = format!(
+                "invalid provider configuration: the settings lack the required key {}",
+                field.key
+            );
+            match AnyProvider::from_json(id, &without, &credentials.to_owned().into(), &ctx) {
+                Err(e) if e.kind() == ErrorKind::Config && e.to_string() == wanted => {}
+                Err(e) => misses.push(format!("{id}.{}: {e}", field.key)),
+                Ok(_) => misses.push(format!("{id}.{}: built without the key", field.key)),
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// Stored configuration is two JSON objects. A JSON array is refused for either, also one
+/// that holds the values of a valid configuration: a deserializer derived for a struct would
+/// read such an array as the struct, its elements taken for the fields in order. The error is
+/// `Config` and holds none of the values.
+#[test]
+fn an_array_is_not_stored_configuration() {
+    let ctx = context();
+    let values = |object: &str| -> Vec<serde_json::Value> {
+        let object: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(object).unwrap();
+        object.into_iter().map(|(_, value)| value).collect()
+    };
+    for &id in ProviderId::ALL.iter().filter(|id| id.available()) {
+        let (settings, credentials) = common::sample_config(id);
+        // The values in the order of the keys and in the opposite one: for a credentials
+        // object with one key, which most clients have, that is the order of the fields.
+        for reversed in [false, true] {
+            let mut of_settings = values(settings);
+            let mut of_credentials = values(credentials);
+            if reversed {
+                of_settings.reverse();
+                of_credentials.reverse();
+            }
+            let settings_array = serde_json::Value::Array(of_settings).to_string();
+            let credentials_array = serde_json::Value::Array(of_credentials.clone()).to_string();
+
+            let err = AnyProvider::from_json(
+                id,
+                &format!(" \n{settings_array}"),
+                &credentials.to_owned().into(),
+                &ctx,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Config, "{id}");
+            assert_eq!(
+                err.to_string(),
+                "invalid provider configuration: the settings are not a valid settings object \
+                 (line 2, column 1); unknown keys are refused",
+                "{id}"
+            );
+
+            let err =
+                AnyProvider::from_json(id, settings, &credentials_array.into(), &ctx).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Config, "{id}");
+            let text = format!("{err} | {err:?}");
+            assert!(
+                text.contains("the credentials must be a JSON object"),
+                "{id}: {text}"
+            );
+            for value in of_credentials.iter().filter_map(|value| value.as_str()) {
+                assert!(!text.contains(value), "{id}: {text}");
+            }
+        }
+    }
+}
+
 /// The futures of `AnyProvider` are `Send`, whatever is compiled in. Checked at compile time.
 #[allow(dead_code)] // Reason: only compiled, never run.
 fn any_provider_futures_are_send(client: &AnyProvider, zone: &DomainName, value: &Txt) {

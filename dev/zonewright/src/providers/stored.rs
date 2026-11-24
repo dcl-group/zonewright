@@ -13,6 +13,13 @@
 //!   required is absent, the error names that key instead ([`Error::settings_missing_key`]).
 //! - A credentials object that does not deserialize is the client's one fixed text, which names
 //!   the expected keys. It carries no position: the object holds the secrets.
+//! - Either text has to be a JSON object. The derived deserializer of a struct also reads a JSON
+//!   array, taking its elements for the fields in the order they are declared, so `["token"]`
+//!   would be read as credentials and an array of the right length as settings. A text whose
+//!   first character other than whitespace is not `{` is refused before the deserializer sees
+//!   it, with the same two errors: the position of that character for the settings, the fixed
+//!   text for the credentials. The check looks at the characters of the text in place; the
+//!   credentials are not parsed into any value on the way.
 //!
 //! The settings are parsed first, so of two objects that do not deserialize the settings are the
 //! ones reported.
@@ -53,13 +60,48 @@ where
     S: DeserializeOwned,
     C: DeserializeOwned,
 {
+    if let Some((line, column)) = not_an_object(settings) {
+        return Err(Error::settings_syntax(line, column));
+    }
     let settings = serde_json::from_str(settings).map_err(|e| settings_error(&e, form))?;
-    let credentials =
-        serde_json::from_str(credentials.expose_secret()).map_err(|_| Error::Config {
-            detail: Detail::constant(form.credentials),
-            maybe_applied: false,
-        })?;
+    let refused = || Error::Config {
+        detail: Detail::constant(form.credentials),
+        maybe_applied: false,
+    };
+    let credentials = credentials.expose_secret();
+    if not_an_object(credentials).is_some() {
+        return Err(refused());
+    }
+    let credentials = serde_json::from_str(credentials).map_err(|_| refused())?;
     Ok((settings, credentials))
+}
+
+/// The line and column of the first character of `text` that is not JSON whitespace, when that
+/// character is not `{`: the text then holds a JSON value that is not an object. `None` for a
+/// text that begins an object, and for one with nothing but whitespace, which the deserializer
+/// reports as it reports any other text that ends too early.
+///
+/// The position is counted as the deserializer counts it (lines and columns from 1), so that
+/// the error for an array has the form of the error for any other problem. Only the text is
+/// looked at, in place: nothing of it is copied or kept.
+// Source: RFC 8259 section 2: "Insignificant whitespace is allowed before or after any of the
+// six structural characters", whitespace being space, horizontal tab, line feed and carriage
+// return.
+fn not_an_object(text: &str) -> Option<(usize, usize)> {
+    let mut line: usize = 1;
+    let mut column: usize = 1;
+    for byte in text.bytes() {
+        match byte {
+            b'\n' => {
+                line = line.saturating_add(1);
+                column = 1;
+            }
+            b' ' | b'\t' | b'\r' => column = column.saturating_add(1),
+            b'{' => return None,
+            _ => return Some((line, column)),
+        }
+    }
+    None
 }
 
 /// The error for a settings object that does not deserialize. The deserializer's message is
@@ -234,6 +276,84 @@ mod tests {
                 "the credentials must be a JSON object with the string \
                  key token",
                 "{credentials:?}"
+            );
+        }
+    }
+
+    /// A JSON array is not an object, although the derived deserializer of a struct reads one
+    /// by taking its elements for the fields in order. Both texts are refused, with the error
+    /// each has for any other problem, and neither error holds the input.
+    #[test]
+    fn an_array_in_field_order_is_refused() {
+        // What the deserializer alone makes of the two arrays: a settings and a credentials
+        // value. This is what the parser must not hand to a client.
+        let as_settings: Settings = serde_json::from_str(r#"["a", "canary-9f2c", 5]"#).unwrap();
+        assert_eq!(
+            (as_settings.account.as_str(), as_settings.ttl),
+            ("a", 5),
+            "{as_settings:?}"
+        );
+        let as_credentials: Credentials = serde_json::from_str(r#"["canary-9f2c"]"#).unwrap();
+        assert_eq!(as_credentials.token.expose_secret(), CANARY);
+
+        let good_settings = r#"{"account": "a", "region": "r"}"#;
+        let good_credentials = r#"{"token": "t"}"#;
+        for (settings, line, column) in [
+            (r#"["a", "canary-9f2c", 5]"#, 1, 1),
+            (r#"  ["a", "canary-9f2c"]"#, 1, 3),
+            ("\r\n\t [\"a\", \"canary-9f2c\"]", 2, 3),
+            ("[]", 1, 1),
+        ] {
+            let text = config_text(run(settings, good_credentials, &FORM));
+            assert_eq!(
+                text,
+                format!(
+                    "the settings are not a valid settings object (line {line}, column \
+                     {column}); unknown keys are refused"
+                ),
+                "{settings:?}"
+            );
+        }
+        for credentials in [
+            r#"["canary-9f2c"]"#,
+            "  [\"canary-9f2c\"]",
+            "\n\t[\"canary-9f2c\", \"x\"]",
+            "[]",
+        ] {
+            let text = config_text(run(good_settings, credentials, &FORM));
+            assert_eq!(
+                text, "the credentials must be a JSON object with the string key token",
+                "{credentials:?}"
+            );
+        }
+        // The same texts as objects are read, with whitespace in front of them as well.
+        let (settings, credentials) = run(
+            "\r\n\t {\"account\": \"a\", \"region\": \"r\"}",
+            "\n {\"token\": \"t\"}",
+            &FORM,
+        )
+        .unwrap();
+        assert_eq!(settings.account, "a");
+        assert_eq!(credentials.token.expose_secret(), "t");
+    }
+
+    /// A value that is neither an object nor an array is refused as before; the position of a
+    /// settings text is that of its first character, where the deserializer reports "expected
+    /// value" as well.
+    #[test]
+    fn other_values_that_are_not_objects_are_refused() {
+        for value in [r#""canary-9f2c""#, "7", "null", "true", "canary-9f2c"] {
+            let text = config_text(run(value, r#"{"token": "t"}"#, &FORM));
+            assert_eq!(
+                text,
+                "the settings are not a valid settings object (line 1, column 1); unknown keys \
+                 are refused",
+                "{value}"
+            );
+            let text = config_text(run(r#"{"account": "a", "region": "r"}"#, value, &FORM));
+            assert_eq!(
+                text, "the credentials must be a JSON object with the string key token",
+                "{value}"
             );
         }
     }

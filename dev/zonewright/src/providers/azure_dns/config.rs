@@ -227,7 +227,12 @@ impl AzureDnsCredentials {
 /// The form of the stored configuration, for `from_json`: the settings keys whose absence is
 /// reported by name, and the text of the error for credentials that do not parse.
 pub(super) const STORED_FORM: StoredForm = StoredForm {
-    required_keys: &[],
+    required_keys: &[
+        "tenant_id",
+        "client_id",
+        "subscription_id",
+        "resource_group",
+    ],
     credentials: "the credentials must be a JSON object with the string key client_secret",
 };
 

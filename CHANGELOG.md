@@ -11,12 +11,12 @@ the variants of `InspectorError` and the variant `Answer::Records` are `#[non_ex
 others change what an application observes: the addresses `Inspector::new` refuses, the text and the
 wire data `RecordData` refuses, the errors of `TargetName::from_wire`, the equality of `Caa`, the
 error kind for several zones of one name, how the RFC 2136 client divides `connect_timeout` among
-the addresses of its server, and the target of the acme-dns `WARN` event. Each is described under
-"Changed" with what to change in the application. A subscriber of the operation event meets a new
-`outcome`, `canceled` ("Added"). For `zonewright-mock`: a dependency written with
-`default-features = false` has to name the features it needs ("Added"), a dropped DNS, RFC 2136 or
-proxy mock closes its open connections ("Changed"), and a panic in a mock is answered `500` instead
-of closing the connection ("Fixed").
+the addresses of its server, a stored configuration written as a JSON array, and the target of the
+acme-dns `WARN` event. Each is described under "Changed" with what to change in the application. A
+subscriber of the operation event meets a new `outcome`, `canceled` ("Added"). For
+`zonewright-mock`: a dependency written with `default-features = false` has to name the features it
+needs ("Added"), a dropped DNS, RFC 2136 or proxy mock closes its open connections ("Changed"), and
+a panic in a mock is answered `500` instead of closing the connection ("Fixed").
 
 ### Added
 
@@ -254,6 +254,20 @@ of closing the connection ("Fixed").
   as before. The two answers that state a wait follow one rule: the client neither polls again
   sooner than the provider asked nor waits longer than 30 seconds for one poll. One wait can now be
   up to 30 seconds where the interval is shorter.
+- Stored configuration (`AnyProvider::from_json` and the `from_json` of each client):
+  - A settings or credentials text that is a JSON array is refused with `Error::Config`. Every error
+    text said that each of the two has to be a JSON object, but an array was read as the object with
+    its elements taken for the keys in the order the configuration type declares them, so
+    `["token"]` was accepted as the credentials of a client with one secret. An application that
+    stored such an array stores the object instead. The check reads the first character of the text
+    and parses nothing, so the credentials are not copied on the way. The texts of the errors are
+    the existing ones; for a settings text that holds any JSON value other than an object, the
+    position in "the settings are not a valid settings object (line L, column C)" is now that of the
+    value's first character.
+  - Azure DNS, Google Cloud DNS and OVHcloud name a required settings key that is missing, as the
+    other clients with required keys do: "the settings lack the required key tenant_id" (also
+    `client_id`, `subscription_id`, `resource_group`; `project_id`; `application_key`). Before,
+    these three reported it as "the settings are not a valid settings object (line L, column C)".
 - `rfc2136`: when the name in `server` resolves to several addresses, each connection attempt gets a
   share of `ContextOptions::connect_timeout`: the time left divided by the addresses not yet tried,
   so the last one gets all that remains. Before, the attempts had one bound together, and a first
