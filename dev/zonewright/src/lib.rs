@@ -66,10 +66,6 @@
 //! this process sent to an acme-dns server for the name) and `zonewright::inspector` (described
 //! in the `inspector` module).
 
-// On docs.rs (a nightly toolchain, `--cfg docsrs` from the manifest) every item behind a cargo
-// feature is labeled with the feature it needs.
-#![cfg_attr(docsrs, feature(doc_cfg))]
-
 pub mod dns01;
 #[cfg(feature = "inspector")]
 pub mod inspector;

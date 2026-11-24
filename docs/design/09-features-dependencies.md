@@ -117,14 +117,9 @@ workspace clippy denials do not apply to it.
 
 `tracing` is also a dev-dependency because the secret tests' `tracing` capture
 (`tests/common/echo.rs`) builds without any feature. The crate's manifest also sets
-`[lints] workspace = true` and, under `[package.metadata.docs.rs]`, `all-features = true` and
-`rustdoc-args = ["--cfg", "docsrs"]`. docs.rs builds with a nightly toolchain, and with that cfg
-`lib.rs` enables rustdoc's unstable `doc_cfg` feature, which labels every item behind a cargo
-feature with the feature it needs ("Available on crate feature `cloudflare` only"). No item carries
-a `doc(cfg)` attribute of its own: the labels come from the `cfg` attributes. A build without the
-cfg is not affected, and a build with it needs a nightly toolchain. The docs.rs build is reproduced
-from `dev/` with
-`RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc -p zonewright --all-features --no-deps`.
+`[package.metadata.docs.rs] all-features = true` and `[lints] workspace = true`. The docs.rs build
+gets no `--cfg` and enables no unstable rustdoc feature, so the pages carry no per-item feature
+labels (decision 69 of section 13.3).
 
 `cargo deny` (`dev/deny.toml`): `ring`, `openssl`, `openssl-sys` and `native-tls` are banned;
 `[graph] all-features = true`; wildcard versions denied, path dependencies included (the mock crate

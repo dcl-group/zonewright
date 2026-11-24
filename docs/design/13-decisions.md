@@ -249,5 +249,10 @@ Added later:
     each handshake; that is more verification code than a date which a release has to act on anyway
     justifies. The documentation states the fact, and `roots/README.md` requires the replacement
     release.
+69. **The documentation build uses no unstable rustdoc feature.** Decided by the maintainer on
+    2026-11-24. Section 9.3. Labeling every feature-gated item on docs.rs with the feature it needs
+    takes rustdoc's `doc_cfg`, which exists only on a nightly toolchain; a change of it would break
+    the documentation build of a version that is already published, until the next release. The
+    module documentation and the README say which feature an item needs instead.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).
