@@ -518,6 +518,20 @@ holds. It is the only way to make a `Detail` from dynamic text.
   only the first sentence of the message is used, and the scrubber runs over the whole body before
   parsing.
 - The scrubber holds its needles in zeroizing memory and has a `Debug` that prints nothing.
+- A scrub holds no lock (decided by the maintainer on 2026-11-24; before, one lock was held from the
+  first search to the last, so two failing calls of a client scrubbed one after the other and every
+  request that registers its token waited for them). The secrets registered at run time are in a
+  list that is never changed: a registration makes a new list and puts it in the place of the old
+  one, and a scrub takes the list that is in place when it begins. The lock guards that place alone,
+  for the time of taking a list or putting one; comparing a token with the current one, making the
+  spellings and the scrub itself run outside it. A scrub therefore removes every secret registered
+  before it began; a secret registered while it runs is not among its needles, as before, when the
+  registration waited for the scrub to end. A list refers to each secret by a counted pointer, so a
+  secret and its spellings exist once, however many lists and scrubs there are, and nothing copies
+  them: a new list copies pointers. A secret is wiped when the scrubber has forgotten it (a slot
+  keeps two) and the last scrub that began before that has ended. Rejected: a copy of the needles
+  for each scrub, wiped at its end, which multiplies the secrets in memory by the scrubs under way
+  and adds an allocation for every spelling to every error.
 - Limit, stated plainly: redaction is by substring, on the text and its decoded layers. A secret
   echoed in a transformation not listed above (base64, a hash, a partial value, more than three
   layers of encoding) is not recognized. The defense for those cases is that request bodies and

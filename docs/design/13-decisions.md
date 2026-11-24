@@ -326,5 +326,12 @@ Added later:
     which changes the result where replacements shorten the text (a body that repeats a token) and
     would need an argument of its own for every rule of the scrubber; a beginning of the redacted
     text needs one argument and leaves the rules as they are.
+80. **A scrub holds no lock; the list of run-time secrets is replaced, never changed.** Decided by
+    the maintainer on 2026-11-24. Section 5.5. The scrubber's lock was held for the whole of a
+    scrub, which made the error paths of one client and its token registration wait for each other.
+    The list of secrets is now an immutable shared value that a registration replaces, and its
+    secrets are shared by counted pointers, so there is still one copy of each secret and it is
+    wiped when the last list that holds it is dropped. Rejected: a per-scrub copy of the needles,
+    for the copies of secret material it makes.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -135,21 +135,35 @@ impl SecretSlot {
 /// [`Scrubber::code`] applies a further check of its own, described there.
 ///
 /// The needles are held in zeroizing memory, and `Debug` prints none of them.
+///
+/// A scrub does not hold a lock. The secrets registered at run time are in a list that is never
+/// changed: [`Scrubber::remember`] puts a new list in the place of the old one, and a scrub takes
+/// the list that is in place when it begins and works on it for as long as it likes, so it
+/// removes every secret registered before it began. The lock guards the place alone, for the
+/// time of taking or putting a list. A list refers to its secrets by counted pointers: each
+/// secret and each of its spellings exists once, whatever the number of lists and of scrubs
+/// under way, and neither a registration nor a scrub copies secret material. A secret is wiped
+/// when the scrubber has forgotten it and the last scrub that began before that has ended. (A
+/// copy of the needles for each scrub, wiped at its end, would have multiplied the secrets by
+/// the scrubs under way.)
 pub(crate) struct Scrubber {
     fixed: Vec<Zeroizing<String>>,
     /// The spellings of the fixed secrets that drop a provider code, ASCII-lowercased.
     fixed_code: Vec<Zeroizing<String>>,
-    runtime: Mutex<Vec<SlotEntry>>,
+    /// The list of the secrets registered at run time that is in place now.
+    runtime: Mutex<Arc<Vec<SlotEntry>>>,
 }
 
-/// The secrets of one [`SecretSlot`].
+/// The secrets of one [`SecretSlot`]. A copy shares the secrets.
+#[derive(Clone)]
 struct SlotEntry {
     slot: u64,
-    current: RuntimeSecret,
-    previous: Option<RuntimeSecret>,
+    current: Arc<RuntimeSecret>,
+    previous: Option<Arc<RuntimeSecret>>,
 }
 
-/// A secret registered at run time with its spellings.
+/// A secret registered at run time with its spellings. It is made once and never copied or
+/// changed; every field wipes itself when the last pointer to the secret is dropped.
 struct RuntimeSecret {
     secret: Zeroizing<String>,
     spellings: Vec<Zeroizing<String>>,
@@ -176,7 +190,7 @@ impl Scrubber {
         Scrubber {
             fixed,
             fixed_code,
-            runtime: Mutex::new(Vec::new()),
+            runtime: Mutex::new(Arc::new(Vec::new())),
         }
     }
 
@@ -184,35 +198,57 @@ impl Scrubber {
     /// secret of `slot`; the slot's previous current secret stays registered as its previous
     /// one, and the one before is forgotten. Registering the slot's current secret again costs a
     /// comparison and changes nothing.
+    ///
+    /// It never waits for a scrub. The comparison and the making of the spellings happen outside
+    /// the lock; under it, a new list is made from the pointers of the list in place and put in
+    /// its place.
     pub(crate) fn remember(&self, slot: &SecretSlot, secret: &str) {
         if secret.is_empty() {
             return;
         }
-        // A panic while the lock was held cannot leave the list half-updated in a way that
-        // matters here: every state of it is a valid list of secrets.
-        let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-        let index = runtime.iter().position(|entry| entry.slot == slot.0);
-        if let Some(entry) = index.and_then(|i| runtime.get(i))
-            && entry.current.secret.as_str() == secret
-        {
+        let is_current = |list: &[SlotEntry]| {
+            list.iter()
+                .any(|entry| entry.slot == slot.0 && entry.current.secret.as_str() == secret)
+        };
+        if is_current(&self.registered()) {
             return;
         }
-        let fresh = RuntimeSecret {
+        let fresh = Arc::new(RuntimeSecret {
             secret: Zeroizing::new(secret.to_owned()),
             spellings: spellings(secret),
             code_spellings: code_spellings(secret),
-        };
-        match index.and_then(|i| runtime.get_mut(i)) {
+        });
+        // A panic while the lock was held cannot leave anything half-done that matters here:
+        // the list in place is whole before the assignment and whole after it.
+        let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        // The list is read again under the lock that guards its replacement, so registrations
+        // that run at the same time each build on the other's list, and none is lost.
+        if is_current(&runtime) {
+            return;
+        }
+        let mut list: Vec<SlotEntry> = Vec::with_capacity(runtime.len().saturating_add(1));
+        list.extend(runtime.iter().cloned());
+        match list.iter_mut().find(|entry| entry.slot == slot.0) {
             Some(entry) => {
                 let old = std::mem::replace(&mut entry.current, fresh);
                 entry.previous = Some(old);
             }
-            None => runtime.push(SlotEntry {
+            None => list.push(SlotEntry {
                 slot: slot.0,
                 current: fresh,
                 previous: None,
             }),
         }
+        let replaced = std::mem::replace(&mut *runtime, Arc::new(list));
+        drop(runtime);
+        // Outside the lock: this wipes a forgotten secret when no scrub is using it.
+        drop(replaced);
+    }
+
+    /// The list of the secrets registered at run time that is in place now. The lock is held
+    /// for the time it takes to count one more pointer to the list.
+    fn registered(&self) -> Arc<Vec<SlotEntry>> {
+        Arc::clone(&self.runtime.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The text with every registered secret replaced, not bounded. For bodies that are parsed
@@ -274,7 +310,7 @@ impl Scrubber {
     /// secret that [`Scrubber::code`] compares (see [`code_spellings`]).
     fn holds_code_spelling(&self, text: &str) -> bool {
         let lower = text.to_ascii_lowercase();
-        let runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        let runtime = self.registered();
         self.fixed_code
             .iter()
             .chain(runtime.iter().flat_map(|entry| {
@@ -287,9 +323,11 @@ impl Scrubber {
             .any(|needle| lower.contains(needle.as_str()))
     }
 
-    /// Runs `f` with every needle, fixed and run-time.
+    /// Runs `f` with every needle, fixed and run-time: the secrets registered before the call.
+    /// No lock is held while `f` runs; the needles are borrowed from the list that was in place
+    /// when the call began, which lives until `f` returns.
     fn with_needles<R>(&self, f: impl FnOnce(&[&str]) -> R) -> R {
-        let runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        let runtime = self.registered();
         let needles: Vec<&str> = self
             .fixed
             .iter()
@@ -1345,6 +1383,139 @@ mod tests {
         scrubber.remember(&other, "a b/c");
         assert_eq!(scrubber.scrub("x a+b%2Fc y"), "x [redacted] y");
         assert_eq!(scrubber.scrub("pw-1"), REDACTED);
+    }
+
+    /// No lock is held while a scrub works: a registration made meanwhile, on the same thread
+    /// or another, does not wait for it, and the scrub goes on with the secrets it began with.
+    #[test]
+    fn a_scrub_holds_no_lock() {
+        let scrubber = Scrubber::new(["pw-1"]);
+        let slot = SecretSlot::new();
+        scrubber.remember(&slot, "tok-aaaa");
+        let during = scrubber.with_needles(|needles| {
+            assert!(
+                scrubber.runtime.try_lock().is_ok(),
+                "the lock is held during a scrub"
+            );
+            // Two registrations make the scrubber forget `tok-aaaa`; this scrub still has it.
+            scrubber.remember(&slot, "tok-bbbb");
+            scrubber.remember(&slot, "tok-cccc");
+            scrubber.remember(&SecretSlot::new(), "tok-dddd");
+            redact("pw-1 tok-aaaa tok-bbbb tok-cccc tok-dddd", needles)
+        });
+        assert_eq!(during, "[redacted] [redacted] tok-bbbb tok-cccc tok-dddd");
+        assert_eq!(
+            scrubber.scrub("pw-1 tok-aaaa tok-bbbb tok-cccc tok-dddd"),
+            "[redacted] tok-aaaa [redacted] [redacted] [redacted]"
+        );
+        // The same for the comparison of a provider code.
+        assert!(scrubber.code("tok-dddd").is_none());
+
+        // Another thread registers a secret and returns while this scrub is under way.
+        let scrubber = Arc::new(scrubber);
+        let (begun, wait_begun) = std::sync::mpsc::channel();
+        let (registered, wait_registered) = std::sync::mpsc::channel();
+        let wait = std::time::Duration::from_secs(20);
+        let registrar = std::thread::spawn({
+            let scrubber = Arc::clone(&scrubber);
+            move || {
+                wait_begun.recv_timeout(wait).unwrap();
+                scrubber.remember(&SecretSlot::new(), "tok-late");
+                registered.send(()).unwrap();
+            }
+        });
+        let during = scrubber.with_needles(|needles| {
+            begun.send(()).unwrap();
+            wait_registered
+                .recv_timeout(wait)
+                .expect("a registration waited for the scrub to end");
+            redact("pw-1 tok-late", needles)
+        });
+        registrar.join().unwrap();
+        assert_eq!(during, "[redacted] tok-late");
+        assert_eq!(scrubber.scrub("pw-1 tok-late"), "[redacted] [redacted]");
+    }
+
+    /// A secret registered before a scrub begins is removed by it, whatever other threads
+    /// register meanwhile: no registration is lost when several replace the list at once.
+    #[test]
+    fn a_secret_registered_before_a_scrub_is_always_removed() {
+        let scrubber = Arc::new(Scrubber::new(["pw-1"]));
+        let threads: Vec<_> = (0..4)
+            .map(|thread| {
+                let scrubber = Arc::clone(&scrubber);
+                std::thread::spawn(move || {
+                    let slot = SecretSlot::new();
+                    for round in 0..300 {
+                        let token = format!("tok-{thread}-{round:03}");
+                        scrubber.remember(&slot, &token);
+                        // A slot of its own each round as well, so that the list grows under
+                        // the other threads.
+                        let once = format!("once-{thread}-{round:03}");
+                        scrubber.remember(&SecretSlot::new(), &once);
+                        let text = format!("a {token} b {once} c pw-1 d");
+                        assert_eq!(
+                            scrubber.scrub(&text),
+                            "a [redacted] b [redacted] c [redacted] d"
+                        );
+                        assert_eq!(
+                            scrubber.detail(&text).as_str(),
+                            "a [redacted] b [redacted] c [redacted] d"
+                        );
+                        assert!(scrubber.code(&token).is_none());
+                        if round > 0 {
+                            // The slot's previous secret is still registered.
+                            let previous = format!("tok-{thread}-{:03}", round - 1);
+                            assert_eq!(scrubber.scrub(&previous), REDACTED);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        // Every registration is in the list: four slots with two secrets, 1200 with one.
+        let list = scrubber.registered();
+        assert_eq!(list.len(), 4 + 4 * 300);
+        assert_eq!(
+            list.iter().filter(|entry| entry.previous.is_some()).count(),
+            4
+        );
+    }
+
+    /// Secret material exists once: lists and scrubs share a secret, and it is dropped, which
+    /// wipes it, when the scrubber has forgotten it and no scrub uses it any more.
+    #[test]
+    fn a_runtime_secret_is_shared_and_dropped_when_forgotten() {
+        let scrubber = Scrubber::new([]);
+        let slot = SecretSlot::new();
+        scrubber.remember(&slot, "tok-aaaa");
+        let in_use = scrubber.registered();
+        let first = Arc::downgrade(&in_use[0].current);
+        // Registrations replace the list; the secret is not copied into the new ones.
+        for i in 0..10 {
+            scrubber.remember(&SecretSlot::new(), &format!("other-{i}"));
+        }
+        let now = scrubber.registered();
+        assert!(Arc::ptr_eq(&in_use[0].current, &now[0].current));
+        assert_eq!(Arc::strong_count(&now[0].current), 2);
+        drop(now);
+        // The lists that were replaced meanwhile are gone: one list in place, one in use.
+        assert_eq!(Arc::strong_count(&in_use), 1);
+        assert_eq!(Arc::strong_count(&scrubber.registered()), 2);
+        // Forgotten by the scrubber, still held by the scrub that began before.
+        scrubber.remember(&slot, "tok-bbbb");
+        scrubber.remember(&slot, "tok-cccc");
+        assert_eq!(scrubber.scrub("tok-aaaa"), "tok-aaaa");
+        assert_eq!(first.strong_count(), 1);
+        drop(in_use);
+        assert_eq!(first.strong_count(), 0);
+        assert!(first.upgrade().is_none());
+        // Registering the current secret again makes no new list.
+        let before = scrubber.registered();
+        scrubber.remember(&slot, "tok-cccc");
+        assert!(Arc::ptr_eq(&before, &scrubber.registered()));
     }
 
     #[test]
