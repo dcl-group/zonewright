@@ -1715,6 +1715,49 @@ mod tests {
         );
     }
 
+    /// Several requests register the same new token at once, as they do right after a token
+    /// was renewed: each of them saw the old token as the current one before it took the lock.
+    /// The registration that comes second must find the token registered and change nothing;
+    /// if it put the token in place once more, the token would be current and previous, and
+    /// the old token, which requests still in flight carry, would be forgotten.
+    #[test]
+    fn the_same_token_registered_at_once_keeps_the_previous_one() {
+        const THREADS: usize = 8;
+        for round in 0..200 {
+            let scrubber = Arc::new(Scrubber::new(["pw-1"]));
+            let slot = Arc::new(SecretSlot::new());
+            let old = format!("tok-old-{round:03}");
+            scrubber.remember(&slot, &old);
+            let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let (scrubber, slot, barrier) = (
+                        Arc::clone(&scrubber),
+                        Arc::clone(&slot),
+                        Arc::clone(&barrier),
+                    );
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        scrubber.remember(&slot, "tok-new");
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert_eq!(
+                scrubber.scrub(&format!("a {old} b tok-new c")),
+                "a [redacted] b [redacted] c",
+                "round {round}"
+            );
+            let list = scrubber.registered();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].current.secret.as_str(), "tok-new");
+            let previous = list[0].previous.as_ref().map(|p| p.secret.as_str());
+            assert_eq!(previous, Some(old.as_str()), "round {round}");
+        }
+    }
+
     /// Secret material exists once: lists and scrubs share a secret, and it is dropped, which
     /// wipes it, when the scrubber has forgotten it and no scrub uses it any more.
     #[test]
@@ -1790,6 +1833,17 @@ mod tests {
         // A text without the secret is left alone, escapes and all.
         let clean = "error: a%2fb &#39;c&#39; \\u0041 end";
         assert_eq!(scrubber.detail(clean).as_str(), clean);
+
+        // A `+` that is part of the secret, kept as it is next to lowercase percent escapes:
+        // only percent-decoding that leaves the `+` alone gives the secret back, since the
+        // decoding of a form turns it into a space.
+        let scrubber = Scrubber::new(["tok+abc/def-0123456789"]);
+        let detail = scrubber.detail("error: tok+abc%2fdef-0123456789 end");
+        assert_eq!(detail.as_str(), WITHHELD);
+        // And a space written as `+` next to them: only the decoding of a form does.
+        let scrubber = Scrubber::new(["tok abc/def-0123456789"]);
+        let detail = scrubber.detail("error: tok+abc%2fdef-0123456789 end");
+        assert_eq!(detail.as_str(), WITHHELD);
     }
 
     #[test]
@@ -2023,11 +2077,17 @@ mod tests {
             let text = format!("{}{head}{}", &body[..at], "z".repeat(DECODE_WINDOW_MAX));
             assert_eq!(scrubber.detail(&text), Detail::new(&body), "{head}");
         }
-        // A secret short enough for its whole look-ahead is not searched for by its head.
+        // A secret short enough for its whole look-ahead is not searched for by its head: the
+        // part that is decoded ends where its look-ahead ends, before the limit, and an
+        // encoding that begins in the part shown ends inside it. All but the last byte of the
+        // secret stand at the end of that part, in a text that goes on.
         let short_secret = &secret[..30];
         let scrubber = Scrubber::new([short_secret]);
-        let at = end - short_secret.len() + 1;
-        let text = format!("{}{}", &body[..at], &short_secret[..29]);
+        let end = DETAIL_MAX_BYTES + short_secret.len() * LOOKAHEAD_PER_BYTE;
+        assert!(end < DECODE_WINDOW_MAX);
+        let head = &short_secret[..29];
+        let at = end - head.len();
+        let text = format!("{}{head}{}", &body[..at], &body[at..]);
         assert_eq!(scrubber.detail(&text), Detail::new(&body));
     }
 
