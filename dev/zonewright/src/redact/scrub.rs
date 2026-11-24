@@ -126,6 +126,12 @@ impl SecretSlot {
 ///    `Detail`. A text is withheld by this rule without quoting a secret only when the first
 ///    64 KiB of it, decoded, end in 35 or more bytes with which a registered secret begins.
 ///
+/// Only the beginning of a text is read for a [`Detail`]. What can reach its 512 bytes ends with
+/// the look-ahead of the decoded check, so [`Scrubber::detail`] searches about 64 KiB of a text
+/// and twice the longest needle behind them, whatever the length of the text, and its result is
+/// the one the whole text gives ([`redact_start`] has the argument). [`Scrubber::scrub`] reads
+/// all of its text.
+///
 /// [`Scrubber::code`] applies a further check of its own, described there.
 ///
 /// The needles are held in zeroizing memory, and `Debug` prints none of them.
@@ -226,27 +232,16 @@ impl Scrubber {
     /// stood where the secret has a space. When the text was cut, a trailing fragment that is a
     /// prefix of any registered spelling is removed as well, so that the head of a secret cut by
     /// the limit is not exposed.
+    ///
+    /// The result is that of these steps applied to the whole text, but only as much of the
+    /// text is read as can reach it (see [`detail_reach`] and [`redact_start`]): a `Detail` of
+    /// 512 bytes from an error body of megabytes costs the search of some 64 KiB of it.
     pub(crate) fn detail(&self, text: &str) -> Detail {
         self.with_needles(|needles| {
-            let scrubbed = redact(text, needles);
-            // The decoded check covers the bytes of the text the `Detail` is made from, and the
-            // bounding step is what counts them: there is no second count that could differ.
-            let (mut out, taken) = bound(&scrubbed);
-            let longest = needles.iter().map(|n| n.len()).max().unwrap_or(0);
-            if hidden_in_decoded(&window(&scrubbed, taken, longest), needles) {
-                return Detail::constant(WITHHELD);
-            }
-            // Cleaning can spell a needle that was not in the text: a secret with a space in
-            // it, quoted with a line break or another unsafe character in the place of that
-            // space, is no needle until the character becomes a space. Every needle that was in
-            // the text is a marker by now, so one found between the markers was made here.
-            if formed_by_cleaning(&out, needles) {
-                return Detail::constant(WITHHELD);
-            }
-            if taken < scrubbed.len() {
-                strip_cut_prefix(&mut out, needles);
-            }
-            Detail(out.into_boxed_str())
+            let longest = longest(needles);
+            // Only a beginning of the text can reach the `Detail`; no more of it is searched.
+            let scrubbed = redact_start(text, needles, detail_reach(longest));
+            detail_from(&scrubbed, needles, longest)
         })
     }
 
@@ -309,6 +304,55 @@ impl Scrubber {
             .collect();
         f(&needles)
     }
+}
+
+/// The length of the longest needle.
+fn longest(needles: &[&str]) -> usize {
+    needles.iter().map(|needle| needle.len()).max().unwrap_or(0)
+}
+
+/// How many leading bytes of a redacted text can reach the [`Detail`] made from it. This is the
+/// one place that says so, and [`detail_from`] reads no further:
+///
+/// - the part the `Detail` is made from, at most [`TAKEN_MAX`];
+/// - behind it the look-ahead of the decoded check, [`LOOKAHEAD_PER_BYTE`] for each byte of the
+///   longest needle, the two together at most [`DECODE_WINDOW_MAX`] (see [`window`]);
+/// - one byte more, which tells a text that ends there from one that goes on. The bounding step
+///   and the decoded check both ask that, and neither asks what the rest is.
+///
+/// [`redact_start`] adds what it takes to know that much of the redacted text.
+fn detail_reach(longest_needle: usize) -> usize {
+    TAKEN_MAX
+        .saturating_add(longest_needle.saturating_mul(LOOKAHEAD_PER_BYTE))
+        .min(DECODE_WINDOW_MAX)
+        .saturating_add(1)
+}
+
+/// The steps of [`Scrubber::detail`] behind the replacement of the encoded needles.
+///
+/// `scrubbed` is what [`redact`] made of a text, or a beginning of that at least
+/// [`detail_reach`] bytes long. The result is the same for both: the bounding step reads at
+/// most [`TAKEN_MAX`] bytes and one character behind them, the decoded check reads the
+/// [`window`], and each of the two asks otherwise only whether the text goes on behind what it
+/// read.
+fn detail_from(scrubbed: &str, needles: &[&str], longest: usize) -> Detail {
+    // The decoded check covers the bytes of the text the `Detail` is made from, and the
+    // bounding step is what counts them: there is no second count that could differ.
+    let (mut out, taken) = bound(scrubbed);
+    if hidden_in_decoded(&window(scrubbed, taken, longest), needles) {
+        return Detail::constant(WITHHELD);
+    }
+    // Cleaning can spell a needle that was not in the text: a secret with a space in it, quoted
+    // with a line break or another unsafe character in the place of that space, is no needle
+    // until the character becomes a space. Every needle that was in the text is a marker by
+    // now, so one found between the markers was made here.
+    if formed_by_cleaning(&out, needles) {
+        return Detail::constant(WITHHELD);
+    }
+    if taken < scrubbed.len() {
+        strip_cut_prefix(&mut out, needles);
+    }
+    Detail(out.into_boxed_str())
 }
 
 /// The part of a scrubbed text that the decoded check reads (see [`window`]).
@@ -868,6 +912,61 @@ fn formed_by_cleaning(cleaned: &str, needles: &[&str]) -> bool {
 /// in the original text, overlapping ones included, and merged before replacement, so neither
 /// the order of the needles nor the inserted markers affect what is found.
 fn redact(text: &str, needles: &[&str]) -> String {
+    let ranges = occurrences(text, needles);
+    if ranges.is_empty() {
+        return text.to_owned();
+    }
+    replace(text, &ranges, text.len())
+}
+
+/// A beginning of what [`redact`] makes of `text`: all of it, or at least `need` bytes of it.
+/// As little of the text is searched as that takes.
+///
+/// A part of the text is searched first: `need` bytes, behind them the longest needle for an
+/// occurrence that begins in those bytes and ends behind them, and the longest needle once
+/// more, because a long occurrence replaced by the shorter marker leaves less than was read.
+/// Where many replacements leave less than `need`, a part twice as long is searched, and so on
+/// up to the whole text; all the parts together are less than twice the last one, so the work
+/// is at worst about twice that of [`redact`] on the whole text, and that only for a text made
+/// of needles.
+///
+/// Why the result is a beginning of `redact(text, needles)`. The occurrences found in a part
+/// are those of the whole text that end inside the part. No occurrence is longer than the
+/// longest needle, so with `sure` that many bytes before the end of the part, every occurrence
+/// that begins at or before `sure` is found. Occurrences that overlap or touch are replaced
+/// together, as one range:
+///
+/// - a range that ends before `sure` is the same in the part and in the whole text, since an
+///   occurrence that could extend it would begin at or before its end;
+/// - a range that begins before `sure` and reaches it begins at the same place in both, and in
+///   the whole text it can only end later: the result ends with its marker;
+/// - where no range of the part covers a byte before `sure`, none of the whole text does: an
+///   occurrence that covers it begins before `sure` and is found in the part.
+///
+/// So the text up to `sure`, with its ranges replaced and nothing behind the marker of a range
+/// that reaches `sure`, is the same for the part and the whole text.
+fn redact_start(text: &str, needles: &[&str], need: usize) -> String {
+    let longest = longest(needles);
+    // Two ends are moved back to a character boundary below, by at most 3 bytes each.
+    let mut read = need
+        .saturating_add(longest.saturating_mul(2))
+        .saturating_add(6);
+    while read < text.len() {
+        let part = text.get(..text.floor_char_boundary(read)).unwrap_or(text);
+        let sure = part.floor_char_boundary(part.len().saturating_sub(longest));
+        let out = replace(part, &occurrences(part, needles), sure);
+        if out.len() >= need {
+            return out;
+        }
+        read = read.saturating_mul(2);
+    }
+    redact(text, needles)
+}
+
+/// Where the needles occur in `text`: every occurrence of every non-empty needle, overlapping
+/// ones included, as ranges of bytes in increasing order. Occurrences that overlap or touch are
+/// one range.
+fn occurrences(text: &str, needles: &[&str]) -> Vec<(usize, usize)> {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for needle in needles.iter().filter(|needle| !needle.is_empty()) {
         let mut from = 0;
@@ -892,32 +991,35 @@ fn redact(text: &str, needles: &[&str]) -> String {
             from = start + step;
         }
     }
-    if ranges.is_empty() {
-        return text.to_owned();
-    }
     ranges.sort_unstable();
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
-    let mut current: Option<(usize, usize)> = None;
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
-        match current.as_mut() {
-            Some(cur) if start <= cur.1 => cur.1 = cur.1.max(end),
-            _ => {
-                if let Some((cur_start, cur_end)) = current {
-                    out.push_str(text.get(copied..cur_start).unwrap_or(""));
-                    out.push_str(REDACTED);
-                    copied = cur_end;
-                }
-                current = Some((start, end));
-            }
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
         }
     }
-    if let Some((cur_start, cur_end)) = current {
-        out.push_str(text.get(copied..cur_start).unwrap_or(""));
+    merged
+}
+
+/// The first `upto` bytes of `text` with each of `ranges` (from [`occurrences`]) that begins
+/// among them replaced by [`REDACTED`]. A range that reaches `upto` ends the result with its
+/// marker. `upto` is a character boundary of `text`.
+fn replace(text: &str, ranges: &[(usize, usize)], upto: usize) -> String {
+    let mut out = String::with_capacity(upto.min(text.len()));
+    let mut copied = 0;
+    for &(start, end) in ranges {
+        if start >= upto {
+            break;
+        }
+        out.push_str(text.get(copied..start).unwrap_or(""));
         out.push_str(REDACTED);
-        copied = cur_end;
+        copied = end;
+        if end >= upto {
+            return out;
+        }
     }
-    out.push_str(text.get(copied..).unwrap_or(""));
+    out.push_str(text.get(copied..upto).unwrap_or(""));
     out
 }
 
@@ -1609,6 +1711,201 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `Scrubber::detail` as it is defined: its steps applied to the whole text, redacted whole.
+    fn detail_of_whole(scrubber: &Scrubber, text: &str) -> Detail {
+        scrubber
+            .with_needles(|needles| detail_from(&redact(text, needles), needles, longest(needles)))
+    }
+
+    /// `len` bytes of text that holds no escape and no letter `Q`.
+    fn filler(len: usize) -> String {
+        let unit = "the provider said no; ";
+        let mut text = unit.repeat(len / unit.len() + 1);
+        text.truncate(len);
+        text
+    }
+
+    /// The beginning that is redacted instead of the whole text is a beginning of the redacted
+    /// whole text and long enough, for every length asked for: needles that overlap, touch,
+    /// repeat and straddle the end of the part that is searched, and characters of several bytes
+    /// at that end.
+    #[test]
+    fn the_start_of_a_redacted_text_begins_the_redacted_whole_text() {
+        let needles = ["ab", "bcb", "q", "ключ", "ab-ab-ab-ab"];
+        let pieces = [
+            "ab",
+            "a",
+            "b",
+            "c",
+            "bc",
+            "q",
+            "-",
+            "ключ",
+            "клю",
+            "ч",
+            "€",
+            "x",
+            "abab",
+            "ab-ab-",
+            "yyyyyyyyyyyyyyyy",
+        ];
+        let mut state: u32 = 99;
+        let mut cut_short = 0;
+        for _ in 0..150 {
+            let text: String = (0..40)
+                .map(|_| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    pieces[(state >> 16) as usize % pieces.len()]
+                })
+                .collect();
+            let whole = redact(&text, &needles);
+            for need in 0..whole.len() + 2 {
+                let start = redact_start(&text, &needles, need);
+                assert!(whole.starts_with(&start), "{need}: {text:?}");
+                assert!(start.len() >= need || start == whole, "{need}: {text:?}");
+                cut_short += usize::from(start.len() < whole.len());
+            }
+        }
+        // The test is of the beginnings, not of whole texts under another name.
+        assert!(cut_short > 1_000, "{cut_short}");
+        // A text made of needles is read to its end, and the result is that of the whole.
+        let text = "q".repeat(300_000);
+        assert_eq!(redact_start(&text, &needles, 100), REDACTED);
+        let text = format!("{}tail", "ab".repeat(100_000));
+        assert_eq!(redact_start(&text, &needles, 12), "[redacted]tail");
+    }
+
+    /// Only the beginning of a long text is searched: a secret far behind what can reach the
+    /// detail is not looked for, and the beginning is no longer than the detail needs.
+    #[test]
+    fn a_long_text_is_not_searched_whole() {
+        let secret = "tok-0123456789";
+        let need = detail_reach(secret.len());
+        assert_eq!(need, TAKEN_MAX + secret.len() * LOOKAHEAD_PER_BYTE + 1);
+        let text = format!("{}{secret}", filler(4 * 1024 * 1024));
+        let start = redact_start(&text, &[secret], need);
+        assert!(start.len() >= need, "{}", start.len());
+        assert!(
+            start.len() <= need + 2 * secret.len() + 6,
+            "{}",
+            start.len()
+        );
+        assert!(!start.contains(REDACTED));
+        // A longer secret: the limit of the decoded check bounds what is read.
+        assert_eq!(detail_reach(2_000), DECODE_WINDOW_MAX + 1);
+        assert_eq!(detail_reach(usize::MAX), DECODE_WINDOW_MAX + 1);
+        // No secret at all: what the bounding step reads.
+        assert_eq!(detail_reach(0), TAKEN_MAX + 1);
+        let scrubber = Scrubber::new([secret]);
+        assert_eq!(scrubber.detail(&text), Detail::new(&text));
+    }
+
+    /// The detail of a long text is the detail of the whole text redacted whole, with a secret
+    /// before, across and behind every place where the text is cut.
+    #[test]
+    fn a_detail_from_the_start_of_a_text_is_the_detail_of_the_whole_text() {
+        let secret = format!("Q{}", long_secret(49));
+        let scrubber = Scrubber::new([secret.as_str()]);
+        let need = detail_reach(secret.len());
+        assert_eq!(need, DECODE_WINDOW_MAX + 1);
+        // The length of the part that is searched first.
+        let read = need + 2 * secret.len() + 6;
+        let total = 3 * DECODE_WINDOW_MAX;
+        let encoded = percent_lower(&secret);
+        let head = &secret[..40];
+        let mut withheld = 0;
+        let mut kept = 0;
+        let mut check = |text: &str| {
+            let detail = scrubber.detail(text);
+            assert_eq!(detail, detail_of_whole(&scrubber, text));
+            if detail.as_str() == WITHHELD {
+                withheld += 1;
+            } else {
+                kept += 1;
+            }
+        };
+
+        // One spelling of the secret, or its head, at a place: in the part the detail shows,
+        // across the cut of the detail, at the end of the decoded part, at the end of the part
+        // that is searched first, and far behind.
+        let mut places = vec![
+            0,
+            100,
+            DETAIL_MAX_BYTES - 20,
+            DETAIL_MAX_BYTES + 5,
+            2 * need,
+        ];
+        for edge in [DECODE_WINDOW_MAX, need, read - secret.len(), read] {
+            places.extend((edge - 12..edge + 4).step_by(3));
+            places.push(edge - encoded.len() - 1);
+            places.push(edge - encoded.len() / 2);
+        }
+        for quoted in [secret.as_str(), encoded.as_str(), head] {
+            for &place in &places {
+                let text = format!(
+                    "{}{quoted}{}",
+                    filler(place),
+                    filler(total - place - quoted.len())
+                );
+                check(&text);
+            }
+        }
+
+        // Replacements make the redacted text shorter than the text, so more of the text
+        // reaches the decoded part than is searched first: 20 occurrences are 800 bytes.
+        let shrunk = 20 * (secret.len() - REDACTED.len());
+        let front = format!("{}{}", filler(600), secret.repeat(20));
+        for quoted in [secret.as_str(), encoded.as_str(), head] {
+            // From inside the part searched first to behind the end of the decoded part.
+            let places = (read - 300..DECODE_WINDOW_MAX + shrunk + 100).step_by(41);
+            // The end of the decoded part at places inside what is quoted.
+            let end = DECODE_WINDOW_MAX + shrunk;
+            let step = quoted.len() / 40;
+            for place in places.chain((end - quoted.len() - 2..end + 2).step_by(step)) {
+                let text = format!(
+                    "{front}{}{quoted}{}",
+                    filler(place - front.len()),
+                    filler(total - place - quoted.len())
+                );
+                check(&text);
+            }
+        }
+        // Characters of two and three bytes at the ends of the parts.
+        for (unit, quoted) in [("я", encoded.as_str()), ("€", secret.as_str())] {
+            for shift in 0..4 {
+                let text = format!(
+                    "{}{}{quoted}{}",
+                    "y".repeat(shift),
+                    unit.repeat((read - 200) / unit.len()),
+                    unit.repeat(total / unit.len())
+                );
+                check(&text);
+            }
+        }
+
+        // Both outcomes occurred, so the places were on both sides of what is decoded.
+        assert!(
+            withheld > 50 && kept > 50,
+            "{withheld} withheld, {kept} kept"
+        );
+
+        // A secret of one letter: every replacement makes the redacted text longer.
+        let scrubber = Scrubber::new(["Q"]);
+        for text in [
+            "Q".repeat(total),
+            "aQ".repeat(total / 2),
+            format!("{}Q{}", filler(read - 1), filler(total)),
+            filler(total),
+        ] {
+            assert_eq!(scrubber.detail(&text), detail_of_whole(&scrubber, &text));
+        }
+        // No secret.
+        let scrubber = Scrubber::new([]);
+        let text = format!("{}\u{2028}{}", "\u{85}".repeat(700), filler(total));
+        assert_eq!(scrubber.detail(&text), detail_of_whole(&scrubber, &text));
+        assert_eq!(scrubber.detail(&text), Detail::new(&text));
     }
 
     /// The look-ahead of the decoded check rests on no decoder making one byte from more than

@@ -496,6 +496,24 @@ holds. It is the only way to make a `Detail` from dynamic text.
   a layer ends in the head of a needle. Because truncation could otherwise expose the head of a
   secret cut by the limit, a trailing fragment that is a prefix of any registered spelling is
   removed as well.
+- Only the beginning of a text is read for a `Detail` (decided by the maintainer on 2026-11-24). An
+  error body can be 4 MiB; before, all of it was copied and searched for every needle to make 512
+  bytes. What can reach a `Detail` is stated in one place (`detail_reach`): the part it is made
+  from, behind it the look-ahead of the decoded check, the two together at most 64 KiB, and one byte
+  more, which tells a text that ends there from one that goes on. The replacement of the encoded
+  needles stops when it has that much of the redacted text (`redact_start`). It searches a part of
+  the text: that length, the longest needle behind it for an occurrence that straddles the end, and
+  the longest needle once more for the bytes a replacement removes. Every occurrence that begins at
+  least the longest needle before the end of the part lies inside the part, so the redacted part up
+  to that place, ending with the marker of a range of occurrences that reaches the place, is a
+  beginning of the redacted whole text. When replacements leave less of it than is needed, a part
+  twice as long is searched, up to the whole text; that is a text made mostly of needles, and the
+  work stays within about twice that of the whole text. The steps behind the replacement read
+  nothing but that beginning and whether the text goes on, so the `Detail` is the one the whole text
+  gives, and every rule above holds as stated. The text of a body that is not JSON reaches the
+  scrubber without a copy. The message field and the string values of a JSON body are taken from the
+  whole parsed body as before, and `Scrubber::scrub`, for a body that is parsed after scrubbing,
+  reads all of it.
 - Texts with special handling: Route 53 authentication errors can quote the canonical request, so
   only the first sentence of the message is used, and the scrubber runs over the whole body before
   parsing.

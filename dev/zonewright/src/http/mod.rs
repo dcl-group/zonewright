@@ -358,14 +358,15 @@ impl Http {
     /// start of the body. `status N` when empty.
     pub(crate) fn body_detail(&self, response: &Response) -> Detail {
         let text = response.text();
-        let message = (self.message)(&text)
-            .or_else(|| request::json_strings(response.body()))
-            .unwrap_or_else(|| text.into_owned());
+        let message = (self.message)(&text).or_else(|| request::json_strings(response.body()));
+        // A body that is not JSON is passed as it is, not copied: the scrubber reads only the
+        // beginning of it that can reach the `Detail`.
+        let message = message.as_deref().unwrap_or(&text);
         if message.trim().is_empty() {
             self.scrubber
                 .detail(&format!("status {}", response.status()))
         } else {
-            self.scrubber.detail(&message)
+            self.scrubber.detail(message)
         }
     }
 

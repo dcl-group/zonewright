@@ -318,5 +318,13 @@ Added later:
     find; section 5.5 has the argument that no such encoding escapes, and the bound on the work is
     unchanged. Rejected: a check of whether the cut falls inside an escape, which is not complete,
     and decoding the whole look-ahead, which is megabytes in each of 84 layers.
+79. **The scrubber reads only the beginning of a text that can reach the `Detail`.** Decided by the
+    maintainer on 2026-11-24. Section 5.5. An error body of up to 4 MiB was copied and searched
+    whole for 512 bytes of text. The replacement of the encoded needles now produces a beginning of
+    the redacted text, as long as the later steps read, from a part of the text; the `Detail` is the
+    same as before for every text. Rejected: cutting the text at a fixed length before scrubbing,
+    which changes the result where replacements shorten the text (a body that repeats a token) and
+    would need an argument of its own for every rule of the scrubber; a beginning of the redacted
+    text needs one argument and leaves the rules as they are.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).
