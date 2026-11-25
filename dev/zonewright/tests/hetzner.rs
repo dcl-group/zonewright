@@ -1746,6 +1746,23 @@ async fn hetzner_list_zones_caches_no_identifier_for_a_name_listed_twice() {
     assert_ne!(first, second);
 }
 
+/// A zone that is no longer in the listing of primary zones loses its cached identifier: the
+/// operation after the listing looks the zone up first and reads nothing under the old
+/// identifier.
+#[tokio::test]
+async fn hetzner_list_zones_forgets_a_zone_that_left_the_listing() {
+    let (mock, client) = setup().await;
+    add(&client, "AAA").await.unwrap();
+    mock.control().delete_zone("example.org");
+    assert!(client.list_zones().await.unwrap().is_empty());
+    let lookups = mock.log().count(Some("GET"), ZONE);
+    let reads = mock.log().count(Some("GET"), RRSET);
+    let e = add(&client, "BBB").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+    assert_eq!(mock.log().count(Some("GET"), ZONE), lookups + 1);
+    assert_eq!(mock.log().count(Some("GET"), RRSET), reads);
+}
+
 /// Only zones in primary mode are listed, in pages fetched by number; the listing is complete or
 /// it fails.
 #[tokio::test]

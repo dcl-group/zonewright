@@ -189,7 +189,7 @@ impl Provider for Hetzner {
     }
 
     /// Every zone in primary mode, all pages. The identifier of a name the listing holds under
-    /// one identifier is cached.
+    /// one identifier is cached, and that of a name the listing does not hold is dropped.
     ///
     /// The API addresses a zone by its name as well as by its identifier, which is taken to mean
     /// that one project holds one zone of a name; no source states it. So that nothing rests on
@@ -215,6 +215,9 @@ impl Provider for Hetzner {
                         _ => self.zones.forget(name),
                     }
                 }
+                // A zone that left the listing (deleted, or no longer in primary mode) keeps
+                // no identifier: the next operation looks it up and gets the lookup's answer.
+                self.zones.retain(|name| ids.contains_key(name));
                 Ok(ids.into_keys().map(ZoneInfo::new).collect())
             })
             .await

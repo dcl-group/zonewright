@@ -608,11 +608,12 @@ list over its size limit, a delete of an SOA record, filters they do not apply).
   of that name; before, the operations after `list_zones` wrote to that zone although the
   configuration names another.
 - Hetzner: `list_zones` caches the identifier of a name only when its listing holds the name under
-  one identifier, and drops one cached before otherwise. The API addresses a zone by its name, which
-  is taken to mean that a project holds one zone of a name, but no source states it; before, a
-  second zone of the name would have replaced the cached identifier with whichever was listed last,
-  and the operations after it would have read and written that zone instead of the one a lookup by
-  name finds.
+  one identifier, and drops one cached before otherwise, also that of a zone the listing no longer
+  holds (deleted, or no longer in primary mode). The API addresses a zone by its name, which is
+  taken to mean that a project holds one zone of a name, but no source states it; before, a second
+  zone of the name would have replaced the cached identifier with whichever was listed last, and the
+  operations after it would have read and written that zone instead of the one a lookup by name
+  finds.
 - Cloudflare: a create answered with a 2xx status and an envelope that says `success: false` is
   followed by the same new read as a create refused with a 4xx status, in `add_txt_value` and in the
   record-level operations: when the value is there now, created by another writer after the

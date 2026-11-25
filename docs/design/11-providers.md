@@ -194,12 +194,13 @@ Behavior that the design fixes because the generic sections cannot:
   name (`GET /zones/{id_or_name}`), which is taken to mean that a project holds one zone of a name,
   so decision 85 has no case here; no source states it. So that the cache does not rest on that
   reading, `list_zones` caches the identifier of a name only when it lists the name under one
-  identifier, and otherwise drops one cached before: an operation then looks the zone up by name.
-  Values are removed using exactly the text the API returned. An rrset with `ttl: null` ("If not
-  set, the Zone's Default TTL is used") reads as the provider's default (`Requestable`). A new rrset
-  with the default is created without `ttl`, a TXT value is added with `add_records` without `ttl`,
-  and an explicit TTL is turned back into the default with `change_ttl` and `ttl: null`: the OpenAPI
-  schema requires the key and allows `null` with that description; no live run has confirmed it yet
+  identifier, and otherwise drops one cached before, as it does for a name its listing no longer
+  holds (a zone deleted or turned secondary): an operation then looks the zone up by name. Values
+  are removed using exactly the text the API returned. An rrset with `ttl: null` ("If not set, the
+  Zone's Default TTL is used") reads as the provider's default (`Requestable`). A new rrset with the
+  default is created without `ttl`, a TXT value is added with `add_records` without `ttl`, and an
+  explicit TTL is turned back into the default with `change_ttl` and `ttl: null`: the OpenAPI schema
+  requires the key and allows `null` with that description; no live run has confirmed it yet
   (section 13.4, item 25).
 - `nicru`. Changes are staged and published by a commit that covers the whole zone, including edits
   staged by anyone else; a rollback (`POST …/rollback`) discards every staged change. The client

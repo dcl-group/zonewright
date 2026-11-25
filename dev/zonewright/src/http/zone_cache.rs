@@ -82,6 +82,13 @@ impl ZoneCache {
         self.lock().remove(zone);
     }
 
+    /// Removes every entry whose zone `listed` does not hold. For a complete listing of the
+    /// zones a client can use: a name the listing no longer shows is looked up afresh by the
+    /// next operation, which then gets the provider's answer for it.
+    pub(crate) fn retain(&self, listed: impl Fn(&DomainName) -> bool) {
+        self.lock().retain(|zone, _| listed(zone));
+    }
+
     /// Runs the read phase `read` with the identifier of `zone`: the cached one, or one from
     /// `resolve` (which is then cached). When `read` reports [`Attempt::Stale`] for a cached
     /// identifier, the entry is evicted, the zone is resolved afresh, and `read` runs once more
