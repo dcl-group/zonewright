@@ -867,6 +867,107 @@ async fn socks5_resolves_names_locally_and_socks5h_at_the_proxy() {
     assert_eq!(socks.log()[2].password.as_deref(), Some(password.as_str()));
 }
 
+/// A host name of exactly `len` bytes, of labels of at most 63 bytes.
+#[cfg(feature = "socks")]
+fn host_name(len: usize) -> String {
+    let mut name = String::new();
+    while name.len() < len {
+        if !name.is_empty() {
+            name.push('.');
+        }
+        let label = (len - name.len()).min(63);
+        name.push_str(&"a".repeat(label));
+    }
+    assert_eq!(name.len(), len);
+    name
+}
+
+/// `hyper-util` writes the whole SOCKS5 handshake into one 262-byte buffer, so with credentials
+/// of 128 bytes a `socks5h` proxy is asked for a host name of at most 121 bytes: the handshake for
+/// a longer one fails before its `CONNECT` request. An endpoint whose host does not fit is
+/// `Error::Config` when the client is built, naming the setting and the limit; with `socks5` the
+/// name is resolved by the client and an address is sent, and an excluded host is reached
+/// directly, so neither is limited.
+#[cfg(feature = "socks")]
+#[tokio::test]
+async fn a_host_name_too_long_for_the_socks5_handshake_is_refused_at_construction() {
+    let socks = SocksServer::start().await;
+    let password = "p".repeat(super::proxy::SOCKS_CREDENTIALS_MAX - 1);
+    socks.require_credentials("u", &password);
+    let context = |scheme: &str, exclusions: Vec<String>| {
+        testing::context(ContextOptions {
+            loopback_only: false,
+            proxy: Some(
+                HttpProxy::new(socks.url(scheme))
+                    .with_credentials("u".to_owned(), SecretString::from(password.clone()))
+                    .with_exclusions(exclusions),
+            ),
+            ..testing::options()
+        })
+    };
+    let (fits, long) = (host_name(121), host_name(122));
+    let ctx = context("socks5h", Vec::new());
+    assert!(Endpoint::parse("dns_url", &format!("https://{fits}/v1"), &ctx).is_ok());
+    let e = Endpoint::parse("dns_url", &format!("https://{long}/v1"), &ctx).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Config);
+    let text = e.to_string();
+    assert!(text.contains("dns_url") && text.contains("121"), "{text}");
+    assert!(!text.contains(&long), "{text}");
+    for ctx in [
+        context("socks5", Vec::new()),
+        context("socks5h", vec![long.clone()]),
+    ] {
+        assert!(Endpoint::parse("dns_url", &format!("https://{long}/v1"), &ctx).is_ok());
+    }
+    // Without credentials the handshake has room for 252 bytes, one less than the longest DNS
+    // name.
+    let ctx = testing::context(ContextOptions {
+        loopback_only: false,
+        proxy: Some(HttpProxy::new(socks.url("socks5h"))),
+        ..testing::options()
+    });
+    let endpoint =
+        |len| Endpoint::parse("dns_url", &format!("https://{}/v1", host_name(len)), &ctx);
+    assert!(endpoint(252).is_ok());
+    assert_eq!(endpoint(253).unwrap_err().kind(), ErrorKind::Config);
+
+    // The limit is `hyper-util`'s: the proxy is asked for the name that fits, and the handshake
+    // for the longer one ends before its `CONNECT` request. Requests outside any endpoint, so
+    // that the transport itself is what is tested; the mock proxy resolves no such name.
+    let http = testing::http(&context("socks5h", Vec::new()), |b| b);
+    let _ = http.send(&post_to(&format!("https://{fits}/x"))).await;
+    let e = http
+        .send(&post_to(&format!("https://{long}/x")))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    let log = socks.log();
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().all(|request| request.authenticated));
+    assert_eq!(log[0].destination, Some(Destination::Domain(fits, 443)));
+    assert_eq!(log[1].destination, None);
+    // The same without credentials, at 252 and 253 bytes.
+    let open = SocksServer::start().await;
+    let ctx = testing::context(ContextOptions {
+        loopback_only: false,
+        proxy: Some(HttpProxy::new(open.url("socks5h"))),
+        ..testing::options()
+    });
+    let http = testing::http(&ctx, |b| b);
+    for len in [252, 253] {
+        let _ = http
+            .send(&post_to(&format!("https://{}/x", host_name(len))))
+            .await;
+    }
+    let log = open.log();
+    assert_eq!(log.len(), 2);
+    assert_eq!(
+        log[0].destination,
+        Some(Destination::Domain(host_name(252), 443))
+    );
+    assert_eq!(log[1].destination, None);
+}
+
 // --- exclusions ---
 
 /// A plain-HTTP server on `[::1]` that answers every request `200` and closes the connection:

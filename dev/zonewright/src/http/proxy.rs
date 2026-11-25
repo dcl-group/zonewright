@@ -58,7 +58,10 @@
 //!   request and the `CONNECT` request) into one 262-byte buffer and fails when it does not fit
 //!   (`socks/v5/mod.rs`, `send_buf`; `socks/v5/messages.rs`, `write_to_buf`). The crate limits
 //!   username and password together to [`SOCKS_CREDENTIALS_MAX`] bytes, which leaves room for a
-//!   target host name of up to 121 bytes.
+//!   target host name of up to 121 bytes. A host name is sent only with `socks5h`; the room left
+//!   for it ([`ProxySetting::check_endpoint`]) is checked for every endpoint when it is parsed, so
+//!   that a name that does not fit is `Error::Config` naming the setting, instead of a connection
+//!   failure at every request that never says why.
 //! - A `407` answer to `CONNECT` is `TunnelError::ProxyAuthRequired`; the type sits in a private
 //!   module of `hyper-util` and cannot be named, so [`refused_credentials`] compares the error's
 //!   text with the library's constant. The `407` body is never read by `hyper-util`. A refusal by
@@ -100,6 +103,17 @@ const SOCKS_AUTH_REFUSED: [&str; 2] = [
 /// Most bytes of the SOCKS5 username and password together (see the module documentation).
 pub(crate) const SOCKS_CREDENTIALS_MAX: usize = 128;
 
+/// The size of the buffer `hyper-util` writes the whole SOCKS5 handshake into (0.1.21,
+/// `client/legacy/connect/proxy/socks/v5/mod.rs`, `send_buf`).
+const SOCKS_HANDSHAKE_BUFFER: usize = 262;
+
+/// The bytes of the handshake other than the credentials and the host name: method negotiation
+/// (3), the `CONNECT` request with a host name (3, then type, length and port: 4), and with
+/// credentials the RFC 1929 request without them (3) (0.1.21, `socks/v5/messages.rs`,
+/// `write_to_buf` of `NegotiationReq`, `ProxyReq` and `AuthenticationReq`).
+const SOCKS_HANDSHAKE_FIXED: usize = 3 + 3 + 4;
+const SOCKS_AUTH_FIXED: usize = 3;
+
 /// The kind of proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProxyKind {
@@ -127,6 +141,9 @@ pub(crate) struct ProxySetting {
     /// What every client's scrubber registers: the password and, for an HTTP proxy, the base64
     /// Basic credentials.
     secrets: Vec<Zeroizing<String>>,
+    /// For `socks5h`, the longest target host name the SOCKS5 handshake has room for with these
+    /// credentials; `None` for a proxy that is sent no host name.
+    name_room: Option<usize>,
 }
 
 impl ProxySetting {
@@ -186,6 +203,12 @@ impl ProxySetting {
                 Some((username.as_str(), password))
             }
         };
+        let name_room = (scheme == "socks5h").then(|| {
+            let credentials = credentials.map_or(0, |(username, password)| {
+                SOCKS_AUTH_FIXED + username.len() + password.map_or(0, str::len)
+            });
+            SOCKS_HANDSHAKE_BUFFER.saturating_sub(SOCKS_HANDSHAKE_FIXED + credentials)
+        });
         let (auth, route, secrets) = match (kind, credentials) {
             (_, None) => (None, Zeroizing::new(canonical), Vec::new()),
             (ProxyKind::Http, Some((username, password))) => {
@@ -212,6 +235,7 @@ impl ProxySetting {
             route: Arc::new(route),
             exclusions,
             secrets,
+            name_room,
         })
     }
 
@@ -236,6 +260,32 @@ impl ProxySetting {
     /// reached directly. The same decision `reqwest` makes through [`ProxySetting::reqwest`].
     pub(crate) fn route_for(&self, url: &Url) -> Option<ProxyKind> {
         (!self.exclusions.matches(url)).then_some(self.kind)
+    }
+
+    /// Refuses the endpoint `url` of the setting `key` when it is reached through a `socks5h`
+    /// proxy and its host name is longer than the SOCKS5 handshake has room for: `hyper-util`
+    /// would fail every connection to it, before the `CONNECT` request, with an error that does
+    /// not name the cause (see the module documentation). The error names the setting and the
+    /// limit, not the host.
+    pub(crate) fn check_endpoint(&self, key: &str, url: &Url) -> Result<(), Error> {
+        let Some(room) = self.name_room else {
+            return Ok(());
+        };
+        let Some(HostRef::Name(name)) = url.host_str().map(host_ref) else {
+            return Ok(());
+        };
+        if name.len() <= room || self.route_for(url).is_none() {
+            return Ok(());
+        }
+        Err(Error::Config {
+            detail: Detail::new(&format!(
+                "{key} names a host of {} bytes; a SOCKS5 proxy that resolves names (socks5h) can \
+                 be asked for at most {room} with these proxy.username and proxy.password, which \
+                 share one handshake buffer with the host name",
+                name.len()
+            )),
+            maybe_applied: false,
+        })
     }
 
     /// True when the proxy's host is a loopback IP literal.

@@ -158,11 +158,16 @@ helper used by three clients and nine hand-written variants of it.)
     ordinary buffer that is not wiped.
   - SOCKS5 credentials: the username/password method (RFC 1929), which needs both, each not empty,
     together at most 128 bytes (`hyper-util` writes the whole handshake into one 262-byte buffer).
-    The only route `reqwest` offers for them is the user info of the proxy URL, so the crate builds
-    that URL percent-encoded in a wiped buffer and hands `reqwest` a fresh copy per connection.
-    Limit: `reqwest` and `hyper-util` keep plain, unwiped copies of the password for the lifetime of
-    a connection attempt; `hyper-util`'s SOCKS5 connector derives a `Debug` that would show them,
-    and `reqwest` 0.13.5 never formats it. A test checks that the password is in no error, `Debug`
+    The same buffer holds the host name a `socks5h` proxy is asked for: at most 249 bytes less the
+    credentials (121 with 128 bytes of them), 252 without credentials. A longer name failed every
+    connection with an error that did not say why; `Endpoint::parse` therefore refuses an endpoint
+    that is reached through such a proxy and does not fit, with `Error::Config` naming its setting,
+    when the client is built. With `socks5` the client resolves the name and sends an address. The
+    only route `reqwest` offers for them is the user info of the proxy URL, so the crate builds that
+    URL percent-encoded in a wiped buffer and hands `reqwest` a fresh copy per connection. Limit:
+    `reqwest` and `hyper-util` keep plain, unwiped copies of the password for the lifetime of a
+    connection attempt; `hyper-util`'s SOCKS5 connector derives a `Debug` that would show them, and
+    `reqwest` 0.13.5 never formats it. A test checks that the password is in no error, `Debug`
     output or `tracing` event of the crate; check again when `reqwest` changes.
   - Limits of `reqwest` 0.13.5: through any proxy an `https://` endpoint written as an IPv6 literal
     cannot be reached, and through `socks5://` neither can a plain-HTTP one. Providers' endpoints

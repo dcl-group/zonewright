@@ -294,7 +294,12 @@ pub enum TrustRoots {
 /// Credentials, when [`username`](HttpProxy::username) is set, are sent to an HTTP proxy as
 /// `Proxy-Authorization: Basic` (RFC 7617), and to a SOCKS5 proxy with the username/password
 /// method (RFC 1929), which needs both a username and a password, each not empty, together at
-/// most 128 bytes. A proxy that refuses them, or demands credentials that are not configured
+/// most 128 bytes. The SOCKS5 handshake shares one buffer between the credentials and the host
+/// name a `socks5h://` proxy is asked for, so through such a proxy an endpoint's host name can be
+/// at most 249 bytes less the length of username and password together (121 with 128 bytes of
+/// credentials), or 252 bytes without credentials. A client whose endpoint is longer and is not
+/// excluded fails to build with [`Error::Config`](crate::Error::Config) naming the setting. A
+/// proxy that refuses them, or demands credentials that are not configured
 /// (`407` from an HTTP proxy; a refused username and password or authentication method from a
 /// SOCKS5 proxy), makes the request fail with [`Error::ProxyAuth`](crate::Error::ProxyAuth),
 /// which is not retryable. A proxy that refuses to open a tunnel, or cannot be reached, gives

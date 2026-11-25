@@ -26,8 +26,9 @@ port 0, the unspecified address or a multicast address, and a resolver listed bo
 address and as its IPv4-mapped IPv6 form. `RecordData::parse` refuses text in which a closing quote
 is directly followed by another character, and `RecordData::from_wire` refuses SVCB and HTTPS data
 whose `mandatory` keys are out of order. `TargetName::parse` refuses a label that mixes a literal
-non-ASCII character with an escape ("Fixed"). A stored configuration written as a JSON array is
-refused.
+non-ASCII character with an escape ("Fixed"). A client built with a context whose proxy is a
+`socks5h://` proxy refuses an endpoint whose host name does not fit its handshake ("Fixed"). A
+stored configuration written as a JSON array is refused.
 
 Another error or result for the same situation. `TargetName::from_wire` reports a truncated name, a
 compression pointer and trailing data with variants of their own, no longer as `BadLabelLength`.
@@ -519,6 +520,15 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   label in two (`é\.x.example.org.` was read as `xn--9ca.x.example.org.`), and any other escaped
   octet was mapped or rejected by IDNA. A label with only escapes, or with only non-ASCII
   characters, is read as before.
+- HTTP clients behind a `socks5h://` proxy: an endpoint whose host name is longer than the SOCKS5
+  handshake has room for is refused with `Error::Config` when the client is built, naming the
+  setting and the limit. Before, every request to it failed with `Error::Transient`, was repeated
+  when idempotent, and the error did not say why. The handshake holds the credentials and the host
+  name in one 262-byte buffer of `hyper-util`, so the host name can be at most 249 bytes less the
+  username and password together (121 bytes with the 128 bytes of credentials the crate accepts), or
+  252 bytes without credentials. A `socks5://` proxy is sent an address and is not affected, and
+  neither is an excluded host. An application that sets such an endpoint shortens its host name or
+  excludes it from the proxy.
 - VK Cloud, Cloudflare, Hetzner: `add_txt_value` and `remove_txt_value` send their write to the zone
   identifier their read was made under. Before, the write took the identifier from the client's
   cache again; when another operation of the same client had looked the zone up again between the

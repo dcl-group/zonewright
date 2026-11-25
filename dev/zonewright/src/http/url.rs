@@ -61,9 +61,14 @@ impl std::fmt::Debug for Endpoint {
 
 impl Endpoint {
     /// Applies the URL policy to the value of the setting `key`, with the context's
-    /// `loopback_only` option.
+    /// `loopback_only` option, and refuses a host name that the context's SOCKS5 proxy cannot be
+    /// asked for ([`ProxySetting::check_endpoint`](super::proxy::ProxySetting::check_endpoint)).
     pub(crate) fn parse(key: &'static str, raw: &str, ctx: &Context) -> Result<Endpoint, Error> {
-        Endpoint::parse_with(key, raw, ctx.options().loopback_only)
+        let endpoint = Endpoint::parse_with(key, raw, ctx.options().loopback_only)?;
+        if let Some(proxy) = &ctx.http().shared.proxy {
+            proxy.check_endpoint(key, &endpoint.base)?;
+        }
+        Ok(endpoint)
     }
 
     /// [`Endpoint::parse`] with the `loopback_only` option given directly.
