@@ -4,8 +4,8 @@
 //! Yandex Cloud uses `Ps256Key` and Google Cloud DNS uses `Rs256Key`. Nothing here is part of the
 //! public API. Each part is compiled with the provider that uses it.
 //!
-//! `Ps256Key` and `Rs256Key` read PEM with a reader of their own (`rsa_pem`), which holds the
-//! base64 text and the decoded key only in zeroizing buffers.
+//! `Ps256Key` and `Rs256Key` read PEM with the crate's own reader (`http::pem`, through
+//! `rsa_pem`), which holds the base64 text and the decoded key only in zeroizing buffers.
 
 // Design section 9.2: the helpers here are shared by several providers and not all of them are
 // used by each, so builds without `all-providers` allow unused code; the build with all

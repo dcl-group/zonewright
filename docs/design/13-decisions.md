@@ -639,10 +639,11 @@ Added later:
       padding) and the same `KeyError` results, with one difference: a section of another label is
       skipped without decoding its body, where a body that was not base64 failed the whole read. The
       residue that remains is `serde_json`'s scratch buffer for the escaped `private_key` string of
-      the credentials JSON, stated in section 6. Rejected: accepting the residue as a limit of
-      `rustls-pki-types`, when the reader is a few dozen lines; a JSON parser of the crate's own for
-      the credentials, to remove the last residue, which is far more code to keep correct than the
-      gain.
+      the credentials JSON, stated in section 6. The reader is `http/pem.rs`, and the key of a TLS
+      client certificate is read by it too (2026-11-25). Rejected: accepting the residue as a limit
+      of `rustls-pki-types`, when the reader is a few dozen lines; a JSON parser of the crate's own
+      for the credentials, to remove the last residue, which is far more code to keep correct than
+      the gain.
 104.  **A `key<number>` parameter carries wire-form octets for every key.** 2026-11-24. Section 4.6.
       Text parsing read `key3=443` as `port=443`: the value after `key<number>` of a key RFC 9460
       names was read in that key's presentation syntax, while a typed `SvcParam::Other` with the

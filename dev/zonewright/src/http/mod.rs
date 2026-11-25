@@ -39,6 +39,7 @@ pub(crate) mod encode;
 pub(crate) mod gate;
 pub(crate) mod keystone;
 pub(crate) mod pager;
+pub(crate) mod pem;
 pub(crate) mod poll;
 pub(crate) mod proxy;
 pub(crate) mod request;

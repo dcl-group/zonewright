@@ -566,13 +566,14 @@ list over its size limit, a delete of an SOA record, filters they do not apply).
   label in two (`é\.x.example.org.` was read as `xn--9ca.x.example.org.`), and any other escaped
   octet was mapped or rejected by IDNA. A label with only escapes, or with only non-ASCII
   characters, is read as before.
-- Yandex Cloud and Google Cloud DNS: the private key of the service account was left in freed memory
-  as base64 text after the client was built. The PEM reader of `rustls-pki-types` that read it
-  collects the text in buffers it does not wipe. The crate now reads the PEM armor itself and holds
-  the text and the decoded key only in buffers that are wiped. The same key files are read as
-  before; a section of another label in front of the key (a certificate) is now skipped without
-  decoding it, where a body there that was not base64 refused the key file. Not covered: the copy
-  `serde_json` makes while it unescapes the `private_key` string of the key file.
+- Yandex Cloud, Google Cloud DNS and reg.ru: the private key of the service account, and at reg.ru
+  the key of the TLS client certificate, was left in freed memory as base64 text after the client
+  was built. The PEM reader of `rustls-pki-types` that read it collects the text in buffers it does
+  not wipe. The crate now reads the PEM armor itself and holds the text and the decoded key only in
+  buffers that are wiped. The same key files are read as before; a section of another label in front
+  of the key (a certificate) is now skipped without decoding it, where a body there that was not
+  base64 refused the key file. Not covered: the copy `serde_json` makes while it unescapes the
+  `private_key` string of the key file.
 - HTTP clients behind a `socks5h://` proxy: an endpoint whose host name is longer than the SOCKS5
   handshake has room for is refused with `Error::Config` when the client is built, naming the
   setting and the rule (not the room left with this proxy's credentials, which would give away the

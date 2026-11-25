@@ -48,12 +48,13 @@ dev/
       values.rs          the generic TXT value layer (section 3.5)              (__provider)
       rrsets.rs          the record-level layer (sections 3.1-3.4, 3.6)         (__rrsets)
       dns01.rs
-      http/              mod.rs, tls.rs, request.rs, retry.rs, token.rs, keystone.rs, gate.rs,
+      http/              mod.rs, tls.rs, pem.rs, request.rs, retry.rs, token.rs, keystone.rs, gate.rs,
                          poll.rs, pager.rs, zone_cache.rs, encode.rs, url.rs, proxy.rs, roots.rs;
                          testing.rs, tests.rs and proxy_tests.rs (test builds only) (__http)
       crypto/            mod.rs (SHA-256; SHA-1 with ovh), hmac.rs (rfc2136, route53),
                          ps256.rs (yandex_cloud), rs256.rs (google_cloud), rsa_pem.rs (the
-                         PEM reader of the two RSA signers), sigv4.rs (route53)  (__crypto)
+                         RSA key of the two signers; the PEM armor is read by
+                         http/pem.rs), sigv4.rs (route53)  (__crypto)
       inspector/         mod.rs, config.rs, exchange.rs, discovery.rs, answer.rs,
                          wait.rs, cname.rs; testing.rs (test builds only)         (inspector)
       providers/

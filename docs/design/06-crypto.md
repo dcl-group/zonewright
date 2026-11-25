@@ -15,8 +15,9 @@ Items, all `pub(crate)`, in `src/crypto/` under `dev/zonewright/`:
   `hmac_sha512_verify`, `hmac_sha256_into` — `hmac.rs`.
 - `Ps256Key` (`from_pem`, `sign`) — `ps256.rs`; compiled with `yandex_cloud`.
 - `Rs256Key` (`from_pem`, `sign`) — `rs256.rs`; compiled with `google_cloud`.
-- `rsa_key_pair` (`pub(super)`) — `rsa_pem.rs`: the PEM reader shared by `Ps256Key` and `Rs256Key`;
-  compiled with either feature.
+- `rsa_key_pair` (`pub(super)`) — `rsa_pem.rs`: the RSA key of a PEM document, shared by `Ps256Key`
+  and `Rs256Key`; compiled with either feature. The PEM armor itself is read by `http/pem.rs`
+  (`private_key_der`), which the key of a TLS client certificate goes through as well.
 - `sigv4`: `Keys`, `Scope`, `Request`, `ALGORITHM`, `canonical_query`, `payload_hash`,
   `authorization` — `sigv4.rs`.
 
@@ -25,16 +26,18 @@ Notes:
 - Backend calls: `aws_lc_rs::digest`, `aws_lc_rs::hmac` (tag verification through
   `aws_lc_rs::hmac::verify`, which is constant time),
   `aws_lc_rs::signature::{RsaKeyPair, RSA_PSS_SHA256, RSA_PKCS1_SHA256}`,
-  `aws_lc_rs::rand::SystemRandom`. PEM is read once, in `rsa_pem.rs`, by a reader of the crate's own
-  that follows the rules of the `rustls-pki-types` reader it replaced: it distinguishes the labels,
-  skips text outside a section and sections of other labels, and ignores whitespace in the body; a
-  PKCS#8 body goes to `RsaKeyPair::from_pkcs8`, a PKCS#1 body to `RsaKeyPair::from_der`. A key that
-  is not RSA is `KeyError`, reported by the client as `Error::Config`. The reader exists for the
-  memory the key passes through: `rustls-pki-types` 1.16.0 collects the base64 text of a section in
-  buffers of its own that it drops without wiping, and leaves the decoded bytes unwiped when
-  decoding fails partway. The crate's reader holds the base64 text of the key and the DER in
+  `aws_lc_rs::rand::SystemRandom`. PEM is read once, in `http/pem.rs`, by a reader of the crate's
+  own that follows the rules of the `rustls-pki-types` reader it replaced: it distinguishes the
+  labels, skips text outside a section and sections of other labels, and ignores whitespace in the
+  body; a PKCS#8 body goes to `RsaKeyPair::from_pkcs8`, a PKCS#1 body to `RsaKeyPair::from_der`. A
+  key that is not RSA is `KeyError`, reported by the client as `Error::Config`. The reader exists
+  for the memory the key passes through: `rustls-pki-types` 1.16.0 collects the base64 text of a
+  section in buffers of its own that it drops without wiping, and leaves the decoded bytes unwiped
+  when decoding fails partway. The crate's reader holds the base64 text of the key and the DER in
   zeroizing buffers allocated once at their final size, so that no growth leaves a copy behind, and
-  wipes both whatever the outcome (decided on 2026-11-24, decision 103).
+  wipes both whatever the outcome (decided on 2026-11-24, decision 103). The key of a TLS client
+  certificate (reg.ru) is read by the same reader; the copy `rustls` is given and the key
+  `aws-lc-rs` parses from it are theirs (section 5).
 - Limit: the key passes through one buffer the crate does not control before it reaches the reader.
   Google Cloud DNS and Yandex Cloud parse the credentials JSON with `serde_json`
   (`google_cloud/config.rs`, `yandex_cloud/config.rs`); the `private_key` string holds `\n` escapes,

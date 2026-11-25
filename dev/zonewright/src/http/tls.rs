@@ -30,7 +30,11 @@ use rustls::{ClientConfig, RootCertStore};
 #[cfg(feature = "platform-verifier")]
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+};
+
+use super::pem::KeyLabel;
 #[cfg(feature = "platform-verifier")]
 use rustls_pki_types::{ServerName, UnixTime};
 
@@ -316,12 +320,22 @@ impl ClientIdentity {
                 ),
                 maybe_applied: false,
             })?;
-        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|_| Error::Config {
-            detail: Detail::constant(
-                "the client certificate key is not a PEM document with a private key section",
-            ),
-            maybe_applied: false,
-        })?;
+        // The crate's own reader: the base64 text of the key and the DER decoded from it are
+        // held in wiped buffers only (`pem`). The one copy made here is the key this identity
+        // owns and wipes when it is dropped.
+        let (label, der) =
+            super::pem::private_key_der(key_pem.as_bytes()).map_err(|_| Error::Config {
+                detail: Detail::constant(
+                    "the client certificate key is not a PEM document with a private key section",
+                ),
+                maybe_applied: false,
+            })?;
+        let der = der.to_vec();
+        let key = match label {
+            KeyLabel::Pkcs8 => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)),
+            KeyLabel::Pkcs1 => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der)),
+            KeyLabel::Sec1 => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der)),
+        };
         Ok(ClientIdentity { chain, key })
     }
 }

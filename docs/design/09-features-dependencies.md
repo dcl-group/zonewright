@@ -135,8 +135,8 @@ Why each is there, and what is deliberately absent:
 - `rustls-platform-verifier`, only with the `platform-verifier` feature, for the system trust store
   of `TrustRoots::Platform`; on Unix-like systems it reads the system CA files, so containers need
   them installed.
-- `rustls-pki-types` reads PEM (RSA key for Yandex Cloud, client certificate and key for reg.ru,
-  extra roots given as PEM in tests).
+- `rustls-pki-types` reads the PEM of certificates (the client certificate for reg.ru, extra roots
+  given as PEM in tests). A private key in PEM is read by the crate's own reader (section 6).
 - `jiff` is private (decision 7) and minimal: RFC 3339 timestamps of token expiry, the `x-amz-date`
   format, and HTTP dates in `Retry-After` (its RFC 2822 parser accepts the HTTP date form), which
   makes a separate HTTP-date crate unnecessary. No time-zone database feature is enabled.
