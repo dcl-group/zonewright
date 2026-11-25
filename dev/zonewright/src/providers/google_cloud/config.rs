@@ -92,10 +92,13 @@ pub struct GoogleCloudConfig {
     /// The number of looks is bounded, and through it the time: a change still pending after 120
     /// looks is `Error::Transient`, and a look the provider throttles, or one that gets no answer
     /// or a server error, counts as a look and is followed by another. A look is one status
-    /// request: it is sent once and not repeated inside the look. Between two looks the client
-    /// waits for the interval, or, after a look whose answer states a wait (a rate-limit answer, or
-    /// a 503 with `Retry-After`), for that time when it is longer, up to 30 seconds; a stated wait
-    /// over 30 seconds ends the waiting with `Error::Transient`.
+    /// request: it is sent once and not repeated inside the look. A look that has to renew the
+    /// client's token first also makes the token exchange, which is repeated like any idempotent
+    /// request: up to three requests and two waits of up to 30 seconds inside that look. Between
+    /// two looks the client waits for the interval, or, after a look whose answer states a wait (a
+    /// rate-limit answer, or a 503 with `Retry-After` to the status request), for that time when it
+    /// is longer, up to 30 seconds; a stated wait over 30 seconds ends the waiting with
+    /// `Error::Transient`.
     ///
     /// So the client waits at most 119 times for one change, plus the time of the looks themselves:
     /// 119 seconds with the default interval when no look is told to wait, at most 59.5 minutes

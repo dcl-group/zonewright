@@ -363,7 +363,10 @@ Every network call has a timeout, retries are bounded (section 5.3), and polling
   when the next one is made. Nothing is lost by that: a poll that is throttled or gets no answer is
   followed by the next poll, which is the repeat, and a cached token the provider rejects is
   replaced before the next poll. What it costs is that such a poll uses up one of the 60 or 120
-  where the transport's repeat used none.
+  where the transport's repeat used none. A poll of a client that has to renew its token (Google
+  Cloud DNS, Yandex Cloud, Cloud.ru: the token is due for renewal, or the poll before was answered
+  `401`) also makes the token exchange before the status request, and the exchange is repeated like
+  any idempotent request: up to three requests and two waits of up to 30 s inside that poll.
 - The two answers that state a wait follow one rule: a rate-limit answer, whose wait
   `Error::RateLimited` carries, and a 503 with `Retry-After`. The transport does not repeat a 503
   that asks for more than 30 s and returns `Error::Transient`, which carries no wait; a poller that
@@ -401,14 +404,14 @@ Every network call has a timeout, retries are bounded (section 5.3), and polling
   operation is done, and their sources say nothing of name servers.
 
 The worst-case duration of one operation is therefore a sum of bounded terms: lock wait, at most
-three attempts of each idempotent request at `request_timeout` each plus back-off, one attempt of
-each status request, pacing delays (section 5.7), and the waits between the polls: one fewer than
-the maximum number of polls, each the interval or, after a poll whose answer states a wait (a
-rate-limit answer or a 503), that wait of up to 30 s when it is longer. With the default intervals
-that is at most 59 or 119 waits of 30 s, 29.5 or 59.5 minutes, when every poll is told to wait; the
-rustdoc of the five settings states the figures. The crate does not impose a single deadline on top,
-because cutting an operation at an arbitrary point is exactly what the caller can already do by
-dropping the future.
+three attempts of each idempotent request at `request_timeout` each plus back-off (a token exchange
+made during a poll included), one attempt of each status request, pacing delays (section 5.7), and
+the waits between the polls: one fewer than the maximum number of polls, each the interval or, after
+a poll whose answer states a wait (a rate-limit answer or a 503), that wait of up to 30 s when it is
+longer. With the default intervals that is at most 59 or 119 waits of 30 s, 29.5 or 59.5 minutes,
+when every poll is told to wait; the rustdoc of the five settings states the figures. The crate does
+not impose a single deadline on top, because cutting an operation at an arbitrary point is exactly
+what the caller can already do by dropping the future.
 
 ### 3.8 Zone identifiers and stale caches
 

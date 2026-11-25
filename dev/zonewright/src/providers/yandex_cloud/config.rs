@@ -82,10 +82,13 @@ pub struct YandexCloudConfig {
     /// The number of polls is bounded, and through it the time: an operation still running after 60
     /// polls is `Error::Transient`, and a poll the provider throttles, or one that gets no answer
     /// or a server error, counts as a poll and is followed by another. A poll is one status
-    /// request: it is sent once and not repeated inside the poll. Between two polls the client
-    /// waits for the interval, or, after a poll whose answer states a wait (a rate-limit answer, or
-    /// a 503 with `Retry-After`), for that time when it is longer, up to 30 seconds; a stated wait
-    /// over 30 seconds ends the polling with `Error::Transient`.
+    /// request: it is sent once and not repeated inside the poll. A poll that has to renew the
+    /// client's token first also makes the token exchange, which is repeated like any idempotent
+    /// request: up to three requests and two waits of up to 30 seconds inside that poll. Between
+    /// two polls the client waits for the interval, or, after a poll whose answer states a wait (a
+    /// rate-limit answer, or a 503 with `Retry-After` to the status request), for that time when it
+    /// is longer, up to 30 seconds; a stated wait over 30 seconds ends the polling with
+    /// `Error::Transient`.
     ///
     /// So the client waits at most 59 times for one provider-side operation, plus the time of the
     /// polls themselves: 59 seconds with the default interval when no poll is told to wait, at most
