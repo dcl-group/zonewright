@@ -235,6 +235,10 @@ impl WholeSet for Rfc2136 {
             | SetTtl::Requested(RrsetTtl::ProviderDefault) => self.ttl,
         };
         let mut update = Builder::update(zone);
+        // RRSIG (46) and NSEC (47) may share a name with a CNAME (RFC 4035 section 2.5).
+        let beside_cname = matches!(code, 46 | 47);
+        // Whether a YXRRSET answer can only mean that the name holds a CNAME.
+        let mut cname_guard_only = false;
         match prior {
             None => {
                 if context.cname {
@@ -248,8 +252,22 @@ impl WholeSet for Rfc2136 {
                 }
             }
             Some(Prior(rdatas)) => {
+                if context.cname && !beside_cname {
+                    return Err(cname_present());
+                }
                 for rdata in rdatas {
                     update.prereq_rr(name, code, rdata)?;
+                }
+                // A server applies the deletion and ignores the adds next to a CNAME (RFC 2136
+                // section 3.4.2.2), which would leave the name without the rrset. The read does
+                // not show such a CNAME reliably: a server answers a query whose type it holds
+                // with that rrset alone. The prerequisite "no CNAME RRset" (section 2.4.3) makes
+                // the server refuse the whole update instead; it fails with YXRRSET, and the
+                // prerequisites on the rrset as read fail with NXRRSET. A CNAME replaced beside
+                // other data has no prerequisite that says "no other type" (section 2.4).
+                if code != TYPE_CNAME && !beside_cname {
+                    update.prereq_rrset_absent(name, TYPE_CNAME)?;
+                    cname_guard_only = true;
                 }
                 update.delete_rrset(name, code)?;
             }
@@ -264,7 +282,7 @@ impl WholeSet for Rfc2136 {
             };
             update.add(name, code, ttl, &rdata)?;
         }
-        self.send_update(zone, name, update).await
+        self.send_update(zone, name, update, cname_guard_only).await
     }
 
     async fn delete(
@@ -281,18 +299,20 @@ impl WholeSet for Rfc2136 {
             update.prereq_rr(name, code, rdata)?;
         }
         update.delete_rrset(name, code)?;
-        self.send_update(zone, name, update).await
+        self.send_update(zone, name, update, false).await
     }
 }
 
 impl Rfc2136 {
     /// Sends a record-level UPDATE once and maps its RCODE (RFC 2136 section 2.2; design
-    /// sections 3.4 and 11.3).
+    /// sections 3.4 and 11.3). `cname_guard_only`: the only prerequisite that can fail with
+    /// YXRRSET is "no CNAME RRset", so YXRRSET says that the name holds a CNAME.
     async fn send_update(
         &self,
         zone: &DomainName,
         name: &DomainName,
         update: Builder,
+        cname_guard_only: bool,
     ) -> Result<(), Error> {
         let request = update.finish().map_err(|_| too_large())?;
         if request.len() + TSIG_RESERVE > MAX_MESSAGE {
@@ -301,6 +321,15 @@ impl Rfc2136 {
         let answer = self.transport.send_once(&request, "update").await?;
         match answer.rcode() {
             rcode::NOERROR => Ok(()),
+            rcode::YXRRSET if cname_guard_only => Err(Error::Rejected {
+                code: rcode_code(rcode::YXRRSET),
+                status: None,
+                detail: Detail::constant(
+                    "the name holds a CNAME (YXRRSET): a server ignores other records added next \
+                     to it (RFC 2136 section 3.4.2.2)",
+                ),
+                maybe_applied: false,
+            }),
             // A prerequisite naming the RRset as read failed: it changed after the read.
             rcode::YXRRSET | rcode::NXRRSET => Err(Error::Conflict {
                 detail: Detail::constant(

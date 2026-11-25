@@ -51,8 +51,11 @@ value in a set whose listing states no TTL with the client's `ttl`, more answers
 credential in an encoding have their error detail replaced by the "withheld" text, an operation
 after `list_zones` fails with `Error::Config` or `Error::Rejected` where the listing showed that its
 zone's name is now ambiguous or its zone unusable, Cloudflare answers `Error::Conflict` instead of
-`Error::Rejected` for a create refused in a 2xx envelope when another writer created the value, and
-Timeweb Cloud refuses a record plan it cannot complete before its first request.
+`Error::Rejected` for a create refused in a 2xx envelope when another writer created the value,
+Timeweb Cloud refuses a record plan it cannot complete before its first request, the RFC 2136 client
+answers `Error::Rejected` for a replacement of an rrset at a name that also holds a CNAME, where the
+server left the name without the rrset, and Route 53's TXT value operations read a value written
+with an octal escape or as strings with nothing between them as `get_rrset` does.
 
 Timing and load. The RFC 2136 client divides `connect_timeout` among the addresses of its server, so
 the first address has a share of it. A write that completes through a polled operation (Hetzner,
@@ -593,6 +596,13 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   not state, is refused with `Error::Protocol` before its first request. Before, the creates that
   come first in a plan were sent and the step that could not be written failed afterwards, so a
   replaced set was left with its old and its new values and the error said `maybe_applied`.
+- `rfc2136`: a `set_rrset` that replaces an existing rrset of a type other than CNAME carries the
+  update prerequisite "no CNAME RRset" (RFC 2136 section 2.4.3), as a create already did. Before, at
+  a name that also held a CNAME, a server applied the deletion of the old rrset, ignored the new
+  records next to the CNAME (section 3.4.2.2) and answered `NOERROR`: the call reported
+  `SetOutcome::Replaced` and the name was left without the rrset. Now the server refuses the update
+  as a whole and the call answers `Error::Rejected` with the code `YXRRSET`; when the read already
+  shows the CNAME, the client refuses before the update.
 - Route 53: `list_rrsets` and `get_rrset` on the one hand and `add_txt_value` and `remove_txt_value`
   on the other read a TXT record by one rule. Before, they disagreed on two documented spellings: a
   value written with an octal escape (`"\141"`) was read as a value by the record operations and

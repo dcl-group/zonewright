@@ -1115,6 +1115,65 @@ async fn rfc2136_add_next_to_a_cname_is_rejected() {
     assert_eq!(control.records(NAME_DOT), [cname]);
 }
 
+/// A replacement of an rrset at a name that also holds a CNAME carries the prerequisite "no CNAME
+/// RRset" (RFC 2136 section 2.4.3): a server would apply the deletion of the rrset and ignore the
+/// adds next to the CNAME (section 3.4.2.2), leaving the name without the rrset and answering
+/// NOERROR. A server answers a query whose type it holds with that rrset alone, so only the
+/// prerequisite catches it; here the CNAME appears between the read and the write. The update is
+/// refused as a whole and the rrset stays. When the read shows the CNAME, nothing is sent.
+#[tokio::test]
+async fn rfc2136_replace_next_to_a_cname_is_rejected() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let cname = MockRecord {
+        name: NAME_DOT.to_owned(),
+        rtype: TYPE_CNAME,
+        ttl: 300,
+        rdata: b"\x06target\x07example\x03org\x00".to_vec(),
+    };
+    let old = MockRecord {
+        name: NAME_DOT.to_owned(),
+        rtype: TYPE_TXT,
+        ttl: 300,
+        rdata: txt_rdata(b"old"),
+    };
+    control.add_record(old.clone());
+    control.push(Fault::on(Op::Update).foreign_record(cname.clone()));
+    let wanted = rrset(NAME, RecordType::TXT, None, &["\"new\""]);
+    let err = set(&client, &wanted, Expect::Any).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Rejected, "{err:?}");
+    assert!(err.to_string().contains("CNAME"), "{err}");
+    assert_eq!(
+        err.provider_code()
+            .map(|c| c.as_str().to_owned())
+            .as_deref(),
+        Some("YXRRSET")
+    );
+    assert!(!err.maybe_applied());
+    assert_eq!((queries(&mock), updates(&mock)), (1, 1));
+    let calls = control.calls();
+    let update = calls.iter().find(|c| c.op == Op::Update).unwrap();
+    assert!(
+        update.prereqs.iter().any(|p| (
+            p.name.as_str(),
+            p.rtype,
+            p.class,
+            p.ttl,
+            p.rdata.is_empty()
+        ) == (NAME_DOT, TYPE_CNAME, 254, 0, true)),
+        "{:?}",
+        update.prereqs
+    );
+    assert_eq!(control.records(NAME_DOT), [old.clone(), cname.clone()]);
+
+    // The CNAME is in the answer to the read: the client's own refusal, nothing sent.
+    control.clear_calls();
+    let err = set(&client, &wanted, Expect::Any).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Rejected, "{err:?}");
+    assert_eq!(updates(&mock), 0);
+    assert_eq!(control.records(NAME_DOT), [old, cname]);
+}
+
 // ---- Blind writes (design section 3.5) ---------------------------------------------------------
 
 /// A server that lets the key update but refuses its queries: the change is sent without a read
@@ -2194,15 +2253,22 @@ async fn rfc2136_record_messages() {
     );
     let calls = update_calls(&mock);
     assert_eq!(calls.len(), 1);
-    let mut prereq_rdata: Vec<Vec<u8>> = calls[0].prereqs.iter().map(|p| p.rdata.clone()).collect();
+    // The RRs as read, value dependent, and "no CNAME RRset" (RFC 2136 section 2.4.3).
+    let (cname_guard, as_read): (Vec<_>, Vec<_>) =
+        calls[0].prereqs.iter().partition(|p| p.rtype == TYPE_CNAME);
+    let mut prereq_rdata: Vec<Vec<u8>> = as_read.iter().map(|p| p.rdata.clone()).collect();
     prereq_rdata.sort();
     assert_eq!(prereq_rdata, [vec![192, 0, 2, 1], vec![192, 0, 2, 2]]);
     assert!(
-        calls[0]
-            .prereqs
+        as_read
             .iter()
             .all(|p| p.class == CLASS_IN && p.ttl == 0 && p.rtype == 1)
     );
+    let cname_guard: Vec<(u16, u32, usize)> = cname_guard
+        .iter()
+        .map(|p| (p.class, p.ttl, p.rdata.len()))
+        .collect();
+    assert_eq!(cname_guard, [(CLASS_NONE, 0, 0)]);
     let updates_sent: Vec<(u16, u32, Vec<u8>)> = calls[0]
         .updates
         .iter()
@@ -3125,8 +3191,13 @@ async fn rfc2136_record_answers_for_other_names_are_ignored() {
         SetOutcome::Replaced
     );
     let calls = update_calls(&mock);
-    assert_eq!(calls[0].prereqs.len(), 1);
-    assert_eq!(calls[0].prereqs[0].rdata, [192, 0, 2, 1]);
+    let as_read: Vec<_> = calls[0]
+        .prereqs
+        .iter()
+        .filter(|p| p.rtype != TYPE_CNAME)
+        .collect();
+    assert_eq!(as_read.len(), 1);
+    assert_eq!(as_read[0].rdata, [192, 0, 2, 1]);
 }
 
 // ---- Listing by zone transfer (RFC 5936; design sections 3.4 and 11.3) ------------------------

@@ -300,9 +300,15 @@ Behavior that the design fixes because the generic sections cannot:
     own read, as "RRset exists (value dependent)"; a failed prerequisite (`YXRRSET`, `NXRRSET`) is
     `Conflict`, and the layer repeats the operation once from a new read, which ends in
     `PreconditionFailed` when the expectation no longer holds (section 3.4). A CNAME write also
-    carries "name is not in use"; its `YXDOMAIN` answer is `Rejected`. An update longer than 65535
-    octets is `InvalidInput`. A prerequisite cannot express a TTL, so a TTL in `Matches` is compared
-    by the client after its read.
+    carries "name is not in use"; its `YXDOMAIN` answer is `Rejected`. A write of any other type
+    (RRSIG and NSEC excepted) also carries "no CNAME RRset" (section 2.4.3), the replacement of an
+    existing rrset included: a server applies the deletion of the old rrset and ignores the adds
+    next to a CNAME (section 3.4.2.2), and the read does not show such a CNAME reliably, since a
+    server answers a query whose type it holds with that rrset alone. In a replacement only this
+    prerequisite can fail with `YXRRSET`, and that answer is `Rejected`. A CNAME replaced beside
+    other data has no prerequisite that says so. An update longer than 65535 octets is
+    `InvalidInput`. A prerequisite cannot express a TTL, so a TTL in `Matches` is compared by the
+    client after its read.
   - The TXT value operations send single-RR changes (`PerValue`); deleting a whole rrset is never
     sent by them. An add carries one prerequisite, "no CNAME at the name" (RFC 2136 section 2.4.3):
     without it a server silently ignores a TXT add at a name that owns a CNAME (section 3.4.2.2),
