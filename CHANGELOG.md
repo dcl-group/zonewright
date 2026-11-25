@@ -76,7 +76,9 @@ event has the target `zonewright::acme_dns`.
 `zonewright-mock`. A dropped DNS, RFC 2136 or proxy mock closes its open connections. Under "Fixed":
 a panic in an HTTP mock is answered `500`, and one in the RFC 2136 or the DNS mock `SERVFAIL`,
 instead of closing the connection; the Route 53 mock refuses an `UPSERT` of a CNAME at the zone
-apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not apply.
+apex; the Selectel v2 mock no longer answers `204` for a `PATCH` it did not apply; and the deSEC,
+DigitalOcean, Cloudflare, Yandex Cloud and Porkbun mocks refuse input they used to take (a record
+list over its size limit, a delete of an SOA record, filters they do not apply).
 
 ### Added
 
@@ -698,6 +700,9 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   trailing dot, so a name sent with a trailing dot was found.
 - `zonewright-mock`: the Yandex Cloud mock refuses a `filter` in the zone listing with `400`, as it
   does in the record set listing. Before, the listing ignored it.
+- `zonewright-mock`: the Porkbun mock refuses the members of the `/domain/listAll` request it does
+  not apply (`includeLabels`, `nameContains` and the other filters and sort members) with
+  `INVALID_INPUT`. Before, it ignored them and listed every domain.
 
 ## 0.2.3 - 2026-11-16
 

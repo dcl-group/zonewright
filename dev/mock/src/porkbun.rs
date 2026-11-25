@@ -20,7 +20,8 @@
 //!   `credentialsValid: true`, `account` and `scopes`;
 //! - `GET|POST /domain/listAll`: `start` (zero-based offset), pages of up to 1000 domains with
 //!   `count`, the exact filter `domain` ("Returns 0 or 1 result") and the filter `apiAccess`
-//!   (`yes`/`no`); each domain with `apiAccess` and `notLocal` as integers 1 or 0;
+//!   (`yes`/`no`); the other members of `ListAllRequest` are refused as invalid input, since
+//!   the mock does not apply them; each domain with `apiAccess` and `notLocal` as integers 1 or 0;
 //! - `GET|POST /dns/retrieve/{domain}`: every record but the provider's default NS records
 //!   (and SOA, which the mock does not hold): `id`, `ttl` and `prio` as strings (`prio` `null`
 //!   where it does not apply), `name` fully qualified, `notes`;
@@ -910,6 +911,10 @@ const LIST_ALL_MEMBERS: &[&str] = &[
     "sortDirection",
 ];
 
+/// The members of `ListAllRequest` the mock reads: the rest are refused, so that a client that
+/// came to rely on one does not get an unfiltered listing.
+const LIST_ALL_APPLIED: &[&str] = &["apikey", "secretapikey", "start", "domain", "apiAccess"];
+
 async fn list_all(
     State(state): State<Shared>,
     method: Method,
@@ -933,6 +938,12 @@ async fn list_all(
             return invalid_input("The query has a parameter this call does not take.");
         }
         body.insert(key, Value::String(value));
+    }
+    if let Some(member) = LIST_ALL_MEMBERS
+        .iter()
+        .find(|m| !LIST_ALL_APPLIED.contains(m) && body.contains_key(**m))
+    {
+        return invalid_input(&format!("this mock does not implement {member}"));
     }
     let start = match integer(&body, "start") {
         Ok(start) => usize::try_from(start.unwrap_or(0)).unwrap_or(usize::MAX),
@@ -1261,10 +1272,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::body::Bytes;
-    use axum::extract::{Path, State};
-    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use axum::extract::{Path, Query, State};
+    use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 
-    use super::{Inner, Record, Seed, WriteAuth, create, given, lock, quoted};
+    use super::{Inner, Record, Seed, WriteAuth, create, given, list_all, lock, quoted};
     use crate::changes::Changes;
 
     /// A write that carries the keys only as headers is refused by default and taken under
@@ -1315,6 +1326,61 @@ mod tests {
         lock(&state).write_auth = WriteAuth::BodyOrHeaders;
         let taken = create(State(state), headers, Path("example.org".to_owned()), bare).await;
         assert_eq!(answer(taken).await.0, StatusCode::OK);
+    }
+
+    /// The members of `ListAllRequest` the mock does not apply are refused; the three it applies
+    /// are taken.
+    #[tokio::test]
+    async fn porkbun_list_all_refuses_the_filters_it_does_not_apply() {
+        let seed = Seed::standard();
+        let state = Arc::new(Mutex::new(Inner::new(seed.clone(), Changes::new())));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", HeaderValue::from_str(&seed.api_key).unwrap());
+        headers.insert(
+            "x-secret-api-key",
+            HeaderValue::from_str(&seed.secret_api_key).unwrap(),
+        );
+        let ask = |pairs: &[(&str, &str)]| {
+            let query = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            list_all(
+                State(state.clone()),
+                Method::GET,
+                headers.clone(),
+                Query(query),
+                Bytes::new(),
+            )
+        };
+        for ok in [
+            ("start", "0"),
+            ("domain", "example.org"),
+            ("apiAccess", "yes"),
+        ] {
+            assert_eq!(ask(&[ok]).await.status(), StatusCode::OK, "{ok:?}");
+        }
+        for refused in [
+            "includeLabels",
+            "nameContains",
+            "expiringWithinDays",
+            "addedAfter",
+            "addedBefore",
+            "createdAfter",
+            "createdBefore",
+            "expiresAfter",
+            "expiresBefore",
+            "tlds",
+            "autoRenew",
+            "sortName",
+            "sortDirection",
+        ] {
+            assert_eq!(
+                ask(&[(refused, "x")]).await.status(),
+                StatusCode::BAD_REQUEST,
+                "{refused}"
+            );
+        }
     }
 
     fn record(name: &str, rtype: &str, content: &str, prio: Option<u32>) -> Record {
