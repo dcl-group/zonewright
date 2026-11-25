@@ -449,15 +449,18 @@ a whole rrset, which can hold values another writer added after the read: it is 
 Each client owns a `Scrubber` (private), created in its constructor from every secret the client
 holds. It is the only way to make a `Detail` from dynamic text.
 
-- Registered at construction: every field of the credentials, and the context's proxy password, its
-  base64 Basic credentials and, for a SOCKS5 proxy, its percent-encoded form (a forwarding proxy's
-  error answer can echo them). Each is registered once, as one secret. Private key material (a TLS
-  client key, a signing key) is not registered: it is never sent, so no API can echo it, and a
-  multi-line PEM document makes needles that match nothing. Registered at run time: every token the
-  client obtains (Keystone, IAM, OAuth) and every signed assertion it sends (JWT), each under the
-  slot of its source (a token cache, a signer). A slot keeps its current and its previous secret, so
-  a client with several token sources never loses the coverage of a live token. The transport
-  registers each token it sends; registering the slot's current token again costs a comparison.
+- Registered at construction: every field of the credentials, and the context's proxy password and,
+  for an HTTP proxy, its base64 Basic credentials (a forwarding proxy's error answer can echo them).
+  Each is registered once, as one secret. The percent-encoded SOCKS5 password the proxy URL carries
+  is not a secret of its own: it is one of the password's spellings below (until 0.3.0 it was
+  registered by itself, which defeated the check for a secret inside another for that password).
+  Private key material (a TLS client key, a signing key) is not registered: it is never sent, so no
+  API can echo it, and a multi-line PEM document makes needles that match nothing. Registered at run
+  time: every token the client obtains (Keystone, IAM, OAuth) and every signed assertion it sends
+  (JWT), each under the slot of its source (a token cache, a signer). A slot keeps its current and
+  its previous secret, so a client with several token sources never loses the coverage of a live
+  token. The transport registers each token it sends; registering the slot's current token again
+  costs a comparison.
 - Encoded needles, replaced in place: for each secret, the spellings in which an API most often
   echoes it — verbatim; form-urlencoded with `+` and with `%20` for a space; RFC 3986
   percent-encoding (the crate's own URL encoding); as the inside of a JSON string; JSON with `\/`

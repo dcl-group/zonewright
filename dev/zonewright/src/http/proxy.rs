@@ -124,7 +124,8 @@ pub(crate) struct ProxySetting {
     route: Arc<Zeroizing<String>>,
     /// Hosts reached directly.
     exclusions: Arc<Exclusions>,
-    /// What every client's scrubber registers: the password and its encoded forms.
+    /// What every client's scrubber registers: the password and, for an HTTP proxy, the base64
+    /// Basic credentials.
     secrets: Vec<Zeroizing<String>>,
 }
 
@@ -339,7 +340,10 @@ fn basic_credentials(
 }
 
 /// The proxy URL with the SOCKS5 credentials as user info, and the secrets to register: the
-/// password and its percent-encoded form.
+/// password alone. Its percent-encoded form in the URL is one of the spellings the scrubber
+/// searches for every secret; registered as a secret of its own, it would be spelled with one
+/// encoding more than the other secrets, and the check for a secret inside another rests on
+/// every secret being spelled the same way (see `Scrubber`).
 fn socks_credentials(
     scheme: &str,
     host: &str,
@@ -372,11 +376,7 @@ fn socks_credentials(
     route.push_str(host);
     route.push(':');
     route.push_str(&port.to_string());
-    let mut secrets = vec![Zeroizing::new(password.to_owned())];
-    if encoded.as_str() != password {
-        secrets.push(encoded);
-    }
-    Ok((route, secrets))
+    Ok((route, vec![Zeroizing::new(password.to_owned())]))
 }
 
 /// `text` with every byte outside the unreserved characters of RFC 3986 (section 2.3)
@@ -759,13 +759,14 @@ mod tests {
             setting.route.as_str(),
             format!("socks5h://us.er~1:{encoded}@127.0.0.1:1080")
         );
+        // The password alone is registered: its percent-encoded form is one of its spellings.
         let secrets: Vec<&str> = setting.secrets().collect();
-        assert_eq!(secrets, [password, encoded]);
+        assert_eq!(secrets, [password]);
         // The route parses as a URL whose user info decodes back to the credentials.
         let reparsed = Url::parse(setting.route.as_str()).unwrap();
         assert_eq!(reparsed.username(), "us.er~1");
         assert_eq!(reparsed.password(), Some(encoded));
-        // An unreserved password is its own encoding and registered once.
+        // So is an unreserved password, which is its own encoding.
         let setting = ProxySetting::parse(
             &proxy("socks5://127.0.0.1:1080")
                 .with_credentials("u".into(), SecretString::from("plain-Pass_1".to_owned())),

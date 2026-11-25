@@ -479,13 +479,14 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   of whose credentials is part of another. For this check every credential and every token is now
   searched for in the same set of spellings: a client registers a credential once, and the spellings
   of its form-encoded and percent-encoded value (the value encoded twice) belong to it, where they
-  were registered as credentials of their own and a token obtained at run time had none. An answer
-  that quotes the longer credential encoded twice, or a token that holds a credential, is therefore
-  covered as well, and a token quoted encoded twice in the spelling of the crate's own encoders is
-  replaced in place, where the whole message was withheld. Not covered: two credentials that overlap
-  in an answer without one being part of the other, a credential that matches inside the escapes of
-  an encoding of another (a credential `2f` inside `%2f`), and Route 53, whose answers are searched
-  before they are parsed.
+  were registered as credentials of their own and a token obtained at run time had none. The same
+  holds for the password of a SOCKS5 proxy, whose percent-encoded form in the proxy URL was
+  registered by itself. An answer that quotes the longer credential encoded twice, or a token that
+  holds a credential, is therefore covered as well, and a token quoted encoded twice in the spelling
+  of the crate's own encoders is replaced in place, where the whole message was withheld. Not
+  covered: two credentials that overlap in an answer without one being part of the other, a
+  credential that matches inside the escapes of an encoding of another (a credential `2f` inside
+  `%2f`), and Route 53, whose answers are searched before they are parsed.
 - Error details: a credential with a space in it appeared in the `Detail` of an error, one character
   escaped, when a provider's answer quoted it with a line break or another control or formatting
   character in the place of the space and with another character escaped: with the credential

@@ -654,6 +654,47 @@ async fn the_proxy_password_never_reaches_errors_or_tracing() {
     );
 }
 
+/// A SOCKS5 password that stands inside another credential of the client: an echo of that
+/// credential encoded three times is withheld, as it is for any secret inside another. The
+/// percent-encoded password the proxy URL carries is one of the password's spellings and is not
+/// registered as a secret of its own; registered, it would be encoded once more than the other
+/// secrets and the check for a secret inside another would miss it.
+#[cfg(feature = "socks")]
+#[test]
+fn a_socks5_password_inside_another_credential_is_withheld() {
+    use super::testing::echo::WITHHELD;
+    let password = "pa/ss1";
+    let outer = "TOKENAAApa/ss1BBBTOKEN";
+    let ctx = testing::context(ContextOptions {
+        proxy: Some(
+            HttpProxy::new("socks5h://127.0.0.1:1080".to_owned())
+                .with_credentials("u".to_owned(), SecretString::from(password.to_owned())),
+        ),
+        ..testing::options()
+    });
+    let http = testing::http(&ctx, |b| b.secret(outer));
+    let mut echoed = outer.to_owned();
+    // Percent-encoded per RFC 3986 three times: `/` becomes `%25252F`.
+    for _ in 0..3 {
+        echoed = echoed
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+    }
+    assert!(echoed.contains("%25252F"), "{echoed}");
+    assert!(!echoed.contains(password));
+    let text = format!("error: bad value {echoed} end");
+    let detail = http.scrubber().detail(&text);
+    assert!(detail.as_str().starts_with(WITHHELD), "{text}: {detail}");
+    assert!(!detail.as_str().contains("TOKEN"), "{detail}");
+}
+
 // --- SOCKS5 ---
 
 /// The options of [`with_proxy`] with `exclusions`.
