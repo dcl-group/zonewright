@@ -36,10 +36,10 @@ exactly when they are the same record.
   between groups.
 - Base64 data (the SVCB `ech` parameter) is written in the standard alphabet with padding, without
   spaces. Parsing does not accept whitespace inside the value.
-- The comparison rule: two `RecordData` are equal iff their text is byte-for-byte equal. Two rrsets
-  have the same records iff their sorted, deduplicated member lists are equal. There is no
-  type-aware comparison beyond canonicalization, so the rule is the same in the crate, in an
-  application's database and in a test.
+- The comparison rule: two `RecordData` are equal iff their text is byte-for-byte equal and both are
+  canonical or both are not (section 2.2). Two rrsets have the same records iff their sorted,
+  deduplicated member lists are equal. There is no type-aware comparison beyond canonicalization, so
+  the rule is the same in the crate, in an application's database and in a test.
 
 ### 4.2 Domain names inside RDATA
 
@@ -252,7 +252,8 @@ provider's reading of it is not established (a name without the trailing dot ins
 with a backslash); such a value stays non-canonical through a storage round trip.
 
 - `is_canonical()` is false; `to_wire` and the typed `from_data` fail with `NotCanonical`.
-- It still compares by text, so an application sees it as a distinct value and a listing never fails
+- It still compares by text and the canonical flag (section 2.2), so an application sees it as a
+  distinct value, never equal to a canonical value of the same text, and a listing never fails
   because of one odd record.
 - A write accepts a non-canonical member only when the rrset currently at the provider, as read at
   the start of the write, contains a record with exactly that text; the record is then left as it
