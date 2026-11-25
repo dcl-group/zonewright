@@ -329,6 +329,46 @@ impl Finish for Signer {
     }
 }
 
+/// The latest listing that the `404` answers of one read called for, shared among the reads of
+/// its records, so that reads answered `404` at the same time make one new listing between them
+/// instead of one each.
+///
+/// A read answered `404` needs a listing started after the read was sent: identifiers are not
+/// reused, so a record that such a listing does not hold is gone for good, and one it holds is
+/// read again, which a listing that the server happened to answer before the read can cost at
+/// most an attempt. The lock is held while a listing is made, so the reads that wait for it use
+/// it when it started after they were sent.
+#[derive(Default)]
+struct Relisting {
+    /// When the latest listing started, and the identifiers it held.
+    latest: tokio::sync::Mutex<Option<(Instant, Vec<u64>)>>,
+}
+
+impl Relisting {
+    /// Whether a listing started at or after `sent` holds `id`; makes a new listing when the
+    /// latest did not start by then.
+    async fn holds(
+        &self,
+        api: &Api,
+        zone: &DomainName,
+        filter: Filter<'_>,
+        id: u64,
+        sent: Instant,
+    ) -> Result<bool, Error> {
+        let mut latest = self.latest.lock().await;
+        if let Some((started, ids)) = latest.as_ref()
+            && *started >= sent
+        {
+            return Ok(ids.contains(&id));
+        }
+        let started = Instant::now();
+        let ids = api.record_ids(zone, filter).await?;
+        let held = ids.contains(&id);
+        *latest = Some((started, ids));
+        Ok(held)
+    }
+}
+
 /// What this client did in one zone, for the refresh rule of the client (see the client's
 /// documentation, "Staged changes and the refresh").
 #[derive(Clone, Copy, Debug, Default)]
@@ -566,7 +606,8 @@ impl Api {
     /// each is the request it was when they were made one after another, with its own timeout,
     /// repeats and handling of a `404` ([`Api::record`]). A record that disappears between the
     /// listing and its read is left out. The first read that fails ends the whole read with its
-    /// error, and the reads still under way are dropped.
+    /// error, and the reads still under way are dropped. The new listings that `404` answers
+    /// call for are shared among the reads ([`Relisting`]).
     ///
     /// The reads run inside this future, not in tasks of their own: they end when the caller's
     /// future is dropped, they stay inside whatever lock the caller holds, and what they report
@@ -577,7 +618,11 @@ impl Api {
         filter: Filter<'_>,
     ) -> Result<Vec<Record>, Error> {
         let ids = self.record_ids(zone, filter).await?;
-        let records = at_once(ids, READS_AT_ONCE, |id| self.record(zone, id, filter)).await?;
+        let relisting = Relisting::default();
+        let records = at_once(ids, READS_AT_ONCE, |id| {
+            self.record(zone, id, filter, &relisting)
+        })
+        .await?;
         Ok(records.into_iter().flatten().collect())
     }
 
@@ -585,12 +630,14 @@ impl Api {
     /// answers `404` and a new listing with `filter` no longer holds the identifier (the record
     /// was deleted after the listing). While the listing still holds it, the read is repeated
     /// ([`READ_ATTEMPTS`], pauses of `read_pause` doubling); after the last attempt the result is
-    /// `Error::Transient`.
+    /// `Error::Transient`. The new listing is one that `relisting` started after the read was
+    /// sent, shared with the other reads of the same call.
     async fn record(
         &self,
         zone: &DomainName,
         id: u64,
         filter: Filter<'_>,
+        relisting: &Relisting,
     ) -> Result<Option<Record>, Error> {
         let url = self
             .zone_url(zone)
@@ -599,6 +646,7 @@ impl Api {
             .build()?;
         let mut pause = self.read_pause;
         for attempt in 1..=READ_ATTEMPTS {
+            let sent = Instant::now();
             let response = self.send_in(zone, Request::get(url.clone())).await?;
             if response.is_success() {
                 let wire: WireRecord =
@@ -608,7 +656,7 @@ impl Api {
             if response.status() != 404 {
                 return Err(self.refusal(&response));
             }
-            if !self.record_ids(zone, filter).await?.contains(&id) {
+            if !relisting.holds(self, zone, filter, id, sent).await? {
                 return Ok(None);
             }
             if attempt < READ_ATTEMPTS {

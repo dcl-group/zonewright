@@ -425,9 +425,10 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   of a zone with a few hundred records, and every read at the apex, now take about a quarter of the
   round trips in a row, and hold the name lock that much shorter. Each request keeps its timeout and
   repeats, the first one that fails ends the read as before, and the limit of 1000 records per read
-  is unchanged. An application that counted on at most one request to the API at a time per
-  operation now sees up to four; the sources the client is built from state no rate limit of the
-  API.
+  is unchanged. A record answered `404` is read again only while a new listing still holds it, as
+  before; the records answered `404` at the same time share that listing, where each made its own.
+  An application that counted on at most one request to the API at a time per operation now sees up
+  to four; the sources the client is built from state no rate limit of the API.
 - VK Cloud, Yandex Cloud, Cloud.ru: `check` lists the zones once for all the zones it is given,
   where it listed them once for each zone; at Yandex Cloud a zone of `zone_ids` is still looked up
   by its ID, and the folder is listed only when a zone without one is given. A `check` of 50 zones

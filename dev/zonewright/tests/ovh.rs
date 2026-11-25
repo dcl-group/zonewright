@@ -1601,6 +1601,37 @@ async fn ovh_a_failed_record_read_fails_the_read() {
     assert_eq!(control.records().len(), ids.len());
 }
 
+/// Records of one read that answer `404` at the same time share the new listing that tells
+/// whether they are still there: four records answered `404` once cost one listing between
+/// them, not one each.
+#[tokio::test]
+async fn ovh_records_answered_404_together_share_one_new_listing() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    for value in ["AAA", "BBB", "CCC", "DDD"] {
+        control.insert_record(
+            "example.org",
+            NAME,
+            "TXT",
+            &format!("\"{value}\""),
+            Some(60),
+        );
+    }
+    mock.faults().push(
+        Fault::on("GET", RECORD)
+            .respond(404, r#"{"message":"not yet"}"#)
+            .times(4),
+    );
+    let read = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.records().len(), 4);
+    assert_eq!(mock.log().count(Some("GET"), RECORD), 8);
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 2);
+}
+
 /// A listed record that stays unreadable ends the read with `Transient` after the bounded
 /// attempts, and nothing is written.
 #[tokio::test]

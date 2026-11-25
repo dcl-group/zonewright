@@ -110,6 +110,10 @@ use super::records::Unstated;
 /// zone, that bound does not cover the zone's other names. The type and name of every record are
 /// compared exactly on the client's side. Reads report the staged state (see above).
 ///
+/// A record answered `404` (the provider makes a new record readable after a delay) is read
+/// again, up to four times, while a new listing still holds it; that listing is one request
+/// more, shared by the records of the read answered `404` at the same time.
+///
 /// The requests for the records of one read are made four at a time, each with its own
 /// timeout and repeats, inside the operation that reads (under its name lock, and canceled
 /// with it): a read of N records takes about N / 4 round trips in a row instead of N. The

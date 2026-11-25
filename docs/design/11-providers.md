@@ -667,10 +667,12 @@ Behavior that the design fixes because the generic sections cannot:
   one after another, N + 1 round trips under the name lock). They run inside the operation's own
   future, not in tasks: they are canceled with it, stay under its name lock, and report to the call
   (section 5.3). Each keeps its timeout, its repeats and its handling of a 404; the first that fails
-  ends the read. The sources the client is built from state no rate limit of the API, so the number
-  is the client's own. TXT reads and writes cover `fieldType` TXT only: records of the types SPF,
-  DKIM and DMARC at a name are not part of its TXT rrset, and whether the name servers serve them as
-  TXT is not established. A listed record whose read answers 404 is read again (pauses of
+  ends the read. The new listing a 404 calls for is shared: one started after the read was sent
+  serves every record of the read answered 404 by then, so records answered 404 together cost one
+  listing, not one each. The sources the client is built from state no rate limit of the API, so the
+  number is the client's own. TXT reads and writes cover `fieldType` TXT only: records of the types
+  SPF, DKIM and DMARC at a name are not part of its TXT rrset, and whether the name servers serve
+  them as TXT is not established. A listed record whose read answers 404 is read again (pauses of
   `read_retry_ms` doubling; Terraform retries such reads for a minute) while the listing still holds
   it, then `Transient`; one the listing no longer holds is left out. A 404 is `ZoneNotFound` only
   when `GET /domain/zone` no longer lists the zone; a 404 to an update is `Conflict` when a new read
