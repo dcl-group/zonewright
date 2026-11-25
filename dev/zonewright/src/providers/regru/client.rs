@@ -142,7 +142,7 @@ impl Provider for Regru {
     ) -> Result<CheckReport, Error> {
         let zones: Vec<DomainName> = zones.into_iter().cloned().collect();
         Call::check(zones.len())
-            .observe(self, async {
+            .observe(self, || async {
                 let zones = zones.as_slice();
                 self.api.nop().await?;
                 let mut checks = Vec::with_capacity(zones.len());
@@ -157,7 +157,7 @@ impl Provider for Regru {
     /// Every record of the zone, in one answer, grouped into rrsets.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, self.list_zone(zone))
+            .observe(self, || self.list_zone(zone))
             .await
     }
 
@@ -168,7 +168,7 @@ impl Provider for Regru {
         rtype: RecordType,
     ) -> Result<Option<RrSet>, Error> {
         Call::get_rrset(zone, name, rtype)
-            .observe(self, rrsets::get_per_record(self, zone, name, rtype))
+            .observe(self, || rrsets::get_per_record(self, zone, name, rtype))
             .await
     }
 
@@ -179,7 +179,7 @@ impl Provider for Regru {
         expect: Expect<'_>,
     ) -> Result<SetOutcome, Error> {
         Call::set_rrset(zone, rrset)
-            .observe(self, rrsets::set_per_record(self, zone, rrset, expect))
+            .observe(self, || rrsets::set_per_record(self, zone, rrset, expect))
             .await
     }
 
@@ -191,10 +191,9 @@ impl Provider for Regru {
         expect: Expect<'_>,
     ) -> Result<DeleteOutcome, Error> {
         Call::delete_rrset(zone, name, rtype)
-            .observe(
-                self,
-                rrsets::delete_per_record(self, zone, name, rtype, expect),
-            )
+            .observe(self, || {
+                rrsets::delete_per_record(self, zone, name, rtype, expect)
+            })
             .await
     }
 
@@ -206,7 +205,9 @@ impl Provider for Regru {
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
         Call::add_txt_value(zone, name)
-            .observe(self, values::add_per_record(self, zone, name, value, ttl))
+            .observe(self, || {
+                values::add_per_record(self, zone, name, value, ttl)
+            })
             .await
     }
 
@@ -217,7 +218,7 @@ impl Provider for Regru {
         value: &Txt,
     ) -> Result<RemoveOutcome, Error> {
         Call::remove_txt_value(zone, name)
-            .observe(self, values::remove_per_record(self, zone, name, value))
+            .observe(self, || values::remove_per_record(self, zone, name, value))
             .await
     }
 

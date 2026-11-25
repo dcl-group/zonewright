@@ -470,14 +470,17 @@ impl<'a> RecordOp<'a> {
     /// Sends one edit. The zone is marked for a rollback before the edit is sent (design
     /// section 3.2), so that an operation that fails or is dropped after it is never published
     /// half-applied.
-    async fn stage(
-        &self,
-        zone: &DomainName,
-        edit: impl Future<Output = Result<(), EditError>>,
-    ) -> Result<(), Error> {
+    ///
+    /// `edit` builds the request's future, after the mark is set; the future is held once,
+    /// where it is awaited, rather than also as an argument of this future. `edit` only builds
+    /// the future and sends nothing itself.
+    async fn stage<F>(&self, zone: &DomainName, edit: impl FnOnce() -> F) -> Result<(), Error>
+    where
+        F: Future<Output = Result<(), EditError>>,
+    {
         self.client.mark_for(zone, Pending::Rollback);
         self.update_progress(|p| p.attempted += 1);
-        match edit.await {
+        match edit().await {
             Ok(()) => {
                 self.update_progress(|p| p.staged += 1);
                 Ok(())
@@ -622,12 +625,11 @@ impl PerRecord for RecordOp<'_> {
         let ttl = api_ttl(ttl.resolve(self.client.ttl));
         let service = self.service()?;
         let type_name = rtype.to_string();
-        self.stage(
-            zone,
+        self.stage(zone, || {
             self.client
                 .api
-                .add_record(&service, zone, owner, ttl, &type_name, encoded.content()),
-        )
+                .add_record(&service, zone, owner, ttl, &type_name, encoded.content())
+        })
         .await
     }
 
@@ -686,12 +688,11 @@ impl PerRecord for RecordOp<'_> {
         record: &Stored<String>,
     ) -> Result<(), Error> {
         let service = self.service()?;
-        self.stage(
-            zone,
+        self.stage(zone, || {
             self.client
                 .api
-                .delete_record(&service, zone, &record.handle),
-        )
+                .delete_record(&service, zone, &record.handle)
+        })
         .await
     }
 
@@ -792,9 +793,17 @@ impl Nicru {
 
 #[cfg(test)]
 mod tests {
+    use super::{EditError, RecordOp};
     use super::{Encoded, encode, read_record, txt_strings};
+    use crate::context::{Context, ContextOptions};
+    use crate::error::Error;
+    use crate::name::DomainName;
     use crate::providers::nicru::api::{Rr, shape};
+    use crate::providers::nicru::client::Nicru;
+    use crate::providers::nicru::config::{NicruConfig, NicruCredentials};
     use crate::record::{RecordData, RecordType, Txt};
+    use crate::redact::Detail;
+    use secrecy::SecretString;
 
     fn rr(rtype: &str, fields: &[Option<&str>], txt: Option<&str>) -> Rr {
         Rr {
@@ -809,6 +818,52 @@ mod tests {
 
     fn data(rtype: RecordType, text: &str) -> RecordData {
         RecordData::parse(rtype, text).unwrap()
+    }
+
+    /// `stage` holds the edit's future once, where it awaits it: it builds the future from the
+    /// closure instead of taking it by value. The edit here holds 4 KiB across an await point.
+    /// Measured on aarch64-apple-darwin with rustc 1.100.0 and 1.99.1, debug and release: the
+    /// layer adds 32 bytes; taken by value, it added a copy of the edit.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn staging_holds_the_edit_once() {
+        /// Most bytes the layer may add: room over what was measured, below one copy.
+        const LAYER: usize = 512;
+        let credentials = NicruCredentials::new(
+            SecretString::from("test-only-password".to_owned()),
+            SecretString::from("test-only-id".to_owned()),
+            SecretString::from("test-only-secret".to_owned()),
+        );
+        let ctx = Context::new(ContextOptions::default()).unwrap();
+        let client = Nicru::new(
+            NicruConfig::new("test-only-user".to_owned()),
+            credentials,
+            &ctx,
+        )
+        .unwrap();
+        let op = RecordOp::writing(&client);
+        let zone = DomainName::parse("example.org").unwrap();
+        let edit = || async {
+            let buffer = std::hint::black_box([0u8; 4096]);
+            tokio::task::yield_now().await;
+            if buffer.is_empty() {
+                return Err(EditError {
+                    error: Error::Transient {
+                        detail: Detail::constant("no edit in the test"),
+                        maybe_applied: false,
+                    },
+                    refused: false,
+                });
+            }
+            Ok(())
+        };
+        let alone = size_of_val(&edit());
+        let staged = size_of_val(&op.stage(&zone, edit));
+        assert!(alone >= 4096, "{alone}");
+        assert!(
+            staged <= alone + LAYER,
+            "{staged} bytes for an edit of {alone}"
+        );
     }
 
     #[test]

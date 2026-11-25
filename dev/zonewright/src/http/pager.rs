@@ -84,7 +84,10 @@ where
     let mut earlier: Vec<C> = Vec::new();
     let mut read: u64 = 0;
     for _ in 0..MAX_PAGES {
-        let (page, bytes) = scoped::run(&READ, 0, fetch(cursor.clone())).await;
+        // The scope's future holds the clone, not a reference to `cursor`: the listing then
+        // needs `C: Send` to be `Send`, not `C: Sync`.
+        let at = cursor.clone();
+        let (page, bytes) = scoped::run(&READ, 0, || fetch(at)).await;
         // To the listing this one is a page fetch of, if any.
         count_bytes(bytes);
         let page = page?;
@@ -156,6 +159,33 @@ mod tests {
         .unwrap();
         assert_eq!(items, [10, 11, 20, 21, 30, 31]);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// A listing holds the future of its page fetch once: the scope that counts the bytes a
+    /// fetch reads builds the fetch's future itself instead of taking it by value. The fetch
+    /// here holds 4 KiB across an await point. Measured on aarch64-apple-darwin with rustc
+    /// 1.100.0 and 1.99.1, debug and release: the listing adds 160 bytes; in 0.3.0 it added a copy
+    /// of the fetch.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_listing_holds_its_fetch_once() {
+        /// Most bytes the listing may add to its fetch: room over the 160 measured.
+        const LISTING: usize = 512;
+        let fetch = |page: u32| async move {
+            let buffer = std::hint::black_box([0u8; 4096]);
+            tokio::task::yield_now().await;
+            Ok(Page {
+                items: vec![buffer.len()],
+                next: next_page_of_total(page, 1),
+            })
+        };
+        let alone = size_of_val(&fetch(1));
+        let listing = size_of_val(&collect(1u32, fetch));
+        assert!(alone >= 4096, "{alone}");
+        assert!(
+            listing <= alone + LISTING,
+            "{listing} bytes for a listing whose fetch is {alone} bytes"
+        );
     }
 
     #[tokio::test]

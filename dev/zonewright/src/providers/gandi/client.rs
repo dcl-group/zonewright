@@ -137,21 +137,21 @@ impl Provider for Gandi {
     ) -> Result<CheckReport, Error> {
         let zones: Vec<DomainName> = zones.into_iter().cloned().collect();
         Call::check(zones.len())
-            .observe(self, self.check_zones(&zones))
+            .observe(self, || self.check_zones(&zones))
             .await
     }
 
     /// Every domain of the listing, all pages: the personal organization's, or with the
     /// `sharing_id` setting that organization's.
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
-        Call::list_zones().observe(self, self.zones()).await
+        Call::list_zones().observe(self, || self.zones()).await
     }
 
     /// Every rrset of the zone, all pages. Rrsets of types outside the record-level type list
     /// are listed too; what the model cannot hold is in `skipped`.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, self.list_zone(zone))
+            .observe(self, || self.list_zone(zone))
             .await
     }
 
@@ -162,7 +162,7 @@ impl Provider for Gandi {
         rtype: RecordType,
     ) -> Result<Option<RrSet>, Error> {
         Call::get_rrset(zone, name, rtype)
-            .observe(self, rrsets::get_whole_set(self, zone, name, rtype))
+            .observe(self, || rrsets::get_whole_set(self, zone, name, rtype))
             .await
     }
 
@@ -173,7 +173,7 @@ impl Provider for Gandi {
         expect: Expect<'_>,
     ) -> Result<SetOutcome, Error> {
         Call::set_rrset(zone, rrset)
-            .observe(self, rrsets::set_whole_set(self, zone, rrset, expect))
+            .observe(self, || rrsets::set_whole_set(self, zone, rrset, expect))
             .await
     }
 
@@ -185,10 +185,9 @@ impl Provider for Gandi {
         expect: Expect<'_>,
     ) -> Result<DeleteOutcome, Error> {
         Call::delete_rrset(zone, name, rtype)
-            .observe(
-                self,
-                rrsets::delete_whole_set(self, zone, name, rtype, expect),
-            )
+            .observe(self, || {
+                rrsets::delete_whole_set(self, zone, name, rtype, expect)
+            })
             .await
     }
 
@@ -200,7 +199,9 @@ impl Provider for Gandi {
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
         Call::add_txt_value(zone, name)
-            .observe(self, values::add_value_calls(self, zone, name, value, ttl))
+            .observe(self, || {
+                values::add_value_calls(self, zone, name, value, ttl)
+            })
             .await
     }
 
@@ -211,7 +212,7 @@ impl Provider for Gandi {
         value: &Txt,
     ) -> Result<RemoveOutcome, Error> {
         Call::remove_txt_value(zone, name)
-            .observe(self, values::remove_value_calls(self, zone, name, value))
+            .observe(self, || values::remove_value_calls(self, zone, name, value))
             .await
     }
 }

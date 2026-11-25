@@ -157,7 +157,7 @@ impl Provider for Beget {
     ) -> Result<CheckReport, Error> {
         let zones: Vec<DomainName> = zones.into_iter().cloned().collect();
         Call::check(zones.len())
-            .observe(self, async {
+            .observe(self, || async {
                 let zones = zones.as_slice();
                 let domains: BTreeSet<DomainName> = self.api.domains().await?.into_iter().collect();
                 let mut checks = Vec::with_capacity(zones.len());
@@ -172,7 +172,7 @@ impl Provider for Beget {
     /// The domains of the account.
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
-            .observe(self, async {
+            .observe(self, || async {
                 let names: BTreeSet<DomainName> = self.api.domains().await?.into_iter().collect();
                 Ok(names.into_iter().map(ZoneInfo::new).collect())
             })
@@ -187,7 +187,7 @@ impl Provider for Beget {
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
         Call::add_txt_value(zone, name)
-            .observe(self, values::add_whole_set(self, zone, name, value, ttl))
+            .observe(self, || values::add_whole_set(self, zone, name, value, ttl))
             .await
     }
 
@@ -198,7 +198,7 @@ impl Provider for Beget {
         value: &Txt,
     ) -> Result<RemoveOutcome, Error> {
         Call::remove_txt_value(zone, name)
-            .observe(self, values::remove_whole_set(self, zone, name, value))
+            .observe(self, || values::remove_whole_set(self, zone, name, value))
             .await
     }
 

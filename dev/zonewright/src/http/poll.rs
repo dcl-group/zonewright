@@ -31,11 +31,18 @@ pub(super) fn unavailable_for(wait: Duration) {
 /// token), so that a wait a 503 answer stated to it is not reported to the look: that wait is
 /// another endpoint's, and the poller reads a reported wait as the status request's.
 ///
-/// `work` is boxed: it runs inside every request that carries a token, and held inline in the
-/// scope's future it made the future of a call large enough to overflow the stack of a test
-/// thread in a debug build.
-pub(super) async fn beside_the_look<F: Future>(work: F) -> F::Output {
-    scoped::run(&UNAVAILABLE, None, Box::pin(work)).await.0
+/// The work is boxed: it is a request of its own, it runs inside every request that carries a
+/// token, and held inline in the scope's future it made the future of a call large enough to
+/// overflow the stack of a test thread in a debug build. It is built here, from `make`, rather
+/// than passed in, because an argument of an `async fn` stays in its future: a future passed in
+/// by value would be held inline next to its box. `make` only builds the future and does no work
+/// itself: it runs before the scope is entered.
+pub(super) async fn beside_the_look<M, F>(make: M) -> F::Output
+where
+    M: FnOnce() -> F,
+    F: Future,
+{
+    scoped::run(&UNAVAILABLE, None, || Box::pin(make())).await.0
 }
 
 /// Floor of every polling interval: a configured value below it would turn the wait into a hot
@@ -122,7 +129,7 @@ impl Poller {
                 tokio::time::sleep(wait).await;
             }
             wait = self.interval;
-            let (step, unavailable) = scoped::run(&UNAVAILABLE, None, look()).await;
+            let (step, unavailable) = scoped::run(&UNAVAILABLE, None, &mut look).await;
             match step {
                 Ok(PollStep::Done(value)) => return Ok(value),
                 Ok(PollStep::Failed(e)) => return Err(e),
@@ -187,6 +194,27 @@ mod tests {
 
     use super::*;
     use crate::error::ErrorKind;
+
+    /// The exchange for a token runs boxed, and `beside_the_look` builds it from the closure:
+    /// its future is the same few words whatever the size of the exchange. The work here holds
+    /// 4 KiB across an await point. Measured on aarch64-apple-darwin with rustc 1.100.0 and
+    /// 1.99.1, debug and release: 96 bytes; taken by value, the work stayed in the future next
+    /// to its box.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn the_token_exchange_is_held_behind_its_box() {
+        /// Most bytes of the layer's future: room over what was measured, far below the work.
+        const BESIDE: usize = 512;
+        let work = || async {
+            let buffer = std::hint::black_box([0u8; 4096]);
+            tokio::task::yield_now().await;
+            buffer.len()
+        };
+        let alone = size_of_val(&work());
+        let beside = size_of_val(&beside_the_look(work));
+        assert!(alone >= 4096, "{alone}");
+        assert!(beside <= BESIDE, "{beside} bytes for a work of {alone}");
+    }
 
     #[test]
     fn intervals_have_a_floor() {

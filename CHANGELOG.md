@@ -6,7 +6,26 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
-Nothing yet.
+### Changed
+
+- A method of `AnyProvider` builds the selected client's future on the heap: one allocation per
+  operation. Calling a client directly allocates nothing extra.
+- An application that boxed the calls (`Box::pin`) or ran them on a larger stack to work around
+  0.3.0 can remove that.
+
+### Fixed
+
+- The futures of the provider operations are small again. In 0.3.0 each layer that runs an operation
+  (the operation event, the record of applied writes, the listing's byte count, the token exchange
+  of a request, OVHcloud's refresh and nic.ru's staging) held its own copy of the work. An
+  `AnyProvider` future was 28 to 52 KB, and in a debug build an add and remove of a TXT value needed
+  about 1.9 MiB of stack, which overflowed the 2 MiB threads of tokio and of the test harness in
+  applications. The layers now build the work in place and hold it once. `AnyProvider` futures are
+  32 to 64 bytes, client futures at most 4.5 KB (smaller than in 0.2.4), and the same calls pass on
+  a 512 KiB thread in a debug build.
+- Proving an application's future `Send` when it awaits `AnyProvider` calls inside a few of its own
+  `async fn` layers no longer exceeds the default `recursion_limit`. Nightly compilers reported that
+  as the future-incompatibility warning `recursion_depth_exceeding_limit`.
 
 ## 0.3.0 - 2026-11-25
 

@@ -275,7 +275,7 @@ impl Provider for AcmeDns {
     ) -> Result<CheckReport, Error> {
         let zones: Vec<DomainName> = zones.into_iter().cloned().collect();
         Call::check(zones.len())
-            .observe(self, async { Ok(self.check_zones(&zones)) })
+            .observe(self, || async { Ok(self.check_zones(&zones)) })
             .await
     }
 
@@ -294,7 +294,7 @@ impl Provider for AcmeDns {
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
         Call::add_txt_value(zone, name)
-            .observe(self, self.add(zone, name, value, ttl))
+            .observe(self, || self.add(zone, name, value, ttl))
             .await
     }
 

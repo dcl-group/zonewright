@@ -149,7 +149,7 @@ impl Provider for Rfc2136 {
     ) -> Result<CheckReport, Error> {
         let zones: Vec<DomainName> = zones.into_iter().cloned().collect();
         Call::check(zones.len())
-            .observe(self, async {
+            .observe(self, || async {
                 let zones = zones.as_slice();
                 if zones.is_empty() {
                     let query = Builder::query(&DomainName::root(), TYPE_SOA).finish()?;
@@ -175,7 +175,7 @@ impl Provider for Rfc2136 {
         rtype: RecordType,
     ) -> Result<Option<RrSet>, Error> {
         Call::get_rrset(zone, name, rtype)
-            .observe(self, rrsets::get_whole_set(self, zone, name, rtype))
+            .observe(self, || rrsets::get_whole_set(self, zone, name, rtype))
             .await
     }
 
@@ -186,7 +186,7 @@ impl Provider for Rfc2136 {
         expect: Expect<'_>,
     ) -> Result<SetOutcome, Error> {
         Call::set_rrset(zone, rrset)
-            .observe(self, async {
+            .observe(self, || async {
                 if self.set_target_valid(zone, rrset) {
                     self.check_size(zone, rrset, expect)?;
                 }
@@ -203,10 +203,9 @@ impl Provider for Rfc2136 {
         expect: Expect<'_>,
     ) -> Result<DeleteOutcome, Error> {
         Call::delete_rrset(zone, name, rtype)
-            .observe(
-                self,
-                rrsets::delete_whole_set(self, zone, name, rtype, expect),
-            )
+            .observe(self, || {
+                rrsets::delete_whole_set(self, zone, name, rtype, expect)
+            })
             .await
     }
 
@@ -218,7 +217,9 @@ impl Provider for Rfc2136 {
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
         Call::add_txt_value(zone, name)
-            .observe(self, values::add_per_record(self, zone, name, value, ttl))
+            .observe(self, || {
+                values::add_per_record(self, zone, name, value, ttl)
+            })
             .await
     }
 
@@ -229,7 +230,7 @@ impl Provider for Rfc2136 {
         value: &Txt,
     ) -> Result<RemoveOutcome, Error> {
         Call::remove_txt_value(zone, name)
-            .observe(self, values::remove_per_record(self, zone, name, value))
+            .observe(self, || values::remove_per_record(self, zone, name, value))
             .await
     }
 
@@ -245,7 +246,7 @@ impl Provider for Rfc2136 {
     /// believed.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, self.list_zone(zone))
+            .observe(self, || self.list_zone(zone))
             .await
     }
 }

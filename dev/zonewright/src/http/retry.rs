@@ -385,9 +385,11 @@ impl Http {
                     let current = match lease.take() {
                         Some(current) => current,
                         // The wait a token endpoint states is not the status request's.
-                        None => super::poll::beside_the_look(token.source.get(|| (token.fetch)()))
-                            .await
-                            .map_err(with_applied)?,
+                        None => {
+                            super::poll::beside_the_look(|| token.source.get(|| (token.fetch)()))
+                                .await
+                                .map_err(with_applied)?
+                        }
                     };
                     // A comparison when the token is already the slot's current one.
                     self.scrubber

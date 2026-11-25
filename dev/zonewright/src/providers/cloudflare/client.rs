@@ -201,7 +201,7 @@ impl Provider for Cloudflare {
     ) -> Result<CheckReport, Error> {
         let zones: Vec<DomainName> = zones.into_iter().cloned().collect();
         Call::check(zones.len())
-            .observe(self, async {
+            .observe(self, || async {
                 let zones = zones.as_slice();
                 self.api.probe().await?;
                 let mut checks = Vec::with_capacity(zones.len());
@@ -222,7 +222,7 @@ impl Provider for Cloudflare {
     /// section 3.8).
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
-            .observe(self, async {
+            .observe(self, || async {
                 // `None`: several active zones carry the name under different identifiers.
                 let mut ids: BTreeMap<DomainName, Option<String>> = BTreeMap::new();
                 let mut unusable = BTreeSet::new();
@@ -263,7 +263,7 @@ impl Provider for Cloudflare {
     /// type list are listed too.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, self.list_zone(zone))
+            .observe(self, || self.list_zone(zone))
             .await
     }
 
@@ -274,7 +274,7 @@ impl Provider for Cloudflare {
         rtype: RecordType,
     ) -> Result<Option<RrSet>, Error> {
         Call::get_rrset(zone, name, rtype)
-            .observe(self, rrsets::get_per_record(self, zone, name, rtype))
+            .observe(self, || rrsets::get_per_record(self, zone, name, rtype))
             .await
     }
 
@@ -285,7 +285,7 @@ impl Provider for Cloudflare {
         expect: Expect<'_>,
     ) -> Result<SetOutcome, Error> {
         Call::set_rrset(zone, rrset)
-            .observe(self, rrsets::set_per_record(self, zone, rrset, expect))
+            .observe(self, || rrsets::set_per_record(self, zone, rrset, expect))
             .await
     }
 
@@ -297,10 +297,9 @@ impl Provider for Cloudflare {
         expect: Expect<'_>,
     ) -> Result<DeleteOutcome, Error> {
         Call::delete_rrset(zone, name, rtype)
-            .observe(
-                self,
-                rrsets::delete_per_record(self, zone, name, rtype, expect),
-            )
+            .observe(self, || {
+                rrsets::delete_per_record(self, zone, name, rtype, expect)
+            })
             .await
     }
 
@@ -311,11 +310,9 @@ impl Provider for Cloudflare {
         value: &Txt,
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
+        let op = Op::new(self);
         Call::add_txt_value(zone, name)
-            .observe(
-                self,
-                values::add_per_record(&Op::new(self), zone, name, value, ttl),
-            )
+            .observe(self, || values::add_per_record(&op, zone, name, value, ttl))
             .await
     }
 
@@ -325,11 +322,9 @@ impl Provider for Cloudflare {
         name: &DomainName,
         value: &Txt,
     ) -> Result<RemoveOutcome, Error> {
+        let op = Op::new(self);
         Call::remove_txt_value(zone, name)
-            .observe(
-                self,
-                values::remove_per_record(&Op::new(self), zone, name, value),
-            )
+            .observe(self, || values::remove_per_record(&op, zone, name, value))
             .await
     }
 }

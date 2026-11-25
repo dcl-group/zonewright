@@ -289,6 +289,24 @@ commit, and a zone left with staged changes by an operation that was dropped in 
 refused by later operations until the staged changes are committed or rolled back in the provider's
 panel.
 
+### Futures and stack
+
+An operation called through `AnyProvider` allocates once: the method builds the selected client's
+future on the heap when it is first polled and awaits it there. The future of an `AnyProvider`
+method is a few dozen bytes on a 64-bit target, whatever the provider and however many providers are
+compiled in. A client called directly allocates nothing for this; its futures hold their work once
+and are a few KiB. No special stack is needed: an add and a remove of a TXT value pass on a 512 KiB
+thread in a debug build, a quarter of the 2 MiB default of tokio's workers and of the test harness.
+The futures are `Send`, and proving that inside an application's own futures stays within the
+compiler's default `recursion_limit` for calls through `AnyProvider`, because the type of an
+`AnyProvider` future ends at the box. A client called directly has a deep future type: nested in
+several of an application's own async layers where the whole future has to be `Send`, such a call
+can reach the recursion limit (a warning of nightly compilers today); call through `AnyProvider`
+there, or box the call at the application's own task boundary. Tests hold these numbers: future
+sizes (at most 256 bytes through `AnyProvider`, at most 8 KiB for a client), the 512 KiB stack, and
+a `Send` check that, built with a nightly compiler, also proves that the nesting fits the default
+recursion limit.
+
 ## What the crate does not do
 
 These are left to the application on purpose, and are not planned:

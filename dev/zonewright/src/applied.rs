@@ -34,12 +34,21 @@ pub(crate) fn note() {
     scoped::update(&REPORTED, |_| true);
 }
 
-/// Runs `work`, the work of one call, and returns its output together with whether [`note`] was
-/// called while it ran.
+/// Runs the future `make` builds, the work of one call, and returns its output together with
+/// whether [`note`] was called while it ran.
 ///
-/// The future is `Send` whenever `work` is: between polls it holds `work` and one flag.
-pub(crate) async fn track<F: Future>(work: F) -> (F::Output, bool) {
-    scoped::run(&REPORTED, false, work).await
+/// The work is built inside the scope's future (`scoped::run`), so that it is held once: taken
+/// by value, it would be held here and again where it is pinned. `make` only builds the future
+/// and reports nothing itself: it runs before the record is entered.
+///
+/// The future is `Send` whenever `make` and the work are: between polls it holds them and one
+/// flag.
+pub(crate) async fn track<M, F>(make: M) -> (F::Output, bool)
+where
+    M: FnOnce() -> F,
+    F: Future,
+{
+    scoped::run(&REPORTED, false, make).await
 }
 
 #[cfg(test)]
@@ -50,10 +59,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_note_reaches_the_call_that_is_running() {
-        let ((), noted) = track(async {}).await;
+        let ((), noted) = track(|| async {}).await;
         assert!(!noted);
         // Before and after an await point, and from a nested future.
-        let (value, noted) = track(async {
+        let (value, noted) = track(|| async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             async { note() }.await;
             7
@@ -62,21 +71,21 @@ mod tests {
         assert_eq!(value, 7);
         assert!(noted);
         // The record is the call's: the next call starts without it.
-        let ((), noted) = track(async {}).await;
+        let ((), noted) = track(|| async {}).await;
         assert!(!noted);
         // Outside a call a note goes nowhere.
         note();
-        let ((), noted) = track(async {}).await;
+        let ((), noted) = track(|| async {}).await;
         assert!(!noted);
     }
 
     #[tokio::test(start_paused = true)]
     async fn calls_polled_in_turn_keep_their_own_records() {
         // Two calls interleaved on one thread: only the one that notes has the record.
-        let quiet = track(async {
+        let quiet = track(|| async {
             tokio::time::sleep(Duration::from_secs(2)).await;
         });
-        let loud = track(async {
+        let loud = track(|| async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             note();
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -88,17 +97,17 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_nested_call_does_not_report_to_the_outer_one() {
-        let (inner, outer) = track(async {
-            let ((), inner) = track(async { note() }).await;
+        let (inner, outer) = track(|| async {
+            let ((), inner) = track(|| async { note() }).await;
             inner
         })
         .await;
         assert!(inner);
         assert!(!outer);
         // And the outer record survives a nested call.
-        let ((), outer) = track(async {
+        let ((), outer) = track(|| async {
             note();
-            let ((), inner) = track(async {}).await;
+            let ((), inner) = track(|| async {}).await;
             assert!(!inner);
         })
         .await;
@@ -110,7 +119,7 @@ mod tests {
         let mut tasks = tokio::task::JoinSet::new();
         for i in 0..64u32 {
             tasks.spawn(async move {
-                let ((), noted) = track(async move {
+                let ((), noted) = track(|| async move {
                     for _ in 0..8 {
                         tokio::task::yield_now().await;
                     }
@@ -133,6 +142,6 @@ mod tests {
     #[test]
     fn the_tracked_future_is_send() {
         fn assert_send<T: Send>(_: &T) {}
-        assert_send(&track(async {}));
+        assert_send(&track(|| async {}));
     }
 }

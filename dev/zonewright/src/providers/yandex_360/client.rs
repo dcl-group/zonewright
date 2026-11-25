@@ -145,7 +145,7 @@ impl Provider for Yandex360 {
     ) -> Result<CheckReport, Error> {
         let zones: Vec<DomainName> = zones.into_iter().cloned().collect();
         Call::check(zones.len())
-            .observe(self, async {
+            .observe(self, || async {
                 let zones = zones.as_slice();
                 let domains = self.api.domains().await?;
                 let mut checks = Vec::with_capacity(zones.len());
@@ -160,7 +160,7 @@ impl Provider for Yandex360 {
     /// The domains of the organization that are delegated to Yandex, all pages.
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
-            .observe(self, async {
+            .observe(self, || async {
                 let names: BTreeSet<DomainName> = self
                     .api
                     .domains()
@@ -178,7 +178,7 @@ impl Provider for Yandex360 {
     /// record-level type list are reported too (NS among them, as skipped sets).
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, self.list_zone(zone))
+            .observe(self, || self.list_zone(zone))
             .await
     }
 
@@ -189,7 +189,7 @@ impl Provider for Yandex360 {
         rtype: RecordType,
     ) -> Result<Option<RrSet>, Error> {
         Call::get_rrset(zone, name, rtype)
-            .observe(self, rrsets::get_per_record(self, zone, name, rtype))
+            .observe(self, || rrsets::get_per_record(self, zone, name, rtype))
             .await
     }
 
@@ -200,7 +200,7 @@ impl Provider for Yandex360 {
         expect: Expect<'_>,
     ) -> Result<SetOutcome, Error> {
         Call::set_rrset(zone, rrset)
-            .observe(self, rrsets::set_per_record(self, zone, rrset, expect))
+            .observe(self, || rrsets::set_per_record(self, zone, rrset, expect))
             .await
     }
 
@@ -212,10 +212,9 @@ impl Provider for Yandex360 {
         expect: Expect<'_>,
     ) -> Result<DeleteOutcome, Error> {
         Call::delete_rrset(zone, name, rtype)
-            .observe(
-                self,
-                rrsets::delete_per_record(self, zone, name, rtype, expect),
-            )
+            .observe(self, || {
+                rrsets::delete_per_record(self, zone, name, rtype, expect)
+            })
             .await
     }
 
@@ -227,7 +226,7 @@ impl Provider for Yandex360 {
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
         Call::add_txt_value(zone, name)
-            .observe(self, async {
+            .observe(self, || async {
                 // The apex is not written (see `txt.rs`). A request that does not fit the provider
                 // is refused before any request (design section 3.1, check 4); the root and
                 // wildcard zones are left to the value layer's own check 2.
@@ -246,7 +245,7 @@ impl Provider for Yandex360 {
         value: &Txt,
     ) -> Result<RemoveOutcome, Error> {
         Call::remove_txt_value(zone, name)
-            .observe(self, values::remove_per_record(self, zone, name, value))
+            .observe(self, || values::remove_per_record(self, zone, name, value))
             .await
     }
 }

@@ -615,8 +615,10 @@ impl Api {
         self.with_marks(zone, |m| m.contacts = m.contacts.saturating_add(1));
         // The request runs as a call of its own, so that what the transport reports of it alone
         // is known here; the report is passed on to the operation's call.
-        let (result, applied) =
-            crate::applied::track(self.http.send(&request.finish_with(self.signer.clone()))).await;
+        let (result, applied) = {
+            let request = request.finish_with(self.signer.clone());
+            crate::applied::track(|| self.http.send(&request)).await
+        };
         if applied {
             crate::applied::note();
         }

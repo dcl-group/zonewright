@@ -691,5 +691,25 @@ Added later:
       write is thus always one the transport reported to the call, and a failed call that holds one
       says `maybe_applied`. Rejected: keeping both rules, which tell the caller and the refresh rule
       different stories about the same request.
+108.  **The future of an operation holds its work once, and `AnyProvider` erases it once.**
+      2026-11-25. Sections 2.6 and 5.6. A layer that runs an operation's work (the operation event,
+      the record of applied writes, the scoped value, the page loop, the poller) takes what builds
+      the work's future, a closure, never the future: an `async fn` keeps its arguments in its state
+      apart from the places they are moved to, so a future taken by value is held twice, and three
+      such layers made the future of a call four times its work in 0.3.0. The innermost layer builds
+      the future into one local pinned with `std::pin::pin!` and polls it through
+      `std::future::poll_fn`, which needs neither `unsafe` code nor a pin-projection crate.
+      `AnyProvider` is the one point where an operation's future is type-erased: the `match` sits in
+      a non-async function and each arm returns `Pin<Box<dyn Future<Output = …> + Send + '_>>`. The
+      poll frame of an `AnyProvider` method then no longer reserves room for every provider's future
+      in a debug build (0.9 MB with 24 providers in 0.3.0), and the public future's type ends at the
+      box, so proving an application's future `Send` does not descend into the clients. The cost is
+      one allocation per operation, which makes network requests anyway. This erases the future, not
+      the provider: the set of providers is still dispatched through the enum, the `Provider` trait
+      keeps its native `async fn` methods, and a client called directly gets no box. Tests hold the
+      sizes, a 512 KiB stack for an add and remove in a debug build, and the `Send` proof under the
+      default recursion limit. Rejected: raising the recursion limit or asking applications to box
+      the calls, which moves the defect to every caller; a hand-written future with a pinned field,
+      which needs `unsafe` or a new dependency.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

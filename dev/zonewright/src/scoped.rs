@@ -37,16 +37,25 @@ pub(crate) fn update<T: Copy>(slot: &'static Slot<T>, change: impl FnOnce(T) -> 
     });
 }
 
-/// Runs `work` with a value of its own in `slot`, starting at `initial`, and returns its output
-/// together with the value as [`update`] left it.
+/// Runs the future `make` builds with a value of its own in `slot`, starting at `initial`, and
+/// returns its output together with the value as [`update`] left it.
 ///
-/// The future is `Send` whenever `work` and the value are: between polls it holds only them.
-pub(crate) async fn run<T, F>(slot: &'static Slot<T>, initial: T, work: F) -> (F::Output, T)
+/// The future is built here, not passed in: an `async fn` keeps each argument in its state for
+/// the whole call, apart from the places the argument is moved to, so a future taken by value
+/// and pinned would be held twice. Built in place and pinned once, it is held once, and the
+/// layer adds only `make` (the references it captures), the value and the poll state. The work
+/// is built before its first poll, outside the scope, as a future passed in would be; `make`
+/// therefore only builds the future and does no work itself.
+///
+/// The future is `Send` whenever `make`, the work and the value are: between polls it holds
+/// only them.
+pub(crate) async fn run<T, M, F>(slot: &'static Slot<T>, initial: T, make: M) -> (F::Output, T)
 where
     T: Copy + 'static,
+    M: FnOnce() -> F,
     F: Future,
 {
-    let mut work = pin!(work);
+    let mut work = pin!(make());
     let mut value = initial;
     let output = poll_fn(|cx| {
         let _scope = Scope::enter(slot, &mut value);
@@ -95,7 +104,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_value_is_the_futures_own() {
         // Updates before and after an await point, and from a nested future.
-        let (output, count) = run(&COUNT, 10, async {
+        let (output, count) = run(&COUNT, 10, || async {
             add(1);
             tokio::time::sleep(Duration::from_secs(1)).await;
             async { add(2) }.await;
@@ -104,22 +113,22 @@ mod tests {
         .await;
         assert_eq!((output, count), ("done", 13));
         // The next future starts at its own initial value.
-        let ((), count) = run(&COUNT, 0, async {}).await;
+        let ((), count) = run(&COUNT, 0, || async {}).await;
         assert_eq!(count, 0);
         // Outside a future an update goes nowhere.
         add(5);
-        let ((), count) = run(&COUNT, 0, async {}).await;
+        let ((), count) = run(&COUNT, 0, || async {}).await;
         assert_eq!(count, 0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn futures_polled_in_turn_keep_their_own_values() {
-        let one = run(&COUNT, 0, async {
+        let one = run(&COUNT, 0, || async {
             add(1);
             tokio::time::sleep(Duration::from_secs(2)).await;
             add(1);
         });
-        let two = run(&COUNT, 100, async {
+        let two = run(&COUNT, 100, || async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             add(7);
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -130,9 +139,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_nested_future_hides_the_outer_value_while_it_runs() {
-        let (inner, outer) = run(&COUNT, 0, async {
+        let (inner, outer) = run(&COUNT, 0, || async {
             add(1);
-            let ((), inner) = run(&COUNT, 0, async {
+            let ((), inner) = run(&COUNT, 0, || async {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 add(10);
             })
@@ -149,7 +158,7 @@ mod tests {
         let mut tasks = tokio::task::JoinSet::new();
         for i in 0..64u32 {
             tasks.spawn(async move {
-                let ((), count) = run(&COUNT, i, async move {
+                let ((), count) = run(&COUNT, i, || async move {
                     for _ in 0..8 {
                         tokio::task::yield_now().await;
                         add(1);
@@ -167,6 +176,6 @@ mod tests {
     #[test]
     fn the_future_is_send() {
         fn assert_send<T: Send>(_: &T) {}
-        assert_send(&run(&COUNT, 0, async {}));
+        assert_send(&run(&COUNT, 0, || async {}));
     }
 }

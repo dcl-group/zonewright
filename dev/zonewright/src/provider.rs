@@ -17,6 +17,13 @@ use crate::redact::Detail;
 /// declared futures are `Send` by contract. There is no `dyn Provider`: the set of providers is
 /// dispatched through [`AnyProvider`](crate::AnyProvider).
 ///
+/// A call through `AnyProvider` ends the type of its future at a box; a client called directly
+/// has a deep future type, which is `Send`, but an application that nests such a call in several
+/// `async fn` of its own and needs the whole future to be `Send` can reach the compiler's
+/// `recursion_limit` (today a warning on nightly compilers): call through `AnyProvider` there, or
+/// box the call at the application's own task boundary (see "Futures" at
+/// [`AnyProvider`](crate::AnyProvider)).
+///
 /// The trait is not sealed: an application can implement it for a test double. Everything an
 /// implementation has to return can be built outside the crate through the `new` constructors of
 /// the report types and the constructor functions of [`Error`]. Such an implementation emits no

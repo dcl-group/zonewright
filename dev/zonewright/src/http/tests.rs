@@ -1771,7 +1771,7 @@ async fn a_wait_stated_by_the_token_endpoint_inside_a_look_is_not_the_looks() {
 /// Sends `request` as a call would: the result, and whether the transport reported to the call
 /// a write that may have been applied (`crate::applied`).
 async fn tracked(http: &Http, request: &Request) -> (Result<super::Response, Error>, bool) {
-    crate::applied::track(http.send(request)).await
+    crate::applied::track(|| http.send(request)).await
 }
 
 #[tokio::test]

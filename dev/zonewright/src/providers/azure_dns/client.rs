@@ -156,20 +156,20 @@ impl Provider for AzureDns {
     ) -> Result<CheckReport, Error> {
         let zones: Vec<DomainName> = zones.into_iter().cloned().collect();
         Call::check(zones.len())
-            .observe(self, self.check_zones(&zones))
+            .observe(self, || self.check_zones(&zones))
             .await
     }
 
     /// Every public zone of the resource group, all pages.
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
-        Call::list_zones().observe(self, self.all_zones()).await
+        Call::list_zones().observe(self, || self.all_zones()).await
     }
 
     /// Every record set of the zone, all pages, the apex SOA and NS included. Alias record sets
     /// are in `skipped`.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, self.list_zone(zone))
+            .observe(self, || self.list_zone(zone))
             .await
     }
 
@@ -180,7 +180,7 @@ impl Provider for AzureDns {
         rtype: RecordType,
     ) -> Result<Option<RrSet>, Error> {
         Call::get_rrset(zone, name, rtype)
-            .observe(self, rrsets::get_whole_set(self, zone, name, rtype))
+            .observe(self, || rrsets::get_whole_set(self, zone, name, rtype))
             .await
     }
 
@@ -191,7 +191,7 @@ impl Provider for AzureDns {
         expect: Expect<'_>,
     ) -> Result<SetOutcome, Error> {
         Call::set_rrset(zone, rrset)
-            .observe(self, rrsets::set_whole_set(self, zone, rrset, expect))
+            .observe(self, || rrsets::set_whole_set(self, zone, rrset, expect))
             .await
     }
 
@@ -203,10 +203,9 @@ impl Provider for AzureDns {
         expect: Expect<'_>,
     ) -> Result<DeleteOutcome, Error> {
         Call::delete_rrset(zone, name, rtype)
-            .observe(
-                self,
-                rrsets::delete_whole_set(self, zone, name, rtype, expect),
-            )
+            .observe(self, || {
+                rrsets::delete_whole_set(self, zone, name, rtype, expect)
+            })
             .await
     }
 
@@ -218,7 +217,7 @@ impl Provider for AzureDns {
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
         Call::add_txt_value(zone, name)
-            .observe(self, values::add_whole_set(self, zone, name, value, ttl))
+            .observe(self, || values::add_whole_set(self, zone, name, value, ttl))
             .await
     }
 
@@ -229,7 +228,7 @@ impl Provider for AzureDns {
         value: &Txt,
     ) -> Result<RemoveOutcome, Error> {
         Call::remove_txt_value(zone, name)
-            .observe(self, values::remove_whole_set(self, zone, name, value))
+            .observe(self, || values::remove_whole_set(self, zone, name, value))
             .await
     }
 }

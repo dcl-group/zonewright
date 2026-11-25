@@ -154,7 +154,7 @@ impl Provider for Dnsimple {
     ) -> Result<CheckReport, Error> {
         let zones: Vec<DomainName> = zones.into_iter().cloned().collect();
         Call::check(zones.len())
-            .observe(self, async {
+            .observe(self, || async {
                 let zones = zones.as_slice();
                 let identity = self.api.whoami().await?;
                 self.api.adopt(identity)?;
@@ -170,7 +170,7 @@ impl Provider for Dnsimple {
     /// Every zone of the account, all pages.
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
-            .observe(self, async {
+            .observe(self, || async {
                 let zones = self.api.zones().await?;
                 // A listed zone carries its name; one without it cannot be told apart and would
                 // drop out of the list unnoticed. A name that does not parse is left out, as in
@@ -195,7 +195,7 @@ impl Provider for Dnsimple {
     /// record-level type list are listed too.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, self.list_zone(zone))
+            .observe(self, || self.list_zone(zone))
             .await
     }
 
@@ -206,7 +206,7 @@ impl Provider for Dnsimple {
         rtype: RecordType,
     ) -> Result<Option<RrSet>, Error> {
         Call::get_rrset(zone, name, rtype)
-            .observe(self, rrsets::get_per_record(self, zone, name, rtype))
+            .observe(self, || rrsets::get_per_record(self, zone, name, rtype))
             .await
     }
 
@@ -217,7 +217,7 @@ impl Provider for Dnsimple {
         expect: Expect<'_>,
     ) -> Result<SetOutcome, Error> {
         Call::set_rrset(zone, rrset)
-            .observe(self, rrsets::set_per_record(self, zone, rrset, expect))
+            .observe(self, || rrsets::set_per_record(self, zone, rrset, expect))
             .await
     }
 
@@ -229,10 +229,9 @@ impl Provider for Dnsimple {
         expect: Expect<'_>,
     ) -> Result<DeleteOutcome, Error> {
         Call::delete_rrset(zone, name, rtype)
-            .observe(
-                self,
-                rrsets::delete_per_record(self, zone, name, rtype, expect),
-            )
+            .observe(self, || {
+                rrsets::delete_per_record(self, zone, name, rtype, expect)
+            })
             .await
     }
 
@@ -244,7 +243,9 @@ impl Provider for Dnsimple {
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
         Call::add_txt_value(zone, name)
-            .observe(self, values::add_per_record(self, zone, name, value, ttl))
+            .observe(self, || {
+                values::add_per_record(self, zone, name, value, ttl)
+            })
             .await
     }
 
@@ -255,7 +256,7 @@ impl Provider for Dnsimple {
         value: &Txt,
     ) -> Result<RemoveOutcome, Error> {
         Call::remove_txt_value(zone, name)
-            .observe(self, values::remove_per_record(self, zone, name, value))
+            .observe(self, || values::remove_per_record(self, zone, name, value))
             .await
     }
 }

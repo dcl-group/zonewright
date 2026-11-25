@@ -102,6 +102,22 @@ pub(crate) fn meta_of(id: ProviderId) -> &'static ProviderMeta {
 ///
 /// The per-name locks are not among them. They belong to the [`Context`], so two clients built
 /// from one context still take their turns on a name.
+///
+/// # Futures
+///
+/// A method of `AnyProvider` builds the selected client's future on the heap when it is first
+/// polled, one allocation per call, and awaits it there. Its own future holds the arguments and
+/// that one pointer: a few dozen bytes, whatever the provider and however many providers are
+/// compiled in, and proving an application's future `Send` stops at the pointer. A client called
+/// directly allocates nothing for this; its futures hold their work once and take a few KiB.
+///
+/// The type of a client's future, called directly, nests every layer of the client. It is
+/// `Send`, but an application that awaits such a call inside several `async fn` of its own and
+/// needs the whole future to be `Send` can reach the compiler's `recursion_limit` while that is
+/// proved (today a warning on nightly compilers). A Selectel v2 call inside seven `async fn` of
+/// the caller fits the default limit on nightly 1.102.0; an eighth, or a `join!` around a further
+/// `async fn`, does not. The remedies are to call through `AnyProvider`, whose future's type ends
+/// at the box, or to box the call (`Box::pin`) at the application's own task boundary.
 #[derive(Debug)]
 #[non_exhaustive]
 // A client is built once and lives as long as the application uses the account; boxing the larger
@@ -375,9 +391,6 @@ impl AnyProvider {
     }
 }
 
-// With no provider compiled in, every method is an empty `match` and its arguments are unused;
-// the build with all providers has no such allowance.
-#[cfg_attr(not(feature = "all-providers"), allow(unused_variables))]
 impl Provider for AnyProvider {
     fn id(&self) -> ProviderId {
         forward!(self, client => client.id())
@@ -387,15 +400,15 @@ impl Provider for AnyProvider {
         &self,
         zones: impl IntoIterator<Item = &'a DomainName> + Send,
     ) -> Result<CheckReport, Error> {
-        forward!(self, client => client.check(zones).await)
+        erase::check(self, zones).await
     }
 
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
-        forward!(self, client => client.list_zones().await)
+        erase::list_zones(self).await
     }
 
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
-        forward!(self, client => client.list_rrsets(zone).await)
+        erase::list_rrsets(self, zone).await
     }
 
     async fn get_rrset(
@@ -404,7 +417,7 @@ impl Provider for AnyProvider {
         name: &DomainName,
         rtype: RecordType,
     ) -> Result<Option<RrSet>, Error> {
-        forward!(self, client => client.get_rrset(zone, name, rtype).await)
+        erase::get_rrset(self, zone, name, rtype).await
     }
 
     async fn set_rrset(
@@ -413,7 +426,7 @@ impl Provider for AnyProvider {
         rrset: &RrSet,
         expect: Expect<'_>,
     ) -> Result<SetOutcome, Error> {
-        forward!(self, client => client.set_rrset(zone, rrset, expect).await)
+        erase::set_rrset(self, zone, rrset, expect).await
     }
 
     async fn delete_rrset(
@@ -423,7 +436,7 @@ impl Provider for AnyProvider {
         rtype: RecordType,
         expect: Expect<'_>,
     ) -> Result<DeleteOutcome, Error> {
-        forward!(self, client => client.delete_rrset(zone, name, rtype, expect).await)
+        erase::delete_rrset(self, zone, name, rtype, expect).await
     }
 
     async fn add_txt_value(
@@ -433,7 +446,7 @@ impl Provider for AnyProvider {
         value: &Txt,
         ttl: Option<RrsetTtl>,
     ) -> Result<AddOutcome, Error> {
-        forward!(self, client => client.add_txt_value(zone, name, value, ttl).await)
+        erase::add_txt_value(self, zone, name, value, ttl).await
     }
 
     async fn remove_txt_value(
@@ -442,7 +455,182 @@ impl Provider for AnyProvider {
         name: &DomainName,
         value: &Txt,
     ) -> Result<RemoveOutcome, Error> {
-        forward!(self, client => client.remove_txt_value(zone, name, value).await)
+        erase::remove_txt_value(self, zone, name, value).await
+    }
+}
+
+/// The dispatch of the operations of [`AnyProvider`]: the one place where the future of an
+/// operation is boxed.
+///
+/// Each method of `AnyProvider` awaits what a function here returns: the future of the selected
+/// client's operation on the heap, with its type erased ([`Erased`]). Awaited inline instead, the
+/// futures of all the clients compiled in would be variants of the future of each method of
+/// `AnyProvider`, whose poll then reserves room for every one of them in a build without
+/// optimizations, so that its frame grows with the number of providers; and the type of the
+/// public future would nest every layer of every client, which proving an application's future
+/// `Send` descends through. Behind the box the future of a method of `AnyProvider` holds its
+/// arguments and one pointer, its type ends at the box, and the box is `Send` by its declared
+/// bound. The cost is one allocation per operation, which makes network requests anyway. The
+/// clients' own futures are not boxed: an application that calls a client directly allocates
+/// nothing for this.
+///
+/// Nothing here is `async` and nothing runs before the returned future is polled: the clients'
+/// methods only build their futures. The `match` over the variants is in a function of its own
+/// (named like the operation), so that its arms, one per provider, take room in a frame that ends
+/// before the future is polled, not in the frame of the method's poll; and each arm calls a
+/// generic function (the operation's name with `_of`) that builds the client's future in its own
+/// frame and moves it into the box, so that no frame holds the futures of all the clients.
+// With no provider compiled in every `match` is empty: the arguments are unused and nothing calls
+// the functions that build a client's future. The build with all providers has no such
+// allowance.
+#[cfg_attr(not(feature = "all-providers"), allow(unused_variables, dead_code))]
+mod erase {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use super::AnyProvider;
+    use crate::error::Error;
+    use crate::name::DomainName;
+    use crate::provider::{
+        AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome,
+        ZoneInfo, ZoneListing,
+    };
+    use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
+
+    /// The future of one operation of a client, on the heap and with its type erased.
+    pub(super) type Erased<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
+
+    pub(super) fn check<'f, 'z, Z>(any: &'f AnyProvider, zones: Z) -> Erased<'f, CheckReport>
+    where
+        Z: IntoIterator<Item = &'z DomainName> + Send + 'f,
+        'z: 'f,
+    {
+        forward!(any, client => check_of(client, zones))
+    }
+
+    fn check_of<'f, 'z, P, Z>(client: &'f P, zones: Z) -> Erased<'f, CheckReport>
+    where
+        P: Provider,
+        Z: IntoIterator<Item = &'z DomainName> + Send + 'f,
+        'z: 'f,
+    {
+        Box::pin(client.check(zones))
+    }
+
+    pub(super) fn list_zones(any: &AnyProvider) -> Erased<'_, Vec<ZoneInfo>> {
+        forward!(any, client => list_zones_of(client))
+    }
+
+    fn list_zones_of<P: Provider>(client: &P) -> Erased<'_, Vec<ZoneInfo>> {
+        Box::pin(client.list_zones())
+    }
+
+    pub(super) fn list_rrsets<'f>(
+        any: &'f AnyProvider,
+        zone: &'f DomainName,
+    ) -> Erased<'f, ZoneListing> {
+        forward!(any, client => list_rrsets_of(client, zone))
+    }
+
+    fn list_rrsets_of<'f, P: Provider>(
+        client: &'f P,
+        zone: &'f DomainName,
+    ) -> Erased<'f, ZoneListing> {
+        Box::pin(client.list_rrsets(zone))
+    }
+
+    pub(super) fn get_rrset<'f>(
+        any: &'f AnyProvider,
+        zone: &'f DomainName,
+        name: &'f DomainName,
+        rtype: RecordType,
+    ) -> Erased<'f, Option<RrSet>> {
+        forward!(any, client => get_rrset_of(client, zone, name, rtype))
+    }
+
+    fn get_rrset_of<'f, P: Provider>(
+        client: &'f P,
+        zone: &'f DomainName,
+        name: &'f DomainName,
+        rtype: RecordType,
+    ) -> Erased<'f, Option<RrSet>> {
+        Box::pin(client.get_rrset(zone, name, rtype))
+    }
+
+    pub(super) fn set_rrset<'f>(
+        any: &'f AnyProvider,
+        zone: &'f DomainName,
+        rrset: &'f RrSet,
+        expect: Expect<'f>,
+    ) -> Erased<'f, SetOutcome> {
+        forward!(any, client => set_rrset_of(client, zone, rrset, expect))
+    }
+
+    fn set_rrset_of<'f, P: Provider>(
+        client: &'f P,
+        zone: &'f DomainName,
+        rrset: &'f RrSet,
+        expect: Expect<'f>,
+    ) -> Erased<'f, SetOutcome> {
+        Box::pin(client.set_rrset(zone, rrset, expect))
+    }
+
+    pub(super) fn delete_rrset<'f>(
+        any: &'f AnyProvider,
+        zone: &'f DomainName,
+        name: &'f DomainName,
+        rtype: RecordType,
+        expect: Expect<'f>,
+    ) -> Erased<'f, DeleteOutcome> {
+        forward!(any, client => delete_rrset_of(client, zone, name, rtype, expect))
+    }
+
+    fn delete_rrset_of<'f, P: Provider>(
+        client: &'f P,
+        zone: &'f DomainName,
+        name: &'f DomainName,
+        rtype: RecordType,
+        expect: Expect<'f>,
+    ) -> Erased<'f, DeleteOutcome> {
+        Box::pin(client.delete_rrset(zone, name, rtype, expect))
+    }
+
+    pub(super) fn add_txt_value<'f>(
+        any: &'f AnyProvider,
+        zone: &'f DomainName,
+        name: &'f DomainName,
+        value: &'f Txt,
+        ttl: Option<RrsetTtl>,
+    ) -> Erased<'f, AddOutcome> {
+        forward!(any, client => add_txt_value_of(client, zone, name, value, ttl))
+    }
+
+    fn add_txt_value_of<'f, P: Provider>(
+        client: &'f P,
+        zone: &'f DomainName,
+        name: &'f DomainName,
+        value: &'f Txt,
+        ttl: Option<RrsetTtl>,
+    ) -> Erased<'f, AddOutcome> {
+        Box::pin(client.add_txt_value(zone, name, value, ttl))
+    }
+
+    pub(super) fn remove_txt_value<'f>(
+        any: &'f AnyProvider,
+        zone: &'f DomainName,
+        name: &'f DomainName,
+        value: &'f Txt,
+    ) -> Erased<'f, RemoveOutcome> {
+        forward!(any, client => remove_txt_value_of(client, zone, name, value))
+    }
+
+    fn remove_txt_value_of<'f, P: Provider>(
+        client: &'f P,
+        zone: &'f DomainName,
+        name: &'f DomainName,
+        value: &'f Txt,
+    ) -> Erased<'f, RemoveOutcome> {
+        Box::pin(client.remove_txt_value(zone, name, value))
     }
 }
 
