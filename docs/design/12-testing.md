@@ -172,8 +172,10 @@ For every client, in its own test file, where the operation exists:
 - `<id>_writes_are_sent_once`, for every client that writes: with a `502`, a `429` and a `401`
   injected on each write request, the request log holds exactly one such request per operation.
 - `<id>_unsupported_operations_send_nothing`, for every client with an unsupported operation.
-- For Route 53, a throttled read (HTTP 400 `Throttling` or `PriorRequestNotComplete`) is retried and
-  a throttled change batch is sent once and returns `RateLimited`.
+- For Route 53, which signals throttling with HTTP 400 (`Throttling` or `PriorRequestNotComplete`):
+  `route53_throttled_read_is_retried`, `route53_throttled_look_is_followed_by_another` (a throttled
+  status request of a change is followed by the next one) and `route53_throttled_write_is_sent_once`
+  (a throttled change batch is sent once and returns `RateLimited`).
 
 `tests/conformance.rs` holds the checks that span providers: `parse(as_str(id)) == id` for all IDs,
 serde round trip, the literal table of section 2.4, the comparison with `PROVIDERS.md`, the metadata
@@ -189,13 +191,15 @@ of the sample configuration points at a loopback TCP listener and UDP socket tha
 every default endpoint being `https`, a scan that no file under `src/providers/` calls `Detail::new`
 or a text-taking `Error` constructor, and a scan that every provider's test file defines the
 required test names of sections 12.2 and 12.3, derived from the provider's capabilities (and, for
-`stale_zone_id`, from whether its sources use the zone-ID cache), with one explicit exception:
-`rfc2136` has its own secret test instead of `secret_echo`. It reports every missing name of every
-provider at once. The scan is what keeps "tests cover this for every client" true when a provider is
-added. Two more checks hold the cargo features to section 9.1: the `[features]` table of the
-manifest, read as text, enables for every provider the private layer features that its capabilities
-and its sources call for, and no `cfg` condition outside a provider's own directory names more than
-eight provider features.
+`stale_zone_id`, from whether its sources use the zone-ID cache), with two explicit exceptions:
+`rfc2136` has its own secret test, `rfc2136_secret_not_in_errors`, instead of `secret_echo`, and
+Route 53 has the three throttling tests above. The same scan requires the compile-time check of
+section 12.2 in every provider's test file, for the client type and its credentials type. It reports
+every missing name of every provider at once. The scan is what keeps "tests cover this for every
+client" true when a provider is added. Two more checks hold the cargo features to section 9.1: the
+`[features]` table of the manifest, read as text, enables for every provider the private layer
+features that its capabilities and its sources call for, and no `cfg` condition outside a provider's
+own directory names more than eight provider features.
 
 Four of these checks compare the crate with files of the repository: the comparisons with
 `PROVIDERS.md` (identifiers, names, verified flags) and the one that the license texts in the crate

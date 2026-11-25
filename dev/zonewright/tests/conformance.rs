@@ -1682,8 +1682,19 @@ fn provider_test_files_define_the_required_tests() {
         let caps = &id.meta().capabilities;
         let mut required: Vec<&str> = vec!["no_secret_in_logs"];
         // RFC 2136 has no HTTP echo; it has its own secret test (design section 12.2).
-        if id != ProviderId::Rfc2136 {
+        if id == ProviderId::Rfc2136 {
+            required.push("secret_not_in_errors");
+        } else {
             required.push("secret_echo");
+        }
+        // Design 12.3: Route 53 signals throttling with a 400; a throttled read and a throttled
+        // look are repeated, a throttled change batch is sent once.
+        if id == ProviderId::Route53 {
+            required.extend([
+                "throttled_read_is_retried",
+                "throttled_look_is_followed_by_another",
+                "throttled_write_is_sent_once",
+            ]);
         }
         let writes =
             caps.add_txt_value || caps.remove_txt_value || caps.set_rrset || caps.delete_rrset;
@@ -1724,6 +1735,11 @@ fn provider_test_files_define_the_required_tests() {
             .join("tests")
             .join(format!("{}.rs", id.as_str()));
         let text = std::fs::read_to_string(&path).unwrap();
+        // Design 12.2: the compile-time check that the client type and its credentials type
+        // implement neither `Display` nor `Serialize`.
+        if let Some(missing_check) = lacks_the_display_serialize_check(&text) {
+            missing.push(format!("{}: {missing_check}", path.display()));
+        }
         for suffix in required {
             let name = format!("{}_{suffix}", id.as_str());
             if !defines_test(&text, &name) {
@@ -1735,6 +1751,23 @@ fn provider_test_files_define_the_required_tests() {
         }
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+/// What is missing of the compile-time check of a provider's test file (design section 12.2):
+/// `assert_not_impl!(<Client>: std::fmt::Display, serde::Serialize);` and the same line for
+/// `<Client>Credentials`, each at the start of a line. `None` when both are there.
+fn lacks_the_display_serialize_check(text: &str) -> Option<String> {
+    const CHECK: &str = ": std::fmt::Display, serde::Serialize);";
+    let checked: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("assert_not_impl!(")?.strip_suffix(CHECK))
+        .collect();
+    let Some(client) = checked.iter().find_map(|t| t.strip_suffix("Credentials")) else {
+        return Some(format!(
+            "no `assert_not_impl!(<Client>Credentials{CHECK}` for the credentials type"
+        ));
+    };
+    (!checked.contains(&client)).then(|| format!("no `assert_not_impl!({client}{CHECK}`"))
 }
 
 /// Whether `text` defines the function `name` as a test that runs: the lines directly above the
@@ -1791,6 +1824,22 @@ fn a_required_test_must_be_a_test_that_runs() {
         "#[tokio::test]\nasync fn x_secret_echo_more() {",
         name
     ));
+}
+
+#[test]
+fn the_display_serialize_check_names_the_client_and_its_credentials() {
+    let both = "assert_not_impl!(Foo: std::fmt::Display, serde::Serialize);\n\
+                assert_not_impl!(FooCredentials: std::fmt::Display, serde::Serialize);";
+    assert_eq!(lacks_the_display_serialize_check(both), None);
+    let client_only = "assert_not_impl!(Foo: std::fmt::Display, serde::Serialize);";
+    assert!(lacks_the_display_serialize_check(client_only).is_some());
+    let credentials_only = "assert_not_impl!(FooCredentials: std::fmt::Display, serde::Serialize);";
+    let missing = lacks_the_display_serialize_check(credentials_only).unwrap();
+    assert!(missing.contains("assert_not_impl!(Foo:"), "{missing}");
+    // A commented-out check or one that leaves out a trait does not count.
+    let weakened = "// assert_not_impl!(Foo: std::fmt::Display, serde::Serialize);\n\
+                    assert_not_impl!(FooCredentials: std::fmt::Display);";
+    assert!(lacks_the_display_serialize_check(weakened).is_some());
 }
 
 // ---- Cargo features ----------------------------------------------------------------------------
