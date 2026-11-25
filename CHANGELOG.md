@@ -381,6 +381,11 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   is unchanged. An application that counted on at most one request to the API at a time per
   operation now sees up to four; the sources the client is built from state no rate limit of the
   API.
+- VK Cloud, Yandex Cloud, Cloud.ru: `check` lists the zones once for all the zones it is given,
+  where it listed them once for each zone; at Yandex Cloud a zone of `zone_ids` is still looked up
+  by its ID, and the folder is listed only when a zone without one is given. A `check` of 50 zones
+  in a folder or project of several hundred zones made 50 complete listings, page by page; it now
+  makes one. What each zone is reported as is unchanged.
 - acme-dns: the `WARN` event of a send that displaces the oldest value this process sent for the
   name has the target `zonewright::acme_dns`. Before, it had no explicit target, so its target was
   the path of a private module (`zonewright::providers::acme_dns::client`); a subscriber that

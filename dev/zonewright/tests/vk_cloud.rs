@@ -1224,7 +1224,7 @@ async fn vk_cloud_zone_identifier_under_either_name() {
 }
 
 /// `check` exchanges the credentials on every call, with or without zones, and looks every zone
-/// up afresh.
+/// up afresh, in one listing for all of them.
 #[tokio::test]
 async fn vk_cloud_check_reports_zones() {
     let (mock, client) = setup().await;
@@ -1238,7 +1238,8 @@ async fn vk_cloud_check_reports_zones() {
     assert!(report.zones[0].found);
     assert!(report.zones[0].detail.is_none());
     assert!(!report.zones[1].found);
-    assert_eq!(mock.log().count(Some("GET"), ZONES), 2);
+    // One listing of the project's zones serves every zone of the call.
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 1);
 
     // Without zones the credentials are still verified: a token is obtained.
     let (mock2, client2) = setup().await;
@@ -1261,7 +1262,7 @@ async fn vk_cloud_check_reports_zones() {
     mock.control().insert_txt(ZONE, "other", "foreign", 60);
     mock.control().recreate_zone(ZONE);
     assert!(client.check(&[zone()]).await.unwrap().zones[0].found);
-    assert_eq!(mock.log().count(Some("GET"), ZONES), 3);
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 2);
     let lookups = mock.log().count(Some("GET"), ZONES);
     assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
     assert_eq!(

@@ -157,6 +157,17 @@ impl YandexCloud {
     // `publicVisibility` and `privateVisibility`); lego yandexcloud.go:126-130 compares
     // `zone.GetZone()` with the absolute zone name.
     async fn find_zone(&self, zone: &DomainName) -> Result<Lookup, Error> {
+        self.find_zone_in(zone, &mut None).await
+    }
+
+    /// [`YandexCloud::find_zone`] with the folder's listing taken from `listing` when it holds
+    /// one, and kept there when this lookup had to fetch it, so that `check` lists the folder
+    /// once for all the zones it is given.
+    async fn find_zone_in(
+        &self,
+        zone: &DomainName,
+        listing: &mut Option<Vec<api::Zone>>,
+    ) -> Result<Lookup, Error> {
         if let Some(id) = self.configured.get(zone) {
             return match self.api.zone(id).await? {
                 Some(found) if found.zone_name().as_ref() == Some(zone) => {
@@ -174,16 +185,17 @@ impl YandexCloud {
         // An entry whose identifier an earlier entry had is the same zone listed again (a
         // token-paged listing can return a zone on two pages when the set of zones changes
         // between the requests) and is left out: only different identifiers are several zones.
+        let listed = match listing {
+            Some(listed) => listed,
+            None => listing.insert(self.api.zones(folder).await?),
+        };
         let mut seen = BTreeSet::new();
-        let named: Vec<api::Zone> = self
-            .api
-            .zones(folder)
-            .await?
-            .into_iter()
+        let named: Vec<&api::Zone> = listed
+            .iter()
             .filter(|z| z.zone_name().as_ref() == Some(zone))
             .filter(|z| seen.insert(z.id.clone()))
             .collect();
-        let public: Vec<&api::Zone> = named.iter().filter(|z| z.is_public()).collect();
+        let public: Vec<&api::Zone> = named.iter().copied().filter(|z| z.is_public()).collect();
         match public.as_slice() {
             [] if named.is_empty() => Ok(Lookup::Missing(None)),
             [] => Ok(Lookup::Missing(Some(ONLY_PRIVATE))),
@@ -192,9 +204,13 @@ impl YandexCloud {
         }
     }
 
-    async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
+    async fn check_zone(
+        &self,
+        zone: &DomainName,
+        listing: &mut Option<Vec<api::Zone>>,
+    ) -> Result<ZoneCheck, Error> {
         self.zones.forget(zone);
-        Ok(match self.find_zone(zone).await? {
+        Ok(match self.find_zone_in(zone, listing).await? {
             Lookup::Found(id) => {
                 self.zones.insert(zone, &id);
                 ZoneCheck::new(zone.clone(), true, None)
@@ -222,7 +238,7 @@ impl Provider for YandexCloud {
     }
 
     /// Exchanges a newly signed JWT for a new token (which verifies the key) and looks every
-    /// zone up afresh.
+    /// zone up afresh: a zone of `zone_ids` by its ID, the others in one listing of the folder.
     async fn check<'a>(
         &self,
         zones: impl IntoIterator<Item = &'a DomainName> + Send,
@@ -232,9 +248,11 @@ impl Provider for YandexCloud {
             .observe(self, async {
                 let zones = zones.as_slice();
                 self.api.authenticate().await?;
+                // The folder is listed once, by the first zone without a configured ID.
+                let mut listing = None;
                 let mut checks = Vec::with_capacity(zones.len());
                 for zone in zones {
-                    checks.push(self.check_zone(zone).await?);
+                    checks.push(self.check_zone(zone, &mut listing).await?);
                 }
                 Ok(CheckReport::new(true, checks))
             })

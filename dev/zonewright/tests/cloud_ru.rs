@@ -1824,6 +1824,22 @@ async fn cloud_ru_read_only_zone() {
     assert_eq!(writes(&mock), 0);
 }
 
+/// `check` lists the project's zones once for all the zones it is given.
+#[tokio::test]
+async fn cloud_ru_check_lists_the_zones_once() {
+    let (mock, client) = setup().await;
+    let report = client
+        .check(&[zone(), dn("missing.example"), dn("example.net")])
+        .await
+        .unwrap();
+    assert_eq!(report.zones.len(), 3);
+    assert!(report.zones[0].found);
+    assert!(!report.zones[1].found && !report.zones[2].found);
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 1);
+    client.check(&[]).await.unwrap();
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 1);
+}
+
 /// Every call of `check` exchanges the access key again, even with a valid token cached, and
 /// reads the records of each zone it finds.
 #[tokio::test]

@@ -142,25 +142,13 @@ impl VkCloud {
     // first match; this client refuses to guess between several).
     async fn find_zone(&self, zone: &DomainName) -> Result<Lookup, Error> {
         let listed = self.api.zones().await?;
-        let mut found: Option<String> = None;
-        for z in listed.iter().filter(|z| is_zone(z, zone)) {
-            let id = z.id().ok_or(Error::Protocol {
-                detail: Detail::constant("the provider listed the zone without an identifier"),
-                maybe_applied: false,
-            })?;
-            let id = path_id(id)?;
-            match &found {
-                None => found = Some(id.to_owned()),
-                Some(first) if first == id => {}
-                Some(_) => return Ok(Lookup::Ambiguous),
-            }
-        }
-        Ok(found.map_or(Lookup::Missing, Lookup::Found))
+        match_zone(&listed, zone)
     }
 
-    async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
+    /// Looks the zone up afresh in `listed`, the project's listing, and caches what it finds.
+    fn check_zone(&self, zone: &DomainName, listed: &[Zone]) -> Result<ZoneCheck, Error> {
         self.zones.forget(zone);
-        Ok(match self.find_zone(zone).await? {
+        Ok(match match_zone(listed, zone)? {
             Lookup::Found(id) => {
                 self.zones.insert(zone, &id);
                 ZoneCheck::new(zone.clone(), true, None)
@@ -173,12 +161,32 @@ impl VkCloud {
     }
 }
 
+/// The rule of [`VkCloud::find_zone`] over a listing of the project's zones, so that `check`
+/// lists the zones once for all the zones it is given.
+fn match_zone(listed: &[Zone], zone: &DomainName) -> Result<Lookup, Error> {
+    let mut found: Option<String> = None;
+    for z in listed.iter().filter(|z| is_zone(z, zone)) {
+        let id = z.id().ok_or(Error::Protocol {
+            detail: Detail::constant("the provider listed the zone without an identifier"),
+            maybe_applied: false,
+        })?;
+        let id = path_id(id)?;
+        match &found {
+            None => found = Some(id.to_owned()),
+            Some(first) if first == id => {}
+            Some(_) => return Ok(Lookup::Ambiguous),
+        }
+    }
+    Ok(found.map_or(Lookup::Missing, Lookup::Found))
+}
+
 impl Provider for VkCloud {
     fn id(&self) -> ProviderId {
         ProviderId::VkCloud
     }
 
-    /// Obtains a token (which verifies the credentials) and looks every zone up afresh.
+    /// Obtains a token (which verifies the credentials) and looks every zone up afresh, in one
+    /// listing of the project's zones for all of them.
     async fn check<'a>(
         &self,
         zones: impl IntoIterator<Item = &'a DomainName> + Send,
@@ -188,9 +196,14 @@ impl Provider for VkCloud {
             .observe(self, async {
                 let zones = zones.as_slice();
                 self.api.authenticate().await?;
+                let listed = if zones.is_empty() {
+                    Vec::new()
+                } else {
+                    self.api.zones().await?
+                };
                 let mut checks = Vec::with_capacity(zones.len());
                 for zone in zones {
-                    checks.push(self.check_zone(zone).await?);
+                    checks.push(self.check_zone(zone, &listed)?);
                 }
                 Ok(CheckReport::new(true, checks))
             })

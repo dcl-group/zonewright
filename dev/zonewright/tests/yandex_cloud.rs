@@ -1549,6 +1549,37 @@ async fn yandex_cloud_configured_zone_ids() {
     assert_eq!(e.kind(), ErrorKind::Config, "{e:?}");
 }
 
+/// `check` lists the folder once for all the zones it is given that have no configured ID, and
+/// not at all when every zone has one; a zone with a configured ID is looked up by that ID.
+#[tokio::test]
+async fn yandex_cloud_check_lists_the_folder_once() {
+    let (mock, client) = setup().await;
+    let report = client
+        .check(&[zone(), dn("missing.example"), dn("example.net")])
+        .await
+        .unwrap();
+    assert_eq!(report.zones.len(), 3);
+    assert!(report.zones[0].found);
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 1);
+
+    let id = mock.control().zone_id(ZONE);
+    let mut config = settings(&mock);
+    config.zone_ids = Some([(ZONE.to_owned(), id)].into_iter().collect());
+    let client =
+        YandexCloud::new(config, credentials(&test_key().private_pem), &context()).unwrap();
+    let report = client.check(&[zone()]).await.unwrap();
+    assert!(report.zones[0].found);
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 1);
+    assert_eq!(zone_gets(&mock), 1);
+    let report = client
+        .check(&[dn("missing.example"), zone(), dn("example.net")])
+        .await
+        .unwrap();
+    assert!(report.zones[1].found);
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 2);
+    assert_eq!(zone_gets(&mock), 2);
+}
+
 #[tokio::test]
 async fn yandex_cloud_check_reports_zones() {
     let (mock, client) = setup().await;

@@ -134,6 +134,12 @@ impl CloudRu {
     /// never takes the first. A zone the listing repeats is one zone ([`distinct`]).
     async fn find_zone(&self, zone: &DomainName) -> Result<Lookup, Error> {
         let zones = self.api.zones(&self.config.project_id).await?;
+        self.match_zone(&zones, zone)
+    }
+
+    /// The rule of [`CloudRu::find_zone`] over a listing of the project's zones, so that
+    /// `check` lists the zones once for all the zones it is given.
+    fn match_zone(&self, zones: &[Zone], zone: &DomainName) -> Result<Lookup, Error> {
         let mut named = distinct(
             zones
                 .iter()
@@ -161,9 +167,9 @@ impl CloudRu {
 
     /// Looks the zone up afresh and reads its records once, which proves that the token may
     /// read them.
-    async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
+    async fn check_zone(&self, zone: &DomainName, listed: &[Zone]) -> Result<ZoneCheck, Error> {
         self.zones.forget(zone);
-        Ok(match self.find_zone(zone).await? {
+        Ok(match self.match_zone(listed, zone)? {
             Lookup::Found(id) => match self.api.records(zone, &id).await {
                 Ok(_) => {
                     self.zones.insert(zone, &id);
@@ -211,7 +217,7 @@ impl Provider for CloudRu {
     }
 
     /// Exchanges the access key for a new token (which verifies it), then looks every zone up
-    /// afresh and reads its records.
+    /// afresh, in one listing of the project's zones for all of them, and reads its records.
     async fn check<'a>(
         &self,
         zones: impl IntoIterator<Item = &'a DomainName> + Send,
@@ -221,9 +227,14 @@ impl Provider for CloudRu {
             .observe(self, async {
                 let zones = zones.as_slice();
                 self.api.authenticate().await?;
+                let listed = if zones.is_empty() {
+                    Vec::new()
+                } else {
+                    self.api.zones(&self.config.project_id).await?
+                };
                 let mut checks = Vec::with_capacity(zones.len());
                 for zone in zones {
-                    checks.push(self.check_zone(zone).await?);
+                    checks.push(self.check_zone(zone, &listed).await?);
                 }
                 Ok(CheckReport::new(true, checks))
             })
