@@ -272,8 +272,10 @@ Behavior that the design fixes because the generic sections cannot:
     one attempt is bounded at 20 times `request_timeout`. Each attempt is also bounded in size: on
     the wire by the setting `max_transfer_mib` (1 to 1024 MiB, default 64; every octet read from the
     connection counts, length prefixes included), at 100 000 messages, and at four times the setting
-    for the records held once decoded (256 MiB by default); reaching one is `Protocol` naming it.
-    The size limit is a setting since 2026-11-24 (decided by the maintainer, decision 87 of section
+    for the records held once decoded (256 MiB by default); reaching one is `Protocol` naming it. On
+    a target with 32-bit pointers the setting 1024 is refused as `Config`: four times it, 4 GiB,
+    does not fit the address space, so the bound on the records held could never be reached. The
+    size limit is a setting since 2026-11-24 (decided by the maintainer, decision 87 of section
     13.3); before, 64 MiB was a constant. It is in MiB because a finer unit says nothing about a
     zone, and the other bounds stay constants: the message count bounds work per message, which does
     not grow with the zone an application expects, and the time bounds follow `request_timeout`.

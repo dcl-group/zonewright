@@ -123,10 +123,11 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   default 64) is the most a zone transfer, which is how `list_rrsets` reads a zone, may take on the
   wire, in MiB: every octet read from the connection in one attempt counts, the length prefix of
   each message included. A transfer that goes beyond it fails with `Error::Protocol` naming the
-  setting. The records held once decoded are bounded at four times the value. Before, 64 MiB and 256
-  MiB were constants, so a zone that did not fit could not be listed and the bound could not be
-  lowered. A stored configuration without the key behaves as before. `Rfc2136Config` is
-  `#[non_exhaustive]`, so the new field breaks no build.
+  setting. The records held once decoded are bounded at four times the value; on a target with
+  32-bit pointers 1024 is refused (`Error::Config`), since four times it does not fit the address
+  space. Before, 64 MiB and 256 MiB were constants, so a zone that did not fit could not be listed
+  and the bound could not be lowered. A stored configuration without the key behaves as before.
+  `Rfc2136Config` is `#[non_exhaustive]`, so the new field breaks no build.
 - Inspector: `InspectorError::is_retryable()` says whether repeating the same call later can succeed
   without a change of the configuration, the request or the zone's delegation. `Config`,
   `InvalidInput` and `TooManyNameServers` answer `false`. `NoNameServers` answers `true`: a resolver

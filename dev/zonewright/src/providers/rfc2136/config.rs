@@ -19,6 +19,7 @@ use crate::providers::stored::StoredForm;
 use crate::record::{RrsetTtl, Ttl};
 use crate::redact::Detail;
 
+use super::axfr::DECODED_FACTOR;
 use super::tsig::{Algorithm, Key};
 
 /// TTL of a new record when the caller gives none.
@@ -41,6 +42,15 @@ pub(super) const DEFAULT_TRANSFER_MIB: u32 = 64;
 /// is the client's own: four times it, the bound on the records held once decoded, is 4 GiB.
 pub(super) const TRANSFER_MIB_MIN: u32 = 1;
 pub(super) const TRANSFER_MIB_MAX: u32 = 1024;
+
+/// The octet limit of a transfer for `mib`, when it and the bound on the records held once
+/// decoded, [`DECODED_FACTOR`] times it, are at most `max` (the address space, `usize::MAX`).
+/// `None` otherwise: on a target with 32-bit pointers the largest setting would make the decoded
+/// bound 4 GiB, which no count of memory can reach, and the bound would never apply.
+fn transfer_octets(mib: u32, max: usize) -> Option<usize> {
+    let octets = usize::try_from(mib).ok()?.checked_mul(1024 * 1024)?;
+    (octets.checked_mul(DECODED_FACTOR)? <= max).then_some(octets)
+}
 
 /// The DNS port (RFC 1035 section 4.2.2; lego appends 53 when the configured nameserver has no
 /// port, providers/dns/rfc2136/rfc2136.go, `NewDNSProviderConfig`).
@@ -91,7 +101,8 @@ pub struct Rfc2136Config {
     /// bounds the memory of a listing: the records held once decoded, counted as a fixed part
     /// per record plus its owner name and its data as held, are bounded at four times the
     /// value (256 MiB by default, 4 GiB at the largest setting), and the listing built from
-    /// them takes memory of the same order again. Lower the value to bound what a server can
+    /// them takes memory of the same order again. On a target with 32-bit pointers 1024 is
+    /// refused, since four times it does not fit the address space. Lower the value to bound what a server can
     /// make the application hold; raise it for a zone that does not fit. The other bounds of
     /// a transfer (100 000 messages, the time limits) are not settings.
     #[serde(
@@ -185,9 +196,13 @@ impl Rfc2136Config {
         if !(TRANSFER_MIB_MIN..=TRANSFER_MIB_MAX).contains(&self.max_transfer_mib) {
             return Err(config("max_transfer_mib must be between 1 and 1024"));
         }
-        let max_transfer_octets = usize::try_from(self.max_transfer_mib)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(1024 * 1024);
+        let max_transfer_octets =
+            transfer_octets(self.max_transfer_mib, usize::MAX).ok_or_else(|| {
+                config(
+                    "max_transfer_mib is too large for this platform: four times it must fit \
+                     the address space",
+                )
+            })?;
         let secret = decode_secret(&credentials.secret)?;
         Ok(Settings {
             server,
@@ -317,6 +332,17 @@ mod tests {
             host: h.to_owned(),
             port,
         }
+    }
+
+    /// The octet limit of a transfer, and the refusal of a setting whose decoded bound does not
+    /// fit the address space: 1024 MiB on a target with 32-bit pointers.
+    #[test]
+    fn transfer_octets_fit_the_address_space() {
+        assert_eq!(transfer_octets(64, usize::MAX), Some(64 << 20));
+        assert_eq!(transfer_octets(1024, usize::MAX), Some(1024 << 20));
+        let address_space_32 = usize::try_from(u32::MAX).unwrap();
+        assert_eq!(transfer_octets(1023, address_space_32), Some(1023 << 20));
+        assert_eq!(transfer_octets(1024, address_space_32), None);
     }
 
     /// `max_transfer_mib`: 64 when absent or `null`, the number otherwise; what is not a
