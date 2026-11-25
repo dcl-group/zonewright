@@ -371,15 +371,79 @@ impl Relisting {
 
 /// What this client did in one zone, for the refresh rule of the client (see the client's
 /// documentation, "Staged changes and the refresh").
+///
+/// The counts are not tied to particular writes. `writes - in_flight` is the number of writes
+/// that have ended; it only grows. `writes == published` holds exactly when every write started
+/// so far had ended before a refresh that succeeded was sent.
 #[derive(Clone, Copy, Debug, Default)]
 struct Marks {
     /// Record writes started (counted right before they are sent).
     writes: u64,
-    /// The value of `writes` when the last successful refresh started: every write counted up to
-    /// it is published.
+    /// Record writes sent and not yet ended (answered, failed or dropped).
+    in_flight: u64,
+    /// The largest number of ended record writes seen when a refresh that succeeded was sent.
+    /// A write still in flight at that moment is not counted, whatever the order in which the
+    /// two requests reach the provider.
     published: u64,
+    /// Record writes that ended with an outcome the client cannot know ([`unknown_outcome`],
+    /// or the future dropped while the write was in flight): the provider may still apply them
+    /// later, also after a refresh sent right after they ended.
+    unsure: u64,
+    /// The largest value of `unsure` seen when a refresh that succeeded was sent.
+    unsure_refreshed: u64,
+    /// The largest value of `unsure_refreshed` seen when a refresh that succeeded was sent.
+    /// `unsure == unsure_settled` holds exactly when every unsure write so far was followed by
+    /// two refreshes that succeeded, the second sent after the first had succeeded.
+    unsure_settled: u64,
     /// Requests about the zone started (reads, writes and refreshes).
     contacts: u64,
+}
+
+impl Marks {
+    /// A refresh is owed (see [`Api::owed`]).
+    fn owed(&self) -> bool {
+        self.writes > self.published || self.unsure > self.unsure_settled
+    }
+}
+
+/// One record write in flight in `zone`, counted in [`Marks::in_flight`] for as long as this
+/// value lives: it is dropped when the write is answered, when it fails, and when its future is
+/// dropped at any await. `unsure` says how the write ended; it stays true unless the write ended
+/// with an answer or a failure that is certain, so a dropped future counts as unsure.
+struct Flight<'a> {
+    api: &'a Api,
+    zone: &'a DomainName,
+    unsure: bool,
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let unsure = self.unsure;
+        // `with_marks` recovers a poisoned mutex, so this cannot panic.
+        self.api.with_marks(self.zone, |m| {
+            m.in_flight = m.in_flight.saturating_sub(1);
+            if unsure {
+                m.unsure = m.unsure.saturating_add(1);
+            }
+        });
+    }
+}
+
+/// True when a record write may still be applied by the provider later, after the end the
+/// client saw: `applied` is what the transport reported to the call for the request
+/// (`crate::applied`, the same judgment that sets `Error::maybe_applied`), and `answered` the
+/// status of the answer it returned, `None` when it returned an error.
+///
+/// A write the transport reported as possibly applied (an attempt that may have reached the
+/// provider and was not refused: a timeout or a connection broken after it was established, a
+/// `5xx`, a redirect, an answer that cannot be read) is unsure unless its last answer was a
+/// success or a `404`. A late attempt of the same request changes nothing after a success or a
+/// `404`: only the delete of a record by its identifier is repeated, and after either answer
+/// the record is gone. A write that was refused on its only attempt, or that the transport is
+/// certain never reached the provider, is not reported and is not unsure. An unsure write is
+/// thus always one whose error, if the call fails, says `maybe_applied`.
+fn unknown_outcome(applied: bool, answered: Option<u16>) -> bool {
+    applied && !answered.is_some_and(|status| (200..300).contains(&status) || status == 404)
 }
 
 /// A snapshot of the counters of one zone, taken when an operation starts.
@@ -449,9 +513,12 @@ impl Api {
     }
 
     /// A refresh of `zone` is owed: this client started a record write there that no successful
-    /// refresh has published yet (its outcome may be unknown, or its operation dropped).
+    /// refresh has covered yet: none was sent after the write ended, or every one sent since
+    /// then failed or was dropped. A write that ended with an unknown outcome or by a dropped
+    /// future stays owed until a second successful refresh, sent after the first succeeded:
+    /// usually the one of the client's next operation in the zone.
     pub(super) fn owed(&self, zone: &DomainName) -> bool {
-        self.with_marks(zone, |m| m.writes > m.published)
+        self.with_marks(zone, |m| m.owed())
     }
 
     /// `GET /auth/time`: the server's clock, in seconds since the Unix epoch. Not signed.
@@ -510,12 +577,53 @@ impl Api {
         self.send(request).await
     }
 
-    /// [`Api::send_in`] for a record write, counted as one right before it is sent (after the
-    /// clock is read, so that a write that never left is not counted).
-    async fn send_write(&self, zone: &DomainName, request: Request) -> Result<Response, Error> {
+    /// [`Api::send_in`] for a record write, counted as one and as in flight once the server's
+    /// clock is known, and as in flight until it ends: answered (after the transport's last
+    /// attempt), failed, or dropped. A write whose first read of the clock fails is not counted;
+    /// one that fails later, even before any byte left (a second read of the clock, the
+    /// signature, the connection), is counted and costs a refresh. A write that ends with an
+    /// unknown outcome ([`unknown_outcome`]) or by a dropped future is counted as unsure.
+    /// `repeatable` marks the request idempotent, so that the transport may repeat it.
+    async fn send_write(
+        &self,
+        zone: &DomainName,
+        request: Request,
+        repeatable: bool,
+    ) -> Result<Response, Error> {
+        let request = if repeatable {
+            request.idempotent()
+        } else {
+            request
+        };
         self.ensure_clock().await?;
-        self.with_marks(zone, |m| m.writes = m.writes.saturating_add(1));
-        self.send_in(zone, request).await
+        self.with_marks(zone, |m| {
+            m.writes = m.writes.saturating_add(1);
+            m.in_flight = m.in_flight.saturating_add(1);
+        });
+        let mut flight = Flight {
+            api: self,
+            zone,
+            unsure: true,
+        };
+        // As `send_in` and `send`, with the transport's word on whether the write may have been
+        // applied.
+        if let Err(e) = self.ensure_clock().await {
+            // Nothing of this request was sent: the clock is read by another request.
+            flight.unsure = false;
+            return Err(e);
+        }
+        self.with_marks(zone, |m| m.contacts = m.contacts.saturating_add(1));
+        // The request runs as a call of its own, so that what the transport reports of it alone
+        // is known here; the report is passed on to the operation's call.
+        let (result, applied) =
+            crate::applied::track(self.http.send(&request.finish_with(self.signer.clone()))).await;
+        if applied {
+            crate::applied::note();
+        }
+        let answered = result.as_ref().ok().map(Response::status);
+        flight.unsure = unknown_outcome(applied, answered);
+        drop(flight);
+        result
     }
 
     /// `/domain/zone/{zone}` with the zone's name without its trailing dot (lego and dns-update
@@ -685,7 +793,7 @@ impl Api {
     ) -> Result<(), Error> {
         let url = self.zone_url(zone).path("/record").build()?;
         let request = Request::new(Method::POST, url).json(record)?;
-        let response = self.send_write(zone, request).await?;
+        let response = self.send_write(zone, request, false).await?;
         if response.status() == 404 {
             let refusal = self.refusal(&response);
             return Err(self.zone_missing_or(zone, refusal).await);
@@ -707,7 +815,7 @@ impl Api {
     ) -> Result<Written, Error> {
         let url = self.record_url(zone, id)?;
         let request = Request::new(Method::PUT, url).json(update)?;
-        let response = self.send_write(zone, request).await?;
+        let response = self.send_write(zone, request, false).await?;
         self.written(&response)
     }
 
@@ -717,22 +825,36 @@ impl Api {
     pub(super) async fn delete_record(&self, zone: &DomainName, id: u64) -> Result<Written, Error> {
         let url = self.record_url(zone, id)?;
         let response = self
-            .send_write(zone, Request::new(Method::DELETE, url).idempotent())
+            .send_write(zone, Request::new(Method::DELETE, url), true)
             .await?;
         self.written(&response)
     }
 
     /// `POST /domain/zone/{zone}/refresh`: publishes every staged record change of the zone.
     /// Idempotent: a repeat publishes the same staged state, so the transport may retry it. A
-    /// success marks every record write this client had started in the zone when the refresh
-    /// started as published.
+    /// success marks as published every record write this client had started in the zone and
+    /// that had ended (answered, failed or dropped) when the refresh was sent; a write still in
+    /// flight stays owed. A write that ended with an unknown outcome or by a dropped future is
+    /// marked only by a second success, of a refresh sent after the first one succeeded. Only
+    /// a success changes the marks, so a refresh that fails or is dropped leaves owed what it
+    /// would have covered.
     // Source: Schema, `refreshZone` ("Applies the pending record changes to the zone", 200,
     // void, no body); lego and Terraform call it after every write. Assumption (not documented,
     // not observed against the live API): that a refresh of a zone without staged changes
     // succeeds.
     pub(super) async fn refresh(&self, zone: &DomainName) -> Result<(), Error> {
         let url = self.zone_url(zone).path("/refresh").build()?;
-        let covered = self.with_marks(zone, |m| m.writes);
+        // Taken before the request is sent, so it counts only writes that had ended by then. A
+        // write that ends in between is left owed and costs one more refresh once no write of
+        // this client is in flight in the zone; while writes overlap without a gap, every
+        // operation in the zone refreshes.
+        let (covered, unsure, unsure_refreshed) = self.with_marks(zone, |m| {
+            (
+                m.writes.saturating_sub(m.in_flight),
+                m.unsure,
+                m.unsure_refreshed,
+            )
+        });
         let response = self
             .send_in(zone, Request::new(Method::POST, url).idempotent())
             .await?;
@@ -743,7 +865,11 @@ impl Api {
         if !response.is_success() {
             return Err(self.refusal(&response));
         }
-        self.with_marks(zone, |m| m.published = m.published.max(covered));
+        self.with_marks(zone, |m| {
+            m.published = m.published.max(covered);
+            m.unsure_refreshed = m.unsure_refreshed.max(unsure);
+            m.unsure_settled = m.unsure_settled.max(unsure_refreshed);
+        });
         Ok(())
     }
 
@@ -1062,7 +1188,7 @@ pub(super) fn error_class(body: &str) -> Option<String> {
 mod tests {
     use super::{
         CLOCK_MAX_AGE, Filter, Outgoing, ServerClock, Signer, WireRecord, at_once, checked,
-        error_class, error_message, filter_for, owner, stated_ttl,
+        error_class, error_message, filter_for, owner, stated_ttl, unknown_outcome,
     };
     use crate::error::Error;
     use crate::name::DomainName;
@@ -1357,5 +1483,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.sub_domain, None);
+    }
+
+    /// Which ends of a record write leave its outcome unknown. A write the transport did not
+    /// report as possibly applied (refused on its only attempt, or certainly never sent) is
+    /// known whatever it ended with; one it reported (an attempt that timed out or was answered
+    /// `5xx`, including an earlier attempt of a repeated delete) is unknown unless its last
+    /// answer was a success or a `404`.
+    #[test]
+    fn unknown_outcomes() {
+        for answered in [None, Some(200), Some(204), Some(400), Some(404), Some(409)] {
+            assert!(!unknown_outcome(false, answered), "{answered:?}");
+        }
+        for status in [200, 204, 404] {
+            assert!(!unknown_outcome(true, Some(status)), "{status}");
+        }
+        for answered in [None, Some(400), Some(409)] {
+            assert!(unknown_outcome(true, answered), "{answered:?}");
+        }
     }
 }

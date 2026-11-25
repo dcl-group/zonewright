@@ -27,7 +27,7 @@ use zonewright_mock::axum::http::{Method, StatusCode};
 use zonewright_mock::axum::response::IntoResponse as _;
 use zonewright_mock::changes::ChangeSource as _;
 use zonewright_mock::echo::{EchoServer, Echoed, Render};
-use zonewright_mock::ovh::{OvhMock, Seed};
+use zonewright_mock::ovh::{Hold, OvhMock, Seed};
 
 use common::echo::{LogCapture, REDACTED, assert_clean, dialects};
 use common::{context, dn};
@@ -155,6 +155,14 @@ fn published_txt(mock: &OvhMock) -> Vec<String> {
 /// The zone has no staged change that is not published.
 fn settled(mock: &OvhMock) -> bool {
     !mock.control().pending("example.org")
+}
+
+/// Waits until `hold` holds `count` requests. The deadline only fails a test whose request never
+/// arrives; it bounds nothing the test relies on.
+async fn held(hold: &Hold, count: usize) {
+    tokio::time::timeout(Duration::from_secs(10), hold.arrival(count))
+        .await
+        .expect("the request did not reach the mock");
 }
 
 // ---- Secrets (design section 12.2) -------------------------------------------------------------
@@ -1197,15 +1205,13 @@ async fn ovh_failed_refresh_then_failed_delete_expectation_publishes() {
 #[tokio::test]
 async fn ovh_dropped_operation_is_published_by_the_next_one() {
     let (mock, client) = setup().await;
-    // The refresh is held long enough for the operation to be dropped, and never applied.
-    let hold = || {
-        Fault::on("POST", REFRESH)
-            .delay(Duration::from_secs(30))
-            .status(503)
-    };
-    mock.faults().push(hold());
-    let dropped = tokio::time::timeout(Duration::from_millis(200), add(&client, "AAA")).await;
-    assert!(dropped.is_err(), "the operation was not dropped");
+    // The operation's refresh is held, and not applied while the test looks; the operation is
+    // dropped once the refresh has reached the mock. Both holds live to the end of the test.
+    let first = mock.control().hold_refreshes(1);
+    tokio::select! {
+        _ = add(&client, "AAA") => panic!("the operation was not dropped"),
+        () = held(&first, 1) => {}
+    }
     assert_eq!(mock.control().txt_values(NAME), ["\"AAA\""]);
     assert!(!settled(&mock));
     let before = refreshes(&mock);
@@ -1222,14 +1228,454 @@ async fn ovh_dropped_operation_is_published_by_the_next_one() {
     client.list_rrsets(&zone()).await.unwrap();
     assert_eq!(refreshes(&mock), before + 1);
 
-    mock.faults().push(hold());
-    let dropped = tokio::time::timeout(Duration::from_millis(200), add(&client, "BBB")).await;
-    assert!(dropped.is_err(), "the operation was not dropped");
+    let second = mock.control().hold_refreshes(1);
+    tokio::select! {
+        _ = add(&client, "BBB") => panic!("the operation was not dropped"),
+        () = held(&second, 1) => {}
+    }
     assert!(!settled(&mock));
     let e = add(&client, "two words").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
     assert!(settled(&mock));
     assert_eq!(published_txt(&mock), ["\"AAA\"", "\"BBB\""]);
+}
+
+/// A refresh sent by one operation while a record write of another is in flight does not cover
+/// that write, whichever request reaches the provider first. When the write's own refresh then
+/// fails, the client still owes the zone a refresh, as the write's error says, and the next
+/// operation in the zone sends it.
+#[tokio::test]
+async fn ovh_refresh_does_not_cover_a_write_in_flight() {
+    let (mock, client) = setup().await;
+    // B's record write is held before the mock stores it; the first refresh (A's) passes, the
+    // second (B's own) is refused.
+    let write = mock.control().hold_writes(1);
+    mock.faults().push(
+        Fault::on("POST", REFRESH)
+            .skip(1)
+            .respond(400, r#"{"class":"Client::BadRequest","message":"x"}"#),
+    );
+    let (written, read) = tokio::join!(add(&client, "AAA"), async {
+        held(&write, 1).await;
+        // A refresh is owed (B's write started), so A's read sends one, answered while B's
+        // write is still held.
+        let read = client.get_rrset(&zone(), &name(), RecordType::TXT).await;
+        assert_eq!(refreshes(&mock), 1);
+        write.release();
+        read
+    });
+    assert!(read.unwrap().is_none());
+    let e = written.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.to_string().contains("not published"), "{e}");
+    assert_eq!(refreshes(&mock), 2);
+    assert!(!settled(&mock));
+    let before = refreshes(&mock);
+    assert!(
+        client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(refreshes(&mock), before + 1);
+    assert!(settled(&mock));
+    assert_eq!(published_txt(&mock), ["\"AAA\""]);
+}
+
+/// An operation dropped while its record write is in flight, after another operation's refresh
+/// succeeded meanwhile: the write stays owed, and the next operation in the zone refreshes. A
+/// write ended by a dropped future may still be applied later, so it is owed once more, and the
+/// operation after that refreshes again; then nothing is owed: the dropped write no longer counts
+/// as in flight.
+#[tokio::test]
+async fn ovh_write_dropped_in_flight_stays_owed() {
+    let (mock, client) = setup().await;
+    let write = mock.control().hold_writes(1);
+    tokio::select! {
+        _ = add(&client, "AAA") => panic!("the operation was not dropped"),
+        read = async {
+            held(&write, 1).await;
+            client.get_rrset(&zone(), &name(), RecordType::TXT).await
+        } => {
+            read.unwrap();
+        }
+    }
+    assert_eq!(refreshes(&mock), 1);
+    // The held write is not released; whether the mock still stores it once the hold ends is
+    // up to its HTTP server and not asserted.
+    let before = refreshes(&mock);
+    client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap();
+    assert_eq!(refreshes(&mock), before + 1);
+    client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(refreshes(&mock), before + 2);
+    client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(refreshes(&mock), before + 2);
+}
+
+/// Three operations in one zone. B's record write is held; meanwhile C writes at another name and
+/// refreshes, and A reads. C's refresh covers C's write, not B's, so A's read refreshes again.
+/// B is then dropped: the next two operations refresh (a write ended by a dropped future is owed
+/// once more), and after them nothing is owed.
+#[tokio::test]
+async fn ovh_refresh_of_a_finished_write_does_not_cover_one_in_flight() {
+    let (mock, client) = setup().await;
+    let other = dn("_acme-challenge.www.example.org");
+    let write = mock.control().hold_writes(1);
+    tokio::select! {
+        _ = add(&client, "AAA") => panic!("the operation was not dropped"),
+        () = async {
+            held(&write, 1).await;
+            assert_eq!(
+                client
+                    .add_txt_value(&zone(), &other, &txt("CCC"), None)
+                    .await
+                    .unwrap(),
+                AddOutcome::Created
+            );
+            assert_eq!(refreshes(&mock), 1);
+            client
+                .get_rrset(&zone(), &name(), RecordType::TXT)
+                .await
+                .unwrap();
+            assert_eq!(refreshes(&mock), 2);
+        } => {}
+    }
+    assert_eq!(
+        mock.control()
+            .published_txt_values("_acme-challenge.www.example.org"),
+        ["\"CCC\""]
+    );
+    let before = refreshes(&mock);
+    client
+        .get_rrset(&zone(), &other, RecordType::TXT)
+        .await
+        .unwrap();
+    assert_eq!(refreshes(&mock), before + 1);
+    client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(refreshes(&mock), before + 2);
+    client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(refreshes(&mock), before + 2);
+}
+
+/// Adds `value` at `_acme-challenge.www.example.org`, a name other than [`NAME`].
+async fn add_other(client: &impl Provider, value: &str) -> Result<AddOutcome, Error> {
+    client
+        .add_txt_value(
+            &zone(),
+            &dn("_acme-challenge.www.example.org"),
+            &txt(value),
+            None,
+        )
+        .await
+}
+
+/// The conservative direction: X's refresh is taken (and held) before Y's record write starts;
+/// Y's write is answered and Y is dropped while its own refresh is in flight. X's refresh then
+/// succeeds after Y's write was stored, so the zone is in fact published, but it does not cover
+/// Y's write: it costs exactly one more refresh, then none.
+#[tokio::test]
+async fn ovh_write_after_a_refresh_was_sent_stays_owed() {
+    let (mock, client) = setup().await;
+    let first = mock.control().hold_refreshes(1);
+    let x = add(&client, "AAA");
+    tokio::pin!(x);
+    tokio::select! {
+        _ = &mut x => panic!("X ended while its refresh was held"),
+        () = held(&first, 1) => {}
+    }
+    let second = mock.control().hold_refreshes(1);
+    tokio::select! {
+        _ = add_other(&client, "CCC") => panic!("the operation was not dropped"),
+        () = held(&second, 1) => {}
+    }
+    assert_eq!(writes(&mock), 2);
+    first.release();
+    assert_eq!(x.await.unwrap(), AddOutcome::Created);
+    assert!(settled(&mock));
+    let before = refreshes(&mock);
+    client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap();
+    assert_eq!(refreshes(&mock), before + 1);
+    client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(refreshes(&mock), before + 1);
+    drop(second);
+}
+
+/// A record write that ends by a transport failure (the connection closed without an answer)
+/// while another operation's refresh is in flight: that refresh, which succeeds afterwards, does
+/// not cover the write, and the write's own refresh, sent right after the failure, does not
+/// settle it either, since the provider may still apply it later. The next operation in the
+/// zone refreshes once more; then nothing is owed.
+#[tokio::test]
+async fn ovh_write_with_an_unknown_outcome_is_owed_once_more() {
+    let (mock, client) = setup().await;
+    // A's refresh is held; it was sent after A's write was answered and before B's write.
+    let refresh = mock.control().hold_refreshes(1);
+    let a = add_other(&client, "CCC");
+    tokio::pin!(a);
+    tokio::select! {
+        _ = &mut a => panic!("A ended while its refresh was held"),
+        () = held(&refresh, 1) => {}
+    }
+    mock.faults()
+        .push(Fault::on("POST", RECORDS).drop_connection());
+    let before = refreshes(&mock);
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    // B refreshed on its way out, and that refresh succeeded.
+    assert_eq!(refreshes(&mock), before + 1);
+    refresh.release();
+    assert_eq!(a.await.unwrap(), AddOutcome::Created);
+    assert!(settled(&mock));
+    let before = refreshes(&mock);
+    client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap();
+    assert_eq!(refreshes(&mock), before + 1);
+    client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(refreshes(&mock), before + 1);
+}
+
+/// One operation alone: a create the provider refused (`400`, `401`, `403`, `429`) is certain
+/// and costs no further refresh after the operation's own; a create that failed without an
+/// answer, or with a `5xx`, costs one more, sent by the next operation in the zone, and then
+/// none; its error says that the call may have changed the state. A create answered with a
+/// redirect is such a create too: the redirect can be the one to its result. (A failure the
+/// transport is certain never left cannot be produced against the mock: the transport's
+/// judgment that such a request was not applied is tested in
+/// `http::tests::a_write_that_was_certainly_not_sent_was_not_applied`, and the unit test
+/// `unknown_outcomes` shows that a write not reported as applied is known whatever it ended
+/// with.)
+#[tokio::test]
+async fn ovh_only_writes_with_an_unknown_outcome_are_owed_once_more() {
+    let (mock, client) = setup().await;
+    let read = || async {
+        client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap()
+    };
+    for (fault, kind) in [
+        (
+            Fault::on("POST", RECORDS)
+                .respond(400, r#"{"class":"Client::BadRequest","message":"x"}"#),
+            ErrorKind::Rejected,
+        ),
+        (Fault::on("POST", RECORDS).status(401), ErrorKind::Auth),
+        (Fault::on("POST", RECORDS).status(403), ErrorKind::Forbidden),
+        (
+            Fault::on("POST", RECORDS).rate_limited("120"),
+            ErrorKind::RateLimited,
+        ),
+    ] {
+        mock.faults().push(fault);
+        let before = refreshes(&mock);
+        let e = add(&client, "AAA").await.unwrap_err();
+        assert_eq!(e.kind(), kind, "{e:?}");
+        assert_eq!(refreshes(&mock), before + 1);
+        read().await;
+        assert_eq!(refreshes(&mock), before + 1);
+    }
+
+    for (fault, kind) in [
+        (
+            Fault::on("POST", RECORDS).drop_connection(),
+            ErrorKind::Transient,
+        ),
+        (Fault::on("POST", RECORDS).status(503), ErrorKind::Transient),
+        (
+            Fault::on("POST", RECORDS).redirect(302, "https://elsewhere.test/"),
+            ErrorKind::Rejected,
+        ),
+    ] {
+        mock.faults().push(fault);
+        let before = refreshes(&mock);
+        let e = add(&client, "AAA").await.unwrap_err();
+        assert_eq!(e.kind(), kind, "{e:?}");
+        assert!(e.maybe_applied(), "{e:?}");
+        assert_eq!(refreshes(&mock), before + 1);
+        read().await;
+        assert_eq!(refreshes(&mock), before + 2);
+        read().await;
+        assert_eq!(refreshes(&mock), before + 2);
+    }
+}
+
+/// The delete of a record is repeated by the transport. When its first attempt was answered
+/// `503` (it may have reached the provider) and a later one ended in a known way that is not a
+/// success or a `404` (a `429` with a long wait, a refusal), the first attempt may still be
+/// applied after the operation's refresh: the zone is owed once more, the next read refreshes
+/// and the one after does not, and the error says that the call may have changed the state. A
+/// delete refused on its only attempt, and one that ends in a success after a `503`, cost
+/// nothing extra.
+#[tokio::test]
+async fn ovh_repeated_delete_that_did_not_succeed_is_owed_once_more() {
+    let (mock, client) = setup().await;
+    let read = || async {
+        client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap()
+    };
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    for (last, kind) in [
+        (
+            Fault::on("DELETE", RECORD).rate_limited("120"),
+            ErrorKind::RateLimited,
+        ),
+        (
+            Fault::on("DELETE", RECORD)
+                .respond(400, r#"{"class":"Client::BadRequest","message":"x"}"#),
+            ErrorKind::Rejected,
+        ),
+        (
+            Fault::on("DELETE", RECORD).status(403),
+            ErrorKind::Forbidden,
+        ),
+    ] {
+        mock.faults().push(Fault::on("DELETE", RECORD).status(503));
+        mock.faults().push(last);
+        let deletes = mock.log().count(Some("DELETE"), RECORD);
+        let before = refreshes(&mock);
+        let e = remove(&client, "AAA").await.unwrap_err();
+        assert_eq!(e.kind(), kind, "{e:?}");
+        assert!(e.maybe_applied(), "{e:?}");
+        assert_eq!(mock.log().count(Some("DELETE"), RECORD), deletes + 2);
+        assert_eq!(refreshes(&mock), before + 1);
+        read().await;
+        assert_eq!(refreshes(&mock), before + 2);
+        read().await;
+        assert_eq!(refreshes(&mock), before + 2);
+    }
+    // Refused on its only attempt: nothing reached the provider before the refusal, so the
+    // outcome is known and costs nothing beyond the operation's own refresh.
+    for refusal in [
+        Fault::on("DELETE", RECORD).respond(400, r#"{"class":"Client::BadRequest","message":"x"}"#),
+        Fault::on("DELETE", RECORD).status(403),
+    ] {
+        mock.faults().push(refusal);
+        let deletes = mock.log().count(Some("DELETE"), RECORD);
+        let before = refreshes(&mock);
+        remove(&client, "AAA").await.unwrap_err();
+        assert_eq!(mock.log().count(Some("DELETE"), RECORD), deletes + 1);
+        assert_eq!(refreshes(&mock), before + 1);
+        read().await;
+        assert_eq!(refreshes(&mock), before + 1);
+    }
+    mock.faults().push(Fault::on("DELETE", RECORD).status(503));
+    let before = refreshes(&mock);
+    assert_eq!(
+        remove(&client, "AAA").await.unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
+    assert_eq!(refreshes(&mock), before + 1);
+    read().await;
+    assert_eq!(refreshes(&mock), before + 1);
+}
+
+/// Two refreshes holding different snapshots of the marks of unsure writes complete in the
+/// reverse order of their sending. B's create fails without an answer while R1 (sent before it,
+/// by an operation at another name) is held. R2, a read's refresh sent after B's own refresh
+/// succeeded, settles B and succeeds first; R1, whose snapshot predates B, succeeds last and must
+/// not take back what R2 settled: nothing is owed afterwards.
+#[tokio::test]
+async fn ovh_late_refresh_does_not_unsettle_an_unsure_write() {
+    let (mock, client) = setup().await;
+    let first = mock.control().hold_refreshes(1);
+    let e_op = add_other(&client, "CCC");
+    tokio::pin!(e_op);
+    tokio::select! {
+        _ = &mut e_op => panic!("the operation ended while its refresh was held"),
+        () = held(&first, 1) => {}
+    }
+    // B: its create is answered by a closed connection; its own refresh passes.
+    mock.faults()
+        .push(Fault::on("POST", RECORDS).drop_connection());
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    // R2: B is owed once more; the read's refresh is held, then released first.
+    let second = mock.control().hold_refreshes(1);
+    let (z, n) = (zone(), name());
+    let read = client.get_rrset(&z, &n, RecordType::TXT);
+    tokio::pin!(read);
+    tokio::select! {
+        _ = &mut read => panic!("the read ended while its refresh was held"),
+        () = held(&second, 1) => {}
+    }
+    second.release();
+    read.await.unwrap();
+    first.release();
+    assert_eq!(e_op.await.unwrap(), AddOutcome::Created);
+    let before = refreshes(&mock);
+    client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(refreshes(&mock), before);
+}
+
+/// The same for the first stage of an unsure write. R1, held, was sent before B's create failed
+/// without an answer; B's own refresh succeeds and counts B once. R1 then succeeds with its older
+/// snapshot and must not take that back: the next read's refresh settles B, and the read after it
+/// sends none.
+#[tokio::test]
+async fn ovh_late_refresh_does_not_undo_the_first_refresh_of_an_unsure_write() {
+    let (mock, client) = setup().await;
+    let first = mock.control().hold_refreshes(1);
+    let e_op = add_other(&client, "CCC");
+    tokio::pin!(e_op);
+    tokio::select! {
+        _ = &mut e_op => panic!("the operation ended while its refresh was held"),
+        () = held(&first, 1) => {}
+    }
+    mock.faults()
+        .push(Fault::on("POST", RECORDS).drop_connection());
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    first.release();
+    assert_eq!(e_op.await.unwrap(), AddOutcome::Created);
+    let before = refreshes(&mock);
+    client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap();
+    assert_eq!(refreshes(&mock), before + 1);
+    client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(refreshes(&mock), before + 1);
+}
+
+/// Two refreshes in flight complete in the reverse order of their sending: the later one, which
+/// covers both writes, succeeds first; the earlier one, which covers only the first write,
+/// succeeds last and does not take back what the later one covered. Nothing is owed.
+#[tokio::test]
+async fn ovh_refreshes_completing_out_of_order_keep_the_larger_cover() {
+    let (mock, client) = setup().await;
+    let first = mock.control().hold_refreshes(1);
+    let x = add(&client, "AAA");
+    tokio::pin!(x);
+    tokio::select! {
+        _ = &mut x => panic!("X ended while its refresh was held"),
+        () = held(&first, 1) => {}
+    }
+    let second = mock.control().hold_refreshes(1);
+    let y = add_other(&client, "CCC");
+    tokio::pin!(y);
+    tokio::select! {
+        _ = &mut y => panic!("Y ended while its refresh was held"),
+        () = held(&second, 1) => {}
+    }
+    second.release();
+    assert_eq!(y.await.unwrap(), AddOutcome::Created);
+    first.release();
+    assert_eq!(x.await.unwrap(), AddOutcome::Created);
+    assert!(settled(&mock));
+    let before = refreshes(&mock);
+    client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(refreshes(&mock), before);
 }
 
 /// The application secret, which is never sent, is still withheld when an answer states it, in

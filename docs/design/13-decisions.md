@@ -676,5 +676,20 @@ Added later:
       reading by content, which lets one misconfigured resolver make a name server disappear for the
       length of the cache; treating it as `NotAuthoritative`, a kind that means a name server
       queried as authoritative.
+107.  **OVHcloud: a record write has an unknown outcome by the rule of `maybe_applied`.**
+      2026-11-25. Sections 5.3 and 11. The client owes a second refresh for a record write the
+      provider may still apply after the operation's own refresh. That judgment was the client's
+      own: a write failed without being refused, by the kind of its error, and every delete that did
+      not end in a success or a 404, since the transport may have repeated it. Section 5.3 makes the
+      transport report, per request, whether one of its attempts may have been applied, and that
+      report sets `Error::maybe_applied`. The two judgments of one request disagreed: a redirect in
+      answer to a create was certain for the refresh rule and possibly applied for the transport,
+      and a delete refused on its only attempt was unsure for the refresh rule while the transport
+      reported that nothing of it was applied. The write is now unsure when the transport reported
+      it as possibly applied and its last answer was not a success or a 404 (after either, a late
+      attempt of the same delete finds nothing), or when its future was dropped in flight. An unsure
+      write is thus always one the transport reported to the call, and a failed call that holds one
+      says `maybe_applied`. Rejected: keeping both rules, which tell the caller and the refresh rule
+      different stories about the same request.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

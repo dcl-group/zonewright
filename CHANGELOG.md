@@ -10,8 +10,9 @@ Nothing yet.
 
 ## 0.3.0 - 2026-11-25
 
-Incompatible with 0.2. This summary names the changes an application may have to act on; each is
-described under the heading given, "Changed" where none is given, with what to change.
+Incompatible with 0.2. It includes the changes of 0.2.4. This summary names the changes an
+application may have to act on; each is described under the heading given, "Changed" where none is
+given, with what to change.
 
 What can break a build. In `zonewright`, one change: the inspector's `Question` and `Expectation`,
 the variants of `InspectorError` and the variant `Answer::Records` are `#[non_exhaustive]`, so a
@@ -432,6 +433,14 @@ list over its size limit, a delete of an SOA record, filters they do not apply).
   or its IP address in `server`. A `server` given as an IP address is not affected. A
   `connect_timeout` that ends later than the clock can say (`Duration::MAX`, the usual spelling of
   "no timeout") is no bound, as before: the attempts are then limited by the operating system alone.
+- OVHcloud: whether a record write ended without a certain outcome, so that the client's next
+  operation in the zone refreshes once more (0.2.4), is decided by the rule of
+  `Error::maybe_applied`: a write the transport reports as possibly applied whose last answer was
+  not a success or a `404`, or whose operation was dropped while it was in flight. Such a write's
+  operation, when it fails, says `maybe_applied`. A delete refused on its only attempt no longer
+  costs that extra refresh; a create or a change answered with a redirect now does. A delete
+  repeated after an attempt that may have reached the provider and then refused costs it, as in
+  0.2.4.
 - OVHcloud: the requests for the records of one read are made four at a time instead of one after
   another. The API lists identifiers only, so a read of N records is N + 1 requests; `list_rrsets`
   of a zone with a few hundred records, and every read at the apex, now take about a quarter of the
@@ -711,6 +720,43 @@ list over its size limit, a delete of an SOA record, filters they do not apply).
 - `zonewright-mock`: the Porkbun mock refuses the members of the `/domain/listAll` request it does
   not apply (`includeLabels`, `nameContains` and the other filters and sort members) with
   `INVALID_INPUT`. Before, it ignored them and listed every domain.
+
+## 0.2.4 - 2026-11-17
+
+Compatible with 0.2.3.
+
+### Added
+
+- `zonewright-mock`: `ovh::Control::hold_writes` and `ovh::Control::hold_refreshes` hold record
+  writes or refreshes until the returned `ovh::Hold` is released, to force the order of concurrent
+  requests in tests.
+
+### Changed
+
+- `rfc2136`: the `DEBUG` event of each DNS exchange and of each zone transfer attempt carries the
+  field `attempt`, as the HTTP event does.
+- `zonewright-mock`: the default data of five mocks names hosts under `.test` instead of the
+  providers' real hosts. A test that asserts a mock's default name servers sees the new names. deSEC
+  `Seed::standard()` name servers: `ns1.desec.test.`, `ns2.desec.test.` (were `ns1.desec.io.`,
+  `ns2.desec.org.`). DNSimple zone defaults: `ns1` to `ns4.dnsimple-edge.test` and the SOA
+  `ns1.dnsimple-edge.test admin.dnsimple.test` (were under `dnsimple-edge.com`, `.net`, `.io`,
+  `.org` and `admin.dnsimple.com`). DigitalOcean zone defaults: `ns1` to `ns3.digitalocean.test`
+  (were `.com`). Porkbun default name servers: `maceio`, `curitiba`, `salvador` and
+  `fortaleza.ns.porkbun.test` (were `.com`). OVHcloud zone `nameServers`: `dns10.ovh.test`,
+  `ns10.ovh.test` (were `.net`).
+
+### Fixed
+
+- `ovh`: a zone refresh sent while another record write of the same client was in flight counted
+  that write as published. When that write's operation was then dropped, or its own refresh failed,
+  the record stayed stored but not published and no refresh was owed, until the next write in the
+  zone. A refresh now covers only the writes that had ended when it was sent. A record write that
+  ended without a certain outcome (no answer, a 5xx, a delete that the transport may have repeated
+  and that did not end in a success or a 404, or its operation dropped while it was in flight) is
+  now refreshed once more by the client's next operation in the zone, since the provider may still
+  apply it after the operation's own refresh.
+- `dnsimple`: `list_zones` answers `Protocol` when the provider lists a zone without a name, where
+  it left that zone out before.
 
 ## 0.2.3 - 2026-11-16
 

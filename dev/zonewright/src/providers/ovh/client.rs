@@ -63,10 +63,12 @@ use super::records::Unstated;
 /// The API stages every record change; a change is served only after a refresh of the zone,
 /// `POST /domain/zone/{zone}/refresh`, which publishes every staged change of the zone at once,
 /// including changes staged by anyone else, and has no counterpart that discards them.
-/// Everything below rests on one assumption, not documented and not observed against the live
+/// Everything below rests on two assumptions, neither documented nor observed against the live
 /// API: that the record endpoints read the staged state, so that a change that is stored but
 /// not published reads as present (the schema says only that a change "applies after the zone
-/// is refreshed"). The rules:
+/// is refreshed"); and that a refresh sent after the answer to a record write was received
+/// publishes that write. The second is also what lego and the Terraform provider rely on: they
+/// send the write, wait for its answer, then send the refresh. The rules:
 ///
 /// - Every write operation that reaches the provider (sends at least one request about the
 ///   zone) ends with a refresh of the zone, whatever its outcome: also when it found nothing to
@@ -87,14 +89,32 @@ use super::records::Unstated;
 ///   is served (a read that publishes is surprising; a read that reports as present a change no
 ///   name server serves is worse). If that refresh fails, the read fails with the refresh's error.
 ///   A write whose future was dropped after it was sent thus is published by the client's next
-///   operation in the zone.
+///   operation in the zone. A refresh sent while another record write of this client is in
+///   flight does not cover that write: it stays owed until a refresh sent after it ended
+///   succeeds. While writes of this client in the zone overlap without a gap, a refresh therefore
+///   stays owed and every read in the zone refreshes first.
+/// - A record write that ended without a certain outcome may still be applied by the provider
+///   later, also after the refresh its own operation sends on its way out. That is a write the
+///   transport judged as possibly applied (`Error::maybe_applied`: no answer, as with a timeout
+///   or a connection broken after it was established; a `5xx`; a redirect; an answer that cannot
+///   be read) whose last answer was not a success or a `404`, and a write whose future was
+///   dropped while it was in flight. A delete the transport repeated after an attempt that may
+///   have reached the provider is one when its last attempt was refused. Such a write stays owed
+///   until a second refresh succeeds, sent after the first one succeeded: the client's next
+///   operation in the zone refreshes once more. Its operation's error, when it fails, says
+///   `maybe_applied`. A write the provider refused on its only attempt, and a write the
+///   transport is certain it never sent, cost nothing extra.
 ///
 /// What is not guaranteed: the mark lives in the client and is lost with it or with the process.
 /// A change staged by a dropped future or a failed refresh and then forgotten that way is published
 /// only by the next write operation in the zone that reaches the provider, in any process, or by
 /// anyone else's refresh (the control panel's included); a read in another client does not
 /// publish it and reports it as present. Publication of a refreshed zone by the name servers
-/// takes a time the documentation does not state; the default propagation timeout is lego's.
+/// takes a time the documentation does not state; the default propagation timeout is lego's. A
+/// record write that ended without an answer (a timeout, a broken connection) or whose future was
+/// dropped may still be applied by the provider later. If that happens after the second refresh
+/// described above succeeded, no refresh of this client published it and the client owes
+/// nothing: the client cannot see it. The next write operation in the zone publishes it.
 ///
 /// # Reads
 ///

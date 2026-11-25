@@ -128,6 +128,11 @@ For every client, in its own test file:
 - RFC 2136 has no HTTP echo. Its equivalent, `rfc2136_secret_not_in_errors`, asserts that the TSIG
   secret, in base64 and in hex, does not occur in any error or `Debug` output across the error paths
   of its mock.
+- `<id>_refusal_carries_the_provider_code` and `<id>_provider_code_never_carries_a_credential`, for
+  every client that reads a provider code from an answer: a refusal carries the code of the
+  documented error body, and a code that repeats a credential is not carried and leaves no trace of
+  it in the error. RFC 2136 builds its codes from its own table of RCODE mnemonics, so nothing the
+  server sends enters them; its file tests them under other names.
 - `<id>_no_secret_in_logs`. A `tracing` subscriber at `TRACE` captures everything while the client
   goes through a success, a 401 and a 500; the capture must contain the transport's event and none
   of the canaries or issued tokens.
@@ -191,12 +196,15 @@ of the sample configuration points at a loopback TCP listener and UDP socket tha
 every default endpoint being `https`, a scan that no file under `src/providers/` calls `Detail::new`
 or a text-taking `Error` constructor, and a scan that every provider's test file defines the
 required test names of sections 12.2 and 12.3, derived from the provider's capabilities (and, for
-`stale_zone_id`, from whether its sources use the zone-ID cache), with two explicit exceptions:
-`rfc2136` has its own secret test, `rfc2136_secret_not_in_errors`, instead of `secret_echo`, and
-Route 53 has the three throttling tests above. The same scan requires the compile-time check of
-section 12.2 in every provider's test file, for the client type and its credentials type. It reports
-every missing name of every provider at once. The scan is what keeps "tests cover this for every
-client" true when a provider is added. Two more checks hold the cargo features to section 9.1: the
+`stale_zone_id`, from whether its sources use the zone-ID cache; for the two provider-code tests,
+`refusal_carries_the_provider_code` and `provider_code_never_carries_a_credential`, from whether its
+sources make a provider code), with these explicit exceptions: `rfc2136` has its own secret test,
+`rfc2136_secret_not_in_errors`, instead of `secret_echo`, and is not held to the provider-code tests
+(its codes come from its own table of RCODE mnemonics, never from the server's text), and Route 53
+has the three throttling tests above. The same scan requires the compile-time check of section 12.2
+in every provider's test file, for the client type and its credentials type. It reports every
+missing name of every provider at once. The scan is what keeps "tests cover this for every client"
+true when a provider is added. Two more checks hold the cargo features to section 9.1: the
 `[features]` table of the manifest, read as text, enables for every provider the private layer
 features that its capabilities and its sources call for, and no `cfg` condition outside a provider's
 own directory names more than eight provider features.
