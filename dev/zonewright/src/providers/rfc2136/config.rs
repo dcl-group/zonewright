@@ -339,7 +339,12 @@ mod tests {
     #[test]
     fn transfer_octets_fit_the_address_space() {
         assert_eq!(transfer_octets(64, usize::MAX), Some(64 << 20));
-        assert_eq!(transfer_octets(1024, usize::MAX), Some(1024 << 20));
+        // The whole address space of this target: the largest setting fits only where pointers
+        // are wider than 32 bits.
+        assert_eq!(
+            transfer_octets(1024, usize::MAX).is_some(),
+            usize::BITS > 32
+        );
         let address_space_32 = usize::try_from(u32::MAX).unwrap();
         assert_eq!(transfer_octets(1023, address_space_32), Some(1023 << 20));
         assert_eq!(transfer_octets(1024, address_space_32), None);

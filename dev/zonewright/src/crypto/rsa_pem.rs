@@ -22,7 +22,10 @@ use super::KeyError;
 /// `rustls-pki-types` does.
 const BASE64: GeneralPurpose = GeneralPurpose::new(
     &base64::alphabet::STANDARD,
-    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+        // As that reader did: the unused bits of the last character are not checked.
+        .with_decode_allow_trailing_bits(true),
 );
 
 /// The kind of a private-key section, by its label.
@@ -228,6 +231,15 @@ mod tests {
             private_key_der(text.as_bytes()).unwrap().1.as_slice(),
             [0, 1, 2, 3]
         );
+    }
+
+    /// The unused bits of the last base64 character are not checked, as the reader this module
+    /// replaced did not check them.
+    #[test]
+    fn unused_bits_of_the_last_character_are_ignored() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nQR==\n-----END PRIVATE KEY-----\n";
+        let (_, der) = private_key_der(pem.as_bytes()).unwrap();
+        assert_eq!(der.as_slice(), [0x41]);
     }
 
     #[test]
