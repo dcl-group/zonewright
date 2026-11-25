@@ -267,8 +267,14 @@ impl Provider for GoogleCloud {
         Call::list_zones()
             .observe(self, async {
                 let mut found: BTreeMap<DomainName, Vec<String>> = BTreeMap::new();
+                // Names seen that the lookup of an operation would not resolve.
+                let mut unlisted: BTreeSet<DomainName> = BTreeSet::new();
                 for zone in self.api.managed_zones(None).await? {
                     if !zone.usable() {
+                        // A name only unusable zones carry is one the lookup refuses.
+                        if let Some(name) = dns_name(&zone) {
+                            unlisted.insert(name);
+                        }
                         continue;
                     }
                     let (Some(name), Ok(id)) = (dns_name(&zone), zone.address()) else {
@@ -288,6 +294,17 @@ impl Provider for GoogleCloud {
                         // A configured managed zone is the one used, whatever else the project
                         // holds.
                         found.insert(name.clone(), vec![zone.address()?]);
+                    } else {
+                        // The lookup decides a configured name by its configured managed zone
+                        // alone and refuses it here; another zone of the project does not
+                        // stand in.
+                        found.remove(name);
+                        unlisted.insert(name.clone());
+                    }
+                }
+                for name in &unlisted {
+                    if !found.contains_key(name) {
+                        self.zones.forget(name);
                     }
                 }
                 let mut names = BTreeSet::new();

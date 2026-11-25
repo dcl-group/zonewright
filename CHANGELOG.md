@@ -601,7 +601,11 @@ list over its size limit, a delete of an SOA record, filters they do not apply).
   in the cache, and the operations after it went on writing to the zone it named; now they look the
   name up and fail with `Error::Config` or `Error::Rejected` before any write. Route 53's
   `list_zones` counts a zone its listing repeats as one zone and caches its identifier; before, it
-  counted it as two and cached nothing.
+  counted it as two and cached nothing. At Yandex Cloud and Google Cloud DNS a name with an entry in
+  `zone_ids` or `managed_zones` that the lookup refuses (the entry names a zone of another name, a
+  private one or none) is no longer listed and cached from the folder's or project's own public zone
+  of that name; before, the operations after `list_zones` wrote to that zone although the
+  configuration names another.
 - Hetzner: `list_zones` caches the identifier of a name only when its listing holds the name under
   one identifier, and drops one cached before otherwise. The API addresses a zone by its name, which
   is taken to mean that a project holds one zone of a name, but no source states it; before, a

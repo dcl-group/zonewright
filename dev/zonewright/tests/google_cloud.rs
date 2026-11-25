@@ -1564,6 +1564,31 @@ async fn google_cloud_list_zones_forgets_a_name_that_became_ambiguous() {
     assert_eq!(writes(&mock), 0);
 }
 
+/// A name whose configured managed zone the lookup refuses (a zone of another name, a private
+/// one, a missing one) is not cached by `list_zones` from the project's own public zone of
+/// that name: the operation after the listing fails as the one before it did and writes
+/// nothing (design section 3.8).
+#[tokio::test]
+async fn google_cloud_list_zones_caches_no_stand_in_for_a_refused_configured_zone() {
+    let mock = GoogleCloudMock::start(Seed::standard()).await;
+    for configured in ["example-net", "example-org-private", "missing-zone"] {
+        let mut config = settings(&mock);
+        config.managed_zones = Some(
+            [(ZONE.to_owned(), configured.to_owned())]
+                .into_iter()
+                .collect(),
+        );
+        let client =
+            GoogleCloud::new(config, credentials(&test_key().private_pem), &context()).unwrap();
+        let before = add(&client, "AAA").await.unwrap_err().kind();
+        let listed = client.list_zones().await.unwrap();
+        assert!(listed.iter().all(|z| z.name != zone()), "{configured}");
+        let after = add(&client, "AAA").await.unwrap_err();
+        assert_eq!(after.kind(), before, "{configured}: {after:?}");
+        assert_eq!(writes(&mock), 0, "{configured}");
+    }
+}
+
 /// A managed zone that the listing holds twice, under one identifier, is one zone and not a
 /// name that two zones carry: the operations work, `check` finds the zone, and `list_zones`
 /// lists the name once and caches its address.

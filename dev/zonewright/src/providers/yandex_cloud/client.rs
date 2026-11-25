@@ -266,9 +266,15 @@ impl Provider for YandexCloud {
         Call::list_zones()
             .observe(self, async {
                 let mut found: BTreeMap<DomainName, Vec<String>> = BTreeMap::new();
+                // Names seen that the lookup of an operation would not resolve.
+                let mut unlisted: BTreeSet<DomainName> = BTreeSet::new();
                 if let Some(folder) = &self.folder {
                     for zone in self.api.zones(folder).await? {
                         if !zone.is_public() {
+                            // A name only private zones carry is one the lookup refuses.
+                            if let Some(name) = zone.zone_name() {
+                                unlisted.insert(name);
+                            }
                             continue;
                         }
                         let (Some(name), Ok(id)) = (zone.zone_name(), path_id(&zone.id)) else {
@@ -287,6 +293,16 @@ impl Provider for YandexCloud {
                     {
                         // A configured ID is the one used, whatever the folder holds.
                         found.insert(name.clone(), vec![id.clone()]);
+                    } else {
+                        // The lookup decides a configured name by its configured ID alone
+                        // and refuses it here; a zone of the folder does not stand in.
+                        found.remove(name);
+                        unlisted.insert(name.clone());
+                    }
+                }
+                for name in &unlisted {
+                    if !found.contains_key(name) {
+                        self.zones.forget(name);
                     }
                 }
                 let mut names = BTreeSet::new();

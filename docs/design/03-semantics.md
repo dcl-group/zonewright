@@ -442,10 +442,12 @@ identifier can go stale when a zone is deleted and created again.
 - `list_zones` caches the identifier of a name only where an operation's lookup of that name would
   find it, by the same rule over the same zones. A name of the listing that several zones carry now,
   or whose zone is now unusable (disabled at Selectel, not active at Cloudflare, read-only at
-  Cloud.ru), loses an identifier cached before. The listing is the one call besides `check` that
-  sees such a change, and an operation after it must not go on with an identifier the listing
-  contradicts. A change that neither has seen is found by the provider's answer to the identifier,
-  as above.
+  Cloud.ru, only private at Yandex Cloud or Google Cloud DNS), loses an identifier cached before. A
+  name with a configured identifier (`zone_ids`, `managed_zones`) is decided by that identifier
+  alone, as in the lookup: when the lookup refuses it, the name is neither listed nor cached from
+  another zone of the folder or project. The listing is the one call besides `check` that sees such
+  a change, and an operation after it must not go on with an identifier the listing contradicts. A
+  change that neither has seen is found by the provider's answer to the identifier, as above.
 - A zone name that resolves to more than one zone is never resolved to "the first one" (decided by
   the maintainer on 2026-11-24, decision 85 of section 13.3). Where a client finds a zone's
   identifier by its name and the credentials see several zones of that name between which the

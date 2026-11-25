@@ -1487,6 +1487,32 @@ async fn yandex_cloud_list_zones_forgets_a_name_that_became_ambiguous() {
     assert_eq!(writes(&mock), 0);
 }
 
+/// A name whose configured zone ID the lookup refuses (the ID of a zone of another name, or of
+/// no zone) is not cached by `list_zones` from the folder's own public zone of that name: the
+/// operation after the listing fails as the one before it did and writes nothing (design
+/// section 3.8).
+#[tokio::test]
+async fn yandex_cloud_list_zones_caches_no_stand_in_for_a_refused_configured_zone() {
+    let mock = YandexCloudMock::start(Seed::standard()).await;
+    let other = mock.control().insert_zone("example.net", true);
+    for configured in [other, "dns0000000000missing".to_owned()] {
+        let mut config = settings(&mock);
+        config.zone_ids = Some(
+            [(ZONE.to_owned(), configured.clone())]
+                .into_iter()
+                .collect(),
+        );
+        let client =
+            YandexCloud::new(config, credentials(&test_key().private_pem), &context()).unwrap();
+        let before = add(&client, "AAA").await.unwrap_err().kind();
+        let listed = client.list_zones().await.unwrap();
+        assert!(listed.iter().all(|z| z.name != zone()), "{configured}");
+        let after = add(&client, "AAA").await.unwrap_err();
+        assert_eq!(after.kind(), before, "{configured}: {after:?}");
+        assert_eq!(writes(&mock), 0, "{configured}");
+    }
+}
+
 /// Zones with a configured ID (design section 11.3) are used by that ID after it was verified
 /// against the zone's name, without a folder; a configured ID of another zone is `Config`.
 #[tokio::test]
