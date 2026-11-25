@@ -13,7 +13,7 @@ desired-state diffing, no scheduling, no audit and no metrics.
 
 ## Status
 
-Version 0.2.3. The provider clients are implemented and tested against mocks. One client, Selectel
+Version 0.3.0. The provider clients are implemented and tested against mocks. One client, Selectel
 v2, is verified against the live API for TXT values, zone listing and the connection check; its
 record operations and the other clients are not yet.
 
@@ -26,7 +26,7 @@ not support with an `Unsupported` error rather than failing in some other way.
 
 ```toml
 [dependencies]
-zonewright = { version = "0.2", features = ["cloudflare", "inspector"] }
+zonewright = { version = "0.3", features = ["cloudflare", "inspector"] }
 ```
 
 No feature is enabled by default. A provider that is not compiled in is still a valid `ProviderId`;

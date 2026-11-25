@@ -6,6 +6,10 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.3.0 - 2026-11-25
+
 Incompatible with 0.2. This summary names the changes an application may have to act on; each is
 described under the heading given, "Changed" where none is given, with what to change.
 
