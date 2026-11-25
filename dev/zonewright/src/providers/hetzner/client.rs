@@ -4,7 +4,7 @@
 //! Zone identifiers are cached for the life of the client; a stale one is detected and resolved
 //! again (design section 3.8). Only zones in primary mode can be read or changed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use secrecy::{ExposeSecret as _, SecretString};
@@ -188,11 +188,18 @@ impl Provider for Hetzner {
             .await
     }
 
-    /// Every zone in primary mode, all pages. The identifiers are cached.
+    /// Every zone in primary mode, all pages. The identifier of a name the listing holds under
+    /// one identifier is cached.
+    ///
+    /// The API addresses a zone by its name as well as by its identifier, which is taken to mean
+    /// that one project holds one zone of a name; no source states it. So that nothing rests on
+    /// that reading, a name the listing holds under several identifiers is listed once and its
+    /// identifier is not cached (an identifier cached before is dropped): an operation on it
+    /// looks the zone up by its name, and the provider decides which zone that is.
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
             .observe(self, async {
-                let mut names = BTreeSet::new();
+                let mut ids: BTreeMap<DomainName, BTreeSet<u64>> = BTreeMap::new();
                 for zone in self.api.primary_zones().await? {
                     if zone.mode != PRIMARY {
                         continue;
@@ -200,10 +207,15 @@ impl Provider for Hetzner {
                     let Ok(name) = DomainName::parse(&zone.name) else {
                         continue;
                     };
-                    self.zones.insert(&name, &zone.id.to_string());
-                    names.insert(name);
+                    ids.entry(name).or_default().insert(zone.id);
                 }
-                Ok(names.into_iter().map(ZoneInfo::new).collect())
+                for (name, ids) in &ids {
+                    match ids.first() {
+                        Some(id) if ids.len() == 1 => self.zones.insert(name, &id.to_string()),
+                        _ => self.zones.forget(name),
+                    }
+                }
+                Ok(ids.into_keys().map(ZoneInfo::new).collect())
             })
             .await
     }

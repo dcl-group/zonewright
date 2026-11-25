@@ -520,6 +520,12 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   name up and fail with `Error::Config` or `Error::Rejected` before any write. Route 53's
   `list_zones` counts a zone its listing repeats as one zone and caches its identifier; before, it
   counted it as two and cached nothing.
+- Hetzner: `list_zones` caches the identifier of a name only when its listing holds the name under
+  one identifier, and drops one cached before otherwise. The API addresses a zone by its name, which
+  is taken to mean that a project holds one zone of a name, but no source states it; before, a
+  second zone of the name would have replaced the cached identifier with whichever was listed last,
+  and the operations after it would have read and written that zone instead of the one a lookup by
+  name finds.
 - DigitalOcean: a TXT value added to a name whose TXT records the listing reports without a TTL is
   created with the client's `ttl` setting, as a record that `set_rrset` adds to such a set is.
   Before, that create carried no TTL, and the record got whatever the provider applies to a record

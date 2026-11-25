@@ -1714,6 +1714,38 @@ async fn hetzner_zone_not_found() {
     assert!(matches!(e, Error::ZoneNotFound { .. }), "{e:?}");
 }
 
+/// A name that the listing holds under two identifiers is listed once and its identifier is
+/// not cached, and one cached before is dropped: the operation after it looks the zone up by its
+/// name and reads and writes the zone the provider answers with, not the one listed last.
+#[tokio::test]
+async fn hetzner_list_zones_caches_no_identifier_for_a_name_listed_twice() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let first = control.zone_id("example.org").unwrap();
+    assert_eq!(client.list_zones().await.unwrap().len(), 1);
+    let second = control.add_zone("example.org", "primary");
+    let zones = client.list_zones().await.unwrap();
+    assert_eq!(zones.len(), 1);
+    let lookups = mock.log().count(Some("GET"), ZONE);
+    let reads = mock.log().count(Some("GET"), RRSET);
+    add(&client, "AAA").await.unwrap();
+    assert_eq!(mock.log().count(Some("GET"), ZONE), lookups + 1);
+    // The first read already names the zone of the lookup, not the one listed last.
+    let read = mock.log().matching(Some("GET"), RRSET).remove(reads);
+    assert_eq!(
+        read.path,
+        format!("/v1/zones/{first}/rrsets/_acme-challenge/TXT")
+    );
+    let written: Vec<u64> = control
+        .rrsets()
+        .iter()
+        .filter(|r| r.name == RR && r.rtype == "TXT")
+        .map(|r| r.zone_id)
+        .collect();
+    assert_eq!(written, [first]);
+    assert_ne!(first, second);
+}
+
 /// Only zones in primary mode are listed, in pages fetched by number; the listing is complete or
 /// it fails.
 #[tokio::test]
