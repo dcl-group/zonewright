@@ -150,7 +150,10 @@ pub(super) struct Transferred {
 }
 
 /// What a record held counts against the decoded limit: the size of [`Transferred`] plus the
-/// octets of its owner name text and of its RDATA as held.
+/// octets of its owner name text and of its RDATA as held. Both are allocated at their length
+/// (the name is a clone, the RDATA shrunk to fit). The count leaves out the spare capacity of
+/// the vector that holds the records, which grows by doubling: the memory held can exceed the
+/// count by up to one more size of [`Transferred`] per record.
 fn decoded_size(record: &Transferred) -> usize {
     size_of::<Transferred>()
         .saturating_add(record.name.len())
