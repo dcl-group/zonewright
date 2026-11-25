@@ -628,5 +628,18 @@ Added later:
       documentation does not allow. `iat` stays the host's time. Rejected: setting `iat` back, which
       sends a claim the documentation does not describe and waits for the live run of item 41;
       keeping the full hour, which spends the allowance on nothing.
+103.  **The PEM armor of a signing key is read by the crate.** 2026-11-24. Section 6. Yandex Cloud
+      and Google Cloud DNS read an RSA key from PEM. `rustls-pki-types` 1.16.0, which read it,
+      collects the base64 text of a section in buffers it drops without wiping, so the key stayed in
+      freed memory in base64 after the client was built. `rsa_pem.rs` now finds the section and
+      decodes it itself, into zeroizing buffers allocated once at their final size, with the rules
+      of the reader it replaced (labels, text outside a section, whitespace in the body, missing
+      padding) and the same `KeyError` results, with one difference: a section of another label is
+      skipped without decoding its body, where a body that was not base64 failed the whole read. The
+      residue that remains is `serde_json`'s scratch buffer for the escaped `private_key` string of
+      the credentials JSON, stated in section 6. Rejected: accepting the residue as a limit of
+      `rustls-pki-types`, when the reader is a few dozen lines; a JSON parser of the crate's own for
+      the credentials, to remove the last residue, which is far more code to keep correct than the
+      gain.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

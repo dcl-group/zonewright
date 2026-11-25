@@ -25,10 +25,23 @@ Notes:
 - Backend calls: `aws_lc_rs::digest`, `aws_lc_rs::hmac` (tag verification through
   `aws_lc_rs::hmac::verify`, which is constant time),
   `aws_lc_rs::signature::{RsaKeyPair, RSA_PSS_SHA256, RSA_PKCS1_SHA256}`,
-  `aws_lc_rs::rand::SystemRandom`. PEM is read once, in `rsa_pem.rs`, with `rustls-pki-types`
-  (`PrivateKeyDer::from_pem_slice`), which distinguishes the two labels and skips text outside the
-  section; a PKCS#8 body goes to `RsaKeyPair::from_pkcs8`, a PKCS#1 body to `RsaKeyPair::from_der`.
-  A key that is not RSA is `KeyError`, reported by the client as `Error::Config`.
+  `aws_lc_rs::rand::SystemRandom`. PEM is read once, in `rsa_pem.rs`, by a reader of the crate's own
+  that follows the rules of the `rustls-pki-types` reader it replaced: it distinguishes the labels,
+  skips text outside a section and sections of other labels, and ignores whitespace in the body; a
+  PKCS#8 body goes to `RsaKeyPair::from_pkcs8`, a PKCS#1 body to `RsaKeyPair::from_der`. A key that
+  is not RSA is `KeyError`, reported by the client as `Error::Config`. The reader exists for the
+  memory the key passes through: `rustls-pki-types` 1.16.0 collects the base64 text of a section in
+  buffers of its own that it drops without wiping, and leaves the decoded bytes unwiped when
+  decoding fails partway. The crate's reader holds the base64 text of the key and the DER in
+  zeroizing buffers allocated once at their final size, so that no growth leaves a copy behind, and
+  wipes both whatever the outcome (decided on 2026-11-24, decision 103).
+- Limit: the key passes through one buffer the crate does not control before it reaches the reader.
+  Google Cloud DNS and Yandex Cloud parse the credentials JSON with `serde_json`
+  (`google_cloud/config.rs`, `yandex_cloud/config.rs`); the `private_key` string holds `\n` escapes,
+  so `serde_json` unescapes it in an internal scratch buffer that is not wiped, and copies of the
+  PEM text can remain in freed memory. The resulting string is wiped (`SecretString`); the scratch
+  buffer is not reachable from the crate. Parsing the key file without `serde_json` would mean a
+  JSON parser of the crate's own for one field, which is not done.
 - The key is parsed once at client construction and kept as the backend's key object; the DER bytes
   are not retained. (The earlier implementation kept the DER and re-parsed it for every signature,
   and proved the key type with a throwaway signature.)

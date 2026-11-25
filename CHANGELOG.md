@@ -520,6 +520,13 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   label in two (`é\.x.example.org.` was read as `xn--9ca.x.example.org.`), and any other escaped
   octet was mapped or rejected by IDNA. A label with only escapes, or with only non-ASCII
   characters, is read as before.
+- Yandex Cloud and Google Cloud DNS: the private key of the service account was left in freed memory
+  as base64 text after the client was built. The PEM reader of `rustls-pki-types` that read it
+  collects the text in buffers it does not wipe. The crate now reads the PEM armor itself and holds
+  the text and the decoded key only in buffers that are wiped. The same key files are read as
+  before; a section of another label in front of the key (a certificate) is now skipped without
+  decoding it, where a body there that was not base64 refused the key file. Not covered: the copy
+  `serde_json` makes while it unescapes the `private_key` string of the key file.
 - HTTP clients behind a `socks5h://` proxy: an endpoint whose host name is longer than the SOCKS5
   handshake has room for is refused with `Error::Config` when the client is built, naming the
   setting and the limit. Before, every request to it failed with `Error::Transient`, was repeated
