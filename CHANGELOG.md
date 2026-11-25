@@ -532,6 +532,11 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   second zone of the name would have replaced the cached identifier with whichever was listed last,
   and the operations after it would have read and written that zone instead of the one a lookup by
   name finds.
+- Cloudflare: a create answered with a 2xx status and an envelope that says `success: false` is
+  followed by the same new read as a create refused with a 4xx status, in `add_txt_value` and in the
+  record-level operations: when the value is there now, created by another writer after the
+  operation's read, the result is a retryable `Error::Conflict`. Before, such an answer was returned
+  as `Error::Rejected`, which an application does not repeat.
 - DigitalOcean: a TXT value added to a name whose TXT records the listing reports without a TTL is
   created with the client's `ttl` setting, as a record that `set_rrset` adds to such a set is.
   Before, that create carried no TTL, and the record got whatever the provider applies to a record

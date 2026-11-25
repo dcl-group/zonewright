@@ -154,10 +154,11 @@ impl PerRecord for Op<'_> {
             // create is followed by a new read (design section 3.5): our value found there now
             // was created by another writer after this operation's read, nothing was written,
             // and the repeat of the operation reports it present. Otherwise, or when the read
-            // fails, the refusal is the error.
+            // fails, the refusal is the error. A refusal is a 4xx answer or a 2xx one whose
+            // envelope says `success: false` (`Api::written`).
             Written::Refused(
                 e @ Error::Rejected {
-                    status: Some(400..=499),
+                    status: Some(200..=499),
                     ..
                 },
             ) => match self.read(zone, name).await {

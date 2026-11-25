@@ -3111,6 +3111,53 @@ async fn cloudflare_record_writes_are_sent_once() {
     assert_eq!(control.records().len(), 1);
 }
 
+/// A create refused with a 2xx answer whose envelope says `success: false` is followed by the
+/// same new read as a 4xx refusal: the value another writer created meanwhile makes it a
+/// retryable `Conflict`, in the TXT value operations and at the record level.
+#[tokio::test]
+async fn cloudflare_create_refused_in_a_2xx_envelope_is_read_again() {
+    const REFUSED: &str = r#"{"success":false,"errors":[{"code":81058,"message":"An identical record already exists."}],"messages":[],"result":null}"#;
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let hook = control.clone();
+    mock.faults().push(
+        Fault::on("POST", RECORDS)
+            .run(move || {
+                hook.insert_record("example.org", NAME, "TXT", "\"AAA\"", 120);
+            })
+            .respond(200, REFUSED),
+    );
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict, "{e:?}");
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 2);
+    assert_eq!(
+        add(&client, "AAA").await.unwrap(),
+        AddOutcome::AlreadyPresent
+    );
+
+    let hook = control.clone();
+    mock.faults().push(
+        Fault::on("POST", RECORDS)
+            .run(move || {
+                hook.insert_record("example.org", REC, "A", "192.0.2.1", 900);
+            })
+            .respond(200, REFUSED),
+    );
+    let wanted = rrset(REC, RecordType::A, None, &["192.0.2.1"]);
+    let e = client
+        .set_rrset(&zone(), &wanted, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict, "{e:?}");
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+}
+
 /// A create refused because another writer created the same value after the read is a
 /// retryable `Conflict` (the mock's refusal is invented; the client decides by a new read), and
 /// the repeat converges.
