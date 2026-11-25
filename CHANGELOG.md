@@ -696,6 +696,8 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
 - `zonewright-mock`: the Cloudflare mock compares the `name` of a zone listing exactly, and the
   `name` of a record listing after lowercasing only. Before, it also trimmed white space and a
   trailing dot, so a name sent with a trailing dot was found.
+- `zonewright-mock`: the Yandex Cloud mock refuses a `filter` in the zone listing with `400`, as it
+  does in the record set listing. Before, the listing ignored it.
 
 ## 0.2.3 - 2026-11-16
 

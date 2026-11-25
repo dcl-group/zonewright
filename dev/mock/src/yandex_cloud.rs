@@ -62,8 +62,9 @@
 //!   CNAME next to other data are refused with `400` and code 3 (`INVALID_ARGUMENT`);
 //! - `listRecordSets` returns the record sets in the order they were created, names absolute
 //!   (or, with [`Control::set_listing_names`], relative to the zone, `@` for the apex), and
-//!   refuses a `filter` (the client lists whole zones; a mock that ignored the filter would hide
-//!   a client that relied on it); its page token is an offset, and any other token is `400`.
+//!   refuses a `filter`, as does `DnsZone.list` (the client lists whole lists; a mock that
+//!   ignored the filter would hide a client that relied on it); its page token is an offset, and
+//!   any other token is `400`.
 //!
 //! Error texts are invented.
 //!
@@ -947,6 +948,9 @@ async fn zones_list(
     if let Err(response) = authorize(&state, &headers) {
         return response;
     }
+    if q.contains_key("filter") {
+        return invalid("this mock does not implement filter");
+    }
     let inner = lock(&state);
     let Some(folder) = q.get("folderId") else {
         return invalid("folderId is required");
@@ -1418,7 +1422,14 @@ async fn operation_get(
 
 #[cfg(test)]
 mod tests {
-    use super::{absolute, check_data, rfc3339};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Query, State};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+
+    use super::{Inner, Seed, absolute, check_data, rfc3339, zones_list};
+    use crate::changes::Changes;
 
     #[test]
     fn data_follow_the_record_types_page() {
@@ -1482,5 +1493,31 @@ mod tests {
             Some("_a.example.org.")
         );
         assert_eq!(absolute("x.example.net.", zone), None);
+    }
+
+    /// The zone listing refuses `filter`, as the record set listing does.
+    #[tokio::test]
+    async fn the_zone_listing_refuses_a_filter() {
+        let seed = Seed::standard();
+        let folder = seed.folder_id.clone();
+        let mut inner = Inner::new(seed, Changes::new(), "http://127.0.0.1/iam".into());
+        inner.tokens.insert("t".into(), false);
+        let state = Arc::new(Mutex::new(inner));
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer t"));
+        let list = |extra: Option<(&str, &str)>| {
+            let mut q = HashMap::from([("folderId".to_owned(), folder.clone())]);
+            if let Some((k, v)) = extra {
+                q.insert(k.to_owned(), v.to_owned());
+            }
+            zones_list(State(state.clone()), headers.clone(), Query(q))
+        };
+        assert_eq!(list(None).await.status(), StatusCode::OK);
+        assert_eq!(
+            list(Some(("filter", "zone=\"example.org.\"")))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }
