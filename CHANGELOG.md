@@ -42,8 +42,12 @@ resolver over. Two `Caa` values whose tags differ only in case are equal, and Gc
 Azure DNS read a CAA record with an upper-case tag as canonical data. `SkippedRrset::type_name`
 replaces every character outside printable ASCII, where it removed control characters only. Three
 clients name a missing settings key in another error text. Under "Fixed": DigitalOcean creates a TXT
-value in a set whose listing states no TTL with the client's `ttl`, and more answers that quote a
-credential in an encoding have their error detail replaced by the "withheld" text.
+value in a set whose listing states no TTL with the client's `ttl`, more answers that quote a
+credential in an encoding have their error detail replaced by the "withheld" text, an operation
+after `list_zones` fails with `Error::Config` or `Error::Rejected` where the listing showed that its
+zone's name is now ambiguous or its zone unusable, Cloudflare answers `Error::Conflict` instead of
+`Error::Rejected` for a create refused in a 2xx envelope when another writer created the value, and
+Timeweb Cloud refuses a record plan it cannot complete before its first request.
 
 Timing and load. The RFC 2136 client divides `connect_timeout` among the addresses of its server, so
 the first address has a share of it. A write that completes through a polled operation (Hetzner,
