@@ -142,12 +142,14 @@ an unterminated quote or a quoted string next to an unquoted one, is not decoded
 non-canonical data at record level (section 4.9) and a foreign value in the TXT value operations
 (section 3.5), which leave it as it is; a read never fails because of it.
 
-Two clients read by a rule of their own, shared by their record level and their TXT value operations
-so that both agree on what a record holds: Selectel v2 reads only quoted content, as `Presentation`,
-and Yandex Cloud reads the master-file strings its documentation names (section 11.2). Yandex
-Cloud's rule, and the one Route 53 reads TXT by at record level, take strings with nothing between
-them for text whose meaning is not established, as they did in 0.2.3: that is each client's own
-rule, not the parser's, and the provider reading does not change it.
+Three clients read by a rule of their own, shared by their record level and their TXT value
+operations so that both agree on what a record holds: Selectel v2 reads only quoted content, as
+`Presentation`, Yandex Cloud reads the master-file strings its documentation names, and Route 53
+reads quoted strings with its documented octal escapes, or one unquoted word without whitespace or
+backslash (section 11.2). Yandex Cloud's rule takes strings with nothing between them for text whose
+meaning is not established, as it did in 0.2.3: that is the client's own rule, not the parser's, and
+the provider reading does not change it. Route 53's rule reads such strings joined, as the provider
+reading does.
 
 Until a source establishes how a provider treats quotes, backslashes, spaces and non-ASCII bytes in
 TXT, its client sets `txt_plain_only` and accepts only `Txt::is_plain` values in the TXT value

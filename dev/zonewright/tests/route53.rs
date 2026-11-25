@@ -505,13 +505,13 @@ async fn route53_add_is_idempotent() {
 }
 
 /// Removing an absent value next to foreign ones writes nothing; adding and removing our value
-/// leaves the foreign values (one of them in a spelling the client does not decode) and the TTL
-/// exactly as they were. A single foreign value is never a reason to delete the rrset.
+/// leaves the foreign values (one of them spelled with an escape) and the TTL exactly as they
+/// were. A single foreign value is never a reason to delete the rrset.
 #[tokio::test]
 async fn route53_never_removes_foreign_value() {
     let (mock, client) = setup().await;
     let control = mock.control();
-    // `\101` is an octal escape ("A") in the API's TXT syntax.
+    // `\101` is an octal escape ("A") in the API's TXT syntax: the second value is "oursA".
     control.insert_rrset(ZID, NAME, "TXT", 600, &["\"foreign\"", "\"ours\\101\""]);
     let original = control.rrset(NAME, "TXT").unwrap();
 
@@ -551,6 +551,50 @@ async fn route53_never_removes_foreign_value() {
     );
     assert_eq!(writes(&mock), before);
     assert_eq!(control.txt_values(other), ["foreign"]);
+}
+
+/// The TXT value operations read a record as `get_rrset` does: the documented octal escapes are
+/// decoded, and quoted strings with nothing between them are joined. A value is found and
+/// removed in the spelling another writer used, and the other values stay.
+#[tokio::test]
+async fn route53_txt_values_read_records_as_get_rrset_does() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    control.insert_rrset(
+        ZID,
+        NAME,
+        "TXT",
+        600,
+        &["\"foreign\"", "\"ours\\101\"", "\"tw\"\"o\""],
+    );
+    let read = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    for value in ["oursA", "two"] {
+        assert!(
+            read.records().contains(&txt(value).to_data().unwrap()),
+            "{value}: {read:?}"
+        );
+        assert_eq!(
+            add(&client, value).await.unwrap(),
+            AddOutcome::AlreadyPresent,
+            "{value}"
+        );
+    }
+    assert_eq!(writes(&mock), 0);
+    assert_eq!(
+        remove(&client, "oursA").await.unwrap(),
+        RemoveOutcome::Removed
+    );
+    assert_eq!(
+        remove(&client, "two").await.unwrap(),
+        RemoveOutcome::Removed
+    );
+    let after = control.rrset(NAME, "TXT").unwrap();
+    assert_eq!(after.ttl, 600);
+    assert_eq!(after.values, ["\"foreign\""]);
 }
 
 /// The last value is removed by a batch that deletes the rrset exactly as read (TTL and value)

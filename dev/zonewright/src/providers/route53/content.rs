@@ -159,20 +159,31 @@ fn write_svcb(data: &RecordData) -> Option<String> {
 
 // ---- Quoted strings: TXT and SPF -----------------------------------------------------------------
 
-/// TXT: quoted strings joined into one value (design section 4.4). Text that does not start
-/// with a quotation mark is the value itself, as the TXT value operations read it (`Auto`).
-// Source: "Supported DNS record types", TXT: "one or more strings that are enclosed in double
-// quotation marks"; octal escapes; `\"`.
+/// TXT: the record's value.
 fn read_txt(text: &str) -> Option<RecordData> {
+    txt_value(text)?.to_data().ok()
+}
+
+/// The value of a TXT record's text, the one reading of the record operations and the TXT value
+/// operations, so that both agree on what a record holds (design section 4.4). Quoted strings,
+/// with whitespace or nothing between them, are decoded with their octal escapes and joined;
+/// text without a quotation mark, a backslash or whitespace is the value itself. Anything else
+/// is `None`: non-canonical data at record level, a foreign value kept as it is in the TXT
+/// value operations.
+// Source: "Supported DNS record types", TXT: "one or more strings that are enclosed in double
+// quotation marks"; octal escapes; `\"`. Strings with nothing between them are read joined, as
+// the provider reading of other clients reads them (design section 4.4); the page shows strings
+// separated by a space.
+pub(super) fn txt_value(text: &str) -> Option<Txt> {
     let trimmed = text.trim();
     let bytes = if trimmed.starts_with('"') {
-        strings(trimmed)?.concat()
+        strings(trimmed, true)?.concat()
     } else if trimmed.contains('\\') || trimmed.contains(char::is_whitespace) {
         return None;
     } else {
         trimmed.as_bytes().to_vec()
     };
-    Txt::new(bytes).ok()?.to_data().ok()
+    Txt::new(bytes).ok()
 }
 
 /// TXT: the value cut into 255-octet quoted strings.
@@ -196,7 +207,7 @@ fn write_txt(data: &RecordData) -> Option<String> {
 // Source: "Supported DNS record types", SPF: the example is a quoted string as for TXT.
 fn read_spf(text: &str) -> Option<RecordData> {
     let mut wire = Vec::new();
-    for string in strings(text.trim())? {
+    for string in strings(text.trim(), false)? {
         push_character_string(&mut wire, &string)?;
     }
     RecordData::from_wire(SPF, &wire).ok()
@@ -218,10 +229,11 @@ fn write_spf(data: &RecordData) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The decoded strings of text made of quoted strings separated by whitespace. `None` for
-/// anything else: text outside quotes, an unterminated string, an escape that is not three
-/// octal digits of at most `377`, a string longer than 255 octets.
-fn strings(text: &str) -> Option<Vec<Vec<u8>>> {
+/// The decoded strings of text made of quoted strings separated by whitespace, or with nothing
+/// between them where `adjacent` allows it. `None` for anything else: text outside quotes, an
+/// unterminated string, an escape that is not three octal digits of at most `377`, a string
+/// longer than 255 octets.
+fn strings(text: &str, adjacent: bool) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     let mut rest = text.trim_start();
     if rest.is_empty() {
@@ -230,7 +242,10 @@ fn strings(text: &str) -> Option<Vec<Vec<u8>>> {
     while !rest.is_empty() {
         let (string, tail) = quoted(rest)?;
         out.push(string);
-        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+        if !tail.is_empty()
+            && !tail.starts_with(char::is_whitespace)
+            && !(adjacent && tail.starts_with('"'))
+        {
             return None;
         }
         rest = tail.trim_start();
@@ -508,6 +523,37 @@ mod tests {
             read(RecordType::TXT, "plain"),
             Txt::new("plain").unwrap().to_data().unwrap()
         );
+    }
+
+    /// The record operations and the TXT value operations read a TXT record through the same
+    /// function, so they agree on every text.
+    #[test]
+    fn txt_text_has_one_reading() {
+        let value = |text: &str| Some(Txt::new(text).unwrap());
+        for (text, expected) in [
+            ("\"a\" \"b\"", value("ab")),
+            // Strings with nothing between them are joined.
+            ("\"a\"\"b\"", value("ab")),
+            ("\"a\\\"\"\"b\"", value("a\"b")),
+            // The documented octal escapes.
+            ("\"\\141\"", value("a")),
+            ("\"caf\\351\"", Some(Txt::new(b"caf\xe9".to_vec()).unwrap())),
+            ("plain", value("plain")),
+            // Unquoted text with whitespace or a backslash is not read.
+            ("a b", None),
+            ("a\\141", None),
+            ("\"a\"x", None),
+            ("\"a\\9\"", None),
+        ] {
+            assert_eq!(txt_value(text), expected, "{text}");
+            let data = read(RecordType::TXT, text);
+            match &expected {
+                Some(txt) => assert_eq!(data, txt.to_data().unwrap(), "{text}"),
+                None => assert!(!data.is_canonical(), "{text}"),
+            }
+        }
+        // SPF keeps one character-string per quoted string and needs a space between them.
+        assert!(!read(SPF, "\"a\"\"b\"").is_canonical());
     }
 
     #[test]

@@ -245,8 +245,9 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   not change how a client reads a provider's answer: a TXT record that a provider returns as quoted
   strings with nothing between them is read as the strings joined, and SVCB or HTTPS parameters that
   run into each other as several parameters, by `list_rrsets`, `get_rrset` and the TXT value
-  operations, exactly as in 0.2.3. Yandex Cloud, and Route 53 in `list_rrsets` and `get_rrset`, took
-  such TXT text for data whose meaning is not established in 0.2.3 and still do.
+  operations, exactly as in 0.2.3. Yandex Cloud took such TXT text for data whose meaning is not
+  established in 0.2.3 and still does; Route 53 did in `list_rrsets` and `get_rrset` and now reads
+  it joined there too ("Fixed").
 - `RecordData::from_wire` refuses SVCB and HTTPS data whose `mandatory` parameter lists its keys out
   of strictly increasing order or lists one twice (RFC 9460 section 8; section 2.2 calls such a
   record malformed): `RecordError::Syntax`, "the keys of the mandatory parameter are not in strictly
@@ -592,6 +593,15 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   not state, is refused with `Error::Protocol` before its first request. Before, the creates that
   come first in a plan were sent and the step that could not be written failed afterwards, so a
   replaced set was left with its old and its new values and the error said `maybe_applied`.
+- Route 53: `list_rrsets` and `get_rrset` on the one hand and `add_txt_value` and `remove_txt_value`
+  on the other read a TXT record by one rule. Before, they disagreed on two documented spellings: a
+  value written with an octal escape (`"\141"`) was read as a value by the record operations and
+  taken for a foreign value by the TXT value operations, so `remove_txt_value` of the value
+  `get_rrset` showed answered `NotPresent`; and quoted strings with nothing between them (`"a""b"`)
+  were non-canonical data for the record operations and the value `ab` for the TXT value operations.
+  Both now read octal escapes and join such strings. Unquoted text with whitespace or a backslash is
+  read by neither: non-canonical data at record level, a foreign value the TXT value operations
+  leave as it is, where those read it as the text itself.
 - Selectel v2: a write without a requested TTL to an rrset whose stated TTL is above 2147483647
   sends that TTL back, as for any other existing rrset. Before, such a TTL, which the record model
   cannot hold, was replaced with the client's `ttl` setting.

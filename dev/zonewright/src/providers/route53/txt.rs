@@ -16,11 +16,13 @@
 //! means the hosted zone is gone (a recreated zone): nothing was written; the zone is looked up
 //! again by the repeat.
 //!
-//! TXT dialect (design sections 4.4 and 11.2): read `Auto`, write `Presentation`. Values are
-//! quoted strings of at most 255 characters each. The API writes bytes outside printable ASCII
-//! as `\ooo` octal escapes, unlike the decimal `\DDD` of zone files, so a value with any
-//! backslash is not decoded: it is a foreign value kept as it is and never equal to a value of
-//! this client (plain values contain no backslash).
+//! TXT dialect (design sections 4.4 and 11.2): read by the record level's own rule
+//! (`content::txt_value`), write `Presentation`. Values are quoted strings of at most 255
+//! characters each. The API writes bytes outside printable ASCII as `\ooo` octal escapes,
+//! unlike the decimal `\DDD` of zone files; they are read as the record level reads them, so a
+//! value read here is the value `get_rrset` shows. Text that rule does not read is a foreign
+//! value kept as it is and never equal to a value of this client. Values added are plain, so
+//! the `Presentation` text written for them has no escape.
 // Source: Developer Guide, "Supported DNS record types", TXT
 // (https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/ResourceRecordTypes.html#TXTFormat):
 // strings "enclosed in double quotation marks", "A single string can include up to 255
@@ -42,9 +44,6 @@ use super::client::Route53;
 
 /// The record type of every change this file sends.
 const TXT: &str = "TXT";
-
-/// How TXT values are read.
-const READ: TxtDialect = TxtDialect::Auto;
 
 /// How a value being added is written.
 const WRITE: TxtDialect = TxtDialect::Presentation;
@@ -241,11 +240,7 @@ fn txt_set(rrset: Rrset) -> TxtSet<String, Rrset> {
 /// The value of a record, or `None` for text this client does not decode (see the module
 /// documentation): kept as it is and never equal to a value.
 fn decode(text: &str) -> Option<Txt> {
-    if text.contains('\\') {
-        None
-    } else {
-        READ.read(text)
-    }
+    super::content::txt_value(text)
 }
 
 /// The values to write: those kept, exactly as read, then the value added.
