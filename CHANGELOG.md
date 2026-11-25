@@ -6,6 +6,12 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.3.1 - 2026-11-25
+
+Compatible with 0.3.0.
+
 ### Changed
 
 - A method of `AnyProvider` builds the selected client's future on the heap: one allocation per
