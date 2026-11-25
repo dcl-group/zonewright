@@ -183,7 +183,9 @@ impl Request {
         self
     }
 
-    /// Adds a header that carries no secret.
+    /// Adds a header. A value that carries a secret must come from [`sensitive_value`], which
+    /// builds it in a zeroizing buffer and marks it sensitive (as [`Request::secret_header`]
+    /// does), and the secret must be registered with the client's scrubber.
     pub(crate) fn header(mut self, name: HeaderName, value: HeaderValue) -> Request {
         self.headers.push((name, value));
         self
