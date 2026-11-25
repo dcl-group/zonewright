@@ -113,6 +113,8 @@ const SOCKS_HANDSHAKE_BUFFER: usize = 262;
 /// `write_to_buf` of `NegotiationReq`, `ProxyReq` and `AuthenticationReq`).
 const SOCKS_HANDSHAKE_FIXED: usize = 3 + 3 + 4;
 const SOCKS_AUTH_FIXED: usize = 3;
+/// The longest target host name a `socks5h` proxy without credentials can be asked for.
+const SOCKS_NAME_MAX: usize = SOCKS_HANDSHAKE_BUFFER - SOCKS_HANDSHAKE_FIXED;
 
 /// The kind of proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,7 +268,8 @@ impl ProxySetting {
     /// proxy and its host name is longer than the SOCKS5 handshake has room for: `hyper-util`
     /// would fail every connection to it, before the `CONNECT` request, with an error that does
     /// not name the cause (see the module documentation). The error names the setting and the
-    /// limit, not the host.
+    /// rule, not the host; it does not state the room left for this proxy, from which the
+    /// length of the password would follow.
     pub(crate) fn check_endpoint(&self, key: &str, url: &Url) -> Result<(), Error> {
         let Some(room) = self.name_room else {
             return Ok(());
@@ -280,8 +283,9 @@ impl ProxySetting {
         Err(Error::Config {
             detail: Detail::new(&format!(
                 "{key} names a host of {} bytes; a SOCKS5 proxy that resolves names (socks5h) can \
-                 be asked for at most {room} with these proxy.username and proxy.password, which \
-                 share one handshake buffer with the host name",
+                 be asked for at most {SOCKS_NAME_MAX} bytes, less {SOCKS_AUTH_FIXED} and the \
+                 lengths of proxy.username and proxy.password when the proxy has credentials, \
+                 which share one handshake buffer with the host name",
                 name.len()
             )),
             maybe_applied: false,

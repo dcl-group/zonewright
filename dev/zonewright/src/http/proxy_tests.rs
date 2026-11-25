@@ -885,7 +885,7 @@ fn host_name(len: usize) -> String {
 /// `hyper-util` writes the whole SOCKS5 handshake into one 262-byte buffer, so with credentials
 /// of 128 bytes a `socks5h` proxy is asked for a host name of at most 121 bytes: the handshake for
 /// a longer one fails before its `CONNECT` request. An endpoint whose host does not fit is
-/// `Error::Config` when the client is built, naming the setting and the limit; with `socks5` the
+/// `Error::Config` when the client is built, naming the setting and the rule; with `socks5` the
 /// name is resolved by the client and an address is sent, and an excluded host is reached
 /// directly, so neither is limited.
 #[cfg(feature = "socks")]
@@ -911,7 +911,10 @@ async fn a_host_name_too_long_for_the_socks5_handshake_is_refused_at_constructio
     let e = Endpoint::parse("dns_url", &format!("https://{long}/v1"), &ctx).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Config);
     let text = e.to_string();
-    assert!(text.contains("dns_url") && text.contains("121"), "{text}");
+    // The text states the rule and not the room left with this proxy's credentials, from which
+    // the length of the password would follow.
+    assert!(text.contains("dns_url") && text.contains("252"), "{text}");
+    assert!(!text.contains("121"), "{text}");
     assert!(!text.contains(&long), "{text}");
     for ctx in [
         context("socks5", Vec::new()),

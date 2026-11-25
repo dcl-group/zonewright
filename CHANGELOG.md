@@ -575,7 +575,8 @@ list over its size limit, a delete of an SOA record, filters they do not apply).
   `serde_json` makes while it unescapes the `private_key` string of the key file.
 - HTTP clients behind a `socks5h://` proxy: an endpoint whose host name is longer than the SOCKS5
   handshake has room for is refused with `Error::Config` when the client is built, naming the
-  setting and the limit. Before, every request to it failed with `Error::Transient`, was repeated
+  setting and the rule (not the room left with this proxy's credentials, which would give away the
+  length of the password). Before, every request to it failed with `Error::Transient`, was repeated
   when idempotent, and the error did not say why. The handshake holds the credentials and the host
   name in one 262-byte buffer of `hyper-util`, so the host name can be at most 249 bytes less the
   username and password together (121 bytes with the 128 bytes of credentials the crate accepts), or
