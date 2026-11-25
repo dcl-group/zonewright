@@ -97,7 +97,9 @@ use crate::rrsets::{
     self, Listing, PerRecord, RecordUpdate as LayerUpdate, RecordsRead, RrsetBase, SetTtl, Stored,
 };
 
-use super::api::{Filter, NewRecord, Record, RecordUpdate, Written, filter_for, owner, stated_ttl};
+use super::api::{
+    Filter, MAX_RECORDS, NewRecord, Record, RecordUpdate, Written, filter_for, owner, stated_ttl,
+};
 use super::client::Ovh;
 
 /// How TXT data is read: quoted text as zone-file text, anything else as the value (module
@@ -315,6 +317,14 @@ impl RrsetBase for Ovh {
 
     fn locks(&self) -> &NameLocks {
         &self.locks
+    }
+
+    /// The client's own bound, not a documented limit of the provider: a read of more records
+    /// fails (`api::MAX_RECORDS`), so a set that grew past it could no longer be read, replaced
+    /// or deleted. At the apex and for a name with a backslash escape the listing a read makes
+    /// counts every record of the type in the zone, which this bound on the set does not cover.
+    fn max_records(&self) -> Option<usize> {
+        Some(MAX_RECORDS)
     }
 
     fn can_send(&self, rtype: RecordType, data: &RecordData) -> bool {

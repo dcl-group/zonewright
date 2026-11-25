@@ -103,7 +103,11 @@ use super::records::Unstated;
 /// N + 1 requests; at the apex, and for a name with a backslash escape, the listing is filtered
 /// by type only, so the read costs every record of that type in the zone plus one. A zone
 /// listing costs the zone's records plus one. A read of more than 1000 records fails with
-/// `Error::Protocol` instead of returning part of them. The type and name of every record are
+/// `Error::Protocol` instead of returning part of them; so that a name stays readable, a
+/// `set_rrset` of more than 1000 records and an `add_txt_value` to a name that holds 1000 TXT
+/// records are refused with `Error::InvalidInput` before anything is written. At the apex and
+/// for a name with a backslash escape, where the read counts every record of the type in the
+/// zone, that bound does not cover the zone's other names. The type and name of every record are
 /// compared exactly on the client's side. Reads report the staged state (see above).
 ///
 /// The requests for the records of one read are made four at a time, each with its own

@@ -30,7 +30,8 @@ parameter written `key<number>` as wire-form octets also when the key has a name
 refused. `TargetName::parse` refuses a label that mixes a literal non-ASCII character with an escape
 ("Fixed"). A client built with a context whose proxy is a `socks5h://` proxy refuses an endpoint
 whose host name does not fit its handshake ("Fixed"). A stored configuration written as a JSON array
-is refused.
+is refused. OVHcloud refuses a write that would give a name more than 1000 records of a type, the
+most its read takes.
 
 Another error or result for the same situation. `TargetName::from_wire` reports a truncated name, a
 compression pointer and trailing data with variants of their own, no longer as `BadLabelLength`.
@@ -286,6 +287,13 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   `SetOutcome::Created`, as before. Before, it was written with the TTL of the disabled records, so
   the TTL of the new set depended on records `get_rrset` does not show. A set with a published
   record keeps its TTL, as before.
+- OVHcloud: a `set_rrset` of more than 1000 records is refused with `Error::InvalidInput` before any
+  request, and an `add_txt_value` to a name whose TXT records the read finds to be 1000 already is
+  refused with `Error::InvalidInput` before it writes. A read of more than 1000 records fails with
+  `Error::Protocol`, so before, such a write succeeded and left a set that no later read,
+  replacement or deletion of the crate could handle. 1000 is the client's own bound on a read, not a
+  documented limit of the provider. At the apex and for a name with a backslash, where a read counts
+  every record of the type in the zone, the bound does not cover the zone's other names.
 - `SkippedRrset::type_name` (and `SkippedRrset::new`): every character outside printable ASCII (0x21
   to 0x7E) is replaced with U+FFFD before the name is cut to 32 characters. Before, control
   characters were removed and everything else was kept, so a type name in a provider's answer could

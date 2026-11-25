@@ -25,7 +25,7 @@ use crate::record::{RecordType, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::values::{PerRecord, PerRecordRead, TxtBase, TxtRecord, WriteTtl};
 
-use super::api::{NewRecord, TXT, Written};
+use super::api::{MAX_RECORDS, NewRecord, TXT, Written};
 use super::client::Ovh;
 use super::records::{Handle, TXT_READ, TXT_WRITE, Unstated, outside_zone, ttl_of};
 
@@ -100,6 +100,11 @@ impl PerRecord for Ovh {
             ttl,
         };
         self.api.create_record(zone, &record).await
+    }
+
+    /// The client's own bound on a read (`records.rs`, `max_records`).
+    fn max_records(&self) -> Option<usize> {
+        Some(MAX_RECORDS)
     }
 
     async fn delete(

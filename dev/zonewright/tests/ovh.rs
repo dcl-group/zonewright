@@ -2522,6 +2522,46 @@ async fn ovh_record_delete_not_found_reads_again() {
     );
 }
 
+/// A read of more than 1000 records fails, so no write may make a name and type hold more: a
+/// `set_rrset` of 1001 records is refused before any request, and so is an add of a TXT value to a
+/// name that already holds 1000 TXT records, once its read has found them. Nothing is written,
+/// and the set stays readable.
+#[tokio::test]
+async fn ovh_never_grows_a_set_past_what_it_reads_back() {
+    let (mock, client) = setup().await;
+    let addresses: Vec<String> = (0..1001)
+        .map(|i| format!("10.0.{}.{}", i / 250, i % 250 + 1))
+        .collect();
+    let texts: Vec<&str> = addresses.iter().map(String::as_str).collect();
+    let owner = "big.example.org";
+    let err = client
+        .set_rrset(
+            &zone(),
+            &rr(owner, RecordType::A, None, &texts),
+            Expect::Any,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert!(!err.maybe_applied());
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+
+    let control = mock.control();
+    for i in 0..1000 {
+        control.insert_record("example.org", NAME, "TXT", &format!("\"v{i}\""), Some(60));
+    }
+    let err = add(&client, "new").await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert_eq!(writes(&mock), 0);
+    // A value the name holds already is found, and a removal still works.
+    assert_eq!(
+        add(&client, "v7").await.unwrap(),
+        AddOutcome::AlreadyPresent
+    );
+    assert_eq!(remove(&client, "v7").await.unwrap(), RemoveOutcome::Removed);
+    assert_eq!(add(&client, "new").await.unwrap(), AddOutcome::Appended);
+}
+
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
 fn live_env(key: &str) -> String {

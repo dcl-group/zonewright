@@ -176,6 +176,13 @@ pub(crate) trait PerRecord: TxtBase {
         record: &TxtRecord<Self::Handle>,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
+    /// Most TXT records the name may hold for the client to read them back (OVHcloud reads each
+    /// record on its own and stops at a bound). An add to a name whose read found this many
+    /// records is `Error::InvalidInput` before anything is written. `None`: no such bound.
+    fn max_records(&self) -> Option<usize> {
+        None
+    }
+
     /// Deletes the records holding `value` without having read them. Called only after `read`
     /// returned [`PerRecordRead::Unavailable`]; a client that never does keeps this default.
     fn delete_blind(
@@ -374,6 +381,19 @@ pub(crate) async fn add_per_record<B: PerRecord>(
         PerRecordRead::Records(records) => {
             if records.iter().any(|record| holds(record, value)) {
                 return Ok(AddOutcome::AlreadyPresent);
+            }
+            if backend
+                .max_records()
+                .is_some_and(|max| records.len() >= max)
+            {
+                return Err(Error::InvalidInput {
+                    detail: Detail::constant(
+                        "the name holds the most TXT records the client reads back; another \
+                         one would make the name unreadable",
+                    ),
+                    code: None,
+                    maybe_applied: false,
+                });
             }
             if records.is_empty() {
                 backend

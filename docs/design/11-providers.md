@@ -658,7 +658,11 @@ Behavior that the design fixes because the generic sections cannot:
   with `fieldType` and, except at the apex or for a name with a backslash, `subDomain` (pattern
   filters, LIKE and ILIKE; assumed never to leave out an exact match), then read each record (N + 1
   requests; at the apex every record of the type; at most 1000 records, else `Protocol`), and
-  compare type and name exactly. The requests for the records are made four at a time
+  compare type and name exactly. So that a set stays readable, a write never makes it larger: a
+  `set_rrset` of more than 1000 records is `InvalidInput` before any request (`max_records`), and an
+  `add_txt_value` to a name whose read found 1000 TXT records is `InvalidInput` before it writes. At
+  the apex and for a name with a backslash the read counts every record of the type in the zone,
+  which this bound on the set does not cover. The requests for the records are made four at a time
   (`READS_AT_ONCE`; decided by the maintainer on 2026-11-24, decision 88 of section 13.3; before,
   one after another, N + 1 round trips under the name lock). They run inside the operation's own
   future, not in tasks: they are canceled with it, stay under its name lock, and report to the call

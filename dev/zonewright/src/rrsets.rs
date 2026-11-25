@@ -137,9 +137,11 @@ pub(crate) trait RrsetBase: Send + Sync {
     /// The per-name locks of the client's `Context`.
     fn locks(&self) -> &NameLocks;
 
-    /// Most records one rrset holds at the provider, disabled ones included. `None`: no
-    /// documented limit. A requested set over it is `Error::InvalidInput` before any request; a
-    /// write that would exceed it with the disabled records kept is refused after the read.
+    /// Most records one rrset holds at the provider, disabled ones included: the provider's
+    /// documented limit, or the most the client can read back where that is lower (OVHcloud).
+    /// `None`: neither is known. A requested set over it is `Error::InvalidInput` before any
+    /// request; a write that would exceed it with the disabled records kept is refused after
+    /// the read.
     fn max_records(&self) -> Option<usize> {
         None
     }
@@ -660,7 +662,7 @@ fn check_set<B: RrsetBase>(
         .is_some_and(|max| rrset.records().len() > max)
     {
         return Err(invalid(
-            "the rrset has more records than the provider accepts",
+            "the rrset has more records than the provider accepts or the client reads back",
         ));
     }
     Ok(())
@@ -914,7 +916,7 @@ fn check_new<B: RrsetBase>(backend: &B, rtype: RecordType, data: &RecordData) ->
 }
 
 fn too_many() -> Error {
-    invalid("the rrset would hold more records than the provider accepts")
+    invalid("the rrset would hold more records than the provider accepts or the client reads back")
 }
 
 /// Runs `once` again after an `Error::Conflict` when the provider checks preconditions
