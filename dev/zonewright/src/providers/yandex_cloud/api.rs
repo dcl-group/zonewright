@@ -70,9 +70,13 @@ use crate::redact::{Detail, SecretSlot};
 // Source: DnsZone.list and DnsZone.listRecordSets, `pageSize` ("The maximum value is 1000").
 const PAGE_SIZE: &str = "1000";
 
-/// Lifetime of a signed JWT: the documented maximum.
+/// Lifetime of a signed JWT: 55 minutes, five minutes inside the documented maximum of an hour.
+/// `iat` is the host's clock, and on a host whose clock runs ahead of the service's, `exp` at the
+/// maximum would lie more than an hour after the service's own time. Whether the service checks
+/// that is not documented (design section 13.4, item 41); a JWT is signed for every exchange, so
+/// the shorter lifetime costs nothing. `iat` is not set back: that waits for an observation.
 // Source: IAM token for a service account ("exp - iat ≤ 3600").
-const JWT_LIFETIME_S: i64 = 3600;
+const JWT_LIFETIME_S: i64 = 3300;
 
 /// Longest the client uses one IAM token. A token lives at most 12 hours and the documentation
 /// recommends requesting one more often (design section 5.7: 50 minutes).

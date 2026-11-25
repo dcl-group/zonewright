@@ -356,13 +356,14 @@ state, the wait stays: an add that follows the removal would find the removed va
 
 **41.** **Clock allowance in a signed JWT.** Yandex Cloud and Google Cloud DNS exchange a JWT that
 the client signs for an access token. Its `iat` is the host's current time and its `exp` is `iat`
-plus 3600 seconds, the longest lifetime both services document. On a host whose clock runs ahead of
-the service's, `iat` lies in the service's future. The question: does the identity service
-(`POST /iam/v1/tokens` at Yandex Cloud, the token endpoint at Google) accept a JWT whose `iat` is a
-few seconds ahead of its clock, and one whose `iat` is a minute ahead, and what does it answer when
-it refuses? No public operation sends such a JWT, so the run is a test inside the crate, like the
-two of section 12.5. If such a JWT is refused, the clients need an allowance: `iat` set back while
-`exp` stays within 3600 seconds of it (`Signer::jwt` in `src/providers/yandex_cloud/api.rs` and
+plus 3300 seconds, five minutes inside the hour both services document as the longest lifetime
+(decision 102; until 0.3.0 it was the full hour). On a host whose clock runs ahead of the service's,
+`iat` lies in the service's future. The question: does the identity service (`POST /iam/v1/tokens`
+at Yandex Cloud, the token endpoint at Google) accept a JWT whose `iat` is a few seconds ahead of
+its clock, and one whose `iat` is a minute ahead, and what does it answer when it refuses? No public
+operation sends such a JWT, so the run is a test inside the crate, like the two of section 12.5. If
+such a JWT is refused, the clients need an allowance for `iat` too: `iat` set back while `exp` stays
+within 3600 seconds of it (`Signer::jwt` in `src/providers/yandex_cloud/api.rs` and
 `src/providers/google_cloud/api.rs`). No refusal has been observed, and setting `iat` back changes
 what the services are sent, so nothing changes before one is.
 

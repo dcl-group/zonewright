@@ -1646,7 +1646,7 @@ async fn yandex_cloud_jwt_and_token_request_shape() {
         claims["iat"].as_i64().unwrap(),
         claims["exp"].as_i64().unwrap(),
     );
-    assert_eq!(exp - iat, 3600);
+    assert_eq!(exp - iat, 3300);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

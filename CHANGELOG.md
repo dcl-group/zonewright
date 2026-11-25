@@ -305,6 +305,11 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   stated expiry look past or close. The `WARN` event for an implausibly short lifetime is unchanged.
   A token that the provider refuses is discarded at once, as before, so a token that really expired
   within those 30 seconds costs one refused request.
+- Yandex Cloud and Google Cloud DNS: the JWT the client signs to obtain a token is valid for 55
+  minutes, where it was valid for the hour both services document as the maximum. Its `iat` is the
+  host's clock, so on a host whose clock ran ahead of the service's its `exp` lay more than an hour
+  after the service's time; the five minutes leave room for that. Nothing else changes: a JWT is
+  signed for every exchange, and the token obtained keeps the lifetime the service states.
 - Clients that exchange their credentials for a token (Selectel v2, VK Cloud, Yandex Cloud,
   Cloud.ru, nic.ru, Google Cloud DNS, Azure DNS): `check` no longer discards the token the client
   has cached when its own exchange fails for a reason other than a refusal of the credentials, or

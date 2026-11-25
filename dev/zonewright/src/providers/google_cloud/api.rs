@@ -65,9 +65,13 @@ use crate::http::{
 };
 use crate::redact::{Detail, SecretSlot};
 
-/// Lifetime of a signed JWT: the documented maximum.
+/// Lifetime of a signed JWT: 55 minutes, five minutes inside the documented maximum of an hour.
+/// `iat` is the host's clock, and on a host whose clock runs ahead of the service's, `exp` at the
+/// maximum would lie more than an hour after the service's own time. Whether the service checks
+/// that is not documented (design section 13.4, item 41); a JWT is signed for every exchange, so
+/// the shorter lifetime costs nothing. `iat` is not set back: that waits for an observation.
 // Source: Service account flow (`exp`: "maximum of 1 hour after the issued time").
-const JWT_LIFETIME_S: i64 = 3600;
+const JWT_LIFETIME_S: i64 = 3300;
 
 /// The scope the token is requested for: read and write of the DNS records, the scope lego and
 /// dns-update request with a service account key.

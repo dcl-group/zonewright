@@ -572,17 +572,17 @@ Behavior that the design fixes because the generic sections cannot:
   as an object or its JSON text (`client_email`, `private_key_id`, `private_key`; `type` must be
   `service_account` when present; the key file's `token_uri` is ignored). A JWT (`alg` RS256, `typ`,
   `kid` = `private_key_id`; `iss` = `client_email`, `scope` `ndev.clouddns.readwrite`, `aud` =
-  `token_url`, `iat`, `exp` = `iat` + 3600) signed with `aws-lc-rs` (`crypto::Rs256Key`,
-  known-answer test RFC 7515 A.2) is posted as a form to `token_url` (default
-  `https://oauth2.googleapis.com/token`, the URL and `aud` of Google's service-account page; the
-  documentation's own key-file examples disagree on `token_uri`). The token is cached by
-  `expires_in` and sent as a bearer token; a `400` from the token endpoint is `Auth` (RFC 6749
-  section 5.2). Zones: `managedZones.list?dnsName=<zone>.`, only a zone whose `visibility` is
-  `public` (or absent without `privateVisibilityConfig`, as lego) and without forwarding, peering,
-  reverse-lookup or service-directory configuration; two such zones of one name are `Config`
-  (`check` says to set `managed_zones`); a configured managed zone is read with `managedZones.get`
-  and verified against its DNS name. The zone is cached by its ID (preferred over its name: a
-  recreated zone gets a new ID and a stale entry meets a `404`). Reads:
+  `token_url`, `iat`, `exp` = `iat` + 3300, inside the documented hour; decision 102) signed with
+  `aws-lc-rs` (`crypto::Rs256Key`, known-answer test RFC 7515 A.2) is posted as a form to
+  `token_url` (default `https://oauth2.googleapis.com/token`, the URL and `aud` of Google's
+  service-account page; the documentation's own key-file examples disagree on `token_uri`). The
+  token is cached by `expires_in` and sent as a bearer token; a `400` from the token endpoint is
+  `Auth` (RFC 6749 section 5.2). Zones: `managedZones.list?dnsName=<zone>.`, only a zone whose
+  `visibility` is `public` (or absent without `privateVisibilityConfig`, as lego) and without
+  forwarding, peering, reverse-lookup or service-directory configuration; two such zones of one name
+  are `Config` (`check` says to set `managed_zones`); a configured managed zone is read with
+  `managedZones.get` and verified against its DNS name. The zone is cached by its ID (preferred over
+  its name: a recreated zone gets a new ID and a stale entry meets a `404`). Reads:
   `rrsets.list?name=<fqdn>.&type=<T>` (a missing rrset is an empty list; a `404` is the zone, looked
   up again). Writes: one `changes.create` with the rrset JSON exactly as read in `deletions` (no
   normalization, members the model does not carry included) and the new rrset (the read object with

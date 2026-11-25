@@ -618,5 +618,15 @@ Added later:
       only place that waits. Rejected: stating the larger bound, which keeps two layers that each
       wait for the same answer; a setting, for a choice no application has a reason to make
       differently.
+102.  **A signed JWT is valid for 55 minutes, inside the documented hour.** 2026-11-24. Sections 11
+      and 13.4 (item 41). Yandex Cloud and Google Cloud DNS sign a JWT for every token exchange,
+      with `iat` from the host's clock and `exp` an hour later, the longest lifetime both services
+      document. On a host whose clock runs ahead of the service's, `exp` then lies more than an hour
+      after the service's own time, and whether a service refuses that is not documented. The
+      lifetime is now 3300 seconds: a host clock up to five minutes ahead keeps `exp` within the
+      hour of the service's time, the JWT is used once and at once, and nothing is sent that the
+      documentation does not allow. `iat` stays the host's time. Rejected: setting `iat` back, which
+      sends a claim the documentation does not describe and waits for the live run of item 41;
+      keeping the full hour, which spends the allowance on nothing.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).
