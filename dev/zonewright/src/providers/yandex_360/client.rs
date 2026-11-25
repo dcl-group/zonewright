@@ -48,7 +48,9 @@ use super::config::{self, Yandex360Config, Yandex360Credentials};
 ///
 /// The API requires a TTL in every create and edit. A record created in an existing set takes
 /// the set's TTL, or the TTL a `set_rrset` requests; when the listing states no TTL for the set
-/// and no such request applies, the record is created with the configured `ttl`.
+/// and no such request applies, the record is created with the configured `ttl`. An edit of a
+/// record whose listing states no TTL, in a write that requests none, sends the configured `ttl`
+/// as well, since the API requires a TTL in every edit.
 ///
 /// Only domains delegated to Yandex name servers can be managed through the API: `list_zones`
 /// leaves the others out, and `check` reports them as not found, with a detail saying why.

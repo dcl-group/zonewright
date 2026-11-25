@@ -29,6 +29,14 @@ not support with an `Unsupported` error rather than failing in some other way.
 zonewright = { version = "0.3", features = ["cloudflare", "inspector"] }
 ```
 
+The examples below also use `secrecy` (`SecretString`, which the crate does not re-export) and
+`#[tokio::main]`:
+
+```toml
+secrecy = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
 No feature is enabled by default. A provider that is not compiled in is still a valid `ProviderId`;
 building a client for it returns an `Error` of kind `NotCompiled`.
 

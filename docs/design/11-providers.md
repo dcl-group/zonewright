@@ -89,10 +89,13 @@ Notes on the table:
   octal escapes and `\"`; a TXT value with a backslash is not sent. It reads TXT text by one rule at
   record level and in the TXT value operations (section 4.4). Cloud.ru writes the text itself and
   refuses values that would need an escape. DigitalOcean, reg.ru, Timeweb Cloud, VK Cloud, Yandex
-  360, Gcore, EdgeCenter, DNSimple, Porkbun and OVHcloud write plain values only (`Txt::is_plain`),
-  as their TXT value operations do. Gandi writes one quoted string of at most 255 printable ASCII
-  octets, and Azure DNS strings of at most 255 octets, with no `"` or `\` in either; Google Cloud
-  DNS writes quoted strings and refuses a value that needs an escape; deSEC writes the documented
+  360, DNSimple, Porkbun and OVHcloud write plain values only (`Txt::is_plain`), as their TXT value
+  operations do. Gcore and EdgeCenter write a TXT value as one string of printable ASCII without `"`
+  and `\`, spaces inside it included (not at its ends), at record level, and only plain values in
+  their TXT value operations; the space is taken from Gcore's record guide, and for EdgeCenter it is
+  assumed (open point 32). Gandi writes one quoted string of at most 255 printable ASCII octets, and
+  Azure DNS strings of at most 255 octets, with no `"` or `\` in either; Google Cloud DNS writes
+  quoted strings and refuses a value that needs an escape; deSEC writes the documented
   presentation-format escapes, so any bytes.
 - TLSA is absent from the record types of Selectel v2 and Yandex Cloud because neither API accepts
   it. SOA is read only wherever a provider lists it, and the apex NS set is not writable (section
@@ -150,9 +153,14 @@ Behavior that the design fixes because the generic sections cannot:
   these paths returns `AddOutcome::Accepted`, the two that send nothing included: the client cannot
   observe the server, another writer may have displaced the value since, and `AlreadyPresent` would
   claim knowledge it does not have. A send that displaces a remembered live value is logged at
-  `WARN`. The name must equal the `fulldomain` of a configured registration, and the value must be
-  43 characters of the base64url alphabet, the only thing the server accepts; otherwise
-  `Error::InvalidInput`, before any request.
+  `WARN`. Sends to one name in one `Context` are at least 1.1 s apart: the server stamps an update
+  with whole seconds and overwrites the row with the oldest stamp, with no tie-breaker
+  (`pkg/database/db.go`), so two sends within one second could overwrite either row and the memory
+  would believe the wrong value displaced. A later send waits for the pace (a second value for a
+  name, as for a wildcard and the base name of one certificate, takes about 1.1 s more); another
+  writer to the registration is not paced. The name must equal the `fulldomain` of a configured
+  registration, and the value must be 43 characters of the base64url alphabet, the only thing the
+  server accepts; otherwise `Error::InvalidInput`, before any request.
 - `beget`. A write happens only after a complete read whose answer names the requested name. A name
   that holds records of other types is refused (`Error::Rejected`) for both add and remove, because
   a write that omits them deletes them: a report in lego's issue tracker (issue 2774, 2025-12-30)
@@ -534,9 +542,9 @@ Behavior that the design fixes because the generic sections cannot:
   records holding the value.
 - `edgecenter`. Shares the implementation of `gcore` (`providers/gcore_shared`), configured by its
   own specification, with the same record types (no DNAME). EdgeCenter spaces its requests
-  (`min_request_interval_ms`, default 250 ms, the documented 4 per second). A create of an existing
-  rrset is answered `409`, which is `Conflict`; any other refusal of a create is followed by a read,
-  as for Gcore.
+  (`min_request_interval_ms`, default 250 ms, the documented 4 per second). Its specification lists
+  `409` for a create without saying what it means, so, as for Gcore, any refusal of a create, `409`
+  included, is followed by a read, and only an rrset found there makes it `Conflict`.
 - `gandi`. Authentication is a personal access token only: the deprecated API key cannot be created
   any more by an account that has none (authentication page) and is not offered. A wrong, expired or
   insufficient token is `Forbidden`, not `Auth`: the reference answers a bearer token that "has

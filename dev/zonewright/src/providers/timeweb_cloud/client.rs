@@ -44,8 +44,9 @@ use super::config::{self, TimewebCloudConfig, TimewebCloudCredentials};
 /// Records are created and deleted with the `v2` calls, addressed to the record's owner name.
 /// Every operation first reads the zone's listing and the listing of every subdomain the
 /// provider states for the zone, page by page and in full, the same reads `list_rrsets` makes,
-/// so that a read of a name and the zone's listing always agree; a read therefore costs one
-/// request more than the zone has subdomains. A listing that ends before the total it states is
+/// so that a read of a name and the zone's listing always agree; a read therefore costs two
+/// requests more than the zone has subdomains (the domain's answer and the zone's own listing),
+/// at one page per listing, and every further page is another request. A listing that ends before the total it states is
 /// `Error::Protocol`. The provider states a record's name either relative to the zone or as the
 /// full name; a record whose name reads both ways and whose listings do not tell which is never
 /// read, written or deleted on a guess (`Error::Protocol`; `skipped` in a zone listing). The

@@ -515,7 +515,8 @@ impl PerRecord for Yandex360 {
         let edit = NewRecord {
             rtype: &type_name,
             name: owner,
-            // The edit requires a TTL: the requested one, else the record's own as read.
+            // The edit requires a TTL: the requested one, else the record's own as read, else
+            // the configured one when the listing states none (`write_ttl`).
             ttl: self.write_ttl(update.ttl.or(record.ttl)),
             fields,
         };

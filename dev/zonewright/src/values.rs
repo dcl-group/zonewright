@@ -3,11 +3,13 @@
 //! `add_txt_value` and `remove_txt_value` are implemented once, here, over three private traits
 //! that match the three native shapes of provider APIs:
 //!
-//! - [`PerRecord`]: individual records with identifiers (Cloudflare, DigitalOcean, nic.ru,
-//!   reg.ru, Timeweb Cloud, VK Cloud, Yandex 360) and the single-RR changes of RFC 2136;
-//! - [`ValueCalls`]: an rrset with value-level add and remove calls (Hetzner);
-//! - [`WholeSet`]: an rrset replaced whole, with a conditional write (Route 53, Yandex Cloud),
-//!   without one (Selectel v2, Beget), or without one but re-read before the write (Cloud.ru).
+//! - [`PerRecord`]: individual records with identifiers (Cloudflare, DigitalOcean, DNSimple,
+//!   nic.ru, OVHcloud, Porkbun, reg.ru, Timeweb Cloud, VK Cloud, Yandex 360) and the single-RR
+//!   changes of RFC 2136;
+//! - [`ValueCalls`]: an rrset with value-level add and remove calls (Hetzner, Gandi);
+//! - [`WholeSet`]: an rrset replaced whole, with a conditional write (Route 53, Yandex Cloud,
+//!   Azure DNS, Google Cloud DNS), without one (Selectel v2, Beget, deSEC, Gcore, EdgeCenter), or
+//!   without one but re-read before the write (Cloud.ru).
 //!
 //! A client supplies the reads and writes of its API; the checks before any request, the per-name
 //! lock, the outcome computation, the TTL policy and the foreign-value rules are this module's.

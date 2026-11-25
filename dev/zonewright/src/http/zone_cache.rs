@@ -7,8 +7,9 @@
 //!
 //! Only reads are repeated. [`ZoneCache::read_zone`] runs the client's read phase and returns
 //! the identifier it ended with; the client performs its write afterwards, outside the cache,
-//! so a write can never run twice. A write answered "not found" evicts the entry with
-//! [`ZoneCache::evict`] and fails; the caller's repeat of the operation starts with a read.
+//! so a write can never run twice. A write answered "not found" forgets the entry
+//! ([`ZoneCache::forget`]) and fails; the caller's repeat of the operation starts with a read.
+//! `evict`, the form guarded by the identifier, is what [`ZoneCache::read_zone`] uses.
 
 use std::collections::HashMap;
 use std::future::Future;

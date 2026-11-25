@@ -60,9 +60,10 @@
 //! of [`Provider`] outside the crate emits nothing.
 //!
 //! Below the operation, the HTTP transport emits one `DEBUG` event per attempt (target
-//! `zonewright::http`: method, path without the query string, status, attempt, duration) and the
-//! RFC 2136 client one per DNS exchange (target `zonewright::rfc2136`). Request and response
-//! bodies and headers are never written to `tracing`, at any level.
+//! `zonewright::http`: provider, method, path without the query string, status when there was an
+//! answer, attempt, elapsed_ms) and the RFC 2136 client one per DNS exchange (target
+//! `zonewright::rfc2136`). Request and response bodies and headers are never written to `tracing`,
+//! at any level.
 //!
 //! `WARN` events report conditions an operator should see and carry no request data. Each has a
 //! fixed target: `zonewright::http` (no system CA certificates are available; a provider issued a

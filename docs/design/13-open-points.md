@@ -194,7 +194,12 @@ serves, documents 4 requests per second and is spaced to it (section 11.3). A li
 
 **32.** **Live check of the EdgeCenter client.** `live_edgecenter_assumptions` (ignored) is the run.
 The assumptions are those of item 31, with these of its own: the shape of the zone answer (wrapped
-or flat). The `409` EdgeCenter documents for a create of an existing rrset is handled as `Conflict`.
+or flat). The `409` the EdgeCenter specification lists for a create, without a meaning, is followed
+by a read like any refusal of a create: what does it answer when the rrset exists, and when
+something else is wrong? Whether a TXT value with a space inside is stored as one string as written
+at record level (`set_rrset`), as it is at Gcore by its record guide; no source shows a space for
+EdgeCenter, and the client assumes it (`src/providers/gcore_shared/content.rs`). If it is not, the
+record-level write refuses such a value for EdgeCenter.
 
 **33.** **Live check of the deSEC client.** `desec_live_assumptions` (ignored; environment
 `ZONEWRIGHT_LIVE_DESEC_*`; it paces writes 4.1 s apart, about 40 writes, run it at most once an
@@ -206,7 +211,11 @@ differ; the mock canonicalizes only A, AAAA, names, MX, SRV, CAA and TXT); TXT v
 refused create of an existing rrset as `400`; and, with a scoped token, that a policy-restricted
 token can list domains. Not covered by any step: what a `PATCH` of a missing rrset answers (`404`
 assumed, taken as `Conflict`; a manual request settles it), the answers to an invalid token and to
-an `allowed_subnets` violation.
+an `allowed_subnets` violation. Whether the 64,000 limit on the JSON-encoded records counts
+characters or bytes, and how the server encodes the list (separators, escapes of non-ASCII content):
+the client counts the characters of the compact encoding it sends, which for a value it adds is also
+the byte count, so the question bears only on kept records that came back with non-ASCII content
+(`check_size` in `src/providers/desec/rrset.rs`).
 
 **34.** **Live check of the DNSimple client.** `dnsimple_live_assumptions` (ignored) is the run.
 Settled by it: the TTL range 60 to 259200, both bounds from the web editor (the API documents only a
@@ -304,7 +313,14 @@ same value, also with spaces and 300 characters; a managed zone without `visibil
 unless it has `privateVisibilityConfig` (lego's reading); TTL range 1 to 2147483647 (not probed
 beyond 120). Not live steps: the conservative refusals (values needing backslash escapes, TXT rrdata
 over 1000 characters, rrsets with `signatureRrdatas`, zones with forwarding, peering, reverse-lookup
-or service-directory configuration, a change with an unknown status).
+or service-directory configuration, a change with an unknown status). One more question for the run:
+which body does a refusal carry? The client reads the provider's reason from
+`error.errors[0].reason` after google-api-go-client (`error_code` in
+`src/providers/google_cloud/api.rs`), and the mock answers that shape
+(`dev/mock/src/google_cloud.rs` lists it among the answers it invents); no live body has been seen.
+Without such an array a `quotaExceeded` answer would be classified as a rate limit instead of a
+refusal and the provider code would be absent; nothing is written either way, since every refusal is
+followed by a read.
 
 **39.** **Live check of the Azure DNS client.** Two ignored tests are the run:
 `azure_dns_live_assumptions` (public API) and `azure_dns_live_conditions_are_enforced` (inside the

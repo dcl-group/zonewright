@@ -113,39 +113,40 @@ would return for that name and type.
 "Replace" means: after the call the published values of that name and type are exactly the members
 of `rrset`. How it is carried out depends on the provider's native unit:
 
-- Rrset APIs with a conditional whole-set write (`Preconditions::Atomic`: Route 53, Yandex Cloud;
-  RFC 2136 through update prerequisites, section 11.3): one request carries the full new set
-  together with the old set as the client read it (Route 53 `DELETE` + `CREATE` in one change batch,
-  Yandex Cloud `deletions` + `additions`), so the provider refuses the write if the rrset changed in
-  between. This holds for every write, not only when `expect` is `Matches`. After such a refusal the
-  client runs the operation once more from step 1. That evaluates `expect` against the new state and
-  can end in `PreconditionFailed`; if the second write is refused as well, the result is
-  `Error::Conflict`.
+- Rrset APIs with a conditional whole-set write (`Preconditions::Atomic`: Route 53, Yandex Cloud,
+  Azure DNS and Google Cloud DNS; RFC 2136 through update prerequisites, section 11.3): one request
+  carries the full new set together with the old set as the client read it (Route 53 `DELETE` +
+  `CREATE` in one change batch, Yandex Cloud `deletions` + `additions`), so the provider refuses the
+  write if the rrset changed in between. For Google Cloud DNS this holds for an rrset that exists;
+  for a new one it rests on an assumption that open point 38 holds back for a live run. This holds
+  for every write, not only when `expect` is `Matches`. After such a refusal the client runs the
+  operation once more from step 1. That evaluates `expect` against the new state and can end in
+  `PreconditionFailed`; if the second write is refused as well, the result is `Error::Conflict`.
 - Rrset APIs with an unconditional whole-set write (`Preconditions::ReadThenWrite`: Selectel v2,
-  Cloud.ru, Hetzner): one request carries the full new set (at Hetzner, a TTL change of an existing
-  rrset is a second request, the `change_ttl` action, so its `atomic_rrset_write` is false), and the
-  comparison in step 2 and the write in step 4 are separate requests. A change made by another
-  process between them is overwritten and not detected. To keep that window at one round trip, the
-  transport does not repeat such a write on its own (section 5.3): a failed write is the operation's
-  error, and the caller's repeat starts with a fresh read.
+  Cloud.ru, Hetzner, deSEC, Gandi, Gcore and EdgeCenter): one request carries the full new set (at
+  Hetzner, a TTL change of an existing rrset is a second request, the `change_ttl` action, so its
+  `atomic_rrset_write` is false), and the comparison in step 2 and the write in step 4 are separate
+  requests. A change made by another process between them is overwritten and not detected. To keep
+  that window at one round trip, the transport does not repeat such a write on its own (section
+  5.3): a failed write is the operation's error, and the caller's repeat starts with a fresh read.
 - At a whole-set API (both kinds above), a name that holds several published records of a singleton
   type, which such an API should not return, is `Error::Protocol` for `get_rrset`, `set_rrset` and
   `delete_rrset` alike, and nothing is written: the client does not write over a set it cannot
   represent, and the name has to be repaired at the provider.
-- Per-record APIs (Cloudflare, DigitalOcean, nic.ru, reg.ru, Timeweb Cloud, VK Cloud, Yandex 360):
-  the client computes the difference between the records read and the records wanted, creates the
-  missing ones and deletes the extra ones by their identifiers. Records present in both are not
-  touched. All requests are computed from the one read and handed to the client as a whole (the
-  `check_plan` hook) before the first is sent, so a request the client knows the API refuses ends
-  the operation with nothing written. They are sent in a fixed order: records in the order of the
-  read, new values in the order of the requested set. For types that allow only one record (CNAME,
-  SOA, DNAME, ALIAS, ANAME), two published records never exist, not even for one request: surplus
-  records are deleted first, and the last of them is updated in place to the new value if the API
-  can; otherwise the new value is created after the deletes. For all other types the order is:
-  enabling of disabled records with a requested value, TTL changes, creates, deletes; so the name
-  never loses all its values. A TTL change is applied to every record. The sequence is not atomic:
-  if it fails part-way the rrset holds a mixture, the error is returned, and repeating the call
-  completes the change because step 1 reads the mixture and step 4 computes the remaining
+- Per-record APIs (Cloudflare, DigitalOcean, DNSimple, nic.ru, OVHcloud, Porkbun, reg.ru, Timeweb
+  Cloud, VK Cloud, Yandex 360): the client computes the difference between the records read and the
+  records wanted, creates the missing ones and deletes the extra ones by their identifiers. Records
+  present in both are not touched. All requests are computed from the one read and handed to the
+  client as a whole (the `check_plan` hook) before the first is sent, so a request the client knows
+  the API refuses ends the operation with nothing written. They are sent in a fixed order: records
+  in the order of the read, new values in the order of the requested set. For types that allow only
+  one record (CNAME, SOA, DNAME, ALIAS, ANAME), two published records never exist, not even for one
+  request: surplus records are deleted first, and the last of them is updated in place to the new
+  value if the API can; otherwise the new value is created after the deletes. For all other types
+  the order is: enabling of disabled records with a requested value, TTL changes, creates, deletes;
+  so the name never loses all its values. A TTL change is applied to every record. The sequence is
+  not atomic: if it fails part-way the rrset holds a mixture, the error is returned, and repeating
+  the call completes the change because step 1 reads the mixture and step 4 computes the remaining
   difference. A name that holds several published records of a singleton type (which `get_rrset`
   answers with `Error::Protocol`, since the model cannot hold it) is repaired by `set_rrset` and
   `delete_rrset` instead of refused: the rrset counts as present and equal to no set, the surplus
@@ -209,15 +210,15 @@ several records with the same value, removal removes all of them.
 How "never overwrite, never delete a foreign value" is achieved depends on the native unit, and with
 it what holds across processes:
 
-| Native unit                                                          | Add                                                               | Remove                                                      | Against a concurrent writer outside this process                                                         |
-| -------------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Individual records with identifiers                                  | read the name's TXT records; create one record                    | read; delete the records with that value by identifier      | Foreign values are never part of a request, so they cannot be lost. A duplicate of our value is possible |
-| Rrset with value-level add/remove calls (Hetzner)                    | read; ask the provider to add the value                           | read; ask the provider to remove the value                  | Same as above                                                                                            |
-| Rrset replaced whole, with a conditional write (Route 53, Yandex)    | read; write old set + value, conditional on the old set           | read; write old set − value (or delete), conditional        | The provider rejects the write if the rrset changed; the client returns `Error::Conflict`                |
-| Rrset replaced whole, no conditional write (Selectel v2, Beget)      | read; write old set + value                                       | read; write old set − value (or delete)                     | A value another process adds between the read and the write is lost. Not detectable                      |
-| Rrset replaced whole, no conditional write, re-read first (Cloud.ru) | read; modify; read again and compare; write                       | same; a sole value is re-read immediately before the delete | The window shrinks to one request but does not close. A detected change is `Error::Conflict`             |
-| DNS UPDATE (RFC 2136)                                                | read by query; send "add this RR"                                 | read; send "delete this RR"                                 | The server applies the single-RR change; other RRs are not in the message                                |
-| Add-only slots (acme-dns)                                            | send the value unless this process already sent it (section 11.3) | not possible                                                | Not applicable                                                                                           |
+| Native unit                                                                                          | Add                                                               | Remove                                                      | Against a concurrent writer outside this process                                                                                                                                                                                                              |
+| ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Individual records with identifiers                                                                  | read the name's TXT records; create one record                    | read; delete the records with that value by identifier      | Foreign values are never part of a request, so they cannot be lost. A duplicate of our value is possible. A provider with a zone-wide commit and rollback (nic.ru) can still publish or discard edits another writer staged but did not commit (section 11.3) |
+| Rrset with value-level add/remove calls (Hetzner, Gandi)                                             | read; ask the provider to add the value                           | read; ask the provider to remove the value                  | Same as above                                                                                                                                                                                                                                                 |
+| Rrset replaced whole, with a conditional write (Route 53, Yandex Cloud, Azure DNS, Google Cloud DNS) | read; write old set + value, conditional on the old set           | read; write old set − value (or delete), conditional        | The provider rejects the write if the rrset changed; the client returns `Error::Conflict`                                                                                                                                                                     |
+| Rrset replaced whole, no conditional write (Selectel v2, Beget, deSEC, Gcore, EdgeCenter)            | read; write old set + value                                       | read; write old set − value (or delete)                     | A value another process adds between the read and the write is lost. Not detectable                                                                                                                                                                           |
+| Rrset replaced whole, no conditional write, re-read first (Cloud.ru)                                 | read; modify; read again and compare; write                       | same; a sole value is re-read immediately before the delete | The window shrinks to one request but does not close. A detected change is `Error::Conflict`                                                                                                                                                                  |
+| DNS UPDATE (RFC 2136)                                                                                | read by query; send "add this RR"                                 | read; send "delete this RR"                                 | The server applies the single-RR change; other RRs are not in the message                                                                                                                                                                                     |
+| Add-only slots (acme-dns)                                                                            | send the value unless this process already sent it (section 11.3) | not possible                                                | Not applicable                                                                                                                                                                                                                                                |
 
 Rules common to all of them:
 
@@ -271,12 +272,13 @@ per-provider tests.
 
 The record-level operations of section 3.4 have a parallel layer in `rrsets.rs`: a base trait
 `RrsetBase` and two shape traits that carry the hooks named in section 3.4. `WholeSet` serves Route
-53, Yandex Cloud, Selectel v2, Cloud.ru, Hetzner and RFC 2136, and has the hooks
-`reread_before_write` (with `same_snapshot`), `check_write`, `holds_cname` and `holds_other_data`.
-`PerRecord` serves Cloudflare, DigitalOcean, nic.ru, reg.ru, Timeweb Cloud, VK Cloud and Yandex 360,
-and has `check_plan`, `updates_in_place`, `holds_cname` and `holds_other_data`. These two share
-their names with traits of `values.rs` but are separate traits: the shape of a client can differ
-between the layers (RFC 2136 is `PerRecord` for TXT values and `WholeSet` for rrsets, and Hetzner is
+53, Yandex Cloud, Selectel v2, Cloud.ru, Hetzner, RFC 2136, Azure DNS, deSEC, Gandi, Gcore,
+EdgeCenter and Google Cloud DNS, and has the hooks `reread_before_write` (with `same_snapshot`),
+`check_write`, `holds_cname` and `holds_other_data`. `PerRecord` serves Cloudflare, DigitalOcean,
+DNSimple, nic.ru, OVHcloud, Porkbun, reg.ru, Timeweb Cloud, VK Cloud and Yandex 360, and has
+`check_plan`, `updates_in_place`, `holds_cname` and `holds_other_data`. These two share their names
+with traits of `values.rs` but are separate traits: the shape of a client can differ between the
+layers (RFC 2136 is `PerRecord` for TXT values and `WholeSet` for rrsets, and Hetzner and Gandi are
 `ValueCalls` for TXT values and `WholeSet` for rrsets). There is no `rrsets.rs` counterpart of
 `ValueCalls`, and Beget and acme-dns have no record-level layer.
 

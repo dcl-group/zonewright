@@ -746,7 +746,8 @@ canary credentials, and asserts that the log is not empty and contains none of t
   `401` is `Error::Auth`; so is `400`, and a `200` is accepted like the documented `201`: both are
   assumptions, marked in the code, and neither can cause a write.
 - `RateGate`: at most one request per configured interval per client, for providers with
-  undocumented limits (reg.ru 1000 ms, Beget 1000 ms, nic.ru 500 ms; `min_request_interval_ms`).
+  undocumented limits (reg.ru 1000 ms, Beget 1000 ms, nic.ru 500 ms) and for EdgeCenter's documented
+  4 requests per second (250 ms); the interval is `min_request_interval_ms`.
 - `Poller`: the bounded polling of section 3.7. A look that fails with `RateLimited` or `Transient`
   is followed by another while looks remain; a client's look therefore reports a status it cannot
   read as the end of the polling (`PollStep::Failed`), not as a failed look.
@@ -760,10 +761,10 @@ canary credentials, and asserts that the log is not empty and contains none of t
   another name.
 - `ZoneCache`: section 3.8. Only the read phase is repeated after a stale identifier: the cache runs
   the client's read and returns the identifier it ended with, and the client performs its write
-  afterwards, outside the cache, so a write never runs twice. A write answered "not found" evicts
-  the entry and fails; the repeat of the operation starts with a read. `evict` removes an entry only
-  while it still holds the identifier the request used; `forget` removes it whatever it holds, for
-  `check` and for an answer that puts the zone itself in doubt.
+  afterwards, outside the cache, so a write never runs twice. A write answered "not found" forgets
+  the entry and fails; the repeat of the operation starts with a read. `evict`, which `read_zone`
+  uses, removes an entry only while it still holds the identifier the request used; `forget` removes
+  it whatever it holds, for `check` and for an answer that puts the zone itself in doubt.
 - XML reading (Route 53, nic.ru) uses `roxmltree`; XML writing is string building with one escaping
   function.
 

@@ -316,7 +316,9 @@ impl ProviderDefaultTtl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ValueGuarantee {
-    /// Requests name only our value. Foreign values cannot be lost.
+    /// Requests name only our value. Foreign values cannot be lost. A provider with a zone-wide
+    /// commit and rollback (nic.ru) can still publish or discard changes another writer staged
+    /// but did not commit; see the provider's `Capabilities` documentation.
     PerValue,
     /// The whole set is written under a condition the provider checks. A concurrent change
     /// makes the write fail instead of being overwritten.

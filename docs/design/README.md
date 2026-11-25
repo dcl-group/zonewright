@@ -61,10 +61,12 @@ Consequences that shape the API:
 - Waiting for propagation is the inspector's job (section 8), never a provider operation's.
 - The crate holds process-local state only: caches of zone identifiers and tokens, per-name locks,
   and for two providers (acme-dns, nic.ru) a small memory of its own writes, owned by `Context`
-  (section 11.3). Losing that state on restart never leads to a wrong write. In one case it leaves
-  work for a person: a nic.ru zone left with staged, uncommitted changes that the client cannot show
-  to be its own (after a restart, or after an operation that was dropped mid-request or whose
-  outcome stayed unknown) is refused until it is committed or rolled back by hand.
+  (section 11.3), and for OVHcloud a per-client mark that a zone refresh is owed (section 11.3),
+  whose loss can leave a staged change unpublished until the next write in the zone. Losing that
+  state on restart never leads to a wrong write. In one case it leaves work for a person: a nic.ru
+  zone left with staged, uncommitted changes that the client cannot show to be its own (after a
+  restart, or after an operation that was dropped mid-request or whose outcome stayed unknown) is
+  refused until it is committed or rolled back by hand.
 
 Explicitly not in the crate: ACME, certificate-authority policy checks (including CAA tree climbing,
 section 7.4), mail-specific record construction, metrics, any UI text beyond the English labels of

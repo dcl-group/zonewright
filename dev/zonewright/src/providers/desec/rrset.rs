@@ -118,7 +118,11 @@ impl Desec {
 // Source: RRsets, field `records`: "the maximum length of the array is 64,000 (after JSON
 // encoding)". Counted here as the length of the compact encoding `serde_json` produces, which
 // is what the client sends. The server's own encoder is not documented, so the count is a lower
-// bound: a list just under it can still be refused by the API, with nothing written.
+// bound: a list just under it can still be refused by the API, with nothing written. Whether the
+// API counts characters or bytes is not documented either; for a value this client adds the two
+// agree, because canonical text is ASCII (design section 4.1), and the difference can arise only
+// for a kept record that the API returned with non-ASCII content (design section 13.4, open point
+// 33).
 const MAX_ENCODED_RECORDS: usize = 64_000;
 
 /// Refuses a record list the API would refuse for its size, before the write.

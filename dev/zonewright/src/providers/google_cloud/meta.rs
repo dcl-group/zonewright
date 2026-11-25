@@ -138,8 +138,11 @@ const CAPABILITIES: Capabilities = Capabilities {
     read_only_types: &[RecordType::SOA],
     // Values that need an escape are not sent (design section 4.4; the client's `records.rs`).
     txt_plain_only: true,
-    // Every write carries the old rrset in the change's deletions, which must match the stored
-    // rrset exactly (design sections 3.4 and 3.5).
+    // A write to an rrset that exists carries the old rrset in the change's deletions, which must
+    // match the stored rrset exactly (design sections 3.4 and 3.5). The first write of a new rrset
+    // has no deletion; there the guarantees rest on the assumption that an addition of an rrset
+    // that already exists is refused (design section 13.4, open point 38), and both stay declared
+    // until a live run settles it.
     txt_values: ValueGuarantee::Conditional,
     preconditions: Preconditions::Atomic,
     // One `changes.create` replaces the rrset atomically (design section 11.1).

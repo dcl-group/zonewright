@@ -219,7 +219,7 @@ Section 12.4, on carrying over the tests of the earlier implementations, is in
 Live tests are `#[ignore]` and are run only by the maintainer. Most live in the provider's test file
 under `tests/`; two live inside the crate (below). Their names come in two forms, `live_<id>_<what>`
 (`live_hetzner_add_and_remove`) and `<id>_live_<what>` (`ovh_live_assumptions`); both exist, and
-nothing, neither the conformance scan of section 12.6 nor a filter in any script, depends on the
+nothing, neither the conformance scan of section 12.3 nor a filter in any script, depends on the
 form. The tests of Gcore and EdgeCenter are written once in `tests/common/gcore_shared.rs` and take
 their environment prefix from the provider.
 
