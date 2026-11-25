@@ -278,8 +278,10 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   - Selectel v2: of several zones with the name, the one of the configured project is still used.
     When the project holds more than one, or the API lists several and none of them is the
     project's, the client used the first one listed; now every operation on the name is
-    `Error::Config`. `list_zones` no longer caches an identifier for a name that several zones of
-    the project carry. A zone that the listing repeats under one identifier is one zone.
+    `Error::Config`. `list_zones` caches an identifier only where an operation's lookup finds one,
+    by the same rule: not for a name that several zones of the project carry, nor for one that a
+    zone stating no project shares with a zone of another project. A zone that the listing repeats
+    under one identifier is one zone.
   - Cloudflare: of several zones with the name, the active one is still used. When the token's
     listing holds more than one active zone of the name, the client used the first one listed; now
     every operation on the name is `Error::Config`, and a token granted on one of the zones only
@@ -510,6 +512,14 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   Cloudflare's schema names only the class `4XX` for both calls; Hetzner's reference has 404
   `not_found` ("Entity not found") in its general table of error codes and names no status of its
   own for a missing zone under the two actions. The record-level operations already worked this way.
+- Yandex Cloud, Google Cloud DNS, Route 53, Cloud.ru, Selectel v2, Cloudflare: `list_zones` drops an
+  identifier it had cached for a name it can no longer resolve to one usable zone: a name that
+  several zones carry now, and at Cloud.ru a zone that is now read-only, at Selectel v2 one that is
+  now disabled, at Cloudflare one that is no longer active. Before, the listing left such an entry
+  in the cache, and the operations after it went on writing to the zone it named; now they look the
+  name up and fail with `Error::Config` or `Error::Rejected` before any write. Route 53's
+  `list_zones` counts a zone its listing repeats as one zone and caches its identifier; before, it
+  counted it as two and cached nothing.
 - DigitalOcean: a TXT value added to a name whose TXT records the listing reports without a TTL is
   created with the client's `ttl` setting, as a record that `set_rrset` adds to such a set is.
   Before, that create carried no TTL, and the record got whatever the provider applies to a record

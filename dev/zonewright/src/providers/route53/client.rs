@@ -243,7 +243,8 @@ impl Provider for Route53 {
     }
 
     /// The public hosted zones of the account, all pages; with `hosted_zone_id`, that zone
-    /// only. A name held by several public zones is listed once and not cached.
+    /// only. A name held by several public zones is listed once and not cached, and loses an
+    /// identifier cached before. A zone the listing repeats is one zone.
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
             .observe(self, async {
@@ -271,14 +272,22 @@ impl Provider for Route53 {
                         continue;
                     }
                     if let Some(name) = hz.name {
-                        names.entry(name).or_default().push(hz.id);
+                        // A zone the listing repeats is one zone.
+                        let ids = names.entry(name).or_default();
+                        if !ids.contains(&hz.id) {
+                            ids.push(hz.id);
+                        }
                     }
                 }
                 Ok(names
                     .into_iter()
                     .map(|(name, ids)| {
+                        // A name several zones carry now loses an identifier cached before, so
+                        // that no operation on it goes to one of them (design section 3.8).
                         if let [id] = ids.as_slice() {
                             self.zones.insert(&name, id);
+                        } else {
+                            self.zones.forget(&name);
                         }
                         ZoneInfo::new(name)
                     })

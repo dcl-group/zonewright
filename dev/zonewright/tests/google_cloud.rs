@@ -1548,6 +1548,22 @@ async fn google_cloud_zone_selection() {
     assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
 }
 
+/// A name that a second public managed zone now carries loses the address cached for it when
+/// `list_zones` sees both: the operation after it is `Config` and writes nothing, where it would
+/// have gone on with the address cached before (design section 3.8).
+#[tokio::test]
+async fn google_cloud_list_zones_forgets_a_name_that_became_ambiguous() {
+    let (mock, client) = setup().await;
+    assert_eq!(client.list_zones().await.unwrap().len(), 1);
+    mock.control().insert_zone("example-org-b", ZONE, true);
+    let zones = client.list_zones().await.unwrap();
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0].name, zone());
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Config, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+}
+
 /// A managed zone that the listing holds twice, under one identifier, is one zone and not a
 /// name that two zones carry: the operations work, `check` finds the zone, and `list_zones`
 /// lists the name once and caches its address.

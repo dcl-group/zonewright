@@ -1,7 +1,7 @@
 //! The Cloud.ru client: construction, `Debug`, zone resolution and the [`Provider`]
 //! implementation. The layout of the module is described in `providers/selectel_v2/client.rs`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use secrecy::{ExposeSecret as _, SecretString};
@@ -235,28 +235,39 @@ impl Provider for CloudRu {
     ///
     /// A name that two zones of the project carry is listed, but its identifier is not cached:
     /// an operation on it looks it up and fails with `Error::Config`. A zone the listing
-    /// repeats under one identifier is one zone.
+    /// repeats under one identifier is one zone. A name whose identifier was cached before and
+    /// that is now ambiguous or read-only loses that identifier, so that no operation on it
+    /// goes on with it (design section 3.8).
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
             .observe(self, async {
                 let zones = self.api.zones(&self.config.project_id).await?;
-                let own: Vec<&Zone> = zones.iter().filter(|z| self.own(z)).collect();
-                let mut names = BTreeSet::new();
-                for zone in own.iter().filter(|z| !z.read_only) {
-                    let (Some(name), Some(Ok(id))) = (zone.name(), zone.id.as_deref().map(path_id))
-                    else {
-                        continue;
-                    };
-                    let carriers = distinct(
-                        own.iter()
-                            .copied()
-                            .filter(|z| z.name().as_ref() == Some(&name)),
-                    )
-                    .count();
-                    if carriers == 1 {
-                        self.zones.insert(&name, id);
+                let mut by_name: BTreeMap<DomainName, Vec<&Zone>> = BTreeMap::new();
+                for zone in zones.iter().filter(|z| self.own(z)) {
+                    if let Some(name) = zone.name() {
+                        by_name.entry(name).or_default().push(zone);
                     }
-                    names.insert(name);
+                }
+                let mut names = BTreeSet::new();
+                for (name, named) in by_name {
+                    let carriers: Vec<&Zone> = distinct(named.into_iter()).collect();
+                    let usable = |z: &&Zone| {
+                        !z.read_only && z.id.as_deref().map(path_id).is_some_and(|r| r.is_ok())
+                    };
+                    if carriers.iter().any(usable) {
+                        names.insert(name.clone());
+                    }
+                    // The same rule as `find_zone`: one zone of the name, and not read-only.
+                    let single = match carriers.as_slice() {
+                        [only] if !only.read_only => {
+                            only.id.as_deref().map(path_id).and_then(Result::ok)
+                        }
+                        _ => None,
+                    };
+                    match single {
+                        Some(id) => self.zones.insert(&name, id),
+                        None => self.zones.forget(&name),
+                    }
                 }
                 Ok(names.into_iter().map(ZoneInfo::new).collect())
             })

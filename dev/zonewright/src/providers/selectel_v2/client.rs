@@ -202,33 +202,14 @@ impl SelectelV2 {
     async fn find_zone(&self, zone: &DomainName) -> Result<Lookup, Error> {
         let unicode = zone.to_unicode();
         let filter = unicode.strip_suffix('.').unwrap_or(&unicode);
-        // A zone the listing repeats is one zone: only different identifiers are several.
-        let mut seen = BTreeSet::new();
-        let named: Vec<Zone> = self
-            .api
-            .zones(Some(filter))
-            .await?
-            .into_iter()
+        let listed = self.api.zones(Some(filter)).await?;
+        let named: Vec<&Zone> = listed
+            .iter()
             .filter(|z| DomainName::parse(&z.name).is_ok_and(|name| &name == zone))
-            .filter(|z| seen.insert(z.id.clone()))
             .collect();
         // The listing obtained a token, so the project is normally known now.
         let project = self.own_project().ok();
-        let own: Vec<&Zone> = named
-            .iter()
-            .filter(|z| project.is_some() && z.project_id == project)
-            .collect();
-        let found = match (own.as_slice(), named.as_slice()) {
-            ([one], _) => one,
-            ([], []) => return Ok(Lookup::Missing),
-            ([], [one]) => one,
-            ([], _) => return Ok(Lookup::Ambiguous(AMBIGUOUS_FOREIGN)),
-            _ => return Ok(Lookup::Ambiguous(AMBIGUOUS_OWN)),
-        };
-        if found.disabled == Some(true) {
-            return Ok(Lookup::Disabled);
-        }
-        Ok(Lookup::Found(path_id(&found.id)?.to_owned()))
+        classify(&named, project.as_deref())
     }
 
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
@@ -247,6 +228,35 @@ impl SelectelV2 {
             }
         })
     }
+}
+
+/// The rule of [`SelectelV2::find_zone`] over the zones a listing holds under one name, so that
+/// `list_zones` caches an identifier exactly where an operation's lookup would find one. A zone
+/// the listing repeats is one zone: only different identifiers are several. `project` is the
+/// project of the token, when it is known.
+fn classify(named: &[&Zone], project: Option<&str>) -> Result<Lookup, Error> {
+    let mut seen = BTreeSet::new();
+    let named: Vec<&Zone> = named
+        .iter()
+        .copied()
+        .filter(|z| seen.insert(z.id.as_str()))
+        .collect();
+    let own: Vec<&Zone> = named
+        .iter()
+        .copied()
+        .filter(|z| project.is_some() && z.project_id.as_deref() == project)
+        .collect();
+    let found = match (own.as_slice(), named.as_slice()) {
+        ([one], _) => one,
+        ([], []) => return Ok(Lookup::Missing),
+        ([], [one]) => one,
+        ([], _) => return Ok(Lookup::Ambiguous(AMBIGUOUS_FOREIGN)),
+        _ => return Ok(Lookup::Ambiguous(AMBIGUOUS_OWN)),
+    };
+    if found.disabled == Some(true) {
+        return Ok(Lookup::Disabled);
+    }
+    Ok(Lookup::Found(path_id(&found.id)?.to_owned()))
 }
 
 /// What a lookup by name found.
@@ -291,44 +301,38 @@ impl Provider for SelectelV2 {
     /// the API lists are left out; with a project given by name, its ID is the one the identity
     /// service states for the token. The identifiers are cached.
     ///
-    /// A name that several zones of the project carry is listed once, but its identifier is
-    /// not cached: an operation on it looks it up and fails with `Error::Config`.
+    /// An identifier is cached for a listed name only where an operation's lookup of the name
+    /// would find it, by the same rule over the same zones, those of other projects included.
+    /// A name that several zones carry, of which the project holds none or more than one, is
+    /// listed once, but its identifier is not cached: an operation on it looks it up and fails
+    /// with `Error::Config`. Every other name of the listing loses an identifier cached before
+    /// (a name that is now ambiguous, or whose zone is now disabled), so that no operation
+    /// goes on with it (design section 3.8).
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
             .observe(self, async {
                 let zones = self.api.zones(None).await?;
                 let project = self.own_project()?;
-                let project = Some(project.as_str());
-                // `None`: several zones of the project carry the name under different
-                // identifiers. A disabled one counts: the lookup of an operation sees it too.
-                let mut ids: BTreeMap<DomainName, Option<String>> = BTreeMap::new();
+                let mut by_name: BTreeMap<DomainName, Vec<&Zone>> = BTreeMap::new();
                 let mut names = BTreeSet::new();
-                for zone in zones {
+                for zone in &zones {
+                    let Ok(name) = DomainName::parse(&zone.name) else {
+                        continue;
+                    };
                     let foreign = zone
                         .project_id
                         .as_deref()
-                        .is_some_and(|owner| Some(owner) != project);
-                    if foreign {
-                        continue;
+                        .is_some_and(|owner| owner != project);
+                    if !foreign && zone.disabled != Some(true) && path_id(&zone.id).is_ok() {
+                        names.insert(name.clone());
                     }
-                    let (Ok(name), Ok(id)) = (DomainName::parse(&zone.name), path_id(&zone.id))
-                    else {
-                        continue;
-                    };
-                    ids.entry(name.clone())
-                        .and_modify(|seen| {
-                            if seen.as_deref() != Some(id) {
-                                *seen = None;
-                            }
-                        })
-                        .or_insert_with(|| Some(id.to_owned()));
-                    if zone.disabled != Some(true) {
-                        names.insert(name);
-                    }
+                    by_name.entry(name).or_default().push(zone);
                 }
-                for name in &names {
-                    match ids.get(name) {
-                        Some(Some(id)) => self.zones.insert(name, id),
+                for (name, named) in &by_name {
+                    match classify(named, Some(&project)) {
+                        Ok(Lookup::Found(id)) if names.contains(name) => {
+                            self.zones.insert(name, &id);
+                        }
                         _ => self.zones.forget(name),
                     }
                 }

@@ -1396,6 +1396,49 @@ async fn route53_list_zones_public_only() {
     assert_eq!(zones, [dn("example.net")]);
 }
 
+/// `list_zones` counts a hosted zone that the listing repeats as one zone and caches its
+/// identifier; a name that a second public zone now carries loses the identifier cached for it,
+/// so the operation after it is `Config` and writes nothing, where it would have gone on with
+/// the identifier cached before (design section 3.8).
+#[tokio::test]
+async fn route53_list_zones_counts_repeats_once_and_forgets_ambiguous_names() {
+    let (mock, client) = setup().await;
+    let entry = format!(
+        "<HostedZone><Id>/hostedzone/{ZID}</Id><Name>example.org.</Name>\
+         <CallerReference>mock</CallerReference><Config><PrivateZone>false</PrivateZone>\
+         </Config><ResourceRecordSetCount>2</ResourceRecordSetCount></HostedZone>"
+    );
+    let body = format!(
+        "<?xml version=\"1.0\"?>\n<ListHostedZonesByNameResponse \
+         xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><HostedZones>{entry}{entry}\
+         </HostedZones><IsTruncated>false</IsTruncated><MaxItems>100</MaxItems>\
+         </ListHostedZonesByNameResponse>"
+    );
+    mock.faults()
+        .push(Fault::on("GET", ZONES).respond(200, body));
+    assert_eq!(
+        client
+            .list_zones()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|z| z.name)
+            .collect::<Vec<_>>(),
+        [zone()]
+    );
+    let lookups = mock.log().count(Some("GET"), ZONES);
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    assert_eq!(mock.log().count(Some("GET"), ZONES), lookups);
+    let written = writes(&mock);
+
+    mock.control()
+        .insert_zone("ZEXAMPLE0000000002", "example.org.", false);
+    assert_eq!(client.list_zones().await.unwrap().len(), 2);
+    let e = add(&client, "BBB").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Config, "{e:?}");
+    assert_eq!(writes(&mock), written);
+}
+
 /// `check` makes a signed request on every call and looks zones up afresh every time.
 #[tokio::test]
 async fn route53_check_exercises_the_credentials() {

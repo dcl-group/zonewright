@@ -1471,6 +1471,22 @@ async fn yandex_cloud_a_zone_listed_twice_is_one_zone() {
     assert_eq!(mock.control().txt(ZONE, NAME).len(), 2);
 }
 
+/// A name that a second public zone of the folder now carries loses the identifier cached for
+/// it when `list_zones` sees both: the operation after it is `Config` and writes nothing, where
+/// it would have gone on with the identifier cached before (design section 3.8).
+#[tokio::test]
+async fn yandex_cloud_list_zones_forgets_a_name_that_became_ambiguous() {
+    let (mock, client) = setup().await;
+    assert_eq!(client.list_zones().await.unwrap().len(), 1);
+    mock.control().insert_zone(ZONE, true);
+    let zones = client.list_zones().await.unwrap();
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0].name, zone());
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Config, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+}
+
 /// Zones with a configured ID (design section 11.3) are used by that ID after it was verified
 /// against the zone's name, without a folder; a configured ID of another zone is `Config`.
 #[tokio::test]

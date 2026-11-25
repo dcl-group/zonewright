@@ -1419,6 +1419,21 @@ async fn cloudflare_zone_not_active() {
     assert!(client.list_zones().await.unwrap().is_empty());
 }
 
+/// A zone whose identifier is cached and that is no longer active is left out of `list_zones`,
+/// which also drops the identifier: the operation after it is refused before any write, where
+/// it would have gone on with the cached identifier.
+#[tokio::test]
+async fn cloudflare_list_zones_forgets_a_zone_no_longer_active() {
+    let (mock, client) = setup().await;
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    let written = record_writes(&mock);
+    mock.control().set_zone_status("example.org", "pending");
+    assert!(client.list_zones().await.unwrap().is_empty());
+    let e = add(&client, "BBB").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert_eq!(record_writes(&mock), written);
+}
+
 /// `check` exercises the credentials on every call, with or without zones, and reports each
 /// zone in the order given.
 #[tokio::test]

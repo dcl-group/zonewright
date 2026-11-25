@@ -428,14 +428,21 @@ identifier can go stale when a zone is deleted and created again.
   is refused by the provider: a 404 is reported as `Conflict`, any other refusal as it is. That 404
   is documented for some of these calls and assumed for others; each client's `api.rs` says which.
 - `check` always resolves zones afresh and refreshes the cache.
+- `list_zones` caches the identifier of a name only where an operation's lookup of that name would
+  find it, by the same rule over the same zones. A name of the listing that several zones carry now,
+  or whose zone is now unusable (disabled at Selectel, not active at Cloudflare, read-only at
+  Cloud.ru), loses an identifier cached before. The listing is the one call besides `check` that
+  sees such a change, and an operation after it must not go on with an identifier the listing
+  contradicts. A change that neither has seen is found by the provider's answer to the identifier,
+  as above.
 - A zone name that resolves to more than one zone is never resolved to "the first one" (decided by
   the maintainer on 2026-11-24, decision 85 of section 13.3). Where a client finds a zone's
   identifier by its name and the credentials see several zones of that name between which the
   client's own rule does not decide, every operation on the name is `Error::Config`, with a text
   that names the situation and, where the client has one, the setting that selects a zone; `check`
-  reports the zone as not found with the same text; `list_zones` lists the name once and caches no
-  identifier for it. Several zones are entries that differ in what identifies a zone at the provider
-  (the zone's identifier; at nic.ru the service, which with the name addresses the zone): an entry
-  that a listing repeats, as a paged listing can while zones are created, is one zone. The rules
-  that do decide, the setting that selects, and the clients this applies to are in section 11.3.
-  Clients whose API addresses a zone by its name have no such case.
+  reports the zone as not found with the same text; `list_zones` lists the name once, caches no
+  identifier for it and drops one cached before. Several zones are entries that differ in what
+  identifies a zone at the provider (the zone's identifier; at nic.ru the service, which with the
+  name addresses the zone): an entry that a listing repeats, as a paged listing can while zones are
+  created, is one zone. The rules that do decide, the setting that selects, and the clients this
+  applies to are in section 11.3. Clients whose API addresses a zone by its name have no such case.

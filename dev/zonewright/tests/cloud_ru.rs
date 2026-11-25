@@ -1752,6 +1752,29 @@ async fn cloud_ru_several_zones_with_one_name_are_a_config_error() {
     assert_eq!(writes(&mock), 0);
 }
 
+/// A name whose identifier is cached loses it when `list_zones` finds that a second zone of the
+/// project now carries the name, or that its zone is now read-only: the operation after it is
+/// refused before any write, where it would have gone on with the cached identifier (design
+/// section 3.8).
+#[tokio::test]
+async fn cloud_ru_list_zones_forgets_a_name_it_cannot_use() {
+    let (mock, client) = setup().await;
+    assert_eq!(client.list_zones().await.unwrap().len(), 1);
+    mock.control().insert_zone(ZONE, PROJECT);
+    assert_eq!(client.list_zones().await.unwrap().len(), 1);
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Config, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+
+    let (mock, client) = setup().await;
+    assert_eq!(client.list_zones().await.unwrap().len(), 1);
+    mock.control().set_zone_read_only(ZONE, true);
+    assert!(client.list_zones().await.unwrap().is_empty());
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+}
+
 /// A zone that the listing holds twice, under one identifier, is one zone and not a name that
 /// two zones carry: the operations work, `check` finds the zone, and `list_zones` lists the
 /// name once and caches its identifier.

@@ -1,7 +1,7 @@
 //! The Cloudflare client: construction, `Debug`, zone resolution and the [`Provider`]
 //! implementation. The layout of a provider module is described in the Selectel v2 client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use secrecy::{ExposeSecret as _, SecretString};
@@ -216,19 +216,26 @@ impl Provider for Cloudflare {
     /// Every active zone the token can see, all pages. The identifiers are cached.
     ///
     /// A name that several active zones carry is listed once, but its identifier is not
-    /// cached: an operation on it looks it up and fails with `Error::Config`.
+    /// cached: an operation on it looks it up and fails with `Error::Config`. A name the
+    /// listing holds with no active zone (one that is now pending or moved) is not listed and
+    /// loses an identifier cached before, so that no operation goes on with it (design
+    /// section 3.8).
     async fn list_zones(&self) -> Result<Vec<ZoneInfo>, Error> {
         Call::list_zones()
             .observe(self, async {
                 // `None`: several active zones carry the name under different identifiers.
                 let mut ids: BTreeMap<DomainName, Option<String>> = BTreeMap::new();
+                let mut unusable = BTreeSet::new();
                 for zone in self.api.zones(None).await? {
-                    if !zone.is_active() {
+                    let Ok(name) = DomainName::parse(&zone.name) else {
                         continue;
-                    }
-                    let (Ok(name), Ok(id)) = (DomainName::parse(&zone.name), path_id(&zone.id))
-                    else {
-                        continue;
+                    };
+                    let id = match path_id(&zone.id) {
+                        Ok(id) if zone.is_active() => id,
+                        _ => {
+                            unusable.insert(name);
+                            continue;
+                        }
                     };
                     ids.entry(name)
                         .and_modify(|seen| {
@@ -243,6 +250,9 @@ impl Provider for Cloudflare {
                         Some(id) => self.zones.insert(name, id),
                         None => self.zones.forget(name),
                     }
+                }
+                for name in unusable.iter().filter(|name| !ids.contains_key(*name)) {
+                    self.zones.forget(name);
                 }
                 Ok(ids.into_keys().map(ZoneInfo::new).collect())
             })

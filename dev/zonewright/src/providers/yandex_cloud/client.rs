@@ -273,8 +273,12 @@ impl Provider for YandexCloud {
                 }
                 let mut names = BTreeSet::new();
                 for (name, ids) in found {
+                    // A name several zones carry now loses an identifier cached before, so
+                    // that no operation on it goes to one of them (design section 3.8).
                     if let [id] = ids.as_slice() {
                         self.zones.insert(&name, id);
+                    } else {
+                        self.zones.forget(&name);
                     }
                     names.insert(name);
                 }

@@ -1651,6 +1651,50 @@ async fn selectel_v2_a_zone_listed_twice_is_one_zone() {
     assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
 }
 
+/// `list_zones` caches an identifier only where an operation's lookup would find one: a zone
+/// that states no project next to a zone of another project with the same name is listed, but
+/// its identifier is not cached, and the operation after it is `Config` and writes nothing.
+#[tokio::test]
+async fn selectel_v2_list_zones_caches_no_name_the_lookup_calls_ambiguous() {
+    let (mock, client) = setup().await;
+    let id = mock.control().zone_id("example.org");
+    let body = serde_json::json!({
+        "count": 2, "next_offset": 0, "result": [
+            {"id": id, "name": "example.org.", "disabled": false},
+            {
+                "id": "00000000-0000-4000-8000-0000000000b1", "name": "example.org.",
+                "project_id": "project-b", "disabled": false,
+            },
+        ],
+    });
+    mock.faults().push(
+        Fault::on("GET", ZONES)
+            .always()
+            .respond(200, body.to_string()),
+    );
+    let zones = client.list_zones().await.unwrap();
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0].name, zone());
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Config, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+}
+
+/// A zone whose identifier is cached and that is disabled since is left out of `list_zones`,
+/// which also drops the identifier: the operation after it is refused before any write, where
+/// it would have gone on with the cached identifier.
+#[tokio::test]
+async fn selectel_v2_list_zones_forgets_a_disabled_zone() {
+    let (mock, client) = setup().await;
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    let written = writes(&mock);
+    mock.control().set_zone_disabled("example.org", true);
+    assert!(client.list_zones().await.unwrap().is_empty());
+    let e = add(&client, "BBB").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert_eq!(writes(&mock), written);
+}
+
 #[tokio::test]
 async fn selectel_v2_check_reports_zones() {
     let (mock, client) = setup().await;
