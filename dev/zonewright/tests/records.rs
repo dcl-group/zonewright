@@ -838,9 +838,21 @@ fn svcb_records() {
         ),
         ("1 . port=8443 alpn=h2,h3", "1 . alpn=\"h2,h3\" port=8443"),
         ("0 Svc.Example.org", "0 svc.example.org."),
-        ("1 . key3=443", "1 . port=443"),
-        ("1 . KEY3=443", "1 . port=443"),
-        ("1 . key0003=443", "1 . port=443"),
+        // RFC 9460 section 2.1: the value of a `keyNNNNN` parameter is its wire form, also for
+        // a key the RFC names.
+        ("1 . key3=\\001\\187", "1 . port=443"),
+        ("1 . KEY3=\\001\\187", "1 . port=443"),
+        ("1 . key3=\"\\001\\187\"", "1 . port=443"),
+        ("1 . key1=\\002h2", "1 . alpn=\"h2\""),
+        (
+            "1 . key1=\\002h2\\002h3 key2",
+            "1 . alpn=\"h2,h3\" no-default-alpn",
+        ),
+        (
+            "1 . key0=\\000\\003 key3=\\001\\187",
+            "1 . mandatory=port port=443",
+        ),
+        ("1 . key4=\\192\\000\\002\\001", "1 . ipv4hint=192.0.2.1"),
         (
             "1 . no-default-alpn alpn=h2",
             "1 . alpn=\"h2\" no-default-alpn",
@@ -887,9 +899,26 @@ fn svcb_records() {
         parsed.params,
         [SvcParam::Alpn(vec![b"f\\oo,bar".to_vec(), b"h2".to_vec()])]
     );
+    // The typed form of a defined key given by number and the text form `keyN=` read the same
+    // octets the same way.
+    let typed = Svcb {
+        priority: 1,
+        target: TargetName::root(),
+        params: vec![SvcParam::Other {
+            key: 1,
+            value: b"\x02h2".to_vec(),
+        }],
+    }
+    .to_data()
+    .unwrap();
+    assert_eq!(typed, parse(svcb, "1 . key1=\\002h2"));
 
     for bad in [
-        "1 . alpn=h2 key1=h3",
+        "1 . alpn=h2 key1=\\002h3",
+        "1 . key3=443",
+        "1 . key1=h2",
+        "1 . key0=port",
+        "1 . key4=192.0.2.1",
         "1 . port=1 port=2",
         "1 . key65535=x",
         "1 . unknown=1",
@@ -1516,7 +1545,7 @@ fn presentation_variants_compare_equal() {
             &[
                 "1 . alpn=h2 port=443",
                 "1 . port=443 alpn=\"h2\"",
-                "1 . key3=443 key1=h2",
+                "1 . key3=\\001\\187 key1=\\002h2",
             ],
         ),
         (

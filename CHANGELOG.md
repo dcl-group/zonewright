@@ -25,10 +25,12 @@ Input that is now refused. `Inspector::new` refuses a resolver or static name-se
 port 0, the unspecified address or a multicast address, and a resolver listed both as an IPv4
 address and as its IPv4-mapped IPv6 form. `RecordData::parse` refuses text in which a closing quote
 is directly followed by another character, and `RecordData::from_wire` refuses SVCB and HTTPS data
-whose `mandatory` keys are out of order. `TargetName::parse` refuses a label that mixes a literal
-non-ASCII character with an escape ("Fixed"). A client built with a context whose proxy is a
-`socks5h://` proxy refuses an endpoint whose host name does not fit its handshake ("Fixed"). A
-stored configuration written as a JSON array is refused.
+whose `mandatory` keys are out of order. `RecordData::parse` reads the value of an SVCB or HTTPS
+parameter written `key<number>` as wire-form octets also when the key has a name, so `key3=443` is
+refused. `TargetName::parse` refuses a label that mixes a literal non-ASCII character with an escape
+("Fixed"). A client built with a context whose proxy is a `socks5h://` proxy refuses an endpoint
+whose host name does not fit its handshake ("Fixed"). A stored configuration written as a JSON array
+is refused.
 
 Another error or result for the same situation. `TargetName::from_wire` reports a truncated name, a
 compression pointer and trailing data with variants of their own, no longer as `BadLabelLength`.
@@ -252,6 +254,16 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   client lists the record as non-canonical data in the generic form; both are what they do with any
   RDATA they cannot read. Text and typed input are unchanged: `mandatory=port,alpn` and
   `SvcParam::Mandatory(vec![3, 1])` list the keys in any order and are sorted.
+- `RecordData::parse` and `RecordData::parse_relative` read the value of an SVCB or HTTPS parameter
+  written in the generic form `key<number>` as the parameter's wire-form octets for every key
+  number, as RFC 9460 section 2.1 requires, and decode it like the same octets given as
+  `SvcParam::Other`. Before, a key RFC 9460 names (0 to 6) given by number had its value read in
+  that key's presentation syntax: `key3=443` was `port=443`, and `key1=\002h2`, the generic spelling
+  of `alpn=h2`, was an `alpn` identifier of three octets that never equaled the record the inspector
+  read. Now `key3=\001\187` is `port=443`, `key1=\002h2` is `alpn="h2"`, and `key3=443` is refused
+  with `RecordError::Syntax`. An application that writes a defined key by number writes its name
+  instead (`port=443`) or the wire-form octets. Text the crate produced always names a defined key,
+  so a stored `RrSet` deserializes as before.
 - `Caa::to_data` accepts a tag with upper-case letters and writes it in lower case, as
   `RecordData::parse` and `RecordData::from_wire` do (RFC 8659 section 4.1: "Matching of tags is
   case insensitive"). Before, it failed with `RecordError::Syntax` for such a tag. Two `Caa` values

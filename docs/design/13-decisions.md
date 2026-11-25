@@ -643,5 +643,15 @@ Added later:
       `rustls-pki-types`, when the reader is a few dozen lines; a JSON parser of the crate's own for
       the credentials, to remove the last residue, which is far more code to keep correct than the
       gain.
+104.  **A `key<number>` parameter carries wire-form octets for every key.** 2026-11-24. Section 4.6.
+      Text parsing read `key3=443` as `port=443`: the value after `key<number>` of a key RFC 9460
+      names was read in that key's presentation syntax, while a typed `SvcParam::Other` with the
+      same key number was decoded from wire form. RFC 9460 section 2.1 says a parameter in the
+      `keyNNNNN` form "SHALL be parsed as specified above, and the decoded value SHALL be used as
+      its wire-format encoding", so the opaque spelling `key1=\002h2` of `alpn=h2` was read as an
+      identifier of three octets and never compared equal to what the inspector saw. The value of a
+      `key<number>` parameter is now its octets for every key number, decoded like the typed form; a
+      named key keeps its presentation syntax. Rejected: keeping the named reading for defined keys,
+      which departs from the RFC for the one spelling it defines for any key.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

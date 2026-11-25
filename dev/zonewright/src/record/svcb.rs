@@ -228,7 +228,14 @@ fn key_name(key: u16) -> String {
 
 /// Parses a key name or `key<number>`, case-insensitively.
 fn parse_key(name: &str) -> Result<u16, RecordError> {
+    parse_key_spelling(name).map(|(key, _)| key)
+}
+
+/// Parses a key name or `key<number>`, case-insensitively, and says whether it was spelled
+/// `key<number>`.
+fn parse_key_spelling(name: &str) -> Result<(u16, bool), RecordError> {
     let lower = name.to_ascii_lowercase();
+    let mut generic = false;
     let key = match lower.as_str() {
         "mandatory" => MANDATORY,
         "alpn" => ALPN,
@@ -238,6 +245,7 @@ fn parse_key(name: &str) -> Result<u16, RecordError> {
         "ech" => ECH,
         "ipv6hint" => IPV6HINT,
         _ => {
+            generic = true;
             let digits = lower
                 .strip_prefix("key")
                 .ok_or_else(|| syntax("unknown service parameter key"))?;
@@ -254,7 +262,7 @@ fn parse_key(name: &str) -> Result<u16, RecordError> {
     if key == INVALID_KEY {
         return Err(syntax("the parameter key 65535 is reserved as invalid"));
     }
-    Ok(key)
+    Ok((key, generic))
 }
 
 /// Decodes a value from wire form.
@@ -430,7 +438,14 @@ fn parse_param(token: &Token<'_>) -> Result<SvcParam, RecordError> {
             None => (token.text, Vec::new()),
         },
     };
-    presentation_value(parse_key(key)?, &value)
+    // RFC 9460 section 2.1: a parameter in the `keyNNNNN` form "SHALL be parsed as specified
+    // above, and the decoded value SHALL be used as its wire-format encoding". That holds for a
+    // key RFC 9460 names as well: `key3=\001\187` is `port=443`, and `key3=443` is three octets
+    // that are not a port. `normalized` decodes the octets of a defined key into its variant.
+    match parse_key_spelling(key)? {
+        (key, true) => Ok(SvcParam::Other { key, value }),
+        (key, false) => presentation_value(key, &value),
+    }
 }
 
 impl Svcb {

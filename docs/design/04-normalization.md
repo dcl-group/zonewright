@@ -185,7 +185,11 @@ select a value to change.
   syntax error.
 - Keys are written by name where RFC 9460 defines one (`mandatory`, `alpn`, `no-default-alpn`,
   `port`, `ipv4hint`, `ech`, `ipv6hint`) and as `key<number>` otherwise. Parsing accepts both forms
-  for a defined key.
+  for a defined key, and the two spell its value differently: after a name the value is in that
+  key's presentation syntax, after `key<number>` it is the parameter's wire-form octets as one
+  character-string, whatever the number (RFC 9460 section 2.1: such a value "SHALL be used as its
+  wire-format encoding"). `key3=\001\187` is `port=443`, and `key3=443` is refused as a port of
+  three octets (decision 104).
 - Values: `mandatory` is a comma-separated list of key names in ascending numeric order (text and
   typed input may list them in any order, RFC 9460 section 8, and are sorted); `alpn` is written
   quoted, comma-separated in the given order, with `,` and `\` inside an identifier escaped as RFC
