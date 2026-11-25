@@ -1240,6 +1240,73 @@ mod tests {
         assert!(server_calls(&e).is_empty());
     }
 
+    /// A subscriber that is never anybody's default and only takes part in the interest of every
+    /// callsite, answering "always". See [`capture_on_this_thread`].
+    struct AlwaysInterested;
+
+    impl tracing::Subscriber for AlwaysInterested {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
+
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            false
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, _: &tracing::Event<'_>) {}
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Makes `subscriber` the default of the current thread until the guard drops, so that it
+    /// sees every event emitted on this thread. Use it with a current-thread runtime.
+    ///
+    /// `tracing-core` (0.1.36, `callsite.rs`) caches in each callsite the combined interest of
+    /// the registered dispatchers. While at most one live dispatcher is registered
+    /// (`has_just_one`), it computes that interest without a lock from the default dispatcher
+    /// of whichever thread registers the callsite first. The other tests of this binary run in
+    /// parallel on threads whose default is the no-op dispatcher, and the first of them to reach
+    /// a callsite caches "never" for it; that "never" can also land after this subscriber's
+    /// registration rebuilt the cache. The callsite is then disabled for every thread and the
+    /// capture misses its events. Two dispatchers that stay registered for the whole process keep
+    /// `has_just_one` false, so every interest is computed under the dispatcher lock from every
+    /// live dispatcher; since these two answer "always", no callsite is ever "never", and each
+    /// event asks the current thread's default whether it is enabled. The rebuild after
+    /// installing the default, under the dispatcher lock, corrects a "never" stored by a thread
+    /// that was preempted in the middle of computing it before the two were registered. The
+    /// integration tests do the same in `tests/common/echo.rs`.
+    fn capture_on_this_thread(
+        subscriber: impl tracing::Subscriber + Send + Sync + 'static,
+    ) -> tracing::subscriber::DefaultGuard {
+        static PINNED: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+        PINNED.get_or_init(|| {
+            [
+                tracing::Dispatch::new(AlwaysInterested),
+                tracing::Dispatch::new(AlwaysInterested),
+            ]
+        });
+        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        guard
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_wait_satisfied_with_servers_left_out_emits_one_warning() {
         use std::io::Write;
@@ -1264,7 +1331,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
 
         let e = engine_with_unasked_servers();
         e.wait(&zone(), &present_v(), &ignoring(Duration::from_secs(20)))
