@@ -370,14 +370,17 @@ Behavior that the design fixes because the generic sections cannot:
   identifier at two names or with different contents is `Protocol`. A `404` on the domain's answer
   or on the zone's listing is `ZoneNotFound`; a `404` on a create is told apart by a lookup of the
   zone (`ZoneNotFound`, or `Rejected` for a name the provider refused); a `404` on an update is
-  `Conflict`; a `404` on a delete counts as done once a new read no longer shows the value. Nothing
-  is remembered between operations. No subdomain is created before a create: the API description
-  says one must exist, while lego does not create one and a user's run recorded in its tracker
-  succeeded without it. A record without `ttl` (optional in the create; absent or `null` in the
-  listing) has the provider's choice and reads as the provider's default. It can be requested for
-  records a write creates (`ForNewRecords`): whether a `PATCH` without `ttl` clears an explicit TTL
-  is not documented, so a write that would need it is refused after the read, with nothing written.
-  The `ttl` setting's default is `"provider_default"`; `null` and a missing key mean the same.
+  `Conflict`; a `404` on a delete counts as done once a new read no longer shows the value. A plan
+  that would update or delete a record listed without an identifier, or write back one whose value
+  or MX priority the listing does not state, is refused with `Protocol` before its first request
+  (`check_plan`). Nothing is remembered between operations. No subdomain is created before a create:
+  the API description says one must exist, while lego does not create one and a user's run recorded
+  in its tracker succeeded without it. A record without `ttl` (optional in the create; absent or
+  `null` in the listing) has the provider's choice and reads as the provider's default. It can be
+  requested for records a write creates (`ForNewRecords`): whether a `PATCH` without `ttl` clears an
+  explicit TTL is not documented, so a write that would need it is refused after the read, with
+  nothing written. The `ttl` setting's default is `"provider_default"`; `null` and a missing key
+  mean the same.
 - `cloudflare`. Record attributes the model does not carry (`comment`, `tags`, `proxied`,
   `private_routing`, `settings`) survive: a record that keeps its value is not touched, and a TTL
   change or the in-place change of a CNAME is a `PATCH` whose body carries the record type and only

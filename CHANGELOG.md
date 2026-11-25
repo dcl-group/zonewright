@@ -537,6 +537,11 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   record-level operations: when the value is there now, created by another writer after the
   operation's read, the result is a retryable `Error::Conflict`. Before, such an answer was returned
   as `Error::Rejected`, which an application does not repeat.
+- Timeweb Cloud: a `set_rrset` or `delete_rrset` whose plan would update or delete a record the
+  listing states without an identifier, or write back a record whose value or MX priority it does
+  not state, is refused with `Error::Protocol` before its first request. Before, the creates that
+  come first in a plan were sent and the step that could not be written failed afterwards, so a
+  replaced set was left with its old and its new values and the error said `maybe_applied`.
 - DigitalOcean: a TXT value added to a name whose TXT records the listing reports without a TTL is
   created with the client's `ttl` setting, as a record that `set_rrset` adds to such a set is.
   Before, that create carried no TTL, and the record got whatever the provider applies to a record

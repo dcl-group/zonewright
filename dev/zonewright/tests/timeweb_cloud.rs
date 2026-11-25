@@ -3354,6 +3354,27 @@ async fn timeweb_cloud_records_without_identifiers_are_never_written() {
     assert_eq!(stored(&mock, www, "A"), ["192.0.2.1", "192.0.2.2"]);
 }
 
+/// A replacement that would have to delete a record listed without an identifier is refused
+/// before its first request: the create that comes first in the plan is not sent, so the set is
+/// not left with old and new values together.
+#[tokio::test]
+async fn timeweb_cloud_a_plan_with_an_unwritable_step_writes_nothing() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let www = "www.example.org";
+    let id = control.insert_record("example.org", www, "A", "192.0.2.1", Some(300));
+    control.set_null_id(id);
+    let replaced = rr(www, RecordType::A, None, &["192.0.2.2"]);
+    let e = client
+        .set_rrset(&zone(), &replaced, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert_eq!(record_writes(&mock), 0);
+    assert_eq!(stored(&mock, www, "A"), ["192.0.2.1"]);
+}
+
 /// Two clients sharing a `Context` write one name at once, the first create delayed: the
 /// second reads after the first wrote, so its `Expect::Absent` fails.
 #[tokio::test]

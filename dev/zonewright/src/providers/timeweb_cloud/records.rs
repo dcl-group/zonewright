@@ -111,7 +111,7 @@ use crate::provider::{SkipReason, ZoneListing};
 use crate::record::{Mx, RecordData, RecordType, RrsetTtl, Ttl, Txt, TxtDialect};
 use crate::redact::Detail;
 use crate::rrsets::{
-    self, Listing, Neighbors, PerRecord, RecordUpdate, RecordsRead, RrsetBase, SetTtl, Stored,
+    self, Listing, Neighbors, PerRecord, RecordUpdate, RecordsRead, RrsetBase, SetTtl, Step, Stored,
 };
 
 use super::api::{Created, Deleted, NewRecord, Record, Updated};
@@ -343,6 +343,42 @@ fn identifier(record: &Stored<Handle>) -> Result<u64, Error> {
     })
 }
 
+/// The `value` and `priority` an update of `record` sends: the new data's encoding, or the
+/// record's own as listed. An error for an update the client cannot write: the listing states
+/// no value to send back, or an MX record without a usable priority.
+fn written_back(
+    rtype: RecordType,
+    record: &Stored<Handle>,
+    update: &RecordUpdate<'_>,
+) -> Result<(String, Option<u64>), Error> {
+    if update.enable {
+        // Every record this client reads is enabled, so the layer never asks for this.
+        return Err(protocol("the provider has no disabled records to enable"));
+    }
+    let (value, priority) = match update.data {
+        Some(data) => {
+            let encoded = encode(rtype, data).ok_or_else(not_sendable)?;
+            (encoded.value, encoded.priority)
+        }
+        // The body is the whole object: the value goes back exactly as it was listed.
+        None => (
+            record
+                .handle
+                .value
+                .clone()
+                .ok_or_else(|| protocol("the provider lists the record without its value"))?,
+            record.handle.priority,
+        ),
+    };
+    if rtype == RecordType::MX && priority.is_none() {
+        return Err(protocol(
+            "the provider lists the MX record without a usable priority, so it cannot be \
+             written back",
+        ));
+    }
+    Ok((value, priority))
+}
+
 impl PerRecord for TimewebCloud {
     type Handle = Handle;
     /// The owner name is the key of every path, so no identifier is carried; the read lists
@@ -439,31 +475,8 @@ impl PerRecord for TimewebCloud {
         record: &Stored<Handle>,
         update: &RecordUpdate<'_>,
     ) -> Result<(), Error> {
-        if update.enable {
-            // Every record this client reads is enabled, so the layer never asks for this.
-            return Err(protocol("the provider has no disabled records to enable"));
-        }
         let id = identifier(record)?;
-        let (value, priority) =
-            match update.data {
-                Some(data) => {
-                    let encoded = encode(rtype, data).ok_or_else(not_sendable)?;
-                    (encoded.value, encoded.priority)
-                }
-                // The body is the whole object: the value goes back exactly as it was listed.
-                None => (
-                    record.handle.value.clone().ok_or_else(|| {
-                        protocol("the provider lists the record without its value")
-                    })?,
-                    record.handle.priority,
-                ),
-            };
-        if rtype == RecordType::MX && priority.is_none() {
-            return Err(protocol(
-                "the provider lists the MX record without a usable priority, so it cannot be \
-                 written back",
-            ));
-        }
+        let (value, priority) = written_back(rtype, record, update)?;
         let type_name = rtype.to_string();
         let body = NewRecord {
             rtype: &type_name,
@@ -511,6 +524,28 @@ impl PerRecord for TimewebCloud {
             }
         }
         Ok(())
+    }
+
+    /// Refuses, before the first write, a plan with a step this client cannot send: an update
+    /// or a delete of a record the listing states without an identifier, an update whose body
+    /// cannot be written. Otherwise the steps before it (the creates come first for a type that
+    /// is not a singleton) would be applied and the set left half replaced.
+    fn check_plan(
+        &self,
+        _zone: &DomainName,
+        _name: &DomainName,
+        rtype: RecordType,
+        _context: &Neighbors,
+        steps: &[Step<'_, Handle>],
+    ) -> Result<(), Error> {
+        steps.iter().try_for_each(|step| match step {
+            Step::Update { record, update } => {
+                identifier(record)?;
+                written_back(rtype, record, update).map(|_| ())
+            }
+            Step::Delete(record) => identifier(record).map(|_| ()),
+            Step::Create { .. } => Ok(()),
+        })
     }
 
     fn holds_cname(&self, _rtype: RecordType, context: &Neighbors) -> Option<bool> {
