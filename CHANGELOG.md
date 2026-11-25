@@ -37,10 +37,12 @@ compression pointer and trailing data with variants of their own, no longer as `
 Several zones of one name are `Error::Config` in every client: they were `Error::Protocol` at
 Cloud.ru and `Error::Rejected` at nic.ru, and Selectel v2 and Cloudflare used the first zone listed.
 An HTTP answer over the size limit is `Error::Transient` when its status is 5xx and
-`Error::RateLimited` when it is `429`; both were `Error::Protocol`. A `503` that asks for a wait of
-more than 30 seconds is not repeated, and a shorter wait it states is kept. A listing fails with
-`Error::Protocol` when it passes 64 MiB or names a cursor it named before. The inspector's CNAME
-lookup fails on an answer of a resolver that arrives and cannot be read, where it passed that
+`Error::RateLimited` when it is `429`; both were `Error::Protocol`. At Selectel v2, Gcore and
+EdgeCenter a `set_rrset` without a TTL of a name whose records of the type are all disabled gives
+the set the client's `ttl`, where it kept the TTL of the disabled records. A `503` that asks for a
+wait of more than 30 seconds is not repeated, and a shorter wait it states is kept. A listing fails
+with `Error::Protocol` when it passes 64 MiB or names a cursor it named before. The inspector's
+CNAME lookup fails on an answer of a resolver that arrives and cannot be read, where it passed that
 resolver over. Two `Caa` values whose tags differ only in case are equal, and Gcore, EdgeCenter and
 Azure DNS read a CAA record with an upper-case tag as canonical data. `SkippedRrset::type_name`
 replaces every character outside printable ASCII, where it removed control characters only. Three
@@ -273,6 +275,12 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   EdgeCenter and Azure DNS, whose APIs return the tag as a field of its own, read a CAA record whose
   tag has upper-case letters as canonical data with the tag in lower case, as Cloudflare and
   DigitalOcean already did; before, such a record was non-canonical data.
+- Selectel v2, Gcore, EdgeCenter: a `set_rrset` without a TTL of a name whose records of the type
+  are all disabled writes the set with the client's `ttl` setting, the disabled records it keeps or
+  enables included. Such a set has no published record: it is new, and the call reports
+  `SetOutcome::Created`, as before. Before, it was written with the TTL of the disabled records, so
+  the TTL of the new set depended on records `get_rrset` does not show. A set with a published
+  record keeps its TTL, as before.
 - `SkippedRrset::type_name` (and `SkippedRrset::new`): every character outside printable ASCII (0x21
   to 0x7E) is replaced with U+FFFD before the name is cut to 32 characters. Before, control
   characters were removed and everything else was kept, so a type name in a provider's answer could

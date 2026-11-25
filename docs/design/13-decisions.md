@@ -653,5 +653,16 @@ Added later:
       `key<number>` parameter is now its octets for every key number, decoded like the typed form; a
       named key keeps its presentation syntax. Rejected: keeping the named reading for defined keys,
       which departs from the RFC for the one spelling it defines for any key.
+105.  **An rrset with no published record is new for its TTL.** 2026-11-24. Section 3.6. A
+      `set_rrset` without a TTL keeps the TTL of an existing rrset and gives a new one the client's
+      `ttl` setting. A set whose records were all disabled was reported `Created`, but the whole-set
+      path wrote it with the disabled records' TTL, and the per-record path created the new records
+      with the setting while a record it enabled kept its own TTL, so one rrset got two TTLs.
+      "Existing" now means published, as it does for the outcome: such a set gets the setting in
+      both shapes, the records it enables included. A per-record client that reports disabled
+      records states its setting to the layer (`PerRecord::ttl_setting`); none does today, and
+      Selectel v2, Gcore and EdgeCenter, the whole-set clients that report them, change what they
+      write. Rejected: keeping the disabled records' TTL for the whole set, which makes the TTL of a
+      new set depend on records that are not published and that the caller never saw.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

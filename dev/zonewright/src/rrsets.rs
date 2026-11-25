@@ -189,10 +189,15 @@ impl SetTtl {
     /// The TTL the write carries, `setting` standing for [`SetTtl::Default`]: a number, the
     /// provider's default, or `None` for an existing rrset whose TTL the read did not state.
     pub(crate) fn resolve(self, setting: RrsetTtl) -> Option<RrsetTtl> {
+        self.resolve_with(Some(setting))
+    }
+
+    /// [`SetTtl::resolve`] where the setting may be unknown (`None`).
+    fn resolve_with(self, setting: Option<RrsetTtl>) -> Option<RrsetTtl> {
         match self {
             SetTtl::Requested(ttl) => Some(ttl),
             SetTtl::Existing(ttl) => ttl,
-            SetTtl::Default => Some(setting),
+            SetTtl::Default => setting,
         }
     }
 }
@@ -454,6 +459,16 @@ pub(crate) trait PerRecord: RrsetBase {
     /// update instead of a delete followed by a create.
     fn updates_in_place(&self) -> bool {
         true
+    }
+
+    /// The client's `ttl` setting: the TTL a create with [`SetTtl::Default`] gets. The layer
+    /// gives it to a disabled record it enables in an rrset without a published record, so that
+    /// the record has the TTL of the records created beside it (design section 3.6). A client
+    /// whose read reports disabled records ([`Stored::enabled`] false) returns its setting.
+    /// Default `None`, for a client whose records are all enabled, which never needs it; with
+    /// `None` an enabled record would keep its own TTL.
+    fn ttl_setting(&self) -> Option<RrsetTtl> {
+        None
     }
 
     /// Called with every request of a `set_rrset` or a `delete_rrset`, in the order they will
@@ -1020,10 +1035,13 @@ async fn set_whole_set_once<B: WholeSet>(
         )?;
     }
     let members = whole_set_members(backend, rtype, records, wanted)?;
+    // An rrset exists when it has a published record (design section 3.6). Disabled records
+    // alone do not make one: the set is new, and the write gives every member, the disabled
+    // records kept or enabled among them, the client's `ttl` setting.
     let ttl = match (wanted.ttl(), found) {
         (Some(ttl), _) => SetTtl::Requested(ttl),
-        (None, Some(found)) => SetTtl::Existing(found.ttl),
-        (None, None) => SetTtl::Default,
+        (None, Some(found)) if published.is_some() => SetTtl::Existing(found.ttl),
+        (None, _) => SetTtl::Default,
     };
     let prior = found.map(|found| &found.snapshot);
     let change = WholeChange::Write {
@@ -1263,7 +1281,13 @@ async fn set_per_record_once<B: PerRecord>(
         None if seen.exists() => SetTtl::Existing(current_ttl),
         None => SetTtl::Default,
     };
-    let steps = plan.steps(rtype, wanted.ttl(), ttl, backend.updates_in_place());
+    let steps = plan.steps(
+        rtype,
+        wanted.ttl(),
+        ttl,
+        backend.ttl_setting(),
+        backend.updates_in_place(),
+    );
     for step in &steps {
         if let Step::Update { record, update } = step {
             check_replace_explicit(backend.capabilities(), update.ttl, record.ttl)?;
@@ -1280,21 +1304,19 @@ async fn set_per_record_once<B: PerRecord>(
 
 impl<'a, H> Plan<'a, H> {
     /// The requests of the plan in the order they are sent (module documentation). `requested`
-    /// is the caller's TTL, `ttl` what a new record gets.
+    /// is the caller's TTL, `ttl` what a new record gets, `setting` the client's `ttl` setting
+    /// ([`PerRecord::ttl_setting`]).
     fn steps(
         self,
         rtype: RecordType,
         requested: Option<RrsetTtl>,
         ttl: SetTtl,
+        setting: Option<RrsetTtl>,
         in_place: bool,
     ) -> Vec<Step<'a, H>> {
         // A record that is enabled gets the TTL a new record would get, so that it matches the
-        // rest of the set.
-        let enable_ttl = match ttl {
-            SetTtl::Requested(ttl) => Some(ttl),
-            SetTtl::Existing(ttl) => ttl,
-            SetTtl::Default => None,
-        };
+        // rest of the set: in a new set, one without a published record, the client's setting.
+        let enable_ttl = ttl.resolve_with(setting);
         let enable = |record| Step::Update {
             record,
             update: RecordUpdate {
@@ -2042,6 +2064,10 @@ mod tests {
 
         fn updates_in_place(&self) -> bool {
             self.1
+        }
+
+        fn ttl_setting(&self) -> Option<RrsetTtl> {
+            RrsetTtl::from_secs(DEFAULT_TTL).ok()
         }
 
         fn check_plan(
@@ -2861,7 +2887,8 @@ mod tests {
                 [("192.0.2.3".to_owned(), false, 600)],
                 "{label}"
             );
-            // Only a disabled record: absent as published; a set creates the published set.
+            // Only a disabled record: absent as published; a set creates the published set,
+            // which is new and gets the client's setting, not the disabled record's TTL.
             assert_eq!(shape.get(RecordType::A).await.unwrap(), None);
             assert_eq!(
                 shape
@@ -2879,7 +2906,44 @@ mod tests {
             );
             assert_eq!(
                 shape.texts(RecordType::A),
-                [("192.0.2.3".to_owned(), true, 600)],
+                [("192.0.2.3".to_owned(), true, DEFAULT_TTL)],
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_set_of_disabled_records_only_is_new_and_gets_one_ttl() {
+        for shape in Shape::all() {
+            let label = shape.label();
+            shape.insert(RecordType::A, "192.0.2.2", false, 600);
+            shape.insert(RecordType::A, "192.0.2.3", false, 900);
+            // One value enabled, one created, one disabled record kept: nothing was published,
+            // so the set is new and its published records get the client's setting.
+            assert_eq!(
+                shape
+                    .set(&a(None, &["192.0.2.1", "192.0.2.2"]), Expect::Absent)
+                    .await
+                    .unwrap(),
+                SetOutcome::Created,
+                "{label}"
+            );
+            let published: Vec<_> = shape
+                .texts(RecordType::A)
+                .into_iter()
+                .filter(|(_, enabled, _)| *enabled)
+                .collect();
+            assert_eq!(
+                published,
+                [
+                    ("192.0.2.1".to_owned(), true, DEFAULT_TTL),
+                    ("192.0.2.2".to_owned(), true, DEFAULT_TTL)
+                ],
+                "{label}"
+            );
+            assert_eq!(
+                shape.get(RecordType::A).await.unwrap(),
+                Some(a(Some(DEFAULT_TTL), &["192.0.2.1", "192.0.2.2"])),
                 "{label}"
             );
         }

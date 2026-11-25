@@ -291,7 +291,10 @@ number (`Some(Explicit(n))`), or the provider's default (`Some(ProviderDefault)`
   default, or with `None` the client's `ttl` setting.
 - `set_rrset` with a number sets it, and with the provider's default gives the rrset the provider's
   default. With `None` it keeps the TTL of the existing rrset, a provider's default included, and
-  uses the client's `ttl` setting for a new one.
+  uses the client's `ttl` setting for a new one. An rrset exists when it has a published record: one
+  whose records are all disabled (section 3.4) is new, the write reports `Created`, and every record
+  it publishes, a disabled one it enables included, gets the setting, so the set has one TTL
+  (decision 105).
 - The `ttl` setting is itself a number or the provider's default (section 2.8), so "the provider's
   default" can be the client's default for new sets.
 - A request is checked before any request (section 3.1, check 4) by `Capabilities::accepts_ttl`: a
