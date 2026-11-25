@@ -1041,10 +1041,19 @@ async fn acme_dns_sends_to_one_name_are_paced() {
         control.values(&control.subdomain(0)),
         [value('B'), value('C')]
     );
-    // Name 1 was written once, right after name 0: not delayed by it.
-    let first = control.write_times(&control.subdomain(0))[0];
+    // Name 1 was written once, right after name 0: not delayed by it. Compared with the pause
+    // before the second write to name 0 rather than with a fixed bound, so a loaded machine
+    // does not decide the outcome: a delayed send would put `other` a pace after `first`, and
+    // the second write to name 0 would then follow it at once.
+    let writes = control.write_times(&control.subdomain(0));
+    let (first, second) = (writes[0], writes[1]);
     let other = control.write_times(&control.subdomain(1))[0];
-    assert!(other.duration_since(first) < Duration::from_secs(1));
+    assert!(
+        other.duration_since(first) < second.duration_since(other),
+        "name 1 written {:?} after name 0, which paused {:?} before its next write",
+        other.duration_since(first),
+        second.duration_since(other)
+    );
     assert!(started.elapsed() >= Duration::from_secs(2));
 
     // A refused send wrote nothing and does not delay the next one.
@@ -1053,7 +1062,14 @@ async fn acme_dns_sends_to_one_name_are_paced() {
     add(&mock, &client, 0, &value('A')).await.unwrap_err();
     let started = std::time::Instant::now();
     add(&mock, &client, 0, &value('A')).await.unwrap();
-    assert!(started.elapsed() < Duration::from_secs(1));
+    let after_refusal = started.elapsed();
+    // The next send to the same name is paced; the one after the refusal took far less than
+    // that pause (compared, not bounded by a fixed time, so load does not decide it).
+    let started = std::time::Instant::now();
+    add(&mock, &client, 0, &value('B')).await.unwrap();
+    let paced = started.elapsed();
+    assert!(paced >= Duration::from_secs(1), "{paced:?}");
+    assert!(after_refusal < paced / 2, "{after_refusal:?} vs {paced:?}");
 }
 
 // ---- Configuration -----------------------------------------------------------------------------

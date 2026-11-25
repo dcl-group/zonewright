@@ -1517,10 +1517,9 @@ async fn the_total_wait_is_bounded_by_timeout_plus_one_query() {
         panic!("expected a timeout");
     };
     assert!(elapsed >= Duration::from_millis(1400), "{elapsed:?}");
-    assert!(
-        elapsed < Duration::from_millis(1500 + 200 + 400),
-        "{elapsed:?}"
-    );
+    // A third round would start at about 2.4 s; the bound sits between that and the expected
+    // end at about 1.4 s, leaving the margin for a loaded machine. `rounds` is the exact check.
+    assert!(elapsed < Duration::from_millis(2300), "{elapsed:?}");
     assert_eq!(report.rounds, 2);
     assert_eq!(report.servers[0].answers, vec![Answer::Timeout]);
 }
