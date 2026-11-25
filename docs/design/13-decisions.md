@@ -615,7 +615,9 @@ Added later:
       under sustained throttling an operation could take three times as long and send three times
       the status requests. The five clients now send the status request once (`Request::look`), and
       the poller, which follows a throttled or lost poll with the next one since decision 72, is the
-      only place that waits. Rejected: stating the larger bound, which keeps two layers that each
+      only place that waits for the status request. (A poll that has to renew the client's token
+      also makes the token exchange, which the transport repeats like any idempotent request;
+      section 3.7 counts it.) Rejected: stating the larger bound, which keeps two layers that each
       wait for the same answer; a setting, for a choice no application has a reason to make
       differently.
 102.  **A signed JWT is valid for 55 minutes, inside the documented hour.** 2026-11-24. Sections 11
