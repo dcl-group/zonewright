@@ -26,7 +26,9 @@ pub(crate) const MAX_PAGES: u32 = 1000;
 /// 4 GiB of input held as items, which a provider that keeps naming a next page could make the
 /// client read. No listing of a real zone is near this limit: at 200 bytes for a record it is
 /// more than 300 000 records. The limit is checked after each page, so a listing can pass it by
-/// at most one answer before it fails.
+/// at most what one page fetch reads before it fails: the bodies of its attempts (at most three)
+/// and of the token exchanges among them (at most two, of up to three attempts each), each body
+/// at most 4 MiB.
 pub(crate) const MAX_LISTING_BYTES: u64 = 64 * 1024 * 1024;
 
 thread_local! {

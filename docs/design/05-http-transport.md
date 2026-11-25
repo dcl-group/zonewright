@@ -423,10 +423,14 @@ a whole rrset, which can hold values another writer added after the read: it is 
   names the limit. The page limit alone allowed a thousand answers of 4 MiB, about 4 GiB of input
   held as items, to a provider that keeps naming a next page. 64 MiB is far above any real zone
   (more than 300 000 records at 200 bytes each) and is checked after each page, so a listing passes
-  it by at most one answer before it fails. The page loop sees items, not answers, so the transport
-  reports every body it reads to the listing whose page is being fetched, through a value that
-  fetch's future carries (the private module `scoped`, also behind `applied` of section 5.3); every
-  request a fetch makes counts, and a listing read inside the fetch of another counts toward both.
+  it by at most what one page fetch reads before it fails: the bodies of its attempts (at most
+  three) and of the token exchanges among them (at most two, a first one and one after a `401`, of
+  up to three attempts each), each body at most 4 MiB. A failed attempt's body is dropped before the
+  next attempt, so the memory held at once is not that sum. The page loop sees items, not answers,
+  so the transport reports every body it reads to the listing whose page is being fetched, through a
+  value that fetch's future carries (the private module `scoped`, also behind `applied` of section
+  5.3); every request a fetch makes counts, and a listing read inside the fetch of another counts
+  toward both.
 - Page sizes are the documented maxima where a source states one, otherwise the documented default
   (Cloudflare's record listing states a far larger maximum and uses the default): 1000 rrsets
   (Selectel v2), 1000 record sets (Yandex Cloud), 100 records (Cloudflare records, Cloud.ru, Timeweb
