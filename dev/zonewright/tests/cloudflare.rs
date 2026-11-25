@@ -2927,6 +2927,36 @@ async fn cloudflare_listing_reports_skipped_sets() {
     );
 }
 
+/// The `name` of a zone or record query is sent as the name without a trailing dot, in a TXT
+/// value operation and in the record layer. The mock compares the zone name exactly and the
+/// record name after lowercasing only, so a name sent with a dot would find nothing.
+#[tokio::test]
+async fn cloudflare_name_filters_are_sent_without_a_trailing_dot() {
+    let (mock, client) = setup().await;
+    add(&client, "AAA").await.unwrap();
+    client
+        .get_rrset(&zone(), &dn(REC), RecordType::A)
+        .await
+        .unwrap();
+    let set = rrset(REC, RecordType::A, None, &["192.0.2.1"]);
+    client.set_rrset(&zone(), &set, Expect::Any).await.unwrap();
+    let mut seen = 0;
+    for entry in mock.log().entries() {
+        let query = entry.query.clone().unwrap_or_default();
+        for pair in query.split('&') {
+            if let Some(name) = pair
+                .strip_prefix("name=")
+                .or_else(|| pair.strip_prefix("name.exact="))
+            {
+                seen += 1;
+                assert!(!name.is_empty() && !name.ends_with('.'), "{entry:?}");
+            }
+        }
+    }
+    assert!(seen >= 3, "{seen}");
+    assert_eq!(mock.control().records_of(REC, "A").len(), 1);
+}
+
 /// The listing reads every page.
 #[tokio::test]
 async fn cloudflare_listing_reads_every_page() {

@@ -6,11 +6,13 @@
 //!
 //! - every answer is the envelope `{success, errors[{code, message}], messages, result}`, and
 //!   listings add `result_info {page, per_page, count, total_count, total_pages}`;
-//! - `GET /zones` takes `name` (equal), `status`, `per_page` (5 to 50, default 20) and `page`;
+//! - `GET /zones` takes `name` (equal; compared exactly here, as the reference states no
+//!   normalization), `status`, `per_page` (5 to 50, default 20) and `page`;
 //!   a zone has `id` (at most 32 characters), `name` and `status`
 //!   (`initializing`, `pending`, `active`, `moved`);
 //! - `GET /zones/{zone}/dns_records` takes `type`, `name` (the exact name, an alias of
-//!   `name.exact`, case-insensitive), `per_page` (1 to 5000000, default 100) and `page`;
+//!   `name.exact`, case-insensitive; compared here after lowercasing only, with no trimming of
+//!   a trailing dot), `per_page` (1 to 5000000, default 100) and `page`;
 //! - `POST /zones/{zone}/dns_records` takes `type`, `name`, `content`, `ttl` (`1` is automatic,
 //!   otherwise 60 to 86400) and answers `200` with the record; TXT `content` must consist of
 //!   quoted character strings of at most 255 bytes each; names are in Punycode;
@@ -733,11 +735,7 @@ async fn zones_list(
     let all: Vec<Value> = inner
         .zones
         .iter()
-        .filter(|z| {
-            query
-                .get("name")
-                .is_none_or(|name| z.name == normalize(name))
-        })
+        .filter(|z| query.get("name").is_none_or(|name| z.name == *name))
         .filter(|z| query.get("status").is_none_or(|status| z.status == *status))
         .map(|z| json!({"id": z.id, "name": z.name, "status": z.status}))
         .collect();
@@ -765,7 +763,7 @@ async fn records_list(
     let name_filter = query
         .get("name")
         .or_else(|| query.get("name.exact"))
-        .map(|name| normalize(name))
+        .map(|name| name.to_lowercase())
         .filter(|_| !inner.ignore_filters);
     let type_filter = query.get("type").filter(|_| !inner.ignore_filters);
     let all: Vec<Value> = inner

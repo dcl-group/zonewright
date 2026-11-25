@@ -693,6 +693,9 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   length.
 - `zonewright-mock`: the DigitalOcean mock refuses a delete of an SOA record with `422`. Before, it
   deleted it and answered `204`.
+- `zonewright-mock`: the Cloudflare mock compares the `name` of a zone listing exactly, and the
+  `name` of a record listing after lowercasing only. Before, it also trimmed white space and a
+  trailing dot, so a name sent with a trailing dot was found.
 
 ## 0.2.3 - 2026-11-16
 
