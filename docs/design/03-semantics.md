@@ -373,10 +373,13 @@ Every network call has a timeout, retries are bounded (section 5.3), and polling
   under way, through a value the poll's future carries (the private module `scoped`, as for the
   listing of section 5.4), and the poller treats it as it treats the wait of a rate-limit answer:
   the longer of it and the interval up to 30 s, the end of the polling above that. The transport
-  does not repeat the status request, so every 503 answer to it reaches the poller this way. A 503
-  without `Retry-After` states nothing and is followed by a poll after the interval. The public
-  error is unchanged: an ended polling is `Error::Transient` with `maybe_applied` set, as for every
-  poll that fails.
+  does not repeat the status request, so every 503 answer to it reaches the poller this way. Only
+  the status request's answer is reported: a poll that has to obtain a new token (Google Cloud DNS,
+  Yandex Cloud, Cloud.ru) makes the token exchange inside the poll, and a wait the token endpoint
+  states is that endpoint's. The exchange runs with a value of its own, and a failed exchange is a
+  failed poll followed by the next one after the interval. A 503 without `Retry-After` states
+  nothing and is followed by a poll after the interval. The public error is unchanged: an ended
+  polling is `Error::Transient` with `maybe_applied` set, as for every poll that fails.
 - An operation still running after the last poll, a poll that fails in any other way, the failure of
   the last poll, or an accepted write whose answer cannot be read (no operation, change or action in
   the expected form, or a status the client does not know) is `Error::Transient`: the write was

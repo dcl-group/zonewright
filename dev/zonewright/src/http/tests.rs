@@ -1737,6 +1737,35 @@ async fn a_look_answered_503_with_a_long_wait_ends_the_polling() {
     assert_eq!(server.log().len(), 3);
 }
 
+/// A look that has to obtain a new token, whose token endpoint answers 503 with a long
+/// `Retry-After`: that wait is the token endpoint's, not one the status request stated, and the
+/// poller looks again after its interval instead of ending the polling.
+#[tokio::test]
+async fn a_wait_stated_by_the_token_endpoint_inside_a_look_is_not_the_looks() {
+    use super::poll::{PollStep, Poller};
+
+    let (server, issued) = token_server().await;
+    let http = http_on(&server, |b| b);
+    let tokens = TokenSource::new(None);
+    server.faults().push(
+        Fault::path("/token")
+            .status(503)
+            .header("retry-after", "120"),
+    );
+    let done = Poller::new(Duration::from_millis(250), 3)
+        .run(|| async {
+            let look = Request::look(url(&server.url("/api")));
+            token_call(&http, &tokens, &server, look).await?;
+            Ok(PollStep::Done(()))
+        })
+        .await;
+    assert!(done.is_ok(), "{done:?}");
+    // The first look ended at the token endpoint; the second obtained a token and looked.
+    assert_eq!(server.log().matching(None, "/token").len(), 2);
+    assert_eq!(api_requests(&server).len(), 1);
+    assert_eq!(issued.load(Ordering::SeqCst), 1);
+}
+
 // --- whether a write may have been applied (`Error::maybe_applied`) ---
 
 /// Sends `request` as a call would: the result, and whether the transport reported to the call

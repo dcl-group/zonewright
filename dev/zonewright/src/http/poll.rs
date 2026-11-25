@@ -21,9 +21,21 @@ thread_local! {
 /// returns that answer as `Error::Transient`: the request is not repeated, or the wait is longer
 /// than the transport sleeps. `Transient` carries no wait, so this is how the wait reaches the
 /// poller, which treats it as it treats the wait of a rate-limit answer. Outside a look nothing
-/// happens.
+/// happens, and neither does it for the exchange for a new token that a look makes
+/// ([`beside_the_look`]): the poller reads the wait as the status request's.
 pub(super) fn unavailable_for(wait: Duration) {
     scoped::update(&UNAVAILABLE, |_| Some(wait));
+}
+
+/// Runs `work`, a request a look makes besides its status request (the exchange for a new
+/// token), so that a wait a 503 answer stated to it is not reported to the look: that wait is
+/// another endpoint's, and the poller reads a reported wait as the status request's.
+///
+/// `work` is boxed: it runs inside every request that carries a token, and held inline in the
+/// scope's future it made the future of a call large enough to overflow the stack of a test
+/// thread in a debug build.
+pub(super) async fn beside_the_look<F: Future>(work: F) -> F::Output {
+    scoped::run(&UNAVAILABLE, None, Box::pin(work)).await.0
 }
 
 /// Floor of every polling interval: a configured value below it would turn the wait into a hot
@@ -58,8 +70,8 @@ pub(crate) enum PollStep<T> {
 ///   the status request, or one status request lost on the network, says nothing about the
 ///   write. The next look is made after the interval, or after the wait the answer states when
 ///   that is longer: the wait of a rate-limit answer, which the error carries, or the
-///   `Retry-After` of a 503 answer, which the transport reports to the look
-///   ([`unavailable_for`]). A stated wait over [`MAX_INLINE_WAIT`] ends the polling, whichever
+///   `Retry-After` of a 503 answer to the status request, which the transport reports to the
+///   look ([`unavailable_for`]). A stated wait over [`MAX_INLINE_WAIT`] ends the polling, whichever
 ///   of the two answers states it: the poller does not sleep longer than the transport would,
 ///   and it does not look again sooner than the provider asked.
 /// - A look that fails in any other way, or the failure of the last look, is
