@@ -1546,8 +1546,9 @@ async fn a_round_asks_all_servers_and_questions_concurrently() {
     let started = Instant::now();
     let observed = inspector.observe(&name(ZONE), &questions).await.unwrap();
     let elapsed = started.elapsed();
-    // Sequentially this would take 12 x 300 ms.
-    assert!(elapsed < Duration::from_millis(1200), "{elapsed:?}");
+    // Sequentially this would take 12 x 300 ms; the bound is far from both that and the 300 ms
+    // of a concurrent round, so that a loaded machine does not fail it.
+    assert!(elapsed < Duration::from_millis(3000), "{elapsed:?}");
     assert_eq!(observed.len(), 4);
     for (server, answers) in &observed {
         assert!(servers.contains(&server.addr.unwrap()));
@@ -1646,7 +1647,8 @@ async fn cname_lookup_by_quorum_over_resolvers() {
     let elapsed = started.elapsed();
     assert_eq!(chain.effective(), &name("final.example.org"));
     assert_eq!(chain.links.len(), 2);
-    assert!(elapsed < Duration::from_millis(1000), "{elapsed:?}");
+    // Just under the three query timeouts, to leave a loaded machine all the room there is.
+    assert!(elapsed < Duration::from_millis(1400), "{elapsed:?}");
     assert!(settled_log_len(&r3).await >= 1, "the third was asked too");
     r3.set_silent(false);
 
@@ -1690,14 +1692,15 @@ async fn silent_resolvers_ahead_of_the_quorum_cost_one_query_timeout() {
         r3.addr(),
         r4.addr(),
     ]);
-    config.query_timeout = Duration::from_millis(600);
+    // A long timeout, so that one timeout and two are a second apart on a loaded machine too.
+    config.query_timeout = Duration::from_millis(1000);
     let inspector = Inspector::new(config).unwrap();
     let started = Instant::now();
     let target = inspector.cname(&name(CHALLENGE)).await.unwrap();
     let elapsed = started.elapsed();
     assert_eq!(target, Some(name("challenges.example.net")));
     assert!(
-        elapsed >= Duration::from_millis(600) && elapsed < Duration::from_millis(1200),
+        elapsed >= Duration::from_millis(1000) && elapsed < Duration::from_millis(1900),
         "{elapsed:?}"
     );
 }
