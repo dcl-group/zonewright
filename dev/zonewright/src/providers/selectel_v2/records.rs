@@ -177,6 +177,21 @@ fn found(zone: &DomainName, rtype: RecordType, rrset: Rrset) -> Found<Record, Rr
     }
 }
 
+/// The TTL a write sends, `setting` being the client's `ttl`. An existing rrset whose TTL the
+/// read could not state as an `RrsetTtl` (a value above 2^31 - 1) gets the value the API stated
+/// back, as the record layer asks (`SetTtl::Existing`), not the setting.
+fn write_ttl(ttl: SetTtl, prior: Option<&Rrset>, setting: u32) -> u32 {
+    match ttl {
+        SetTtl::Requested(RrsetTtl::Explicit(ttl))
+        | SetTtl::Existing(Some(RrsetTtl::Explicit(ttl))) => ttl.as_secs(),
+        SetTtl::Existing(None) => prior.map_or(setting, |prior| prior.ttl),
+        // No default TTL of its own: the layer never passes it, and the setting stands in.
+        SetTtl::Existing(Some(RrsetTtl::ProviderDefault))
+        | SetTtl::Default
+        | SetTtl::Requested(RrsetTtl::ProviderDefault) => setting,
+    }
+}
+
 impl WholeSet for SelectelV2 {
     type Handle = Record;
     type Snapshot = Rrset;
@@ -226,14 +241,7 @@ impl WholeSet for SelectelV2 {
                 }),
             })
             .collect::<Result<Vec<Record>, Error>>()?;
-        let ttl = match ttl {
-            SetTtl::Requested(RrsetTtl::Explicit(ttl))
-            | SetTtl::Existing(Some(RrsetTtl::Explicit(ttl))) => ttl.as_secs(),
-            // No default TTL of its own: the layer never passes it, and the setting stands in.
-            SetTtl::Existing(None | Some(RrsetTtl::ProviderDefault))
-            | SetTtl::Default
-            | SetTtl::Requested(RrsetTtl::ProviderDefault) => self.ttl,
-        };
+        let ttl = write_ttl(ttl, prior, self.ttl);
         match prior {
             None => {
                 self.create_rrset(zone, name, &rtype.to_string(), zone_id, &records, ttl)
@@ -299,5 +307,42 @@ impl SelectelV2 {
             listing.push(name, &rrset.rtype, ttl, records);
         }
         listing.finish(ProviderId::SelectelV2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rrset(ttl: u32) -> Rrset {
+        Rrset {
+            id: "rrset-1".into(),
+            name: "example.org.".into(),
+            rtype: "TXT".into(),
+            ttl,
+            comment: None,
+            managed_by: None,
+            records: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_existing_ttl_out_of_the_model_is_sent_back_as_stated() {
+        let big = rrset(u32::MAX);
+        assert_eq!(found(&dn(), RecordType::TXT, big.clone()).ttl, None);
+        assert_eq!(write_ttl(SetTtl::Existing(None), Some(&big), 60), u32::MAX);
+        // Without a prior rrset the setting stands in.
+        assert_eq!(write_ttl(SetTtl::Existing(None), None, 60), 60);
+        let explicit = RrsetTtl::from_secs(300).unwrap();
+        assert_eq!(
+            write_ttl(SetTtl::Existing(Some(explicit)), Some(&rrset(300)), 60),
+            300
+        );
+        assert_eq!(write_ttl(SetTtl::Requested(explicit), Some(&big), 60), 300);
+        assert_eq!(write_ttl(SetTtl::Default, None, 60), 60);
+    }
+
+    fn dn() -> DomainName {
+        DomainName::parse("example.org").unwrap()
     }
 }

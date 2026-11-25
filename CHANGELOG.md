@@ -542,6 +542,9 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   not state, is refused with `Error::Protocol` before its first request. Before, the creates that
   come first in a plan were sent and the step that could not be written failed afterwards, so a
   replaced set was left with its old and its new values and the error said `maybe_applied`.
+- Selectel v2: a write without a requested TTL to an rrset whose stated TTL is above 2147483647
+  sends that TTL back, as for any other existing rrset. Before, such a TTL, which the record model
+  cannot hold, was replaced with the client's `ttl` setting.
 - DigitalOcean: a TXT value added to a name whose TXT records the listing reports without a TTL is
   created with the client's `ttl` setting, as a record that `set_rrset` adds to such a set is.
   Before, that create carried no TTL, and the record got whatever the provider applies to a record
