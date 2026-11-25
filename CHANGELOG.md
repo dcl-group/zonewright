@@ -677,6 +677,17 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   another request deleted between the mock's check and its write was answered `204` for an update
   that was not applied, and one that another request changed was checked against its earlier
   records.
+- `zonewright-mock`: the RFC 2136 mock answers a query by the most specific zone it serves, and
+  answers a referral from the highest zone cut (the first NS RRset met walking down from the apex,
+  RFC 1034 section 4.3.2 step 3b) inside that zone. Before, with nested zones served, the first
+  seeded zone answered: the apex NS RRset of the inner zone was taken for a cut and a negative
+  answer carried the outer zone's SOA; and of nested cuts the one added first answered, not the
+  highest.
+- `zonewright-mock`: `rfc2136::Fault::times(0)` applies to no request. Before, it applied to one.
+- `zonewright-mock`: the RFC 2136 mock handles each UDP datagram in a task of its own, so a request
+  held by `Fault::delay` no longer holds the datagrams after it. The rustdoc of the module and of
+  `Fault` now says that a message that does not parse is not answered and is not recorded, and which
+  faults a request with a missing or rejected TSIG does not take.
 
 ## 0.2.3 - 2026-11-16
 

@@ -10,6 +10,10 @@
 //! Dropping the [`Rfc2136Mock`] closes its open connections and ends what they were doing: a
 //! request that a fault is delaying is not applied.
 //!
+//! A message that does not parse is not answered (a TCP connection is closed, no UDP datagram is
+//! sent) and is not recorded in the log of calls. UDP datagrams are handled concurrently, one task
+//! each, so a delayed request does not hold the ones after it.
+//!
 //! A panic of the mock's own code while it handles a request does not pass for a lost reply: it
 //! is caught and the request is answered SERVFAIL (see [`Rfc2136Mock`]).
 //!
@@ -346,6 +350,13 @@ pub struct Call {
 /// changes to the answer; then how it is written ([`Fault::truncate`], [`Fault::short_length`],
 /// [`Fault::drop_reply`]).
 ///
+/// A request that carries no TSIG record, more than one, or one that cannot be read is answered
+/// REFUSED or FORMERR, and one whose key is unknown, whose signature is wrong or whose time is
+/// out of the fudge is answered with the TSIG error, each as without the fault: the fault is used
+/// up, and [`Fault::rcode`], [`Fault::drop_reply`], [`Fault::truncate`] and
+/// [`Fault::short_length`] do not apply to that answer. [`Fault::close`] applies as soon as one
+/// TSIG record has been read, whatever its key.
+///
 /// A zone transfer that is answered (an AXFR query over TCP that the mock serves) takes only
 /// [`Fault::delay`], [`Fault::foreign_txt`], [`Fault::foreign_record`],
 /// [`Fault::foreign_delete`], [`Fault::close`], [`Fault::rcode`] (which answers with that RCODE
@@ -410,7 +421,7 @@ impl Fault {
         }
     }
 
-    /// Applies to this many requests.
+    /// Applies to this many requests; `times(0)` applies to none.
     pub fn times(mut self, times: usize) -> Fault {
         self.times = times;
         self
@@ -597,7 +608,7 @@ impl Fault {
     }
 
     fn matches(&self, op: Op) -> bool {
-        self.op.is_none_or(|o| o == op)
+        self.times > 0 && self.op.is_none_or(|o| o == op)
     }
 }
 
@@ -1096,22 +1107,31 @@ fn rdata_text(rtype: u16, rdata: &[u8]) -> String {
 }
 
 async fn serve_udp(socket: UdpSocket, control: Control) {
+    let socket = Arc::new(socket);
+    // One task per datagram, so a delayed request does not hold the later ones. A `JoinSet`
+    // aborts its tasks when it is dropped, which is when the mock is.
+    let mut requests = tokio::task::JoinSet::new();
     let mut buf = vec![0u8; 65_535];
     loop {
         let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
             return;
         };
+        // Forget the requests that have ended.
+        while requests.try_join_next().is_some() {}
         let request = buf.get(..len).unwrap_or_default().to_vec();
-        let Reply::Send(bytes, how) = handle_caught(&request, &control, Transport::Udp).await
-        else {
-            continue;
-        };
-        let out = match how {
-            Write::Full => &bytes[..],
-            Write::Truncated => &bytes[..bytes.len() / 2],
-            Write::ShortLength => &bytes[..4.min(bytes.len())],
-        };
-        let _ = socket.send_to(out, peer).await;
+        let (socket, control) = (Arc::clone(&socket), control.clone());
+        requests.spawn(async move {
+            let Reply::Send(bytes, how) = handle_caught(&request, &control, Transport::Udp).await
+            else {
+                return;
+            };
+            let out = match how {
+                Write::Full => &bytes[..],
+                Write::Truncated => &bytes[..bytes.len() / 2],
+                Write::ShortLength => &bytes[..4.min(bytes.len())],
+            };
+            let _ = socket.send_to(out, peer).await;
+        });
     }
 }
 
@@ -1871,7 +1891,12 @@ fn process(req: &Request, control: &Control, refuse_queries: bool) -> Outcome {
     let mut state = lock(&control.state);
     match req.opcode {
         0 => {
-            let Some(zone) = zones.iter().find(|z| in_zone(&req.qname, z)) else {
+            // The most specific zone served that holds the name.
+            let Some(zone) = zones
+                .iter()
+                .filter(|z| in_zone(&req.qname, z))
+                .max_by_key(|z| z.len())
+            else {
                 return Outcome::rcode(REFUSED);
             };
             if refuse_queries {
@@ -1883,13 +1908,20 @@ fn process(req: &Request, control: &Control, refuse_queries: bool) -> Outcome {
                 ttl: r.ttl,
                 rdata: r.rdata.clone(),
             };
-            // A zone cut: NS records at a name below the apex (RFC 1034 section 4.3.2, step 3b).
+            // A zone cut: NS records at a name below the apex of the zone and at or above the
+            // name. Walking down from the apex the first cut met is the highest one, and what
+            // lies under it is occluded (RFC 1034 section 4.3.2, step 3b).
             let cut = state
                 .records
                 .iter()
-                .filter(|r| r.rtype == TYPE_NS && &r.name != zone && in_zone(&req.qname, &r.name))
+                .filter(|r| {
+                    r.rtype == TYPE_NS
+                        && &r.name != zone
+                        && in_zone(&r.name, zone)
+                        && in_zone(&req.qname, &r.name)
+                })
                 .map(|r| r.name.clone())
-                .next();
+                .min_by_key(|name| name.len());
             if let Some(cut) = cut {
                 return Outcome {
                     rcode: NOERROR,
@@ -3591,6 +3623,123 @@ mod tests {
         assert_eq!(&reply[at..at + 2], &[0xc0, 12]);
         assert_eq!(&reply[at + 10..at + 12], &[0, 7]);
         assert_eq!(&reply[at + 12..at + 19], b"\x04host\xc0\x10");
+    }
+
+    fn query_request(name: &str) -> Request {
+        Request {
+            id: 1,
+            opcode: 0,
+            question: {
+                let mut q = wire_name(name);
+                q.extend_from_slice(&[0, 1, 0, 1]);
+                q
+            },
+            qname: name.to_owned(),
+            qtype: TYPE_A,
+            prereqs: Vec::new(),
+            updates: Vec::new(),
+            additional: Vec::new(),
+        }
+    }
+
+    /// With nested zones served the most specific one answers: its apex NS is no cut, and a
+    /// negative answer carries its SOA.
+    #[tokio::test]
+    async fn nested_zones_are_answered_by_the_most_specific() {
+        let inner = "sub.example.org.";
+        for outer_first in [true, false] {
+            let mut seed = Seed::standard();
+            seed.zones = if outer_first {
+                vec![ZONE.to_owned(), inner.to_owned()]
+            } else {
+                vec![inner.to_owned(), ZONE.to_owned()]
+            };
+            seed.records = vec![
+                record(ZONE, TYPE_SOA, &soa(7)),
+                record(inner, TYPE_SOA, &soa(9)),
+                record(inner, TYPE_NS, &wire_name("ns.sub.example.org.")),
+                record(ZONE, TYPE_NS, &wire_name("ns1.example.org.")),
+            ];
+            let mock = Rfc2136Mock::start(seed).await;
+            for name in [inner, "nothing.sub.example.org."] {
+                let outcome = process(&query_request(name), mock.control(), false);
+                assert!(outcome.authoritative, "{name}: a referral");
+                let soas: Vec<_> = outcome
+                    .authority
+                    .iter()
+                    .filter(|r| r.rtype == TYPE_SOA)
+                    .collect();
+                assert_eq!(soas.len(), 1, "{name}");
+                assert_eq!(soas[0].owner, inner, "{name}");
+            }
+            // The outer apex NS is no cut for a name of the inner zone either.
+            let outcome = process(&query_request("x.sub.example.org."), mock.control(), false);
+            assert!(outcome.authoritative);
+            // A name only in the outer zone gets the outer SOA.
+            let outcome = process(&query_request("other.example.org."), mock.control(), false);
+            assert_eq!(outcome.authority[0].owner, ZONE);
+        }
+    }
+
+    /// Of nested zone cuts the highest one is met first and answers, whatever the order in which
+    /// the records were added (RFC 1034 section 4.3.2, step 3b).
+    #[tokio::test]
+    async fn the_highest_zone_cut_answers_a_referral() {
+        let upper = "a.example.org.";
+        let lower = "b.a.example.org.";
+        for upper_first in [true, false] {
+            let mock = Rfc2136Mock::start(Seed::standard()).await;
+            let control = mock.control();
+            let mut records = vec![
+                record(upper, TYPE_NS, &wire_name("ns.a.example.org.")),
+                record(lower, TYPE_NS, &wire_name("ns.b.a.example.org.")),
+            ];
+            if !upper_first {
+                records.reverse();
+            }
+            for r in records {
+                control.add_record(r);
+            }
+            let outcome = process(&query_request("x.b.a.example.org."), control, false);
+            assert!(!outcome.authoritative);
+            assert_eq!(outcome.authority.len(), 1);
+            assert_eq!(outcome.authority[0].owner, upper);
+        }
+    }
+
+    /// `Fault::times(0)` applies to no request.
+    #[tokio::test]
+    async fn a_fault_for_no_requests_never_fires() {
+        let mock = Rfc2136Mock::start(Seed::standard()).await;
+        let control = mock.control();
+        control.push(Fault::any().times(0).rcode(SERVFAIL));
+        control.push(Fault::any().rcode(REFUSED));
+        let first = control.next_fault(Op::Query).unwrap();
+        assert_eq!(first.rcode, Some(REFUSED));
+        assert!(control.next_fault(Op::Query).is_none());
+    }
+
+    /// A delayed datagram does not hold the ones that come after it.
+    #[tokio::test]
+    async fn a_delayed_udp_request_does_not_hold_the_next() {
+        let mock = Rfc2136Mock::start(Seed::standard()).await;
+        let key = mock.control().seed().keys[0].clone();
+        mock.control()
+            .push(Fault::any().delay(Duration::from_millis(600)));
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        socket.connect(mock.addr()).await.unwrap();
+        let (first, _) = signed(&add_txt_update(41, "a.example.org.", "v1"), &key, now(0));
+        let (second, _) = signed(&add_txt_update(42, "b.example.org.", "v2"), &key, now(0));
+        socket.send(&first).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        socket.send(&second).await.unwrap();
+        let mut buffer = [0u8; 512];
+        let len = tokio::time::timeout(Duration::from_millis(400), socket.recv(&mut buffer))
+            .await
+            .expect("the second answer before the delayed first")
+            .unwrap();
+        assert!(len >= 12);
+        assert_eq!(buffer[..2], 42u16.to_be_bytes());
     }
 
     /// Names in the RDATA of an MX record are decompressed against the request, case kept
