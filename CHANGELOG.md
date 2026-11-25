@@ -44,19 +44,20 @@ the set the client's `ttl`, where it kept the TTL of the disabled records. A `50
 wait of more than 30 seconds is not repeated, and a shorter wait it states is kept. A listing fails
 with `Error::Protocol` when it passes 64 MiB or names a cursor it named before. The inspector's
 CNAME lookup fails on an answer of a resolver that arrives and cannot be read, where it passed that
-resolver over. Two `Caa` values whose tags differ only in case are equal, and Gcore, EdgeCenter and
-Azure DNS read a CAA record with an upper-case tag as canonical data. `SkippedRrset::type_name`
-replaces every character outside printable ASCII, where it removed control characters only. Three
-clients name a missing settings key in another error text. Under "Fixed": DigitalOcean creates a TXT
-value in a set whose listing states no TTL with the client's `ttl`, more answers that quote a
-credential in an encoding have their error detail replaced by the "withheld" text, an operation
-after `list_zones` fails with `Error::Config` or `Error::Rejected` where the listing showed that its
-zone's name is now ambiguous or its zone unusable, Cloudflare answers `Error::Conflict` instead of
-`Error::Rejected` for a create refused in a 2xx envelope when another writer created the value,
-Timeweb Cloud refuses a record plan it cannot complete before its first request, the RFC 2136 client
-answers `Error::Rejected` for a replacement of an rrset at a name that also holds a CNAME, where the
-server left the name without the rrset, and Route 53's TXT value operations read a value written
-with an octal escape or as strings with nothing between them as `get_rrset` does.
+resolver over, and a referral from a resolver is `Answer::Failed`, where it read as no data. Two
+`Caa` values whose tags differ only in case are equal, and Gcore, EdgeCenter and Azure DNS read a
+CAA record with an upper-case tag as canonical data. `SkippedRrset::type_name` replaces every
+character outside printable ASCII, where it removed control characters only. Three clients name a
+missing settings key in another error text. Under "Fixed": DigitalOcean creates a TXT value in a set
+whose listing states no TTL with the client's `ttl`, more answers that quote a credential in an
+encoding have their error detail replaced by the "withheld" text, an operation after `list_zones`
+fails with `Error::Config` or `Error::Rejected` where the listing showed that its zone's name is now
+ambiguous or its zone unusable, Cloudflare answers `Error::Conflict` instead of `Error::Rejected`
+for a create refused in a 2xx envelope when another writer created the value, Timeweb Cloud refuses
+a record plan it cannot complete before its first request, the RFC 2136 client answers
+`Error::Rejected` for a replacement of an rrset at a name that also holds a CNAME, where the server
+left the name without the rrset, and Route 53's TXT value operations read a value written with an
+octal escape or as strings with nothing between them as `get_rrset` does.
 
 Timing and load. The RFC 2136 client divides `connect_timeout` among the addresses of its server, so
 the first address has a share of it. A write that completes through a polled operation (Hetzner,
@@ -211,6 +212,14 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   order that give an answer decide, and two different answers among them are an error, as before.
   What an application can observe: every resolver receives one question per lookup, where the
   resolvers behind the two that agreed received none.
+- Inspector: a resolver that answers a question with a referral (an answer without the AA flag whose
+  answer section is empty and whose authority section holds NS records and no SOA) did not recurse,
+  and its answer is `Answer::Failed`. Before, it was read by its content, as `Answer::NoData` (or
+  `Answer::NxDomain` with that response code): name-server discovery took it for an answer that the
+  NS name has no address, listed that name server as not asked (`NotAsked::NoAddress`) and cached
+  the result without asking the next resolver, and the CNAME lookup counted it as a vote for "no
+  CNAME". Now discovery asks the next resolver, the lookup passes the resolver over, and
+  `query_recursive` reports `Answer::Failed` for it.
 - Inspector: an answer to the CNAME question that arrives and cannot be read ends the lookup
   (`CnameLookup` for `Inspector`) with an error that names the resolver,
   `<address> returned an answer that could not be read`, when that resolver is counted; the

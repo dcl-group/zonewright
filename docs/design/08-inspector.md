@@ -112,13 +112,13 @@ static list.
    name given must be the zone.
 2. If the set has more than 16 distinct NS names: `TooManyNameServers`, before any address lookup.
 3. For each NS name, ask for `A` and/or `AAAA` according to `ip_families`, taking the answers of the
-   first resolver that answers; a negative answer (NODATA, NXDOMAIN) is an answer. At most 8 of
-   these lookups run at a time. At most 8 addresses per name and family are used; more is
-   `TooManyNameServers`. When no resolver answers for a name and family (a lookup failure, as
-   opposed to an answer that there is no address), the addresses of that name are not established:
-   `NoNameServers`, naming the NS name. An NS value or an address that cannot be read makes that
-   resolver's NS answer unusable (step 1) or fails the discovery with `NoNameServers` (step 3);
-   nothing is skipped.
+   first resolver that answers; a negative answer (NODATA, NXDOMAIN) is an answer, a referral
+   (section 8.4) is not. At most 8 of these lookups run at a time. At most 8 addresses per name and
+   family are used; more is `TooManyNameServers`. When no resolver answers for a name and family (a
+   lookup failure, as opposed to an answer that there is no address), the addresses of that name are
+   not established: `NoNameServers`, naming the NS name. An NS value or an address that cannot be
+   read makes that resolver's NS answer unusable (step 1) or fails the discovery with
+   `NoNameServers` (step 3); nothing is skipped.
 4. Apply the address policy. It follows the IANA special-purpose address registries for IPv4 and
    IPv6 (both as updated 2025-10-09) and the IPv6 address space registry; the reason is an
    `AddressRefusal`:
@@ -248,7 +248,12 @@ address that cannot be asked is an `Answer::Failed` or an `Answer::Timeout` ther
   static list is believed; that is the application's choice, like the list itself. Discovered
   servers always need AA, and so does `query_server`, whatever the address.
 - To a resolver: recursion desired; AA is not required. A CNAME chain inside the answer is followed
-  within the answer (at most 8 links, loops rejected) to the records of the asked type.
+  within the answer (at most 8 links, loops rejected) to the records of the asked type. A referral
+  without AA (the shape above) is `Failed`, whatever the response code: a resolver asked to recurse
+  that answers with a delegation did not recurse, and its answer must not read as absence. Where
+  resolvers are asked in turn (discovery, section 8.3) the next one is asked; in the CNAME lookup
+  (section 8.7) it is a missing vote. A referral with AA is read by its content, as from a name
+  server.
 - The inspector does not validate DNSSEC and does not use DoT or DoH.
 
 ### 8.5 Values
@@ -339,7 +344,8 @@ What one resolver's answer counts as:
   tampering, and the lookup decides where a challenge is published, so it fails closed; the cost is
   that one resolver that answers nonsense fails the lookups it is counted in until it is taken out
   of the configuration.
-- Everything else is no vote, and no error by itself: the resolver is passed over.
+- Everything else is no vote, and no error by itself: the resolver is passed over. A referral
+  without AA is among it (section 8.4): the resolver did not recurse.
 
 An answer that cannot be read is an answer the transport took for the answer to the question and
 could not decode (decision 100):

@@ -151,6 +151,16 @@ fn classify_reply(reply: &Reply, ask: &Ask, mode: Mode) -> Classified {
     {
         return Classified::of(Answer::NotAuthoritative);
     }
+    // A recursive resolver asked with recursion desired answers the question or says that there
+    // is nothing; a referral (no answer, NS and no SOA in the authority section, no AA) means
+    // that it did not recurse, and it must not read as absence (RFC 2308 sections 2.1 and
+    // 2.2.1). A failure of that resolver, so the caller asks the next one (design section 8.4).
+    if let Mode::Resolver { .. } = mode
+        && !reply.authoritative
+        && reply.referral
+    {
+        return failed("the resolver answered with a referral instead of recursing".to_owned());
+    }
     let follow = matches!(mode, Mode::Resolver { follow: true });
     let mut current: Vec<u8> = ask.name.clone();
     let mut seen: Vec<Vec<u8>> = vec![current.clone()];
@@ -331,8 +341,19 @@ mod tests {
         flagged.authoritative = true;
         assert_eq!(c(flagged.clone(), SERVER), Answer::NoData);
         assert_eq!(c(flagged, UNFLAGGED), Answer::NoData);
-        // A resolver reads a referral shape as before.
-        assert_eq!(c(referral(0), RESOLVER), Answer::NoData);
+        // A resolver that answers with a referral did not recurse: a failure of that resolver,
+        // never absence, whatever the response code, and for the CNAME lookup too.
+        for mode in [RESOLVER, Mode::Resolver { follow: false }] {
+            for rcode in [0, 3] {
+                assert!(
+                    matches!(c(referral(rcode), mode), Answer::Failed(_)),
+                    "{rcode}"
+                );
+            }
+        }
+        let mut flagged = referral(0);
+        flagged.authoritative = true;
+        assert_eq!(c(flagged, RESOLVER), Answer::NoData);
         // With AA required nothing without AA counts.
         assert_eq!(
             c(reply(0, false, vec![txt]), SERVER),

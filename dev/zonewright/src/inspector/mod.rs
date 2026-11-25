@@ -443,7 +443,10 @@ impl Inspector {
 
     /// One question to every configured resolver, recursion desired, all at once. The result
     /// is in the order of the configuration. A CNAME chain inside an answer is followed to the
-    /// records of the asked type (at most 8 links).
+    /// records of the asked type (at most 8 links). An answer without the AA flag whose answer
+    /// section is empty and whose authority section holds NS records and no SOA, a referral,
+    /// means that the resolver did not recurse: it is [`Answer::Failed`], never
+    /// [`Answer::NoData`] or [`Answer::NxDomain`].
     pub async fn query_recursive(&self, question: &Question) -> Vec<(SocketAddr, Answer)> {
         self.engine.query_recursive(question).await
     }

@@ -925,6 +925,29 @@ mod tests {
         assert_eq!(e.transport.calls_of(RecordType::NS), 2);
     }
 
+    /// A resolver that answers the address question with a referral did not recurse: its
+    /// answer is not taken for "no address", the next resolver is asked, and its address is
+    /// used.
+    #[tokio::test(start_paused = true)]
+    async fn a_referral_from_a_resolver_is_not_an_answer_that_there_is_no_address() {
+        let (r1, r2) = (addr(1), addr(2));
+        let e = engine(config_with(vec![r1, r2]));
+        ns_set(&e.transport, r1, &["ns1.example.net."]);
+        let mut referral = reply(0, false, Vec::new());
+        referral.referral = true;
+        e.transport
+            .reply(r1, "ns1.example.net", RecordType::A, Ok(referral));
+        a(&e.transport, r2, "ns1.example.net", &["192.0.2.1"]);
+        let servers = e.name_servers(&zone()).await.unwrap();
+        assert_eq!(
+            servers,
+            vec![NameServer::new(
+                ns("ns1.example.net."),
+                sock("192.0.2.1:53")
+            )]
+        );
+    }
+
     fn servfail() -> Result<crate::inspector::exchange::Reply, Failure> {
         Ok(reply(2, false, Vec::new()))
     }

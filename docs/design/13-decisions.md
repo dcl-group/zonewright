@@ -664,5 +664,16 @@ Added later:
       Selectel v2, Gcore and EdgeCenter, the whole-set clients that report them, change what they
       write. Rejected: keeping the disabled records' TTL for the whole set, which makes the TTL of a
       new set depend on records that are not published and that the caller never saw.
+106.  **A referral from a resolver is a failure of that resolver.** 2026-11-24. Sections 8.3 and
+      8.4. A resolver is asked with recursion desired. One that answers with a referral (no answer,
+      NS and no SOA in the authority section, no AA) did not recurse, and the inspector read that
+      reply by its content, as NODATA. Name-server discovery took it for an answer that the NS name
+      has no address, listed that name server as not asked and cached the result, without asking the
+      next resolver; the CNAME lookup counted it as a vote for "no CNAME". Such a reply is now
+      `Answer::Failed`, so discovery asks the next resolver and the lookup passes the resolver over.
+      A referral with AA is read by its content, as from a name server. Rejected: keeping the
+      reading by content, which lets one misconfigured resolver make a name server disappear for the
+      length of the cache; treating it as `NotAuthoritative`, a kind that means a name server
+      queried as authoritative.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

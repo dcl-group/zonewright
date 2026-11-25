@@ -60,7 +60,8 @@ pub(crate) struct Reply {
     pub(crate) records: Vec<ReplyRecord>,
     /// The shape of a referral: the answer section is empty, and the authority section holds
     /// NS records of class IN and no SOA record of class IN (RFC 2308 sections 2.1 and 2.2.1).
-    /// Only read for an answer without AA when AA is not required.
+    /// Read for an answer without AA, from a resolver or from a name server when AA is not
+    /// required.
     pub(crate) referral: bool,
 }
 
