@@ -444,6 +444,11 @@ Points this section left open, as implemented:
 
 - An NXDOMAIN answer that carries a CNAME for the asked name is reported as a CNAME answer, not as
   absence (RFC 6604): the name exists. `Absent` and an empty exact set therefore never hold for it.
+  This holds for answers that are not followed: from a name server, and in the CNAME lookup. Where a
+  chain inside a resolver's answer is followed (`query_recursive` and the address lookups of
+  discovery, section 8.4), the response code describes the last name of the chain (RFC 6604), so a
+  chain that ends at a name that does not exist is `NxDomain`, and one that ends at a name without
+  the asked type `NoData`, both about that last name. The waits never follow a chain.
 - An error answer without a question section is accepted when its ID matches the query; otherwise a
   FORMERR answer to an EDNS query could never trigger the retry without EDNS. The same holds for a
   NOERROR answer with the TC flag, which otherwise would end in a timeout instead of the TCP retry.

@@ -144,9 +144,11 @@ pub enum Answer {
         /// The values.
         records: Vec<RecordData>,
     },
-    /// The name exists, there is no rrset of this type.
+    /// The name exists, there is no rrset of this type. In an answer of
+    /// [`Inspector::query_recursive`] whose CNAME chain was followed, the name the chain ends at.
     NoData,
-    /// The name does not exist.
+    /// The name does not exist. In an answer of [`Inspector::query_recursive`] whose CNAME
+    /// chain was followed, the name the chain ends at.
     NxDomain,
     /// The name is a CNAME; the server did not answer the question itself.
     Cname(TargetName),
@@ -443,7 +445,10 @@ impl Inspector {
 
     /// One question to every configured resolver, recursion desired, all at once. The result
     /// is in the order of the configuration. A CNAME chain inside an answer is followed to the
-    /// records of the asked type (at most 8 links). An answer without the AA flag whose answer
+    /// records of the asked type (at most 8 links). After a followed chain the response code
+    /// describes its last name (RFC 6604): [`Answer::NxDomain`] or [`Answer::NoData`] then says
+    /// that the name the chain ends at does not exist or has no data of the type, not that the
+    /// asked name does not. An answer without the AA flag whose answer
     /// section is empty and whose authority section holds NS records and no SOA, a referral,
     /// means that the resolver did not recurse: it is [`Answer::Failed`], never
     /// [`Answer::NoData`] or [`Answer::NxDomain`].
