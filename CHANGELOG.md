@@ -101,11 +101,12 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   first commit or roll back what an unfinished write of the same process left staged, and OVHcloud's
   `get_rrset` and `list_rrsets` first send the zone refresh an earlier write of the same client
   still owes; such a read answers `true` when that request may have been carried out and `false`
-  when the provider refused it. An RFC 2136 update answered with the TSIG error BADKEY or BADSIG and
-  an empty MAC says `true` too: RFC 8945 requires that answer to be unsigned, so the client cannot
-  verify that the server sent it. `Error::with_maybe_applied` sets the flag for an implementation of
-  `Provider` outside the crate; of the constructors, `Error::transient` and `Error::protocol` build
-  the error with the flag set and the others with it unset.
+  when the provider refused it (at nic.ru, which sends it up to three times, when every attempt was
+  refused). An RFC 2136 update answered with the TSIG error BADKEY or BADSIG and an empty MAC says
+  `true` too: RFC 8945 requires that answer to be unsigned, so the client cannot verify that the
+  server sent it. `Error::with_maybe_applied` sets the flag for an implementation of `Provider`
+  outside the crate; of the constructors, `Error::transient` and `Error::protocol` build the error
+  with the flag set and the others with it unset.
 - `rfc2136`: the setting `max_transfer_mib` (`Rfc2136Config::max_transfer_mib`, 1 to 1024,
   default 64) is the most a zone transfer, which is how `list_rrsets` reads a zone, may take on the
   wire, in MiB: every octet read from the connection in one attempt counts, the length prefix of

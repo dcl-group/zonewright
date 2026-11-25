@@ -198,7 +198,7 @@ impl PerRecord for Op<'_> {
             .add_txt(&service, zone, owner, &text, ttl)
             .await
         {
-            Ok(()) => self.client.commit_own(zone, &service).await,
+            Ok(()) => self.client.commit_own(zone, &service, false).await,
             Err(failed) => {
                 // Even when the staging turns out to have happened and is committed now, the
                 // operation reports the edit's error: the repeat reads the zone and reports
@@ -225,7 +225,7 @@ impl PerRecord for Op<'_> {
             .delete_record(&service, zone, &record.handle)
             .await
         {
-            Ok(()) => self.client.commit_own(zone, &service).await,
+            Ok(()) => self.client.commit_own(zone, &service, false).await,
             Err(failed) => {
                 // Even when the deletion turns out to have been staged and is committed now,
                 // the operation reports the edit's error; its repeat reads the zone.

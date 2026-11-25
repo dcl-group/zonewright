@@ -718,12 +718,15 @@ impl Api {
     }
 
     /// Commits the zone: publishes every staged change of it. Sent once; the caller decides
-    /// about further attempts.
+    /// about further attempts. The error says whether the request was certainly not applied.
     // Source: Docs 4.3.1 ("Fixing zone version and zone upload to DNS servers", `POST
     // …/commit`, no body); lego internal/client.go:153-167.
-    pub(super) async fn commit(&self, service: &str, zone: &DomainName) -> Result<(), Error> {
-        let url = self.zone_url(service, zone, "/commit").build()?;
-        self.call(
+    pub(super) async fn commit(&self, service: &str, zone: &DomainName) -> Result<(), EditError> {
+        let url = self
+            .zone_url(service, zone, "/commit")
+            .build()
+            .map_err(|e| EditError::new(e, true))?;
+        self.call_edit(
             || Ok(Request::new(Method::POST, url.clone()).accept(TEXT_XML)),
             false,
             false,
@@ -733,12 +736,15 @@ impl Api {
     }
 
     /// Rolls the zone back: discards every staged change of it. Sent once; the caller decides
-    /// about further attempts.
+    /// about further attempts. The error says whether the request was certainly not applied.
     // Source: Docs 4.2 ("Cancellation of introduced changes in zone", `POST …/rollback`, no body,
     // a `success` answer).
-    pub(super) async fn rollback(&self, service: &str, zone: &DomainName) -> Result<(), Error> {
-        let url = self.zone_url(service, zone, "/rollback").build()?;
-        self.call(
+    pub(super) async fn rollback(&self, service: &str, zone: &DomainName) -> Result<(), EditError> {
+        let url = self
+            .zone_url(service, zone, "/rollback")
+            .build()
+            .map_err(|e| EditError::new(e, true))?;
+        self.call_edit(
             || Ok(Request::new(Method::POST, url.clone()).accept(TEXT_XML)),
             false,
             false,

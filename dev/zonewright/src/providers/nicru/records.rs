@@ -516,7 +516,7 @@ impl<'a> RecordOp<'a> {
                 // The layer stages every edit of its plan before it returns success: what is
                 // staged now is exactly this operation's complete change.
                 self.client.mark_for(zone, Pending::Commit);
-                self.client.commit_own(zone, &service).await?;
+                self.client.commit_own(zone, &service, false).await?;
                 Ok(value)
             }
             Err(error) if progress.staged == 0 && !progress.unknown => {

@@ -2838,6 +2838,69 @@ async fn nicru_reads_settle_own_leftovers() {
     }
 }
 
+/// A read whose settling commit of this process's leftovers fails says whether that commit may
+/// have been carried out: `maybe_applied` is false when every attempt was refused by its answer,
+/// and true when any attempt, not only the last, got an answer that leaves the outcome open. A
+/// write that settles the same leftovers says true either way: it is a write.
+#[tokio::test]
+async fn nicru_a_read_that_settles_leftovers_says_whether_its_commit_may_have_applied() {
+    let www = "www.example.org";
+    let wanted = rr(www, RecordType::A, None, &["192.0.2.2"]);
+    // A refusal by its HTTP status: nic.ru's own refusals come with status 200, which leaves
+    // the outcome of a write open (design section 5.3).
+    let refused = || Fault::on("POST", COMMIT).always().status(403);
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    control.insert_record("example.org", "www", "A", "192.0.2.1", Some("300"));
+    mock.faults()
+        .push(Fault::on("POST", COMMIT).always().status(502));
+    let e = client
+        .set_rrset(&zone(), &wanted, Expect::Any)
+        .await
+        .unwrap_err();
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(commits(&mock), 3);
+
+    // Every attempt refused: the read changed nothing.
+    mock.faults().clear();
+    mock.faults().push(refused());
+    for read_with_get in [true, false] {
+        let e = if read_with_get {
+            client
+                .get_rrset(&zone(), &dn(www), RecordType::A)
+                .await
+                .unwrap_err()
+        } else {
+            client.list_rrsets(&zone()).await.unwrap_err()
+        };
+        assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+        assert!(!e.maybe_applied(), "{e:?}");
+    }
+    assert_eq!(commits(&mock), 9);
+    assert!(control.has_changes("example.org"));
+
+    // The first attempt answered 502, the others refused: the outcome is open.
+    mock.faults().clear();
+    mock.faults().push(Fault::on("POST", COMMIT).status(502));
+    mock.faults().push(refused());
+    let e = client
+        .get_rrset(&zone(), &dn(www), RecordType::A)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(commits(&mock), 12);
+
+    // A write that settles the leftovers first.
+    mock.faults().clear();
+    mock.faults().push(refused());
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(commits(&mock), 15);
+    assert_eq!(published(&mock, "www", "A"), ["192.0.2.1"]);
+}
+
 /// When every commit attempt fails but one of them was applied (its answer lost), the zone is
 /// listed once more and, being clean, loses its mark: a foreign edit staged before the next
 /// operation is refused, not committed as ours.

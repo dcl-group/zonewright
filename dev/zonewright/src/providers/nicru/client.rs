@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::future::Future;
 use std::sync::PoisonError;
 use std::time::Duration;
 
@@ -25,7 +26,7 @@ use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
 
-use super::api::{self, Api, Zone};
+use super::api::{self, Api, EditError, Zone};
 use super::config::{self, NicruConfig, NicruCredentials};
 use super::records::{RecordOp, STAGED_READ};
 use super::txt::{FOREIGN_CHANGES, Op};
@@ -245,11 +246,11 @@ impl Nicru {
             Some(Mark {
                 pending: Pending::Commit,
                 ..
-            }) => self.commit_own(zone, &target.service).await,
+            }) => self.commit_own(zone, &target.service, reading).await,
             Some(Mark {
                 pending: Pending::Rollback,
                 ..
-            }) => self.rollback_own(zone, &target.service).await,
+            }) => self.rollback_own(zone, &target.service, reading).await,
         }
     }
 
@@ -276,32 +277,35 @@ impl Nicru {
     /// result is `Error::Transient`, and the zone is listed once more
     /// ([`Nicru::relist_after_failure`]): a confirmed mark makes the next operation commit the
     /// staged changes.
-    pub(super) async fn commit_own(&self, zone: &DomainName, service: &str) -> Result<(), Error> {
+    ///
+    /// With `reading` set (a read that settles what an earlier operation left staged), the
+    /// error's `maybe_applied` says whether one of the attempts may have been carried out: false
+    /// only when every attempt was refused by its answer or never sent. Otherwise (the commit
+    /// that ends a write, or one before a write's own edits) it is true.
+    pub(super) async fn commit_own(
+        &self,
+        zone: &DomainName,
+        service: &str,
+        reading: bool,
+    ) -> Result<(), Error> {
         self.mark_for(zone, Pending::Commit);
-        let mut last = None;
-        for attempt in 0..COMMIT_ATTEMPTS {
-            if attempt > 0 {
-                tokio::time::sleep(COMMIT_BACKOFF * attempt).await;
+        let (cause, possibly) = match self.attempts(|| self.api.commit(service, zone)).await {
+            Ok(()) => {
+                self.unmark(zone);
+                return Ok(());
             }
-            match self.api.commit(service, zone).await {
-                Ok(()) => {
-                    self.unmark(zone);
-                    return Ok(());
-                }
-                Err(e) => last = Some(e),
-            }
-        }
+            Err(failed) => failed,
+        };
         self.relist_after_failure(zone).await;
-        let cause = last.map(|e| e.to_string()).unwrap_or_default();
         Err(Error::Transient {
             detail: self.api.detail(&format!(
                 "the staged changes are not committed after three attempts; the next operation \
                  in the zone commits them if the zone still shows staged changes of this process \
                  ({cause})"
             )),
-            // The changes are staged, and a commit whose answer was lost may have published
-            // them.
-            maybe_applied: true,
+            // A commit whose answer was lost may have published the staged changes. A write
+            // staged them itself, so its outcome is unknown whatever the commit's answers.
+            maybe_applied: possibly || !reading,
         })
     }
 
@@ -311,32 +315,59 @@ impl Nicru {
     /// ([`Nicru::relist_after_failure`]): a rollback applied with its answer lost leaves a clean
     /// zone, which loses its mark; a confirmed mark makes the next operation roll the staged
     /// changes back before it does anything else.
-    pub(super) async fn rollback_own(&self, zone: &DomainName, service: &str) -> Result<(), Error> {
+    ///
+    /// `reading` sets the error's `maybe_applied` as in [`Nicru::commit_own`].
+    pub(super) async fn rollback_own(
+        &self,
+        zone: &DomainName,
+        service: &str,
+        reading: bool,
+    ) -> Result<(), Error> {
         self.mark_for(zone, Pending::Rollback);
-        let mut last = None;
-        for attempt in 0..COMMIT_ATTEMPTS {
-            if attempt > 0 {
-                tokio::time::sleep(COMMIT_BACKOFF * attempt).await;
+        let (cause, possibly) = match self.attempts(|| self.api.rollback(service, zone)).await {
+            Ok(()) => {
+                self.unmark(zone);
+                return Ok(());
             }
-            match self.api.rollback(service, zone).await {
-                Ok(()) => {
-                    self.unmark(zone);
-                    return Ok(());
-                }
-                Err(e) => last = Some(e),
-            }
-        }
+            Err(failed) => failed,
+        };
         self.relist_after_failure(zone).await;
-        let cause = last.map(|e| e.to_string()).unwrap_or_default();
         Err(Error::Transient {
             detail: self.api.detail(&format!(
                 "the staged changes of an unfinished operation are not rolled back after three \
                  attempts; the next operation in the zone rolls them back if the zone still \
                  shows staged changes of this process ({cause})"
             )),
-            // The staged changes of the unfinished operation may still be there.
-            maybe_applied: true,
+            // A rollback whose answer was lost may have discarded the staged changes; the
+            // staged changes of the unfinished operation may still be there.
+            maybe_applied: possibly || !reading,
         })
+    }
+
+    /// Sends `request` up to [`COMMIT_ATTEMPTS`] times, with a growing pause between the
+    /// attempts, until one succeeds. When none does: the text of the last attempt's error, and
+    /// whether any attempt may have been carried out. Every attempt counts, not only the last:
+    /// an earlier one that got no answer may have been applied although the last was refused.
+    async fn attempts<F>(&self, request: impl Fn() -> F) -> Result<(), (String, bool)>
+    where
+        F: Future<Output = Result<(), EditError>>,
+    {
+        let mut last = None;
+        let mut possibly = false;
+        for attempt in 0..COMMIT_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(COMMIT_BACKOFF * attempt).await;
+            }
+            match request().await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    possibly |= !e.refused;
+                    last = Some(e.error);
+                }
+            }
+        }
+        let cause = last.map(|e| e.to_string()).unwrap_or_default();
+        Err((cause, possibly))
     }
 
     /// After a record-level operation failed with some of its edits possibly staged, still
@@ -358,7 +389,7 @@ impl Nicru {
             self.unmark(zone);
             return Ok(());
         }
-        self.rollback_own(zone, service).await
+        self.rollback_own(zone, service, false).await
     }
 
     /// After an edit failed, still under the zone lock: makes sure the mark of `zone` stays only
@@ -395,7 +426,7 @@ impl Nicru {
             self.unmark(zone);
             return Ok(false);
         }
-        self.commit_own(zone, service).await?;
+        self.commit_own(zone, service, false).await?;
         Ok(true)
     }
 
