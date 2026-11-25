@@ -688,6 +688,9 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
   held by `Fault::delay` no longer holds the datagrams after it. The rustdoc of the module and of
   `Fault` now says that a message that does not parse is not answered and is not recorded, and which
   faults a request with a missing or rejected TSIG does not take.
+- `zonewright-mock`: the deSEC mock refuses a list of records whose compact JSON encoding is longer
+  than 64,000 characters, with `400`, as it refuses more than 4091 records. Before, it took any
+  length.
 
 ## 0.2.3 - 2026-11-16
 

@@ -23,8 +23,9 @@
 //!   the last page), with opaque cursors;
 //! - a create of an rrset that exists is `400`, and so are an unknown or lowercase type, a TTL
 //!   below the domain's `minimum_ttl` ([`Seed::minimum_ttl`], 3600 unless set) or above 86400, a
-//!   missing mandatory field, more than 4091 records, content that does not have the form of its
-//!   type, a CNAME at the apex, with more than one value or next to other data at its name,
+//!   missing mandatory field, more than 4091 records, a record list of more than 64,000
+//!   characters in compact JSON, content that does not have the form of its type, a CNAME at
+//!   the apex, with more than one value or next to other data at its name,
 //!   ALIAS and ANAME, and an SOA rrset; the DNSSEC types the provider manages (CDS, NSEC3PARAM,
 //!   RRSIG) are `403`; DNSKEY, DS and CDNSKEY are accepted at the apex only;
 //! - content is checked and brought into canonical form per type: an A or AAAA address in its
@@ -970,6 +971,15 @@ fn records_check(
             "Ensure this field has no more than 4091 elements.",
         ));
     }
+    // Source: RRsets, field `records`: "the maximum length of the array is 64,000 (after JSON
+    // encoding)". The encoding deSEC measures is not documented; the length counted here is that
+    // of the compact encoding, in characters, as the client counts it.
+    if serde_json::to_string(records).map_or(usize::MAX, |text| text.chars().count()) > 64_000 {
+        return Err(field_error(
+            "records",
+            "Ensure the JSON encoding of this field has no more than 64,000 characters.",
+        ));
+    }
     let mut out: Vec<String> = Vec::new();
     for record in records {
         let canonical = if held.contains(record) {
@@ -1314,7 +1324,8 @@ fn quote(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical, subname_valid};
+    use super::{Inner, Seed, canonical, records_check, subname_valid};
+    use crate::changes::Changes;
 
     #[test]
     fn content_is_checked_and_canonicalized() {
@@ -1385,5 +1396,28 @@ mod tests {
         for bad in ["WWW", "a..b", "a.*", "*x", "a b", ".a"] {
             assert!(!subname_valid(bad), "{bad}");
         }
+    }
+
+    /// A list over 4091 elements or over 64,000 characters of compact JSON is refused; the
+    /// largest list under both is taken.
+    #[test]
+    fn record_lists_are_limited_in_count_and_size() {
+        let inner = Inner::new(Seed::standard(), Changes::new());
+        let check =
+            |records: Vec<String>| records_check(&inner, "example.org", "x", "TXT", &records, &[]);
+        let short: Vec<String> = (0..4091).map(|i| format!("\"v{i}\"")).collect();
+        assert!(check(short.clone()).is_ok());
+        let mut over = short;
+        over.push("\"one more\"".into());
+        assert!(check(over).is_err());
+        // Each element encodes to 256 characters (its quotes escaped inside the JSON string) and a
+        // comma: 249 of them make exactly 64,000 characters.
+        let long = |n: usize| -> Vec<String> {
+            (0..n)
+                .map(|i| format!("\"{i:03}{}\"", "x".repeat(247)))
+                .collect()
+        };
+        assert!(check(long(249)).is_ok());
+        assert!(check(long(250)).is_err());
     }
 }

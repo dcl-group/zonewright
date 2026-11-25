@@ -117,7 +117,8 @@ impl Desec {
 /// Longest JSON encoding of the `records` array the API accepts, in characters.
 // Source: RRsets, field `records`: "the maximum length of the array is 64,000 (after JSON
 // encoding)". Counted here as the length of the compact encoding `serde_json` produces, which
-// is what the client sends.
+// is what the client sends. The server's own encoder is not documented, so the count is a lower
+// bound: a list just under it can still be refused by the API, with nothing written.
 const MAX_ENCODED_RECORDS: usize = 64_000;
 
 /// Refuses a record list the API would refuse for its size, before the write.

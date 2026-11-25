@@ -1883,6 +1883,62 @@ async fn desec_protected_sets_send_nothing() {
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 }
 
+/// The limits of the records of one rrset are checked before the write: at most 4091 elements and
+/// 64,000 characters in the compact JSON encoding. A set over either is `InvalidInput` and the
+/// mock sees no write; an rrset that already holds 4091 values is read, and the value that would
+/// make it 4092 is refused after the read and with no write.
+#[tokio::test]
+async fn desec_refuses_a_record_list_over_its_limits_before_the_write() {
+    let (mock, client) = setup().await;
+    // 4092 elements, each short: over the count, far under the size.
+    let many: Vec<String> = (0..4092)
+        .map(|i| format!("10.{}.{}.1", i / 256, i % 256))
+        .collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let set = rrset(REC, RecordType::A, None, &many);
+    let e = client
+        .set_rrset(&zone(), &set, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+
+    // 300 elements of about 260 characters: under the count, over 64,000 characters.
+    let long: Vec<String> = (0..300)
+        .map(|i| format!("\"{i:03}{}\"", "x".repeat(250)))
+        .collect();
+    let long: Vec<&str> = long.iter().map(String::as_str).collect();
+    let set = rrset(REC, RecordType::TXT, None, &long);
+    let e = client
+        .set_rrset(&zone(), &set, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+
+    // An rrset of 4091 values: one more is refused after the read, nothing is written.
+    let held: Vec<String> = (0..4091).map(|i| format!("\"v{i}\"")).collect();
+    let held: Vec<&str> = held.iter().map(String::as_str).collect();
+    mock.control()
+        .insert_rrset("example.org", NAME, "TXT", 3600, &held);
+    mock.log().clear();
+    let e = add(&client, "one-too-many").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(mock.log().count(Some("GET"), TXT_RRSET), 1);
+    assert_eq!(writes(&mock), 0);
+
+    // An rrset whose values are long: the value that crosses 64,000 characters is refused too.
+    let long: Vec<String> = (0..255)
+        .map(|i| format!("\"{i:03}{}\"", "y".repeat(250)))
+        .collect();
+    let long: Vec<&str> = long.iter().map(String::as_str).collect();
+    mock.control()
+        .insert_rrset("example.org", NAME, "TXT", 3600, &long);
+    let e = add(&client, &"z".repeat(250)).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+}
+
 /// A TTL below the zone's minimum is the provider's refusal (`Rejected`), after the read and with
 /// one write; the client's own range (1 to 86400) is refused before any request.
 #[tokio::test]
