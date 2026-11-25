@@ -9,7 +9,10 @@
 //!   paging; `{records, nextPageToken}`), `POST /v1/publicRecordsSole` (`publicZoneId`, `name`,
 //!   `type`, `values`, `ttl` required; `type` one of `a, aaaa, srv, cname, mx, ns, spf, txt,
 //!   caa`), `PATCH` and `DELETE /v1/publicRecordsSole/{publicRecordId}` (the update body has
-//!   `values`, `ttl`, `description`, `tags`, `gslbData` only), `GET /v1/operations/{operationId}`;
+//!   `values`, `ttl`, `description`, `tags`, `gslbData` only; the members of the create body
+//!   beyond the required ones are not cited: a create reads the ones it needs and ignores keys it
+//!   does not know, and stores `description` and `gslbData` when given, without a
+//!   source for either; it keeps no `tags`), `GET /v1/operations/{operationId}`;
 //!   every write answers `200` with a `dnsv1Operation` (`id`, `done`, `error`); error answers
 //!   carry an `rpcStatus` (`code`, `message`, `details`) with a `google.rpc.Code`.
 //! - Authentication (<https://cloud.ru/docs/console_api/ug/topics/guides__auth_api>): `POST
@@ -1169,6 +1172,8 @@ async fn record_create(State(state): State<Shared>, headers: HeaderMap, body: By
             values,
             ttl,
             read_only: false,
+            // The create body's members beyond the required ones are not cited (module
+            // documentation): `description` and `gslbData` are stored as given, `tags` never.
             description: request["description"].as_str().map(str::to_owned),
             tags: Vec::new(),
             wildcard,

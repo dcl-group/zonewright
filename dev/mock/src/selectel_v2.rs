@@ -1079,6 +1079,8 @@ async fn rrset_create(
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
         return error(StatusCode::BAD_REQUEST, "malformed request body", None);
     };
+    // Lenient: unlike the update form below, no list of the create form's members is cited, so a
+    // key outside the ones read here is ignored rather than refused.
     let Some(name) = request["name"].as_str() else {
         return validation("name is required");
     };
