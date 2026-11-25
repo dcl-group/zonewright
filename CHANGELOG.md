@@ -691,6 +691,8 @@ apex; and the Selectel v2 mock no longer answers `204` for a `PATCH` it did not 
 - `zonewright-mock`: the deSEC mock refuses a list of records whose compact JSON encoding is longer
   than 64,000 characters, with `400`, as it refuses more than 4091 records. Before, it took any
   length.
+- `zonewright-mock`: the DigitalOcean mock refuses a delete of an SOA record with `422`. Before, it
+  deleted it and answered `204`.
 
 ## 0.2.3 - 2026-11-16
 

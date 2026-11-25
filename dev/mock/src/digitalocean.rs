@@ -42,11 +42,12 @@
 //!   substring instead, so that a listing returns "noisy" neighbors the client must skip;
 //! - `meta.total` counts the records under the filters; `links.pages.next` is present on every
 //!   page but the last and points at a foreign host, which a client must not request;
-//! - the status of a refused create or update: `422` for a record without `type`, a type outside
-//!   the documented list, a missing required field, an A or AAAA `data` that is not an address,
-//!   a CAA field outside the documented values, a `priority`, `port` or `weight` outside 0 to
-//!   65535, a `ttl` that is not an integer of at least 30, a create of SOA, an update that
-//!   changes the type or anything of an SOA record but its `ttl`; a record created without `ttl`
+//! - the status of a refused create, update or delete: `422` for a record without `type`, a
+//!   type outside the documented list, a missing required field, an A or AAAA `data` that is not
+//!   an address, a CAA field outside the documented values, a `priority`, `port` or `weight`
+//!   outside 0 to 65535, a `ttl` that is not an integer of at least 30, a create of SOA, a
+//!   delete of an SOA record, an update that changes the type or anything of an SOA record but
+//!   its `ttl`; a record created without `ttl`
 //!   gets 1800;
 //! - leniency where the documentation is stricter than observed use: the OpenAPI lists `flags`
 //!   and `tag` as required (nullable) for NS, SRV and TXT too, but lego creates TXT records
@@ -1010,13 +1011,68 @@ async fn record_delete(
     };
     let mut inner = lock(&state);
     let published = inner.published();
-    let before = inner.records.len();
+    let Some(held) = inner
+        .records
+        .iter()
+        .find(|r| r.domain == domain && r.id == id)
+    else {
+        return not_found();
+    };
+    // The API's record type table: SOA "Can only have ttl changed, cannot be deleted". The
+    // status is the mock's choice, as for the other refusals of an SOA record.
+    if held.rtype == "SOA" {
+        return unprocessable("SOA records cannot be deleted");
+    }
     inner
         .records
         .retain(|r| !(r.domain == domain && r.id == id));
-    if inner.records.len() == before {
-        return not_found();
-    }
     inner.report(&published, Origin::Api);
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Path, State};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+
+    use super::{Fields, Inner, Record, Seed, record_delete};
+    use crate::changes::Changes;
+
+    /// An SOA record cannot be deleted; any other record of the domain can.
+    #[tokio::test]
+    async fn an_soa_record_is_not_deleted() {
+        let seed = Seed::standard();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {}", seed.token)).unwrap(),
+        );
+        let mut inner = Inner::new(seed, Changes::new());
+        for (id, rtype, data) in [(1, "SOA", "1800"), (2, "NS", "ns1.digitalocean.com")] {
+            inner.records.push(Record {
+                id,
+                domain: "example.org".into(),
+                name: "@".into(),
+                rtype: rtype.into(),
+                data: data.into(),
+                ttl: 1800,
+                fields: Fields::default(),
+            });
+        }
+        let state = Arc::new(Mutex::new(inner));
+        let delete = |id: u64| {
+            record_delete(
+                State(state.clone()),
+                headers.clone(),
+                Path(("example.org".to_owned(), id.to_string())),
+            )
+        };
+        assert_eq!(delete(1).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(state.lock().unwrap().records.len(), 2);
+        assert_eq!(delete(2).await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(delete(2).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(state.lock().unwrap().records.len(), 1);
+    }
 }
