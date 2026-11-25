@@ -375,14 +375,28 @@ impl Http {
             attempt += 1;
             let token_header = match &token {
                 Some(token) => {
+                    // An error here ends a request whose earlier attempt may have been applied
+                    // (a token rejected after a 5xx or a timeout): it says so, as every other
+                    // error of the request does.
+                    let with_applied = |error: Error| {
+                        let known = error.maybe_applied();
+                        error.with_maybe_applied(known || applied)
+                    };
                     let current = match lease.take() {
                         Some(current) => current,
-                        None => token.source.get(|| (token.fetch)()).await?,
+                        None => token
+                            .source
+                            .get(|| (token.fetch)())
+                            .await
+                            .map_err(with_applied)?,
                     };
                     // A comparison when the token is already the slot's current one.
                     self.scrubber
                         .remember(token.source.secret_slot(), current.token.expose_secret());
-                    let header = token.auth.header(current.token.expose_secret())?;
+                    let header = token
+                        .auth
+                        .header(current.token.expose_secret())
+                        .map_err(with_applied)?;
                     lease = Some(current);
                     Some(header)
                 }

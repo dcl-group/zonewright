@@ -1175,6 +1175,32 @@ async fn token_fetch_failures_are_returned() {
     assert!(api_requests(&server).is_empty());
 }
 
+/// A write whose first attempt may have been applied, whose repeat is answered `401` with the
+/// cached token, and whose new token cannot be obtained: the error of the token fetch carries
+/// `maybe_applied`, as every other error of that request does.
+#[tokio::test]
+async fn a_failed_token_fetch_after_an_applied_attempt_is_maybe_applied() {
+    let (server, issued) = token_server().await;
+    let http = http_on(&server, |b| b);
+    let tokens = TokenSource::new(None);
+    token_call(&http, &tokens, &server, get(&server, "/api"))
+        .await
+        .unwrap();
+    server.faults().push(Fault::path("/api").status(500));
+    server.faults().push(Fault::path("/api").status(401));
+    server.faults().push(Fault::path("/token").status(401));
+    let write = Request::new(Method::PUT, url(&server.url("/api"))).idempotent();
+    // Outside any tracked call: the transport's own error says it.
+    let e = token_call(&http, &tokens, &server, write)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Auth);
+    assert!(e.maybe_applied(), "{e:?}");
+    // 1 warm-up, then 500 and 401; the third attempt never went out.
+    assert_eq!(api_requests(&server).len(), 3);
+    assert_eq!(issued.load(Ordering::SeqCst), 1);
+}
+
 // --- pacing ---
 
 #[tokio::test]
