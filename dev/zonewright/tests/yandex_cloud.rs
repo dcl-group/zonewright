@@ -1608,9 +1608,9 @@ async fn yandex_cloud_check_reports_zones() {
         2,
         "the new token is cached"
     );
-    // `check` looks zones up afresh every time.
+    // `check` looks zones up afresh every time, in one listing per call.
     client.check(&[zone()]).await.unwrap();
-    assert_eq!(mock.log().count(Some("GET"), ZONES), 3);
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 2);
 }
 
 // ---- Authentication ----------------------------------------------------------------------------
