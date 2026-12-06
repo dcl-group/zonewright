@@ -22,8 +22,8 @@ Both crates are released with the same version number; use the same version of b
 
 ```toml
 [dev-dependencies]
-zonewright = { version = "0.3", features = ["cloudflare"] }
-zonewright-mock = "0.3"
+zonewright = { version = "0.4", features = ["cloudflare"] }
+zonewright-mock = "0.4"
 secrecy = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -95,7 +95,7 @@ names them; the other mocks, and the dependencies only they need, are then not c
 
 ```toml
 [dev-dependencies]
-zonewright-mock = { version = "0.3", default-features = false, features = ["cloudflare", "dns"] }
+zonewright-mock = { version = "0.4", default-features = false, features = ["cloudflare", "dns"] }
 ```
 
 | Feature               | Enables                                                                                   | Dependencies it turns on                   |

@@ -6,6 +6,16 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.4.0 - 2026-12-07
+
+Incompatible with 0.3. An application that matches errors or reads provider metadata has to look at
+"Changed": `Error::RateLimited` and the inspector's `NoNameServers` carry a new field, five
+configuration fields are described as `FieldKind::Json`, several TTL bounds follow what the live
+APIs accept, and the mocks in `zonewright-mock` refuse input they used to take. Ten clients are now
+verified against the live API; `PROVIDERS.md` says for each what the runs covered.
+
 ### Added
 
 The inspector's additions below are additive: no existing call changes its signature or its
