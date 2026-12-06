@@ -24,6 +24,27 @@ use crate::redact::Detail;
 /// box the call at the application's own task boundary (see "Futures" at
 /// [`AnyProvider`](crate::AnyProvider)).
 ///
+/// # Dropped calls and writes in flight
+///
+/// A call is its future: nothing of it runs in the background, and dropping the future stops
+/// it at its next await point. What a dropped write did is unknown, as after an error whose
+/// [`Error::maybe_applied`] is true: a request already sent can still be carried out by the
+/// provider, and where a write completes through a provider-side operation
+/// ([`Capabilities::asynchronous`]) that operation goes on without the client. Where
+/// [`Capabilities::cancel_safe`] is true, repeating the call converges; where it is false
+/// (nic.ru), a call must not be dropped at all.
+///
+/// The crate offers no way to ask whether a write that was dropped, or whose wait expired, is
+/// still in flight, and none is planned. A client keeps no record of its calls: the crate
+/// persists nothing, a dropped future has no state left to ask, and what the provider is still
+/// doing with a request it received is not something every API reports; a second process could
+/// not ask the first in any case. An application that needs the answer has two means. It does
+/// not drop the call: it runs it in a task of its own and waits for the task, so "still in
+/// flight" is "the task has not finished". Or it reads the state: [`Provider::get_rrset`]
+/// shows whether the write has taken effect, and repeating the write reads first and sends only
+/// what is missing, so a repeat that answers with a "nothing to do" outcome is the
+/// confirmation.
+///
 /// The trait is not sealed: an application can implement it for a test double. Everything an
 /// implementation has to return can be built outside the crate through the `new` constructors of
 /// the report types and the constructor functions of [`Error`]. Such an implementation emits no
@@ -96,13 +117,30 @@ pub trait Provider: Send + Sync {
     /// shows it; elsewhere the provider's own answer is returned
     /// (design section 3.4, `docs/design/03-semantics.md` in the repository).
     ///
+    /// A member of `rrset` that the provider already holds is not sent anew. That matters for
+    /// two kinds of member. A non-canonical one ([`RecordData::is_canonical`] false, from a
+    /// listing) is accepted only when the rrset at the provider holds a record with exactly
+    /// that text, and that record is then left as the provider has it: untouched where the API
+    /// works with individual records, written back as the provider returned it where a write
+    /// carries the whole set. A non-canonical member the provider does not hold is
+    /// `Error::InvalidInput` after the operation's read and before any write (design section
+    /// 4.9, `docs/design/04-normalization.md` in the repository). And a canonical member the
+    /// provider holds goes back in the provider's own spelling of it, so a value another writer
+    /// stored is not re-encoded by this client. A canonical member the provider does not hold
+    /// is a new value: where the client's encoding of it for the provider is not established
+    /// (see [`Capabilities::txt_plain_only`] for TXT), the write is `Error::InvalidInput`, also
+    /// after the read and before any write.
+    ///
+    /// [`RecordData::is_canonical`]: crate::RecordData::is_canonical
+    ///
     /// Where [`Capabilities::atomic_rrset_write`] is false, replacing an rrset can take several
     /// requests, and [`SetOutcome::Replaced`] then stands for all of them. An error, or dropping
     /// the future, part-way can leave the rrset with a mixture of the old and the new values,
     /// and a name of a single-record type such as CNAME without its record. Repeating the call
     /// reads what is there and sends only the remaining difference (design section 3.2,
     /// `docs/design/03-semantics.md` in the repository, which also names the one client where a
-    /// repeat after a dropped future can be refused instead).
+    /// repeat after a dropped future can be refused instead: nic.ru, whose
+    /// [`Capabilities::cancel_safe`] is false).
     fn set_rrset(
         &self,
         zone: &DomainName,

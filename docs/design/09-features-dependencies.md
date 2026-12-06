@@ -89,7 +89,7 @@ layer (`values.rs`) and the operation event (`operation.rs`) come with any provi
 inspector. No TLS stack, no C compilation.
 
 An application that only needs the inspector enables `inspector` and gets `hickory-proto` and
-UDP/TCP sockets on top of that, still without a TLS stack.
+UDP/TCP sockets on top of that, still without a TLS stack. Section 9.5 makes that a promise.
 
 Shared helpers are not all used by every provider. In builds without `all-providers`, `http/`,
 `crypto/`, `values.rs`, `rrsets.rs`, `operation.rs`, `applied.rs`, `scoped.rs`,
@@ -151,6 +151,60 @@ Why each is there, and what is deliberately absent:
 - Not dependencies: `url` and `percent-encoding` (the transport uses `reqwest::Url` and its own
   encoders, which avoids a second copy of a type that must match `reqwest`'s), `httpdate`, `hex`,
   `async-trait`, `metrics`, `chrono`, `time`, `hickory-resolver`, `hickory-net`, any mock library.
+
+### 9.5 What a build with `inspector` alone holds
+
+Two promises to an application that uses the inspector and nothing else of the crate, asked for by
+one on 2026-12-06.
+
+**No HTTP stack, no TLS stack, no provider code.** A build with
+`--no-default-features --features inspector` depends on `hickory-proto`, `futures-util`, `fastrand`,
+`tracing` and `tokio` (with `net`, `io-util`, `sync` and `time`), on top of what every build has
+(`serde`, `secrecy`, `zeroize`, `thiserror`, `idna`, `base64`), and on what those bring. It does not
+depend on `reqwest`, `hyper`, `h2`, `http`, `tower`, `rustls`, `rustls-webpki`, `webpki-roots`,
+`aws-lc-rs`, `aws-lc-sys`, `ring`, OpenSSL or `native-tls`, nor on `serde_json`, `jiff` and
+`roxmltree`, which only the provider clients use; no client and none of the shared code of the
+clients (`http/`, `crypto/`, the private features of section 9.1) is compiled; and nothing in the
+build needs a C compiler. The feature enables no other feature, and no change may make it enable one
+of the private features. The inspector installs no process-wide crypto provider, having none.
+
+The gate command is
+
+```bash
+cargo tree -p zonewright --no-default-features --features inspector -e normal
+```
+
+run from `dev/`: none of the crates named above may appear in its output. The test
+`an_inspector_build_has_no_http_stack_no_tls_stack_and_no_provider_code`
+(`tests/feature_isolation.rs`) runs that command, and the same with build dependencies included, and
+fails when one of them does; a second test runs it for a provider feature and requires `reqwest`,
+`rustls`, `hyper`, `http` and `serde_json` to be found, so that the list cannot go stale without
+notice. The tests are part of every test run, whatever features it was built with: they read the
+resolved dependency graph, not the code under test, and need no network (`--offline`). The tree as
+resolved on 2026-12-06, direct dependencies and what `hickory-proto` adds:
+
+```text
+zonewright
+├── base64, fastrand, idna, secrecy, serde, thiserror, tracing, zeroize
+├── futures-util (futures-core, futures-task, pin-project-lite, slab)
+├── hickory-proto (data-encoding, idna, ipnet, once_cell, rand, thiserror, tinyvec, tracing, url)
+└── tokio (bytes, libc, mio, pin-project-lite, socket2)
+```
+
+`url` is in the tree as a dependency of `hickory-proto`; it is a parser and brings no HTTP client.
+
+**One copy of `hickory-proto`.** The requirement is `hickory-proto = "0.26.3"`, a bare version and
+therefore a caret requirement: every `0.26.z` from `0.26.3` on satisfies it. An application that
+depends on a later patch release of the 0.26 line itself resolves one copy for both, and the crate
+is built against the application's release. The requirement is never written with `=`, `~`, an upper
+bound or a wildcard, in this crate or in the mock crate; the lower bound moves up only when the
+crate needs something a later patch release added. A move to the next incompatible line (0.27) is a
+change an application on 0.26 would see as a second copy, so it is made in a release that raises the
+crate's own second number and is named in the changelog. The tests
+`the_hickory_proto_requirement_is_a_compatible_range` and `the_lock_file_holds_one_hickory_proto`
+(`tests/feature_isolation.rs`) hold both manifests to the form and the workspace's own resolution to
+one copy. No `hickory` type is in a public signature (section 8.1), so which patch release is
+resolved changes nothing an application can name.
 
 The mock crate (published as `zonewright-mock`, with the same version as `zonewright`) depends on
 `tokio` always and on everything else through its own cargo features (section 12.1): `axum` 0.8.9

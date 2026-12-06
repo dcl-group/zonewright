@@ -180,7 +180,9 @@ impl Fault {
     pub fn header(mut self, name: &str, value: &str) -> Self {
         let name = HeaderName::from_bytes(name.as_bytes())
             .unwrap_or_else(|_| panic!("invalid header name {name:?}"));
-        let value = HeaderValue::from_str(value)
+        // By its octets: `from_str` of `http` 1.6 refuses text outside ASCII, which a test of a
+        // client's header parsing needs to send.
+        let value = HeaderValue::from_bytes(value.as_bytes())
             .unwrap_or_else(|_| panic!("invalid header value {value:?}"));
         self.headers.push((name, value));
         self

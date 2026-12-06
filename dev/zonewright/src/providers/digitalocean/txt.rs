@@ -14,9 +14,11 @@
 //!   domain with it, is gone; a domain deleted and created again could hold the value under a
 //!   new identifier, so it counts as done only after a new read finds no record with the value.
 //!
-//! TXT dialect (design sections 4.4 and 11.2): read `Auto`, write `Raw`. lego sends the value
-//! itself in `data`, unquoted (providers/dns/digitalocean/digitalocean.go line 129). Plain
-//! values, the only ones the capabilities accept, need no escape.
+//! TXT dialect (design sections 4.4 and 11.2): read `Raw`, write `Raw`. lego sends the value
+//! itself in `data`, unquoted (providers/dns/digitalocean/digitalocean.go line 129), and the
+//! live API was observed on 2026-12-06 to take `data` as the value, quotes included, and to
+//! refuse only a backslash (`records.rs`, "TXT"). The value operations send what the record
+//! level sends and refuse the rest before any request (`TxtBase::check_value`).
 
 use crate::error::Error;
 use crate::id::ProviderId;
@@ -31,10 +33,10 @@ use super::api::{Extra, NewRecord, TXT, Written, normalize_name};
 use super::client::{DigitalOcean, create_ttl};
 
 /// How TXT data is read.
-const READ: TxtDialect = TxtDialect::Auto;
+const READ: TxtDialect = super::records::TXT_READ;
 
 /// How a value being added is written.
-const WRITE: TxtDialect = TxtDialect::Raw;
+const WRITE: TxtDialect = super::records::TXT_WRITE;
 
 impl TxtBase for DigitalOcean {
     fn provider(&self) -> ProviderId {
@@ -47,6 +49,22 @@ impl TxtBase for DigitalOcean {
 
     fn locks(&self) -> &NameLocks {
         &self.locks
+    }
+
+    fn check_value(&self, value: &Txt) -> Result<(), Error> {
+        if super::records::sendable_txt(value) {
+            Ok(())
+        } else {
+            Err(Error::InvalidInput {
+                detail: Detail::constant(
+                    "the provider takes a TXT value as text and refuses a backslash: the value \
+                     must be UTF-8 text without a backslash or a control character, not empty \
+                     and without a space at either end",
+                ),
+                code: None,
+                maybe_applied: false,
+            })
+        }
     }
 }
 

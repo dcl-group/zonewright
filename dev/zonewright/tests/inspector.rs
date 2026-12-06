@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use zonewright::dns01::{CnameError, CnameLookup, follow_cname};
 use zonewright::inspector::{
-    AddressRefusal, Answer, Condition, Expectation, Inspector, InspectorConfig, InspectorError,
-    IpFamilies, NameServer, NotAsked, NsDiscovery, Question, Report, WaitOptions,
+    AddressRefusal, Answer, ChainEnd, Condition, DiscoveryFailure, Expectation, Inspector,
+    InspectorConfig, InspectorError, IpFamilies, NameServer, NotAsked, NsDiscovery, NsSource,
+    Question, ROOT_SERVERS, Report, WaitOptions,
 };
 use zonewright::{DomainName, RecordData, RecordType, TargetName};
 use zonewright_mock::dns::{
@@ -1171,6 +1172,37 @@ fn the_inspector_and_its_futures_can_move_between_threads() {
     send(inspector.query_server("127.0.0.1:53".parse().unwrap(), &q));
     send(inspector.query_recursive(&q));
     send(inspector.cname(&zone));
+    // The same holds for discovery from the root, which the future of every discovery can
+    // run, and for the calls that are pinned to a list or share a deadline.
+    let from_root = Inspector::new(root_config(ROOT_SERVERS)).unwrap();
+    send(from_root.discover(&zone));
+    send(from_root.name_servers(&zone));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pinned = runtime.block_on(inspector.discover(&zone)).unwrap();
+    send(inspector.observe_at(&pinned, std::slice::from_ref(&q)));
+    send(inspector.wait_at(&pinned, &expectations, &options));
+    let _clock = runtime.enter();
+    let check = inspector.within(Duration::from_secs(1));
+    send_sync(&check);
+    send(check.discover(&zone));
+    send(check.name_servers(&zone));
+    send(check.observe(&zone, std::slice::from_ref(&q)));
+    send(check.observe_at(&pinned, std::slice::from_ref(&q)));
+    send(check.query_server("127.0.0.1:53".parse().unwrap(), &q));
+    send(check.query_recursive(&q));
+    send(check.cname(&zone));
+    // The calls that find the zone of a name, follow a chain, and wait under the deadline.
+    send(inspector.discover_zone_of(&zone));
+    send(from_root.discover_zone_of(&zone));
+    send(inspector.resolve(&q));
+    send(from_root.resolve(&q));
+    send(check.discover_zone_of(&zone));
+    send(check.resolve(&q));
+    send(check.wait(&zone, &expectations, &options));
+    send(check.wait_at(&pinned, &expectations, &options));
 }
 
 #[test]
@@ -2597,4 +2629,1184 @@ async fn the_round_limit_is_enforced_before_anything_is_sent() {
         .unwrap();
     assert_eq!(observed.len(), 2);
     assert!(mocks.iter().all(|mock| mock.log().len() == 75));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The record types of a zone check, reverse zones included
+
+/// One round of `observe` over the given (owner, type) pairs; the values of each answer as text.
+async fn observed(
+    inspector: &Inspector,
+    zone: &str,
+    asked: &[(&str, RecordType)],
+) -> Vec<Vec<String>> {
+    let questions: Vec<Question> = asked
+        .iter()
+        .map(|(owner, rtype)| question(owner, *rtype))
+        .collect();
+    let rows = inspector.observe(&name(zone), &questions).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    rows[0]
+        .1
+        .iter()
+        .map(|answer| {
+            records(answer)
+                .iter()
+                .map(|data| data.as_str().to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+/// One rrset of a test: owner, type, the served values, and each value's text.
+type Served = (&'static str, RecordType, Vec<Data>, Vec<String>);
+
+/// TXT, A, AAAA, MX, CNAME, SRV, CAA, PTR, NS and TLSA are read through `observe`, each as the
+/// canonical text `RecordData::parse` gives for the same record.
+#[tokio::test]
+async fn the_record_types_of_a_zone_check_are_read_through_observe() {
+    let mock = authoritative().await;
+    let mut tlsa = vec![3, 1, 1];
+    tlsa.extend_from_slice(&[0xcd; 32]);
+    let served: Vec<Served> = vec![
+        (
+            "example.test",
+            RecordType::TXT,
+            vec![Data::txt(&[b"v=spf1 -all"])],
+            vec!["\"v=spf1 -all\"".to_owned()],
+        ),
+        (
+            "www.example.test",
+            RecordType::A,
+            vec![Data::a([192, 0, 2, 10]), Data::a([192, 0, 2, 11])],
+            vec!["192.0.2.10".to_owned(), "192.0.2.11".to_owned()],
+        ),
+        (
+            "www.example.test",
+            RecordType::AAAA,
+            vec![Data::aaaa("2001:db8::10".parse().unwrap())],
+            vec!["2001:db8::10".to_owned()],
+        ),
+        (
+            "example.test",
+            RecordType::MX,
+            vec![
+                Data::Mx(10, "mx1.example.test".to_owned()),
+                Data::Mx(20, "MX2.Example.Test".to_owned()),
+            ],
+            vec![
+                "10 mx1.example.test.".to_owned(),
+                "20 mx2.example.test.".to_owned(),
+            ],
+        ),
+        (
+            "alias.example.test",
+            RecordType::CNAME,
+            vec![Data::name("www.example.test")],
+            vec!["www.example.test.".to_owned()],
+        ),
+        (
+            "_submission._tcp.example.test",
+            RecordType::SRV,
+            vec![Data::Srv(0, 1, 587, "mx1.example.test".to_owned())],
+            vec!["0 1 587 mx1.example.test.".to_owned()],
+        ),
+        (
+            "example.test",
+            RecordType::CAA,
+            vec![Data::caa(0, "issue", "ca.example.net")],
+            vec!["0 issue \"ca.example.net\"".to_owned()],
+        ),
+        (
+            "example.test",
+            RecordType::NS,
+            vec![
+                Data::name("ns1.example.test"),
+                Data::name("ns2.example.net"),
+            ],
+            vec![
+                "ns1.example.test.".to_owned(),
+                "ns2.example.net.".to_owned(),
+            ],
+        ),
+        (
+            "_25._tcp.mx1.example.test",
+            RecordType::TLSA,
+            vec![Data::Raw(tlsa)],
+            vec![format!("3 1 1 {}", "CD".repeat(32))],
+        ),
+    ];
+    for (owner, rtype, values, _) in &served {
+        for value in values {
+            mock.add(owner, rtype.code().unwrap(), 300, value.clone());
+        }
+    }
+    let inspector = static_inspector(&[mock.addr()]);
+    let asked: Vec<(&str, RecordType)> = served
+        .iter()
+        .map(|(owner, rtype, ..)| (*owner, *rtype))
+        .collect();
+    let seen = observed(&inspector, ZONE, &asked).await;
+    for ((owner, rtype, _, text), seen) in served.iter().zip(&seen) {
+        // The values are what the crate's own parser gives for the record's text, sorted.
+        let mut expected: Vec<String> = text
+            .iter()
+            .map(|text| parse(*rtype, text).as_str().to_owned())
+            .collect();
+        expected.sort();
+        assert_eq!(seen, &expected, "{owner} {rtype}");
+    }
+}
+
+/// PTR and NS under `in-addr.arpa` and `ip6.arpa`: the owner names of reverse zones are
+/// ordinary names to the inspector, and the PTR target is read from compressed RDATA.
+#[tokio::test]
+async fn ptr_and_ns_are_read_in_reverse_zones() {
+    const V4_ZONE: &str = "2.0.192.in-addr.arpa";
+    const V4_HOST: &str = "10.2.0.192.in-addr.arpa";
+    const V6_ZONE: &str = "8.b.d.0.1.0.0.2.ip6.arpa";
+    // 2001:db8::10
+    const V6_HOST: &str =
+        "0.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa";
+    let mock = DnsMock::start(Role::Authoritative).await;
+    for zone in [V4_ZONE, V6_ZONE] {
+        mock.serve_zone(zone);
+        mock.add(zone, TYPE_NS, 300, Data::name("ns1.example.test"));
+        mock.add(zone, TYPE_NS, 300, Data::name("ns2.example.test"));
+    }
+    mock.add(V4_HOST, TYPE_PTR, 300, Data::name("www.example.test"));
+    mock.add(V6_HOST, TYPE_PTR, 300, Data::name("WWW.Example.Test"));
+    // Two PTR records at one name are one rrset.
+    mock.add(V6_HOST, TYPE_PTR, 300, Data::name("alias.example.test"));
+    let inspector = static_inspector(&[mock.addr()]);
+
+    let text = |rtype: RecordType, text: &str| parse(rtype, text).as_str().to_owned();
+    let ns = vec![
+        text(RecordType::NS, "ns1.example.test."),
+        text(RecordType::NS, "ns2.example.test."),
+    ];
+    let seen = observed(
+        &inspector,
+        V4_ZONE,
+        &[(V4_HOST, RecordType::PTR), (V4_ZONE, RecordType::NS)],
+    )
+    .await;
+    assert_eq!(seen, vec![vec!["www.example.test.".to_owned()], ns.clone()]);
+    let seen = observed(
+        &inspector,
+        V6_ZONE,
+        &[(V6_HOST, RecordType::PTR), (V6_ZONE, RecordType::NS)],
+    )
+    .await;
+    assert_eq!(
+        seen,
+        vec![
+            vec![
+                "alias.example.test.".to_owned(),
+                "www.example.test.".to_owned()
+            ],
+            ns
+        ]
+    );
+    // The values compare with the crate's record model, as for every other type.
+    let answer = inspector
+        .query_server(mock.addr(), &question(V4_HOST, RecordType::PTR))
+        .await;
+    assert_eq!(
+        records(&answer),
+        &[parse(RecordType::PTR, "www.example.test.")]
+    );
+    // An address without a PTR record is absence, not a failure.
+    let missing = question("11.2.0.192.in-addr.arpa", RecordType::PTR);
+    assert_eq!(
+        inspector.query_server(mock.addr(), &missing).await,
+        Answer::NxDomain
+    );
+    // Through a resolver the same names work.
+    let resolver = DnsMock::start(Role::Recursive).await;
+    resolver.add(V4_HOST, TYPE_PTR, 300, Data::name("www.example.test"));
+    let recursive = resolver_inspector(&[resolver.addr()])
+        .query_recursive(&question(V4_HOST, RecordType::PTR))
+        .await;
+    assert_eq!(
+        records(&recursive[0].1),
+        &[parse(RecordType::PTR, "www.example.test.")]
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The source of a list, and calls pinned to it
+
+#[tokio::test]
+async fn a_discovery_names_its_source_and_later_calls_ask_its_servers() {
+    // A static list: the source is the configuration, and nothing is asked to find it.
+    let mock = authoritative().await;
+    mock.add(CHALLENGE, TYPE_TXT, 60, Data::txt(&[b"v"]));
+    mock.add(
+        ZONE,
+        TYPE_MX,
+        60,
+        Data::Mx(10, "mx.example.test".to_owned()),
+    );
+    let inspector = static_inspector(&[mock.addr()]);
+    let found = inspector.discover(&name(ZONE)).await.unwrap();
+    assert_eq!(found.source(), NsSource::Static);
+    assert_eq!(found.source().as_str(), "static");
+    assert_eq!(found.zone(), &name(ZONE));
+    assert_eq!(found.servers(), [NameServer::new(None, mock.addr())]);
+    assert!(mock.log().is_empty());
+
+    // Two rounds and a wait, all at the servers of that one value.
+    let rows = inspector
+        .observe_at(&found, &[question(CHALLENGE, RecordType::TXT)])
+        .await
+        .unwrap();
+    assert_eq!(records(&rows[0].1[0]), &[txt("v")]);
+    let rows = inspector
+        .observe_at(&found, &[question(ZONE, RecordType::MX)])
+        .await
+        .unwrap();
+    assert_eq!(rows[0].0, NameServer::new(None, mock.addr()));
+    assert_eq!(records(&rows[0].1[0]).len(), 1);
+    let expectation = Expectation::new(
+        question(CHALLENGE, RecordType::TXT),
+        Condition::Present(vec![txt("v")]),
+    );
+    let report = inspector
+        .wait_at(&found, std::slice::from_ref(&expectation), &quick())
+        .await
+        .unwrap();
+    assert_eq!(report.source, NsSource::Static);
+    assert_eq!(mock.log().len(), 3);
+    // A wait that discovers for itself names the source too.
+    let report = inspector
+        .wait(&name(ZONE), &[expectation], &quick())
+        .await
+        .unwrap();
+    assert_eq!(report.source, NsSource::Static);
+    // A name outside the zone of the list is refused.
+    let err = inspector
+        .observe_at(&found, &[question("example.net", RecordType::TXT)])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, InspectorError::InvalidInput { .. }),
+        "{err:?}"
+    );
+
+    // Through resolvers: the source says so, and the list is the one `name_servers` returns.
+    let resolver = delegation_resolver(&[[192, 0, 2, 1], [198, 51, 100, 2]]).await;
+    let inspector = resolver_inspector(&[resolver.addr()]);
+    let found = inspector.discover(&name(ZONE)).await.unwrap();
+    assert_eq!(found.source(), NsSource::Recursive);
+    assert_eq!(found.source().as_str(), "recursive");
+    assert_eq!(
+        found.servers(),
+        inspector.name_servers(&name(ZONE)).await.unwrap()
+    );
+    assert_eq!(found.servers().len(), 2);
+}
+
+// ---------------------------------------------------------------------------------------------
+// One deadline for a whole check
+
+#[tokio::test]
+async fn calls_through_within_end_at_one_deadline() {
+    // A server that never answers and a query timeout far longer than the budget.
+    let silent = silent_socket().await;
+    let silent_addr = silent.local_addr().unwrap();
+    let live = authoritative().await;
+    live.add(CHALLENGE, TYPE_TXT, 60, Data::txt(&[b"v"]));
+    let mut config = static_config(&[live.addr(), silent_addr], Duration::from_secs(20));
+    config.resolvers = vec![silent_addr];
+    let inspector = Inspector::new(config).unwrap();
+    let questions = [question(CHALLENGE, RecordType::TXT)];
+
+    let budget = Duration::from_millis(400);
+    let started = Instant::now();
+    let check = inspector.within(budget);
+    assert!(check.remaining() <= budget);
+    // The CNAME lookup, the discovery and the round share the 400 ms.
+    let lookup = follow_cname(&check, &name(CHALLENGE), 8).await;
+    assert!(
+        matches!(lookup, Err(CnameError::Lookup { .. })),
+        "{lookup:?}"
+    );
+    let found = check.discover(&name(ZONE)).await.unwrap();
+    let rows = check.observe_at(&found, &questions).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed >= budget, "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    assert_eq!(check.remaining(), Duration::ZERO);
+    // Past the deadline nothing was sent to either server; both rows say so.
+    assert_eq!(rows[0].1[0], Answer::Timeout);
+    assert_eq!(rows[1].1[0], Answer::Timeout);
+    assert!(live.log().is_empty());
+    // Every further call through the same value returns at once.
+    let again = Instant::now();
+    assert_eq!(
+        check.query_server(live.addr(), &questions[0]).await,
+        Answer::Timeout
+    );
+    assert_eq!(
+        check.query_recursive(&questions[0]).await,
+        vec![(silent_addr, Answer::Timeout)]
+    );
+    let rows = check.observe(&name(ZONE), &questions).await.unwrap();
+    assert_eq!(rows[0].1[0], Answer::Timeout);
+    assert!(again.elapsed() < Duration::from_secs(5));
+    assert!(live.log().is_empty());
+
+    // A budget that is not used up changes nothing: the live server answers, the silent one
+    // is cut at the deadline instead of the 20 s query timeout.
+    let started = Instant::now();
+    let check = inspector.within(Duration::from_secs(2));
+    let rows = check.observe(&name(ZONE), &questions).await.unwrap();
+    assert_eq!(records(&rows[0].1[0]), &[txt("v")]);
+    assert_eq!(rows[1].1[0], Answer::Timeout);
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    drop(silent);
+}
+
+#[tokio::test]
+async fn a_discovery_cut_by_the_deadline_is_a_timed_out_discovery() {
+    let silent = silent_socket().await;
+    let mut config = resolver_config(&[silent.local_addr().unwrap()]);
+    config.query_timeout = Duration::from_secs(20);
+    config.discovery_timeout = Duration::from_secs(60);
+    let inspector = Inspector::new(config).unwrap();
+    let started = Instant::now();
+    let err = inspector
+        .within(Duration::from_millis(300))
+        .discover(&name(ZONE))
+        .await
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(15));
+    match &err {
+        InspectorError::NoNameServers { cause, detail, .. } => {
+            assert_eq!(*cause, DiscoveryFailure::TimedOut, "{detail}");
+            assert!(detail.contains("deadline"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(err.is_retryable());
+}
+
+// ---------------------------------------------------------------------------------------------
+// A test stand: one stub server for everything
+
+/// The seam an application's test stand uses: one stub that never sets AA is the only resolver
+/// and the only server of the static list. Discovery, the rounds, the wait, the CNAME chain
+/// and the question to the resolvers all go to it, and it sees every one of them.
+#[tokio::test]
+async fn one_stub_serves_discovery_rounds_and_cname_following() {
+    let stub = DnsMock::start(Role::Recursive).await;
+    stub.add(
+        ZONE,
+        TYPE_MX,
+        60,
+        Data::Mx(10, "mx.example.test".to_owned()),
+    );
+    stub.add(ZONE, TYPE_NS, 60, Data::name("ns1.example.test"));
+    stub.add(
+        CHALLENGE,
+        TYPE_CNAME,
+        60,
+        Data::name("x.validation.example.test"),
+    );
+    stub.add(
+        "x.validation.example.test",
+        TYPE_TXT,
+        60,
+        Data::txt(&[b"digest"]),
+    );
+    let mut config = static_config(&[stub.addr()], Duration::from_secs(2));
+    config.resolvers = vec![stub.addr()];
+    config.accept_static_without_aa = true;
+    let inspector = Inspector::new(config).unwrap();
+
+    let found = inspector.discover(&name(ZONE)).await.unwrap();
+    assert_eq!(found.source(), NsSource::Static);
+    assert_eq!(found.servers(), [NameServer::new(None, stub.addr())]);
+    assert!(stub.log().is_empty(), "a static list asks nobody");
+
+    // The CNAME chain, through the resolvers: the stub.
+    let chain = follow_cname(&inspector, &name(CHALLENGE), 8).await.unwrap();
+    assert_eq!(chain.links, vec![name("x.validation.example.test")]);
+    // A round and a wait, through the static list: the stub, read without AA.
+    let rows = inspector
+        .observe_at(
+            &found,
+            &[
+                question(ZONE, RecordType::MX),
+                question(ZONE, RecordType::NS),
+                question("x.validation.example.test", RecordType::TXT),
+                question("missing.example.test", RecordType::TXT),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        records(&rows[0].1[0]),
+        &[parse(RecordType::MX, "10 mx.example.test.")]
+    );
+    assert_eq!(
+        records(&rows[0].1[1]),
+        &[parse(RecordType::NS, "ns1.example.test.")]
+    );
+    assert_eq!(records(&rows[0].1[2]), &[txt("digest")]);
+    assert_eq!(rows[0].1[3], Answer::NxDomain);
+    let report = inspector
+        .wait(
+            &name(ZONE),
+            &[Expectation::new(
+                question("x.validation.example.test", RecordType::TXT),
+                Condition::Present(vec![txt("digest")]),
+            )],
+            &quick(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.source, NsSource::Static);
+    assert_eq!(report.servers[0].server.query_addr(), Some(stub.addr()));
+    // The resolvers themselves: the stub.
+    let recursive = inspector
+        .query_recursive(&question(ZONE, RecordType::MX))
+        .await;
+    assert_eq!(recursive.len(), 1);
+    assert_eq!(recursive[0].0, stub.addr());
+
+    // Two CNAME lookups, four questions of the round, one of the wait, one to the resolver:
+    // the stub received each of them, once.
+    let log = stub.log();
+    assert_eq!(log.len(), 8, "{log:?}");
+    assert_eq!(stub.count(CHALLENGE, TYPE_CNAME), 1);
+    assert_eq!(stub.count("x.validation.example.test", TYPE_CNAME), 1);
+    assert_eq!(stub.count("x.validation.example.test", TYPE_TXT), 2);
+    assert_eq!(stub.count(ZONE, TYPE_MX), 2);
+    assert_eq!(stub.count(ZONE, TYPE_NS), 1);
+    assert_eq!(stub.count("missing.example.test", TYPE_TXT), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Discovery from the root
+
+fn root_config(roots: &[SocketAddr]) -> InspectorConfig {
+    let mut config = InspectorConfig::default();
+    config.resolvers = Vec::new();
+    config.discovery = NsDiscovery::Iterative(roots.to_vec());
+    config.query_timeout = Duration::from_secs(2);
+    config
+}
+
+/// The root hints are a setting: with a stub in their place the descent starts at the stub, and
+/// every question of the discovery goes to it. The stub answers for the zone and for the zone of
+/// its name servers with authority, so the descent ends at its first server; a truncated answer
+/// on the way is asked again over TCP like any other question.
+#[tokio::test]
+async fn discovery_from_a_stub_root_asks_the_stub_and_nobody_else() {
+    let stub = DnsMock::start(Role::Authoritative).await;
+    stub.serve_zone(ZONE);
+    stub.serve_zone("example.net");
+    stub.add(ZONE, TYPE_NS, 300, Data::name("ns1.example.net"));
+    stub.add(ZONE, TYPE_NS, 300, Data::name("ns2.example.net"));
+    stub.add("ns1.example.net", TYPE_A, 300, Data::a([192, 0, 2, 1]));
+    stub.add("ns2.example.net", TYPE_A, 300, Data::a([198, 51, 100, 2]));
+    stub.push(Fault::new(Action::Truncate).times(1));
+    let capture = capture();
+    let offset = capture.0.lock().unwrap().len();
+
+    let inspector = Inspector::new(root_config(&[stub.addr()])).unwrap();
+    let found = inspector.discover(&name(ZONE)).await.unwrap();
+    assert_eq!(found.source(), NsSource::Iterative);
+    assert_eq!(found.source().as_str(), "iterative");
+    assert!(!found.from_delegation());
+    assert_eq!(
+        rows(found.servers()),
+        vec![
+            row("ns1.example.net.", Some("192.0.2.1:53"), None),
+            row("ns2.example.net.", Some("198.51.100.2:53"), None),
+        ]
+    );
+
+    // The NS set and one address per name server, with recursion not desired; the first of
+    // them twice, over UDP and then over TCP.
+    let log = stub.log();
+    assert_eq!(log.len(), 4, "{log:?}");
+    assert!(log.iter().all(|query| !query.recursion_desired), "{log:?}");
+    assert_eq!(stub.count(ZONE, TYPE_NS), 2);
+    assert_eq!(log[0].proto, Proto::Udp);
+    assert_eq!(log[1].proto, Proto::Tcp);
+    assert_eq!(stub.count("ns1.example.net", TYPE_A), 1);
+    assert_eq!(stub.count("ns2.example.net", TYPE_A), 1);
+    // One event per question that was needed, each for the stub. (That no other address is
+    // asked is held by the unit tests of the descent, which see every exchange.)
+    let events = query_events(capture, offset, stub.addr());
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert!(
+        events.iter().all(|line| line.contains("recursion=false")),
+        "{events:?}"
+    );
+
+    // The finished list is cached: nothing more is asked.
+    assert_eq!(inspector.name_servers(&name(ZONE)).await.unwrap().len(), 2);
+    assert_eq!(stub.log().len(), 4);
+}
+
+/// A referral read from the wire: the stub is the root and delegates the zone to a server
+/// whose glue is a loopback address. The address policy keeps the inspector from asking it,
+/// the server is reported as a row that is not asked, and the stub saw one question.
+#[tokio::test]
+async fn a_referral_from_the_root_does_not_send_a_question_to_a_refused_address() {
+    let stub = DnsMock::start(Role::Authoritative).await;
+    stub.serve_zone("test");
+    stub.add(ZONE, TYPE_NS, 300, Data::name("ns1.example.test"));
+    stub.add("ns1.example.test", TYPE_A, 300, Data::a([127, 0, 0, 1]));
+    let capture = capture();
+    let offset = capture.0.lock().unwrap().len();
+
+    let inspector = Inspector::new(root_config(&[stub.addr()])).unwrap();
+    let servers = inspector.name_servers(&name(ZONE)).await.unwrap();
+    assert_eq!(
+        rows(&servers),
+        vec![row(
+            "ns1.example.test.",
+            Some("127.0.0.1:53"),
+            Some(NotAsked::AddressRefused(AddressRefusal::Loopback))
+        )]
+    );
+    assert_eq!(servers[0].query_addr(), None);
+    let log = stub.log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0].name, "example.test.");
+    assert_eq!(log[0].rtype, TYPE_NS);
+    // The question that was answered with the referral says so in its event.
+    let events = query_events(capture, offset, stub.addr());
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].contains("answer=\"referral\""), "{events:?}");
+    assert!(!events[0].contains("example.test"), "{events:?}");
+    // The list is the parent's delegation, not the zone's own NS set, and says so, also in
+    // the report of a wait over it.
+    let found = inspector.discover(&name(ZONE)).await.unwrap();
+    assert!(found.from_delegation());
+    let err = inspector
+        .wait_at(
+            &found,
+            &[Expectation::new(
+                question(CHALLENGE, RecordType::TXT),
+                Condition::Exact(Vec::new()),
+            )],
+            &quick(),
+        )
+        .await
+        .unwrap_err();
+    let InspectorError::Timeout { report, .. } = &err else {
+        panic!("{err:?}");
+    };
+    assert!(report.from_delegation);
+}
+
+#[tokio::test]
+async fn a_root_that_does_not_answer_is_root_unreachable_and_the_application_falls_back() {
+    let silent = silent_socket().await;
+    let resolver = DnsMock::start(Role::Recursive).await;
+    resolver.add(
+        ZONE,
+        TYPE_MX,
+        60,
+        Data::Mx(10, "mx.example.test".to_owned()),
+    );
+    let mut config = root_config(&[silent.local_addr().unwrap()]);
+    config.query_timeout = Duration::from_millis(300);
+    config.resolvers = vec![resolver.addr()];
+    let inspector = Inspector::new(config).unwrap();
+
+    let err = inspector.discover(&name(ZONE)).await.unwrap_err();
+    match &err {
+        InspectorError::NoNameServers { cause, .. } => {
+            assert_eq!(*cause, DiscoveryFailure::RootUnreachable, "{err:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(err.is_retryable());
+    // Nothing was sent to the resolver by the discovery: the fallback is the application's.
+    assert!(resolver.log().is_empty());
+    let answers = inspector
+        .query_recursive(&question(ZONE, RecordType::MX))
+        .await;
+    assert_eq!(answers[0].0, resolver.addr());
+    assert_eq!(
+        records(&answers[0].1),
+        &[parse(RecordType::MX, "10 mx.example.test.")]
+    );
+}
+
+#[test]
+fn the_root_hints_are_checked_at_construction() {
+    let detail = |config: InspectorConfig| match Inspector::new(config) {
+        Err(InspectorError::Config { detail, .. }) => detail,
+        other => panic!("expected a configuration error, got {other:?}"),
+    };
+    let v4: SocketAddr = "192.0.2.1:53".parse().unwrap();
+    let v6: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
+    assert!(detail(root_config(&[])).contains("at least one root hint"));
+    assert!(detail(root_config(&vec![v4; 33])).contains("more than 32"));
+    assert!(detail(root_config(&["192.0.2.1:0".parse().unwrap()])).contains("port 0"));
+    assert!(detail(root_config(&["0.0.0.0:53".parse().unwrap()])).contains("unspecified"));
+    assert!(detail(root_config(&[v6])).contains("address families"));
+    let mut both = root_config(&[v6]);
+    both.ip_families = IpFamilies::Both;
+    assert!(Inspector::new(both).is_ok());
+    let mut only_v6 = root_config(&[v4]);
+    only_v6.ip_families = IpFamilies::V6;
+    assert!(detail(only_v6).contains("address families"));
+    // Loopback and private hints are the application's choice, and no resolver is needed.
+    assert!(Inspector::new(root_config(&["127.0.0.1:5353".parse().unwrap()])).is_ok());
+    assert!(Inspector::new(root_config(&["10.0.0.1:53".parse().unwrap()])).is_ok());
+
+    // The compiled-in hints: thirteen servers in each family, all on port 53.
+    let NsDiscovery::Iterative(roots) = NsDiscovery::from_root() else {
+        panic!("from_root is discovery from the root");
+    };
+    assert_eq!(roots, ROOT_SERVERS);
+    assert_eq!(roots.iter().filter(|root| root.is_ipv4()).count(), 13);
+    assert_eq!(roots.iter().filter(|root| root.is_ipv6()).count(), 13);
+    assert!(roots.iter().all(|root| root.port() == 53));
+    let mut config = InspectorConfig::default();
+    config.discovery = NsDiscovery::from_root();
+    for families in [IpFamilies::V4, IpFamilies::V6, IpFamilies::Both] {
+        config.ip_families = families;
+        assert!(Inspector::new(config.clone()).is_ok());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The zone of a name
+
+fn soa_of(zone: &str) -> Data {
+    Data::Soa {
+        mname: format!("ns1.{zone}"),
+        rname: format!("hostmaster.{zone}"),
+        serial: 1,
+        refresh: 3600,
+        retry: 600,
+        expire: 86_400,
+        minimum: 60,
+    }
+}
+
+/// `example.test` and its child zone `sub.example.test`, each with a SOA record, a name
+/// server under `example.net` and a few names: what one server that answers for both holds.
+fn parent_and_child(mock: &DnsMock) {
+    for (zone, ns, address) in [
+        (ZONE, "ns1.example.net", [192, 0, 2, 1]),
+        ("sub.example.test", "ns2.example.net", [192, 0, 2, 2]),
+    ] {
+        mock.add(zone, TYPE_SOA, 300, soa_of(zone));
+        mock.add(zone, TYPE_NS, 300, Data::name(ns));
+        mock.add(ns, TYPE_A, 300, Data::a(address));
+    }
+    mock.add("www.example.test", TYPE_A, 60, Data::a([192, 0, 2, 80]));
+    // `b.example.test` has no records of its own: an empty non-terminal.
+    mock.add("a.b.example.test", TYPE_A, 60, Data::a([192, 0, 2, 81]));
+    mock.add(
+        "alias.example.test",
+        TYPE_CNAME,
+        60,
+        Data::name("target.other.test"),
+    );
+    mock.add("other.test", TYPE_SOA, 300, soa_of("other.test"));
+    mock.add("www.sub.example.test", TYPE_A, 60, Data::a([192, 0, 2, 82]));
+}
+
+/// The names of [`parent_and_child`] and the zone each belongs to.
+const ZONES_OF_NAMES: &[(&str, &str)] = &[
+    // An apex.
+    ("example.test", "example.test"),
+    // A name below it.
+    ("www.example.test", "example.test"),
+    // A name that does not exist, also several labels down.
+    ("nope.example.test", "example.test"),
+    ("x.y.nope.example.test", "example.test"),
+    // An empty non-terminal.
+    ("b.example.test", "example.test"),
+    // A CNAME into another zone: the zone is the one that holds the CNAME.
+    ("alias.example.test", "example.test"),
+    // The apex of a delegated child, and names under it: the child, not the parent.
+    ("sub.example.test", "sub.example.test"),
+    ("www.sub.example.test", "sub.example.test"),
+    ("nope.sub.example.test", "sub.example.test"),
+];
+
+#[tokio::test]
+async fn the_zone_of_a_name_with_a_static_list_is_what_its_servers_say() {
+    let mock = DnsMock::start(Role::Authoritative).await;
+    mock.serve_zone(ZONE);
+    mock.serve_zone("sub.example.test");
+    parent_and_child(&mock);
+    let inspector = static_inspector(&[mock.addr()]);
+    for (asked, zone) in ZONES_OF_NAMES {
+        let found = inspector.discover_zone_of(&name(asked)).await.unwrap();
+        assert_eq!(found.zone(), &name(zone), "{asked}");
+        assert_eq!(found.source(), NsSource::Static);
+        assert_eq!(found.servers(), [NameServer::new(None, mock.addr())]);
+    }
+    // The result pins a round like any discovery, for any name of the zone it names.
+    let found = inspector
+        .discover_zone_of(&name("nope.example.test"))
+        .await
+        .unwrap();
+    let rows = inspector
+        .observe_at(&found, &[question("www.example.test", RecordType::A)])
+        .await
+        .unwrap();
+    assert_eq!(
+        records(&rows[0].1[0]),
+        &[parse(RecordType::A, "192.0.2.80")]
+    );
+    // A name outside every zone of the list: its servers name no zone for it.
+    let err = inspector
+        .discover_zone_of(&name("www.elsewhere.test"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, InspectorError::NoNameServers { cause: DiscoveryFailure::Other, detail, .. }
+            if detail.contains("refused")),
+        "{err:?}"
+    );
+    // Every question was `name SOA` or the round's, with recursion not desired.
+    let log = mock.log();
+    assert!(log.iter().all(|query| !query.recursion_desired), "{log:?}");
+    // One question per name; the CNAME costs a second one, for the name above it.
+    assert_eq!(mock.count("nope.example.test", TYPE_SOA), 2);
+    assert_eq!(mock.count("alias.example.test", TYPE_SOA), 1);
+    assert_eq!(mock.count(ZONE, TYPE_SOA), 2);
+}
+
+#[tokio::test]
+async fn the_zone_of_a_name_through_resolvers_and_its_name_servers() {
+    let resolver = DnsMock::start(Role::Recursive).await;
+    parent_and_child(&resolver);
+    let inspector = resolver_inspector(&[resolver.addr()]);
+    for (asked, zone) in ZONES_OF_NAMES {
+        let found = inspector.discover_zone_of(&name(asked)).await.unwrap();
+        assert_eq!(found.zone(), &name(zone), "{asked}");
+        assert_eq!(found.source(), NsSource::Recursive);
+        let expected = if *zone == ZONE {
+            row("ns1.example.net.", Some("192.0.2.1:53"), None)
+        } else {
+            row("ns2.example.net.", Some("192.0.2.2:53"), None)
+        };
+        assert_eq!(rows(found.servers()), vec![expected], "{asked}");
+    }
+    let log = resolver.log();
+    assert!(log.iter().all(|query| query.recursion_desired), "{log:?}");
+    // One SOA question per name, whatever its depth; the name that is a CNAME one more.
+    assert_eq!(resolver.count("x.y.nope.example.test", TYPE_SOA), 1);
+    assert_eq!(resolver.count("y.nope.example.test", TYPE_SOA), 0);
+    assert_eq!(resolver.count("alias.example.test", TYPE_SOA), 1);
+    // Each zone's servers were discovered once and then came from the cache.
+    assert_eq!(resolver.count(ZONE, TYPE_NS), 1);
+    assert_eq!(resolver.count("sub.example.test", TYPE_NS), 1);
+    // The zone found for a name is cached too.
+    let before = resolver.log().len();
+    inspector
+        .discover_zone_of(&name("www.sub.example.test"))
+        .await
+        .unwrap();
+    assert_eq!(resolver.log().len(), before);
+}
+
+/// The root hints pointed at a stub: the search for the zone of a name starts at the stub and
+/// every question of it goes there. (That no other address is asked is held by the unit tests
+/// of the descent, which see every exchange; here the servers found are documentation
+/// addresses nothing is sent to.)
+#[tokio::test]
+async fn the_zone_of_a_name_from_a_stub_root_asks_the_stub() {
+    let stub = DnsMock::start(Role::Authoritative).await;
+    stub.serve_zone(ZONE);
+    stub.serve_zone("sub.example.test");
+    stub.serve_zone("example.net");
+    parent_and_child(&stub);
+    let inspector = Inspector::new(root_config(&[stub.addr()])).unwrap();
+    for (asked, zone) in ZONES_OF_NAMES {
+        let found = inspector.discover_zone_of(&name(asked)).await.unwrap();
+        assert_eq!(found.zone(), &name(zone), "{asked}");
+        assert_eq!(found.source(), NsSource::Iterative);
+        let expected = if *zone == ZONE {
+            row("ns1.example.net.", Some("192.0.2.1:53"), None)
+        } else {
+            row("ns2.example.net.", Some("192.0.2.2:53"), None)
+        };
+        assert_eq!(rows(found.servers()), vec![expected], "{asked}");
+    }
+    let log = stub.log();
+    assert!(log.iter().all(|query| !query.recursion_desired), "{log:?}");
+    // Nine names: a SOA question each and one more above the CNAME, then per zone its NS set
+    // and one address, once; everything else came from the cache.
+    assert_eq!(
+        log.iter().filter(|query| query.rtype == TYPE_SOA).count(),
+        10,
+        "{log:?}"
+    );
+    assert_eq!(log.len(), 14, "{log:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A question followed through CNAME links at the name servers
+
+/// One server that answers for the zones `z0.test`, `z1.test`, … with authority; a CNAME out
+/// of a zone is answered as that CNAME only.
+async fn zones(count: usize) -> DnsMock {
+    let mock = DnsMock::start(Role::Authoritative).await;
+    for k in 0..count {
+        let zone = format!("z{k}.test");
+        mock.serve_zone(&zone);
+        mock.add(&zone, TYPE_SOA, 300, soa_of(&zone));
+    }
+    mock
+}
+
+/// `c0.z0.test` CNAME `c1.z1.test` and so on, `links` links, with a TXT record at the end.
+fn chain_across_zones(mock: &DnsMock, links: usize) {
+    for k in 0..links {
+        mock.add(
+            &format!("c{k}.z{k}.test"),
+            TYPE_CNAME,
+            60,
+            Data::name(&format!("c{}.z{}.test", k + 1, k + 1)),
+        );
+    }
+    mock.add(
+        &format!("c{links}.z{links}.test"),
+        TYPE_TXT,
+        60,
+        Data::txt(&[b"end"]),
+    );
+}
+
+#[tokio::test]
+async fn a_cname_chain_is_followed_across_two_and_three_zones() {
+    for links in [1usize, 2] {
+        let mock = zones(links + 1).await;
+        chain_across_zones(&mock, links);
+        let inspector = static_inspector(&[mock.addr()]);
+        let found = inspector
+            .resolve(&question("c0.z0.test", RecordType::TXT))
+            .await
+            .unwrap();
+        assert!(matches!(found.end, ChainEnd::Answered), "{found:?}");
+        assert_eq!(found.links.len(), links + 1);
+        for (k, link) in found.links.iter().enumerate() {
+            assert_eq!(link.name, name(&format!("c{k}.z{k}.test")));
+            assert_eq!(link.zone(), &name(&format!("z{k}.test")));
+            assert_eq!(link.source(), NsSource::Static);
+            assert_eq!(link.answers.len(), 1);
+            assert_eq!(link.answers[0].0.query_addr(), Some(mock.addr()));
+            assert!(link.servers_agree());
+            if k < links {
+                assert_eq!(
+                    link.answers[0].1,
+                    Answer::Cname(
+                        TargetName::parse(&format!("c{}.z{}.test.", k + 1, k + 1)).unwrap()
+                    )
+                );
+                assert_eq!(
+                    link.target,
+                    Some(name(&format!("c{}.z{}.test", k + 1, k + 1)))
+                );
+            } else {
+                assert_eq!(link.target, None);
+            }
+        }
+        assert_eq!(found.name(), &name(&format!("c{links}.z{links}.test")));
+        assert_eq!(records(&found.answers().unwrap()[0].1), &[txt("end")]);
+        assert!(found.servers_agree());
+        // Per name the SOA question that finds its zone and the question itself, and for a
+        // name that is a CNAME one SOA question more, for the name above it.
+        assert_eq!(mock.log().len(), 3 * links + 2);
+    }
+}
+
+#[tokio::test]
+async fn a_cname_loop_and_a_chain_over_the_limit_end_the_walk_and_keep_the_links() {
+    // A loop over two zones.
+    let mock = zones(2).await;
+    mock.add("a.z0.test", TYPE_CNAME, 60, Data::name("b.z1.test"));
+    mock.add("b.z1.test", TYPE_CNAME, 60, Data::name("a.z0.test"));
+    let inspector = static_inspector(&[mock.addr()]);
+    let found = inspector
+        .resolve(&question("a.z0.test", RecordType::TXT))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&found.end, ChainEnd::Loop { name: at, .. } if *at == name("a.z0.test")),
+        "{found:?}"
+    );
+    assert_eq!(found.links.len(), 2);
+    assert!(found.answers().is_none());
+
+    // Nine links against the default limit of eight: the ninth name was asked and is a CNAME
+    // again, the tenth is not asked.
+    assert_eq!(InspectorConfig::default().max_cname_links, 8);
+    let mock = zones(10).await;
+    chain_across_zones(&mock, 9);
+    let inspector = static_inspector(&[mock.addr()]);
+    let found = inspector
+        .resolve(&question("c0.z0.test", RecordType::TXT))
+        .await
+        .unwrap();
+    assert!(
+        matches!(found.end, ChainEnd::TooLong { max: 8, .. }),
+        "{found:?}"
+    );
+    assert_eq!(found.links.len(), 9);
+    assert_eq!(mock.count("c9.z9.test", TYPE_TXT), 0);
+    // Eight links are followed to the end.
+    let mock = zones(9).await;
+    chain_across_zones(&mock, 8);
+    let inspector = static_inspector(&[mock.addr()]);
+    let found = inspector
+        .resolve(&question("c0.z0.test", RecordType::TXT))
+        .await
+        .unwrap();
+    assert!(matches!(found.end, ChainEnd::Answered), "{found:?}");
+    assert_eq!(records(&found.answers().unwrap()[0].1), &[txt("end")]);
+
+    // The limit is a setting with a ceiling.
+    let mut config = static_config(&[mock.addr()], Duration::from_millis(500));
+    config.max_cname_links = 2;
+    let found = Inspector::new(config.clone())
+        .unwrap()
+        .resolve(&question("c0.z0.test", RecordType::TXT))
+        .await
+        .unwrap();
+    assert!(
+        matches!(found.end, ChainEnd::TooLong { max: 2, .. }),
+        "{found:?}"
+    );
+    assert_eq!(found.links.len(), 3);
+    config.max_cname_links = InspectorConfig::CNAME_LINKS_CEILING + 1;
+    assert!(matches!(
+        Inspector::new(config),
+        Err(InspectorError::Config { .. })
+    ));
+}
+
+/// Two servers of one zone, one with the CNAME and one that still has the record: the walk
+/// follows the CNAME, and the link shows both rows and says that they differ.
+#[tokio::test]
+async fn a_link_whose_servers_disagree_is_followed_and_shown() {
+    let new = zones(2).await;
+    new.add("a.z0.test", TYPE_CNAME, 60, Data::name("b.z1.test"));
+    new.add("b.z1.test", TYPE_TXT, 60, Data::txt(&[b"new"]));
+    let old = zones(2).await;
+    old.add("a.z0.test", TYPE_TXT, 60, Data::txt(&[b"old"]));
+    old.add("b.z1.test", TYPE_TXT, 60, Data::txt(&[b"new"]));
+    let inspector = static_inspector(&[new.addr(), old.addr()]);
+    let found = inspector
+        .resolve(&question("a.z0.test", RecordType::TXT))
+        .await
+        .unwrap();
+    assert!(matches!(found.end, ChainEnd::Answered), "{found:?}");
+    assert_eq!(found.links.len(), 2);
+    let first = &found.links[0];
+    assert!(!first.servers_agree());
+    assert!(!found.servers_agree());
+    assert_eq!(first.target, Some(name("b.z1.test")));
+    assert!(matches!(first.answers[0].1, Answer::Cname(_)));
+    assert_eq!(records(&first.answers[1].1), &[txt("old")]);
+    let last = &found.links[1];
+    assert!(last.servers_agree());
+    assert_eq!(records(&last.answers[0].1), &[txt("new")]);
+    assert_eq!(records(&last.answers[1].1), &[txt("new")]);
+
+    // Two servers with two targets: the walk cannot choose.
+    let other = zones(2).await;
+    other.add("a.z0.test", TYPE_CNAME, 60, Data::name("c.z1.test"));
+    let inspector = static_inspector(&[new.addr(), other.addr()]);
+    let found = inspector
+        .resolve(&question("a.z0.test", RecordType::TXT))
+        .await
+        .unwrap();
+    assert!(matches!(found.end, ChainEnd::Conflict), "{found:?}");
+    assert_eq!(found.links.len(), 1);
+    assert!(!found.links[0].servers_agree());
+}
+
+#[tokio::test]
+async fn one_budget_bounds_a_chain_and_a_wait() {
+    // A chain of three names at a server that takes 400 ms per answer: six questions, of
+    // which a budget of one second leaves room for two.
+    let mock = zones(3).await;
+    chain_across_zones(&mock, 2);
+    mock.set_delay(Some(Duration::from_millis(400)));
+    let inspector = Inspector::new(static_config(&[mock.addr()], Duration::from_secs(20))).unwrap();
+    let started = Instant::now();
+    let check = inspector.within(Duration::from_secs(1));
+    let found = check
+        .resolve(&question("c0.z0.test", RecordType::TXT))
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    assert_eq!(check.remaining(), Duration::ZERO);
+    // The walk did not reach the end: it stopped at a name whose row has no answer, or at a
+    // name whose zone it had no time to find, and what it had is kept.
+    assert!(found.links.len() < 3, "{found:?}");
+    match &found.end {
+        ChainEnd::Answered => {
+            assert_eq!(found.answers().unwrap()[0].1, Answer::Timeout, "{found:?}");
+        }
+        ChainEnd::Failed { error, .. } => assert!(
+            matches!(
+                **error,
+                InspectorError::NoNameServers {
+                    cause: DiscoveryFailure::TimedOut,
+                    ..
+                }
+            ),
+            "{found:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+
+    // A wait whose own timeout is a minute, under a budget of a second and a half.
+    let mock = authoritative().await;
+    mock.add(CHALLENGE, TYPE_TXT, 60, Data::txt(&[b"old"]));
+    let inspector = static_inspector(&[mock.addr()]);
+    let mut options = WaitOptions::new(Duration::from_secs(60));
+    options.interval = Duration::from_secs(1);
+    options.jitter_percent = 0;
+    let expectations = [Expectation::new(
+        question(CHALLENGE, RecordType::TXT),
+        Condition::Present(vec![txt("new")]),
+    )];
+    let started = Instant::now();
+    let check = inspector.within(Duration::from_millis(1500));
+    let err = check
+        .wait(&name(ZONE), &expectations, &options)
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    let InspectorError::Timeout { report, .. } = &err else {
+        panic!("{err:?}");
+    };
+    assert!(report.deadline_reached, "{report:?}");
+    assert!(report.rounds >= 1 && report.rounds <= 2, "{report:?}");
+    assert!(err.is_retryable());
+    // Without the budget the same wait is ended by its own timeout and says so.
+    options.timeout = Duration::ZERO;
+    let err = inspector
+        .wait(&name(ZONE), &expectations, &options)
+        .await
+        .unwrap_err();
+    let InspectorError::Timeout { report, .. } = &err else {
+        panic!("{err:?}");
+    };
+    assert!(!report.deadline_reached);
+    // In time, the wait under a budget succeeds like any other.
+    mock.set(CHALLENGE, TYPE_TXT, 60, vec![Data::txt(&[b"new"])]);
+    let report = inspector
+        .within(Duration::from_secs(10))
+        .wait(&name(ZONE), &expectations, &options)
+        .await
+        .unwrap();
+    assert!(!report.deadline_reached);
+}
+
+/// The test stand of an application, for the calls that find the zone themselves: one stub
+/// that never sets AA is the only resolver and the only server of the static list, and the
+/// zone of a name, the chain and the wait send every question to it.
+#[tokio::test]
+async fn one_stub_serves_the_zone_of_a_name_and_a_chain_across_zones() {
+    let stub = DnsMock::start(Role::Recursive).await;
+    stub.add(ZONE, TYPE_SOA, 60, soa_of(ZONE));
+    stub.add("validation.test", TYPE_SOA, 60, soa_of("validation.test"));
+    stub.add(CHALLENGE, TYPE_CNAME, 60, Data::name("x.validation.test"));
+    stub.add("x.validation.test", TYPE_TXT, 60, Data::txt(&[b"digest"]));
+    let mut config = static_config(&[stub.addr()], Duration::from_secs(2));
+    config.resolvers = vec![stub.addr()];
+    config.accept_static_without_aa = true;
+    let inspector = Inspector::new(config).unwrap();
+
+    let found = inspector.discover_zone_of(&name(CHALLENGE)).await.unwrap();
+    assert_eq!(found.zone(), &name(ZONE));
+    assert_eq!(found.source(), NsSource::Static);
+    assert_eq!(found.servers(), [NameServer::new(None, stub.addr())]);
+    // The name is a CNAME, so its zone was found one label up.
+    assert_eq!(stub.count(CHALLENGE, TYPE_SOA), 1);
+    assert_eq!(stub.count(ZONE, TYPE_SOA), 1);
+    stub.clear_log();
+
+    let chain = inspector
+        .resolve(&question(CHALLENGE, RecordType::TXT))
+        .await
+        .unwrap();
+    assert!(matches!(chain.end, ChainEnd::Answered), "{chain:?}");
+    assert_eq!(chain.links.len(), 2);
+    assert_eq!(chain.links[0].zone(), &name(ZONE));
+    assert_eq!(chain.links[1].zone(), &name("validation.test"));
+    assert_eq!(chain.name(), &name("x.validation.test"));
+    assert_eq!(records(&chain.answers().unwrap()[0].1), &[txt("digest")]);
+    let report = inspector
+        .within(Duration::from_secs(10))
+        .wait_at(
+            &chain.links[1].servers,
+            &[Expectation::new(
+                question("x.validation.test", RecordType::TXT),
+                Condition::Present(vec![txt("digest")]),
+            )],
+            &quick(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.source, NsSource::Static);
+    // The zone of the first name (two questions) and its row, the zone of the target and its
+    // row, the round of the wait: the stub received each of them, and they are all there is.
+    let log = stub.log();
+    assert_eq!(log.len(), 6, "{log:?}");
+    assert!(log.iter().all(|query| !query.recursion_desired), "{log:?}");
+    assert_eq!(stub.count(CHALLENGE, TYPE_TXT), 1);
+    assert_eq!(stub.count("x.validation.test", TYPE_SOA), 1);
+    assert_eq!(stub.count("x.validation.test", TYPE_TXT), 2);
+}
+
+/// With the option on, a discovery from the root that found the root unreachable is
+/// remembered: the next one fails at once and says that it was not established anew.
+#[tokio::test]
+async fn an_unreachable_root_is_remembered_when_the_application_asks_for_it() {
+    let silent = silent_socket().await;
+    let mut config = root_config(&[silent.local_addr().unwrap()]);
+    config.query_timeout = Duration::from_millis(300);
+    config.root_unreachable_ttl = Duration::from_secs(60);
+    let inspector = Inspector::new(config).unwrap();
+    let remembered = |err: &InspectorError| match err {
+        InspectorError::NoNameServers {
+            cause, remembered, ..
+        } => {
+            assert_eq!(*cause, DiscoveryFailure::RootUnreachable, "{err:?}");
+            *remembered
+        }
+        other => panic!("{other:?}"),
+    };
+    let err = inspector.discover(&name(ZONE)).await.unwrap_err();
+    assert_eq!(remembered(&err), None);
+    let started = Instant::now();
+    let err = inspector
+        .discover_zone_of(&name("www.example.net"))
+        .await
+        .unwrap_err();
+    assert!(remembered(&err).is_some());
+    assert!(err.is_retryable());
+    assert!(started.elapsed() < Duration::from_millis(250));
+    assert_eq!(
+        InspectorConfig::default().root_unreachable_ttl,
+        Duration::ZERO
+    );
 }

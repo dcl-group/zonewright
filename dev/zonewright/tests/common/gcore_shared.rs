@@ -6,12 +6,14 @@
 //! provider test files (`tests/gcore.rs`, `tests/edgecenter.rs`) define the `#[tokio::test]`
 //! functions, with the names `tests/conformance.rs` requires, each calling one case here, and
 //! keep the cases of their own.
-// Test code: a failed assumption is a failed test.
+// Test code: a failed assumption is a failed test. The live cases print what they observed: their
+// output is the record of a run.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::print_stderr
 )]
 
 use std::future::Future;
@@ -35,6 +37,7 @@ use zonewright_mock::gcore::{Control, Paging, Record, Seed};
 use zonewright_mock::{Fault, MockServer};
 
 use super::echo::{CANARY_KEY, CANARY_TOKEN, LogCapture, REDACTED, assert_clean, dialects};
+use super::live::{self, Dns};
 use super::{context, dn};
 
 /// What differs between the providers of the API, for the shared cases.
@@ -2097,28 +2100,13 @@ pub async fn concurrent_sets_are_serialized<F: Family>() {
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
-fn live_env(key: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| panic!("set {key} to run the live test"))
-}
-
-/// A random 64-bit number without a dependency: the standard library seeds its hasher keys
-/// randomly per process.
-fn random_u64() -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-    );
-    hasher.finish()
-}
-
+/// The client of a live test and the zone it may write to. Starts the record of the run first
+/// (`live::log`), so that every request of the test is in its output.
 fn live_client<F: Family>() -> (Arc<AnyProvider>, DomainName) {
-    let settings = live_env(&format!("{}_SETTINGS", F::LIVE));
-    let credentials = live_env(&format!("{}_CREDENTIALS", F::LIVE));
-    let zone = dn(&live_env(&format!("{}_ZONE", F::LIVE)));
+    live::log();
+    let settings = live::env(&format!("{}_SETTINGS", F::LIVE));
+    let credentials = live::env(&format!("{}_CREDENTIALS", F::LIVE));
+    let zone = dn(&live::env(&format!("{}_ZONE", F::LIVE)));
     let ctx = Context::new(zonewright::ContextOptions::default()).unwrap();
     let client =
         AnyProvider::from_json(F::ID, &settings, &SecretString::from(credentials), &ctx).unwrap();
@@ -2129,12 +2117,13 @@ fn live_client<F: Family>() -> (Arc<AnyProvider>, DomainName) {
 /// removes exactly the values it added afterwards, also when the body failed.
 pub async fn live_add_and_remove<F: Family>() {
     let (client, zone) = live_client::<F>();
-    let tag = random_u64();
+    let tag = live::random_u64();
     let name = zone.prepend(&format!("_zw-live-{tag:016x}")).unwrap();
     let values = [
         txt(&format!("zw-live-{tag:016x}-a")),
         txt(&format!("zw-live-{tag:016x}-b")),
     ];
+    live::announce("add_and_remove", &[&name]);
     let body = {
         let (client, zone, name, values) =
             (client.clone(), zone.clone(), name.clone(), values.clone());
@@ -2155,6 +2144,9 @@ pub async fn live_add_and_remove<F: Family>() {
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
+            // What the API accepted is what the name servers serve.
+            let served = vec![a.to_data().unwrap(), b.to_data().unwrap()];
+            live::dns(F::ID, &zone, &name, RecordType::TXT, Dns::Exact(served)).await;
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::Removed
@@ -2167,6 +2159,7 @@ pub async fn live_add_and_remove<F: Family>() {
                 client.remove_txt_value(&zone, &name, b).await.unwrap(),
                 RemoveOutcome::RrsetDeleted
             );
+            live::dns(F::ID, &zone, &name, RecordType::TXT, Dns::Exact(vec![])).await;
         })
     };
     let outcome = body.await;
@@ -2174,9 +2167,10 @@ pub async fn live_add_and_remove<F: Family>() {
     let mut cleanup = Vec::new();
     for value in &values {
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
-            cleanup.push(format!("{e}"));
+            cleanup.push(format!("{name} TXT: {e}"));
         }
     }
+    live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -2189,8 +2183,9 @@ pub async fn live_add_and_remove<F: Family>() {
 /// failed.
 pub async fn live_record_round_trip<F: Family>() {
     let (client, zone) = live_client::<F>();
-    let tag = random_u64();
+    let tag = live::random_u64();
     let rec_name = zone.prepend(&format!("zw-live-{tag:016x}")).unwrap();
+    live::announce("record_round_trip", &[&rec_name]);
     let records = {
         let (client, zone, rec_name) = (client.clone(), zone.clone(), rec_name.clone());
         tokio::spawn(async move {
@@ -2239,6 +2234,8 @@ pub async fn live_record_round_trip<F: Family>() {
             );
             let listing = client.list_rrsets(&zone).await.unwrap();
             assert!(listing.rrsets.contains(&second), "{listing:?}");
+            let served = second.records().to_vec();
+            live::dns(F::ID, &zone, &rec_name, RecordType::A, Dns::Exact(served)).await;
             assert_eq!(
                 client
                     .delete_rrset(&zone, &rec_name, RecordType::A, Expect::Matches(&second))
@@ -2246,19 +2243,21 @@ pub async fn live_record_round_trip<F: Family>() {
                     .unwrap(),
                 DeleteOutcome::Deleted
             );
+            live::dns(F::ID, &zone, &rec_name, RecordType::A, Dns::Exact(vec![])).await;
         })
         .await
     };
     // Cleanup: the A rrset under the generated label, the only one the test wrote.
     let cleanup = client
         .delete_rrset(&zone, &rec_name, RecordType::A, Expect::Any)
-        .await;
+        .await
+        .err()
+        .map(|e| format!("{rec_name} A: {e}"));
+    live::report_cleanup("record_round_trip", cleanup.as_slice());
     if let Err(e) = records {
         std::panic::resume_unwind(e.into_panic());
     }
-    if let Err(e) = cleanup {
-        panic!("cleanup failed: {e}");
-    }
+    assert!(cleanup.is_none(), "cleanup failed: {cleanup:?}");
 }
 
 /// The live check of what the client assumes and no source settles. In the zone of
@@ -2286,14 +2285,11 @@ pub async fn live_record_round_trip<F: Family>() {
 /// touches nothing else.
 pub async fn live_assumptions<F: Family>() {
     let (client, zone) = live_client::<F>();
-    let prefix = live_env(&format!("{}_PREFIX", F::LIVE));
-    let tag = format!("{prefix}-{:016x}", random_u64());
-    let owner = |label: &str| {
-        zone.prepend(&tag)
-            .and_then(|base| base.prepend(label))
-            .unwrap()
-    };
+    let prefix = live::env(&format!("{}_PREFIX", F::LIVE));
+    let tag = format!("{prefix}-{:016x}", live::random_u64());
     let base = zone.prepend(&tag).unwrap();
+    // Parsed, not prepended: `_sip._tcp` is two labels.
+    let owner = |labels: &str| dn(&format!("{labels}.{base}"));
     let wildcard = base.prepend("*").unwrap();
     let raced = owner("race");
     let sets: Vec<RrSet> = vec![
@@ -2343,6 +2339,10 @@ pub async fn live_assumptions<F: Family>() {
     let mut created: Vec<(DomainName, RecordType)> =
         sets.iter().map(|s| (s.name().clone(), s.rtype())).collect();
     created.push((raced.clone(), RecordType::A));
+    live::announce(
+        "assumptions",
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+    );
     let body = {
         let (client, zone, sets, raced) =
             (client.clone(), zone.clone(), sets.clone(), raced.clone());
@@ -2382,8 +2382,8 @@ pub async fn live_assumptions<F: Family>() {
             }
             // Two creates of one name and type from clients that do not share a lock.
             let (settings, credentials) = (
-                live_env(&format!("{}_SETTINGS", F::LIVE)),
-                live_env(&format!("{}_CREDENTIALS", F::LIVE)),
+                live::env(&format!("{}_SETTINGS", F::LIVE)),
+                live::env(&format!("{}_CREDENTIALS", F::LIVE)),
             );
             let other_ctx = Context::new(zonewright::ContextOptions::default()).unwrap();
             let other = AnyProvider::from_json(
@@ -2407,10 +2407,16 @@ pub async fn live_assumptions<F: Family>() {
                 [rd(RecordType::A, "192.0.2.22")],
             )
             .unwrap();
+            let mark = live::log().mark();
             let (a, b) = tokio::join!(
                 client.set_rrset(&zone, &first, Expect::Any),
                 other.set_rrset(&zone, &second, Expect::Any),
             );
+            // The record of the run: what each create answered, the refused one included.
+            eprintln!("live: assumptions: two creates of {raced} A gave {a:?} and {b:?}");
+            for sent in live::log().since(mark) {
+                eprintln!("live: assumptions: race sent {sent:?}");
+            }
             for outcome in [a, b] {
                 match outcome {
                     Ok(SetOutcome::Created | SetOutcome::Replaced) => {}
@@ -2440,10 +2446,351 @@ pub async fn live_assumptions<F: Family>() {
             cleanup.push(format!("{name} {rtype}: {e}"));
         }
     }
+    live::report_cleanup("assumptions", &cleanup);
     if let Err(e) = body {
         std::panic::resume_unwind(e.into_panic());
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
+}
+
+/// The first step of a live run, which writes nothing: the connection check with the zone, the
+/// zone listing and the record listing of the zone. It prints the counts and what the record
+/// listing skipped, and fails when the credentials are not accepted, when the zone is not found
+/// or when the zone listing does not hold it.
+pub async fn live_read_only<F: Family>() {
+    let (client, zone) = live_client::<F>();
+    let report = client.check([&zone]).await.unwrap();
+    assert!(report.credentials_verified, "{report:?}");
+    assert!(report.zones[0].found, "{report:?}");
+    let zones = client.list_zones().await.unwrap();
+    eprintln!(
+        "live: read_only: the zone listing holds {} zones",
+        zones.len()
+    );
+    assert!(
+        zones.iter().any(|z| z.name == zone),
+        "the zone listing does not hold the zone of the test"
+    );
+    let listing = client.list_rrsets(&zone).await.unwrap();
+    eprintln!(
+        "live: read_only: the record listing holds {} rrsets, {} skipped",
+        listing.rrsets.len(),
+        listing.skipped.len()
+    );
+    let mut types = std::collections::BTreeMap::new();
+    for set in &listing.rrsets {
+        *types.entry(set.rtype().to_string()).or_insert(0_usize) += 1;
+    }
+    eprintln!("live: read_only: rrsets by type: {types:?}");
+    for skipped in &listing.skipped {
+        eprintln!(
+            "live: read_only: skipped a {} rrset: {:?}",
+            skipped.type_name, skipped.reason
+        );
+    }
+}
+
+/// Probes of what design section 13.4 leaves open for this API and the assumptions test does
+/// not ask (items 31 and 32). Under `<prefix>-<random>` in the zone it:
+///
+/// - asks for a zone the account does not hold (a generated name under `invalid`): `check` must
+///   report it as not found, and the statuses of the requests are printed;
+/// - creates and reads back an AAAA and an NS set, the two record types of `PROVIDERS.md` that
+///   no other live test writes;
+/// - writes an A set with the smallest and with the largest TTL the client accepts (1 and
+///   2147483647 seconds) and prints what the API did with each: the plan of an account may set
+///   a higher minimum, so a refusal is an observation here and not a failure, as long as it is
+///   reported as invalid input or as the provider's refusal.
+///
+/// Everything it created is deleted afterwards by name and type, also when a step failed.
+pub async fn live_probes<F: Family>() {
+    let (client, zone) = live_client::<F>();
+    let prefix = live::env(&format!("{}_PREFIX", F::LIVE));
+    let tag = format!("{prefix}-{:016x}", live::random_u64());
+    let base = zone.prepend(&tag).unwrap();
+    let owner = |label: &str| base.prepend(label).unwrap();
+    let typed: Vec<RrSet> = vec![
+        RrSet::new(
+            owner("v6"),
+            RecordType::AAAA,
+            None,
+            [rd(RecordType::AAAA, "2001:db8::10")],
+        )
+        .unwrap(),
+        RrSet::new(
+            owner("sub"),
+            RecordType::NS,
+            None,
+            [rd(RecordType::NS, &format!("ns.{base}"))],
+        )
+        .unwrap(),
+    ];
+    let ttls = [(owner("ttl-min"), 1_u32), (owner("ttl-max"), 2_147_483_647)];
+    let mut created: Vec<(DomainName, RecordType)> = typed
+        .iter()
+        .map(|s| (s.name().clone(), s.rtype()))
+        .collect();
+    created.extend(ttls.iter().map(|(name, _)| (name.clone(), RecordType::A)));
+    live::announce(
+        "probes",
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+    );
+    let body = {
+        let (client, zone, typed, ttls) =
+            (client.clone(), zone.clone(), typed.clone(), ttls.clone());
+        tokio::spawn(async move {
+            let log = live::log();
+            // A zone the account does not hold.
+            let missing = dn(&format!("zw-live-{:016x}.invalid", live::random_u64()));
+            let mark = log.mark();
+            let report = client.check([&missing]).await.unwrap();
+            eprintln!(
+                "live: probes: check of a zone the account does not hold: found={} detail={:?}",
+                report.zones[0].found, report.zones[0].detail
+            );
+            for sent in log.since(mark) {
+                eprintln!("live: probes: missing zone sent {sent:?}");
+            }
+            assert!(!report.zones[0].found, "{report:?}");
+            let mark = log.mark();
+            let read = client.get_rrset(&missing, &missing, RecordType::A).await;
+            eprintln!("live: probes: read in a zone the account does not hold: {read:?}");
+            for sent in log.since(mark) {
+                eprintln!("live: probes: missing zone read sent {sent:?}");
+            }
+            // The record types no other live test writes.
+            for set in &typed {
+                assert_eq!(
+                    client.set_rrset(&zone, set, Expect::Absent).await.unwrap(),
+                    SetOutcome::Created,
+                    "{} {}",
+                    set.name(),
+                    set.rtype()
+                );
+                let read = client
+                    .get_rrset(&zone, set.name(), set.rtype())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                eprintln!("live: probes: {} reads back as {read:?}", set.rtype());
+                assert_eq!(
+                    read.records(),
+                    set.records(),
+                    "{} {}",
+                    set.name(),
+                    set.rtype()
+                );
+            }
+            // The bounds of the TTL.
+            for (name, secs) in &ttls {
+                let set = RrSet::new(
+                    name.clone(),
+                    RecordType::A,
+                    Some(RrsetTtl::from_secs(*secs).unwrap()),
+                    [rd(RecordType::A, "192.0.2.30")],
+                )
+                .unwrap();
+                let mark = log.mark();
+                let outcome = client.set_rrset(&zone, &set, Expect::Absent).await;
+                eprintln!("live: probes: a create with TTL {secs} gave {outcome:?}");
+                for sent in log.since(mark) {
+                    eprintln!("live: probes: TTL {secs} sent {sent:?}");
+                }
+                match outcome {
+                    Ok(SetOutcome::Created) => {
+                        let read = client.get_rrset(&zone, name, RecordType::A).await.unwrap();
+                        eprintln!(
+                            "live: probes: written with TTL {secs}, read back with TTL {:?}",
+                            read.map(|r| r.ttl())
+                        );
+                    }
+                    Ok(other) => panic!("unexpected outcome {other:?}"),
+                    Err(e) => assert!(
+                        matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Rejected),
+                        "{e:?}"
+                    ),
+                }
+            }
+        })
+        .await
+    };
+    let mut cleanup = Vec::new();
+    for (name, rtype) in &created {
+        if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            cleanup.push(format!("{name} {rtype}: {e}"));
+        }
+    }
+    live::report_cleanup("probes", &cleanup);
+    if let Err(e) = body {
+        std::panic::resume_unwind(e.into_panic());
+    }
+    assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
+}
+
+/// The number of rrsets the paging test creates unless `ZONEWRIGHT_LIVE_PAGING_SETS` says
+/// otherwise.
+const PAGING_SETS: usize = 120;
+
+/// Paging of the record listing (design section 13.4, item 31): the client sends no page size
+/// and follows the server's, which no source states. The test creates [`PAGING_SETS`] A sets
+/// (`ZONEWRIGHT_LIVE_PAGING_SETS` overrides the number) at `p<i>.<prefix>-<random>`, lists the
+/// zone, and asserts that every set it created is in the listing exactly once. It prints the
+/// number of listing requests: more than two means the listing was paged; two (the page and the
+/// empty one that ends it) means the server's page held everything, and the run says nothing
+/// about paging. A create the provider refuses (a plan's limit on records) ends the
+/// creating early with the refusal printed, and the listing is checked for what was created.
+///
+/// Everything it created is deleted afterwards by name and type, also when a step failed.
+pub async fn live_paging<F: Family>() {
+    let (client, zone) = live_client::<F>();
+    let prefix = live::env(&format!("{}_PREFIX", F::LIVE));
+    let count = std::env::var("ZONEWRIGHT_LIVE_PAGING_SETS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(PAGING_SETS);
+    let base = zone
+        .prepend(&format!("{prefix}-{:016x}", live::random_u64()))
+        .unwrap();
+    let names: Vec<DomainName> = (0..count)
+        .map(|i| base.prepend(&format!("p{i}")).unwrap())
+        .collect();
+    eprintln!(
+        "live: paging: writes {count} A sets at p0 to p{} below {base}",
+        count.saturating_sub(1)
+    );
+    let body = {
+        let (client, zone, names) = (client.clone(), zone.clone(), names.clone());
+        tokio::spawn(async move {
+            let log = live::log();
+            let mut created = Vec::new();
+            for name in &names {
+                let set = RrSet::new(
+                    name.clone(),
+                    RecordType::A,
+                    Some(RrsetTtl::from_secs(300).unwrap()),
+                    [rd(RecordType::A, "192.0.2.40")],
+                )
+                .unwrap();
+                match client.set_rrset(&zone, &set, Expect::Absent).await {
+                    Ok(SetOutcome::Created) => created.push(name.clone()),
+                    Ok(other) => panic!("unexpected outcome {other:?} for {name}"),
+                    Err(e) => {
+                        eprintln!(
+                            "live: paging: the create of set {} was refused: {e:?}",
+                            created.len() + 1
+                        );
+                        assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+                        break;
+                    }
+                }
+            }
+            eprintln!("live: paging: created {} sets", created.len());
+            let mark = log.mark();
+            let listing = client.list_rrsets(&zone).await.unwrap();
+            let requests = log.since(mark);
+            eprintln!(
+                "live: paging: the listing holds {} rrsets, {} skipped, read with {} requests",
+                listing.rrsets.len(),
+                listing.skipped.len(),
+                requests.len()
+            );
+            for sent in &requests {
+                eprintln!("live: paging: listing sent {sent:?}");
+            }
+            let mut missing = 0;
+            for name in &created {
+                let found = listing
+                    .rrsets
+                    .iter()
+                    .filter(|set| set.name() == name && set.rtype() == RecordType::A)
+                    .count();
+                if found != 1 {
+                    eprintln!("live: paging: {name} is in the listing {found} times");
+                    missing += 1;
+                }
+            }
+            assert_eq!(
+                missing, 0,
+                "sets missing from the listing or repeated in it"
+            );
+            // A listing that fits in one page takes two requests: the page and the empty one
+            // that ends it. A paged one ends on the empty page or, after more than one page, on
+            // the stated total; which of the two is not visible here.
+            if requests.len() > 2 {
+                eprintln!(
+                    "live: paging: PAGED: {} rrsets came in {} requests",
+                    listing.rrsets.len() + listing.skipped.len(),
+                    requests.len()
+                );
+            } else {
+                eprintln!(
+                    "live: paging: NOT PAGED: the server's page held all {} rrsets; a larger \
+                     ZONEWRIGHT_LIVE_PAGING_SETS is needed to see paging",
+                    listing.rrsets.len() + listing.skipped.len()
+                );
+            }
+        })
+        .await
+    };
+    // Every name is tried: the body may have stopped anywhere.
+    let mut cleanup = Vec::new();
+    for name in &names {
+        if let Err(e) = client
+            .delete_rrset(&zone, name, RecordType::A, Expect::Any)
+            .await
+        {
+            cleanup.push(format!("{name} A: {e}"));
+        }
+    }
+    live::report_cleanup("paging", &cleanup);
+    if let Err(e) = body {
+        std::panic::resume_unwind(e.into_panic());
+    }
+    assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
+}
+
+/// The number of reads the rate probe sends at most.
+const RATE_PROBE_READS: usize = 100;
+
+/// The question of 2026-11-24 for Gcore (design section 13.4, item 31): does the API limit the
+/// rate of requests, and with which answer? It sends at most [`RATE_PROBE_READS`] reads of one
+/// name that does not exist, one after another without a pause, and stops at the first attempt
+/// answered `429` and at the first read that fails. It writes nothing. It prints the number of
+/// reads, the time they took and the statuses met; whether a limit was met is for the reader of
+/// that output, since the answer "none within this many reads in a row" is a result too.
+pub async fn live_rate_probe<F: Family>() {
+    let (client, zone) = live_client::<F>();
+    let name = zone
+        .prepend(&format!("zw-live-{:016x}-absent", live::random_u64()))
+        .unwrap();
+    let log = live::log();
+    let mark = log.mark();
+    let started = std::time::Instant::now();
+    let mut reads = 0;
+    let mut stopped = None;
+    while reads < RATE_PROBE_READS {
+        let before = log.mark();
+        let read = client.get_rrset(&zone, &name, RecordType::TXT).await;
+        reads += 1;
+        if log.since(before).iter().any(|s| s.status == Some(429)) {
+            stopped = Some(format!("read {reads} met a 429; the read gave {read:?}"));
+            break;
+        }
+        if let Err(e) = read {
+            stopped = Some(format!("read {reads} failed: {e:?}"));
+            break;
+        }
+    }
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live: rate_probe: {reads} reads in {elapsed:?} ({:.1} a second), statuses {:?}",
+        reads as f64 / elapsed.as_secs_f64(),
+        log.statuses_since(mark)
+    );
+    match stopped {
+        Some(why) => eprintln!("live: rate_probe: STOPPED: {why}"),
+        None => eprintln!("live: rate_probe: no refusal within {reads} reads in a row"),
+    }
 }
 
 // ---- Link to the DNS mock ----------------------------------------------------------------------

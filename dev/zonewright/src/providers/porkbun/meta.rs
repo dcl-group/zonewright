@@ -21,11 +21,12 @@ use crate::record::RecordType;
 pub(crate) static META: ProviderMeta = ProviderMeta {
     id: ProviderId::Porkbun,
     name: "Porkbun",
-    verified: false,
+    verified: true,
     // Source: lego providers/dns/porkbun/porkbun.go line 50 (`PropagationTimeout`, default 10
     // minutes), at commit `436c8b7`.
     default_propagation_timeout: Some(Duration::from_secs(600)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -57,12 +58,12 @@ const FIELDS: &[ConfigField] = &[
         required: false,
         kind: FieldKind::Ttl {
             min: 600,
-            max: 2_147_483_647,
+            max: 86_400,
             provider_default: false,
         },
         default: Some("600"),
         label: "Record TTL, s",
-        help: "TTL of new records, in seconds; at least 600.",
+        help: "TTL of new records, in seconds; 600 to 86400.",
         advanced: true,
     },
     ConfigField {
@@ -110,13 +111,15 @@ const CAPABILITIES: Capabilities = Capabilities {
     // Individual records with identifiers: a replacement is several requests (creates, then
     // deletes), and no request carries a condition on the rrset as read.
     atomic_rrset_write: false,
-    // The minimum is documented; no maximum is, so RFC 2181's stands (`config.rs`).
+    // The minimum is documented; the maximum was observed on the live API (`config.rs`).
     ttl: TtlSupport::PerRecord {
         min: 600,
-        max: 2_147_483_647,
+        max: 86_400,
     },
     // Every record carries a TTL: one created without `ttl` gets the account's minimum, which
     // a read shows as a number.
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: false,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

@@ -25,9 +25,10 @@ use zonewright_mock::axum;
 use zonewright_mock::axum::http::{Method, StatusCode};
 use zonewright_mock::axum::response::IntoResponse as _;
 use zonewright_mock::echo::{EchoServer, Echoed, Render};
-use zonewright_mock::yandex_360::{NameForm, ORG_ID, Seed, Yandex360Mock};
+use zonewright_mock::yandex_360::{ORG_ID, Seed, Yandex360Mock};
 
 use common::echo::{CANARY_KEY, CANARY_TOKEN, LogCapture, REDACTED, assert_clean, dialects};
+use common::live::Dns;
 use common::{context, dn};
 
 // ---- Fixtures ----------------------------------------------------------------------------------
@@ -416,30 +417,323 @@ async fn yandex_360_name_outside_zone_sends_nothing() {
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 }
 
-/// A value the capabilities do not accept and a TTL outside the range are refused before any
-/// request.
+/// A value the API would change, could not state back or refuses, and a request for a
+/// provider default TTL, which the API does not have, are refused before any request.
 #[tokio::test]
 async fn yandex_360_invalid_input_sends_nothing() {
     let (mock, client) = setup().await;
-    for value in ["two words", "quo\"te", "back\\slash"] {
+    let long = "x".repeat(256);
+    for value in [
+        " lead",
+        "trail ",
+        " lead and trail ",
+        "tab\t",
+        "\"quoted\"",
+        "ends with a quote\"",
+        "",
+        "line\nbreak",
+        long.as_str(),
+    ] {
         let e = add(&client, value).await.unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value}: {e:?}");
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value:?}: {e:?}");
         let e = remove(&client, value).await.unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value}: {e:?}");
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value:?}: {e:?}");
     }
-    for ttl in [10, 59, 86_401] {
-        let e = client
+    let not_utf8 = Txt::new(vec![0xff, 0xfe]).unwrap();
+    let e = client
+        .add_txt_value(&zone(), &name(), &not_utf8, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    let e = client
+        .add_txt_value(
+            &zone(),
+            &name(),
+            &txt("v1"),
+            Some(RrsetTtl::ProviderDefault),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+}
+
+/// The TTLs the live API accepted on 2026-12-06 are accepted, both ends of the range included.
+#[tokio::test]
+async fn yandex_360_observed_ttls_are_accepted() {
+    let (mock, client) = setup().await;
+    for (index, ttl) in [0, 1, 59, 60, 299, 86_400, 604_800, 2_147_483_647]
+        .into_iter()
+        .enumerate()
+    {
+        let owner = format!("ttl-{index}.example.org");
+        client
             .add_txt_value(
                 &zone(),
-                &name(),
+                &dn(&owner),
                 &txt("v1"),
                 Some(RrsetTtl::from_secs(ttl).unwrap()),
             )
             .await
-            .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{ttl}: {e:?}");
+            .unwrap();
+        assert_eq!(mock.control().txt_records(&owner)[0].ttl, ttl);
+        let read = client
+            .get_rrset(&zone(), &dn(&owner), RecordType::TXT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.ttl(), Some(RrsetTtl::from_secs(ttl).unwrap()));
     }
-    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+    let caps = ProviderId::Yandex360.meta().capabilities;
+    assert!(caps.ttl.accepts(0) && caps.ttl.accepts(2_147_483_647));
+    assert!(!caps.provider_default_ttl.exists());
+}
+
+/// TXT values with a space, a semicolon, a quote, a backslash and text outside ASCII go through
+/// the value operations: sent as they are, found again in the listing's escaped form
+/// (`AlreadyPresent`, and a remove that removes exactly them).
+#[tokio::test]
+async fn yandex_360_txt_values_outside_plain_ascii() {
+    let (mock, client) = setup().await;
+    let values = [
+        "two words",
+        "semi; colon",
+        "a  b",
+        "in\"ner",
+        "\"starts with a quote",
+        "back\\slash",
+        "ends with a backslash\\",
+        "юникод-café",
+    ];
+    for (index, value) in values.iter().enumerate() {
+        let expected = if index == 0 {
+            AddOutcome::Created
+        } else {
+            AddOutcome::Appended
+        };
+        assert_eq!(add(&client, value).await.unwrap(), expected, "{value}");
+        // The request carries the value itself.
+        let post = mock.log().matching(Some("POST"), RECORDS).pop().unwrap();
+        assert_eq!(post.body_json().unwrap()["text"], *value, "{value}");
+        let before = writes(&mock);
+        assert_eq!(
+            add(&client, value).await.unwrap(),
+            AddOutcome::AlreadyPresent,
+            "{value}"
+        );
+        assert_eq!(writes(&mock), before, "{value}");
+    }
+    assert_eq!(mock.control().txt_values(NAME), values);
+    // The record level reads the same values, canonical.
+    let read = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected: Vec<RecordData> = values.iter().map(|v| txt(v).to_data().unwrap()).collect();
+    assert_eq!(read.records().len(), expected.len());
+    assert!(
+        expected.iter().all(|d| read.records().contains(d)),
+        "{read:?}"
+    );
+    for (index, value) in values.iter().enumerate() {
+        let expected = if index + 1 == values.len() {
+            RemoveOutcome::RrsetDeleted
+        } else {
+            RemoveOutcome::Removed
+        };
+        assert_eq!(remove(&client, value).await.unwrap(), expected, "{value}");
+    }
+    assert!(mock.control().records().is_empty());
+}
+
+/// A TTL change of a TXT rrset edits its records in place, and each edit states the record's
+/// value again. The listing states that value escaped, a write takes it as it is: the edit
+/// must send the value itself, or a quote, a backslash and text outside ASCII would be stored
+/// with the listing's backslashes. The stored values are unchanged, only the TTL differs.
+#[tokio::test]
+async fn yandex_360_txt_ttl_change_keeps_the_values() {
+    let (mock, client) = setup().await;
+    let owner = "text.example.org";
+    let texts = [
+        "back\\slash",
+        "in\"ner",
+        "plain",
+        "two words; semi",
+        "юникод",
+    ];
+    let members: Vec<RecordData> = texts.iter().map(|t| txt(t).to_data().unwrap()).collect();
+    let set = RrSet::new(dn(owner), RecordType::TXT, None, members).unwrap();
+    client
+        .set_rrset(&zone(), &set, Expect::Absent)
+        .await
+        .unwrap();
+    assert_eq!(stored(&mock, owner, "TXT"), texts);
+    let ids: Vec<u64> = mock.control().records().iter().map(|r| r.id).collect();
+
+    let retuned = set
+        .clone()
+        .with_ttl(Some(RrsetTtl::from_secs(600).unwrap()));
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &retuned, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    // Edited in place: the same records, the same values, the new TTL.
+    assert_eq!(edits(&mock), texts.len());
+    assert_eq!(stored(&mock, owner, "TXT"), texts);
+    let after = mock.control().records();
+    assert_eq!(after.iter().map(|r| r.id).collect::<Vec<_>>(), ids);
+    assert!(after.iter().all(|r| r.ttl == 600), "{after:?}");
+    // Each edit carried the value itself, not the listed form.
+    let mut sent: Vec<String> = mock
+        .log()
+        .matching(Some("POST"), RECORD)
+        .iter()
+        .map(|r| r.body_json().unwrap()["text"].as_str().unwrap().to_owned())
+        .collect();
+    sent.sort();
+    assert_eq!(sent, texts);
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn(owner), RecordType::TXT)
+            .await
+            .unwrap(),
+        Some(retuned.clone())
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &retuned, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+}
+
+/// A TXT record whose listed text the client cannot decode (a value that ends with a quote, as
+/// another writer stored it) cannot be given another TTL: the edit would have to state a value
+/// the client does not know. The write is `InvalidInput` before any request, also for the
+/// records of the set it could have edited.
+#[tokio::test]
+async fn yandex_360_txt_ttl_change_of_an_undecodable_text_is_refused() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let owner = "text.example.org";
+    control.insert_record("example.org", owner, "TXT", "plain", 300);
+    control.insert_record("example.org", owner, "TXT", "\"quoted\"", 300);
+    let original = control.records();
+    let read = client
+        .get_rrset(&zone(), &dn(owner), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    let retuned = read
+        .clone()
+        .with_ttl(Some(RrsetTtl::from_secs(600).unwrap()));
+    let e = client
+        .set_rrset(&zone(), &retuned, Expect::Matches(&read))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert!(e.to_string().contains("delete the rrset"), "{e}");
+    assert_eq!(record_writes(&mock), 0);
+    assert_eq!(control.records(), original);
+    // The set can be deleted, and the decodable part written anew.
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &dn(owner), RecordType::TXT, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+}
+
+/// A value another writer stored that ends with a quote is listed without that quote (as the
+/// live API listed `"quoted"`), so the client cannot read it: it is a value it does not know,
+/// kept as non-canonical data, never taken for ours and never removed.
+#[tokio::test]
+async fn yandex_360_a_listed_text_that_cannot_be_decoded_is_foreign() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    control.insert_record("example.org", NAME, "TXT", "\"quoted\"", 300);
+    let original = control.records();
+    let read = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!read.records()[0].is_canonical(), "{read:?}");
+    assert_eq!(read.records()[0].as_str(), "\\\"quoted\\");
+    // A value whose listed form is the same text is not that record.
+    assert_eq!(
+        remove(&client, "\\\"quoted\\\\").await.unwrap(),
+        RemoveOutcome::NotPresent
+    );
+    assert_eq!(add(&client, "ours").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(
+        remove(&client, "ours").await.unwrap(),
+        RemoveOutcome::Removed
+    );
+    assert_eq!(control.records(), original);
+    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 1);
+}
+
+/// The API refuses a record that exists already with the answer it gives to any invalid record.
+/// A value another writer adds between the read and the create makes the create fail that way;
+/// the client reads again, finds the value and counts the add as done, with one record. A
+/// refusal without the value at the name stays the provider's refusal.
+#[tokio::test]
+async fn yandex_360_a_refused_create_is_decided_by_a_new_read() {
+    let (mock, client) = setup().await;
+    let hook = mock.control().clone();
+    mock.faults().push(Fault::on("POST", RECORDS).run(move || {
+        hook.insert_record("example.org", NAME, "TXT", "AAA", 300);
+    }));
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    assert_eq!(mock.control().txt_values(NAME), ["AAA"]);
+    assert_eq!(mock.log().count(Some("POST"), RECORDS), 1);
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 2);
+
+    // The record level, the same way.
+    let www = "www.example.org";
+    let hook = mock.control().clone();
+    mock.faults().push(Fault::on("POST", RECORDS).run(move || {
+        hook.insert_fields(
+            "example.org",
+            "www",
+            "A",
+            serde_json::json!({"address": "192.0.2.1"}),
+            300,
+        );
+    }));
+    let set = rr(www, RecordType::A, None, &["192.0.2.1"]);
+    client
+        .set_rrset(&zone(), &set, Expect::Absent)
+        .await
+        .unwrap();
+    assert_eq!(stored(&mock, www, "A"), ["192.0.2.1"]);
+
+    // The mock's own refusal of a duplicate, in the shape observed at the live API, when the
+    // value is not at the name the client reads: the refusal is the error.
+    mock.log().clear();
+    mock.faults().push(Fault::on("POST", RECORDS).respond(
+        400,
+        r#"{"code":3,"details":[{"requestId":"rest-0000-test"}],"message":"Некорректный запрос."}"#,
+    ));
+    let e = add(&client, "BBB").await.unwrap_err();
+    match &e {
+        Error::Rejected { status, detail, .. } => {
+            assert_eq!(*status, Some(400));
+            assert_eq!(detail.as_str(), "Некорректный запрос.");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.provider_code().map(|c| c.as_str()), Some("3"));
+    assert_eq!(mock.log().count(Some("POST"), RECORDS), 1);
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 2);
+    assert_eq!(mock.control().txt_values(NAME), ["AAA"]);
 }
 
 /// `Created`, `Appended` for a second value (the apex and the wildcard of one certificate share
@@ -790,7 +1084,7 @@ async fn yandex_360_request_shapes() {
         list.path,
         "/directory/v1/org/7654321/domains/example.org/dns"
     );
-    assert_eq!(list.query.as_deref(), Some("page=1&perPage=50"));
+    assert_eq!(list.query.as_deref(), Some("page=1&perPage=1000"));
     assert_eq!(list.header("authorization"), Some("OAuth test-only-token"));
     let post = log.matching(Some("POST"), RECORDS).pop().unwrap();
     assert_eq!(
@@ -827,87 +1121,88 @@ async fn yandex_360_request_shapes() {
     assert!(delete.body.is_empty());
 }
 
-/// Names read back in the forms the client can place: relative to the zone, or the full name
-/// with a trailing dot. The full name without a trailing dot, which a listing cannot tell from a
-/// relative name that repeats the zone, is `yandex_360_ambiguous_names_are_refused_not_guessed`.
+/// Names are written relative to the zone and read back in that form, the one the live API
+/// lists.
 #[tokio::test]
-async fn yandex_360_names_in_either_form() {
-    for form in [NameForm::Relative, NameForm::Absolute] {
-        let (mock, client) = setup().await;
-        mock.control().set_name_form(form);
-        for (owner, stored) in [
-            (dn("_acme-challenge.www.example.org"), "_acme-challenge.www"),
-            (name(), "_acme-challenge"),
-        ] {
-            let add = |value: &'static str| {
-                let (client, owner) = (&client, owner.clone());
-                async move {
-                    client
-                        .add_txt_value(&zone(), &owner, &txt(value), None)
-                        .await
-                        .unwrap()
-                }
-            };
-            assert_eq!(add("AAA").await, AddOutcome::Created, "{form:?} {owner}");
-            assert_eq!(
-                add("AAA").await,
-                AddOutcome::AlreadyPresent,
-                "{form:?} {owner}"
-            );
-            assert_eq!(add("BBB").await, AddOutcome::Appended, "{form:?} {owner}");
-            assert!(
-                mock.control()
-                    .records()
-                    .iter()
-                    .any(|r| r.name == stored && r.text == "AAA"),
-                "{form:?} {owner}: {:?}",
-                mock.control().records()
-            );
-            assert_eq!(
-                client
-                    .remove_txt_value(&zone(), &owner, &txt("AAA"))
-                    .await
-                    .unwrap(),
-                RemoveOutcome::Removed
-            );
-        }
-        assert_eq!(mock.control().records().len(), 2);
-    }
-}
-
-/// The zone's own name: nothing is written there because the documentation does not say how,
-/// and the add is refused before any request (design section 3.1), whether or not the value is
-/// there already; a value found there (`@` or the full name) can be removed.
-#[tokio::test]
-async fn yandex_360_apex_is_read_but_not_written() {
-    for form in [NameForm::Relative, NameForm::Absolute] {
-        let (mock, client) = setup().await;
-        let control = mock.control();
-        control.set_name_form(form);
-        control.insert_record("example.org", "example.org", "TXT", "foreign", 300);
-        let add_at_apex = |value: &'static str| {
-            let client = &client;
+async fn yandex_360_names_are_relative_to_the_zone() {
+    let (mock, client) = setup().await;
+    for (owner, stored) in [
+        (dn("_acme-challenge.www.example.org"), "_acme-challenge.www"),
+        (name(), "_acme-challenge"),
+        (dn("UPPER.example.org"), "upper"),
+        (dn("*.w.example.org"), "*.w"),
+    ] {
+        let add = |value: &'static str| {
+            let (client, owner) = (&client, owner.clone());
             async move {
                 client
-                    .add_txt_value(&zone(), &zone(), &txt(value), None)
+                    .add_txt_value(&zone(), &owner, &txt(value), None)
                     .await
+                    .unwrap()
             }
         };
-        for value in ["foreign", "new"] {
-            let e = add_at_apex(value).await.unwrap_err();
-            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{form:?} {value}: {e:?}");
-        }
-        assert!(mock.log().is_empty(), "{form:?}");
+        assert_eq!(add("AAA").await, AddOutcome::Created, "{owner}");
+        assert_eq!(add("AAA").await, AddOutcome::AlreadyPresent, "{owner}");
+        assert_eq!(add("BBB").await, AddOutcome::Appended, "{owner}");
+        assert!(
+            mock.control()
+                .records()
+                .iter()
+                .any(|r| r.name == stored && r.text == "AAA"),
+            "{owner}: {:?}",
+            mock.control().records()
+        );
         assert_eq!(
             client
-                .remove_txt_value(&zone(), &zone(), &txt("foreign"))
+                .remove_txt_value(&zone(), &owner, &txt("AAA"))
                 .await
                 .unwrap(),
-            RemoveOutcome::RrsetDeleted,
-            "{form:?}"
+            RemoveOutcome::Removed
         );
-        assert!(control.records().is_empty());
     }
+    assert_eq!(mock.control().records().len(), 4);
+
+    // A listing that stated the full name with a trailing dot, which the API was not seen to
+    // do, is read as that absolute name.
+    mock.faults().push(Fault::on("GET", RECORDS).respond(
+        200,
+        r#"{"records":[{"recordId":1,"type":"TXT","name":"_acme-challenge.example.org.","text":"AAA","ttl":300}],"page":1,"pages":1,"perPage":1000,"total":1}"#,
+    ));
+    assert_eq!(
+        add(&client, "AAA").await.unwrap(),
+        AddOutcome::AlreadyPresent
+    );
+}
+
+/// The zone's own name: the value operations write nothing there, and the add is refused before
+/// any request (design section 3.1), whether or not the value is there already; a value found
+/// there, listed as `@`, can be removed.
+#[tokio::test]
+async fn yandex_360_apex_is_read_but_not_written() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    control.insert_record("example.org", "example.org", "TXT", "foreign", 300);
+    let add_at_apex = |value: &'static str| {
+        let client = &client;
+        async move {
+            client
+                .add_txt_value(&zone(), &zone(), &txt(value), None)
+                .await
+        }
+    };
+    for value in ["foreign", "new"] {
+        let e = add_at_apex(value).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value}: {e:?}");
+    }
+    assert!(mock.log().is_empty());
+    assert_eq!(
+        client
+            .remove_txt_value(&zone(), &zone(), &txt("foreign"))
+            .await
+            .unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
+    assert!(control.records().is_empty());
 }
 
 /// Names that merely look like ours are skipped: a neighbor below the name, a name with ours as
@@ -1022,10 +1317,10 @@ async fn yandex_360_listing_pages_by_number() {
     assert_eq!(
         queries,
         [
-            "page=1&perPage=50",
-            "page=2&perPage=50",
-            "page=3&perPage=50",
-            "page=4&perPage=50"
+            "page=1&perPage=1000",
+            "page=2&perPage=1000",
+            "page=3&perPage=1000",
+            "page=4&perPage=1000"
         ]
     );
     assert_eq!(
@@ -1035,16 +1330,15 @@ async fn yandex_360_listing_pages_by_number() {
     assert_eq!(control.txt_values(NAME), ["foreign-1", "foreign-2"]);
 }
 
-/// A listing that stops short of the total it states, lacks the counts or the list, or has an
-/// empty page before its end is an error, never a shorter result; nothing is written after it.
+/// A listing that lacks the counts or the list, or has an empty page before its end, is an
+/// error at once; one that holds fewer records than it states is read again, three times in
+/// all, and is then an error. Never a shorter result, and nothing is written after it.
 #[tokio::test]
 async fn yandex_360_truncated_listing_is_protocol() {
     let (mock, client) = setup().await;
     let record =
         r#"{"recordId":1,"type":"TXT","name":"_acme-challenge","text":"foreign","ttl":300}"#;
     for body in [
-        // Ends before the total.
-        format!(r#"{{"records":[{record}],"page":1,"pages":1,"perPage":50,"total":3}}"#),
         // No total, no page count.
         format!(r#"{{"records":[{record}],"page":1,"pages":1}}"#),
         format!(r#"{{"records":[{record}],"page":1,"total":1}}"#),
@@ -1056,6 +1350,7 @@ async fn yandex_360_truncated_listing_is_protocol() {
         // Not JSON.
         "<html>oops</html>".to_owned(),
     ] {
+        mock.log().clear();
         mock.faults()
             .push(Fault::on("GET", RECORDS).respond(200, body.clone()));
         let e = add(&client, "AAA").await.unwrap_err();
@@ -1064,28 +1359,136 @@ async fn yandex_360_truncated_listing_is_protocol() {
             .push(Fault::on("GET", RECORDS).respond(200, body.clone()));
         let e = remove(&client, "AAA").await.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Protocol, "{body}: {e:?}");
+        // Read once each: such an answer is not read again.
+        assert_eq!(mock.log().count(Some("GET"), RECORDS), 2, "{body}");
     }
-    // A second page that ends short of the total.
-    mock.faults().push(Fault::on("GET", RECORDS).respond(
-        200,
-        format!(r#"{{"records":[{record}],"page":1,"pages":2,"perPage":1,"total":2}}"#),
-    ));
-    mock.faults().push(Fault::on("GET", RECORDS).respond(
-        200,
-        r#"{"records":[],"page":2,"pages":2,"perPage":1,"total":2}"#,
-    ));
+    // Ends before the total, on every attempt.
+    let short = format!(r#"{{"records":[{record}],"page":1,"pages":1,"perPage":50,"total":3}}"#);
+    for attempt in 0..2 {
+        mock.log().clear();
+        mock.faults().push(
+            Fault::on("GET", RECORDS)
+                .times(3)
+                .respond(200, short.clone()),
+        );
+        let e = if attempt == 0 {
+            add(&client, "AAA").await.unwrap_err()
+        } else {
+            remove(&client, "AAA").await.unwrap_err()
+        };
+        assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+        assert_eq!(mock.log().count(Some("GET"), RECORDS), 3);
+    }
+    // A second page that ends short of the total, on every attempt.
+    mock.log().clear();
+    for _ in 0..3 {
+        mock.faults().push(Fault::on("GET", RECORDS).respond(
+            200,
+            format!(r#"{{"records":[{record}],"page":1,"pages":2,"perPage":1,"total":2}}"#),
+        ));
+        mock.faults().push(Fault::on("GET", RECORDS).respond(
+            200,
+            r#"{"records":[],"page":2,"pages":2,"perPage":1,"total":2}"#,
+        ));
+    }
     let e = add(&client, "AAA").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 6);
     assert_eq!(writes(&mock), 0);
     let zones = r#"{"domains":[{"name":"example.org","delegated":true}],"page":1,"pages":1,"perPage":10,"total":3}"#;
     mock.faults()
-        .push(Fault::on("GET", DOMAINS).respond(200, zones));
+        .push(Fault::on("GET", DOMAINS).times(3).respond(200, zones));
     let e = client.list_zones().await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert_eq!(mock.log().count(Some("GET"), DOMAINS), 3);
     mock.faults()
         .push(Fault::on("GET", DOMAINS).respond(200, r#"{"page":1,"pages":1,"total":0}"#));
     let e = client.list_zones().await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+}
+
+/// The pages of one listing are checked against each other: a record that comes twice, with
+/// another one missing for it, makes the client read the whole listing again, and a listing
+/// that agrees on the second attempt is the result. One that never agrees is an error.
+#[tokio::test]
+async fn yandex_360_listing_pages_that_disagree_are_read_again() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    for (index, owner) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        control.insert_fields(
+            "example.org",
+            owner,
+            "A",
+            serde_json::json!({ "address": format!("192.0.2.{index}") }),
+            300,
+        );
+    }
+    control.set_page_cap(2);
+    let record = |id: u32, name: &str| {
+        format!(r#"{{"recordId":{id},"type":"A","name":"{name}","address":"192.0.2.9","ttl":300}}"#)
+    };
+    // The second page repeats the last record of the first; the fourth record is on no page.
+    let first = format!(
+        r#"{{"records":[{},{}],"page":1,"pages":2,"perPage":2,"total":4}}"#,
+        record(1, "a"),
+        record(2, "b")
+    );
+    let second = format!(
+        r#"{{"records":[{},{}],"page":2,"pages":2,"perPage":2,"total":4}}"#,
+        record(2, "b"),
+        record(3, "c")
+    );
+    let repeat = |times: usize| {
+        for _ in 0..times {
+            mock.faults()
+                .push(Fault::on("GET", RECORDS).respond(200, first.clone()));
+            mock.faults()
+                .push(Fault::on("GET", RECORDS).respond(200, second.clone()));
+        }
+    };
+
+    // Once: the second attempt reads the mock's own four records.
+    repeat(1);
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(listing.rrsets.len(), 4, "{:?}", listing.rrsets);
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 4);
+
+    // On every attempt: an error, after three readings of two pages.
+    mock.log().clear();
+    repeat(3);
+    let e = client.list_rrsets(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 6);
+    // The same before a write: nothing is written.
+    repeat(3);
+    let set = rr("d.example.org", RecordType::A, None, &["192.0.2.77"]);
+    let e = client
+        .set_rrset(&zone(), &set, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert_eq!(record_writes(&mock), 0);
+}
+
+/// Fourteen records in pages of two, as the live API was seen to give them on 2026-12-06: seven
+/// pages, every record once.
+#[tokio::test]
+async fn yandex_360_fourteen_records_in_seven_pages() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    for index in 0..14 {
+        control.insert_fields(
+            "example.org",
+            &format!("p{index}"),
+            "A",
+            serde_json::json!({ "address": format!("192.0.2.{index}") }),
+            300,
+        );
+    }
+    control.set_page_cap(2);
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(listing.rrsets.len(), 14);
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 7);
 }
 
 /// Domains come ten to a page at most (the documented maximum); the ones not delegated to Yandex
@@ -1359,9 +1762,23 @@ fn yandex_360_config_errors_name_no_value() {
     };
     let token = serde_json::json!({"oauth_token": "tk"}).to_string();
     let cases = [
-        (with("ttl", serde_json::json!(10)), token.clone(), "ttl"),
-        (with("ttl", serde_json::json!(59)), token.clone(), "ttl"),
-        (with("ttl", serde_json::json!(86_401)), token.clone(), "ttl"),
+        // A TTL the record model does not hold is not a settings object at all.
+        (
+            with("ttl", serde_json::json!(2_147_483_648_u64)),
+            token.clone(),
+            "settings",
+        ),
+        (
+            with("ttl", serde_json::json!(-1)),
+            token.clone(),
+            "settings",
+        ),
+        // The API has no default TTL of its own to ask for.
+        (
+            with("ttl", serde_json::json!("provider_default")),
+            token.clone(),
+            "ttl",
+        ),
         (
             with("org_id", serde_json::json!("")),
             token.clone(),
@@ -1488,6 +1905,22 @@ fn yandex_360_config_keys_match_metadata() {
     let caps = &meta.capabilities;
     assert!(caps.list_zones && caps.add_txt_value && caps.remove_txt_value);
     assert!(caps.list_rrsets && caps.get_rrset && caps.set_rrset && caps.delete_rrset);
+    // What the live API showed on 2026-12-06: TXT values beyond plain ones, NS by `target`,
+    // and name servers that need more than the general five minutes.
+    assert!(!caps.txt_plain_only);
+    assert!(caps.can_write(RecordType::NS) && caps.can_write(RecordType::CAA));
+    assert!(!caps.can_read(RecordType::TLSA));
+    assert_eq!(
+        meta.default_propagation_timeout,
+        Some(Duration::from_secs(600))
+    );
+    assert!(meta.verified);
+    // The ends of the TTL range are accepted as the configured TTL too.
+    for ttl in [0, 2_147_483_647] {
+        let mut config = crate::settings("http://127.0.0.1:9".to_owned());
+        config.ttl = RrsetTtl::from_secs(ttl).unwrap();
+        Yandex360::new(config, credentials(TOKEN), &context()).unwrap();
+    }
 }
 
 // ---- Record level (design sections 3.4, 3.6 and 12.3) ------------------------------------------
@@ -1551,8 +1984,9 @@ fn stored(mock: &Yandex360Mock, owner: &str, rtype: &str) -> Vec<String> {
 }
 
 /// Every supported type through set, get and list with canonical equality: the apex (written
-/// `@`), an IDN name, a wildcard, multi-value sets and a TXT value of a full character-string;
-/// the listing reads the same in both name forms.
+/// `@`), an IDN name, a wildcard, multi-value sets, an NS set below the zone, a TXT value of a
+/// full character-string and TXT values with a space, a quote, a backslash and text outside
+/// ASCII.
 #[tokio::test]
 async fn yandex_360_record_round_trips() {
     let (mock, client) = setup().await;
@@ -1599,6 +2033,22 @@ async fn yandex_360_record_round_trips() {
             ],
         ),
         rr("example.org", RecordType::TXT, None, &[&long, "\"v=1\""]),
+        rr(
+            "sub.example.org",
+            RecordType::NS,
+            None,
+            &["ns1.example.net.", "ns2.example.net."],
+        ),
+        rr(
+            "text.example.org",
+            RecordType::TXT,
+            None,
+            &[
+                "\"two words; in\\\"ner\"",
+                "\"back\\\\slash\"",
+                "\"\\209\\142\\208\\189\"",
+            ],
+        ),
     ];
     for set in &sets {
         let label = format!("{} {}", set.name(), set.rtype());
@@ -1625,22 +2075,13 @@ async fn yandex_360_record_round_trips() {
         );
         assert_eq!(record_writes(&mock), before, "{label}");
     }
-    for form in [NameForm::Relative, NameForm::Absolute] {
-        mock.control().set_name_form(form);
-        let listing = client.list_rrsets(&zone()).await.unwrap();
-        assert!(listing.skipped.is_empty(), "{form:?} {:?}", listing.skipped);
-        assert_eq!(listing.rrsets.len(), sets.len(), "{form:?}");
-        for set in &sets {
-            let expected = with_default_ttl(set);
-            assert!(listing.rrsets.contains(&expected), "{form:?} {expected:?}");
-            let got = client
-                .get_rrset(&zone(), set.name(), set.rtype())
-                .await
-                .unwrap();
-            assert_eq!(got, Some(expected), "{form:?}");
-        }
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert!(listing.skipped.is_empty(), "{:?}", listing.skipped);
+    assert_eq!(listing.rrsets.len(), sets.len());
+    for set in &sets {
+        let expected = with_default_ttl(set);
+        assert!(listing.rrsets.contains(&expected), "{expected:?}");
     }
-    mock.control().set_name_form(NameForm::Relative);
 
     // The fields the API stores.
     let control = mock.control();
@@ -1668,7 +2109,7 @@ async fn yandex_360_record_round_trips() {
     let caa = control.records_at("example.org", "CAA");
     assert!(
         caa.iter()
-            .any(|r| r.field("value") == Some("\"letsencrypt.org\"")
+            .any(|r| r.field("value") == Some("letsencrypt.org")
                 && r.number("flag") == Some(0)
                 && r.field("tag") == Some("issue")
                 && r.ttl == 3600)
@@ -1692,6 +2133,15 @@ async fn yandex_360_record_round_trips() {
             .records()
             .iter()
             .any(|r| r.rtype == "TXT" && r.text == "x".repeat(255))
+    );
+    assert_eq!(
+        stored(&mock, "sub.example.org", "NS"),
+        ["ns1.example.net.", "ns2.example.net."]
+    );
+    // The TXT values as they are stored and published: the octets themselves.
+    assert_eq!(
+        stored(&mock, "text.example.org", "TXT"),
+        ["back\\slash", "two words; in\"ner", "юн"]
     );
 
     // A host name stated without its trailing dot by another writer reads as the same value.
@@ -1893,9 +2343,10 @@ async fn yandex_360_set_any_replaces_and_delete_converges() {
     );
 }
 
-/// Refusals before any request: SOA, NS (also the apex NS set) and every type outside the list
-/// are `UnsupportedRecordType`, a TTL outside 60 to 86400 and an expectation about another name
-/// or type are `InvalidInput`, a name outside the zone is `NameOutsideZone`.
+/// Refusals before any request: SOA and every type outside the list are
+/// `UnsupportedRecordType`; the NS set at the apex, a request for a provider default TTL and an
+/// expectation about another name or type are `InvalidInput`; a name outside the zone is
+/// `NameOutsideZone`.
 #[tokio::test]
 async fn yandex_360_record_refusals_send_nothing() {
     let (mock, client) = setup().await;
@@ -1906,28 +2357,31 @@ async fn yandex_360_record_refusals_send_nothing() {
         &["dns1.yandex.net. hostmaster.example.org. 1 10800 3600 604800 1800"],
     );
     let apex_ns = rr("example.org", RecordType::NS, None, &["dns1.yandex.net."]);
-    let sub_ns = rr(
-        "sub.example.org",
-        RecordType::NS,
-        None,
-        &["ns1.example.net."],
-    );
     let tlsa = rr(
         "_443._tcp.example.org",
         RecordType::TLSA,
         None,
         &["3 1 1 0a1b"],
     );
-    for set in [&soa, &apex_ns, &sub_ns, &tlsa] {
+    for set in [&soa, &tlsa] {
         let e = client
             .set_rrset(&zone(), set, Expect::Any)
             .await
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::UnsupportedRecordType, "{set:?}: {e:?}");
     }
+    let e = client
+        .set_rrset(&zone(), &apex_ns, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    let e = client
+        .delete_rrset(&zone(), &zone(), RecordType::NS, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
     for rtype in [
         RecordType::SOA,
-        RecordType::NS,
         RecordType::TLSA,
         RecordType::PTR,
         RecordType::from_code(43),
@@ -1941,14 +2395,13 @@ async fn yandex_360_record_refusals_send_nothing() {
         assert_eq!(e.kind(), ErrorKind::UnsupportedRecordType, "{rtype}: {e:?}");
     }
 
-    for ttl in [59, 86_401] {
-        let set = rr("www.example.org", RecordType::A, Some(ttl), &["192.0.2.1"]);
-        let e = client
-            .set_rrset(&zone(), &set, Expect::Any)
-            .await
-            .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{ttl}: {e:?}");
-    }
+    let set = rr("www.example.org", RecordType::A, None, &["192.0.2.1"])
+        .with_ttl(Some(RrsetTtl::ProviderDefault));
+    let e = client
+        .set_rrset(&zone(), &set, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
     let a = rr("www.example.org", RecordType::A, None, &["192.0.2.1"]);
     let txt = rr("www.example.org", RecordType::TXT, None, &["\"v\""]);
     let e = client
@@ -1991,8 +2444,8 @@ async fn yandex_360_record_refusals_send_nothing() {
     }
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 
-    // The bounds themselves are accepted.
-    for ttl in [60, 86_400] {
+    // The ends of the range are accepted.
+    for ttl in [0, 2_147_483_647] {
         let set = rr("www.example.org", RecordType::A, Some(ttl), &["192.0.2.1"]);
         client.set_rrset(&zone(), &set, Expect::Any).await.unwrap();
         assert_eq!(
@@ -2002,14 +2455,22 @@ async fn yandex_360_record_refusals_send_nothing() {
     }
 }
 
-/// Values whose encoding at this API no source establishes are refused after the read and
-/// nothing is written; the same value already at the provider is kept as it is.
+/// Values the API would change, or whose encoding at this API nothing establishes, are refused
+/// after the read and nothing is written; a value already at the provider is kept as it is.
 #[tokio::test]
 async fn yandex_360_values_without_an_encoding_are_refused() {
     let (mock, client) = setup().await;
     for set in [
-        rr("www.example.org", RecordType::TXT, None, &["\"two words\""]),
+        rr("www.example.org", RecordType::TXT, None, &["\" lead\""]),
+        rr("www.example.org", RecordType::TXT, None, &["\"trail \""]),
+        rr(
+            "www.example.org",
+            RecordType::TXT,
+            None,
+            &["\"ends with a quote\\\"\""],
+        ),
         rr("www.example.org", RecordType::MX, None, &["0 ."]),
+        rr("sub.example.org", RecordType::NS, None, &["."]),
         rr("www.example.org", RecordType::SRV, None, &["0 0 0 ."]),
         rr(
             "www.example.org",
@@ -2057,8 +2518,9 @@ async fn yandex_360_values_without_an_encoding_are_refused() {
     );
 }
 
-/// CAA records cannot be edited (the edit call has no CAA fields): a TTL change of CAA records
-/// that stay is `InvalidInput` with nothing written; replacing the values creates and deletes.
+/// CAA records are not edited (the edit call documents no CAA fields, and no such edit was
+/// observed): a TTL change of CAA records that stay is `InvalidInput` with nothing written;
+/// replacing the values creates and deletes. The value is sent without quotes around it.
 #[tokio::test]
 async fn yandex_360_caa_is_replaced_never_edited() {
     let (mock, client) = setup().await;
@@ -2097,7 +2559,7 @@ async fn yandex_360_caa_is_replaced_never_edited() {
     );
     assert_eq!(
         stored(&mock, "example.org", "CAA"),
-        ["\";\"", "\"other.example.net\""]
+        [";", "other.example.net"]
     );
     assert_eq!(edits(&mock), 0);
     // A new value next to a kept one gets the set's TTL; a delete needs no edit either.
@@ -2111,8 +2573,8 @@ async fn yandex_360_caa_is_replaced_never_edited() {
     assert!(mock.control().records().is_empty());
 }
 
-/// The listing reports every rrset of the domain with the smallest TTL of each; NS (whose value
-/// field is not documented), a type the model does not know, a name it cannot hold and two CNAME
+/// The listing reports every rrset of the domain with the smallest TTL of each, the NS set at
+/// the apex among them; a type the model does not know, a name it cannot hold and two CNAME
 /// records at one name are in `skipped`; an unparseable value is non-canonical data.
 #[tokio::test]
 async fn yandex_360_listing_reports_skipped_sets() {
@@ -2201,11 +2663,6 @@ async fn yandex_360_listing_reports_skipped_sets() {
             SkipReason::UnsupportedName,
         ),
         (
-            "example.org.".to_owned(),
-            "NS".to_owned(),
-            SkipReason::NotPlainRecords,
-        ),
-        (
             "two.example.org.".to_owned(),
             "CNAME".to_owned(),
             SkipReason::NotPlainRecords,
@@ -2218,11 +2675,19 @@ async fn yandex_360_listing_reports_skipped_sets() {
     ];
     expected.sort_by_key(|s| format!("{s:?}"));
     assert_eq!(skipped, expected);
-    assert_eq!(listing.rrsets.len(), 3);
+    assert_eq!(listing.rrsets.len(), 4);
+    assert_eq!(
+        get("example.org", RecordType::NS),
+        Some(rr(
+            "example.org",
+            RecordType::NS,
+            Some(3600),
+            &["dns1.yandex.net.", "dns2.yandex.net."]
+        ))
+    );
 
-    // The listing reads every page by number, and the absolute name form reads the same.
+    // The listing reads every page by number.
     control.set_page_cap(2);
-    control.set_name_form(NameForm::Absolute);
     let paged = client.list_rrsets(&zone()).await.unwrap();
     assert_eq!(paged.rrsets, listing.rrsets);
     let gets = mock.log().matching(Some("GET"), RECORDS);
@@ -2232,7 +2697,7 @@ async fn yandex_360_listing_reports_skipped_sets() {
     );
     assert_eq!(
         gets.last().unwrap().query.as_deref(),
-        Some("page=5&perPage=50")
+        Some("page=5&perPage=1000")
     );
 }
 
@@ -2243,7 +2708,12 @@ async fn yandex_360_truncated_rrset_listing_is_protocol() {
     let (mock, client) = setup().await;
     let record = r#"{"recordId":1,"type":"A","name":"www","address":"192.0.2.1","ttl":300}"#;
     let body = format!(r#"{{"records":[{record}],"page":1,"pages":1,"perPage":50,"total":2}}"#);
-    let short = || Fault::on("GET", RECORDS).respond(200, body.clone());
+    // On every one of the three attempts of a read.
+    let short = || {
+        Fault::on("GET", RECORDS)
+            .times(3)
+            .respond(200, body.clone())
+    };
     mock.faults().push(short());
     let e = client.list_rrsets(&zone()).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
@@ -2274,61 +2744,63 @@ async fn yandex_360_truncated_rrset_listing_is_protocol() {
 /// an A record at the apex next to an A set at a name.
 #[tokio::test]
 async fn yandex_360_record_operations_touch_only_their_rrset() {
-    for form in [NameForm::Relative, NameForm::Absolute] {
-        let (mock, client) = setup().await;
-        let control = mock.control();
-        control.set_name_form(form);
-        let www = "www.example.org";
-        control.insert_record("example.org", "www", "TXT", "foreign", 300);
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let www = "www.example.org";
+    control.insert_record("example.org", "www", "TXT", "foreign", 300);
+    control.insert_fields(
+        "example.org",
+        "www",
+        "AAAA",
+        serde_json::json!({"address": "2001:db8::1"}),
+        300,
+    );
+    for owner in ["x.www", "www.example.org.sub", "@", "ww"] {
         control.insert_fields(
             "example.org",
-            "www",
-            "AAAA",
-            serde_json::json!({"address": "2001:db8::1"}),
+            owner,
+            "A",
+            serde_json::json!({"address": "192.0.2.1"}),
             300,
         );
-        for owner in ["x.www", "www.example.org.sub", "@", "ww"] {
-            control.insert_fields(
-                "example.org",
-                owner,
-                "A",
-                serde_json::json!({"address": "192.0.2.1"}),
-                300,
-            );
-        }
-        let others = control.records();
-
-        let set = rr(www, RecordType::A, None, &["192.0.2.1"]);
-        assert_eq!(
-            client
-                .set_rrset(&zone(), &set, Expect::Absent)
-                .await
-                .unwrap(),
-            SetOutcome::Created,
-            "{form:?}"
-        );
-        let set = rr(www, RecordType::A, None, &["192.0.2.5", "192.0.2.6"]);
-        client.set_rrset(&zone(), &set, Expect::Any).await.unwrap();
-        let set = set.with_ttl(Some(RrsetTtl::from_secs(60).unwrap()));
-        client.set_rrset(&zone(), &set, Expect::Any).await.unwrap();
-        assert_eq!(
-            client
-                .get_rrset(&zone(), &dn(www), RecordType::A)
-                .await
-                .unwrap(),
-            Some(set.clone()),
-            "{form:?}"
-        );
-        assert_eq!(
-            client
-                .delete_rrset(&zone(), &dn(www), RecordType::A, Expect::Any)
-                .await
-                .unwrap(),
-            DeleteOutcome::Deleted,
-            "{form:?}"
-        );
-        assert_eq!(control.records(), others, "{form:?}");
     }
+    // A relative name that repeats the zone: the name below it.
+    control.insert_relative(
+        "example.org",
+        "www.example.org",
+        "A",
+        serde_json::json!({"address": "192.0.2.1"}),
+        300,
+    );
+    let others = control.records();
+
+    let set = rr(www, RecordType::A, None, &["192.0.2.1"]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let set = rr(www, RecordType::A, None, &["192.0.2.5", "192.0.2.6"]);
+    client.set_rrset(&zone(), &set, Expect::Any).await.unwrap();
+    let set = set.with_ttl(Some(RrsetTtl::from_secs(60).unwrap()));
+    client.set_rrset(&zone(), &set, Expect::Any).await.unwrap();
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn(www), RecordType::A)
+            .await
+            .unwrap(),
+        Some(set.clone())
+    );
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &dn(www), RecordType::A, Expect::Any)
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert_eq!(control.records(), others);
 }
 
 /// A replacement creates the missing records before it deletes the surplus ones. A failure part
@@ -2816,7 +3288,7 @@ async fn yandex_360_record_request_shapes() {
         })
     );
     let get = mock.log().matching(Some("GET"), RECORDS).pop().unwrap();
-    assert_eq!(get.query.as_deref(), Some("page=1&perPage=50"));
+    assert_eq!(get.query.as_deref(), Some("page=1&perPage=1000"));
     assert_eq!(
         posted(rr(
             "example.org",
@@ -2827,7 +3299,41 @@ async fn yandex_360_record_request_shapes() {
         .await,
         json!({
             "type": "CAA", "name": "@", "ttl": 3600, "flag": 0, "tag": "issue",
-            "value": "\"ca.example.net\""
+            "value": "ca.example.net"
+        })
+    );
+    // NS by `target`, as the live API took it on 2026-12-06.
+    assert_eq!(
+        posted(rr(
+            "sub.example.org",
+            RecordType::NS,
+            None,
+            &["ns.example.net."]
+        ))
+        .await,
+        json!({"type": "NS", "name": "sub", "ttl": 300, "target": "ns.example.net."})
+    );
+    assert_eq!(
+        posted(rr(
+            "alias.example.org",
+            RecordType::CNAME,
+            None,
+            &["target.example.net."]
+        ))
+        .await,
+        json!({"type": "CNAME", "name": "alias", "ttl": 300, "target": "target.example.net."})
+    );
+    // A TXT value is sent as it is, whatever it holds.
+    assert_eq!(
+        posted(rr(
+            "text.example.org",
+            RecordType::TXT,
+            None,
+            &["\"semi; in\\\"ner back\\\\slash \\209\\142\""]
+        ))
+        .await,
+        json!({
+            "type": "TXT", "name": "text", "ttl": 300, "text": "semi; in\"ner back\\slash ю"
         })
     );
     assert_eq!(
@@ -2958,6 +3464,21 @@ async fn yandex_360_secret_echo_record_level() {
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
+/// The connection check and the listings; writes nothing (`common::live::read_only`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_yandex_360_read_only() {
+    common::live::read_only(ProviderId::Yandex360).await;
+}
+
+/// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
+/// (`common::live::probes`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_yandex_360_probes() {
+    common::live::probes(ProviderId::Yandex360).await;
+}
+
 fn live_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("set {key} to run the live test"))
 }
@@ -2982,6 +3503,7 @@ fn random_u64() -> u64 {
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_yandex_360_add_and_remove() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_YANDEX_360_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_YANDEX_360_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_YANDEX_360_ZONE"));
@@ -3002,6 +3524,7 @@ async fn live_yandex_360_add_and_remove() {
         txt(&format!("zw-live-{tag:016x}-b")),
     ];
 
+    common::live::announce("add_and_remove", &[&name]);
     let body = {
         let (client, zone, name, values) =
             (client.clone(), zone.clone(), name.clone(), values.clone());
@@ -3022,6 +3545,16 @@ async fn live_yandex_360_add_and_remove() {
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
+            // What the API accepted is what the name servers serve.
+            let served = values.iter().map(|v| v.to_data().unwrap()).collect();
+            common::live::dns(
+                ProviderId::Yandex360,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(served),
+            )
+            .await;
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::Removed
@@ -3034,6 +3567,14 @@ async fn live_yandex_360_add_and_remove() {
                 client.remove_txt_value(&zone, &name, b).await.unwrap(),
                 RemoveOutcome::RrsetDeleted
             );
+            common::live::dns(
+                ProviderId::Yandex360,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(vec![]),
+            )
+            .await;
         })
     };
     let outcome = body.await;
@@ -3045,9 +3586,7 @@ async fn live_yandex_360_add_and_remove() {
             cleanup.push(format!("{e}"));
         }
     }
-    if !cleanup.is_empty() {
-        eprintln!("cleanup failed: {cleanup:?}");
-    }
+    common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -3062,6 +3601,7 @@ async fn live_yandex_360_add_and_remove() {
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_yandex_360_record_round_trip() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_YANDEX_360_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_YANDEX_360_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_YANDEX_360_ZONE"));
@@ -3092,6 +3632,7 @@ async fn live_yandex_360_record_round_trip() {
     let exchange = format!("10 mail.{}", zone.as_str());
     let mx = set(RecordType::MX, Some(300), &[&exchange]);
 
+    common::live::announce("record_round_trip", &[&name]);
     let body = {
         let (client, zone, name, mx) = (client.clone(), zone.clone(), name.clone(), mx.clone());
         tokio::spawn(async move {
@@ -3102,6 +3643,15 @@ async fn live_yandex_360_record_round_trip() {
                     .unwrap(),
                 SetOutcome::Created
             );
+            // What the API accepted is what the name servers serve.
+            common::live::dns(
+                ProviderId::Yandex360,
+                &zone,
+                &name,
+                RecordType::A,
+                Dns::Exact(first.records().to_vec()),
+            )
+            .await;
             let read = client.get_rrset(&zone, &name, RecordType::A).await.unwrap();
             assert_eq!(read.as_ref(), Some(&first));
             let listing = client.list_rrsets(&zone).await.unwrap();
@@ -3132,6 +3682,14 @@ async fn live_yandex_360_record_round_trip() {
                     .unwrap(),
                 DeleteOutcome::Deleted
             );
+            common::live::dns(
+                ProviderId::Yandex360,
+                &zone,
+                &name,
+                RecordType::A,
+                Dns::Exact(vec![]),
+            )
+            .await;
             assert_eq!(
                 client.get_rrset(&zone, &name, RecordType::A).await.unwrap(),
                 None
@@ -3165,20 +3723,252 @@ async fn live_yandex_360_record_round_trip() {
             cleanup.push(format!("{rtype}: {e}"));
         }
     }
-    if !cleanup.is_empty() {
-        eprintln!("cleanup failed: {cleanup:?}");
-    }
+    common::live::report_cleanup("record_round_trip", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
 
-// ---- Name forms (relative, full, lookalike) ------------------------------------------------------
+/// What the client does on the strength of the observations of 2026-12-06, on the live API, in
+/// the zone the maintainer names, below generated labels and never at the zone itself:
+///
+/// - TXT values with a quote in the middle, a backslash, text outside ASCII and a semicolon with
+///   a space, as one rrset through `set_rrset` and one by one through `add_txt_value` and
+///   `remove_txt_value`;
+///   the rrset is then written again with another TTL, which edits its records in place, and
+///   must read back and be served with the same values;
+/// - an NS rrset with a target outside the zone (the field `target`);
+/// - a CAA rrset (the value sent without quotes around it), one value with a parameter after a
+///   semicolon, which no request has shown accepted.
+///
+/// Each set is read back equal, `Unchanged` when written again, and served by every
+/// authoritative name server (`common::live::dns`, which waits for the provider's default
+/// propagation timeout). Everything is removed afterwards, also when the body failed: the
+/// rrsets only while they hold exactly what the test wrote, the TXT values one by one. The zone
+/// must be delegated to Yandex.
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_yandex_360_assumptions() {
+    let id = ProviderId::Yandex360;
+    common::live::log();
+    let settings = live_env("ZONEWRIGHT_LIVE_YANDEX_360_SETTINGS");
+    let credentials = live_env("ZONEWRIGHT_LIVE_YANDEX_360_CREDENTIALS");
+    let zone = dn(&live_env("ZONEWRIGHT_LIVE_YANDEX_360_ZONE"));
+    let ctx = Context::new(zonewright::ContextOptions::default()).unwrap();
+    let client = Arc::new(
+        AnyProvider::from_json(id, &settings, &SecretString::from(credentials), &ctx).unwrap(),
+    );
+    let tag = random_u64();
+    let label = |what: &str| {
+        zone.prepend(&format!("_zw-live-{tag:016x}-{what}"))
+            .unwrap()
+    };
+    let values = [
+        txt(&format!("zw-live {tag:016x} say \"hi\" there")),
+        txt(&format!("zw-live-{tag:016x}-back\\slash")),
+        txt(&format!("zw-live-{tag:016x}-юникод-café")),
+        txt(&format!("zw-live-{tag:016x}; semi colon")),
+    ];
+    let data: Vec<RecordData> = values.iter().map(|v| v.to_data().unwrap()).collect();
+    let value_name = label("val");
+    let sets = [
+        RrSet::new(label("txt"), RecordType::TXT, None, data.clone()).unwrap(),
+        RrSet::new(
+            label("ns"),
+            RecordType::NS,
+            None,
+            [
+                rdata(RecordType::NS, "ns1.zw-live.example.net."),
+                rdata(RecordType::NS, "ns2.zw-live.example.net."),
+            ],
+        )
+        .unwrap(),
+        RrSet::new(
+            label("caa"),
+            RecordType::CAA,
+            None,
+            [
+                // Two plain values. Observed against the live API of Yandex 360 on 2026-12-06
+                // (`live_yandex_360_assumptions`): a set with `0 issue "letsencrypt.org"` and
+                // `128 issuewild "ca.example.net; account=zw-live"` was refused with `400`
+                // "value invalid"; which of the flag, the tag and the value's `;`, space and
+                // `=` the API refuses was not told apart.
+                rdata(RecordType::CAA, "0 issue \"letsencrypt.org\""),
+                rdata(RecordType::CAA, "0 issue \"pki.example.net\""),
+            ],
+        )
+        .unwrap(),
+    ];
+    let mut names: Vec<&DomainName> = sets.iter().map(RrSet::name).collect();
+    names.push(&value_name);
+    common::live::announce("assumptions", &names);
+
+    let body = tokio::spawn({
+        let (client, zone, sets, values, data, value_name) = (
+            client.clone(),
+            zone.clone(),
+            sets.clone(),
+            values.clone(),
+            data.clone(),
+            value_name.clone(),
+        );
+        async move {
+            // Record level: each set created, read back equal, unchanged on a repeat, served.
+            for set in &sets {
+                let (name, rtype) = (set.name(), set.rtype());
+                let created = client.set_rrset(&zone, set, Expect::Absent).await;
+                eprintln!("live: assumptions: set {name} {rtype}: {created:?}");
+                assert_eq!(created.unwrap(), SetOutcome::Created, "{name} {rtype}");
+                let read = client.get_rrset(&zone, name, rtype).await.unwrap().unwrap();
+                eprintln!("live: assumptions: read {name} {rtype}: {read:?}");
+                assert!(read.same_records(set), "{name} {rtype}: {read:?}");
+                assert_eq!(
+                    client.set_rrset(&zone, set, Expect::Any).await.unwrap(),
+                    SetOutcome::Unchanged,
+                    "{name} {rtype}"
+                );
+                // A delegation is not asked at the zone's name servers: they answer it with a
+                // referral, not with an authoritative NS set. Observed against the live API of
+                // Yandex 360 on 2026-12-06 (`live_yandex_360_assumptions`): both name servers
+                // answered the NS question at the delegated name without the AA flag for the
+                // whole wait.
+                if rtype != RecordType::NS {
+                    common::live::dns(id, &zone, name, rtype, Dns::Exact(set.records().to_vec()))
+                        .await;
+                }
+                // A TTL change of the TXT set edits its records in place, each edit stating the
+                // record's value again: the values must come back as they were written, a
+                // quote, a backslash and text outside ASCII among them.
+                if rtype == RecordType::TXT {
+                    let retuned = set
+                        .clone()
+                        .with_ttl(Some(RrsetTtl::from_secs(600).unwrap()));
+                    let outcome = client.set_rrset(&zone, &retuned, Expect::Any).await;
+                    eprintln!("live: assumptions: retune {name} {rtype}: {outcome:?}");
+                    assert_eq!(outcome.unwrap(), SetOutcome::Replaced, "{name} {rtype}");
+                    let read = client.get_rrset(&zone, name, rtype).await.unwrap().unwrap();
+                    eprintln!("live: assumptions: read after the retune {name} {rtype}: {read:?}");
+                    assert_eq!(read, retuned, "{name} {rtype}");
+                    common::live::dns(id, &zone, name, rtype, Dns::Exact(set.records().to_vec()))
+                        .await;
+                }
+            }
+            let listing = client.list_rrsets(&zone).await.unwrap();
+            for set in &sets {
+                assert!(
+                    listing.rrsets.iter().any(|listed| listed.same_records(set)),
+                    "{} {} is not in the listing",
+                    set.name(),
+                    set.rtype()
+                );
+            }
+            for set in &sets {
+                let (name, rtype) = (set.name(), set.rtype());
+                let read = client.get_rrset(&zone, name, rtype).await.unwrap().unwrap();
+                assert_eq!(
+                    client
+                        .delete_rrset(&zone, name, rtype, Expect::Matches(&read))
+                        .await
+                        .unwrap(),
+                    DeleteOutcome::Deleted,
+                    "{name} {rtype}"
+                );
+            }
+
+            // TXT value operations with the same values.
+            for (index, value) in values.iter().enumerate() {
+                let added = client.add_txt_value(&zone, &value_name, value, None).await;
+                eprintln!("live: assumptions: add value {index}: {added:?}");
+                let expected = if index == 0 {
+                    AddOutcome::Created
+                } else {
+                    AddOutcome::Appended
+                };
+                assert_eq!(added.unwrap(), expected, "value {index}");
+                assert_eq!(
+                    client
+                        .add_txt_value(&zone, &value_name, value, None)
+                        .await
+                        .unwrap(),
+                    AddOutcome::AlreadyPresent,
+                    "value {index}"
+                );
+            }
+            let read = client
+                .get_rrset(&zone, &value_name, RecordType::TXT)
+                .await
+                .unwrap()
+                .unwrap();
+            eprintln!("live: assumptions: read values: {read:?}");
+            assert_eq!(read.records().len(), data.len(), "{read:?}");
+            assert!(data.iter().all(|d| read.records().contains(d)), "{read:?}");
+            common::live::dns(
+                id,
+                &zone,
+                &value_name,
+                RecordType::TXT,
+                Dns::Exact(data.clone()),
+            )
+            .await;
+            for (index, value) in values.iter().enumerate() {
+                let expected = if index + 1 == values.len() {
+                    RemoveOutcome::RrsetDeleted
+                } else {
+                    RemoveOutcome::Removed
+                };
+                assert_eq!(
+                    client
+                        .remove_txt_value(&zone, &value_name, value)
+                        .await
+                        .unwrap(),
+                    expected,
+                    "value {index}"
+                );
+            }
+            common::live::dns(id, &zone, &value_name, RecordType::TXT, Dns::Exact(vec![])).await;
+        }
+    });
+    let outcome = body.await;
+
+    // Cleanup: the rrsets only while they hold exactly what the test wrote; the values of the
+    // value operations one by one.
+    let mut cleanup = Vec::new();
+    for set in &sets {
+        let (name, rtype) = (set.name(), set.rtype());
+        match client.get_rrset(&zone, name, rtype).await {
+            Ok(Some(current)) if current.same_records(set) => {
+                if let Err(e) = client
+                    .delete_rrset(&zone, name, rtype, Expect::Matches(&current))
+                    .await
+                {
+                    cleanup.push(format!("{name} {rtype}: {e}"));
+                }
+            }
+            Ok(Some(current)) => cleanup.push(format!(
+                "{name} {rtype}: holds other records than the test wrote, left alone: {current:?}"
+            )),
+            Ok(None) => {}
+            Err(e) => cleanup.push(format!("{name} {rtype}: {e}")),
+        }
+    }
+    for value in &values {
+        if let Err(e) = client.remove_txt_value(&zone, &value_name, value).await {
+            cleanup.push(format!("{value_name} TXT value: {e}"));
+        }
+    }
+    common::live::report_cleanup("assumptions", &cleanup);
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+    assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
+}
+
+// ---- Names that repeat the zone ------------------------------------------------------------------
 
 /// An A record whose relative name repeats the zone (owner `www.example.org.example.org`), next
-/// to an MX record stated as `@`, which proves that the listing states names relative to the
-/// zone. Returns the lookalike's identifier.
+/// to an MX record stated as `@`, as the live API lists the records at a domain itself. Returns
+/// the lookalike's identifier.
 fn lookalike_in_relative_listing(mock: &Yandex360Mock) -> u64 {
     let control = mock.control();
     control.insert_fields(
@@ -3197,7 +3987,7 @@ fn lookalike_in_relative_listing(mock: &Yandex360Mock) -> u64 {
     )
 }
 
-/// In a listing that states names relative to the zone, a record whose name repeats the zone
+/// The listing states names relative to the zone, so a record whose name repeats the zone
 /// belongs to the name below it: get, set, delete and the zone listing at `www.example.org`
 /// neither see nor touch it, and it is read back at its own name.
 #[tokio::test]
@@ -3303,127 +4093,94 @@ async fn yandex_360_txt_lookalike_name_is_not_ours() {
     assert_eq!(txt, [lookalike]);
 }
 
-/// A listing in which every dotless name is also a name within the zone does not say whether
-/// its names are relative or full. A record whose name reads as the operated name in one form
-/// is then refused with `Protocol` before any write, for every operation that matches records
-/// to that name; the zone listing reports it in `skipped` and never places it at a guessed
-/// name. An operation on a name neither reading gives is unaffected.
+/// A record whose stated name repeats the zone is the name below it also when nothing else in
+/// the listing shows the relative form: the live API listed such a name exactly as it was sent,
+/// next to names that were plainly relative. The record is read and listed at the deeper name,
+/// and operations on the shorter one neither see nor touch it.
 #[tokio::test]
-async fn yandex_360_ambiguous_names_are_refused_not_guessed() {
-    // A relative name that repeats the zone, alone: it cannot be told from a full name.
+async fn yandex_360_a_name_that_repeats_the_zone_is_below_it() {
     let (mock, client) = setup().await;
-    mock.control().insert_relative(
+    let lookalike = mock.control().insert_relative(
         "example.org",
         "www.example.org",
         "A",
         serde_json::json!({"address": "192.0.2.9"}),
         300,
     );
-    let before = mock.control().records();
-    let set = rr("www.example.org", RecordType::A, Some(300), &["192.0.2.1"]);
-    for owner in ["www.example.org", "www.example.org.example.org"] {
-        let e = client
-            .get_rrset(&zone(), &dn(owner), RecordType::A)
-            .await
-            .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Protocol, "{owner} {e:?}");
-        let e = client
-            .delete_rrset(&zone(), &dn(owner), RecordType::A, Expect::Any)
-            .await
-            .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Protocol, "{owner} {e:?}");
-    }
-    for expect in [Expect::Any, Expect::Absent] {
-        let e = client.set_rrset(&zone(), &set, expect).await.unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
-    }
+    let www = dn("www.example.org");
+    let deep = dn("www.example.org.example.org");
+    let theirs = rr(&deep.to_string(), RecordType::A, Some(300), &["192.0.2.9"]);
     assert_eq!(
         client
-            .get_rrset(&zone(), &dn("mail.example.org"), RecordType::A)
+            .get_rrset(&zone(), &www, RecordType::A)
             .await
             .unwrap(),
         None
     );
-    let listing = client.list_rrsets(&zone()).await.unwrap();
-    assert!(listing.rrsets.is_empty(), "{:?}", listing.rrsets);
-    let skipped: Vec<_> = listing
-        .skipped
-        .iter()
-        .map(|s| (s.name.to_string(), s.type_name.clone(), s.reason))
-        .collect();
-    assert_eq!(
-        skipped,
-        [(
-            "example.org.".to_owned(),
-            "A".to_owned(),
-            SkipReason::UnsupportedName
-        )]
-    );
-    assert_eq!(record_writes(&mock), 0);
-    assert_eq!(mock.control().records(), before);
-
-    // Full names without a trailing dot: the same, for the record level and the TXT values,
-    // the apex included. Stated relative, the same records are placed.
-    let (mock, client) = setup().await;
-    let control = mock.control();
-    control.set_name_form(NameForm::Full);
-    control.insert_fields(
-        "example.org",
-        "www",
-        "A",
-        serde_json::json!({"address": "192.0.2.1"}),
-        300,
-    );
-    control.insert_record("example.org", "@", "TXT", "foreign", 300);
-    control.insert_record("example.org", NAME, "TXT", "AAA", 300);
-    let before = control.records();
-    let e = client
-        .get_rrset(&zone(), &dn("www.example.org"), RecordType::A)
-        .await
-        .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
-    for e in [
-        add(&client, "AAA").await.unwrap_err(),
-        add(&client, "BBB").await.unwrap_err(),
-    ] {
-        assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
-    }
-    let e = remove(&client, "AAA").await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
-    let e = client
-        .remove_txt_value(&zone(), &zone(), &txt("foreign"))
-        .await
-        .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
-    let listing = client.list_rrsets(&zone()).await.unwrap();
-    assert!(listing.rrsets.is_empty(), "{:?}", listing.rrsets);
-    // One per stated name and type: two TXT names and one A name.
-    assert_eq!(listing.skipped.len(), 3, "{:?}", listing.skipped);
-    assert!(
-        listing
-            .skipped
-            .iter()
-            .all(|s| s.reason == SkipReason::UnsupportedName && s.name == zone())
-    );
-    assert_eq!(writes(&mock) + record_writes(&mock), 0);
-    assert_eq!(control.records(), before);
-    control.set_name_form(NameForm::Relative);
     assert_eq!(
         client
-            .get_rrset(&zone(), &dn("www.example.org"), RecordType::A)
+            .get_rrset(&zone(), &deep, RecordType::A)
             .await
             .unwrap(),
-        Some(rr(
-            "www.example.org",
-            RecordType::A,
-            Some(300),
-            &["192.0.2.1"]
-        ))
+        Some(theirs.clone())
+    );
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert!(listing.skipped.is_empty(), "{:?}", listing.skipped);
+    assert_eq!(listing.rrsets, std::slice::from_ref(&theirs));
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &www, RecordType::A, Expect::Any)
+            .await
+            .unwrap(),
+        DeleteOutcome::NotPresent
+    );
+    assert_eq!(record_writes(&mock), 0);
+
+    // The client writes the deeper name the way it reads it, and the shorter one next to it.
+    let more = rr(
+        &deep.to_string(),
+        RecordType::A,
+        Some(300),
+        &["192.0.2.9", "192.0.2.10"],
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &more, Expect::Matches(&theirs))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let post = mock.log().matching(Some("POST"), RECORDS).pop().unwrap();
+    assert_eq!(post.body_json().unwrap()["name"], "www.example.org");
+    let set = rr("www.example.org", RecordType::A, Some(300), &["192.0.2.1"]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let post = mock.log().matching(Some("POST"), RECORDS).pop().unwrap();
+    assert_eq!(post.body_json().unwrap()["name"], "www");
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &www, RecordType::A, Expect::Any)
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert!(mock.control().records().iter().any(|r| r.id == lookalike));
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &deep, RecordType::A)
+            .await
+            .unwrap(),
+        Some(more)
     );
 }
 
-/// A listing whose `total` changes between pages may have passed over a record: an error, not
-/// a shorter listing.
+/// A listing whose `total` changes between pages may have passed over a record: it is read
+/// again, and one that changes on every attempt is an error, not a shorter listing.
 #[tokio::test]
 async fn yandex_360_listing_whose_total_changes_is_protocol() {
     let (mock, client) = setup().await;
@@ -3436,12 +4193,464 @@ async fn yandex_360_listing_whose_total_changes_is_protocol() {
         record(2, "b")
     );
     let second = r#"{"records":[],"page":2,"pages":2,"perPage":2,"total":2}"#;
-    mock.faults()
-        .push(Fault::on("GET", RECORDS).respond(200, first));
-    mock.faults()
-        .push(Fault::on("GET", RECORDS).respond(200, second));
+    for _ in 0..3 {
+        mock.faults()
+            .push(Fault::on("GET", RECORDS).respond(200, first.clone()));
+        mock.faults()
+            .push(Fault::on("GET", RECORDS).respond(200, second));
+    }
     let e = client.list_rrsets(&zone()).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 6);
+}
+
+// ---- The mock's own answers (as observed at the live API on 2026-12-06) -----------------------
+
+/// One answer of the mock to a request sent as plain HTTP.
+struct Raw {
+    status: u16,
+    body: String,
+}
+
+impl Raw {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
+    }
+
+    /// The `code` and the `message` of an error body, after a check of its shape.
+    fn error(&self) -> (u64, String) {
+        let body = self.json();
+        assert!(
+            body["details"][0]["requestId"].is_string(),
+            "no request identifier: {body}"
+        );
+        (
+            body["code"].as_u64().unwrap(),
+            body["message"].as_str().unwrap().to_owned(),
+        )
+    }
+}
+
+/// Sends one HTTP/1.1 request to the mock, outside the client: for requests the client never
+/// sends. `path` starts with `/` and carries the query.
+async fn raw(
+    mock: &Yandex360Mock,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> Raw {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let base = mock.base_url();
+    let host = base
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches('/')
+        .to_owned();
+    let body = body.map(|b| b.to_string());
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\
+         Authorization: OAuth {token}\r\n"
+    );
+    if let Some(body) = &body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    request.push_str("\r\n");
+    request.push_str(body.as_deref().unwrap_or(""));
+    let mut stream = tokio::net::TcpStream::connect(&host).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    let answer = String::from_utf8(answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    assert!(
+        !head.to_ascii_lowercase().contains("transfer-encoding"),
+        "the helper reads no chunked body"
+    );
+    Raw {
+        status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+        body: body.to_owned(),
+    }
+}
+
+/// The path of the record listing of the standard seed's domain.
+const DNS: &str = "/directory/v1/org/7654321/domains/example.org/dns";
+
+/// Creates a record through the mock's API; the answer.
+async fn raw_create(mock: &Yandex360Mock, body: serde_json::Value) -> Raw {
+    raw(mock, "POST", DNS, TOKEN, Some(body)).await
+}
+
+const GENERIC: &str = "Некорректный запрос.";
+
+/// Names as the live API took them: stored in lower case and listed as sent, `@` for the
+/// domain itself; a trailing dot is refused; a full name without the dot is stored as sent.
+#[tokio::test]
+async fn yandex_360_mock_names_as_observed() {
+    use serde_json::json;
+    let (mock, client) = setup().await;
+    let a = |name: &str| json!({"type": "A", "name": name, "address": "192.0.2.1", "ttl": 300});
+    let created = raw_create(&mock, a("UP.label")).await;
+    assert_eq!(created.status, 200);
+    assert_eq!(created.json()["name"], "up.label");
+    assert!(created.json()["recordId"].is_u64());
+    let refused = raw_create(&mock, a("dot.label.example.org.")).await;
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.error(), (3, GENERIC.to_owned()));
+    let full = raw_create(&mock, a("full.label.example.org")).await;
+    assert_eq!(full.status, 200);
+    assert_eq!(full.json()["name"], "full.label.example.org");
+    for name in ["*.w.label", "_u.label", "@"] {
+        let created = raw_create(&mock, a(name)).await;
+        assert_eq!(created.status, 200, "{name}");
+        assert_eq!(created.json()["name"], name);
+    }
+    // The client reads them where the API put them.
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    let mut names: Vec<String> = listing
+        .rrsets
+        .iter()
+        .map(|s| s.name().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "*.w.label.example.org.",
+            "_u.label.example.org.",
+            "example.org.",
+            "full.label.example.org.example.org.",
+            "up.label.example.org.",
+        ]
+    );
+}
+
+/// TXT texts as the live API took them: the listed form, the trimmed spaces, the refused
+/// length and the refused duplicate; and what the client reads of each.
+#[tokio::test]
+async fn yandex_360_mock_txt_text_as_observed() {
+    use serde_json::json;
+    let (mock, client) = setup().await;
+    let txt_record =
+        |name: &str, text: &str| json!({"type": "TXT", "name": name, "text": text, "ttl": 300});
+    for (index, (sent, listed)) in [
+        ("plain", "plain"),
+        ("two words", "two words"),
+        ("semi; colon", "semi; colon"),
+        ("\"quoted\"", "\\\"quoted\\"),
+        ("in\"ner", "in\\\"ner"),
+        ("back\\slash", "back\\\\slash"),
+        (
+            "юникод",
+            "\\209\\142\\208\\189\\208\\184\\208\\186\\208\\190\\208\\180",
+        ),
+        (" lead and trail ", "lead and trail"),
+        ("a  b", "a  b"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let owner = format!("t{index}");
+        let created = raw_create(&mock, txt_record(&owner, sent)).await;
+        assert_eq!(created.status, 200, "{sent}");
+        assert_eq!(created.json()["text"], listed, "{sent}");
+        // What the client reads is what the name servers serve: the text as sent, apart from
+        // the spaces the API removed and the text whose listed form lost its last quote.
+        let read = client
+            .get_rrset(
+                &zone(),
+                &dn(&format!("{owner}.example.org")),
+                RecordType::TXT,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let value = &read.records()[0];
+        match sent {
+            "\"quoted\"" => assert!(!value.is_canonical(), "{value:?}"),
+            _ => assert_eq!(
+                value,
+                &txt(sent.trim_matches(' ')).to_data().unwrap(),
+                "{sent}"
+            ),
+        }
+    }
+    let long = raw_create(&mock, txt_record("t-long", &"a".repeat(300))).await;
+    assert_eq!(long.status, 400);
+    assert_eq!(long.error(), (3, GENERIC.to_owned()));
+    // The same text twice at one name is refused; another text there is accepted.
+    assert_eq!(
+        raw_create(&mock, txt_record("tdup", "same")).await.status,
+        200
+    );
+    let again = raw_create(&mock, txt_record("tdup", "same")).await;
+    assert_eq!(again.status, 400);
+    assert_eq!(again.error(), (3, GENERIC.to_owned()));
+    assert_eq!(
+        raw_create(&mock, txt_record("tdup", "other")).await.status,
+        200
+    );
+    assert_eq!(
+        mock.control().txt_values("tdup.example.org"),
+        ["same", "other"]
+    );
+}
+
+/// Values of the other types as the live API took them: the dot appended to a host name sent
+/// without one, NS by `target`, the CAA fields, SRV, AAAA, and the refusals of a type outside
+/// the enum, a missing TTL and an address that is none.
+#[tokio::test]
+async fn yandex_360_mock_values_as_observed() {
+    use serde_json::json;
+    let (mock, client) = setup().await;
+    for (body, field, stored) in [
+        (
+            json!({"type": "CNAME", "name": "c-dot", "target": "target.example.net.", "ttl": 300}),
+            "target",
+            "target.example.net.",
+        ),
+        (
+            json!({"type": "CNAME", "name": "c-nodot", "target": "target.example.net", "ttl": 300}),
+            "target",
+            "target.example.net.",
+        ),
+        (
+            json!({"type": "CNAME", "name": "c-rel", "target": "www", "ttl": 300}),
+            "target",
+            "www.",
+        ),
+        (
+            json!({"type": "MX", "name": "m-nodot", "exchange": "mx.example.net", "preference": 10, "ttl": 300}),
+            "exchange",
+            "mx.example.net.",
+        ),
+        (
+            json!({"type": "NS", "name": "ns-target", "target": "ns.example.net.", "ttl": 300}),
+            "target",
+            "ns.example.net.",
+        ),
+        (
+            json!({"type": "CAA", "name": "caa", "flag": 0, "tag": "issue", "value": "letsencrypt.org", "ttl": 300}),
+            "value",
+            "letsencrypt.org",
+        ),
+        (
+            json!({"type": "AAAA", "name": "v6", "address": "2001:db8::1", "ttl": 300}),
+            "address",
+            "2001:db8::1",
+        ),
+        (
+            json!({"type": "SRV", "name": "_sip._tcp", "target": "sip.example.net.", "port": 5060, "priority": 10, "weight": 20, "ttl": 300}),
+            "target",
+            "sip.example.net.",
+        ),
+    ] {
+        let created = raw_create(&mock, body.clone()).await;
+        assert_eq!(created.status, 200, "{body}");
+        assert_eq!(created.json()[field], stored, "{body}");
+    }
+    for (body, message) in [
+        (
+            json!({"type": "NS", "name": "ns-nsdname", "nsdname": "ns.example.net.", "ttl": 300}),
+            "target missing",
+        ),
+        (
+            json!({"type": "NS", "name": "ns-bare", "ttl": 300}),
+            "target missing",
+        ),
+        (
+            json!({"type": "TLSA", "name": "tlsa", "ttl": 300}),
+            "invalid type",
+        ),
+        (
+            json!({"type": "A", "name": "nottl", "address": "192.0.2.61"}),
+            "invalid ttl",
+        ),
+        (
+            json!({"type": "A", "name": "bad", "address": "not-an-address", "ttl": 300}),
+            GENERIC,
+        ),
+    ] {
+        let refused = raw_create(&mock, body.clone()).await;
+        assert_eq!(refused.status, 400, "{body}");
+        assert_eq!(refused.error(), (3, message.to_owned()), "{body}");
+    }
+    // The client reads every one of them as the value the name servers served.
+    for (owner, rtype, text) in [
+        ("c-nodot", RecordType::CNAME, "target.example.net."),
+        ("c-rel", RecordType::CNAME, "www."),
+        ("m-nodot", RecordType::MX, "10 mx.example.net."),
+        ("ns-target", RecordType::NS, "ns.example.net."),
+        ("caa", RecordType::CAA, "0 issue \"letsencrypt.org\""),
+        ("v6", RecordType::AAAA, "2001:db8::1"),
+        ("_sip._tcp", RecordType::SRV, "10 20 5060 sip.example.net."),
+    ] {
+        let read = client
+            .get_rrset(&zone(), &dn(&format!("{owner}.example.org")), rtype)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.records(), [rdata(rtype, text)], "{owner}");
+    }
+}
+
+/// Paging and errors as the live API answered: ten records a page without `perPage`, any
+/// `perPage` from 1 in the record listing and at most 10 in the domain listing, `400` for a
+/// zero, an empty page past the end; `404`, `403` and `401` in the observed shape.
+#[tokio::test]
+async fn yandex_360_mock_paging_and_errors_as_observed() {
+    let (mock, _client) = setup().await;
+    for index in 0..14 {
+        mock.control().insert_fields(
+            "example.org",
+            &format!("p{index}"),
+            "A",
+            serde_json::json!({ "address": format!("192.0.2.{index}") }),
+            300,
+        );
+    }
+    let get = |path: String| {
+        let mock = &mock;
+        async move { raw(mock, "GET", &path, TOKEN, None).await }
+    };
+    let counts = |answer: &Raw| {
+        let body = answer.json();
+        (
+            body["records"].as_array().unwrap().len(),
+            body["page"].as_u64().unwrap(),
+            body["pages"].as_u64().unwrap(),
+            body["perPage"].as_u64().unwrap(),
+            body["total"].as_u64().unwrap(),
+        )
+    };
+    assert_eq!(counts(&get(DNS.to_owned()).await), (10, 1, 2, 10, 14));
+    let mut ids = Vec::new();
+    for page in 1..=7 {
+        let answer = get(format!("{DNS}?page={page}&perPage=2")).await;
+        assert_eq!(counts(&answer), (2, page, 7, 2, 14));
+        for record in answer.json()["records"].as_array().unwrap() {
+            ids.push(record["recordId"].as_u64().unwrap());
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 14);
+    for per_page in [50, 51, 100, 1000] {
+        let answer = get(format!("{DNS}?perPage={per_page}")).await;
+        assert_eq!(counts(&answer), (14, 1, 1, per_page, 14));
+    }
+    assert_eq!(
+        counts(&get(format!("{DNS}?page=999&perPage=2")).await),
+        (0, 999, 7, 2, 14)
+    );
+    for (query, parameter) in [("perPage=0", "perPage"), ("page=0&perPage=2", "page")] {
+        let refused = get(format!("{DNS}?{query}")).await;
+        assert_eq!(refused.status, 400, "{query}");
+        assert_eq!(
+            refused.error(),
+            (
+                3,
+                format!(
+                    "Ошибка проверки поля \"{parameter}\": Ошибка проверки поля \"\": invalid_value"
+                )
+            )
+        );
+    }
+    let domains = "/directory/v1/org/7654321/domains";
+    assert_eq!(get(format!("{domains}?page=1&perPage=1")).await.status, 200);
+    let refused = get(format!("{domains}?page=1&perPage=11")).await;
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.error().0, 3);
+
+    // Errors.
+    let gone = raw(&mock, "DELETE", &format!("{DNS}/1"), TOKEN, None).await;
+    assert_eq!(gone.status, 404);
+    assert_eq!(gone.error(), (5, "Ресурс не найден.".to_owned()));
+    let missing =
+        get("/directory/v1/org/7654321/domains/nosuch.invalid/dns?page=1&perPage=2".to_owned())
+            .await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.error(), (5, "Ресурс не найден.".to_owned()));
+    let other =
+        get("/directory/v1/org/1/domains/example.org/dns?page=1&perPage=2".to_owned()).await;
+    assert_eq!(other.status, 403);
+    assert_eq!(
+        other.error(),
+        (
+            7,
+            "Доступ запрещён. Возможно, у приложения недостаточно прав для данного действия."
+                .to_owned()
+        )
+    );
+    let denied = raw(
+        &mock,
+        "GET",
+        &format!("{DNS}?page=1&perPage=2"),
+        "wrong",
+        None,
+    )
+    .await;
+    assert_eq!(denied.status, 401);
+    assert_eq!(denied.error(), (16, "Не авторизован.".to_owned()));
+    let deleted = raw(
+        &mock,
+        "DELETE",
+        &format!("{DNS}/{}", mock.control().records()[0].id),
+        TOKEN,
+        None,
+    )
+    .await;
+    assert_eq!((deleted.status, deleted.body.as_str()), (200, "{}"));
+}
+
+/// The client's errors for the mock's answers in the observed shape: the provider's code and
+/// message reach a refusal, and the statuses keep their kinds.
+#[tokio::test]
+async fn yandex_360_observed_errors_are_classified() {
+    let (mock, client) = setup().await;
+    // A domain that is not delegated (the mock's invention for the status) is refused with
+    // the generic body.
+    mock.control().insert_domain("parked.test", false);
+    let e = client
+        .get_rrset(&dn("parked.test"), &dn("www.parked.test"), RecordType::A)
+        .await
+        .unwrap_err();
+    match &e {
+        Error::Rejected { status, detail, .. } => {
+            assert_eq!(*status, Some(400));
+            assert_eq!(detail.as_str(), GENERIC);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.provider_code().map(|c| c.as_str()), Some("3"));
+    // A domain the organization does not hold: `404`, the zone is not found.
+    let e = client
+        .get_rrset(
+            &dn("nosuch.invalid"),
+            &dn("www.nosuch.invalid"),
+            RecordType::A,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::ZoneNotFound { .. }), "{e:?}");
+    // Another organization, and a token the API does not accept.
+    let mut config = settings(mock.base_url());
+    config.org_id = "1".into();
+    let other = Yandex360::new(config, credentials(TOKEN), &context()).unwrap();
+    let e = other
+        .get_rrset(&zone(), &dn("www.example.org"), RecordType::A)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Forbidden, "{e:?}");
+    let wrong = client_with(&mock, "wrong-token", &context());
+    let e = wrong
+        .get_rrset(&zone(), &dn("www.example.org"), RecordType::A)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Auth, "{e:?}");
 }
 
 // ---- Link to the DNS mock ----------------------------------------------------------------------
@@ -3475,8 +4684,68 @@ mod dns_link {
         assert_eq!(link.skipped(), 0);
     }
 
+    /// TXT values with a space, a semicolon, a quote, a backslash and text outside ASCII are
+    /// served octet for octet, and what the client reads from the listing's escaped form is
+    /// what the inspector's question sees.
+    #[tokio::test]
+    async fn yandex_360_txt_values_outside_plain_ascii_are_served_as_written() {
+        let (mock, client) = setup().await;
+        let dns = DnsMock::start(Role::Authoritative).await;
+        let link = link(&mock, &dns, LinkOptions::new());
+        let written = [
+            "two words",
+            "semi; colon",
+            "in\"ner",
+            "back\\slash",
+            "юникод",
+        ];
+        for value in written {
+            add(&client, value).await.unwrap();
+        }
+        link.settled().await;
+        assert_eq!(link.skipped(), 0);
+        let mut served = values(ask(dns.addr(), NAME, RecordType::TXT).await);
+        served.sort_by_key(ToString::to_string);
+        let mut expected: Vec<_> = written
+            .iter()
+            .map(|v| super::txt(v).to_data().unwrap())
+            .collect();
+        expected.sort_by_key(ToString::to_string);
+        assert_eq!(served, expected);
+        let read = client
+            .get_rrset(&zone(), &super::name(), RecordType::TXT)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut read = read.records().to_vec();
+        read.sort_by_key(ToString::to_string);
+        assert_eq!(read, expected);
+    }
+
+    /// A CAA set written through the client, its value sent without quotes, is served as the
+    /// property value.
+    #[tokio::test]
+    async fn yandex_360_caa_is_served_with_its_value_quoted() {
+        let (mock, client) = setup().await;
+        let dns = DnsMock::start(Role::Authoritative).await;
+        let link = link(&mock, &dns, LinkOptions::new());
+        let caa = rr(
+            "caa.example.org",
+            RecordType::CAA,
+            Some(300),
+            &["0 issue \"letsencrypt.org\""],
+        );
+        client.set_rrset(&zone(), &caa, Expect::Any).await.unwrap();
+        link.settled().await;
+        assert_eq!(link.skipped(), 0);
+        assert_eq!(
+            values(ask(dns.addr(), "caa.example.org", RecordType::CAA).await),
+            [rd(RecordType::CAA, "0 issue \"letsencrypt.org\"")]
+        );
+    }
+
     /// Host names, stored with or without the trailing dot, are served fully qualified; a domain
-    /// that is not delegated, and NS records, are not published.
+    /// that is not delegated, and a record that lacks the field of its type, are not published.
     #[tokio::test]
     async fn yandex_360_names_in_values_are_served_fully_qualified() {
         let (mock, client) = setup().await;

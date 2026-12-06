@@ -6,7 +6,621 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
-Nothing yet.
+### Added
+
+The inspector's additions below are additive: no existing call changes its signature or its
+behavior, and an application that uses none of them needs no change.
+
+- Discovery of a zone's name servers from the root, without any resolver:
+  `NsDiscovery::Iterative(roots)`, and `NsDiscovery::from_root()` for it with the root hints
+  compiled into the crate (`inspector::ROOT_SERVERS`, the thirteen root servers over IPv4 and IPv6
+  as IANA publishes them). The inspector follows the delegations from the root to the zone, takes
+  the zone's own NS set from one of its servers, and establishes each name server's address the same
+  way. Glue is used only on the way down, only for names the referring server answers for, and only
+  where the address policy accepts the address. A discovery asks at most 160 questions, one at a
+  time, within `discovery_timeout`. `InspectorConfig::ip_families` decides which root servers, glue
+  and address records are used. Discovery through resolvers is unchanged and remains the default.
+  The root hints are a setting, so a test can point them at a stub server.
+- The crate does not fall back to resolvers when the root cannot be reached. The error says so
+  (below), and the application chooses what to ask instead, for example `query_recursive`.
+- `InspectorError::NoNameServers` has a field `cause`, a `DiscoveryFailure`: `TimedOut`,
+  `RootUnreachable` (no root server gave a usable answer), `NotDelegated` (a server answered with
+  authority that the name is not a delegated zone) or `Other`. `RootUnreachable` and `NotDelegated`
+  come from discovery from the root only. `InspectorError::is_retryable()` is false for
+  `NotDelegated`.
+- `Inspector::discover` returns a `Discovery`: the name servers of a zone together with their zone
+  and an `NsSource` that says where the list came from (`Static`, `Recursive` or `Iterative`).
+  `Inspector::observe_at` and `Inspector::wait_at` ask exactly the servers of a `Discovery`, without
+  a discovery of their own and without the cache, so a check made of several calls reads all of its
+  rows from one list. `Report` has a field `source`.
+- `Inspector::within(budget)` returns a `Within`: the same calls (`discover`, `name_servers`,
+  `query_server`, `query_recursive`, `observe`, `observe_at`, and the CNAME lookup for
+  `dns01::follow_cname`) with one deadline for all of them, `budget` after the call to `within`. A
+  question the deadline cuts is `Answer::Timeout` and the answers that arrived in time are kept; a
+  discovery it cuts is `NoNameServers` with the cause `TimedOut`. `Within::remaining` says how much
+  of the budget is left.
+- `Inspector::discover_zone_of(name)` finds the zone an arbitrary name belongs to and that zone's
+  name servers, for a name whose apex the application does not know (a mail exchanger, a PTR name, a
+  subdomain, the target of a CNAME). The result is a `Discovery` whose `zone()` is the apex; it pins
+  `observe_at` and `wait_at` like the result of `discover`. The name does not have to exist; a name
+  below a delegated child zone belongs to the child; an empty non-terminal and a name that is a
+  CNAME belong to the zone that holds them. The zone is read from the answer to `name SOA`: from the
+  servers the delegations lead to (`Iterative`), from the resolvers (`Recursive`), or from the
+  servers of the static list (`Static`, where a stub has to answer SOA questions with the zone's SOA
+  record in the answer or the authority section). `discover(zone)` is unchanged. The zone found for
+  a name is cached for `ns_cache_ttl`, like the list.
+- `Inspector::resolve(question)` asks a question at the authoritative servers of the zone its name
+  belongs to and follows CNAME records, also into other zones. The `Resolution` holds one
+  `ChainLink` per name asked (the name, its zone, the source of the server list, the answer of every
+  server) and a `ChainEnd` (`Answered`, `Loop`, `TooLong`, `Conflict`, `InvalidTarget`, `Failed`).
+  The limit and the loop rule are those of `dns01::follow_cname`; the limit is the new setting
+  `InspectorConfig::max_cname_links` (default 8, at most `InspectorConfig::CNAME_LINKS_CEILING`,
+  16). A CNAME that some servers of a zone answer and others do not is followed, and
+  `ChainLink::servers_agree()` is false for that name.
+- `Discovery::from_delegation()` and the field `Report::from_delegation` say when a list of name
+  servers is the delegation the zone's parent holds and not the zone's own NS set: discovery from
+  the root returns that list when no delegated server answers for the zone. Such a list is never
+  shortened: a delegation with an NS value that cannot be read, with more than 16 NS names or with
+  more than 8 glue addresses of one name and family is an error, as for the zone's own NS set.
+- `Within` has `discover_zone_of`, `resolve`, `wait` and `wait_at`. A wait through `Within` ends at
+  the earlier of its own timeout and the deadline, with discovery counted against the deadline;
+  `Report` has a field `deadline_reached`, true when the deadline ended the wait.
+- `InspectorConfig::root_unreachable_ttl` (default zero, off): how long a discovery from the root
+  that ended with `RootUnreachable` is remembered. Until then every discovery from the root fails at
+  once with that cause and sends nothing, and `InspectorError::NoNameServers` says so in its new
+  field `remembered`, the age of the remembered failure.
+- A walk from the root gives up at the root after two root servers that do not answer, instead of
+  waiting for each of the thirteen in turn: a root that drops DNS is reported as `RootUnreachable`
+  after two query timeouts (6 s with the defaults) where the discovery timeout used to end the
+  discovery first, with the cause `TimedOut`. A root server that answers something unusable costs no
+  time and does not count.
+- A walk from the root that finds no server of a zone cut to ask says how many of the cut's
+  addresses the address policy refused, for which reasons, and names
+  `InspectorConfig::allow_private_addresses`.
+- `zonewright-mock`: a `DnsMock` in the role `Recursive` puts the SOA record of the closest name at
+  or above the name a negative answer ends at into the authority section, when the data holds one,
+  as a resolver passes on the SOA of the zone that answered. Without such a record the authority
+  section is empty as before.
+- A test, `tests/feature_isolation.rs`, that keeps two promises about a build with the feature
+  `inspector` alone (README, "Inspector"): it depends on no HTTP stack, no TLS stack and no provider
+  code, and the requirement on `hickory-proto` is a compatible range, so that an application on the
+  same release line resolves one copy.
+
+The additions to the metadata and the errors below answer findings of an application that builds its
+account forms from `ProviderMeta` and calls the clients. They add items; what they change in the
+existing metadata is listed under "Changed".
+
+- `Error::detail(&self) -> Option<&Detail>`: the text of an error without the prefix of its kind,
+  for the nine kinds that carry one (`Config`, `InvalidInput`, `Auth`, `Forbidden`,
+  `PreconditionFailed`, `Conflict`, `Transient`, `Rejected`, `Protocol`), `None` for the others. An
+  application that stored the detail by matching every variant, with `Display` as the fallback,
+  calls it instead; a variant with a detail that a later version adds is covered.
+- `ProviderMeta::constraints`, a list of `FieldConstraint`: the rules of a provider's configuration
+  that involve more than one key. `FieldConstraint::ExactlyOne(keys)`, `AtLeastOne(keys)` and
+  `AllOrNone(keys)`, with `FieldConstraint::keys` and `FieldConstraint::holds(given)`;
+  `ProviderMeta::violated_constraints(given)` returns the constraints a set of given keys breaks.
+  Declared: Selectel v2, exactly one of `project_id` and `project_name`; Yandex Cloud, at least one
+  of `folder_id` and `zone_ids`; reg.ru, `tls_cert_pem` and `tls_key_pem` together or not at all.
+  The clients enforced these rules before; only the help texts stated them. A conformance test
+  builds each client with every combination of the keys and compares the result with the
+  declaration.
+- `FieldKind::Json { shape }` with `JsonShape::Object` and `JsonShape::ObjectOrArray`: the field
+  takes a JSON document, as a string holding its text. See "Changed" for the fields that have it.
+- `FieldKind::MAX_SAFE_INTEGER` (2^53 − 1): no bound of a `FieldKind::Integer` lies beyond it in
+  either direction, so the bounds are exact in a consumer that reads JSON numbers as doubles. A
+  conformance test holds every integer field to it.
+- `Capabilities::list_is_transfer`: `list_rrsets` is a zone transfer (AXFR) from a DNS server, which
+  the server's operator may log or refuse. True for RFC 2136, false for every other provider.
+- `Capabilities::cancel_safe`: dropping the future of a call leaves nothing behind that later calls
+  do not settle on their own. False for nic.ru, where a write dropped after its first edit was sent
+  can leave staged changes that make the client refuse the zone until they are committed or rolled
+  back by hand; true for every other provider. An application must not drop a call where it is
+  false.
+- Documentation, without a change of behavior:
+  - every `#[non_exhaustive]` enum of the metadata (`FieldKind`, `JsonShape`, `FieldConstraint`,
+    `TypeSet`, `Preconditions`, `TtlSupport`, `ProviderDefaultTtl`, `ValueGuarantee`) says how an
+    application reads a variant it does not know;
+  - `RrSet::new`, `RecordData::is_canonical` and `Provider::set_rrset` say what a write does with a
+    non-canonical member: one the rrset at the provider holds with exactly that text is left as the
+    provider has it, and one it does not hold is `Error::InvalidInput` after the read and before any
+    write;
+  - `Capabilities::txt_plain_only` says what the flag tells about `set_rrset` of a TXT set;
+  - the `Provider` trait and `Error::maybe_applied` say that the crate has no way to tell whether a
+    dropped or expired write is still in flight, why, and what an application does instead (design
+    section 13.3, decision 114);
+  - `ContextOptions` says what is not adjustable: the number of attempts of a request and the TLS
+    configuration (design section 13.3, decisions 113 and 66);
+  - `PROVIDERS.md` says that the Selectel v2 client, configured with `project_name`, needs the
+    project's ID from the identity service's token answer, which an emulation has to state.
+
+### Changed
+
+- DigitalOcean: TXT values with a space, a double quote, text outside ASCII and more than 255 octets
+  are written, by `set_rrset` and by the TXT value operations; `txt_plain_only` is false for this
+  provider. The live API takes the `data` of a TXT record as the value itself, states it back as
+  sent and serves its octets, a long value in strings of 255 (observed on 2026-12-06). Refused with
+  `Error::InvalidInput` before any request: a value with a backslash, which the API refuses, a value
+  that is not UTF-8, an empty value, a value with a control character and one with a space at either
+  end. Reading changes with it: `data` that begins with a double quote is the value with its quotes,
+  as the name servers serve it, and no longer zone-file text, so a record someone created with
+  `"v=spf1 -all"` in quotes reads as that text with the quotes.
+- DigitalOcean: the largest TTL the client accepts is 2147483647 seconds instead of 86400, in the
+  `ttl` setting, in a write and in the provider's metadata (`TtlSupport::PerRecord` and the `ttl`
+  field). The old bound was an assumption; the live API stored a TTL of 86401, 604800 and 2147483647
+  as sent and refused one below 30 (observed on 2026-12-06). A write with a TTL above 86400,
+  `Error::InvalidInput` until now, is sent.
+- Porkbun: the largest TTL the client accepts is 86400 seconds; it was 2147483647. The live API
+  refuses anything larger with an error that names no reason (observed on 2026-12-06), so a setting
+  or an rrset with a larger TTL is now refused before any request (`Error::Config`,
+  `Error::InvalidInput`), and `Capabilities::ttl` and the `ttl` field's bounds say 86400.
+
+- Metadata an application reads, changed in ways that need a look when upgrading. No signature
+  changed: `ProviderMeta`, `Capabilities` and the enums are `#[non_exhaustive]`, so the new fields
+  and variants compile everywhere, and what changes is what a `match` or a generated form meets.
+  - Five fields that hold a JSON document have the kind `FieldKind::Json` where they had
+    `FieldKind::Multiline`: Yandex Cloud `zone_ids` and `authorized_key`, Google Cloud DNS
+    `managed_zones` and `service_account_key` (shape `Object`), and acme-dns `registrations` (shape
+    `ObjectOrArray`). `FieldKind::Multiline` now stands for text that is not JSON (the two PEM
+    fields of reg.ru). An application that matches on `FieldKind` adds an arm for `Json`, rendered
+    as a multi-line input whose text is sent as a string; without the arm these fields, three of
+    them required, fall into its arm for unknown kinds. The values the clients accept are unchanged.
+  - DNSimple `account_id`: the upper bound of the field is `FieldKind::MAX_SAFE_INTEGER`
+    (9007199254740991) where it was `i64::MAX`, which a browser cannot hold in a number. The client
+    accepts what it accepted; a form that validates against the metadata refuses an identifier above
+    the new bound.
+  - Selectel v2 `project_name`: the help text also says that the client takes the project's ID from
+    the identity service's token answer.
+
+- `Error::RateLimited` has a new field `code`, and `Error::provider_code` returns it: a provider
+  with several limits names the one that was reached. reg.ru's client carries it
+  (`IP_EXCEEDED_ALLOWED_CONNECTION_RATE` or `ACCOUNT_EXCEEDED_ALLOWED_CONNECTION_RATE`); the other
+  clients have no such code to give.
+
+- reg.ru: the client follows what its live API was observed to do on 2026-12-06 (live tests and two
+  probes; the observations are recorded in the code and in section 13.4 of the design, items 21, 24,
+  30 and 43).
+  - The record-level operations read and write CNAME, MX, NS, SRV and CAA besides A, AAAA and TXT;
+    `Capabilities::record_types` lists them. A listing reports MX and SRV rrsets as values (they
+    were in `skipped` as `NotPlainRecords`) and CNAME, NS and CAA rrsets as canonical data (they
+    were non-canonical). HTTPS is read and not written: `record_types` and `read_only_types` list
+    it, `get_rrset` returns an HTTPS rrset, and a listing reports one as values where its content
+    has the one form that was observed (it was in `skipped`) and as non-canonical data otherwise.
+  - TXT values: `Capabilities::txt_plain_only` is now false. The API does not enforce the
+    alphanumeric-only rule of its documentation, so the TXT value operations and `set_rrset` take
+    printable ASCII with spaces and `"` inside, of any length the API takes. They refuse a value
+    with `\` (the name servers serve the text without it), a value with a `"` at either end (the API
+    strips quotes around a text), a value with a space at either end, and anything outside printable
+    ASCII. A listed TXT text with a `\` is no longer read as a value: it is non-canonical data at
+    the record level and a foreign value to the TXT value operations.
+  - Every add is followed by a read of the zone, as every removal already was: an operation makes
+    one more request for each record it creates. An add the API answered `success` whose record is
+    not listed afterwards is `Error::Protocol`.
+  - `min_request_interval_ms` defaults to 3000 (was 1000), the average the documented limit of 1200
+    requests an hour allows. With requests 1 s apart the API refused every request after the
+    twelfth, for more than a quarter of an hour. An application that set the interval itself keeps
+    its value.
+  - `ProviderMeta::default_propagation_timeout` is 600 s (was none): a change took up to 297 s to
+    reach every name server.
+  - After a removal, the read that confirms it also looks for the other records of the name and type
+    that were listed before: when one is missing the operation fails with `Error::Protocol` and
+    `maybe_applied` instead of reporting success. How the API matches a removal's content was
+    observed for one case, so a removal that takes more is not passed over; another writer that
+    removes its own record at that moment causes the same error. A removal content of nothing but
+    white space and double quotes is refused before any request, like an empty one.
+  - A removal the API answers `RR_NOT_FOUND` is no longer `Error::Rejected` when the record is gone
+    (another writer removed it): the operation succeeds. When the record is still listed the error
+    is `Error::Protocol`, as for a removal answered `success` that removed nothing.
+  - `zonewright-mock`: the reg.ru mock answers as the live API was observed to. Errors about a
+    function's parameters come in the entry of the domain; `zone/add_txt` takes printable ASCII and
+    stores nothing for a text the name holds in any letter case; a removal that matches nothing is
+    `RR_NOT_FOUND`, and one of an MX, NS or SRV record needs `priority`; the listing states `prio`
+    as a number and holds the zone's own NS records; names are stored in lower case; quotes around a
+    TXT text are stripped; `zone/add_https` exists and `zone/add_svcb` is refused; published records
+    have the TTL 86400, and a TXT text is published without its backslashes. `Seed` has a field
+    `name_servers` and `Record` a field `prio`; `Control::add_record_with_prio` and
+    `Control::remove_records` are new. A test that relied on an earlier default (a second copy of a
+    text being stored, `success` for a removal that matches nothing, a refusal of a hyphen in a
+    text) has to change.
+- Yandex 360, nic.ru, reg.ru, Timeweb Cloud, Porkbun, Cloudflare and DigitalOcean are verified
+  against the live API (runs of 2026-12-06): `ProviderMeta::verified` is now true for the seven, and
+  `PROVIDERS.md` lists what the runs covered and what they did not.
+- Yandex Cloud is verified against the live API (runs of 2026-12-06): `ProviderMeta::verified` is
+  now true for it, and `PROVIDERS.md` lists what the runs covered and what they did not.
+- Selectel v2: what "verified" covers is widened from TXT values to the record level by the runs of
+  2026-12-06; `PROVIDERS.md` lists it.
+- Gcore is verified against the live API (runs of 2026-12-05 and 2026-12-06):
+  `ProviderMeta::verified` is now true for it, and `PROVIDERS.md` lists what the runs covered. The
+  client's behavior is unchanged; the observations are recorded in the code and in section 13.4 of
+  the design (item 31). `PROVIDERS.md` now states the TTL range and that the account's plan sets a
+  higher minimum (120 on the Free plan), below which the API refuses the write (`Rejected`).
+- A question of a discovery from the root that is answered with a referral has the kind `referral`
+  in its `tracing` event. No existing event changes.
+- Selectel v2: the record-level operations read and write DNAME, HTTPS and SVCB (they were listed
+  only). The live API takes HTTPS and SVCB content only in its own spelling: parameters in key
+  order, the `alpn` value unquoted, the `ech` and `keyNNNNN` values quoted (observed on 2026-12-06).
+  The client writes that spelling: a priority and a target, and in service mode `mandatory`, `alpn`
+  (identifiers of ASCII letters, digits, `/` and `.`), `no-default-alpn`, `port`, `ipv4hint`, `ech`,
+  `ipv6hint` and `keyNNNNN` (a value of ASCII letters and digits). The spelling of
+  `no-default-alpn`, `ech` and `keyNNNNN` is the one the API stated when it refused another; no
+  write with them has been observed. Any other value (another character in an `alpn` identifier or a
+  `keyNNNNN` value, parameters in alias mode) is refused before any request with
+  `Error::InvalidInput`; one the rrset already holds is kept as it is. `get_rrset`, `set_rrset` and
+  `delete_rrset` of these three types answered `Error::UnsupportedRecordType` before.
+- Selectel v2: a listing that comes in more than one page (more than 1000 zones, or 1000 rrsets of a
+  zone or under a name filter) is returned only when its pages agree: no identifier twice, and as
+  many items as every page stated. The live API was observed to repeat an rrset at a page boundary
+  and to leave another out (2026-12-06, pages of 2). The client then reads the whole listing again,
+  up to three times, and fails with `Error::Protocol` when no attempt is consistent. Before, such a
+  listing was returned with the rrset missing. A listing of one page is unchanged.
+- Selectel v2: `Capabilities::txt_plain_only` is false. `add_txt_value` and `remove_txt_value` take
+  a value of any bytes (see "Fixed").
+- Selectel v2: an error for a `401` of the DNS API carries the title of the HTML page the API
+  answers with ("401 Authorization Required"), where it carried the beginning of the page's markup.
+- Selectel v2: the runs of 2026-12-06 against the live API are recorded in `PROVIDERS.md`, in the
+  code and in section 13.4 of the design (items 17, 21 and 44).
+- `zonewright-mock`: the Selectel v2 mock answers as the live API was observed to on 2026-12-06.
+  Error bodies carry the API's codes (`bad_request`, `rrset_not_found`, `zone_not_found`,
+  `this_rrset_is_already_exists`) and texts; an unknown record type is `400` with `location`, where
+  it was `422`; an invalid token is answered with the API's HTML page (`UNAUTHORIZED_PAGE`, new);
+  two equal contents in one write are refused with `422`; TXT content must be quoted strings
+  separated by one space; DNAME, HTTPS and SVCB content is checked, and content that is not in the
+  API's spelling is refused as the API refuses it; `limit` outside 1 to 1000, a `ttl` above 604800
+  and an empty `records` list are `400` with `location`, where they were `422`; a `ttl` of 59 is
+  accepted. `Control::repeat_at_page_boundaries` (new) makes page requests repeat an item and leave
+  one out, as the live API did. The module documentation lists what is observed and what is still
+  invented. A test that relied on the earlier texts or on equal contents being accepted has to
+  change.
+- Yandex Cloud: the client follows what the live API was observed to do on 2026-12-06 (a probe of
+  plain requests, the listing, and the zone's name servers; the observations are recorded in the
+  client's modules and in sections 11.2, 11.3 and 13.4 of the design, where item 26 and the Yandex
+  Cloud parts of items 17, 40 and 41 are settled). The provider is listed as verified (above), and
+  `PROVIDERS.md` says what the runs covered.
+- Yandex Cloud: `Capabilities::txt_plain_only` is false. `add_txt_value` and `remove_txt_value` take
+  a value of any bytes, and `set_rrset` writes a TXT value with `"`, `\` or a byte outside printable
+  ASCII, which it refused with `Error::InvalidInput` before. Such a value is sent as quoted strings
+  of at most 255 octets with the escapes `\"`, `\\` and `\DDD`; text outside ASCII is never sent as
+  such, because the API refuses it. A plain value is still written unquoted by the value operations.
+  A value whose text does not fit one data element of 1024 characters is `Error::InvalidInput`.
+- Yandex Cloud: the record-level operations read and write TLSA, and `Capabilities::record_types`
+  lists it; `get_rrset`, `set_rrset` and `delete_rrset` of TLSA answered
+  `Error::UnsupportedRecordType` before. The provider's documentation does not list the type and
+  earlier versions of this crate said the API does not accept it; the live API accepted a TLSA
+  record set.
+- Yandex Cloud: a CNAME target or an MX exchange that the API returns without the trailing dot is
+  read as the canonical absolute name (`www` as `www.`), which is what the provider's name servers
+  serve; it was non-canonical data before. A `set_rrset` that asks for that value is now `Unchanged`
+  and leaves the provider's text alone, where it replaced the record before, and `Expect::Matches`
+  with the absolute value holds. In values of other types such a name, and `@` in any value, are
+  still non-canonical data.
+- Yandex Cloud: requests name a record set by its absolute lowercase name with the trailing dot, the
+  zone's own name at the apex. They carried the name relative to the zone and `@` for the apex
+  before; the API takes a name without the trailing dot as relative even when it ends with the
+  zone's name, and `@` was never observed.
+- `zonewright-mock`: the Yandex Cloud mock answers as the live API was observed to on 2026-12-06,
+  and its module documentation separates what is documented, observed and invented. An
+  `updateRecordSets` is answered with an operation that is already done and carries the applied diff
+  (`Control::set_operation_polls` still makes it pending, which the API documents and the run did
+  not show; the default was one poll). A failed condition of the strict call is `400` with code 9
+  and one of the three observed messages (it was `404`, `400` and `409`); a missing record set, an
+  unknown zone identifier, a request without a live token and a folder that does not exist answer
+  with the observed status, code and message (the folder was `403`). A record set name without the
+  trailing dot is relative to the zone even when it ends with the zone's name, and a name with an
+  uppercase letter is refused, where the mock lowercased it. TXT data are stored as sent, also
+  unquoted with spaces, `;` or parentheses, and a string of more than 255 octets is split (both were
+  refused); text outside ASCII and equal elements are refused with the observed messages; TLSA is
+  accepted. The published form of TXT data is the master-file reading the name servers were seen to
+  serve. A JWT is refused for a lifetime over an hour with the observed message, and no longer for
+  an `iat` more than a minute ahead of the clock. New: `Control::update_record_sets`, a plain
+  `updateRecordSets` by another writer.
+- Yandex Cloud: `live_yandex_cloud_assumptions` passed against the live API on 2026-12-06 with the
+  changes above, and a second probe of the same day is followed too. An SRV, HTTPS or SVCB target
+  that the API returns without the trailing dot is read as the canonical absolute name, like a CNAME
+  target and an MX exchange (observed for SRV and HTTPS; SVCB by its shared form). TXT data
+  `"a""b"`, two quoted strings with nothing between them, read as the value `ab`, as the name
+  servers serve them; they were non-canonical data before. A CAA value whose text needs an escaped
+  quote is written (`Error::InvalidInput` before); a CAA value with `\` or a byte outside printable
+  ASCII still is not.
+- `zonewright-mock`: the Yandex Cloud mock follows the second probe of 2026-12-06. `@` as a record
+  set name is the zone (now observed); a name outside the zone is `400` with code 9 and the observed
+  message (it was code 3); `getRecordSet` answers an uppercase name and a name outside the zone with
+  `404` (it was `400`). Refused with the observed messages: `@` as a value of a type that holds a
+  name, two TXT elements that spell one value differently, an element of more than 1024 characters,
+  a `pageSize` over 1000, a page token that is not a number. Accepted where they were refused:
+  `pageSize=0` (the default applies), TXT `"a""b"`, a CAA value with an escaped quote, a quoted
+  HTTPS or SVCB `alpn`.
+- Timeweb Cloud: the record-level operations read and write SRV (it was listed as non-canonical
+  data, and `get_rrset`, `set_rrset` and `delete_rrset` answered `Error::UnsupportedRecordType`);
+  `Capabilities::record_types` includes it. The live API takes the service and the protocol as
+  fields, has no field for the weight and serves 0 (observed on 2026-12-06). So an SRV rrset is
+  written at a name that begins with the two labels (`_sip._tcp.<name>`, each beginning with an
+  underscore) and only with the weight 0; anything else is `Error::InvalidInput` before any request.
+  A record reads as `<priority> 0 <port> <host>.`.
+- Timeweb Cloud: `Capabilities::txt_plain_only` is false. `add_txt_value`, `remove_txt_value` and a
+  TXT value of `set_rrset` take printable ASCII without `"` and `\`, with no space at either end and
+  no two spaces in a row, of any length, where they took plain values only (no space, at most 255
+  octets). The live API stores such a value as sent and serves one over 255 octets as several
+  strings (observed on 2026-12-06 for values with spaces and of 300 characters); it refuses `"`, `\`
+  and text outside ASCII and trims spaces at the ends, so the client refuses those before any
+  request with `Error::InvalidInput`.
+- Timeweb Cloud: `set_rrset` refuses, with `Error::InvalidInput` and before any request, three kinds
+  of record the live API accepts and does not publish (observed on 2026-12-06), all at names whose
+  leftmost label begins with an underscore. An A or AAAA rrset at such a name: the record is listed
+  and never served, so the write reported success for a record that never appears. An SRV rrset
+  whose service belongs to such a name (an owner such as `_sip._tcp._p.example.org`): while such a
+  record exists the provider's name servers take no change of the whole zone, the SOA serial stands
+  still and nothing written afterwards is served. A CNAME, an MX and a TXT record at such a name are
+  served and are written as before. A record of these kinds that another writer made is still read
+  by `get_rrset` and deleted by `delete_rrset`, which for the SRV record is what lets the zone be
+  published again; `list_rrsets` reports that record in `skipped`.
+- Timeweb Cloud: `ProviderDefaultTtl` is `Absent`, where it was `ForNewRecords` (decided by the
+  maintainer; design section 13.3, decision 126). The live API gives a record written without a TTL
+  600 and lists it with 600 (observed on 2026-12-06), so no read ever reported the provider's
+  default, and a `set_rrset` that asked for it succeeded once and was refused on every repeat. What
+  changes for an application: the `ttl` setting defaults to 600 (it was `"provider_default"`); a
+  missing key and `null` keep working and mean that 600; the stored string `"provider_default"` is
+  now `Error::Config` when the client is built and has to be changed to a number or removed; a write
+  that passes `RrsetTtl::ProviderDefault` is `Error::InvalidInput` before any request; a write
+  without a TTL gives a new rrset the `ttl` setting and keeps the TTL of an existing one, as at
+  every provider of this level, and every create now states its TTL instead of leaving it out. The
+  records come out the same as before for the default setting: with TTL 600. `ConfigField` for `ttl`
+  says `provider_default: false` and the default `600`.
+- Timeweb Cloud: the default propagation timeout is 1200 seconds, where it was 900 (and before the
+  runs of 2026-12-06 the general 300): the live tests of that day waited up to 869 s for the last of
+  the zone's name servers.
+- Timeweb Cloud: when the call that adds a subdomain ends without a usable answer, the client emits
+  the `tracing` warning it emits for a failed cleanup: the provider's TXT record may be left at the
+  name, and a repeat of the operation does not look for it. The cleanup also deletes nothing when
+  the listing read before the subdomain was added holds a TXT record that may or may not be at the
+  name (a listing form the live API was not seen to state).
+- Timeweb Cloud: a create that is answered `404` at a name whose leftmost label begins with an
+  underscore is reported as it is (`Rejected`): such a name cannot be made a subdomain (the API
+  answers `400` `bad_subdomain_name`, observed on 2026-12-06) and was never seen to need one, so the
+  client no longer asks for one there.
+- Timeweb Cloud: an SRV record whose service belongs to a name that begins with an underscore is
+  deleted through the path of its owner name; the path of the name its service belongs to, which the
+  client used, is `404` there (observed on 2026-12-06). For every other SRV record the path is
+  unchanged, and a delete answered "not found" through one path is tried through the other.
+- Timeweb Cloud: after the client added a subdomain for a create, it deletes the TXT record the
+  provider puts at every new subdomain (`v=spf1 include:_spf.timeweb.ru ~all`, observed on
+  2026-12-06; decided by the maintainer the same day): the TXT records at that name that were not
+  there before the subdomain was added and whose value begins with `v=spf1 `. A TXT record another
+  writer adds at that name in the same moment with such a value is deleted with it; every other
+  record stays. If the cleanup fails, the operation ends with that error, the record asked for is
+  not created, `Error::maybe_applied` is true (the subdomain exists) and a `tracing` warning with
+  the target `zonewright::timeweb_cloud` is emitted; a repeat creates the record and does not look
+  for the provider's record again. A first write at a new name therefore takes two listings of the
+  zone and one delete more than before.
+- Timeweb Cloud: the rustdoc of `TimewebCloud` and `PROVIDERS.md` state what the live API was
+  observed to do on 2026-12-06 and what an application has to know: which names need a subdomain,
+  the provider's TXT record at a new subdomain and the SPF text its name servers serve for a name
+  without TXT records, what `list_rrsets` cannot find, which records the provider accepts and does
+  not publish, and that a record written without a TTL gets 600 and reads back with that number.
+  `PROVIDERS.md` says what the live runs of 2026-12-06 covered and what they did not.
+- `zonewright-mock`: the Timeweb Cloud mock answers as the live API was observed to on 2026-12-06,
+  by default. The listing of a domain holds its TXT records of every name and the listing of a name
+  its other records (`SubdomainForm::Observed`, new and the default); a create at a name that does
+  not begin with an underscore needs a subdomain, `404` `domain_not_found` otherwise
+  (`SubdomainRule`, new, with `Control::set_subdomain_rule` in place of
+  `Control::set_require_subdomain`, which is removed); a subdomain added through the API gets the
+  provider's TXT record (`SUBDOMAIN_SPF`, `Control::set_subdomain_spf`), an existing one is `409`,
+  and `DELETE` of a subdomain is served; a record written without `ttl`, by a create or an update,
+  has TTL 600 (`Control::set_default_ttl`); `limit` goes up to 500; a TXT value with `"`, `\` or a
+  character outside ASCII is `400` `validation_error`; SRV records are held with their fields,
+  listed as observed and published (`Record` has the new public fields `port`, `service` and
+  `protocol` and the method `owner`; `Control::insert_srv`); error bodies carry the observed codes
+  (`not_found`, `domain_not_found`, `dns_record_not_found`, `entity_already_exists`) and a
+  `bad_request` carries its message as an array. The earlier answers stay as switches, documented as
+  not observed. A test that relied on an earlier default (a create making a subdomain, a record
+  without a TTL, one listing with every record, the earlier error texts) has to change or set the
+  switch.
+- `zonewright-mock`: the Timeweb Cloud mock's listing of a domain also states every SRV record of
+  the domain, without its name, as observed on 2026-12-06.
+- `zonewright-mock`: the Timeweb Cloud mock also trims spaces at the ends of a TXT value, answers
+  the listing of a name that holds TXT records only with an empty list (not `404`), and does not
+  publish an A or AAAA record at a name that begins with an underscore and is no subdomain, all as
+  observed on 2026-12-06. It refuses an underscore name as a subdomain (`400` `bad_subdomain_name`),
+  deletes the records of a subdomain with the subdomain, answers a delete or an update through the
+  path of a name that does not exist with `404` `domain_not_found` (an SRV record created through an
+  underscore name is reached through its owner name only), and answers the subdomain calls for an
+  unknown domain with `404` `entity_not_found`. It does not model the stop of a zone's publication.
+- Cloudflare: the client follows what the live API was observed to do on 2026-12-06 (the five live
+  tests, which passed, and probes of plain requests).
+  - TXT values with a space, a `"`, a `\` or UTF-8 text outside ASCII are written, by `set_rrset`
+    and by the TXT value operations, as quoted character-strings with `\"`, `\\` and `\DDD`;
+    `Capabilities::txt_plain_only` is now false. Until now `set_rrset` refused a value that needs an
+    escape and the value operations took plain values only. Still refused with `Error::InvalidInput`
+    before any write, because the provider's handling was not observed: an empty value, a value with
+    a control character, and text outside ASCII that is not UTF-8 or is longer than 255 octets.
+  - TXT content the API holds without double quotes and with a backslash is read as non-canonical
+    data and matches no value of a TXT value operation: the name server served `ab` for `a\b`. It
+    was read as the value `a\b`.
+  - A write answered `403` is followed by one lookup of the zone by name. When the zone is gone or
+    has another identifier, the write ends as `Error::Conflict` (a delete after a new read), as it
+    did for `404`; otherwise the `Error::Forbidden` stands. The API answers a records call under the
+    identifier of a deleted zone with `403` and code 10000, not `404`. Reads already looked the zone
+    up again after any refusal under a cached identifier.
+  - No change, now observed: a create without `proxied` is not proxied; `ttl: 1` on a create and on
+    a `PATCH`; a `PATCH` with the type and one field leaves the rest; SRV, CAA and TLSA from `data`;
+    a delete of a record that is gone is answered `404`; listings of 110 records in two pages; the
+    rate limit, `429` with `retry-after: 300` and an empty body, ends a call at once with
+    `Error::RateLimited` and that wait.
+  - New live tests `live_cloudflare_read_only`, `live_cloudflare_probes` and
+    `live_cloudflare_assumptions`; the two existing ones ask the zone's name servers.
+- `zonewright-mock`: the Cloudflare mock follows the same observations. TXT content without double
+  quotes is accepted and stored as sent (it was refused), and published as one string without its
+  backslashes; quoted content is stored in the API's normal form (`"\065BC"` as `"ABC"`, raw UTF-8
+  as `\DDD` escapes). A record path under an unknown zone identifier answers `403` with code 10000
+  (it was `404` with code 7003; `Control::set_unknown_zone_not_found` brings the `404` back). A page
+  past the end of a listing states `total_count` 0 and `total_pages` 1. New: `Control::remove_zone`.
+- Yandex 360: the client follows what the live API was observed to do on 2026-12-06 (the live tests
+  against a delegated domain, a probe of plain requests, and the domain's name servers). The
+  observations are recorded in the code and in section 13.4 of the design (items 17, 21 and 27).
+- Yandex 360: `Capabilities::txt_plain_only` is false. `add_txt_value`, `remove_txt_value` and a TXT
+  `set_rrset` take a value with spaces inside, semicolons, quotes, backslashes and text outside
+  ASCII: the API takes the text itself, its name servers serve it octet for octet, and the client
+  reads the escaped form the listing states (`\"`, `\\`, `\DDD`). Refused with `InvalidInput` before
+  any request: white space at the start or the end of a value (the API removes it), a value that
+  ends with a double quote (the listing does not state it back whole), an empty value, a value
+  longer than 255 octets (the API refused 300 characters), a control character, and octets that are
+  not UTF-8. Until now only plain values were written, and text that starts with a quote was read as
+  quoted zone-file text; a listed text that is not in the escaped form is now non-canonical data.
+- Yandex 360: the record-level operations read and write NS (it was reported as a skipped set), in
+  the field `target`, which the live API accepted; `Capabilities::record_types` lists it. The NS set
+  at the zone's own name is not written (design section 3.4).
+- Yandex 360: a CAA value is sent without quotes around it, the form the live API accepted, listed
+  and served; the documentation describes the value as enclosed in quotes, and the client sent the
+  quotes until now. A value listed without quotes is read as the property value itself.
+- Yandex 360: record names in a listing are relative to the domain, always. A record whose stated
+  name ends with the domain's own name (`www.example.org` in `example.org`) is the name below the
+  domain (`www.example.org.example.org.`); the client no longer answers `Error::Protocol` or skips
+  the record when nothing else in the listing shows the relative form.
+- Yandex 360: the accepted TTL range is 0 to 2147483647 (it was 60 to 86400, the client's own
+  guess), for a requested TTL and for the `ttl` setting, as `Capabilities::ttl` and the field's
+  metadata state. The API has no default TTL: it refuses a create without one.
+- Yandex 360: `ProviderMeta::default_propagation_timeout` is 600 seconds (it was unset, so 300
+  applied). The domain's name servers served a new rrset after 123 and 190 seconds in two runs and
+  not within 300 in a third.
+- Yandex 360: a record listing asks for 1000 records a page (it asked for 50). A listing whose pages
+  repeat a record, or hold another number of records than they state, is read again, three times in
+  all, and is then `Error::Protocol`; it was an error at the first disagreement.
+- Yandex 360: a create the API refuses with `400` is followed by a new read of the name, because the
+  API answers a record that exists already exactly as it answers an invalid one. When the value is
+  at the name (another writer created it after the client's read), the operation counts as done;
+  otherwise the refusal is returned as before.
+- Yandex 360: a TTL change of a TXT rrset (`set_rrset` with a TTL some record of the set does not
+  have) no longer alters a value with a quote, a backslash or text outside ASCII. The edit sent the
+  text as the listing states it, escaped, and the API takes the text as it is, so `in"ner` was
+  stored as `in\"ner` and the call reported `Replaced`. The edit now sends the value itself, as a
+  create does. A TXT record whose listed text the client cannot decode (a value that ends with a
+  double quote) cannot be given another TTL: the write is `InvalidInput` before any request, like a
+  TTL change of a CAA set. How the live edit call treats `text` has not been observed.
+- `zonewright-mock`: the Yandex 360 mock answers as the live API was observed to on 2026-12-06; its
+  module documentation says what is observed and what is still invented. Names are relative and
+  stored in lower case, `@` in listings, a trailing dot refused; a TXT text is trimmed of spaces at
+  its ends, listed escaped and refused over 255 octets; a CNAME, NS or MX host name without a
+  trailing dot is stored with one; NS takes `target`; a CAA value is stored without quotes and
+  published quoted; `ttl` is required, 0 to 2147483647; a duplicate create is refused; the record
+  listing gives 10 a page by default; error bodies carry the API's codes (3, 5, 7, 16), a request
+  identifier and the observed messages. `yandex_360::NameForm` and `Control::set_name_form` are
+  removed: the mock lists names in the one form the API has. A test that relied on an earlier
+  default (quoted CAA values, an NS create being refused, 50 records a page, the earlier error
+  texts, a `code` equal to the HTTP status) has to change.
+
+### Fixed
+
+- DigitalOcean: CAA records with the tag `issue` or `issuewild` can be written. The live API refuses
+  the bare domain name the client sent (`422`, "Data needs to be a FQDN with issue or issuewild";
+  observed on 2026-12-06), so every `set_rrset` with such a value returned `Error::Rejected`. The
+  client now sends the CA's domain name with a final dot and removes one final dot when it reads
+  such a record, so the value in an rrset stays the one RFC 8659 defines (`letsencrypt.org`). An
+  `issue` or `issuewild` value that is not a domain name, or that ends with a dot, is
+  `Error::InvalidInput` before any request, as an empty value, `;` and a value with parameters
+  already were. `iodef` values are sent as before.
+- DigitalOcean: a change of the TTL of an MX rrset no longer fails. The update carried the type and
+  the TTL alone, and the live API answered `422`, "Data needs to end with a dot (.)" (observed on
+  2026-12-06; the same update of A and SRV records was accepted). An update of a CNAME, MX, NS or
+  CAA record now states the record's value again, in the form a create sends.
+- `zonewright-mock`: the DigitalOcean mock refuses what the live API was observed to refuse: an MX
+  record whose `data` does not end with a dot, in a create and in an update (it keeps the `data`
+  without the final dot, so an update without `data` is refused), and a CAA record with the tag
+  `issue` or `issuewild` whose `data` does not end with a dot. `Control::set_caa_domain_without_dot`
+  makes it keep that `data` without the dot. What it publishes for such a CAA record is the value
+  without the dot.
+- reg.ru: an add the API does not store is no longer reported as done. The live API answers
+  `success` and stores nothing for a TXT text that differs from a text of the same name only in the
+  case of letters (observed on 2026-12-06). `add_txt_value` reported `Created` or `Appended` for
+  such a value and `set_rrset` reported `Created` or `Replaced`. Now `add_txt_value` reads the zone
+  after the add and returns `Error::Rejected`, which says that the other value has to be removed
+  first, and `set_rrset` refuses such a set before any write.
+- nic.ru: a commit the provider refuses because of what is staged no longer blocks the zone. The
+  live API accepts an NS record whose target is a name inside the zone without an address record
+  there when it is staged, and refuses every commit of the zone while it is staged (`409`, error
+  code 4019; observed on 2026-12-06). The client sent the commit three times, returned
+  `Error::Transient` and left the record staged; every later operation in the zone began with the
+  same three refused commits and failed the same way, so nothing could be written or deleted until a
+  rollback by hand. Now a commit answered with a client-error status and a `fail` document with an
+  error code is not repeated. The client rolls its staged changes back with one request and returns
+  the provider's refusal as `Error::Rejected` with the status, the code and `maybe_applied: false`:
+  the zone is as it was before the operation. The same holds for staged changes an earlier operation
+  of the process left behind: the next operation, read or write, rolls them back and returns the
+  refusal, and the one after it finds a clean zone. If the rollback fails as well, the error is
+  `Error::Transient` and names both failures; the next operation in the zone sends the rollback
+  again, never the commit. The rollback is sent only for staged changes that are certainly the
+  client's own: when an earlier attempt to commit them ended without a known outcome, in the same
+  operation or in the one that left them staged, what is staged may be another writer's, nothing is
+  rolled back, and the error is an `Error::Rejected` that says so; the zone is then refused until
+  its staged changes are committed or rolled back by hand. A commit that fails with a 5xx, a rate
+  limit or no answer is repeated and reported as before.
+- nic.ru: staged changes that may be another writer's are no longer rolled back by a later
+  operation. When every attempt of a rollback failed and the zone still showed staged changes, the
+  next operation in the zone sent the rollback again, also when one of the failed attempts had ended
+  without an answer: that attempt may have been applied, and the changes staged afterwards may be
+  another writer's. The next operation now repeats a rollback only when every earlier attempt was
+  refused by its answer or never sent; otherwise it refuses the zone (`Error::Rejected`) until the
+  staged changes are committed or rolled back by hand. A rollback that fails three times with a 5xx
+  or without an answer therefore leaves the zone to a person where the next operation used to retry.
+- nic.ru: a 3xx in answer to an edit, a commit or a rollback counted as a certain refusal. It is an
+  unknown outcome, as the transport treats it: the zone is listed again before the client decides
+  what is staged.
+- nic.ru: a record whose value names a host inside the zone read back as non-canonical data. The
+  live API lists such a name relative to the zone, without the trailing dot, whatever form it was
+  sent in (observed on 2026-12-06 for NS, CNAME and MX, staged and committed alike), and the client
+  did not interpret a name without the trailing dot. A set with such a member therefore never
+  compared equal to what was written: `get_rrset` returned other data than `set_rrset` had stored, a
+  repeated `set_rrset` was not `Unchanged`, and `Expect::Matches` with the written set failed. A
+  name listed without the trailing dot now reads as the absolute name below the zone, for NS, CNAME,
+  MX and, by the same rule, SRV, PTR, DNAME and SOA. `@` inside a value, which was not observed, is
+  still non-canonical data.
+- `zonewright-mock`: the nic.ru mock refuses the commit of a zone whose staged records include an NS
+  record with a target inside the zone that has no A or AAAA record there, with status `409` and
+  code 4019 as observed, and stores and lists a name inside the zone in a record's value relative to
+  the zone, as the live API does (`Record::strings` of such a record holds `mail`, not
+  `mail.example.org.`). A test that staged such an NS record and expected its commit to succeed has
+  to add the address record first.
+- Timeweb Cloud: a zone with a record at a subdomain could not be read. The live API states such a
+  record without `data.subdomain` and with its full name in a `fqdn` field the description does not
+  have (observed on 2026-12-06); the client refused the whole listing with `Protocol`, and with it
+  every read and write of the zone. The record is now placed at the name it states.
+- Timeweb Cloud: a record could not be created at a name that is not a subdomain of the domain yet.
+  The live API answers such a create with `404` (observed on 2026-12-06 for A and AAAA); the client
+  now adds the subdomain, as the API's description requires, and sends the create once more. An
+  added subdomain stays in the account when its last record is deleted.
+- `zonewright-mock`: the Timeweb Cloud mock can answer in that shape (`SubdomainForm::OwnFqdn`, a
+  new variant of a public enum) and serves the call that adds a subdomain.
+- Timeweb Cloud: `get_rrset` and the record-level writes did not see a record of a type other than
+  TXT at a name that is not a subdomain of the domain, such as a CNAME at `_acme-challenge.www`: the
+  live API lists such a record only in the listing of its own name, and a name that begins with an
+  underscore takes records without being a subdomain (observed on 2026-12-06). A read answered
+  "nothing there", and a write could put a second record beside it. They now ask the listing of the
+  name itself. `list_rrsets` still cannot find such a record, since the API offers no list of these
+  names; `PROVIDERS.md` and the rustdoc of `TimewebCloud` say so.
+- Timeweb Cloud: an SRV record was placed at the name its service belongs to. The live API lists it
+  there, and at its owner name with the same identifier (observed on 2026-12-06); it is now at
+  `<service>.<protocol>.<name>` in both, once. The zone's own listing states every SRV record as
+  well, without its name (observed the same day): that entry is the same record when another listing
+  of the read places it, and otherwise the record is at no name. `list_rrsets` asks the listing of
+  the service at the zone itself for such a record, shows it when it is there, and reports it in
+  `skipped` (`UnsupportedName`, under the zone's name) when it is not, which is the case of a
+  service that belongs to a name that is no subdomain; `get_rrset` of its name finds it.
+- Timeweb Cloud: a TXT record whose name relative to the zone ends with the zone's own name
+  (`a.example.org.example.org`) was not placed (`Error::Protocol` on a read, `skipped` in a zone
+  listing) unless another record settled the form. The zone's listing states the zone in `fqdn`
+  beside such a name (observed on 2026-12-06), which settles it.
+- Timeweb Cloud: an update that keeps a record's TTL sent no `ttl` when the TTL as listed was one
+  the model cannot hold, and the live API resets a TTL an update does not state to 600 (observed on
+  2026-12-06). Every such update now sends the number exactly as listed.
+- Timeweb Cloud: a `409` to the call that adds a subdomain (observed on 2026-12-06 for a subdomain
+  that exists) was the operation's error; the client now goes on to the create.
+- Selectel v2: a TXT value whose zone-file text needs a backslash escape could not be written: a
+  value with `"`, `\` or a byte outside printable ASCII (text outside ASCII, for example) was
+  refused by `set_rrset` with `Error::InvalidInput` ("the provider's encoding of this record data is
+  not established") and by `add_txt_value` as not plain. The live API accepts content with `\"`,
+  `\\` and `\DDD` and its name servers serve the bytes it denotes (observed on 2026-12-06), so both
+  levels now write such a value, read it back equal and remove it. Content another writer stored as
+  raw UTF-8 inside quotes, or as one quoted string longer than 255 octets, reads as the same value
+  the client writes with `\DDD` escapes and split into strings of 255 octets. A CAA value that needs
+  an escape is written as well: the API accepted and served one with `\"` inside. A name inside a
+  value that needs an escape is still refused before any request: none was observed.
 
 ## 0.3.1 - 2026-11-25
 

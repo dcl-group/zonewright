@@ -5,10 +5,12 @@
 //! - read: `GET …/rrset?name=&rrset_types=`, exact name and type match (the filters match
 //!   substrings), under the zone-ID cache: a `404` with a cached zone ID resolves the zone afresh
 //!   and reads once more (design section 3.8).
-//! - create: `POST …/rrset` in the zone the read used, sent once. What the API answers to a
-//!   create of a name and type that exists is not documented, so any refusal is followed by a
-//!   new read: an rrset found there now is `Error::Conflict` (someone created it after our read;
-//!   nothing was overwritten), otherwise the refusal is the error (design section 3.5).
+//! - create: `POST …/rrset` in the zone the read used, sent once. The API answers a create of a
+//!   name and type that exists with `409` (`this_rrset_is_already_exists`; observed, see
+//!   `api.rs`), which the documentation does not list. The client does not rest on that status:
+//!   any refusal is followed by a new read, and an rrset found there now is `Error::Conflict`
+//!   (someone created it after our read; nothing was overwritten), otherwise the refusal is the
+//!   error (design section 3.5).
 //! - update: `PATCH …/rrset/{id}` with the full record list and the TTL, sent once, carrying the
 //!   comment in the body and the managing resource in `X-Managed-By` as read, since whether an
 //!   update without them clears them is not established (design section 11.3).
@@ -97,8 +99,10 @@ impl SelectelV2 {
             }
             Written::Refused(e) => e,
         };
-        // The answer to a duplicate create is not documented: read again. An rrset there now
-        // was created by someone else after our read, and nothing of it was overwritten.
+        // A duplicate create is answered 409 (observed against the live API of Selectel on
+        // 2026-12-06, `api.rs`), but a refusal for another reason can coincide with a foreign
+        // create: read again. An rrset there now was created by someone else after our read,
+        // and nothing of it was overwritten.
         match self.read_rrset(zone, name, rtype).await?.1 {
             Some(_) => Err(Error::Conflict {
                 detail: Detail::constant(

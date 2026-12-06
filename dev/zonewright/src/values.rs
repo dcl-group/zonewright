@@ -1087,6 +1087,8 @@ mod tests {
             },
             provider_default_ttl: ProviderDefaultTtl::Absent,
             asynchronous: false,
+            list_is_transfer: false,
+            cancel_safe: true,
         }
     }
 

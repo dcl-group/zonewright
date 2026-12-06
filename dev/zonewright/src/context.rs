@@ -113,6 +113,19 @@ impl Context {
 
 /// Options of a [`Context`].
 ///
+/// What an application adjusts is here: the two timeouts, the trusted certificate authorities,
+/// the proxy and the user agent. Two things are not adjustable, by decision (design section
+/// 13.3, `docs/design/13-decisions.md` in the repository). The number of attempts of a request
+/// is a constant of the crate (three, counting the first, and only for idempotent requests); an
+/// application with a deadline of its own bounds a call from outside, by the timeouts here and
+/// by its own timeout around the call (see [`Capabilities::cancel_safe`] before dropping one).
+/// And the TLS configuration is the crate's own: no `rustls` configuration is accepted, the
+/// trust roots are chosen with [`trust_roots`](ContextOptions::trust_roots) and the fields
+/// next to it, and protocol versions, key-exchange groups and session resumption are not
+/// settings.
+///
+/// [`Capabilities::cancel_safe`]: crate::Capabilities::cancel_safe
+///
 /// The struct is `#[non_exhaustive]`, so code outside the crate cannot build it with a struct
 /// expression, not even with `..ContextOptions::default()`. Start from the default value and
 /// assign the fields that differ:

@@ -10,20 +10,29 @@
 //! - create: `POST …/dns_records`, sent once; a refusal is followed by a new read, and our
 //!   value found there is `Error::Conflict` (created by another writer meanwhile);
 //! - delete: `DELETE …/dns_records/{id}`, by the identifier just read. A `404` is success only
-//!   when a new read, under a freshly looked-up zone, no longer finds the value: the answer can
-//!   also mean that the zone identifier went stale while the record is still published.
+//!   when a new read, under a freshly looked-up zone, no longer finds the value. Observed
+//!   against the live API of Cloudflare on 2026-12-06 (`live_cloudflare_assumptions`, two
+//!   clients deleting one TXT set at once): the delete of a record the other client had just
+//!   deleted was answered `404`, three times, one of them on the transport's second attempt
+//!   after a first that got no answer; each time the new read found the value gone and the
+//!   operation ended as deleted.
 //!
 //! Both writes go to the zone identifier the read of the same operation was made under
 //! ([`Op`]), not to whatever the cache holds by then: another operation of the client can evict
 //! the entry and look the zone up again between this operation's read and its write, and a
 //! write under the new identifier would change a zone this operation never read (one deleted
-//! and created again). Under the old identifier such a write is refused; when the refusal is a
-//! `404` (an assumption, see `api.rs`: the schema names the failure class `4XX` only), each
-//! write handles it as described above, and any other refusal is returned as it is.
+//! and created again). Under the old identifier such a write is refused. A `404` is handled as
+//! described above. A `403` is what a records call under an identifier the API does not know
+//! was observed to get (`api.rs`, "Zone identifiers"), and also what a token without the
+//! permission gets, so it is followed by one lookup of the zone by name (`Cloudflare::settle`):
+//! the same identifier again and the refusal stands as `Error::Forbidden`; no zone or another
+//! identifier and the write is handled like one answered `404`. Nothing was written either
+//! way.
 //!
-//! TXT dialect (design sections 4.4 and 11.2): read `Auto`, write `Presentation`. The API
-//! documents TXT content as quoted character strings, and plain values, the only ones the
-//! capabilities accept, need no escape.
+//! TXT dialect (design sections 4.4 and 11.2, and `records.rs`, "TXT content"): a value is
+//! written as its canonical text, quoted character-strings with escapes; quoted content is
+//! read with the parser and unquoted content without a backslash as the value itself. A value
+//! outside what was observed is refused before any request ([`TxtBase::check_value`]).
 //!
 //! TTL: the API stores a TTL on every record, `1` meaning automatic, which reads as the
 //! provider's default (design section 3.6). A record added to an existing set gets the smallest
@@ -45,10 +54,7 @@ use crate::values::{PerRecord, PerRecordRead, TxtBase, TxtRecord, WriteTtl};
 use super::api::{NewRecord, TXT, Written};
 use super::client::Cloudflare;
 use super::config::TTL_AUTOMATIC;
-use super::records::{read_ttl, write_ttl};
-
-/// How TXT content is read.
-const READ: TxtDialect = TxtDialect::Auto;
+use super::records::{read_ttl, read_txt, sendable_txt, unsendable_txt, write_ttl};
 
 /// How a value being added is written.
 const WRITE: TxtDialect = TxtDialect::Presentation;
@@ -95,6 +101,14 @@ impl TxtBase for Op<'_> {
 
     fn locks(&self) -> &NameLocks {
         &self.client.locks
+    }
+
+    fn check_value(&self, value: &Txt) -> Result<(), Error> {
+        if sendable_txt(value) {
+            Ok(())
+        } else {
+            Err(unsendable_txt())
+        }
     }
 }
 
@@ -144,14 +158,18 @@ impl PerRecord for Op<'_> {
             private_routing: None,
             settings: None,
         };
-        match self.client.api.create_record(&zone_id, &record).await? {
+        let written = self.client.api.create_record(&zone_id, &record).await;
+        match self.client.settle(zone, &zone_id, written).await? {
             Written::Done => Ok(()),
             Written::NotFound => {
                 self.client.zones.forget(zone);
                 Err(vanished())
             }
-            // The API documents no refusal for a record that exists already, so a refused
-            // create is followed by a new read (design section 3.5): our value found there now
+            // The API documents no refusal for a record that exists already, and none was
+            // observed (in `live_cloudflare_assumptions` of 2026-12-06 the second of two
+            // clients adding one value at once read the first one's record before it wrote).
+            // So a refused create is followed by a new read (design section 3.5): our value
+            // found there now
             // was created by another writer after this operation's read, nothing was written,
             // and the repeat of the operation reports it present. Otherwise, or when the read
             // fails, the refusal is the error. A refusal is a 4xx answer or a 2xx one whose
@@ -186,12 +204,12 @@ impl PerRecord for Op<'_> {
         record: &TxtRecord<String>,
     ) -> Result<(), Error> {
         let zone_id = self.zone_id()?;
-        match self
+        let written = self
             .client
             .api
             .delete_record(&zone_id, &record.handle)
-            .await?
-        {
+            .await;
+        match self.client.settle(zone, &zone_id, written).await? {
             Written::Done => Ok(()),
             // The record is gone, or the zone identifier is (a zone recreated with the record
             // in it). Only a new read under a freshly looked-up zone tells them apart.
@@ -233,7 +251,7 @@ impl Cloudflare {
                     .into_iter()
                     .map(|r| TxtRecord {
                         // A record without content holds no value this client can match.
-                        value: r.content.as_deref().and_then(|c| READ.read(c)),
+                        value: r.content.as_deref().and_then(read_txt),
                         ttl: read_ttl(&r),
                         handle: r.id,
                     })

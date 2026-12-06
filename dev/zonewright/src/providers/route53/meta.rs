@@ -24,6 +24,7 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     verified: false,
     default_propagation_timeout: Some(Duration::from_secs(120)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -164,4 +165,6 @@ const CAPABILITIES: Capabilities = Capabilities {
     },
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: true,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

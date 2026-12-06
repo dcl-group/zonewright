@@ -1,69 +1,106 @@
 //! Mock of the Yandex 360 API (`DomainDNSService` and the domain listing).
 //!
-//! Shapes follow the provider's documentation, the same sources the client cites:
+//! The paths and the field names follow the provider's documentation, the same sources the
+//! client cites:
 //!
 //! - Create: <https://yandex.ru/dev/api360/doc/ru/ref/DomainDNSService/DomainDNSService_Create>:
 //!   `POST /directory/v1/org/{orgId}/domains/{domain}/dns` with `type` (one of `A`, `AAAA`,
 //!   `CNAME`, `MX`, `TXT`, `SRV`, `NS`, `CAA`), `name` and `ttl` required, and the fields of the
 //!   types: `address` (A, AAAA), `target` (CNAME, SRV), `exchange` and `preference` (MX), `text`
-//!   (TXT), `port`, `priority`, `weight` (SRV), `flag`, `tag` and `value` (CAA, the value
-//!   "enclosed in double quotes"); `200` with the record and its `recordId`; `400`, `401`, `403`,
-//!   `404`, `500` with the body `{code, message, details}`.
+//!   (TXT), `port`, `priority`, `weight` (SRV), `flag`, `tag` and `value` (CAA); `200` with the
+//!   record and its `recordId`; `400`, `401`, `403`, `404`, `500` with the body
+//!   `{code, message, details}`.
 //! - List: <https://yandex.ru/dev/api360/doc/ru/ref/DomainDNSService/DomainDNSService_List>:
-//!   `GET` on the same path with `page` (default 1) and `perPage` (default 50); the answer holds
-//!   `records`, `page`, `pages`, `perPage`, `total`; a record has `recordId`, `type`, `name`,
-//!   `ttl` and the type's fields.
+//!   `GET` on the same path with `page` and `perPage`; the answer holds `records`, `page`,
+//!   `pages`, `perPage`, `total`; a record has `recordId`, `type`, `name`, `ttl` and the type's
+//!   fields.
 //! - Edit: <https://yandex.ru/dev/api360/doc/ru/ref/DomainDNSService/DomainDNSService_Edit.md>:
 //!   `POST …/dns/{recordId}` with `type`, `name` and `ttl` required and the fields above except
 //!   the CAA fields, which the request does not have; `200` with the record.
 //! - Delete: <https://yandex.ru/dev/api360/doc/ru/ref/DomainDNSService/DomainDNSService_Delete>:
 //!   `DELETE …/dns/{recordId}`, `200` with `{}`.
-//! - The apex: the help page of the console's DNS editor,
-//!   <https://yandex.ru/support/yandex-360/business/admin/ru/domains/dns/a.md>, writes the main
-//!   domain as `@`.
 //! - Domains: <https://yandex.ru/dev/api360/doc/ru/ref/DomainService/DomainService_List>:
 //!   `GET /directory/v1/org/{orgId}/domains` with `page` and `perPage` (maximum 10); the answer
 //!   holds `domains` (each with `name` and `delegated`), `page`, `pages`, `perPage`, `total`.
 //! - Access: <https://yandex.ru/dev/api360/doc/ru/access.md>: `Authorization: OAuth <token>`.
 //!
-//! Answers this mock invents because the documentation is silent, each chosen so that a client
-//! cannot rely on a lenient reading. A test that depends on one of them proves only how the
-//! client handles that answer, not that the provider gives it:
+//! # Observed
 //!
-//! - the answer to a request for a domain of another organization is `403`, and for a domain the
-//!   organization does not have `404` (the documentation lists both statuses without saying
-//!   when);
-//! - the DNS endpoints refuse a domain that is not delegated with `400` (the documentation does
-//!   not say what they answer);
-//! - the `name` of a created or edited record is read as relative to the domain, as lego sends
-//!   it, and `@` as the apex (the help page above, which describes the console, not the API); an
-//!   empty name and a name with a trailing dot are refused with `400`; a record at the apex is
-//!   stated as `@` ([`NameForm::Relative`]) or as the domain's full name ([`NameForm::Full`]),
-//!   and the full form is the one the listing page's field description names; the full name
-//!   with a trailing dot ([`NameForm::Absolute`]) is a third form no source shows, kept so that
-//!   the absolute reading can be tested apart from the ambiguous dotless one;
-//! - a name stored relative may repeat the domain (`www.example.org` inside `example.org`, the
-//!   owner `www.example.org.example.org`): a create stores its name as sent, and
-//!   [`Control::insert_relative`] stores one directly;
-//! - a `ttl` that is not a positive integer is refused with `400`; no range is enforced, as
-//!   none is documented;
-//! - the fields a create or an edit requires per type, and their checks, all refused with `400`:
-//!   A `address` an IPv4 address, AAAA `address` an IPv6 address, CNAME a non-empty `target`, MX
-//!   a non-empty `exchange` and `preference` 0 to 65535, TXT a non-empty `text`, SRV a non-empty
-//!   `target` and `priority`, `weight`, `port` 0 to 65535 each, CAA `flag` 0 to 255, a non-empty
-//!   `tag` and a `value` that starts and ends with `"`; a field of another type than the
-//!   record's; NS (no page names the field of its value); in an edit, a CAA type or a CAA field;
-//! - host names (`target`, `exchange`) are stored and answered exactly as sent, with or without
-//!   a trailing dot;
-//! - an edit replaces the record's type, name, TTL and fields with those of the body, and keeps
-//!   its identifier; an unknown identifier is `404`;
+//! What the mock answers by default is what the live API of Yandex 360 was observed to answer
+//! on 2026-12-06 (requests to a delegated domain whose bodies and answers were kept, and
+//! questions to the domain's name servers afterwards), wherever something was observed:
+//!
+//! - Names. A record's `name` is relative to the domain and is stored and listed in lower case,
+//!   exactly as sent otherwise: a name that repeats the domain (`www.example.org` inside
+//!   `example.org`) stays as sent and is the owner `www.example.org.example.org`. A name with a
+//!   trailing dot is refused. The listing states a record at the domain itself as `@`.
+//! - TXT. The `text` is the value itself. Spaces at its start and end are removed. It is
+//!   listed in an escaped form without quotes around it: `\"` for a quote, `\\` for a
+//!   backslash, `\DDD` for every octet outside printable ASCII; and a text that ends with a
+//!   quote is listed without that last quote character (`"quoted"` as `\"quoted\`). The
+//!   published value is the stored one, octet for octet. A text of 300 characters is refused.
+//! - Names in values. A CNAME or NS `target` and an MX `exchange` sent without a trailing dot
+//!   are stored with one appended; with the dot they are stored as sent.
+//! - Types. NS takes its name server in `target`; without it the answer is "target missing".
+//!   CAA takes `flag`, `tag` and `value`, the value without quotes around it, and is published
+//!   as `<flag> <tag> "<value>"`. A type outside the enum is "invalid type".
+//! - TTL. Required: a create without `ttl` is "invalid ttl". 0 to 2147483647 are accepted.
+//! - Duplicates. A create of a record with the type, name and value of an existing one is
+//!   refused with the generic message; another value at the same name is accepted.
+//! - Paging. Without `perPage` the record listing gives 10 a page; any `perPage` from 1 is
+//!   accepted there (1000 was), and at most 10 in the domain listing. `page=0` and `perPage=0`
+//!   are refused. A page past the end is `200` with no items and the listing's `pages` and
+//!   `total`.
+//! - Errors. `{"code": <number>, "details": [{"requestId": "..."}], "message": "..."}`: `400`
+//!   with code 3 and the message "Некорректный запрос." or a specific one ("target missing",
+//!   "invalid type", "invalid ttl", ``Ошибка проверки поля "perPage": Ошибка проверки поля "":
+//!   invalid_value``); `404` with code 5 and "Ресурс не найден." for a record identifier that
+//!   does not exist and for a domain the organization does not hold; `403` with code 7 and
+//!   "Доступ запрещён. Возможно, у приложения недостаточно прав для данного действия." for
+//!   another organization; `401` with code 16 and "Не авторизован." for a token that is not
+//!   accepted.
+//! - Edit and delete. An edit of an A record with a new `ttl` is `200` with the record; a
+//!   delete is `200` with `{}`.
+//!
+//! # Invented
+//!
+//! Answers this mock invents because neither the documentation nor an observation settles
+//! them, each chosen so that a client cannot rely on a lenient reading. A test that depends on
+//! one of them proves only how the client handles that answer, not that the provider gives it:
+//!
+//! - the DNS endpoints refuse a domain that is not delegated with `400` and the generic
+//!   message;
+//! - a create or an edit with the name `@` writes at the domain itself (the listing states the
+//!   records there so, and the help page of the console's DNS editor,
+//!   <https://yandex.ru/support/yandex-360/business/admin/ru/domains/dns/a.md>, enters the main
+//!   domain as `@`; no such request was observed); an empty name is refused;
+//! - the generalization of the single TXT observations: every text that ends with a quote
+//!   loses exactly that one character in the listing; a text longer than 255 octets is refused
+//!   (300 characters were; the limit itself was not looked for); a text that is empty after
+//!   the spaces at its ends are removed is refused; only spaces are removed, no other white
+//!   space;
+//! - an SRV `target` without a trailing dot gets one appended, as the CNAME's does (only a
+//!   target with the dot was sent to the live API);
+//! - the checks of the type fields, each refused with `400` and the generic message unless
+//!   noted: A `address` an IPv4 address (observed for a text that is no address), AAAA `address`
+//!   an IPv6 address, CNAME and SRV a `target` ("target missing" without one, as for NS), MX an
+//!   `exchange` and a `preference` 0 to 65535, TXT a `text`, SRV `priority`, `weight`, `port`
+//!   0 to 65535 each, CAA `flag` 0 to 255, a non-empty `tag` and a non-empty `value` without a
+//!   quote or a backslash (how the API takes those is unknown, so the mock does not accept
+//!   them); a field of another type than the record's;
+//! - a `ttl` that is not an integer from 0 to 2147483647 is "invalid ttl";
+//! - a duplicate is a record of the same type and name whose fields are all equal after the
+//!   changes above, whatever its TTL; an edit that would make a record equal to another one is
+//!   refused like a duplicate create;
+//! - an edit replaces the record's type, name, TTL and fields with those of the body, under the
+//!   same checks as a create, and keeps its identifier; an unknown identifier is `404`; an edit
+//!   of a CAA record, or one that carries a CAA field, is refused (the Edit page has no CAA
+//!   fields, and no such edit was sent to the live API);
 //! - the listing has no filter, so `type` and `name` in the query are ignored;
-//! - a `page` or `perPage` below 1 is refused with `400`; the records listing has no maximum
-//!   `perPage` here, the domain listing has the documented 10;
+//! - the domain listing without `perPage` gives 10 a page;
 //! - `pages` is at least 1, also for an empty listing;
-//! - a `recordId` in a path that is not a number is `400`, an unknown one `404`.
-//!
-//! Error texts are invented.
+//! - a `recordId` in a path that is not a number is `400`;
+//! - the `requestId` of an error is a counter.
 //!
 //! A test holds a [`Yandex360Mock`]. It dereferences to the [`MockServer`], so the request log
 //! and the fault queue of the shared harness work as usual:
@@ -75,18 +112,21 @@
 //! assert_eq!(mock.control().txt_values("_acme-challenge.example.org"), ["v1"]);
 //! ```
 //!
+//! The control handle adds and removes records as another writer would, without any of the
+//! checks above: a test can put a record into the mock that the API would refuse (a duplicate,
+//! a host name without its dot, a field of the wrong type) to see how the client reads it.
+//!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`Yandex360Mock::changes`], the records of one name and type grouped into one rrset, and a
 //! [`link`](crate::link::link) serves them over DNS. Only delegated domains are published: the
 //! provider's name servers answer for a domain delegated to them, and a domain that is not is
 //! left out with its records. The published form of a record: the owner name made absolute (`@`
 //! is the domain; a stored name is relative, also one that repeats the domain); A and AAAA the
-//! `address`; CNAME the `target`, MX `<preference> <exchange>`, SRV
-//! `<priority> <weight> <port> <target>`, each host name read as absolute with or without the
-//! trailing dot (as the client reads it) and published with the dot; TXT the `text`, as it is
-//! when it is quoted and as one quoted value (in 255-octet character-strings) otherwise, the
-//! rule by which the client reads it; CAA `<flag> <tag> <value>`. Left out: NS records, whose
-//! value field no page names, and a record that lacks a field of its type (possible only
+//! `address`; CNAME and NS the `target`, MX `<preference> <exchange>`, SRV
+//! `<priority> <weight> <port> <target>`, each host name published with a trailing dot whether
+//! or not it is stored with one; TXT the `text` as one value, in 255-octet character-strings;
+//! CAA `<flag> <tag> "<value>"`, a value stored between quotes (possible only through the
+//! control handle) as it is. Left out: a record that lacks a field of its type (possible only
 //! through the control handle). [`Control::reset`] returns the mock to its seed.
 
 #![allow(clippy::result_large_err)]
@@ -111,8 +151,17 @@ pub const ORG_ID: &str = "7654321";
 /// Largest `perPage` of the domain listing.
 const MAX_DOMAINS_PER_PAGE: usize = 10;
 
-/// Default `perPage` of the record listing.
-const DEFAULT_RECORDS_PER_PAGE: usize = 50;
+/// Default `perPage` of the record listing, as observed (the documentation says 50).
+const DEFAULT_RECORDS_PER_PAGE: usize = 10;
+
+/// Largest TTL accepted.
+const MAX_TTL: u64 = 2_147_483_647;
+
+/// Longest `text` of a TXT record, in octets.
+const MAX_TEXT: usize = 255;
+
+/// The message of a refusal that says nothing more ("invalid request").
+const GENERIC: &str = "Некорректный запрос.";
 
 /// The state the mock starts from.
 #[derive(Clone, Debug)]
@@ -137,17 +186,6 @@ impl Seed {
     }
 }
 
-/// The form in which a listing states a record's name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NameForm {
-    /// Relative to the domain, `@` for the apex.
-    Relative,
-    /// The full name, without a trailing dot.
-    Full,
-    /// The full name, with a trailing dot.
-    Absolute,
-}
-
 /// One record as the mock holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -159,7 +197,8 @@ pub struct Record {
     pub name: String,
     /// The record type.
     pub rtype: String,
-    /// The `text` field; empty when the record has none.
+    /// The `text` field as it is stored and published: the value itself, not the escaped form
+    /// the listing states. Empty when the record has none.
     pub text: String,
     /// Every other field of the type (`address`, `target`, `exchange`, `preference`, `port`,
     /// `priority`, `weight`, `flag`, `tag`, `value`), as sent.
@@ -180,11 +219,12 @@ impl Record {
     }
 }
 
-/// The fields of each type, as the create page names them.
+/// The fields of each type, as the create page names them; NS as observed.
 const TYPE_FIELDS: &[(&str, &[&str])] = &[
     ("A", &["address"]),
     ("AAAA", &["address"]),
     ("CNAME", &["target"]),
+    ("NS", &["target"]),
     ("MX", &["exchange", "preference"]),
     ("TXT", &["text"]),
     ("SRV", &["target", "priority", "weight", "port"]),
@@ -221,7 +261,8 @@ struct Inner {
     next_id: u64,
     /// Caps `perPage`, to force small pages.
     page_cap: Option<usize>,
-    name_form: NameForm,
+    /// Counts the error answers, for their `requestId`.
+    errors: std::sync::atomic::AtomicU64,
 }
 
 impl Inner {
@@ -236,7 +277,7 @@ impl Inner {
             records: Vec::new(),
             next_id: 1000,
             page_cap: None,
-            name_form: NameForm::Relative,
+            errors: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -291,7 +332,7 @@ fn published_value(record: &Record) -> Option<String> {
     let number = |key: &str| record.number(key);
     Some(match record.rtype.as_str() {
         "A" | "AAAA" => record.field("address")?.to_owned(),
-        "CNAME" => host("target")?,
+        "CNAME" | "NS" => host("target")?,
         "MX" => format!("{} {}", number("preference")?, host("exchange")?),
         "SRV" => format!(
             "{} {} {} {}",
@@ -300,18 +341,14 @@ fn published_value(record: &Record) -> Option<String> {
             number("port")?,
             host("target")?
         ),
-        "CAA" => format!(
-            "{} {} {}",
-            number("flag")?,
-            record.field("tag")?,
-            record.field("value")?
-        ),
-        "TXT"
-            if record.text.len() >= 2
-                && record.text.starts_with('"')
-                && record.text.ends_with('"') =>
-        {
-            record.text.clone()
+        "CAA" => {
+            let value = record.field("value")?;
+            let value = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+                value.to_owned()
+            } else {
+                character_strings(value)
+            };
+            format!("{} {} {value}", number("flag")?, record.field("tag")?)
         }
         "TXT" => character_strings(&record.text),
         _ => return None,
@@ -342,6 +379,27 @@ fn character_strings(text: &str) -> String {
         out.push(string);
     }
     out.join(" ")
+}
+
+/// `text` as the listing states it: the escapes of [`character_strings`] without the quotes
+/// around it and in one piece, and without the last character when that is a quote (module
+/// documentation).
+fn listed_text(text: &str) -> String {
+    let mut listed = String::new();
+    for &byte in text.as_bytes() {
+        match byte {
+            b'"' | b'\\' => {
+                listed.push('\\');
+                listed.push(char::from(byte));
+            }
+            0x20..=0x7e => listed.push(char::from(byte)),
+            _ => listed.push_str(&format!("\\{byte:03}")),
+        }
+    }
+    if listed.ends_with('"') {
+        listed.pop();
+    }
+    listed
 }
 
 type Shared = Arc<Mutex<Inner>>;
@@ -441,8 +499,8 @@ impl Control {
     }
 
     /// Returns the mock to the seed it was started with: its organization, token and domains, no
-    /// records, record identifiers from 1001 again, no page cap, relative names in listings, an
-    /// empty request log and no pending faults. Reports the removal of every rrset that was
+    /// records, record identifiers from 1001 again, no page cap, an empty request log and no
+    /// pending faults. Reports the removal of every rrset that was
     /// published.
     pub fn reset(&self) {
         self.faults.clear();
@@ -492,7 +550,8 @@ impl Control {
     }
 
     /// Adds a record with a `text` field and no other, as another writer would, without any
-    /// check. `name` is absolute or relative to the domain. Returns the record's identifier.
+    /// check. `name` is absolute or relative to the domain; `text` is the value itself, which
+    /// the listing states in its escaped form. Returns the record's identifier.
     pub fn insert_record(
         &self,
         domain: &str,
@@ -608,14 +667,10 @@ impl Control {
         });
     }
 
-    /// Caps `perPage` at `cap`, so that listings come in small pages.
+    /// Caps `perPage` at `cap`, so that listings come in small pages whatever `perPage` a
+    /// request names. A page states the capped `perPage`.
     pub fn set_page_cap(&self, cap: usize) {
         lock(&self.state).page_cap = Some(cap.max(1));
-    }
-
-    /// The form in which listings state a record's name.
-    pub fn set_name_form(&self, form: NameForm) {
-        lock(&self.state).name_form = form;
     }
 }
 
@@ -635,33 +690,56 @@ fn relative(name: &str, domain: &str) -> String {
     }
 }
 
-/// An error answer in the documented shape.
-fn error(status: StatusCode, message: &str) -> Response {
+/// An error answer in the observed shape: the API's own code for the status, a request
+/// identifier in `details`, and the message.
+fn error(inner: &Inner, status: StatusCode, message: &str) -> Response {
+    let code = match status {
+        StatusCode::BAD_REQUEST => 3,
+        StatusCode::NOT_FOUND => 5,
+        StatusCode::FORBIDDEN => 7,
+        StatusCode::UNAUTHORIZED => 16,
+        other => u64::from(other.as_u16()),
+    };
+    let number = inner
+        .errors
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let request_id = format!("rest-mock-{number:08}");
     (
         status,
-        axum::Json(json!({"code": status.as_u16(), "message": message, "details": []})),
+        axum::Json(json!({
+            "code": code, "details": [{"requestId": request_id}], "message": message
+        })),
     )
         .into_response()
 }
 
-fn bad_request(message: &str) -> Response {
-    error(StatusCode::BAD_REQUEST, message)
+fn bad_request(inner: &Inner, message: &str) -> Response {
+    error(inner, StatusCode::BAD_REQUEST, message)
 }
 
-fn not_found() -> Response {
-    error(StatusCode::NOT_FOUND, "the resource was not found")
+fn not_found(inner: &Inner) -> Response {
+    error(inner, StatusCode::NOT_FOUND, "Ресурс не найден.")
+}
+
+/// The refusal of a query parameter, in the observed wording.
+fn bad_parameter(inner: &Inner, parameter: &str) -> Response {
+    bad_request(
+        inner,
+        &format!("Ошибка проверки поля \"{parameter}\": Ошибка проверки поля \"\": invalid_value"),
+    )
 }
 
 /// `Ok` when the request carries the token of the seed and names the seed's organization.
 fn authorize(inner: &Inner, headers: &HeaderMap, org: &str) -> Result<(), Response> {
     let want = format!("OAuth {}", inner.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(want.as_str()) {
-        return Err(error(StatusCode::UNAUTHORIZED, "not authorized"));
+        return Err(error(inner, StatusCode::UNAUTHORIZED, "Не авторизован."));
     }
     if org != inner.org_id {
         return Err(error(
+            inner,
             StatusCode::FORBIDDEN,
-            "no access to the organization",
+            "Доступ запрещён. Возможно, у приложения недостаточно прав для данного действия.",
         ));
     }
     Ok(())
@@ -686,19 +764,19 @@ fn paginate(
     let per_page = match query(pairs, "perPage").map(str::parse::<usize>) {
         None => default_per_page,
         Some(Ok(n)) if n >= 1 && max_per_page.is_none_or(|max| n <= max) => n,
-        Some(_) => return bad_request("perPage is out of range"),
+        Some(_) => return bad_parameter(inner, "perPage"),
     };
     let page = match query(pairs, "page").map(str::parse::<usize>) {
         None => 1,
         Some(Ok(n)) if n >= 1 => n,
-        Some(_) => return bad_request("page must be at least 1"),
+        Some(_) => return bad_parameter(inner, "page"),
     };
     let per_page = inner.page_cap.map_or(per_page, |cap| per_page.min(cap));
     let total = items.len();
     let pages = total.div_ceil(per_page).max(1);
     let shown: Vec<Value> = items
         .into_iter()
-        .skip((page - 1) * per_page)
+        .skip((page - 1).saturating_mul(per_page))
         .take(per_page)
         .collect();
     let mut body = json!({"page": page, "pages": pages, "perPage": per_page, "total": total});
@@ -721,8 +799,8 @@ async fn domains_list(
         .iter()
         .map(|(name, delegated)| {
             json!({
-                "name": name, "country": "RU", "delegated": delegated, "master": true,
-                "mx": false, "verified": true
+                "name": name, "country": "ru", "mx": false, "delegated": delegated,
+                "master": true, "verified": true
             })
         })
         .collect();
@@ -740,26 +818,19 @@ async fn domains_list(
 fn domain_of(inner: &Inner, headers: &HeaderMap, org: &str, domain: &str) -> Result<(), Response> {
     authorize(inner, headers, org)?;
     match inner.domains.iter().find(|(name, _)| name == domain) {
-        None => Err(not_found()),
-        Some((_, false)) => Err(bad_request("the domain is not delegated")),
+        None => Err(not_found(inner)),
+        Some((_, false)) => Err(bad_request(inner, GENERIC)),
         Some(_) => Ok(()),
     }
 }
 
-fn record_json(record: &Record, form: NameForm) -> Value {
-    let name = match (form, record.name.as_str()) {
-        (NameForm::Relative, name) => name.to_owned(),
-        (NameForm::Full, "@") => record.domain.clone(),
-        (NameForm::Full, name) => format!("{name}.{}", record.domain),
-        (NameForm::Absolute, "@") => format!("{}.", record.domain),
-        (NameForm::Absolute, name) => format!("{name}.{}.", record.domain),
-    };
+fn record_json(record: &Record) -> Value {
     let mut body = json!({
-        "recordId": record.id, "type": record.rtype, "name": name, "ttl": record.ttl
+        "recordId": record.id, "type": record.rtype, "name": record.name, "ttl": record.ttl
     });
     if let Some(object) = body.as_object_mut() {
         if !record.text.is_empty() {
-            object.insert("text".to_owned(), Value::String(record.text.clone()));
+            object.insert("text".to_owned(), Value::String(listed_text(&record.text)));
         }
         for (key, value) in &record.fields {
             object.insert(key.clone(), value.clone());
@@ -775,6 +846,16 @@ struct Written {
     text: String,
     fields: Map<String, Value>,
     ttl: u32,
+}
+
+impl Written {
+    /// The same record as `record`: type, name and value, whatever the TTL.
+    fn duplicates(&self, record: &Record) -> bool {
+        record.rtype == self.rtype
+            && record.name == self.name
+            && record.text == self.text
+            && record.fields == self.fields
+    }
 }
 
 fn is_u16(value: &Value) -> bool {
@@ -798,45 +879,44 @@ fn field_ok(rtype: &str, key: &str, value: &Value) -> bool {
         ("CAA", "flag") => value.as_u64().is_some_and(|n| n <= 255),
         ("CAA", "value") => value
             .as_str()
-            .is_some_and(|s| s.len() >= 2 && s.starts_with('"') && s.ends_with('"')),
+            .is_some_and(|s| !s.is_empty() && !s.contains(['"', '\\'])),
+        // Checked after the spaces at its ends are removed.
+        ("TXT", "text") => value.is_string(),
         _ => non_empty(value),
     }
 }
 
+/// The fields that hold a host name, which is stored with a trailing dot.
+const HOST_FIELDS: &[&str] = &["target", "exchange"];
+
 /// Checks a create (`edit` false) or an edit body; `Err` is the answer to give.
-fn check_body(body: &[u8], edit: bool) -> Result<Written, Response> {
+fn check_body(inner: &Inner, body: &[u8], edit: bool) -> Result<Written, Response> {
+    let generic = || bad_request(inner, GENERIC);
     let Ok(body) = serde_json::from_slice::<Value>(body) else {
-        return Err(bad_request("the body is not JSON"));
+        return Err(generic());
     };
     let Some(object) = body.as_object() else {
-        return Err(bad_request("the body is not an object"));
+        return Err(generic());
     };
-    let Some(rtype) = object.get("type").and_then(Value::as_str) else {
-        return Err(bad_request("type is required"));
-    };
-    if rtype == "NS" {
-        return Err(bad_request("the mock does not know the fields of NS"));
-    }
+    let rtype = object.get("type").and_then(Value::as_str).unwrap_or("");
     let Some(&(_, own)) = TYPE_FIELDS.iter().find(|(t, _)| *t == rtype) else {
-        return Err(bad_request("type is not a known record type"));
+        return Err(bad_request(inner, "invalid type"));
     };
     if edit && rtype == "CAA" {
-        return Err(bad_request("an edit has no CAA fields"));
+        return Err(generic());
     }
     let Some(name) = object.get("name").and_then(Value::as_str) else {
-        return Err(bad_request("name is required"));
+        return Err(generic());
     };
     if name.is_empty() || name.ends_with('.') {
-        return Err(bad_request("the name is empty or absolute"));
+        return Err(generic());
     }
     let Some(ttl) = object
         .get("ttl")
         .and_then(Value::as_u64)
-        .filter(|&t| t >= 1 && t <= u64::from(u32::MAX))
+        .filter(|&t| t <= MAX_TTL)
     else {
-        return Err(bad_request(
-            "ttl is required and must be a positive integer",
-        ));
+        return Err(bad_request(inner, "invalid ttl"));
     };
     let mut fields = Map::new();
     for &key in ALL_FIELDS {
@@ -844,22 +924,39 @@ fn check_body(body: &[u8], edit: bool) -> Result<Written, Response> {
             continue;
         };
         if !own.contains(&key) || (edit && CAA_FIELDS.contains(&key)) {
-            return Err(bad_request("a field of another record type"));
+            return Err(generic());
         }
         if !field_ok(rtype, key, value) {
-            return Err(bad_request("a field is not valid"));
+            return Err(generic());
         }
-        fields.insert(key.to_owned(), value.clone());
+        let value = match value.as_str() {
+            // A host name without its trailing dot is stored with one.
+            Some(host) if HOST_FIELDS.contains(&key) && !host.ends_with('.') => {
+                Value::String(format!("{host}."))
+            }
+            _ => value.clone(),
+        };
+        fields.insert(key.to_owned(), value);
+    }
+    if own.contains(&"target") && !fields.contains_key("target") {
+        return Err(bad_request(inner, "target missing"));
     }
     if own.iter().any(|key| !fields.contains_key(*key)) {
-        return Err(bad_request("a field of the type is missing"));
+        return Err(generic());
     }
     let text = match fields.remove("text") {
-        Some(Value::String(text)) => text,
+        // The spaces at the ends are removed; what is left is the value.
+        Some(Value::String(text)) => {
+            let text = text.trim_matches(' ').to_owned();
+            if text.is_empty() || text.len() > MAX_TEXT {
+                return Err(generic());
+            }
+            text
+        }
         _ => String::new(),
     };
     Ok(Written {
-        // Relative to the domain, as lego sends it, or `@`: stored as given.
+        // Relative to the domain, or `@`: stored as given, in lower case.
         name: name.to_lowercase(),
         rtype: rtype.to_owned(),
         text,
@@ -883,7 +980,7 @@ async fn records_list(
         .records
         .iter()
         .filter(|r| r.domain == domain)
-        .map(|r| record_json(r, inner.name_form))
+        .map(record_json)
         .collect();
     paginate(
         &inner,
@@ -905,10 +1002,18 @@ async fn record_create(
     if let Err(response) = domain_of(&inner, &headers, &org, &domain) {
         return response;
     }
-    let written = match check_body(&body, false) {
+    let written = match check_body(&inner, &body, false) {
         Ok(written) => written,
         Err(response) => return response,
     };
+    // A record that exists already is refused like any invalid one.
+    if inner
+        .records
+        .iter()
+        .any(|r| r.domain == domain && written.duplicates(r))
+    {
+        return bad_request(&inner, GENERIC);
+    }
     inner.next_id += 1;
     let record = Record {
         id: inner.next_id,
@@ -919,7 +1024,7 @@ async fn record_create(
         fields: written.fields,
         ttl: written.ttl,
     };
-    let created = record_json(&record, inner.name_form);
+    let created = record_json(&record);
     let before = inner.published();
     inner.records.push(record);
     inner.report(&before, Origin::Api);
@@ -937,27 +1042,33 @@ async fn record_edit(
         return response;
     }
     let Ok(id) = id.parse::<u64>() else {
-        return bad_request("recordId is not a number");
+        return bad_request(&inner, GENERIC);
     };
-    let written = match check_body(&body, true) {
+    let written = match check_body(&inner, &body, true) {
         Ok(written) => written,
         Err(response) => return response,
     };
-    let form = inner.name_form;
+    if inner
+        .records
+        .iter()
+        .any(|r| r.domain == domain && r.id != id && written.duplicates(r))
+    {
+        return bad_request(&inner, GENERIC);
+    }
     let before = inner.published();
     let Some(record) = inner
         .records
         .iter_mut()
         .find(|r| r.domain == domain && r.id == id)
     else {
-        return not_found();
+        return not_found(&inner);
     };
     record.name = written.name;
     record.rtype = written.rtype;
     record.text = written.text;
     record.fields = written.fields;
     record.ttl = written.ttl;
-    let answer = record_json(record, form);
+    let answer = record_json(record);
     inner.report(&before, Origin::Api);
     axum::Json(answer).into_response()
 }
@@ -972,7 +1083,7 @@ async fn record_delete(
         return response;
     }
     let Ok(id) = id.parse::<u64>() else {
-        return bad_request("recordId is not a number");
+        return bad_request(&inner, GENERIC);
     };
     let published = inner.published();
     let before = inner.records.len();
@@ -980,7 +1091,7 @@ async fn record_delete(
         .records
         .retain(|r| !(r.domain == domain && r.id == id));
     if inner.records.len() == before {
-        return not_found();
+        return not_found(&inner);
     }
     inner.report(&published, Origin::Api);
     axum::Json(json!({})).into_response()

@@ -28,10 +28,11 @@ use zonewright_mock::axum::http::{Method, StatusCode};
 use zonewright_mock::axum::response::IntoResponse as _;
 use zonewright_mock::echo::{EchoServer, Echoed, Render};
 use zonewright_mock::timeweb_cloud::{
-    Addressing, ListingScope, Seed, SubdomainForm, TimewebCloudMock,
+    Addressing, ListingScope, SUBDOMAIN_SPF, Seed, SubdomainForm, SubdomainRule, TimewebCloudMock,
 };
 
 use common::echo::{CANARY_KEY, CANARY_TOKEN, LogCapture, REDACTED, assert_clean, dialects};
+use common::live::Dns;
 use common::{context, dn};
 
 // ---- Fixtures ----------------------------------------------------------------------------------
@@ -397,12 +398,21 @@ async fn timeweb_cloud_name_outside_zone_sends_nothing() {
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 }
 
-/// A value the capabilities do not accept and a TTL outside the range are refused before any
-/// request.
+/// A value the API refuses or would change (observed against the live API on 2026-12-06: `"`,
+/// `\` and text outside ASCII are refused, spaces at the ends are trimmed), two spaces in a row
+/// (not observed) and a TTL outside the range are refused before any request.
 #[tokio::test]
 async fn timeweb_cloud_invalid_input_sends_nothing() {
     let (mock, client) = setup().await;
-    for value in ["two words", "quo\"te", "back\\slash"] {
+    for value in [
+        " lead",
+        "trail ",
+        "two  spaces",
+        "quo\"te",
+        "back\\slash",
+        "caf\u{e9}",
+        "tab\there",
+    ] {
         let e = add(&client, value).await.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value}: {e:?}");
         let e = remove(&client, value).await.unwrap_err();
@@ -792,9 +802,10 @@ async fn timeweb_cloud_a_record_changed_in_place_is_not_removed() {
     assert_eq!(control.txt_values(NAME), ["foreign"]);
 }
 
-/// A name that is not a subdomain yet: the domain's answer does not state it, so its listing
-/// is not read; the zone's listing has no record at the name. An add creates the record at the
-/// name; a removal sends no write.
+/// A name that is not a subdomain: the domain's answer does not state it, so its listing is not
+/// read; the zone's listing has no record at the name. An add creates the record at the name,
+/// and a name that begins with an underscore, as a challenge name does, does not become a
+/// subdomain by it (observed against the live API on 2026-12-06); a removal sends no write.
 #[tokio::test]
 async fn timeweb_cloud_a_name_that_is_not_a_subdomain_yet_has_no_records() {
     let (mock, client) = setup().await;
@@ -816,32 +827,92 @@ async fn timeweb_cloud_a_name_that_is_not_a_subdomain_yet_has_no_records() {
     assert_eq!(mock.log().count(Some("GET"), DOMAIN), 1);
     assert!(mock.control().subdomains().is_empty());
     assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
-    assert_eq!(mock.control().subdomains(), [NAME]);
+    assert!(mock.control().subdomains().is_empty());
     assert_eq!(mock.control().txt_values(NAME), ["AAA"]);
+    assert_eq!(mock.log().count(Some("POST"), "/api/v1/**"), 0);
 }
 
-/// The provider refuses a create at a name it does not take as a subdomain: the zone exists, so
-/// the refusal is the operation's error, with the provider's status; it is not repeated and
-/// nothing is written. When the zone is gone too, the error is `ZoneNotFound`.
+/// The provider answers "not found" to a create at a name that is not a subdomain yet and whose
+/// leftmost label does not begin with an underscore (observed against the live API on
+/// 2026-12-06): the zone exists, so the subdomain is added and the create sent once more. A
+/// refusal of the subdomain is the operation's error and nothing is written. When the zone is
+/// gone too, the error is `ZoneNotFound`.
 #[tokio::test]
 async fn timeweb_cloud_a_create_answered_not_found_is_told_apart() {
+    const WWW: &str = "www.example.org";
+    const ADD_SUBDOMAIN: &str = "/api/v1/domains/example.org/subdomains/www";
     let (mock, client) = setup().await;
-    mock.control().set_require_subdomain(true);
-    let e = add(&client, "AAA").await.unwrap_err();
+    let add = |value: &'static str| {
+        let client = &client;
+        async move {
+            client
+                .add_txt_value(&zone(), &dn(WWW), &txt(value), None)
+                .await
+        }
+    };
+    mock.faults()
+        .push(Fault::on("POST", ADD_SUBDOMAIN).status(400));
+    let e = add("AAA").await.unwrap_err();
     match &e {
-        Error::Rejected { status, .. } => assert_eq!(*status, Some(404)),
+        Error::Rejected { status, .. } => assert_eq!(*status, Some(400)),
         other => panic!("{other:?}"),
     }
+    // Nothing was changed: the create and the subdomain were both refused.
+    assert!(!e.maybe_applied());
     assert_eq!(mock.log().count(Some("POST"), CREATE), 1);
+    assert_eq!(mock.log().count(Some("POST"), ADD_SUBDOMAIN), 1);
     assert!(mock.control().records().is_empty());
+
+    assert_eq!(add("AAA").await.unwrap(), AddOutcome::Created);
+    assert_eq!(mock.log().count(Some("POST"), CREATE), 3);
+    assert_eq!(mock.log().count(Some("POST"), ADD_SUBDOMAIN), 2);
+    assert_eq!(mock.control().subdomains(), [WWW]);
+    assert_eq!(mock.control().txt_values(WWW), ["AAA"]);
+    // The subdomain exists now: the next create goes through at once.
+    assert_eq!(add("BBB").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(mock.log().count(Some("POST"), CREATE), 4);
+    assert_eq!(mock.log().count(Some("POST"), ADD_SUBDOMAIN), 2);
 
     // The domain is deleted between the read and the create.
     mock.faults().push(Fault::on("POST", CREATE).status(404));
     mock.faults()
         .push(Fault::on("GET", ZONE_LISTING).skip(1).status(404));
-    let e = add(&client, "AAA").await.unwrap_err();
+    let e = add("CCC").await.unwrap_err();
     assert!(matches!(e, Error::ZoneNotFound { .. }), "{e:?}");
-    assert_eq!(mock.log().count(Some("POST"), CREATE), 2);
+    assert_eq!(mock.log().count(Some("POST"), CREATE), 5);
+    assert_eq!(mock.log().count(Some("POST"), ADD_SUBDOMAIN), 2);
+}
+
+/// A name that begins with an underscore cannot be made a subdomain (observed against the live
+/// API on 2026-12-06: `400` `bad_subdomain_name`) and was never seen to need one, so a create
+/// there that is answered "not found" in a zone that exists is the operation's error as it is:
+/// the client does not ask for a subdomain.
+#[tokio::test]
+async fn timeweb_cloud_no_subdomain_is_asked_for_at_an_underscore_name() {
+    let (mock, client) = setup().await;
+    mock.control().set_subdomain_rule(SubdomainRule::Required);
+    let e = add(&client, "AAA").await.unwrap_err();
+    match &e {
+        Error::Rejected { status, code, .. } => {
+            assert_eq!(*status, Some(404));
+            assert_eq!(code.as_ref().map(|c| c.as_str()), Some("domain_not_found"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!e.maybe_applied());
+    assert_eq!(mock.log().count(Some("POST"), CREATE), 1);
+    assert_eq!(mock.log().count(Some("POST"), "/api/v1/**"), 0);
+    assert!(mock.control().records().is_empty());
+    // The mock refuses the call as the live API does.
+    let url = format!(
+        "{}/v1/domains/example.org/subdomains/_acme-challenge",
+        mock.base_url()
+    );
+    let answer = raw(Method::POST, url, None).await;
+    assert_eq!(
+        (answer.0, answer.1["error_code"].as_str()),
+        (400, Some("bad_subdomain_name"))
+    );
 }
 
 /// The listing of a name below the zone that states a record without a name cannot say whether
@@ -1095,7 +1166,7 @@ async fn timeweb_cloud_request_shapes() {
     assert_eq!(post.header("authorization"), Some("Bearer test-only-token"));
     assert_eq!(
         post.body_json().unwrap(),
-        serde_json::json!({ "type": "TXT", "value": "AAA" })
+        serde_json::json!({ "type": "TXT", "value": "AAA", "ttl": 600 })
     );
     let id = mock.control().records()[0].id;
     remove(&client, "AAA").await.unwrap();
@@ -1106,7 +1177,7 @@ async fn timeweb_cloud_request_shapes() {
     );
     assert!(delete.body.is_empty());
 
-    // The subdomain the create made stays, so a read now lists it after the zone.
+    // The name is no subdomain, so a read still lists the zone only.
     log.clear();
     client
         .add_txt_value(&zone(), &zone(), &txt("AAA"), None)
@@ -1117,7 +1188,7 @@ async fn timeweb_cloud_request_shapes() {
         .iter()
         .map(|r| r.path.clone())
         .collect();
-    assert_eq!(lists, [ZONE_LISTING, NAME_LISTING]);
+    assert_eq!(lists, [ZONE_LISTING]);
     let post = log.matching(Some("POST"), CREATE).pop().unwrap();
     assert_eq!(post.path, "/api/v2/domains/example.org/dns-records");
     let id = mock.control().records()[0].id;
@@ -1137,14 +1208,24 @@ async fn timeweb_cloud_request_shapes() {
     }
 }
 
-/// Records are read back whatever the form of the stated name: relative, or the full name. The
-/// apex is the zone's own name; the name's own listing proves the form of the full names (see
-/// `timeweb_cloud_ambiguous_names_are_never_guessed` for a zone where nothing proves it).
+/// Records are read back whatever the form of the stated name: the observed listings, and the
+/// forms the description allows that were not observed, relative or the full name, where a
+/// create makes the name a subdomain. The apex is the zone's own name; the name's own listing
+/// proves the form of the full names (see `timeweb_cloud_ambiguous_names_are_never_guessed` for
+/// a zone where nothing proves it).
 #[tokio::test]
 async fn timeweb_cloud_names_in_either_form() {
-    for form in [SubdomainForm::Relative, SubdomainForm::Full] {
+    for form in [
+        SubdomainForm::Observed,
+        SubdomainForm::Relative,
+        SubdomainForm::Full,
+        SubdomainForm::OwnFqdn,
+    ] {
         let (mock, client) = setup().await;
         mock.control().set_subdomain_form(form);
+        if form != SubdomainForm::Observed {
+            mock.control().set_subdomain_rule(SubdomainRule::Created);
+        }
         for (owner, stored) in [(name(), "_acme-challenge"), (zone(), "")] {
             let add = |value: &'static str| {
                 let (client, owner) = (&client, owner.clone());
@@ -1219,8 +1300,9 @@ async fn timeweb_cloud_exact_name_match_skips_neighbors() {
     assert_eq!(control.records(), original);
 }
 
-/// No TTL is sent unless one is given or configured; the TTL of a new record is the caller's,
-/// else the configured one; a value added to an existing set gets the set's TTL as read (the
+/// A TTL is always sent: the TTL of a new record is the caller's, else the configured one,
+/// which is 600 by default, what the provider itself gives a record written without one
+/// (observed against the live API on 2026-12-06); a value added to an existing set gets the set's TTL as read (the
 /// smallest), whatever the caller asks.
 #[tokio::test]
 async fn timeweb_cloud_ttl_policy() {
@@ -1236,9 +1318,9 @@ async fn timeweb_cloud_ttl_policy() {
         .add_txt_value(&zone(), &on("a"), &txt("v"), None)
         .await
         .unwrap();
-    assert_eq!(ttl("a.example.org"), None);
+    assert_eq!(ttl("a.example.org"), Some(600));
     let post = mock.log().matching(Some("POST"), CREATE).pop().unwrap();
-    assert!(post.body_json().unwrap().get("ttl").is_none());
+    assert_eq!(post.body_json().unwrap()["ttl"], 600);
 
     configured
         .add_txt_value(&zone(), &on("b"), &txt("v"), None)
@@ -1258,7 +1340,7 @@ async fn timeweb_cloud_ttl_policy() {
 
     let control = mock.control();
     control.insert_record("example.org", NAME, "TXT", "foreign-1", Some(900));
-    control.insert_record("example.org", NAME, "TXT", "foreign-2", Some(600));
+    control.insert_record("example.org", NAME, "TXT", "foreign-2", Some(700));
     configured
         .add_txt_value(
             &zone(),
@@ -1273,14 +1355,16 @@ async fn timeweb_cloud_ttl_policy() {
         .into_iter()
         .find(|r| r.value == "ours")
         .unwrap();
-    assert_eq!(ours.ttl, Some(600));
+    assert_eq!(ours.ttl, Some(700));
 }
 
-/// A record whose TTL the API does not state gets a create without a TTL when it joins an
-/// existing name, even with a configured TTL, so the provider decides.
+/// A record whose TTL the API does not state (a form the schema allows and the live API was not
+/// seen to give): a value that joins it at the name is created with the `ttl` setting, since
+/// every create states a TTL.
 #[tokio::test]
-async fn timeweb_cloud_unreported_ttl_is_not_invented() {
+async fn timeweb_cloud_a_value_joining_a_record_without_a_ttl_gets_the_setting() {
     let mock = TimewebCloudMock::start(Seed::standard()).await;
+    mock.control().set_default_ttl(None);
     let mut config = settings(mock.base_url());
     config.ttl = RrsetTtl::from_secs(120).unwrap();
     let client = TimewebCloud::new(config, credentials(TOKEN), &context()).unwrap();
@@ -1288,7 +1372,7 @@ async fn timeweb_cloud_unreported_ttl_is_not_invented() {
         .insert_record("example.org", NAME, "TXT", "foreign", None);
     assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Appended);
     let post = mock.log().matching(Some("POST"), CREATE).pop().unwrap();
-    assert!(post.body_json().unwrap().get("ttl").is_none());
+    assert_eq!(post.body_json().unwrap()["ttl"], 120);
 }
 
 /// Identifiers as whole floats are read and are deleted by their integer form; a record listed
@@ -1342,8 +1426,9 @@ async fn timeweb_cloud_listing_pages_by_offset() {
         add(&client, "AAA").await.unwrap(),
         AddOutcome::AlreadyPresent
     );
-    // Each listing, page by page: the zone's (four records), the name's (its three and the
-    // one below it), the name below it.
+    // Each listing, page by page: the zone's, which holds the TXT records of every name (four
+    // records), and that of the one subdomain, the name below the challenge name, which holds
+    // no record of another type. The challenge name is no subdomain and is not listed.
     let gets = mock.log().matching(Some("GET"), RECORDS);
     let queries: Vec<_> = gets
         .iter()
@@ -1356,7 +1441,6 @@ async fn timeweb_cloud_listing_pages_by_offset() {
     };
     let expected = [
         pages(ZONE_LISTING, 4),
-        pages(NAME_LISTING, 4),
         pages(
             "/api/v1/domains/x._acme-challenge.example.org/dns-records",
             1,
@@ -1822,9 +1906,9 @@ fn timeweb_cloud_config_keys_match_metadata() {
             .map_or_else(|| value.to_string(), str::to_owned);
         assert_eq!(Some(text.as_str()), field.default, "{}", field.key);
     }
-    // The TTL's default is the provider's choice, which the setting spells "provider_default"
-    // (the loop above compared it with the metadata).
-    assert_eq!(settings["ttl"], "provider_default");
+    // The TTL's default is the number the provider gives a record written without one (the
+    // loop above compared it with the metadata).
+    assert_eq!(settings["ttl"], 600);
     let caps = &meta.capabilities;
     assert!(caps.list_zones && caps.add_txt_value && caps.remove_txt_value);
     assert!(caps.list_rrsets && caps.get_rrset && caps.set_rrset && caps.delete_rrset);
@@ -1969,10 +2053,11 @@ async fn timeweb_cloud_record_round_trips() {
         ),
     ];
     // A set without a TTL is created without one (the `ttl` setting is the provider's default)
-    // and reads with the provider's default.
+    // and reads with the 600 the provider gives it (observed against the live API on
+    // 2026-12-06).
     let read_as = |set: &RrSet| {
         set.clone()
-            .with_ttl(set.ttl().or(Some(RrsetTtl::ProviderDefault)))
+            .with_ttl(set.ttl().or(Some(RrsetTtl::from_secs(600).unwrap())))
     };
     for set in &sets {
         let label = format!("{} {}", set.name(), set.rtype());
@@ -2011,11 +2096,16 @@ async fn timeweb_cloud_record_round_trips() {
         assert_eq!(record_writes(&mock), before, "{label}");
     }
     let control = mock.control();
+    // The same records through the listing forms the description allows and the live API was
+    // not seen to give.
     for (form, scope) in [
+        (SubdomainForm::Observed, ListingScope::Everything),
         (SubdomainForm::Relative, ListingScope::Everything),
         (SubdomainForm::Full, ListingScope::Everything),
         (SubdomainForm::Relative, ListingScope::OwnName),
         (SubdomainForm::Full, ListingScope::OwnName),
+        (SubdomainForm::OwnFqdn, ListingScope::Everything),
+        (SubdomainForm::OwnFqdn, ListingScope::OwnName),
     ] {
         control.set_subdomain_form(form);
         control.set_domain_listing_scope(scope);
@@ -2035,7 +2125,7 @@ async fn timeweb_cloud_record_round_trips() {
             );
         }
     }
-    control.set_subdomain_form(SubdomainForm::Relative);
+    control.set_subdomain_form(SubdomainForm::Observed);
     control.set_domain_listing_scope(ListingScope::Everything);
 
     // The fields the API stores: host names without a trailing dot, the MX priority apart.
@@ -2275,9 +2365,10 @@ async fn timeweb_cloud_set_any_replaces_and_delete_converges() {
     );
 }
 
-/// Refusals before any request: SOA, NS (the apex set included), SRV and every type outside the
-/// list are `UnsupportedRecordType` for every operation; a TTL outside 60 to 86400 and an
-/// expectation about another name or type are `InvalidInput`; a name outside the zone is
+/// Refusals before any request: SOA, NS (the apex set included) and every type outside the
+/// list are `UnsupportedRecordType` for every operation; an SRV value with a weight other than
+/// 0, an SRV set at a name without the service and protocol labels, a TTL outside 60 to 86400
+/// and an expectation about another name or type are `InvalidInput`; a name outside the zone is
 /// `NameOutsideZone`.
 #[tokio::test]
 async fn timeweb_cloud_record_refusals_send_nothing() {
@@ -2301,17 +2392,38 @@ async fn timeweb_cloud_record_refusals_send_nothing() {
         None,
         &["0 issue \"ca.example.net\""],
     );
-    for set in [&soa, &apex_ns, &srv, &caa] {
+    for set in [&soa, &apex_ns, &caa] {
         let e = client
             .set_rrset(&zone(), set, Expect::Any)
             .await
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::UnsupportedRecordType, "{set:?}: {e:?}");
     }
+    // The API has no field for an SRV weight and takes the service and the protocol from the
+    // name (observed against the live API on 2026-12-06).
+    let unnamed = rr(
+        "sip.example.org",
+        RecordType::SRV,
+        None,
+        &["1 0 5060 sip.example.org."],
+    );
+    let mixed = rr(
+        "_sip._tcp.example.org",
+        RecordType::SRV,
+        None,
+        &["1 0 5060 sip.example.org.", "2 7 5060 sip2.example.org."],
+    );
+    for set in [&srv, &unnamed, &mixed] {
+        let e = client
+            .set_rrset(&zone(), set, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{set:?}: {e:?}");
+        assert!(!e.maybe_applied());
+    }
     for rtype in [
         RecordType::SOA,
         RecordType::NS,
-        RecordType::SRV,
         RecordType::CAA,
         RecordType::TLSA,
         RecordType::from_code(43),
@@ -2378,6 +2490,7 @@ async fn timeweb_cloud_record_refusals_send_nothing() {
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 
     // The bounds themselves are accepted.
+    mock.control().insert_subdomain("example.org", "www");
     for ttl in [60, 86_400] {
         let set = rr("www.example.org", RecordType::A, Some(ttl), &["192.0.2.1"]);
         client.set_rrset(&zone(), &set, Expect::Any).await.unwrap();
@@ -2388,13 +2501,21 @@ async fn timeweb_cloud_record_refusals_send_nothing() {
     }
 }
 
-/// Values whose encoding at this API no source establishes are refused after the read and
-/// nothing is written; the same value already at the provider is kept as it is.
+/// Values the API refuses or would change, and values whose encoding at this API no source
+/// establishes, are refused after the read and nothing is written; the same value already at
+/// the provider is kept as it is.
 #[tokio::test]
 async fn timeweb_cloud_values_without_an_encoding_are_refused() {
     let (mock, client) = setup().await;
     for set in [
-        rr("www.example.org", RecordType::TXT, None, &["\"two words\""]),
+        rr("www.example.org", RecordType::TXT, None, &["\" lead\""]),
+        rr("www.example.org", RecordType::TXT, None, &["\"trail \""]),
+        rr(
+            "www.example.org",
+            RecordType::TXT,
+            None,
+            &["\"two  spaces\""],
+        ),
         rr("www.example.org", RecordType::TXT, None, &["\"quo\\\"te\""]),
         rr("www.example.org", RecordType::MX, None, &["0 ."]),
         rr(
@@ -2444,12 +2565,17 @@ async fn timeweb_cloud_values_without_an_encoding_are_refused() {
 
 /// The listing reports every rrset the provider lists, with the smallest TTL of each; a type the
 /// model does not know, a name it cannot hold and two CNAME records at one name are in
-/// `skipped`; an unparseable value, and an SRV record, whose listing has no fields for its port
-/// and target, are non-canonical data.
+/// `skipped`; an unparseable value, and an SRV record listed without its port and target, are
+/// non-canonical data. Through a listing form the live API was not seen to give (names relative
+/// to the zone for every type, a record without a TTL, an SRV record with a `value`): the
+/// client's reading of what the description allows.
 #[tokio::test]
 async fn timeweb_cloud_listing_reports_skipped_sets() {
     let (mock, client) = setup().await;
     let control = mock.control();
+    control.set_subdomain_form(SubdomainForm::Relative);
+    control.set_subdomain_rule(SubdomainRule::Created);
+    control.set_default_ttl(None);
     control.insert_record(
         "example.org",
         "www.example.org",
@@ -2525,8 +2651,8 @@ async fn timeweb_cloud_listing_reports_skipped_sets() {
         let odd = get("odd.example.org", RecordType::A).unwrap();
         assert!(!odd.records()[0].is_canonical());
         assert_eq!(odd.records()[0].as_str(), "not an address");
-        // Listed without a TTL: the provider's choice.
-        assert_eq!(odd.ttl(), Some(RrsetTtl::ProviderDefault));
+        // Listed without a TTL: none is stated.
+        assert_eq!(odd.ttl(), None);
         let srv = get("_sip._tcp.example.org", RecordType::SRV).unwrap();
         assert!(!srv.records()[0].is_canonical());
         assert_eq!(srv.records()[0].as_str(), "sip.example.org");
@@ -2575,7 +2701,6 @@ async fn timeweb_cloud_listing_reports_skipped_sets() {
 async fn timeweb_cloud_listing_reads_every_subdomain() {
     let (mock, client) = setup().await;
     let control = mock.control();
-    control.set_domain_listing_scope(ListingScope::OwnName);
     control.insert_record("example.org", "example.org", "A", "192.0.2.1", Some(600));
     control.insert_record("example.org", "a.example.org", "A", "192.0.2.2", Some(600));
     control.insert_record("example.org", "b.a.example.org", "TXT", "deep", Some(600));
@@ -2687,11 +2812,16 @@ async fn assert_listing_matches_reads(client: &TimewebCloud, label: &str) {
 /// A record at `example.org.example.org.` is stated `example.org` relative to the zone, which is
 /// also the zone's own name: it is never part of the apex rrset, in reads, in the listing, in
 /// deletes (with a mock that deletes by identifier whatever name the path holds, and with one
-/// that answers `404` for another name) and in the TXT value operations. Its own listing proves
-/// the relative form; with full names a listing of another subdomain proves it.
+/// that answers `404` for another name) and in the TXT value operations. In the observed
+/// listings each record states where it is. In the forms that were not observed, its own
+/// listing proves the relative form; with full names a listing of another subdomain proves it.
 #[tokio::test]
 async fn timeweb_cloud_lookalike_of_the_apex_is_kept_apart() {
-    for form in [SubdomainForm::Relative, SubdomainForm::Full] {
+    for form in [
+        SubdomainForm::Observed,
+        SubdomainForm::Relative,
+        SubdomainForm::Full,
+    ] {
         for addressing in [Addressing::RecordId, Addressing::OwnName] {
             let label = format!("{form:?} {addressing:?}");
             let (mock, client) = setup().await;
@@ -2914,10 +3044,14 @@ async fn timeweb_cloud_ambiguous_names_are_never_guessed() {
 /// A record that only the zone's own listing shows (its name is no stated subdomain) is read at
 /// its name exactly as the listing shows it, so a `set_rrset` of the same set converges
 /// (`Unchanged`, nothing written) instead of adding a copy beside it, and a delete removes it.
+/// Through a listing form the live API was not seen to give: a zone's listing that holds the
+/// records of every type (`timeweb_cloud_a_record_at_a_name_that_is_no_subdomain_is_read` is
+/// the observed case).
 #[tokio::test]
 async fn timeweb_cloud_a_record_only_the_zone_listing_shows_is_read() {
     let (mock, client) = setup().await;
     let control = mock.control();
+    control.set_subdomain_form(SubdomainForm::Relative);
     let hidden = "hidden.example.org";
     control.insert_record("example.org", hidden, "A", "192.0.2.1", Some(300));
     control.remove_subdomain("example.org", hidden);
@@ -2974,11 +3108,15 @@ async fn timeweb_cloud_truncated_rrset_listing_is_protocol() {
 }
 
 /// Records at other names (below the name, so in its listing, and merely ending with its text)
-/// and other types at the same name are untouched by every operation, in either form of stated
-/// names.
+/// and other types at the same name are untouched by every operation, in the observed listings
+/// and in either form of stated names that was not observed.
 #[tokio::test]
 async fn timeweb_cloud_record_operations_touch_only_their_rrset() {
-    for form in [SubdomainForm::Relative, SubdomainForm::Full] {
+    for form in [
+        SubdomainForm::Observed,
+        SubdomainForm::Relative,
+        SubdomainForm::Full,
+    ] {
         let (mock, client) = setup().await;
         let control = mock.control();
         control.set_subdomain_form(form);
@@ -3430,7 +3568,7 @@ async fn timeweb_cloud_record_writes_are_sent_once() {
     client.set_rrset(&zone(), &set, Expect::Any).await.unwrap();
     let retuned = set
         .clone()
-        .with_ttl(Some(RrsetTtl::from_secs(600).unwrap()));
+        .with_ttl(Some(RrsetTtl::from_secs(900).unwrap()));
     for (fault, kind) in [
         (Fault::on("PATCH", RECORD).status(502), ErrorKind::Transient),
         (
@@ -3478,7 +3616,8 @@ async fn timeweb_cloud_record_writes_are_sent_once() {
 
 /// The record-level requests as the sources describe them: every call addressed to the owner
 /// name, the read with `limit` and `offset`, the create with the type's fields, a host name
-/// without its trailing dot, the TTL only when there is one, and no write to a `v1` path.
+/// without its trailing dot, always a TTL (the `ttl` setting, 600 by default, where the caller
+/// gives none), and no write to a `v1` path but the call that adds a subdomain.
 #[tokio::test]
 async fn timeweb_cloud_record_request_shapes() {
     let (mock, client) = setup().await;
@@ -3500,7 +3639,7 @@ async fn timeweb_cloud_record_request_shapes() {
     assert_eq!(post.path, "/api/v2/domains/example.org/dns-records");
     assert_eq!(
         post.body_json().unwrap(),
-        serde_json::json!({"type": "MX", "value": "mail.example.org", "priority": 10})
+        serde_json::json!({"type": "MX", "value": "mail.example.org", "priority": 10, "ttl": 600})
     );
     let cname = rr(
         "www.example.org",
@@ -3526,7 +3665,7 @@ async fn timeweb_cloud_record_request_shapes() {
     let post = mock.log().matching(Some("POST"), CREATE).pop().unwrap();
     assert_eq!(
         post.body_json().unwrap(),
-        serde_json::json!({"type": "AAAA", "value": "2001:db8::1"})
+        serde_json::json!({"type": "AAAA", "value": "2001:db8::1", "ttl": 600})
     );
     client
         .delete_rrset(
@@ -3559,12 +3698,16 @@ async fn timeweb_cloud_record_request_shapes() {
         post.body_json().unwrap(),
         serde_json::json!({"type": "A", "value": "192.0.2.1", "ttl": 120})
     );
+    // Every write is a `v2` call, but for the documented call that adds a subdomain.
     let entries = mock.log().entries();
     assert!(
         entries
             .iter()
             .filter(|r| r.method != "GET")
-            .all(|r| r.path.starts_with("/api/v2/")),
+            .all(|r| r.path.starts_with("/api/v2/")
+                || (r.method == "POST"
+                    && r.path
+                        .starts_with("/api/v1/domains/example.org/subdomains/"))),
         "{entries:?}"
     );
 }
@@ -3616,7 +3759,9 @@ async fn timeweb_cloud_secret_echo_record_level() {
                 let client = echo_client(&echo, &ctx);
                 let result = match kind {
                     RecordWrite::Create => {
-                        let set = rr(NAME, RecordType::A, None, &["192.0.2.1"]);
+                        // Not an A or AAAA record: the client refuses those at a name that
+                        // begins with an underscore before any request.
+                        let set = rr(NAME, RecordType::MX, None, &["10 mx.example.net."]);
                         client
                             .set_rrset(&zone(), &set, Expect::Any)
                             .await
@@ -3664,6 +3809,21 @@ async fn timeweb_cloud_secret_echo_record_level() {
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
+/// The connection check and the listings; writes nothing (`common::live::read_only`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_timeweb_cloud_read_only() {
+    common::live::read_only(ProviderId::TimewebCloud).await;
+}
+
+/// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
+/// (`common::live::probes`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_timeweb_cloud_probes() {
+    common::live::probes(ProviderId::TimewebCloud).await;
+}
+
 fn live_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("set {key} to run the live test"))
 }
@@ -3694,6 +3854,7 @@ fn random_u64() -> u64 {
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_timeweb_cloud_add_and_remove() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_ZONE"));
@@ -3718,6 +3879,7 @@ async fn live_timeweb_cloud_add_and_remove() {
         txt(&format!("zw-live-{tag:016x}-b")),
     ];
 
+    common::live::announce("add_and_remove", &[&name]);
     let body = {
         let (client, zone, name, values) =
             (client.clone(), zone.clone(), name.clone(), values.clone());
@@ -3738,6 +3900,16 @@ async fn live_timeweb_cloud_add_and_remove() {
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
+            // What the API accepted is what the name servers serve.
+            let served = values.iter().map(|v| v.to_data().unwrap()).collect();
+            common::live::dns(
+                ProviderId::TimewebCloud,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(served),
+            )
+            .await;
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::Removed
@@ -3750,6 +3922,14 @@ async fn live_timeweb_cloud_add_and_remove() {
                 client.remove_txt_value(&zone, &name, b).await.unwrap(),
                 RemoveOutcome::RrsetDeleted
             );
+            common::live::dns(
+                ProviderId::TimewebCloud,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(vec![]),
+            )
+            .await;
         })
     };
     let outcome = body.await;
@@ -3761,9 +3941,7 @@ async fn live_timeweb_cloud_add_and_remove() {
             cleanup.push(format!("{e}"));
         }
     }
-    if !cleanup.is_empty() {
-        eprintln!("cleanup failed: {cleanup:?}");
-    }
+    common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -3778,6 +3956,7 @@ async fn live_timeweb_cloud_add_and_remove() {
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_timeweb_cloud_record_round_trip() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_ZONE"));
@@ -3806,6 +3985,7 @@ async fn live_timeweb_cloud_record_round_trip() {
     let second = set(None, &["192.0.2.2", "192.0.2.3"]);
     let third = set(Some(600), &["192.0.2.2", "192.0.2.3"]);
 
+    common::live::announce("record_round_trip", &[&name]);
     let body = {
         let (client, zone, name) = (client.clone(), zone.clone(), name.clone());
         tokio::spawn(async move {
@@ -3816,6 +3996,15 @@ async fn live_timeweb_cloud_record_round_trip() {
                     .unwrap(),
                 SetOutcome::Created
             );
+            // What the API accepted is what the name servers serve.
+            common::live::dns(
+                ProviderId::TimewebCloud,
+                &zone,
+                &name,
+                RecordType::A,
+                Dns::Exact(first.records().to_vec()),
+            )
+            .await;
             let read = client.get_rrset(&zone, &name, RecordType::A).await.unwrap();
             assert_eq!(read.as_ref(), Some(&first));
             let listing = client.list_rrsets(&zone).await.unwrap();
@@ -3846,6 +4035,14 @@ async fn live_timeweb_cloud_record_round_trip() {
                     .unwrap(),
                 DeleteOutcome::Deleted
             );
+            common::live::dns(
+                ProviderId::TimewebCloud,
+                &zone,
+                &name,
+                RecordType::A,
+                Dns::Exact(vec![]),
+            )
+            .await;
             assert_eq!(
                 client.get_rrset(&zone, &name, RecordType::A).await.unwrap(),
                 None
@@ -3858,61 +4055,467 @@ async fn live_timeweb_cloud_record_round_trip() {
     let cleanup = client
         .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
         .await;
-    if let Err(c) = &cleanup {
-        eprintln!("cleanup failed: {c:?}");
-    }
+    let left: Vec<String> = cleanup
+        .as_ref()
+        .err()
+        .map(|e| format!("{name} A: {e}"))
+        .into_iter()
+        .collect();
+    common::live::report_cleanup("record_round_trip", &left);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
     assert!(cleanup.is_ok(), "cleanup failed: {cleanup:?}");
 }
 
-/// The provider's choice of TTL (design section 3.6): a record without `ttl`. A set created
-/// with it (no `ttl` in the create), a switch from it to a number, the refusal of the switch
-/// back (whether an update without `ttl` clears it is not documented) with nothing written,
-/// unchanged round trips in both states, expectations of each kind, the `ttl` setting's
-/// spellings, and a TXT value added with it.
+/// What the client assumes since the observations of 2026-12-06, against the live API, at one
+/// generated name: after an A write at a fresh name no TXT record is left there (the provider's
+/// SPF record of the new subdomain is deleted); a TXT value and the A record at that name are
+/// both read, each by its type, and both are in the zone's listing; a CNAME at a name below it
+/// that begins with an underscore is created without a subdomain and read back by `get_rrset`;
+/// an SRV rrset is created, read back with the weight 0, served, given another TTL (an update
+/// of an SRV record, which no earlier run sent) and deleted. Since the second probe of that
+/// day: TXT values with a space inside and of more than 255 octets are written, read back and
+/// served as the values they are; a wildcard A record below the name gets its own subdomain
+/// (the `*` percent-encoded in the path) and answers for a name it covers; an A and an AAAA
+/// record at a name that begins with an underscore, and an SRV record whose service belongs to
+/// such a name, are refused before any request; and a CNAME, an MX and a TXT rrset are updated
+/// in place.
+///
+/// Everything it creates is at the generated name or below it. The subdomain the client adds
+/// for that name stays: the client never deletes one.
 #[tokio::test]
-async fn timeweb_cloud_provider_default_ttl() {
+#[ignore = "live API: run only by the maintainer"]
+async fn live_timeweb_cloud_assumptions() {
+    common::live::log();
+    let settings = live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_SETTINGS");
+    let credentials = live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_CREDENTIALS");
+    let zone = dn(&live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_ZONE"));
+    let ctx = Context::new(zonewright::ContextOptions::default()).unwrap();
+    let client = Arc::new(
+        AnyProvider::from_json(
+            ProviderId::TimewebCloud,
+            &settings,
+            &SecretString::from(credentials),
+            &ctx,
+        )
+        .unwrap(),
+    );
+    let tag = random_u64();
+    let name = zone.prepend(&format!("zw-live-{tag:016x}")).unwrap();
+    let alias = name.prepend("_acme-challenge").unwrap();
+    let service = name.prepend("_tcp").unwrap().prepend("_sip").unwrap();
+    let secs = |secs: u32| Some(RrsetTtl::from_secs(secs).unwrap());
+    let set = |owner: &DomainName, rtype: RecordType, ttl: u32, texts: &[&str]| {
+        RrSet::new(
+            owner.clone(),
+            rtype,
+            secs(ttl),
+            texts.iter().map(|t| rdata(rtype, t)),
+        )
+        .unwrap()
+    };
+    let a = set(&name, RecordType::A, 300, &["192.0.2.1"]);
+    let value = txt(&format!("zw-live-{tag:016x}"));
+    let cname = set(&alias, RecordType::CNAME, 300, &["zw-live.example.net."]);
+    let srv = set(
+        &service,
+        RecordType::SRV,
+        300,
+        &["10 0 5060 zw-live.example.net."],
+    );
+    let srv_retuned = srv.clone().with_ttl(secs(900));
+    let spaced = txt(&format!("zw-live {tag:016x} with spaces"));
+    let long = txt(&format!("zw-live-{tag:016x}-{}", "a".repeat(280)));
+    let wildcard_name = name.prepend("*").unwrap();
+    let covered = name.prepend("zw-covered").unwrap();
+    let wildcard = set(&wildcard_name, RecordType::A, 300, &["192.0.2.2"]);
+    let unpublished = set(
+        &name.prepend("_zw-live").unwrap(),
+        RecordType::A,
+        300,
+        &["192.0.2.3"],
+    );
+
+    common::live::announce("assumptions", &[&name, &alias, &service, &wildcard_name]);
+    let body = {
+        let (client, zone, name, alias, service) = (
+            client.clone(),
+            zone.clone(),
+            name.clone(),
+            alias.clone(),
+            service.clone(),
+        );
+        let (a, value, cname, srv, srv_retuned) = (
+            a.clone(),
+            value.clone(),
+            cname.clone(),
+            srv.clone(),
+            srv_retuned.clone(),
+        );
+        let (spaced, long, wildcard, wildcard_name, covered, unpublished) = (
+            spaced.clone(),
+            long.clone(),
+            wildcard.clone(),
+            wildcard_name.clone(),
+            covered.clone(),
+            unpublished.clone(),
+        );
+        tokio::spawn(async move {
+            // An A or AAAA record at a name that begins with an underscore would be accepted
+            // and never served, and an SRV record whose service belongs to such a name would
+            // stop the publication of the zone: each refused before any request.
+            let hidden = unpublished.name().clone();
+            let refused = [
+                unpublished.clone(),
+                RrSet::new(
+                    hidden.clone(),
+                    RecordType::AAAA,
+                    None,
+                    [rdata(RecordType::AAAA, "2001:db8::3")],
+                )
+                .unwrap(),
+                RrSet::new(
+                    hidden.prepend("_tcp").unwrap().prepend("_sip").unwrap(),
+                    RecordType::SRV,
+                    None,
+                    [rdata(RecordType::SRV, "10 0 5060 zw-live.example.net.")],
+                )
+                .unwrap(),
+            ];
+            let mark = common::live::log().mark();
+            for set in &refused {
+                let e = client.set_rrset(&zone, set, Expect::Any).await.unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::InvalidInput, "{set:?}: {e:?}");
+            }
+            assert!(common::live::log().since(mark).is_empty());
+
+            // An A record at a fresh name: the subdomain is added on the way, and the TXT
+            // record the provider puts there is deleted again.
+            assert_eq!(
+                client.set_rrset(&zone, &a, Expect::Absent).await.unwrap(),
+                SetOutcome::Created
+            );
+            assert_eq!(
+                client
+                    .get_rrset(&zone, &name, RecordType::TXT)
+                    .await
+                    .unwrap(),
+                None,
+                "a TXT record was left at the new name"
+            );
+
+            // TXT and A at one name, read from two listings.
+            assert_eq!(
+                client
+                    .add_txt_value(&zone, &name, &value, secs(300))
+                    .await
+                    .unwrap(),
+                AddOutcome::Created
+            );
+            let txt_set = RrSet::new(
+                name.clone(),
+                RecordType::TXT,
+                secs(300),
+                [value.to_data().unwrap()],
+            )
+            .unwrap();
+            assert_eq!(
+                client.get_rrset(&zone, &name, RecordType::A).await.unwrap(),
+                Some(a.clone())
+            );
+            assert_eq!(
+                client
+                    .get_rrset(&zone, &name, RecordType::TXT)
+                    .await
+                    .unwrap(),
+                Some(txt_set.clone())
+            );
+            // A value with spaces inside and one of more than 255 octets join it and read
+            // back as the values they are.
+            for extra in [&spaced, &long] {
+                assert_eq!(
+                    client
+                        .add_txt_value(&zone, &name, extra, None)
+                        .await
+                        .unwrap(),
+                    AddOutcome::Appended
+                );
+            }
+            let txt_set = RrSet::new(
+                name.clone(),
+                RecordType::TXT,
+                secs(300),
+                [&value, &spaced, &long].map(|v| v.to_data().unwrap()),
+            )
+            .unwrap();
+            assert_eq!(
+                client
+                    .get_rrset(&zone, &name, RecordType::TXT)
+                    .await
+                    .unwrap(),
+                Some(txt_set.clone())
+            );
+            // Exactly the values written are served: not the provider's SPF text beside
+            // them, and the long one as the same octets.
+            common::live::dns(
+                ProviderId::TimewebCloud,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(txt_set.records().to_vec()),
+            )
+            .await;
+
+            // A wildcard below the name: its own subdomain, read back by its own name, and
+            // the answer for a name it covers.
+            assert_eq!(
+                client
+                    .set_rrset(&zone, &wildcard, Expect::Absent)
+                    .await
+                    .unwrap(),
+                SetOutcome::Created
+            );
+            assert_eq!(
+                client
+                    .get_rrset(&zone, &wildcard_name, RecordType::A)
+                    .await
+                    .unwrap(),
+                Some(wildcard.clone())
+            );
+            assert_eq!(
+                client
+                    .get_rrset(&zone, &wildcard_name, RecordType::TXT)
+                    .await
+                    .unwrap(),
+                None,
+                "a TXT record was left at the wildcard"
+            );
+            common::live::dns(
+                ProviderId::TimewebCloud,
+                &zone,
+                &covered,
+                RecordType::A,
+                Dns::Exact(wildcard.records().to_vec()),
+            )
+            .await;
+
+            // A CNAME at a name that begins with an underscore: no subdomain, and `get_rrset`
+            // finds it.
+            assert_eq!(
+                client
+                    .set_rrset(&zone, &cname, Expect::Absent)
+                    .await
+                    .unwrap(),
+                SetOutcome::Created
+            );
+            assert_eq!(
+                client
+                    .get_rrset(&zone, &alias, RecordType::CNAME)
+                    .await
+                    .unwrap(),
+                Some(cname.clone())
+            );
+
+            // Updates through the client: a CNAME target replaced in place, an MX rrset and
+            // the TXT rrset given another TTL (an update of each record), each read back.
+            let cname_after = RrSet::new(
+                alias.clone(),
+                RecordType::CNAME,
+                None,
+                [rdata(RecordType::CNAME, "zw-live-after.example.net.")],
+            )
+            .unwrap();
+            assert_eq!(
+                client
+                    .set_rrset(&zone, &cname_after, Expect::Matches(&cname))
+                    .await
+                    .unwrap(),
+                SetOutcome::Replaced
+            );
+            assert_eq!(
+                client
+                    .get_rrset(&zone, &alias, RecordType::CNAME)
+                    .await
+                    .unwrap(),
+                Some(cname_after.with_ttl(secs(300)))
+            );
+            let mx = RrSet::new(
+                name.clone(),
+                RecordType::MX,
+                secs(300),
+                [rdata(RecordType::MX, "10 zw-live.example.net.")],
+            )
+            .unwrap();
+            assert_eq!(
+                client.set_rrset(&zone, &mx, Expect::Absent).await.unwrap(),
+                SetOutcome::Created
+            );
+            let txt_set = txt_set.with_ttl(secs(900));
+            for retuned in [mx.clone().with_ttl(secs(900)), txt_set.clone()] {
+                assert_eq!(
+                    client
+                        .set_rrset(&zone, &retuned, Expect::Any)
+                        .await
+                        .unwrap(),
+                    SetOutcome::Replaced
+                );
+                assert_eq!(
+                    client
+                        .get_rrset(&zone, retuned.name(), retuned.rtype())
+                        .await
+                        .unwrap(),
+                    Some(retuned)
+                );
+            }
+
+            // An SRV rrset: created, read back, served, retuned, read back.
+            assert_eq!(
+                client.set_rrset(&zone, &srv, Expect::Absent).await.unwrap(),
+                SetOutcome::Created
+            );
+            assert_eq!(
+                client
+                    .get_rrset(&zone, &service, RecordType::SRV)
+                    .await
+                    .unwrap(),
+                Some(srv.clone())
+            );
+            common::live::dns(
+                ProviderId::TimewebCloud,
+                &zone,
+                &service,
+                RecordType::SRV,
+                Dns::Exact(srv.records().to_vec()),
+            )
+            .await;
+            assert_eq!(
+                client
+                    .set_rrset(&zone, &srv_retuned, Expect::Matches(&srv))
+                    .await
+                    .unwrap(),
+                SetOutcome::Replaced
+            );
+            assert_eq!(
+                client
+                    .get_rrset(&zone, &service, RecordType::SRV)
+                    .await
+                    .unwrap(),
+                Some(srv_retuned.clone())
+            );
+
+            // The zone's listing shows the A, TXT and SRV rrsets as the reads do. Whether it
+            // shows the CNAME is printed, not asserted: its name is no subdomain, so the
+            // client expects not to find it there.
+            let listing = client.list_rrsets(&zone).await.unwrap();
+            for expected in [&a, &txt_set, &srv_retuned] {
+                assert!(listing.rrsets.contains(expected), "{expected:?}");
+            }
+            eprintln!(
+                "live: assumptions: the zone listing {} the CNAME at {alias}",
+                if listing.rrsets.contains(&cname) {
+                    "shows"
+                } else {
+                    "does not show"
+                }
+            );
+
+            assert_eq!(
+                client
+                    .delete_rrset(
+                        &zone,
+                        &service,
+                        RecordType::SRV,
+                        Expect::Matches(&srv_retuned)
+                    )
+                    .await
+                    .unwrap(),
+                DeleteOutcome::Deleted
+            );
+            assert_eq!(
+                client
+                    .get_rrset(&zone, &service, RecordType::SRV)
+                    .await
+                    .unwrap(),
+                None
+            );
+        })
+    };
+    let outcome = body.await;
+
+    // Cleanup: the rrsets at the generated names, which nothing but this test wrote. Each step
+    // is tried whatever became of the others, and everything that stayed is reported. A fault
+    // in the client's reading of the zone fails every step alike, since each begins with that
+    // read: the report then lists all of them, and the records are removed by hand.
+    let mut left = Vec::new();
+    for (owner, rtype) in [
+        (&service, RecordType::SRV),
+        (&alias, RecordType::CNAME),
+        (&wildcard_name, RecordType::A),
+        (&name, RecordType::MX),
+        (&name, RecordType::TXT),
+        (&name, RecordType::A),
+    ] {
+        if let Err(e) = client.delete_rrset(&zone, owner, rtype, Expect::Any).await {
+            left.push(format!("{owner} {rtype}: {e}"));
+        }
+    }
+    common::live::report_cleanup("assumptions", &left);
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+    assert!(left.is_empty(), "cleanup failed: {left:?}");
+}
+
+/// Every record at the provider has a TTL of its own (`ProviderDefaultTtl::Absent`; observed
+/// against the live API on 2026-12-06: a record written without `ttl` gets 600 and is listed
+/// with it): a request for the provider's default is refused before any request, at both
+/// levels; a set written without a TTL gets the `ttl` setting, 600 by default, stated in every
+/// create, and reads back with it; the same set again changes nothing; and the `ttl` setting is
+/// a number, with `null` and a missing key meaning 600 and `"provider_default"` refused.
+#[tokio::test]
+async fn timeweb_cloud_every_record_has_a_ttl() {
     let (mock, client) = setup().await;
     let control = mock.control();
     let default = Some(RrsetTtl::ProviderDefault);
+    let secs = |secs: u32| Some(RrsetTtl::from_secs(secs).unwrap());
     let www = "www.example.org";
+    control.insert_subdomain("example.org", www);
     let set = |ttl: Option<RrsetTtl>| {
         rr(www, RecordType::A, None, &["192.0.2.1", "192.0.2.2"]).with_ttl(ttl)
     };
-    let ttls = || -> Vec<Option<u64>> {
-        control
-            .records_at(www, "A")
-            .into_iter()
-            .map(|r| r.ttl)
-            .collect()
-    };
 
-    // Created without `ttl`.
-    mock.log().clear();
+    // The provider's default cannot be asked for.
+    let e = client
+        .set_rrset(&zone(), &set(default), Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+    let e = client
+        .add_txt_value(&zone(), &name(), &txt("AAA"), default)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+
+    // Without a TTL: the setting, stated in each create.
     assert_eq!(
         client
-            .set_rrset(&zone(), &set(default), Expect::Absent)
+            .set_rrset(&zone(), &set(None), Expect::Absent)
             .await
             .unwrap(),
         SetOutcome::Created
     );
     let posts = mock.log().matching(Some("POST"), CREATE);
     assert_eq!(posts.len(), 2);
-    assert!(
-        posts
-            .iter()
-            .all(|p| p.body_json().unwrap().get("ttl").is_none())
-    );
-    assert_eq!(ttls(), [None, None]);
+    assert!(posts.iter().all(|p| p.body_json().unwrap()["ttl"] == 600));
     let read = client
         .get_rrset(&zone(), &dn(www), RecordType::A)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(read, set(default));
-    let before = writes(&mock);
+    assert_eq!(read, set(secs(600)));
+    let before = record_writes(&mock);
     for wanted in [read.clone(), set(None)] {
         assert_eq!(
             client
@@ -3922,68 +4525,26 @@ async fn timeweb_cloud_provider_default_ttl() {
             SetOutcome::Unchanged
         );
     }
-    let e = client
-        .set_rrset(
-            &zone(),
-            &set(None),
-            Expect::Matches(&set(Some(RrsetTtl::from_secs(60).unwrap()))),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::PreconditionFailed);
-    assert_eq!(writes(&mock), before);
-
-    // Default to explicit: an update of each record with the number.
-    let explicit = set(Some(RrsetTtl::from_secs(600).unwrap()));
+    assert_eq!(record_writes(&mock), before);
+    // To another number: an update of each record with it.
     assert_eq!(
         client
-            .set_rrset(&zone(), &explicit, Expect::Matches(&set(default)))
+            .set_rrset(&zone(), &set(secs(3600)), Expect::Matches(&read))
             .await
             .unwrap(),
         SetOutcome::Replaced
     );
-    assert_eq!(ttls(), [Some(600), Some(600)]);
-    let before = writes(&mock);
-    assert_eq!(
-        client
-            .set_rrset(&zone(), &explicit, Expect::Matches(&explicit))
-            .await
-            .unwrap(),
-        SetOutcome::Unchanged
+    assert_eq!(mock.log().count(Some("PATCH"), RECORD), 2);
+    assert!(
+        control
+            .records_at(www, "A")
+            .iter()
+            .all(|r| r.ttl == Some(3600))
     );
-    // Explicit back to the default: refused after the read, nothing written, also when a new
-    // value would be created along with it.
-    for wanted in [
-        set(default),
-        rr(www, RecordType::A, None, &["192.0.2.1", "192.0.2.3"]).with_ttl(default),
-    ] {
-        let e = client
-            .set_rrset(&zone(), &wanted, Expect::Any)
-            .await
-            .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
-    }
-    assert_eq!(writes(&mock), before);
-    assert_eq!(ttls(), [Some(600), Some(600)]);
 
-    // A TXT value added with the default is created without `ttl`.
-    mock.log().clear();
-    client
-        .add_txt_value(&zone(), &name(), &txt("AAA"), default)
-        .await
-        .unwrap();
-    let post = mock.log().matching(Some("POST"), CREATE).pop().unwrap();
-    assert!(post.body_json().unwrap().get("ttl").is_none());
-
-    // The setting: "provider_default", `null` and a missing key all leave the choice to the
-    // provider; a number keeps its meaning.
-    let spellings = [
-        (Some(serde_json::json!("provider_default")), None),
-        (Some(serde_json::Value::Null), None),
-        (None, None),
-        (Some(serde_json::json!(300)), Some(300)),
-    ];
-    for (index, (ttl, stored)) in spellings.into_iter().enumerate() {
+    // The setting: `null` and a missing key are 600, a number keeps its meaning, and
+    // "provider_default" is refused when the client is built.
+    let build = |ttl: Option<serde_json::Value>| {
         let mut settings: serde_json::Value = serde_json::from_str(&settings_json(&mock)).unwrap();
         match &ttl {
             Some(value) => settings["ttl"] = value.clone(),
@@ -3991,14 +4552,25 @@ async fn timeweb_cloud_provider_default_ttl() {
                 settings.as_object_mut().unwrap().remove("ttl");
             }
         }
-        let configured = AnyProvider::from_json(
+        AnyProvider::from_json(
             ProviderId::TimewebCloud,
             &settings.to_string(),
             &format!(r#"{{"token":"{TOKEN}"}}"#).into(),
             &context(),
         )
-        .unwrap();
+    };
+    let e = build(Some(serde_json::json!("provider_default"))).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+    let spellings = [
+        (Some(serde_json::Value::Null), 600),
+        (None, 600),
+        (Some(serde_json::json!(300)), 300),
+    ];
+    for (index, (ttl, stored)) in spellings.into_iter().enumerate() {
+        let configured = build(ttl.clone()).unwrap();
         let owner = format!("n{index}.example.org");
+        control.insert_subdomain("example.org", &owner);
+        mock.log().clear();
         configured
             .set_rrset(
                 &zone(),
@@ -4009,10 +4581,1351 @@ async fn timeweb_cloud_provider_default_ttl() {
             .unwrap();
         assert_eq!(
             control.records_at(&owner, "A").first().and_then(|r| r.ttl),
-            stored,
+            Some(stored),
             "{ttl:?}"
         );
+        let post = mock.log().matching(Some("POST"), CREATE).pop().unwrap();
+        assert_eq!(post.body_json().unwrap()["ttl"], stored, "{ttl:?}");
     }
+}
+
+/// A record listed without a TTL, a form the listing's schema allows and the live API was not
+/// seen to give (there a record written without `ttl` lists with 600): the set reads with no
+/// TTL stated, the set as read changes nothing, a value that joins it is created with the `ttl`
+/// setting, and a requested number is an update of the record.
+#[tokio::test]
+async fn timeweb_cloud_a_record_listed_without_a_ttl_states_none() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    control.set_default_ttl(None);
+    let www = "www.example.org";
+    control.insert_record("example.org", www, "A", "192.0.2.1", None);
+    let read = client
+        .get_rrset(&zone(), &dn(www), RecordType::A)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, rr(www, RecordType::A, None, &["192.0.2.1"]));
+    assert_eq!(
+        client.set_rrset(&zone(), &read, Expect::Any).await.unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(record_writes(&mock), 0);
+    let two = rr(www, RecordType::A, None, &["192.0.2.1", "192.0.2.2"]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &two, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let post = mock.log().matching(Some("POST"), CREATE).pop().unwrap();
+    assert_eq!(post.body_json().unwrap()["ttl"], 600);
+    assert_eq!(mock.log().count(Some("PATCH"), RECORD), 0);
+    let retuned = two.with_ttl(Some(RrsetTtl::from_secs(900).unwrap()));
+    client
+        .set_rrset(&zone(), &retuned, Expect::Any)
+        .await
+        .unwrap();
+    assert!(
+        control
+            .records_at(www, "A")
+            .iter()
+            .all(|r| r.ttl == Some(900))
+    );
+}
+
+// ---- What the live API was observed to do on 2026-12-06 ----------------------------------------
+
+/// One request to the mock without the client, with the seed's token: the status and the
+/// body as JSON (`null` for an empty body). `url` is `http://<address><path and query>`.
+async fn raw(
+    method: Method,
+    url: String,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let rest = url.strip_prefix("http://").unwrap();
+    let (address, path) = rest.split_once('/').unwrap();
+    let body = body
+        .filter(|body| !body.is_null())
+        .map(|body| body.to_string())
+        .unwrap_or_default();
+    let request = format!(
+        "{method} /{path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    let answer = String::from_utf8(answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    assert!(
+        !head.to_ascii_lowercase().contains("transfer-encoding"),
+        "{head}"
+    );
+    let body = if body.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(body).unwrap()
+    };
+    (status, body)
+}
+
+/// The paths of the `GET`s of record listings the mock received, in order.
+fn listed_paths(mock: &TimewebCloudMock) -> Vec<String> {
+    mock.log()
+        .matching(Some("GET"), RECORDS)
+        .iter()
+        .map(|r| r.path.clone())
+        .collect()
+}
+
+/// A TXT record and an A record at one name come from two listings: the zone's, which holds
+/// the TXT records of every name, and the name's own, which holds its other records. Both are
+/// read back, each by its type, and the zone listing shows both.
+#[tokio::test]
+async fn timeweb_cloud_txt_and_a_at_one_name_come_from_two_listings() {
+    let (mock, client) = setup().await;
+    let www = "www.example.org";
+    let a = rr(www, RecordType::A, Some(300), &["192.0.2.1"]);
+    client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap();
+    assert_eq!(
+        client
+            .add_txt_value(&zone(), &dn(www), &txt("token"), None)
+            .await
+            .unwrap(),
+        AddOutcome::Created
+    );
+    let txt_set = rr(www, RecordType::TXT, Some(600), &["\"token\""]);
+
+    mock.log().clear();
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn(www), RecordType::A)
+            .await
+            .unwrap(),
+        Some(a.clone())
+    );
+    assert_eq!(
+        listed_paths(&mock),
+        [
+            ZONE_LISTING.to_owned(),
+            format!("/api/v1/domains/{www}/dns-records")
+        ]
+    );
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn(www), RecordType::TXT)
+            .await
+            .unwrap(),
+        Some(txt_set.clone())
+    );
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(listing.rrsets, [a.clone(), txt_set.clone()]);
+    assert!(listing.skipped.is_empty(), "{:?}", listing.skipped);
+    assert_listing_matches_reads(&client, "two listings").await;
+
+    // Each is removed without the other.
+    assert_eq!(
+        client
+            .remove_txt_value(&zone(), &dn(www), &txt("token"))
+            .await
+            .unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn(www), RecordType::A)
+            .await
+            .unwrap(),
+        Some(a)
+    );
+}
+
+/// A record of a type other than TXT at a name that is no subdomain (its leftmost label begins
+/// with an underscore): no listing the zone's read makes holds it, so `list_rrsets` does not
+/// show it; `get_rrset` and every write ask the listing of the name itself and find it.
+#[tokio::test]
+async fn timeweb_cloud_a_record_at_a_name_that_is_no_subdomain_is_read() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let alias = "_acme-challenge.www.example.org";
+    let listing_of_alias = format!("/api/v1/domains/{alias}/dns-records");
+    // Nothing there yet: the listing of the name is answered "not found".
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn(alias), RecordType::CNAME)
+            .await
+            .unwrap(),
+        None
+    );
+    let get = mock
+        .log()
+        .matching(Some("GET"), &listing_of_alias)
+        .pop()
+        .unwrap();
+    assert_eq!(get.status, Some(404));
+
+    // Created by another writer; the name does not become a subdomain.
+    control.insert_record(
+        "example.org",
+        alias,
+        "CNAME",
+        "validation.example.net",
+        Some(300),
+    );
+    assert!(control.subdomains().is_empty());
+    let cname = rr(
+        alias,
+        RecordType::CNAME,
+        Some(300),
+        &["validation.example.net."],
+    );
+    mock.log().clear();
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn(alias), RecordType::CNAME)
+            .await
+            .unwrap(),
+        Some(cname.clone())
+    );
+    assert_eq!(
+        listed_paths(&mock),
+        [ZONE_LISTING.to_owned(), listing_of_alias.clone()]
+    );
+    // The zone listing cannot find it, and says nothing about it.
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert!(listing.rrsets.is_empty(), "{:?}", listing.rrsets);
+    assert!(listing.skipped.is_empty(), "{:?}", listing.skipped);
+
+    // A write sees it: the same set changes nothing, other data beside the CNAME is refused,
+    // the target is replaced in place, and a delete removes it.
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &cname, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    let e = client
+        .set_rrset(
+            &zone(),
+            &rr(alias, RecordType::A, None, &["192.0.2.1"]),
+            Expect::Any,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(record_writes(&mock), 0);
+    let other = rr(alias, RecordType::CNAME, None, &["other.example.net."]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &other, Expect::Matches(&cname))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(control.records().len(), 1);
+    assert_eq!(control.records()[0].value, "other.example.net");
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &dn(alias), RecordType::CNAME, Expect::Any)
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert!(control.records().is_empty());
+
+    // The client creates one there without a subdomain as well.
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &cname, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    assert!(control.subdomains().is_empty());
+    assert_eq!(mock.log().count(Some("POST"), "/api/v1/**"), 0);
+}
+
+/// An SRV rrset: the service and the protocol are the two leftmost labels of its name and go
+/// into the body, every path names the rest of the name, and the body has no weight. The record
+/// reads back with the weight 0 from the three listings that show it (the zone's, which states
+/// it without a name, that of the name its service belongs to and that of its own name), once,
+/// also in the listing of the zone; a TTL change sends the whole SRV object; a delete goes through the same path.
+#[tokio::test]
+async fn timeweb_cloud_srv_round_trip() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let owner = "_sip._tcp.voice.example.org";
+    let path = "/api/v2/domains/voice.example.org/dns-records";
+    let srv = rr(
+        owner,
+        RecordType::SRV,
+        None,
+        &["10 0 5060 sip.example.net."],
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &srv, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    // The name the service belongs to became the subdomain, and nothing but the record is left
+    // there.
+    assert_eq!(control.subdomains(), ["voice.example.org"]);
+    let posts = mock.log().matching(Some("POST"), CREATE);
+    assert!(posts.iter().all(|post| post.path == path), "{posts:?}");
+    assert_eq!(
+        posts.last().unwrap().body_json().unwrap(),
+        serde_json::json!({
+            "type": "SRV", "service": "_sip", "protocol": "_tcp",
+            "priority": 10, "port": 5060, "host": "sip.example.net", "ttl": 600
+        })
+    );
+    let records = control.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let stored = &records[0];
+    assert_eq!(
+        (stored.subdomain.as_str(), stored.owner().as_str()),
+        ("voice", "_sip._tcp.voice")
+    );
+    assert_eq!(stored.protocol.as_deref(), Some("_TCP"));
+
+    // Read from the listing of `voice.example.org` (a subdomain) and from the listing of the
+    // owner name, which state one identifier.
+    let read_as = srv
+        .clone()
+        .with_ttl(Some(RrsetTtl::from_secs(600).unwrap()));
+    mock.log().clear();
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn(owner), RecordType::SRV)
+            .await
+            .unwrap(),
+        Some(read_as.clone())
+    );
+    assert_eq!(
+        listed_paths(&mock),
+        [
+            ZONE_LISTING.to_owned(),
+            "/api/v1/domains/voice.example.org/dns-records".to_owned(),
+            format!("/api/v1/domains/{owner}/dns-records"),
+        ]
+    );
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(listing.rrsets, std::slice::from_ref(&read_as));
+    assert!(listing.skipped.is_empty(), "{:?}", listing.skipped);
+    // Nothing is at the name the service belongs to.
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn("voice.example.org"), RecordType::SRV)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &read_as, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+
+    // A second value, then a TTL for both: the update is the SRV object with the fields as
+    // listed and the new TTL.
+    let two = rr(
+        owner,
+        RecordType::SRV,
+        Some(300),
+        &["10 0 5060 sip.example.net.", "20 0 5061 sip2.example.net."],
+    );
+    mock.log().clear();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &two, Expect::Matches(&read_as))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let patch = mock.log().matching(Some("PATCH"), RECORD).pop().unwrap();
+    assert_eq!(patch.path, format!("{path}/{}", stored.id));
+    assert_eq!(
+        patch.body_json().unwrap(),
+        serde_json::json!({
+            "type": "SRV", "service": "_sip", "protocol": "_tcp",
+            "priority": 10, "port": 5060, "host": "sip.example.net", "ttl": 300
+        })
+    );
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn(owner), RecordType::SRV)
+            .await
+            .unwrap(),
+        Some(two.clone())
+    );
+
+    // The delete of each record goes through the path of the name the service belongs to.
+    mock.log().clear();
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &dn(owner), RecordType::SRV, Expect::Matches(&two))
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    let deletes = mock.log().matching(Some("DELETE"), RECORD);
+    assert_eq!(deletes.len(), 2);
+    assert!(
+        deletes
+            .iter()
+            .all(|delete| delete.path.starts_with(&format!("{path}/"))),
+        "{deletes:?}"
+    );
+    assert!(control.records().is_empty());
+
+    // At the zone itself the path is the zone's.
+    let apex = rr(
+        "_imaps._tcp.example.org",
+        RecordType::SRV,
+        Some(300),
+        &["0 0 993 mail.example.net."],
+    );
+    client
+        .set_rrset(&zone(), &apex, Expect::Absent)
+        .await
+        .unwrap();
+    let post = mock.log().matching(Some("POST"), CREATE).pop().unwrap();
+    assert_eq!(post.path, "/api/v2/domains/example.org/dns-records");
+    assert_eq!(
+        client
+            .get_rrset(&zone(), apex.name(), RecordType::SRV)
+            .await
+            .unwrap(),
+        Some(apex.clone())
+    );
+    assert_eq!(client.list_rrsets(&zone()).await.unwrap().rrsets, [apex]);
+}
+
+/// An SRV record another writer made is read with the weight 0 at the name of its service and
+/// protocol, from the listing of a subdomain and from the listing of its own name alike. One
+/// that only the zone's listing shows to a read of the zone is never put at a name.
+#[tokio::test]
+async fn timeweb_cloud_srv_is_placed_from_either_listing() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    // The name the service belongs to is a subdomain: its listing shows the record.
+    control.insert_srv(
+        "example.org",
+        "voice.example.org",
+        "_sip",
+        "_tcp",
+        10,
+        5060,
+        "sip.example.net",
+        Some(300),
+    );
+    // The name the service belongs to is no subdomain: only the listing of the owner name
+    // shows the record.
+    control.insert_srv(
+        "example.org",
+        "_tls.example.org",
+        "_xmpp",
+        "_tcp",
+        5,
+        5223,
+        "xmpp.example.net",
+        Some(300),
+    );
+    assert_eq!(control.subdomains(), ["voice.example.org"]);
+    let voice = rr(
+        "_sip._tcp.voice.example.org",
+        RecordType::SRV,
+        Some(300),
+        &["10 0 5060 sip.example.net."],
+    );
+    let hidden = rr(
+        "_xmpp._tcp._tls.example.org",
+        RecordType::SRV,
+        Some(300),
+        &["5 0 5223 xmpp.example.net."],
+    );
+    for set in [&voice, &hidden] {
+        assert_eq!(
+            client
+                .get_rrset(&zone(), set.name(), RecordType::SRV)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(set)
+        );
+    }
+    // The zone listing finds the one whose name is listed. The other one it knows of, because
+    // the zone's own listing states every SRV record without its name (observed against the
+    // live API on 2026-12-06), and cannot place: it asks the listing of the same service at
+    // the zone itself, which does not have it, and reports the record in `skipped` instead of
+    // putting it at a name.
+    mock.log().clear();
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(listing.rrsets, std::slice::from_ref(&voice));
+    let skipped: Vec<(String, String, SkipReason)> = listing
+        .skipped
+        .iter()
+        .map(|s| (s.name.to_string(), s.type_name.clone(), s.reason))
+        .collect();
+    assert_eq!(
+        skipped,
+        [(
+            "example.org.".to_owned(),
+            "SRV".to_owned(),
+            SkipReason::UnsupportedName
+        )]
+    );
+    assert_eq!(
+        listed_paths(&mock),
+        [
+            ZONE_LISTING,
+            "/api/v1/domains/voice.example.org/dns-records",
+            "/api/v1/domains/_xmpp._tcp.example.org/dns-records",
+        ]
+    );
+    // It is at no other name: neither at the zone's `_xmpp._tcp` nor in the way of other
+    // operations, which read the zone's listing with it in it.
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn("_xmpp._tcp.example.org"), RecordType::SRV)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    let a = rr("new.example.org", RecordType::A, Some(300), &["192.0.2.1"]);
+    assert_eq!(
+        client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap(),
+        SetOutcome::Created
+    );
+    assert!(control.txt_values("new.example.org").is_empty());
+    assert_eq!(
+        remove(&client, "AAA").await.unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
+    client
+        .delete_rrset(&zone(), a.name(), RecordType::A, Expect::Any)
+        .await
+        .unwrap();
+    // A write at the zone's `_xmpp._tcp` creates a record of its own and leaves that one.
+    let apex = rr(
+        "_xmpp._tcp.example.org",
+        RecordType::SRV,
+        Some(300),
+        &["1 0 5222 other.example.net."],
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &apex, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    assert_eq!(
+        client
+            .delete_rrset(
+                &zone(),
+                apex.name(),
+                RecordType::SRV,
+                Expect::Matches(&apex)
+            )
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert_eq!(control.records().len(), 2);
+    // A delete of the other one goes through the path of its owner name: the name its service
+    // belongs to begins with an underscore, and a delete through that path is "not found"
+    // (observed against the live API on 2026-12-06).
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), hidden.name(), RecordType::SRV, Expect::Any)
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    let delete = mock.log().matching(Some("DELETE"), RECORD).pop().unwrap();
+    assert!(
+        delete
+            .path
+            .starts_with("/api/v2/domains/_xmpp._tcp._tls.example.org/dns-records/"),
+        "{}",
+        delete.path
+    );
+    assert_eq!(control.records().len(), 1);
+}
+
+/// The provider puts a TXT record at a subdomain it has just added; the client deletes exactly
+/// that record. The requests of a first write at a new name, in order.
+#[tokio::test]
+async fn timeweb_cloud_the_spf_record_of_a_new_subdomain_is_deleted() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let www = "www.example.org";
+    let a = rr(www, RecordType::A, Some(300), &["192.0.2.1"]);
+    assert_eq!(
+        client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap(),
+        SetOutcome::Created
+    );
+    let requests: Vec<String> = mock
+        .log()
+        .entries()
+        .into_iter()
+        .map(|r| format!("{} {} {}", r.method, r.path, r.status.unwrap_or(0)))
+        .collect();
+    let spf_id = control.records()[0].id - 1;
+    assert_eq!(
+        requests,
+        [
+            // The read: the domain, the zone's listing, the listing of the name.
+            "GET /api/v1/domains/example.org 200".to_owned(),
+            "GET /api/v1/domains/example.org/dns-records 200".to_owned(),
+            "GET /api/v1/domains/www.example.org/dns-records 404".to_owned(),
+            // The create, refused: the name is no subdomain. The zone exists.
+            "POST /api/v2/domains/www.example.org/dns-records 404".to_owned(),
+            "GET /api/v1/domains/example.org/dns-records 200".to_owned(),
+            // The TXT records at the name before, the subdomain, the TXT records after, the
+            // delete of the one the provider made, and the create again.
+            "GET /api/v1/domains/example.org/dns-records 200".to_owned(),
+            "POST /api/v1/domains/example.org/subdomains/www 201".to_owned(),
+            "GET /api/v1/domains/example.org/dns-records 200".to_owned(),
+            format!("DELETE /api/v2/domains/www.example.org/dns-records/{spf_id} 204"),
+            "POST /api/v2/domains/www.example.org/dns-records 201".to_owned(),
+        ]
+    );
+    // Only the record that was asked for is at the name.
+    let records = control.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        (records[0].rtype.as_str(), records[0].value.as_str()),
+        ("A", "192.0.2.1")
+    );
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn(www), RecordType::TXT)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(control.subdomains(), [www]);
+
+    // Each name needs its own subdomain, also below one that exists; and the TXT value
+    // operations do the same.
+    let deep = "a.www.example.org";
+    assert_eq!(
+        client
+            .add_txt_value(&zone(), &dn(deep), &txt("deep"), None)
+            .await
+            .unwrap(),
+        AddOutcome::Created
+    );
+    assert_eq!(control.subdomains(), [deep, www]);
+    assert_eq!(control.txt_values(deep), ["deep"]);
+    assert_eq!(control.records().len(), 2);
+}
+
+/// Only the record the provider has just made is deleted: a TXT record that was at the name
+/// before the subdomain was added stays, whatever its value, and so does a record that appears
+/// in the same moment and does not begin with `v=spf1 `.
+#[tokio::test]
+async fn timeweb_cloud_only_the_new_spf_record_is_deleted() {
+    const ADD_SUBDOMAIN: &str = "/api/v1/domains/example.org/subdomains/www";
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let www = "www.example.org";
+    // TXT records at the name from before, one of them the same SPF text; the name is no
+    // subdomain (it was deleted, say).
+    control.insert_record("example.org", www, "TXT", SUBDOMAIN_SPF, Some(300));
+    control.insert_record("example.org", www, "TXT", "v=spf1 mx -all", Some(300));
+    control.insert_record("example.org", www, "TXT", "kept", Some(300));
+    control.remove_subdomain("example.org", www);
+    // Another writer adds a TXT record while the subdomain is being added.
+    let hook = control.clone();
+    mock.faults()
+        .push(Fault::on("POST", ADD_SUBDOMAIN).run(move || {
+            hook.insert_record("example.org", "www", "TXT", "foreign", Some(300));
+            // The record alone: the name is still no subdomain when the client asks for it.
+            hook.remove_subdomain("example.org", "www");
+        }));
+    let a = rr(www, RecordType::A, Some(300), &["192.0.2.1"]);
+    assert_eq!(
+        client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap(),
+        SetOutcome::Created
+    );
+    // One delete: the provider's new record.
+    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 1);
+    let mut left = control.txt_values(www);
+    left.sort();
+    assert_eq!(left, ["foreign", "kept", SUBDOMAIN_SPF, "v=spf1 mx -all"]);
+    assert_eq!(control.records_at(www, "A").len(), 1);
+}
+
+/// A subdomain that exists by the time the client asks for it (`409`, observed against the live
+/// API on 2026-12-06) was added by someone else: the client deletes nothing and creates its
+/// record.
+#[tokio::test]
+async fn timeweb_cloud_a_subdomain_added_by_someone_else_is_left_as_it_is() {
+    const ADD_SUBDOMAIN: &str = "/api/v1/domains/example.org/subdomains/www";
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let www = "www.example.org";
+    // The other writer's subdomain, with the provider's record for it, appears after the
+    // client's create was refused.
+    let hook = control.clone();
+    mock.faults()
+        .push(Fault::on("POST", ADD_SUBDOMAIN).run(move || {
+            hook.insert_record("example.org", "www", "TXT", SUBDOMAIN_SPF, None);
+        }));
+    let a = rr(www, RecordType::A, Some(300), &["192.0.2.1"]);
+    assert_eq!(
+        client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap(),
+        SetOutcome::Created
+    );
+    let add = mock
+        .log()
+        .matching(Some("POST"), ADD_SUBDOMAIN)
+        .pop()
+        .unwrap();
+    assert_eq!(add.status, Some(409));
+    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 0);
+    assert_eq!(control.txt_values(www), [SUBDOMAIN_SPF]);
+    assert_eq!(control.records_at(www, "A").len(), 1);
+}
+
+/// The cleanup after a new subdomain fails: the operation ends with that error, the record that
+/// was asked for is not created, and the error says that something was changed (the subdomain
+/// exists). A repeat creates the record and leaves the provider's record where it is.
+#[tokio::test]
+async fn timeweb_cloud_a_failed_spf_cleanup_is_reported() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let www = "www.example.org";
+    let a = rr(www, RecordType::A, Some(300), &["192.0.2.1"]);
+    for (fault, kind) in [
+        // The delete of the provider's record is refused.
+        (Fault::on("DELETE", RECORD).status(400), ErrorKind::Rejected),
+        // The listing after the subdomain was added cannot be read.
+        (
+            Fault::on("GET", ZONE_LISTING)
+                .skip(3)
+                .respond(200, "<html>oops</html>".to_owned()),
+            ErrorKind::Protocol,
+        ),
+    ] {
+        control.reset();
+        mock.faults().push(fault);
+        let e = client
+            .set_rrset(&zone(), &a, Expect::Absent)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), kind, "{e:?}");
+        assert!(e.maybe_applied(), "{e:?}");
+        assert_eq!(control.subdomains(), [www]);
+        assert!(control.records_at(www, "A").is_empty());
+        assert_eq!(control.txt_values(www), [SUBDOMAIN_SPF]);
+        assert_eq!(mock.log().count(Some("POST"), CREATE), 1);
+
+        // The repeat: the subdomain is there, the record is created, nothing is deleted.
+        mock.faults().clear();
+        mock.log().clear();
+        assert_eq!(
+            client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap(),
+            SetOutcome::Created
+        );
+        assert_eq!(mock.log().count(Some("DELETE"), RECORD), 0);
+        assert_eq!(control.txt_values(www), [SUBDOMAIN_SPF]);
+        assert_eq!(control.records_at(www, "A").len(), 1);
+    }
+}
+
+/// TXT values with spaces inside and of more than 255 octets (observed against the live API on
+/// 2026-12-06: accepted, listed as one `value`, served as sent, the long one as two strings):
+/// written at both levels as one `value`, read back as the one value each is, and removed. The
+/// mock trims a space at either end as the live API does, which is why the client refuses such
+/// a value.
+#[tokio::test]
+async fn timeweb_cloud_txt_values_with_spaces_and_long_values_round_trip() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let long = "a".repeat(300);
+    let spaced = "v=spf1 include:_spf.example.net ~all";
+    for value in [spaced, long.as_str()] {
+        assert_eq!(add(&client, value).await.unwrap(), AddOutcome::Created);
+        let post = mock.log().matching(Some("POST"), CREATE).pop().unwrap();
+        assert_eq!(
+            post.body_json().unwrap(),
+            serde_json::json!({"type": "TXT", "value": value, "ttl": 600})
+        );
+        assert_eq!(control.txt_values(NAME), [value]);
+        assert_eq!(
+            add(&client, value).await.unwrap(),
+            AddOutcome::AlreadyPresent
+        );
+        let read = client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.records(), [txt(value).to_data().unwrap()]);
+        assert_eq!(
+            remove(&client, value).await.unwrap(),
+            RemoveOutcome::RrsetDeleted
+        );
+    }
+    // The same through the record level, both in one set.
+    let set = RrSet::new(
+        name(),
+        RecordType::TXT,
+        Some(RrsetTtl::from_secs(300).unwrap()),
+        [
+            txt(spaced).to_data().unwrap(),
+            txt(&long).to_data().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap(),
+        Some(set.clone())
+    );
+    assert_eq!(
+        client.set_rrset(&zone(), &set, Expect::Any).await.unwrap(),
+        SetOutcome::Unchanged
+    );
+
+    // What the mock would have made of a space at either end.
+    let url = format!("{}/v2/domains/{NAME}/dns-records", mock.base_url());
+    let body = serde_json::json!({"type": "TXT", "value": " lead and trail "});
+    let answer = raw(Method::POST, url, Some(body)).await;
+    assert_eq!(answer.0, 201);
+    assert_eq!(answer.1["dns_record"]["data"]["value"], "lead and trail");
+}
+
+/// Records the API accepts and its name servers do not publish (observed against the live API
+/// on 2026-12-06) are refused before any request: an A or AAAA record at a name that begins
+/// with an underscore, which is listed and never served, and an SRV record whose service
+/// belongs to such a name, which stops the publication of the whole zone while it exists. One
+/// that somebody else made is read and deleted. CNAME, MX and TXT records at such names are
+/// written (they were served).
+#[tokio::test]
+async fn timeweb_cloud_records_the_provider_does_not_publish_are_refused() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    for owner in ["_u.example.org", "_u.www.example.org"] {
+        for set in [
+            rr(owner, RecordType::A, Some(300), &["192.0.2.1"]),
+            rr(owner, RecordType::AAAA, Some(300), &["2001:db8::1"]),
+            rr(
+                &format!("_sip._tcp.{owner}"),
+                RecordType::SRV,
+                Some(300),
+                &["10 0 5060 sip.example.net."],
+            ),
+        ] {
+            let e = client
+                .set_rrset(&zone(), &set, Expect::Any)
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{set:?}: {e:?}");
+            assert!(!e.maybe_applied());
+        }
+    }
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+    // What is served at such a name is written.
+    let mx = rr(
+        "_m.example.org",
+        RecordType::MX,
+        Some(300),
+        &["10 mx.example.net."],
+    );
+    client
+        .set_rrset(&zone(), &mx, Expect::Absent)
+        .await
+        .unwrap();
+    client
+        .delete_rrset(&zone(), mx.name(), RecordType::MX, Expect::Any)
+        .await
+        .unwrap();
+    // A label that only holds an underscore further in is an ordinary name.
+    let plain = rr("a_b.example.org", RecordType::A, Some(300), &["192.0.2.1"]);
+    client
+        .set_rrset(&zone(), &plain, Expect::Absent)
+        .await
+        .unwrap();
+
+    // Somebody else's record of that kind: read and deleted.
+    control.insert_record("example.org", "_u", "A", "192.0.2.9", Some(300));
+    let foreign = rr("_u.example.org", RecordType::A, Some(300), &["192.0.2.9"]);
+    assert_eq!(
+        client
+            .get_rrset(&zone(), foreign.name(), RecordType::A)
+            .await
+            .unwrap(),
+        Some(foreign.clone())
+    );
+    assert_eq!(
+        client
+            .delete_rrset(
+                &zone(),
+                foreign.name(),
+                RecordType::A,
+                Expect::Matches(&foreign)
+            )
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert!(control.records_at("_u", "A").is_empty());
+}
+
+/// A wildcard name is a name like any other (observed against the live API on 2026-12-06): the
+/// create is `404` until the wildcard itself is a subdomain, also below a subdomain that
+/// exists; the client adds it, and reads the record from the listing of the wildcard's own
+/// name. The `*` goes into both paths percent-encoded.
+#[tokio::test]
+async fn timeweb_cloud_a_wildcard_needs_its_own_subdomain() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    control.insert_subdomain("example.org", "w");
+    let wildcard = rr("*.w.example.org", RecordType::A, Some(300), &["192.0.2.23"]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wildcard, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    assert_eq!(control.subdomains(), ["*.w.example.org", "w.example.org"]);
+    // Only the record asked for is at the name: the provider's TXT record is deleted again.
+    assert_eq!(control.records().len(), 1);
+    let creates: Vec<(String, Option<u16>)> = mock
+        .log()
+        .matching(Some("POST"), "/api/**")
+        .iter()
+        .map(|r| (r.path.clone(), r.status))
+        .collect();
+    assert_eq!(
+        creates,
+        [
+            (
+                "/api/v2/domains/%2A.w.example.org/dns-records".to_owned(),
+                Some(404)
+            ),
+            (
+                "/api/v1/domains/example.org/subdomains/%2A.w".to_owned(),
+                Some(201)
+            ),
+            (
+                "/api/v2/domains/%2A.w.example.org/dns-records".to_owned(),
+                Some(201)
+            ),
+        ]
+    );
+    mock.log().clear();
+    assert_eq!(
+        client
+            .get_rrset(&zone(), wildcard.name(), RecordType::A)
+            .await
+            .unwrap(),
+        Some(wildcard.clone())
+    );
+    assert_eq!(
+        listed_paths(&mock),
+        [
+            ZONE_LISTING,
+            "/api/v1/domains/%2A.w.example.org/dns-records",
+            "/api/v1/domains/w.example.org/dns-records",
+        ]
+    );
+    assert_eq!(
+        client.list_rrsets(&zone()).await.unwrap().rrsets,
+        [wildcard]
+    );
+}
+
+/// The call that adds a subdomain ends without a usable answer: the subdomain, and with it the
+/// provider's TXT record, may or may not exist. The operation ends with that error and a
+/// warning; a repeat that finds the subdomain in place creates the record and deletes nothing,
+/// since the client did not see the subdomain being added. A refusal of the call changes
+/// nothing and warns of nothing.
+#[tokio::test]
+async fn timeweb_cloud_an_unknown_outcome_of_the_subdomain_call_is_reported() {
+    const ADD_SUBDOMAIN: &str = "/api/v1/domains/example.org/subdomains/www";
+    let (capture, _guard) = LogCapture::install();
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let www = "www.example.org";
+    let a = rr(www, RecordType::A, Some(300), &["192.0.2.1"]);
+
+    mock.faults()
+        .push(Fault::on("POST", ADD_SUBDOMAIN).status(400));
+    let e = client
+        .set_rrset(&zone(), &a, Expect::Absent)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(
+        !capture.text().contains("the TXT record the provider puts"),
+        "{}",
+        capture.text()
+    );
+
+    // The subdomain is added, with the provider's record, and the answer is lost.
+    let hook = control.clone();
+    mock.faults()
+        .push(Fault::on("POST", ADD_SUBDOMAIN).status(502).run(move || {
+            hook.insert_record("example.org", "www", "TXT", SUBDOMAIN_SPF, None);
+        }));
+    let e = client
+        .set_rrset(&zone(), &a, Expect::Absent)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(mock.log().count(Some("POST"), ADD_SUBDOMAIN), 2);
+    assert!(control.records_at(www, "A").is_empty());
+    assert!(
+        capture
+            .text()
+            .contains("the call that adds a subdomain ended without a usable answer"),
+        "{}",
+        capture.text()
+    );
+
+    // The repeat: the record is created, the provider's record stays, and the application
+    // removes it by its value.
+    mock.log().clear();
+    assert_eq!(
+        client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap(),
+        SetOutcome::Created
+    );
+    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 0);
+    assert_eq!(control.txt_values(www), [SUBDOMAIN_SPF]);
+    assert_eq!(
+        client
+            .remove_txt_value(&zone(), &dn(www), &txt(SUBDOMAIN_SPF))
+            .await
+            .unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
+    assert!(control.txt_values(www).is_empty());
+}
+
+/// An update does not keep a TTL it does not state (observed against the live API on
+/// 2026-12-06: a `PATCH` without `ttl` set 600), so every update the client sends carries the
+/// TTL the record is to keep: a CNAME target replaced in place keeps its TTL.
+#[tokio::test]
+async fn timeweb_cloud_a_value_change_keeps_the_ttl() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let www = "www.example.org";
+    let first = rr(www, RecordType::CNAME, Some(3600), &["one.example.net."]);
+    client
+        .set_rrset(&zone(), &first, Expect::Absent)
+        .await
+        .unwrap();
+    // No TTL in the request: the record's own is to stay.
+    let second = rr(www, RecordType::CNAME, None, &["two.example.net."]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &second, Expect::Matches(&first))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let patch = mock.log().matching(Some("PATCH"), RECORD).pop().unwrap();
+    assert_eq!(
+        patch.body_json().unwrap(),
+        serde_json::json!({"type": "CNAME", "value": "two.example.net", "ttl": 3600})
+    );
+    let records = control.records_at(www, "CNAME");
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        (records[0].value.as_str(), records[0].ttl),
+        ("two.example.net", Some(3600))
+    );
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &dn(www), RecordType::CNAME)
+            .await
+            .unwrap(),
+        Some(second.with_ttl(Some(RrsetTtl::from_secs(3600).unwrap())))
+    );
+
+    // The mock answers as the live API did: an update without `ttl` would have set 600.
+    let id = records[0].id;
+    let url = format!("{}/v2/domains/{www}/dns-records/{id}", mock.base_url());
+    let answer = raw(
+        Method::PATCH,
+        url,
+        Some(serde_json::json!({"type": "CNAME", "value": "two.example.net"})),
+    )
+    .await;
+    assert_eq!(answer.0, 200);
+    assert_eq!(answer.1["dns_record"]["ttl"], 600);
+    assert_eq!(control.records_at(www, "CNAME")[0].ttl, Some(600));
+}
+
+/// The answers of the mock that follow what the live API was observed to give on 2026-12-06,
+/// asked without the client: the limit of a page, the TXT values that are refused, the body
+/// keys that are refused, a listing of a name with nothing, a missing record, an existing
+/// subdomain.
+#[tokio::test]
+async fn timeweb_cloud_mock_answers_as_observed() {
+    let (mock, _client) = setup().await;
+    let base = mock.base_url();
+    let get = |path: &str| raw(Method::GET, format!("{base}{path}"), None);
+    let post = |path: &str, body: serde_json::Value| {
+        raw(Method::POST, format!("{base}{path}"), Some(body))
+    };
+    let code = |answer: &(u16, serde_json::Value)| {
+        (
+            answer.0,
+            answer.1["error_code"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    };
+
+    // Paging.
+    for limit in [101, 500] {
+        let answer = get(&format!(
+            "/v1/domains/example.org/dns-records?limit={limit}"
+        ))
+        .await;
+        assert_eq!(answer.0, 200, "{limit}");
+    }
+    let answer = get("/v1/domains/example.org/dns-records?limit=1000").await;
+    assert_eq!(code(&answer), (400, "bad_request".to_owned()));
+    assert_eq!(
+        answer.1["message"],
+        serde_json::json!(["limit must not be greater than 500"])
+    );
+
+    // A name with nothing; a create at a name that is no subdomain.
+    let answer = get("/v1/domains/nosuch.example.org/dns-records").await;
+    assert_eq!(code(&answer), (404, "not_found".to_owned()));
+    assert_eq!(answer.1["message"], "Domain not found");
+    let a = serde_json::json!({"type": "A", "value": "192.0.2.1"});
+    let answer = post("/v2/domains/www.example.org/dns-records", a.clone()).await;
+    assert_eq!(code(&answer), (404, "domain_not_found".to_owned()));
+    // An underscore name needs none, and is listed by its own name without becoming one.
+    let answer = post("/v2/domains/_u.example.org/dns-records", a.clone()).await;
+    assert_eq!(answer.0, 201);
+    assert_eq!(
+        answer.1["dns_record"],
+        serde_json::json!({
+            "id": answer.1["dns_record"]["id"], "type": "A", "fqdn": "example.org", "ttl": 600,
+            "data": {"value": "192.0.2.1", "subdomain": "_u"}
+        })
+    );
+    let answer = get("/v1/domains/_u.example.org/dns-records").await;
+    assert_eq!(answer.1["meta"]["total"], 1);
+    assert_eq!(answer.1["dns_records"][0]["fqdn"], "_u.example.org");
+    assert!(
+        answer.1["dns_records"][0]["data"]
+            .get("subdomain")
+            .is_none()
+    );
+    assert!(mock.control().subdomains().is_empty());
+    let answer = get("/v1/domains/example.org/dns-records").await;
+    assert_eq!(answer.1["meta"]["total"], 0);
+    // An underscore name that holds a TXT record only: an empty listing, not "not found".
+    let t = serde_json::json!({"type": "TXT", "value": "underscore-txt"});
+    assert_eq!(
+        post("/v2/domains/_t.example.org/dns-records", t).await.0,
+        201
+    );
+    let answer = get("/v1/domains/_t.example.org/dns-records").await;
+    assert_eq!(
+        (
+            answer.0,
+            &answer.1["meta"]["total"],
+            &answer.1["dns_records"]
+        ),
+        (200, &serde_json::json!(0), &serde_json::json!([]))
+    );
+
+    // A subdomain: added, there already, and the TXT record it got.
+    let answer = post(
+        "/v1/domains/example.org/subdomains/www",
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(answer.0, 201);
+    assert_eq!(answer.1["subdomain"]["fqdn"], "www.example.org");
+    let answer = post(
+        "/v1/domains/example.org/subdomains/www",
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(code(&answer), (409, "entity_already_exists".to_owned()));
+    let answer = get("/v1/domains/example.org/dns-records").await;
+    assert_eq!(answer.1["meta"]["total"], 2);
+    let spf = &answer.1["dns_records"][1];
+    assert_eq!(
+        (
+            &spf["data"]["subdomain"],
+            &spf["data"]["value"],
+            &spf["fqdn"]
+        ),
+        (
+            &serde_json::json!("www"),
+            &serde_json::json!(SUBDOMAIN_SPF),
+            &serde_json::json!("example.org")
+        )
+    );
+    let answer = get("/v1/domains/www.example.org/dns-records").await;
+    assert_eq!(
+        (answer.0, &answer.1["meta"]["total"]),
+        (200, &serde_json::json!(0))
+    );
+
+    // TXT values.
+    for accepted in [
+        "two words".to_owned(),
+        "semi;colon".to_owned(),
+        "v=spf1 include:_spf.example.net ~all".to_owned(),
+        "a".repeat(300),
+    ] {
+        let body = serde_json::json!({"type": "TXT", "value": accepted});
+        let answer = post("/v2/domains/www.example.org/dns-records", body).await;
+        assert_eq!(answer.0, 201, "{accepted}");
+    }
+    for refused in ["\"quoted\"", "in\"ner", "back\\slash", "юникод"] {
+        let body = serde_json::json!({"type": "TXT", "value": refused});
+        let answer = post("/v2/domains/www.example.org/dns-records", body).await;
+        assert_eq!(
+            code(&answer),
+            (400, "validation_error".to_owned()),
+            "{refused}"
+        );
+        assert_eq!(answer.1["message"], "Validation error");
+    }
+
+    // SRV: no weight; listed at the name of the path and at the owner name, one identifier.
+    let srv = serde_json::json!({
+        "type": "SRV", "service": "_sip", "protocol": "_tcp",
+        "priority": 10, "port": 5060, "host": "sip.example.net"
+    });
+    let mut weighted = srv.clone();
+    weighted["weight"] = serde_json::json!(20);
+    let answer = post("/v2/domains/www.example.org/dns-records", weighted).await;
+    assert_eq!(code(&answer), (400, "bad_request".to_owned()));
+    assert_eq!(
+        answer.1["message"],
+        serde_json::json!(["property weight should not exist"])
+    );
+    let answer = post("/v2/domains/www.example.org/dns-records", srv).await;
+    assert_eq!(answer.0, 201);
+    let id = answer.1["dns_record"]["id"].clone();
+    assert_eq!(
+        answer.1["dns_record"]["data"],
+        serde_json::json!({
+            "priority": 10, "subdomain": "www", "host": "sip.example.net", "port": 5060,
+            "service": "_sip", "protocol": "_TCP"
+        })
+    );
+    // The domain's own listing states it too, with the domain in `fqdn` and no name.
+    let answer = get("/v1/domains/example.org/dns-records").await;
+    let in_zone: Vec<&serde_json::Value> = answer.1["dns_records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["type"] == "SRV")
+        .collect();
+    assert_eq!(
+        in_zone,
+        [&serde_json::json!({
+            "data": {"host": "sip.example.net", "port": 5060, "priority": 10,
+                     "protocol": "_TCP", "service": "_sip"},
+            "id": id, "ttl": 600, "type": "SRV", "fqdn": "example.org"
+        })]
+    );
+    for fqdn in ["www.example.org", "_sip._tcp.www.example.org"] {
+        let answer = get(&format!("/v1/domains/{fqdn}/dns-records")).await;
+        assert_eq!(
+            answer.1["dns_records"],
+            serde_json::json!([{
+                "data": {"host": "sip.example.net", "port": 5060, "priority": 10,
+                         "protocol": "_TCP", "service": "_sip"},
+                "id": id, "ttl": 600, "type": "SRV", "fqdn": fqdn
+            }]),
+            "{fqdn}"
+        );
+    }
+
+    // A record that does not exist.
+    let url = format!("{base}/v2/domains/www.example.org/dns-records/1");
+    let answer = raw(Method::DELETE, url.clone(), None).await;
+    assert_eq!(code(&answer), (404, "dns_record_not_found".to_owned()));
+    let answer = raw(Method::PATCH, url, Some(a.clone())).await;
+    assert_eq!(code(&answer), (404, "dns_record_not_found".to_owned()));
+
+    // An SRV record created through an underscore name that is no subdomain: that name does
+    // not exist for a listing or a delete, the owner name does.
+    let hidden = serde_json::json!({
+        "type": "SRV", "service": "_sip", "protocol": "_tcp",
+        "priority": 10, "port": 5060, "host": "sip.example.net"
+    });
+    let answer = post("/v2/domains/_p.example.org/dns-records", hidden).await;
+    assert_eq!(answer.0, 201);
+    let hidden_id = answer.1["dns_record"]["id"].as_u64().unwrap();
+    let answer = get("/v1/domains/_p.example.org/dns-records").await;
+    assert_eq!(code(&answer), (404, "not_found".to_owned()));
+    let answer = get("/v1/domains/_sip._tcp._p.example.org/dns-records").await;
+    assert_eq!(answer.1["meta"]["total"], 1);
+    let url = format!("{base}/v2/domains/_p.example.org/dns-records/{hidden_id}");
+    let answer = raw(Method::DELETE, url, None).await;
+    assert_eq!(code(&answer), (404, "domain_not_found".to_owned()));
+    let url = format!("{base}/v2/domains/_sip._tcp._p.example.org/dns-records/{hidden_id}");
+    assert_eq!(raw(Method::DELETE, url, None).await.0, 204);
+
+    // A subdomain is deleted with the documented call, and its records with it.
+    let before = mock.control().records().len();
+    assert!(before > 0);
+    let url = format!("{base}/v1/domains/example.org/subdomains/www");
+    assert_eq!(raw(Method::DELETE, url, None).await.0, 204);
+    assert!(mock.control().subdomains().is_empty());
+    assert!(
+        mock.control()
+            .records()
+            .iter()
+            .all(|r| r.subdomain != "www")
+    );
+    let answer = get("/v1/domains/www.example.org/dns-records").await;
+    assert_eq!(code(&answer), (404, "not_found".to_owned()));
+    let answer = post("/v2/domains/www.example.org/dns-records", a.clone()).await;
+    assert_eq!(code(&answer), (404, "domain_not_found".to_owned()));
+    // A subdomain call for a domain the account does not hold.
+    let answer = post(
+        "/v1/domains/example.net/subdomains/x",
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(code(&answer), (404, "entity_not_found".to_owned()));
 }
 
 // ---- Served over DNS ---------------------------------------------------------------------------
@@ -4023,7 +5936,6 @@ mod over_dns {
     use zonewright::{Expect, Provider, RecordType};
     use zonewright_mock::dns::{DnsMock, Role};
     use zonewright_mock::link::{LinkOptions, link};
-    use zonewright_mock::timeweb_cloud::SubdomainForm;
 
     use super::common::link::{ask, is_absent, rd, txt, txt_round_trip, values};
     use super::{NAME, add, rr, setup, zone};
@@ -4033,9 +5945,10 @@ mod over_dns {
         let (mock, client) = setup().await;
         let dns = DnsMock::start(Role::Authoritative).await;
         let link = txt_round_trip(&mock, &client, &dns).await;
-        // Records of subdomains are listed separately and their names are relative to the
-        // domain, host names in `value` lack the trailing dot; what is published is absolute.
-        mock.control().set_subdomain_form(SubdomainForm::Full);
+        // Records of names below the domain are listed apart from the domain's, host names in
+        // `value` lack the trailing dot; what is published is absolute. The TXT record the
+        // provider puts at the subdomain the client adds for `a.b` is deleted again, so only
+        // the value written is served there.
         for set in [
             rr(
                 "www.example.org",

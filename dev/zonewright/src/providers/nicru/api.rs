@@ -37,6 +37,16 @@
 //! documentation says a failure comes "with the error code" and, for one call, with HTTP status
 //! 200, so the client reads the `status` element whatever the HTTP status. The one error code
 //! the documentation names is `4097`, "Access token expired or not found".
+//!
+//! Observed against the live API of nic.ru on 2026-12-06 (`live_nicru_probes`, the client's
+//! own requests): a `POST …/commit` of a zone whose staged records the provider does not accept
+//! was answered with HTTP status `409` and a `fail` document whose error carried the code `4019`
+//! and the text `Address record for host '<name>' not found in current zone. Add necessary
+//! record or enter absolute value`; three commits in a row got the same answer, and so did
+//! every commit sent until the zone was rolled back. So a `fail` does not always come with
+//! status 200, and an answer of this shape (a client-error status, a `fail` document, an error
+//! code) is the provider's statement that the request as it stands is not carried out:
+//! [`EditError::stated`].
 
 use std::fmt;
 
@@ -250,6 +260,9 @@ enum Answer {
     Success(String),
     /// Error `4097`: the token was not accepted.
     TokenRejected,
+    /// `status` is `fail` with any other error: the provider's refusal as `Error::Rejected`,
+    /// and whether it is a stated one ([`EditError::stated`]).
+    Fail(Error, bool),
 }
 
 /// The failure of an edit (staging a record or the deletion of one).
@@ -261,11 +274,28 @@ pub(super) struct EditError {
     /// or never sent. False whenever it may have been applied: no answer, a 5xx, an answer the
     /// client cannot read.
     pub(super) refused: bool,
+    /// The provider stated that it does not carry the request out as it stands: the answer to
+    /// the one request had an HTTP client-error status and was a `fail` document whose error
+    /// carries a code. Repeating the same request cannot succeed while nothing else changes;
+    /// for a commit that means the zone's staged changes are not publishable as they are.
+    /// Implies `refused`.
+    // Source: RFC 9110 section 15.5 (a 4xx status: the request is not to be repeated without
+    // modification), and the observation of 2026-12-06 in the module documentation (`409` with
+    // code 4019 for a commit, the same answer to every repeat). The class is the status and the
+    // shape of the answer, not the one code observed: the codes of other refusals of a commit
+    // are not documented. A `fail` with status 200, which the documentation describes for one
+    // call, is not counted: no commit was seen answered so, and nothing says such an answer is
+    // final.
+    pub(super) stated: bool,
 }
 
 impl EditError {
     fn new(error: Error, refused: bool) -> EditError {
-        EditError { error, refused }
+        EditError {
+            error,
+            refused,
+            stated: false,
+        }
     }
 }
 
@@ -375,19 +405,30 @@ impl Api {
         let mut renewed = false;
         loop {
             let request = build().map_err(|e| EditError::new(e, true))?;
-            let response = match self
-                .http
-                .send_with_token(&request, &self.tokens, &TokenAuth::BEARER, || self.fetch())
-                .await
-            {
+            // The request runs as a call of its own, so that what the transport reports of it
+            // alone is known here (`crate::applied`): whether it may have been applied. The
+            // report is passed on to the operation's call.
+            let (sent, applied) = crate::applied::track(|| {
+                self.http
+                    .send_with_token(&request, &self.tokens, &TokenAuth::BEARER, || self.fetch())
+            })
+            .await;
+            if applied {
+                crate::applied::note();
+            }
+            let response = match sent {
                 Ok(response) => response,
                 Err(e) => {
                     // A request sent once and answered with one of these was refused by that
-                    // answer (design sections 5.3 and 5.4: 401 for a fresh token, 403, 429, a
-                    // 3xx) or never sent (a request that could not be built). The transport's
-                    // `Transient` covers both a 5xx and a rejected cached token, so it counts
-                    // as an unknown outcome.
+                    // answer (design sections 5.3 and 5.4: 401 for a fresh token, 403, 429) or
+                    // never sent (a request that could not be built), unless the transport
+                    // says it may have been applied all the same: a 3xx in answer to a write
+                    // is `Rejected` too, and can be the redirect to the result of a request
+                    // that was carried out (`http/retry.rs`, `may_have_been_applied`). The
+                    // transport's `Transient` covers both a 5xx and a rejected cached token,
+                    // so it counts as an unknown outcome.
                     let refused = !idempotent
+                        && !applied
                         && matches!(
                             e.kind(),
                             ErrorKind::Auth
@@ -401,6 +442,14 @@ impl Api {
             };
             match self.answer(&response, empty_ok) {
                 Ok(Answer::Success(text)) => return Ok(text),
+                Ok(Answer::Fail(error, stated)) => {
+                    // A `fail` answer is a certain refusal of a request that was sent once.
+                    return Err(EditError {
+                        error,
+                        refused: !idempotent,
+                        stated: stated && !idempotent,
+                    });
+                }
                 Ok(Answer::TokenRejected) => {
                     // Discards exactly the token this request carried; one that another call
                     // has fetched meanwhile is kept.
@@ -429,8 +478,8 @@ impl Api {
                     renewed = true;
                 }
                 Err(e) => {
-                    // A `fail` answer, or another refusal, is certain; an answer the client
-                    // cannot read says nothing about the outcome.
+                    // Another refusal is certain; an answer the client cannot read says
+                    // nothing about the outcome.
                     let refused = !idempotent && e.kind() != ErrorKind::Protocol;
                     return Err(EditError::new(e, refused));
                 }
@@ -441,7 +490,9 @@ impl Api {
     /// Reads an answer the transport passed on (2xx, and 4xx other than 401, 403 and 429): the
     /// `status` element decides. A body without one is the transport's default refusal for a
     /// non-2xx status and `Error::Protocol` for a 2xx one, except that `empty_ok` accepts an
-    /// empty 2xx body (the documentation shows no body for a successful delete).
+    /// empty 2xx body (the documentation shows no body for a successful delete). A `fail` with
+    /// an error other than `4097` is [`Answer::Fail`], with the HTTP status when it is not a
+    /// 2xx one.
     fn answer(&self, response: &Response, empty_ok: bool) -> Result<Answer, Error> {
         let text = response.text();
         let success = response.is_success();
@@ -483,12 +534,17 @@ impl Api {
         };
         // The `code` attribute of the first `error` element is the documented error code
         // (module documentation).
-        Err(Error::Rejected {
-            status: (!success).then_some(response.status()),
-            detail,
-            code: self.http.scrubber().code(&code),
-            maybe_applied: false,
-        })
+        let code = self.http.scrubber().code(&code);
+        let stated = (400..500).contains(&response.status()) && code.is_some();
+        Ok(Answer::Fail(
+            Error::Rejected {
+                status: (!success).then_some(response.status()),
+                detail,
+                code,
+                maybe_applied: false,
+            },
+            stated,
+        ))
     }
 
     /// Every zone of every DNS hosting service of the contract. A zone without a name or a
@@ -718,7 +774,9 @@ impl Api {
     }
 
     /// Commits the zone: publishes every staged change of it. Sent once; the caller decides
-    /// about further attempts. The error says whether the request was certainly not applied.
+    /// about further attempts. The error says whether the request was certainly not applied,
+    /// and whether the provider stated that it does not publish the staged changes as they are
+    /// ([`EditError::stated`]).
     // Source: Docs 4.3.1 ("Fixing zone version and zone upload to DNS servers", `POST
     // …/commit`, no body); lego internal/client.go:153-167.
     pub(super) async fn commit(&self, service: &str, zone: &DomainName) -> Result<(), EditError> {

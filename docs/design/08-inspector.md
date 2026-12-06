@@ -23,13 +23,18 @@ This design takes the query layer of the second and the discovery of the first:
   also removes the resolver library and its dependency tree (a cache crate, a system configuration
   reader) from the build, which lowers the crate's MSRV to that of the core (section 13.1), and ties
   an application that pins or vendors `hickory-*` to one crate instead of three.
-- The name servers of a zone are found by asking configured recursive resolvers for the zone's NS
-  set and the servers' addresses, or are given by the application. Iterative descent from the root
-  is not implemented. It cannot see zones that exist only inside an organization, needs a maintained
-  list of root servers and a fallback for networks that intercept port 53, and is several times the
-  code; and the caller of this API already knows the zone, which is the question descent answers.
-  Its one advantage, independence from a resolver's cache after a re-delegation, is covered by
-  letting the application pass the server list (`NsDiscovery::Static`) and by not caching failures.
+- The name servers of a zone are found in one of three ways, which the application chooses
+  (`NsDiscovery`): by asking configured recursive resolvers for the zone's NS set and the servers'
+  addresses (section 8.3, the default), from a list the application gives, or by following the
+  delegations from the root servers (section 8.12). The first design had the first two only. Descent
+  from the root cannot see zones that exist only inside an organization, needs a maintained list of
+  root servers, does not work in a network that intercepts port 53, and is several times the code;
+  and the first callers of this API already knew the zone, which is the question descent answers (an
+  application that has only a name asks through `discover_zone_of`, section 8.13). Its advantage is
+  independence from any resolver: what it finds is what the delegation says now, not what a
+  resolver's cache holds, and no third party learns which zones are inspected. An application asked
+  for that on 2026-12-06 (open point 5), and it was added as a third `NsDiscovery`, with the
+  discovery through resolvers unchanged and still the default.
 
 No `hickory` type appears in a public signature. Record values are produced by this crate's
 normalization, never by a dependency's `Display`.
@@ -40,7 +45,10 @@ The module `zonewright::inspector` is compiled with the feature `inspector`. Its
 source file under `dev/zonewright/src/inspector/`:
 
 - `src/inspector/mod.rs`:
-  - `Inspector` with `new`, `name_servers`, `query_server`, `query_recursive`, `observe` and `wait`.
+  - `Inspector` with `new`, `name_servers`, `discover`, `discover_zone_of`, `resolve`,
+    `query_server`, `query_recursive`, `observe`, `observe_at`, `wait`, `wait_at` and `within`
+    (section 8.11 for `discover`, the two `_at` calls and `within`; section 8.13 for
+    `discover_zone_of`; section 8.14 for `resolve`).
   - `Question` (`new`), `Answer` (`records`), `Condition`, `Expectation` (`new`). `Question` and
     `Expectation` are `#[non_exhaustive]` structs with public fields: an application builds them
     with `new` and reads the fields. `Answer::Records` is a `#[non_exhaustive]` variant;
@@ -52,16 +60,31 @@ source file under `dev/zonewright/src/inspector/`:
 - `src/inspector/config.rs`:
   - `InspectorConfig` and its `Default`. Every field carries its default and its range in its
     rustdoc; the limits of the section 8.8 table are the fields `resolvers`, `query_timeout`,
-    `ns_cache_ttl`, `max_servers`, `discovery_timeout`, `max_questions` and
-    `max_questions_per_round`.
+    `ns_cache_ttl`, `max_servers`, `discovery_timeout`, `max_questions`, `max_questions_per_round`
+    and `max_cname_links`; `root_unreachable_ttl` is the setting of section 8.12.
   - The constants `InspectorConfig::QUESTIONS_CEILING`,
-    `InspectorConfig::QUESTIONS_PER_ROUND_CEILING` and `InspectorConfig::QUESTIONS_IN_FLIGHT`.
-  - `PUBLIC_RESOLVERS`, `NsDiscovery`, `IpFamilies`.
-  - `NameServer` (`new`, `query_addr`), `NotAsked`, `AddressRefusal`. `NotAsked` and
-    `AddressRefusal` have `as_str` and `Display`.
+    `InspectorConfig::QUESTIONS_PER_ROUND_CEILING`, `InspectorConfig::QUESTIONS_IN_FLIGHT` and
+    `InspectorConfig::CNAME_LINKS_CEILING`.
+  - `PUBLIC_RESOLVERS`, `ROOT_SERVERS`, `NsDiscovery` (variants `Recursive`, `Static`, `Iterative`,
+    and the constructor `from_root`), `NsSource`, `IpFamilies`.
+  - `NameServer` (`new`, `query_addr`), `NotAsked`, `AddressRefusal`. `NotAsked`, `AddressRefusal`
+    and `NsSource` have `as_str` and `Display`.
+- `src/inspector/discovery.rs`:
+  - `Discovery` (`zone`, `servers`, `source`, `from_delegation`, `into_servers`; no public
+    constructor) and `DiscoveryFailure`, the `cause` field of `InspectorError::NoNameServers`.
 - `src/inspector/wait.rs`:
   - `WaitOptions` (`new`, and the constant `WaitOptions::MIN_INTERVAL`), `ServerReport`, `Report`.
-    The default and the range of `interval` and `jitter_percent` are in their rustdoc.
+    The default and the range of `interval` and `jitter_percent` are in their rustdoc. `Report` has
+    the fields `source`, an `NsSource`, `deadline_reached` (section 8.11) and `from_delegation`
+    (section 8.12).
+- `src/inspector/within.rs`:
+  - `Within` with `remaining`, `name_servers`, `discover`, `discover_zone_of`, `resolve`,
+    `query_server`, `query_recursive`, `observe`, `observe_at`, `wait` and `wait_at`, and
+    `impl crate::dns01::CnameLookup for Within<'_>`.
+- `src/inspector/chain.rs`:
+  - `Resolution` (`name`, `answers`, `servers_agree`), `ChainLink` (`zone`, `source`,
+    `servers_agree`) and `ChainEnd`, the result of `resolve` (section 8.14). They are produced by
+    the inspector only and have no constructors.
 - `src/inspector/cname.rs`: `impl crate::dns01::CnameLookup for Inspector`.
 
 Not stated in the rustdoc:
@@ -78,16 +101,31 @@ change of the configuration, the request or the zone's delegation:
 | -------------------- | -------------------------------------------------------------------------- |
 | `Config`             | no: the configuration has to change                                        |
 | `InvalidInput`       | no: the request has to change                                              |
-| `NoNameServers`      | yes: the usual causes pass, and a failed discovery is not cached           |
+| `NoNameServers`      | yes, unless the cause is `NotDelegated`; a failed discovery is not cached  |
 | `TooManyNameServers` | no: the delegation or the limits have to change                            |
 | `Timeout`            | yes, unless the report holds a server that was waited for and is not asked |
 
-`NoNameServers` is also what a name that is not a delegated zone produces, every time; the error
-does not tell that from a resolver that did not answer, so an application bounds its repeats. A
-`Timeout` is not retryable when a later wait cannot succeed either: with
-`ignore_unaskable_name_servers` off, when any row of the report is a server that is not asked; with
-it on, when every row is. The rule reads the report and nothing else, so it describes the servers
-that wait started with.
+`NoNameServers` carries, beside the detail for a person, a `cause` for code, a `DiscoveryFailure`,
+and `remembered`, which is `Some(age)` when the call asked nothing because the inspector remembered
+that the root was found unreachable that long ago (section 8.12, off by default) and `None` for a
+failure the call established itself. Its `zone` is the zone asked for, or the name given to
+`discover_zone_of` while the zone of that name is not known:
+
+| Cause             | Produced by             | Meaning                                                                                            |
+| ----------------- | ----------------------- | -------------------------------------------------------------------------------------------------- |
+| `TimedOut`        | every discovery         | `discovery_timeout` passed, or the deadline of a call made through `Inspector::within`             |
+| `RootUnreachable` | discovery from the root | no root server gave a referral or an authoritative answer (section 8.12)                           |
+| `NotDelegated`    | discovery from the root | a server answered with authority that the name does not exist, has no NS set or is a CNAME         |
+| `Other`           | every discovery         | anything else: no resolver returned an NS set, an address lookup failed, a value could not be read |
+
+With discovery through resolvers `NoNameServers` is also what a name that is not a delegated zone
+produces, every time; the error does not tell that from a resolver that did not answer (the cause is
+`Other` for both, since a resolver's negative answer is not the zone's authority speaking), so an
+application bounds its repeats. Discovery from the root does tell them apart: `NotDelegated` is an
+authoritative answer, and it is the one cause that is not retryable. A `Timeout` is not retryable
+when a later wait cannot succeed either: with `ignore_unaskable_name_servers` off, when any row of
+the report is a server that is not asked; with it on, when every row is. The rule reads the report
+and nothing else, so it describes the servers that wait started with.
 
 A server that is not asked is a row, not an omission. `observe` gives it an `Answer::NotAsked` per
 question and sends nothing to it; `wait` gives it a `ServerReport` whose answers are
@@ -103,13 +141,20 @@ static list.
 
 ### 8.3 Name-server discovery
 
+Three ways, chosen by `InspectorConfig::discovery`: through the resolvers and from a static list
+(this section), and from the root (section 8.12), which replaces steps 1 and 3 below by its own and
+shares steps 2 and 4 to 7. Whichever way found a list is its `NsSource`, which `Inspector::discover`
+returns with the list and a `Report` repeats (section 8.11).
+
 `NsDiscovery::Recursive`, for a zone:
 
 1. Ask each resolver in order, one at a time, for `zone NS` with recursion desired. Use the first
    answer that contains at least one NS record whose owner is the zone itself; records with any
    other owner are ignored. A negative answer, an empty answer or a failure moves on to the next
-   resolver. If no resolver yields a set: `NoNameServers`. There is no walking up the labels: the
-   name given must be the zone.
+   resolver. If no resolver yields a set: `NoNameServers`. `discover` and the calls that take a zone
+   do not look for the zone: the name given must be its apex. A caller that has a name and not the
+   apex uses `discover_zone_of`, which finds the zone first and then runs these steps for it
+   (section 8.13).
 2. If the set has more than 16 distinct NS names: `TooManyNameServers`, before any address lookup.
 3. For each NS name, ask for `A` and/or `AAAA` according to `ip_families`, taking the answers of the
    first resolver that answers; a negative answer (NODATA, NXDOMAIN) is an answer, a referral
@@ -177,9 +222,10 @@ static list.
    are not merged; each is bounded on its own.
 
 `NsDiscovery::Static` uses the given list as is, without the address filter and without the cache:
-the application chose those addresses. It serves hidden primaries, split-horizon setups and tests.
-More entries than `max_servers`, or an entry that is not asked (no address, or `not_asked` set), is
-`InspectorError::Config`.
+the application chose those addresses. For `discover` it asks nobody; `discover_zone_of` asks the
+servers of the list which zone a name belongs to (section 8.13). It serves hidden primaries,
+split-horizon setups and tests. More entries than `max_servers`, or an entry that is not asked (no
+address, or `not_asked` set), is `InspectorError::Config`.
 
 The addresses the application configures, `resolvers` and the static list, are not subject to the
 address policy of step 4: loopback, link-local and private addresses are accepted, which is what a
@@ -271,6 +317,12 @@ form, so an unusual target does not fail. Only RDATA that is malformed for its t
 
 The result compares directly with what a provider client returns for the same record, which is the
 point of section 4.
+
+"Any type" includes the ones a zone check reads. `tests/inspector.rs` reads TXT, A, AAAA, MX, CNAME,
+SRV, CAA, NS and TLSA through `observe` and compares each value with what `RecordData::parse` gives
+for the record's text, and reads PTR and NS in zones under `in-addr.arpa` and `ip6.arpa`, whose
+owner names are ordinary names to the inspector (a zone `2.0.192.in-addr.arpa`, a name of 34 labels
+under `ip6.arpa`), from a name server and through a resolver.
 
 ### 8.6 Expectations and the wait loop
 
@@ -425,7 +477,15 @@ it is reported as a lookup error.
 | Network exchanges per question              | 3 (a datagram with EDNS, one without, one TCP exchange)                                |
 | Sockets per question                        | one new UDP socket for both datagrams, then one new TCP connection; one open at a time |
 | Time per question                           | `query_timeout`, default 3 s                                                           |
+| Root hints                                  | at most 32                                                                             |
+| Questions of one discovery from the root    | 160, one at a time                                                                     |
+| Nested lookups of a name server's address   | 2 (a server without glue whose own lookup meets another one)                           |
+| NS names read from one referral             | 16; at most 8 glue addresses per name                                                  |
 | CNAME links (in an answer, in a chain)      | 8, with loop detection                                                                 |
+| CNAME links followed by `resolve`           | `max_cname_links`, default 8, at most 16, with loop detection                          |
+| Labels climbed to find the zone of a name   | 8, and only from a CNAME or a negative answer without a SOA                            |
+| Root servers waited for in one walk         | 2 that do not answer; those that answer something unusable are all asked               |
+| Cached zones of names                       | 256                                                                                    |
 | Questions of one CNAME lookup               | one to every resolver, at most 16, all at once                                         |
 | Time for one CNAME lookup                   | `query_timeout`                                                                        |
 | Message size                                | 4096 octets UDP, 65535 TCP                                                             |
@@ -458,15 +518,17 @@ Points this section left open, as implemented:
 - The address policy of section 8.3, step 4, is the implementation's reading of the IANA registries
   as updated 2025-10-09.
 - The wait timeout counts from the first round of queries, after discovery; discovery has its own
-  deadline.
+  deadline. A wait made through `Within` has the deadline of the check over both (section 8.11).
 - Refused as invalid input: jitter above 50 percent, an interval below 1 s, expected values that
   have no wire form for the question's type, pseudo-types and meta-types, more than `max_questions`
   questions in a call or more than `max_questions_per_round` in one round. Refused as configuration
   errors: zero timeouts, `max_servers` of zero, `max_questions` outside 1 to 256,
   `max_questions_per_round` below `max_questions` or above 8192, more than 16 resolvers, a resolver
   listed twice, recursive discovery without resolvers, an empty static list, a static list longer
-  than `max_servers` or with an entry that is not asked, and a resolver or static name-server
-  address with port 0, the unspecified address or a multicast address (section 8.3).
+  than `max_servers` or with an entry that is not asked, discovery from the root without a root
+  hint, with more than 32 of them or with none in the configured address families, and a resolver,
+  static name-server or root-hint address with port 0, the unspecified address or a multicast
+  address (section 8.3).
 - The values of an answer are deduplicated and sorted; a TTL with the high bit set is read as zero
   (RFC 2181 section 8); in `wait`, identical questions are asked once per round (`observe` asks each
   question it is given).
@@ -476,14 +538,17 @@ Points this section left open, as implemented:
 Events, target `zonewright::inspector`:
 
 - `DEBUG`, one per question: server address, record type, recursion flag, answer kind and duration.
-  No question name and no record value. A question that is dropped before it has an answer emits the
-  event at the drop, with the kind `canceled` and the time up to the drop, from a guard the question
-  holds while its exchange runs, as the operation event does for a dropped call (section 5.6). Such
-  questions are the ones still under way when a CNAME lookup is decided (section 8.7), which since
-  the lookup asks every resolver at once is the usual case for the resolvers behind the two that
-  decide, and the ones in flight when the application drops a call. The query may have reached the
-  server, so its log has an entry the events would otherwise not explain. A question whose future is
-  never polled has sent nothing and emits nothing.
+  No question name and no record value. A question of a discovery from the root that is answered
+  with a referral has the kind `referral`; the same answer to any other question is
+  `not_authoritative`, as before. A question that the deadline of a call left no time to send
+  (section 8.11) emits nothing: nothing went out. A question that is dropped before it has an answer
+  emits the event at the drop, with the kind `canceled` and the time up to the drop, from a guard
+  the question holds while its exchange runs, as the operation event does for a dropped call
+  (section 5.6). Such questions are the ones still under way when a CNAME lookup is decided (section
+  8.7), which since the lookup asks every resolver at once is the usual case for the resolvers
+  behind the two that decide, and the ones in flight when the application drops a call. The query
+  may have reached the server, so its log has an entry the events would otherwise not explain. A
+  question whose future is never polled has sent nothing and emits nothing.
 - `WARN`, one per discovered name server that is not asked: the zone, the NS name, the address when
   there is one, and the reason.
 - `WARN`, one per wait that succeeds with servers that are not asked left out (section 8.6): the
@@ -508,3 +573,453 @@ Testing without the network:
   wrong-ID datagrams, silent servers, lame servers, lagging servers, CNAME answers. They reach it
   through `NsDiscovery::Static` and through `resolvers`, both of which accept loopback addresses
   because the application supplies them.
+
+The same seam serves an application's test stand, where every question has to go to one stub server
+and none may reach a real resolver or a root server. The configuration is: the stub as the only
+entry of `resolvers`, `NsDiscovery::Static` with the stub as its only server, and
+`accept_static_without_aa` when the stub never sets the AA flag. Then discovery asks nobody (the
+static list is the answer, and its source is `NsSource::Static`), every round of `observe`,
+`observe_at`, `wait` and `wait_at` asks the stub, and the CNAME lookup and `query_recursive` ask the
+stub as the resolver. `discover_zone_of` and `resolve` ask the stub too: with a static list the
+servers of the list say which zone a name belongs to (section 8.13), so the stub has to answer the
+question `name SOA` the way a name server or a resolver does, with the zone's SOA record in the
+answer or in the authority section of a negative answer; a stub that never sends a SOA record names
+no zone, and those two calls fail with `NoNameServers`. The inspector has no other address to send
+to: nothing is compiled in that it would fall back to, and the default resolvers are gone once
+`resolvers` is replaced. For the calls that take a zone, two tests hold this, and
+`with_a_stub_the_zone_of_a_name_and_a_chain_ask_only_the_stub` (`within.rs`) and
+`one_stub_serves_the_zone_of_a_name_and_a_chain_across_zones` (`tests/inspector.rs`) hold it for
+`discover_zone_of`, `resolve` and a wait under a deadline:
+`with_a_stub_as_resolver_and_static_list_every_question_goes_to_the_stub` (`within.rs`) records
+every exchange of the engine and finds no other address, and
+`one_stub_serves_discovery_rounds_and_cname_following` (`tests/inspector.rs`) does the same calls
+over real sockets and finds each question in the stub's log, once. This setup does not depend on
+which discovery the application uses in production.
+
+Discovery from the root has its own seam: the root hints are a setting (section 8.12), so a test
+points them at a stub and the descent starts there instead of at the root servers. What a referral
+names is asked on port 53 and goes through the address policy, as in production, so a stub on
+loopback can stand in for the root and for every zone it answers for with authority, not for a chain
+of delegations across several loopback servers; the unit tests of `iterative.rs` cover such chains
+with the table-driven transport. `the_zone_of_a_name_from_a_stub_root_asks_the_stub`
+(`tests/inspector.rs`) runs `discover_zone_of` that way and finds every question in the stub's log.
+A stand that wants every question at one stub uses the static list above.
+
+### 8.11 One source and one deadline for a check
+
+Two additions for an application that checks a zone on behalf of a person and shows the result: it
+has to say where the rows came from, read all rows of one check from the same place, and finish
+within a budget. Asked for by an application on 2026-12-06.
+
+**The source.** Every list of name servers has an `NsSource`: `Static` (the configured list),
+`Recursive` (the resolvers named the servers) or `Iterative` (the delegations were followed from the
+root). `Inspector::discover` returns the list and its source in one value, a `Discovery`, which also
+holds the zone. `Report::source` repeats it for a wait. The source says who named the servers; the
+rows themselves always come from the servers of the list, asked with recursion not desired.
+`query_recursive` is the other source there is, the resolvers: its result pairs every answer with
+the address of the resolver that gave it, and it has no `NsSource`.
+
+**Pinning.** `observe_at` and `wait_at` take a `Discovery` instead of a zone. They discover nothing
+and do not look at the cache: every round asks exactly the servers of that value. A check that reads
+several record types in several calls therefore reads all of them from one list, also when the
+cached list expires or the delegation changes between two calls; `observe` and `wait` with a zone
+discover on their own, each time (from the cache while it is fresh). A `Discovery` has no public
+constructor and its fields are private: the only lists an application makes up itself are static
+ones, which keeps the rule that `accept_static_without_aa` reaches the configured static list and
+nothing else. A name outside `Discovery::zone` is `InvalidInput`.
+
+Rejected: a "session" object that owns the list and the questions (one more type that repeats every
+method), and a source field on `NameServer` (the source belongs to the list, not to a server; a
+static server has none to tell).
+
+**The deadline.** `Inspector::within(budget)` returns a `Within`, a view of the inspector with one
+deadline, `budget` after that call, for every call made through it: `discover` and `name_servers`,
+`discover_zone_of`, `resolve`, `query_server`, `query_recursive`, `observe`, `observe_at`, `wait`,
+`wait_at`, and the CNAME lookup (`Within` implements `CnameLookup`, so `follow_cname` over it shares
+the deadline across the links of a chain). The deadline is passed down to the single place where a
+question is sent (`Engine::ask_reply`) and to the bound of a discovery, so it holds for all of them
+without a timer of its own around each call:
+
+- A question is bounded by `query_timeout` and by the deadline, whichever is earlier. Without an
+  answer by then it is `Answer::Timeout`. A question the deadline leaves no time for is not sent and
+  is `Answer::Timeout` too. The rows that were answered in time stay in the result: a round cut by
+  the deadline is a result with `Timeout` rows, not an error.
+- A discovery is bounded by `discovery_timeout` and by the deadline. Cut by either it is
+  `NoNameServers` with the cause `TimedOut`, the detail says which bound it was, and nothing is
+  cached.
+- A CNAME lookup that is not decided by the deadline is a `LookupError`: the resolvers without an
+  answer gave no vote (section 8.7).
+
+The limits of the configuration stay in force; the deadline only shortens. `Within::remaining` is
+what tells a `Timeout` row that the deadline produced from a server that did not answer within
+`query_timeout`: after the call it is zero in the first case. `Answer::Timeout` itself is not split
+in two, because for every rule that reads it (section 8.6, the quorum of section 8.7) the two are
+the same thing: no answer.
+
+**A wait under the deadline.** The first form of `Within` left the wait out, because a wait has a
+timeout of its own. An application that waits for a DNS-01 record inside a larger budget then had
+two clocks and had to subtract by hand, with discovery outside both. `Within::wait` and
+`Within::wait_at` give the wait the deadline as a second bound: the wait ends at the earlier of its
+own `WaitOptions::timeout`, which still counts from the first round, and the deadline, which counts
+from `Inspector::within` and so includes discovery and whatever the check did before. What the
+deadline does, exactly:
+
+- Discovery not finished by the deadline is `NoNameServers` with the cause `TimedOut`, as for every
+  call; no round ran, so there is no report.
+- A round is cut at the deadline like a round of `observe`. Its answers count: if those that arrived
+  satisfy every expectation at every server, the wait succeeds. Otherwise the result is
+  `Err(Timeout { report })` with `Report::deadline_reached` true; a question without an answer by
+  the deadline is `Answer::Timeout` in that report, and so is one the deadline left no time to send.
+- No round starts at the deadline or after it. When the pause before the next round would reach the
+  deadline, the wait ends at once, with the report of the round it has and `deadline_reached` true:
+  a round at the deadline could ask nothing and would replace real answers by `Timeout` rows, and
+  sleeping to the deadline would spend the rest of the check's budget on nothing.
+- At least one round runs, as always. With the budget already spent it sends nothing, every row is
+  `Timeout` and `deadline_reached` is true.
+- When the wait's own timeout comes first, everything is as in section 8.6 and `deadline_reached` is
+  false. It is false in every report of a wait made without a deadline, and in a satisfied one.
+
+`deadline_reached` is a field of `Report` rather than a new error variant: what ended the wait does
+not change what the caller holds (the last round, per server), and `is_retryable` reads the report
+the same way for both.
+
+The public API stays with `std::time`: the budget is a `Duration`, and the instant it ends at is
+private. Rejected: a deadline field in `InspectorConfig` (a budget belongs to a check, and one
+inspector serves many checks at once); a parameter on every method (a breaking change to each of
+them); leaving it to the application to wrap calls in a timeout of its own (it then loses the rows
+that were answered, and has to share the remaining time between its calls by hand).
+
+### 8.12 Discovery from the root
+
+`NsDiscovery::Iterative(roots)` finds the name servers of a zone by following the delegations from
+the root servers, asking no resolver. `NsDiscovery::from_root()` is that discovery with the
+compiled-in root hints; an application that runs its own root, or a test, gives its own list.
+
+Root hints. `ROOT_SERVERS` holds the IPv4 and IPv6 addresses of the thirteen root servers on port
+53, from the root hints file IANA publishes (<https://www.internic.net/domain/named.root>, last
+update 2026-11-12, root zone version 2026111201, read on 2026-12-06). The list changes rarely (the
+addresses of `b.root-servers.net` changed in 2023), and a descent needs one reachable root, so a
+list that has fallen behind by one server still works; it is compared with the published file when a
+release is prepared. The hints are the application's choice like `resolvers`: no address policy
+applies to them, loopback and private addresses are accepted, and `Inspector::new` refuses with
+`InspectorError::Config` an empty list, a list of more than 32, an address no query can be sent to
+(section 8.3) and a list with no address in the configured `ip_families`. The descent does not ask
+the root for a newer list (no priming query): the hints are used as given.
+
+For a zone, in place of steps 1 and 3 of section 8.3:
+
+1. The NS names. Ask for `zone NS` with recursion not desired, starting at the root servers. Each
+   answer is read as from a name server (section 8.4), and one of three things follows:
+   - An answer with the AA flag ends the walk: the NS records owned by the zone are its NS names. An
+     authoritative NXDOMAIN, an authoritative answer without NS records, or a CNAME, means that the
+     name is not a delegated zone: `NoNameServers` with the cause `NotDelegated`.
+   - A referral moves the walk one zone cut down: an answer without AA whose answer section is empty
+     and whose authority section holds NS records and no SOA. A server that answers the question for
+     a delegation's NS records with those records in the answer section, without AA, is read the
+     same way. The NS records must have one owner, and that owner must be strictly below the cut
+     whose server answered and at or above the asked name. A referral upward, sideways or to the
+     same cut is not followed, so a walk has at most as many steps as the name has labels and cannot
+     loop.
+   - Anything else (no answer, a refusal, a failure, an answer without AA that is not such a
+     referral) moves on to the next server of the same cut. When no server of a cut is left, the
+     walk has failed; at the root the cause is `RootUnreachable`. At the root the walk also stops
+     once two root servers have left the question without an answer, and does not wait for the
+     others (below, "A root that cannot be reached").
+
+   The zone's own NS set, given with authority by one of its servers, is what counts: it is what a
+   resolver ends up with, and it is what `Recursive` discovery returns. When the zone is delegated
+   and none of the delegated servers gives that answer (all of them silent, lame or refusing), the
+   NS names of the delegation are used instead. The discovery then succeeds with servers that do not
+   answer for the zone, each of them a row that says so, where an error would have hidden the very
+   thing a person checking a zone needs to see: a domain pointed at a provider where the zone was
+   never created is the usual case. Such a list is returned and not cached (step 7 of section 8.3
+   caches a list only when the zone's own NS set was read), so the next call looks again; and it is
+   not taken at all when the walk ended because the deadline of the call passed or the question
+   limit was reached, since the servers of the zone were then not all asked.
+
+   Such a list says what it is: `Discovery::from_delegation` is true for it and false for every
+   other list, and `Report::from_delegation` repeats it for a wait. The list is the parent's
+   statement, which the zone has not confirmed and which can differ from the zone's own NS set; a
+   wait over it keeps it for its whole duration (section 8.6) and can therefore be satisfied without
+   the zone's own NS set ever having been read. An application that requires the zone's own answer
+   reads the flag and treats such a list as not established. And the list is whole or it is an
+   error. On the way down a referral is read leniently (an NS value that cannot be read is skipped,
+   at most 16 names and 8 glue addresses per name and family are kept), because there a skipped
+   server is one server less to ask. As the result that would be a silently shortened list, so the
+   cut remembers what was left out and the delegation is then not taken: an unreadable NS value is
+   `NoNameServers`, more than 16 NS names or more than 8 glue addresses of one name and family is
+   `TooManyNameServers`, as for the zone's own NS set (section 8.3, steps 2 and 3).
+
+2. The servers of a cut. A referral names them; glue from its additional section is used only for a
+   name at or below the cut whose server gave the referral (that server has no say about names
+   elsewhere), only in the configured address families, and only where the address policy of section
+   8.3, step 4, accepts the address. A referral can therefore not send a question to a host inside
+   the process's own network. At most 16 NS names and 8 addresses per name are read from one
+   referral. The addresses of a cut are asked one at a time, starting at a random one so that the
+   first server of a list does not take every first question; servers that came without usable glue
+   are asked after them, each once its address has been looked up as in step 3. Such a lookup can
+   meet a server without glue itself; this nests two deep and no further, and a name whose lookup is
+   under way is not looked up again inside it, which ends the mutual case (the servers of zone A
+   named under zone B and the reverse).
+
+3. The addresses. For each NS name and each configured address family, ask for the address record
+   the same way, from the deepest cut already known for that name down to an authoritative answer.
+   The answer that there is none (NODATA, NXDOMAIN) is an answer, as in section 8.3; a walk that
+   fails is not, and the discovery fails with `NoNameServers` naming the NS name. A CNAME is
+   followed, at most 8 links, loops rejected. Glue is not the final address of a name server: it
+   only shows the way down. There is one exception, and it belongs to the case of step 1 in which
+   the NS names are the delegation's because no server of the zone answers for it. A name server
+   inside that zone then has nobody to give its address with authority either, so the glue of the
+   delegation, as the parent's servers gave it, is its address; the address policy of section 8.3
+   applies to it like to any other, and a refused one is a row that is not asked. A name server the
+   delegation has no glue for fails the discovery as before. More than 8 addresses for a name and
+   family, or more than 16 NS names, is `TooManyNameServers`, as in section 8.3.
+
+Steps 2 and 4 to 7 of section 8.3 then apply unchanged: the address policy, one `NameServer` per
+address on port 53 with the servers that cannot be asked kept as rows, `max_servers`,
+`discovery_timeout` over the whole, and the cache. The servers found always need the AA flag.
+
+What is kept during one discovery, and dropped with it: the servers of every cut seen and every
+address established. The walk for the address of `ns1.example.net` after the walk for `example.org`
+starts at the root; the walk for `ns2.example.net` after that starts at the servers of
+`example.net`. Nothing of this is shared between discoveries or put into the cache; only the
+finished list is.
+
+Bounds: a question is bounded by `query_timeout` and the deadline of the call, a discovery by
+`discovery_timeout`, and the number of questions of one discovery by 160. A zone under a top-level
+domain whose two name servers are under another one takes seven (below). The questions go out one at
+a time: the walk is a chain in which each step depends on the last, and the address lookups reuse
+what the walks before them learned.
+
+Observed on 2026-12-06, from a development machine against the root servers, with a program outside
+the repository that calls `Inspector::discover` with `NsDiscovery::from_root()` and the default
+`ip_families`: `example.org` (two name servers under `com`, no glue) took 7 questions and 0.5 s (the
+root and the servers of `org` for the delegation, the root, the servers of `com` and one name server
+of the name servers' own zone for the first address, then the zone's NS set and the second address);
+`org`, `iana.org`, `ya.ru` and `8.8.8.in-addr.arpa` were found in 0.2 to 1.3 s each; a name inside a
+zone (`www.example.org`) and a name that does not exist under `example` ended in `NotDelegated` on
+an authoritative NODATA and NXDOMAIN. The six discoveries together asked 44 questions, 20 of them
+answered with referrals. The repository's tests do not ask the root servers.
+
+Transport: the questions are ordinary questions of section 8.4, so a truncated referral is asked
+again over TCP and a `FORMERR` to EDNS without it. The events are those of section 8.10. There is no
+query name minimization (RFC 9156): the root and the top-level domain's servers see the full name
+asked, as they do from most resolvers. DNSSEC is not validated here either.
+
+IPv6: `ip_families` decides which root hints are asked, which glue is used and which address records
+are looked up, as it decides which addresses are looked up through resolvers. With `V4`, the
+default, no question leaves over IPv6.
+
+What the crate does not do when the root cannot be reached: fall back to the resolvers. The
+application decides, and the error gives it what it needs: the cause `RootUnreachable` says that no
+root server gave a usable answer (none answered, or what answered was not a root server, which is
+what a network that intercepts port 53 looks like), and `query_recursive` on the same inspector asks
+the configured resolvers, which iterative discovery does not use and so are free to be the fallback.
+The cause is that of the walk that failed: also a walk for the address of a name server that got no
+usable answer from the root has it, so it does not say that every root server is silent, only that
+the root did not help where it was needed. The reasons: the two sources are different things to the
+person reading the result (the zone's own servers against one resolver's view), and an application
+that shows the source and reads a whole check from one source (section 8.11) has to make that switch
+itself to be able to say that it made it; a fallback inside `discover` would return a list found
+another way than the configuration says, under the same call; and the default resolvers are public
+ones, which an application that chose the root precisely to depend on no third party would then be
+sending its zone names to without having asked for it. An application that wants "the root, else
+resolvers" for the list of servers itself keeps a second `Inspector` with `NsDiscovery::Recursive`,
+which costs nothing until it is used (no socket is opened at construction), and calls it when the
+first one fails with `RootUnreachable`.
+
+A root that cannot be reached. Two things were added for an application that falls back to resolvers
+when the root gives nothing (asked for on 2026-12-06, with sections 8.13 and 8.14).
+
+First, the walk gives up at the root after two root servers that do not answer. Before, it asked
+every root hint in turn; with thirteen hints behind a firewall that drops DNS that is thirteen query
+timeouts, 39 s with the defaults, so the discovery timeout of 10 s always came first and the cause
+was `TimedOut`: the one case the cause `RootUnreachable` exists for never produced it. With two, a
+silent root costs two query timeouts (6 s with the defaults, inside the discovery timeout and inside
+a budget of 8 s), and the error says what is wrong. Only a server that does not answer in time
+counts toward the two: one that answers something unusable (a refusal, a failure, a network error,
+an answer that is no referral) costs no time, and the walk goes on to the next, so a host whose IPv6
+does not work but which was configured with `IpFamilies::Both` still reaches the IPv4 root servers.
+Two servers that both lose two datagrams each (section 8.4) while the root is in fact reachable is
+the price; the root servers are thirteen anycast services, and the result of that accident is one
+failed discovery that says `RootUnreachable`, which is retryable.
+
+Second, the inspector can remember that failure: `InspectorConfig::root_unreachable_ttl`, zero by
+default. With a value above zero, a discovery that ends with `RootUnreachable` is noted with its
+time, and until the value has passed every discovery from the root, of any zone and by any call
+(`discover`, `discover_zone_of`, `observe`, `wait`, a link of `resolve`), fails at once with the
+same cause and sends nothing. The error says so: `remembered` of `NoNameServers` is `Some(age)`, and
+the detail gives the age and what the original failure said. A list that is still in the name-server
+cache is returned as before, since no discovery runs for it. Nothing else is remembered: not a
+discovery that the discovery timeout or the deadline of a call ended (the cause is then `TimedOut`,
+and a deadline says nothing about the root), and no failure about a single zone.
+
+Why it is in the crate and not in the application: the place where the failure is known is inside
+every call that discovers, so an application could only do the same by wrapping each call and
+keeping the state beside the inspector. Why it is off by default: section 8.3, step 7, promises that
+a failed discovery is not cached, and an application that repeats a call after `RootUnreachable`
+expects the root to be asked. An application that falls back to resolvers sets 60 s, which is what
+the implementation it replaces used. What is remembered is the cause of the walk that failed, as
+above: a walk for the address of one name server that got nothing from the root sets it too.
+
+Not done, and why: no priming query and no cache of delegations across discoveries (the finished
+list is cached for `ns_cache_ttl`, and a discovery is short); no parallel questions (above); no
+serving of stale delegations when a parent's servers do not answer (it is a failure, retryable).
+
+### 8.13 The zone of a name
+
+`Inspector::discover_zone_of(name)` finds the zone an arbitrary name belongs to and that zone's name
+servers, and returns them as a `Discovery` whose `zone` is the apex. Asked for on 2026-12-06 by an
+application that checks names it is given (a mail exchanger, a PTR name, a subdomain, the target of
+a CNAME) and does not know where their zones begin. `discover(zone)` is unchanged for callers that
+know the apex.
+
+This replaces a statement of the first design, "there is no walking up the labels: the name given
+must be the zone". The reason for it was that discovery asked for the NS set of the name, and a name
+inside a zone has none; finding the zone by asking for the NS set of each ancestor in turn costs a
+question per label, and through a resolver it gives wrong results where an ancestor's NS answer
+fails. Both are avoided by asking a different question. The answer to `name SOA` names the zone
+without any climbing: a zone's servers answer it with the SOA record itself when the name is the
+apex, and otherwise with a negative answer whose authority section holds the SOA of the zone (RFC
+2308 section 3), and the owner of that record is the apex. That holds for a name that exists without
+a SOA record, for an empty non-terminal and for a name that does not exist: in each case the servers
+of the zone that would hold the name are the ones that answer.
+
+How an answer to `name SOA` is read, in every mode (`zone_hint` in `discovery.rs`):
+
+- A SOA record owned by the name: the name is the apex.
+- A negative answer (NODATA, NXDOMAIN) whose authority section holds SOA records of exactly one
+  owner, and the name is below that owner: the owner is the apex. A negative answer that names the
+  asked name itself as the zone contradicts itself and is not used.
+- The name is a CNAME, or the negative answer holds no such SOA: the answer says that the name is
+  not an apex (a CNAME cannot stand at one) and does not say which zone it is in. The authority
+  section of a CNAME answer is not read: a server or resolver that followed the CNAME describes the
+  zone of the target there, which can be an ancestor of the name when one server answers for a
+  parent and a child. The question is asked again for the name one label up. This is the only
+  climbing there is, it is bounded at 8 steps, and one step is the usual case; a resolver that
+  leaves the SOA out of its negative answers costs one question per label up to the apex, and no
+  result beyond 8.
+- Anything else (no answer, a refusal, a failure, an answer without the needed AA flag, a referral)
+  says nothing, and the next server is asked.
+
+By discovery:
+
+- `Iterative`. The walk of section 8.12 is run for `name SOA`. It follows referrals down to the
+  servers of the deepest zone cut at or above the name and ends at their authoritative answer, which
+  is read as above, with one more condition: the zone named must be at or below the cut whose server
+  answered (a server reached through the delegation of a cut does not speak for a zone above it).
+  The deepest cut is not itself taken for the zone: a server that answers for a parent and its child
+  gives no referral between them, and only the SOA of the answer tells the child from the parent.
+  The NS set and the addresses of the zone are then established as in section 8.12, in the same
+  descent, so the cuts and addresses already seen are reused; the cost over `discover` is usually
+  one question. When the walk ends at a delegated zone none of whose servers answers for it, that
+  zone is the deepest one known to hold the name: it is returned with the delegation's NS names and
+  glue, as in step 1 of section 8.12, without asking the silent servers a second time, and it is not
+  cached. A cut whose servers all have addresses the policy refuses ends the same way, as rows that
+  are not asked with the reason. A name under a top-level domain that does not exist belongs to the
+  root zone, whose servers answer for it.
+- `Recursive`. The resolvers are asked `name SOA` with recursion desired, one at a time, and the
+  first answer that says something about the name is read as above (AA is not required, as for every
+  question to a resolver). Then steps 1 to 5 of section 8.3 run for the zone found. A resolver's
+  negative answer carries the SOA of the zone that gave it, so one question finds the zone of a name
+  at any depth.
+- `Static`. The application gave the servers and not the zones, so "the zone of a name" is what
+  those servers say: they are asked `name SOA` with recursion not desired, one at a time in the
+  order of the list, and the first answer that says something about the name is read as above. The
+  answer needs the AA flag unless `accept_static_without_aa` is set, which lets a stub that never
+  sets the flag, or a resolver put into the list, name the zone. The result is that zone with the
+  whole static list as its servers and `NsSource::Static`; nothing is cached, as for every use of a
+  static list. A server that answers `REFUSED` for a name outside its zones is passed over, and when
+  no server names a zone the result is `NoNameServers`. Rejected: taking the name itself for the
+  zone when the servers name none, which would report a zone that nobody stated.
+
+The search is part of the discovery: it runs within `discovery_timeout` and the deadline of the
+call, counts against the 160 questions of a descent, asks one question at a time, and its questions
+go through the address policy like the others. Errors are those of `discover`, with the name in the
+`zone` field while the zone is not known. `NotDelegated` does not arise: every name belongs to some
+zone.
+
+The cache. The zone found for a name is kept beside the list of the zone (at most 256 names, the
+oldest evicted; not for a static list; only when the list itself is cacheable), so a second look at
+a name asks nothing, and a look at another name of a zone whose list is cached asks only for its
+zone. Neither changes the age of the list: a list taken from the cache is not stored again, only a
+list discovered by the call is stamped with the time of the call, and the entry of a name is as old
+as the list it points to, so it expires with that list and not `ns_cache_ttl` after the name was
+first seen. A steady flow of new names in one zone (a new challenge name per host, say) therefore
+does not keep a list alive: `ns_cache_ttl` after its discovery the zone is discovered again. The
+price is the one the list already has: a delegation created below the name while the entry is fresh
+is not seen until it expires.
+
+The result is a `Discovery` and nothing more: it already holds the apex, the servers and the source,
+`observe_at` and `wait_at` take it, and the calls through `Within` give the search the deadline of
+the check. Rejected: a second result type with the name and the way the zone was found (the caller
+has the name, and the source says the way); a `DiscoveryFailure` for "the name does not exist" (the
+zone of a name that does not exist is still an answer, and whether the name exists is what the
+caller asks next, through `observe_at`).
+
+Names of name servers in private address ranges. The address policy of section 8.3 is unchanged and
+`allow_private_addresses` is still the switch for the private ranges. What a caller sees of a server
+that is not asked: in a list, a row with `NameServer::not_asked` and the reason; in a round, an
+`Answer::NotAsked` with the reason; in a link of `resolve`, the same row. On the way down from the
+root, a cut all of whose glue is refused used to fail with "none of them has an address that can be
+asked"; the detail now adds how many addresses the policy refused, for which reasons, and names the
+switch.
+
+### 8.14 A question followed through CNAME links
+
+`Inspector::resolve(question)` asks a question at the authoritative servers of the zone its name
+belongs to and follows CNAME records, also into other zones, until a name answers the question
+itself. Asked for on 2026-12-06 by the same application: `observe` reports `Answer::Cname` and stops
+(section 8.9), which is right for a wait and not enough for a zone check that has to show the
+administrator where an answer came from.
+
+For each name, starting with the name of the question: `discover_zone_of` finds its zone and
+servers, `observe_at` asks every server the question at that name, and when the servers answer with
+a CNAME the walk goes on at the target. The result, a `Resolution`, holds one `ChainLink` per name
+asked (the name, the `Discovery` of its zone, the answer of every server in the order of the list,
+and the target followed) and a `ChainEnd`:
+
+| `ChainEnd`      | Meaning                                                                                   |
+| --------------- | ----------------------------------------------------------------------------------------- |
+| `Answered`      | no server of the last name answers a CNAME; its rows are the answers (`answers()`)        |
+| `Loop`          | a target is a name already asked                                                          |
+| `TooLong`       | more links than `max_cname_links`                                                         |
+| `Conflict`      | the servers of the last name answer with different CNAME targets                          |
+| `InvalidTarget` | a target cannot be an owner name                                                          |
+| `Failed`        | the zone or servers of a name were not found; holds the error of `discover_zone_of` there |
+
+One walker. The rules of the chain are those of `dns01::follow_cname`, which `resolve` runs with a
+private `CnameLookup` that does the asking and keeps the rows: a chain of exactly `max_cname_links`
+links is followed to its end, one more is `TooLong` after the name at the limit was asked and before
+the next would be, and a target equal to any name already asked, the first included, is `Loop`.
+There is no second implementation of the limit or of loop detection. The limit is
+`InspectorConfig::max_cname_links`, default 8 (`dns01::CNAME_CHAIN_MAX`), at most 16; it is a
+setting of the inspector rather than a parameter of the call so that the signature stays one
+argument, and because the limit bounds load on servers the application does not run.
+
+Servers that disagree. A CNAME is followed when at least one server of the zone answers it and no
+server names another target. A zone in which one server has the CNAME and another still has a record
+at the name, or does not answer, is therefore followed, and nothing is hidden: the link holds every
+server's row, and `ChainLink::servers_agree` is false when two servers said different things about
+the name (a CNAME against data or no data, different targets, different record sets; TTLs are not
+compared; a server that said nothing, by a timeout, a refusal or a failure, is not a disagreement
+and its row shows what happened). Two different targets end the walk with `Conflict`, because there
+is no rule by which to choose. Rejected: stopping at the first disagreement (during a change of a
+zone the application would see no answer at all where the administrator needs to see both); a quorum
+as in section 8.7 (that lookup decides where a secret-bearing record is published and fails closed;
+this one reports what the servers say).
+
+Errors. `Err` is `InvalidInput` only, for a type that cannot be asked, before anything is sent.
+Everything else is in the `Resolution`, because the links already asked are the result an
+administrator needs when the chain breaks at its third name.
+
+Cost and time. Each name costs one discovery (bounded by `discovery_timeout`; from the cache when
+the zone was seen) and one question per server of its zone; a name that is a CNAME costs one more
+question in the discovery, for the name above it (section 8.13). `Within::resolve` gives the whole
+walk one deadline: the discovery of every name and every question share it. A walk cut by the
+deadline ends where it is: `Answered` with `Timeout` rows when the question was out, or `Failed`
+with a discovery whose cause is `TimedOut` when the next zone was being looked for, and the links
+before it are kept.
+
+With a static stub every question of the walk goes to the stub: the zone of each name is asked of
+the static list (section 8.13) and so is the question.

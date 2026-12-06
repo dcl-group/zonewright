@@ -61,6 +61,16 @@ use crate::redact::Detail;
 /// Page size of every listing: the documented maximum of `per_page`.
 // Source: Domains and Domain Records, query parameter `per_page` (integer, 1 to 200, default
 // 20).
+// Observed against the live API of DigitalOcean on 2026-12-06 (a probe of plain requests in a
+// zone of 209 records, then `live_digitalocean_read_only`): `per_page=200&page=1` gave 200
+// records, `meta.total` 209 and the links `next` and `last`; page 2 gave 9 records, the same
+// `meta.total` and the links `first` and `prev`; the client's listing read the zone in two
+// requests.
+// Observed the same day (reads of one record, sixteen at a time, stopped at the first refusal):
+// 223 requests in seven seconds were answered 200 with `ratelimit-limit: 5000` and a falling
+// `ratelimit-remaining`; then 429 with `retry-after: 38`, `ratelimit-remaining: 0` and the body
+// `{"id": "Too Many Requests", "message": "Too many requests"}`, although thousands of the
+// hourly 5000 remained: a limit on the burst, which the headers do not state.
 const PAGE_SIZE: u32 = 200;
 
 /// The record type name as the API spells it.
@@ -79,8 +89,8 @@ pub(super) struct Record {
     /// The record type.
     #[serde(rename = "type")]
     pub(super) rtype: String,
-    /// The owner name as the API states it. Its form is not documented (see
-    /// [`normalize_name`]).
+    /// The owner name as the API states it: relative to the domain, `@` for the domain itself
+    /// (see [`normalize_name`]).
     #[serde(default)]
     pub(super) name: Option<String>,
     /// The value.
@@ -532,9 +542,11 @@ fn page_query(url: UrlBuilder, page: u32) -> UrlBuilder {
 // Source: the reference's answer examples state names relative to the domain, `@` for the apex
 // (OpenAPI `examples.yml`, `domain_records_all` and `domain_record_created`; the field
 // description is only "The host name, alias, or service being defined by the record").
-// Assumption (not documented): that an answer's name with a trailing dot is absolute, accepted in case
-// an answer ever states that form. A name read wrongly is never taken for ours, so a foreign
-// value cannot be removed by it.
+// Observed against the live API of DigitalOcean on 2026-12-06 (a probe of plain requests): the
+// answer to a create and the listing state the name relative to the domain (`t1.<label>` for a
+// record created at `t1.<label>.<zone>`), and the records of the domain itself with `"name":"@"`.
+// No answer stated a name with a trailing dot; that form is read as absolute in case one ever
+// does. A name read wrongly is never taken for ours, so a foreign value cannot be removed by it.
 pub(super) fn normalize_name(stated: &str, zone: &DomainName) -> Option<DomainName> {
     if stated == "@" {
         return Some(zone.clone());

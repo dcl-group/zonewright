@@ -155,6 +155,10 @@ pub enum Error {
     RateLimited {
         /// How long to wait, when the provider said.
         retry_after: Option<Duration>,
+        /// The provider's code for the refusal, when it gave one: what
+        /// [`Error::provider_code`] returns. Some providers have several limits and name the
+        /// one that was reached (reg.ru: by IP address or by account).
+        code: Option<ProviderCode>,
         /// Whether the call may have changed the provider's state: what
         /// [`Error::maybe_applied`] returns, which also states the rule.
         maybe_applied: bool,
@@ -309,7 +313,10 @@ impl Error {
     /// A refusal is recognized by the status of the answer (the 4xx class), or by the RCODE of
     /// a DNS update. Beget, reg.ru and nic.ru answer a refused write with status 200 and state
     /// the error in the body; a refusal of a write at these three therefore answers `true`,
-    /// unknown, like every other error their body states. An RFC 2136 update answered with the
+    /// unknown, like every other error their body states. One answer of nic.ru is an exception:
+    /// a commit refused for what was staged is answered with a 4xx status (observed on
+    /// 2026-12-06: `409`), and when the client then discarded its own staged changes, the
+    /// refusal answers `false`. An RFC 2136 update answered with the
     /// TSIG error BADKEY or BADSIG and an empty MAC answers `true` as well: RFC 8945 requires
     /// that answer to be unsigned, so nothing verifies that the server sent it, and an applied
     /// update can be made to look refused by whoever can write into the connection. A TSIG
@@ -318,6 +325,13 @@ impl Error {
     /// Whatever the answer, repeating the call is safe: it reads the state first and converges
     /// on the same result. The flag is for an application that has to know whether a failed
     /// call can have left something behind: a TXT value to remove, a change to look for.
+    ///
+    /// The flag is all the crate says about a write whose outcome is open. It does not say,
+    /// and nothing else in the crate says, whether such a write is still in flight at the
+    /// provider, or whether a call that was dropped is: the crate keeps no state of a call
+    /// after it ended, in this process or for another one. The application reads the rrset or
+    /// repeats the call to find out (see "Dropped calls and writes in flight" at
+    /// [`Provider`](crate::Provider)).
     ///
     /// [`Error::NotCompiled`] is returned when a client is built, never by a call, and answers
     /// `false`. So does every error of building a client or a [`Context`](crate::Context).
@@ -421,22 +435,68 @@ impl Error {
         self
     }
 
-    /// The provider's own code for the refusal, for `Rejected` and `InvalidInput` when the
-    /// provider gave one; `None` otherwise. See [`ProviderCode`].
+    /// The provider's own code for the refusal, for `Rejected`, `InvalidInput` and
+    /// `RateLimited` when the provider gave one; `None` otherwise. See [`ProviderCode`].
     #[must_use]
     pub fn provider_code(&self) -> Option<&ProviderCode> {
         match self {
-            Error::Rejected { code, .. } | Error::InvalidInput { code, .. } => code.as_ref(),
+            Error::Rejected { code, .. }
+            | Error::InvalidInput { code, .. }
+            | Error::RateLimited { code, .. } => code.as_ref(),
             _ => None,
         }
     }
 
-    /// This error with `code` as its provider code, for `Rejected` and `InvalidInput`; any
-    /// other error is returned unchanged.
+    /// The text this error carries besides its fixed wording: what is wrong, or the provider's
+    /// reason. `Some` for the kinds that have a `detail` field (`Config`, `InvalidInput`,
+    /// `Auth`, `Forbidden`, `PreconditionFailed`, `Conflict`, `Transient`, `Rejected` and
+    /// `Protocol`), `None` for the others, whose `Display` text is made of the error's other
+    /// fields alone.
+    ///
+    /// For an application that stores or shows the reason without the prefix `Display` puts in
+    /// front of it, and without matching every variant: a variant with a detail that a later
+    /// version adds is covered by this method.
+    ///
+    /// What the text is: a [`Detail`], at most 512 bytes without control characters. In an
+    /// error of a client of this crate it is a text fixed in the crate, or the provider's
+    /// answer after the client's scrubber removed every secret the client holds, in the
+    /// spellings the scrubber knows. What it is not: a stable identifier (the wording can
+    /// change with any version, and a provider's text is the provider's;
+    /// [`Error::kind`] and [`Error::provider_code`] are what an application switches on), a
+    /// text free of everything an application may consider private (it can name a zone, a
+    /// record or an account as the provider's message did), or a scrubbed text when the error
+    /// was built outside the crate, where the caller of the constructor answers for its
+    /// content.
+    #[must_use]
+    pub fn detail(&self) -> Option<&Detail> {
+        // No wildcard arm: a new variant does not compile until it is placed here.
+        match self {
+            Error::Config { detail, .. }
+            | Error::InvalidInput { detail, .. }
+            | Error::Auth { detail, .. }
+            | Error::Forbidden { detail, .. }
+            | Error::PreconditionFailed { detail, .. }
+            | Error::Conflict { detail, .. }
+            | Error::Transient { detail, .. }
+            | Error::Rejected { detail, .. }
+            | Error::Protocol { detail, .. } => Some(detail),
+            Error::NotCompiled { .. }
+            | Error::Unsupported { .. }
+            | Error::UnsupportedRecordType { .. }
+            | Error::NameOutsideZone { .. }
+            | Error::ZoneNotFound { .. }
+            | Error::ProxyAuth { .. }
+            | Error::RateLimited { .. } => None,
+        }
+    }
+
+    /// This error with `code` as its provider code, for `Rejected`, `InvalidInput` and
+    /// `RateLimited`; any other error is returned unchanged.
     #[cfg_attr(not(feature = "cloud_ru"), allow(dead_code))]
     pub(crate) fn with_code(mut self, code: Option<ProviderCode>) -> Error {
-        if let Error::Rejected { code: slot, .. } | Error::InvalidInput { code: slot, .. } =
-            &mut self
+        if let Error::Rejected { code: slot, .. }
+        | Error::InvalidInput { code: slot, .. }
+        | Error::RateLimited { code: slot, .. } = &mut self
         {
             *slot = code;
         }
@@ -548,6 +608,7 @@ impl Error {
     pub fn rate_limited(retry_after: Option<Duration>) -> Error {
         Error::RateLimited {
             retry_after,
+            code: None,
             maybe_applied: false,
         }
     }
@@ -881,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_code_only_for_rejected_and_invalid_input() {
+    fn provider_code_only_for_rejected_invalid_input_and_rate_limited() {
         let code = ProviderCode::new("E1");
         let rejected = Error::rejected(Some(400), "r").with_code(code.clone());
         assert_eq!(rejected.provider_code(), code.as_ref());
@@ -892,6 +953,10 @@ mod tests {
         assert_eq!(invalid.to_string(), "invalid request: i");
         assert_eq!(Error::rejected(None, "r").provider_code(), None);
         assert_eq!(Error::invalid_input("i").provider_code(), None);
+        let limited = Error::rate_limited(None).with_code(code.clone());
+        assert_eq!(limited.provider_code(), code.as_ref());
+        assert_eq!(limited.kind(), ErrorKind::RateLimited);
+        assert_eq!(limited.to_string(), "provider rate limit reached");
         let others = [
             Error::config("c"),
             Error::not_compiled(crate::ProviderId::Cloudflare),
@@ -899,7 +964,6 @@ mod tests {
             Error::proxy_auth(),
             Error::auth("a"),
             Error::forbidden("f"),
-            Error::rate_limited(None),
             Error::precondition_failed("p"),
             Error::conflict("c"),
             Error::transient("t"),
@@ -1002,6 +1066,130 @@ mod tests {
         let set = not_compiled.clone().with_maybe_applied(true);
         assert!(!set.maybe_applied());
         assert_eq!(format!("{set:?}"), format!("{not_compiled:?}"));
+    }
+
+    /// One error of every variant.
+    fn one_of_each() -> Vec<Error> {
+        let zone = crate::DomainName::parse("example.org").unwrap();
+        vec![
+            Error::config("config detail"),
+            Error::not_compiled(crate::ProviderId::Cloudflare),
+            Error::unsupported(crate::ProviderId::Cloudflare, super::Operation::Check),
+            Error::unsupported_record_type(crate::ProviderId::Cloudflare, crate::RecordType::TXT),
+            Error::invalid_input("invalid_input detail"),
+            Error::name_outside_zone(zone.clone(), zone.clone()),
+            Error::zone_not_found(zone),
+            Error::proxy_auth(),
+            Error::auth("auth detail"),
+            Error::forbidden("forbidden detail"),
+            Error::rate_limited(None),
+            Error::precondition_failed("precondition_failed detail"),
+            Error::conflict("conflict detail"),
+            Error::transient("transient detail"),
+            Error::rejected(Some(400), "rejected detail"),
+            Error::protocol("protocol detail"),
+        ]
+    }
+
+    #[test]
+    fn detail_covers_every_variant_that_carries_one() {
+        // The fields of every variant are written out, with no `..` and no wildcard arm: a new
+        // variant, and a field added to an existing one, do not compile here until someone has
+        // decided whether it is a detail, and then the assertions below hold `Error::detail`
+        // to that decision.
+        fn carried(error: &Error) -> Option<&Detail> {
+            match error {
+                Error::Config {
+                    detail,
+                    maybe_applied: _,
+                } => Some(detail),
+                Error::NotCompiled { provider: _ } => None,
+                Error::Unsupported {
+                    provider: _,
+                    operation: _,
+                    maybe_applied: _,
+                } => None,
+                Error::UnsupportedRecordType {
+                    provider: _,
+                    rtype: _,
+                    maybe_applied: _,
+                } => None,
+                Error::InvalidInput {
+                    detail,
+                    code: _,
+                    maybe_applied: _,
+                } => Some(detail),
+                Error::NameOutsideZone {
+                    name: _,
+                    zone: _,
+                    maybe_applied: _,
+                } => None,
+                Error::ZoneNotFound {
+                    zone: _,
+                    maybe_applied: _,
+                } => None,
+                Error::ProxyAuth { maybe_applied: _ } => None,
+                Error::Auth {
+                    detail,
+                    maybe_applied: _,
+                } => Some(detail),
+                Error::Forbidden {
+                    detail,
+                    maybe_applied: _,
+                } => Some(detail),
+                Error::RateLimited {
+                    retry_after: _,
+                    code: _,
+                    maybe_applied: _,
+                } => None,
+                Error::PreconditionFailed {
+                    detail,
+                    maybe_applied: _,
+                } => Some(detail),
+                Error::Conflict {
+                    detail,
+                    maybe_applied: _,
+                } => Some(detail),
+                Error::Transient {
+                    detail,
+                    maybe_applied: _,
+                } => Some(detail),
+                Error::Rejected {
+                    status: _,
+                    detail,
+                    code: _,
+                    maybe_applied: _,
+                } => Some(detail),
+                Error::Protocol {
+                    detail,
+                    maybe_applied: _,
+                } => Some(detail),
+            }
+        }
+        let errors = one_of_each();
+        // The list holds every kind once, so no variant escapes the comparison.
+        let kinds: Vec<ErrorKind> = errors.iter().map(Error::kind).collect();
+        assert_eq!(kinds, ErrorKind::ALL);
+        for error in &errors {
+            assert_eq!(error.detail(), carried(error), "{error:?}");
+            match error.detail() {
+                // The detail is the text the constructor was given, and `Display` ends with it.
+                Some(detail) => {
+                    assert_eq!(
+                        detail.as_str(),
+                        format!("{} detail", error.kind().as_str()),
+                        "{error:?}"
+                    );
+                    assert!(error.to_string().ends_with(detail.as_str()), "{error}");
+                }
+                None => assert!(!error.to_string().contains("detail"), "{error}"),
+            }
+        }
+        // The flag and the code are not part of it.
+        let error = Error::rejected(None, "r")
+            .with_maybe_applied(true)
+            .with_code(ProviderCode::new("E1"));
+        assert_eq!(error.detail().map(Detail::as_str), Some("r"));
     }
 
     #[test]

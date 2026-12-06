@@ -143,7 +143,43 @@ pub(crate) fn reply(rcode: u16, authoritative: bool, records: Vec<ReplyRecord>) 
         authoritative,
         records,
         referral: false,
+        delegation: Vec::new(),
+        glue: Vec::new(),
+        soa: Vec::new(),
     }
+}
+
+/// A negative answer with the SOA of `zone` in the authority section: NXDOMAIN, or NODATA
+/// when `exists`. With `authoritative`, as a server of the zone gives it; without, as a
+/// resolver does.
+pub(crate) fn negative(zone: &str, exists: bool, authoritative: bool) -> Result<Reply, Failure> {
+    let mut reply = reply(if exists { 0 } else { 3 }, authoritative, Vec::new());
+    reply.soa.push(wire(zone));
+    Ok(reply)
+}
+
+/// The SOA record of `zone`, as the answer to a question for it.
+pub(crate) fn soa(zone: &str) -> ReplyRecord {
+    rec(
+        zone,
+        RecordType::SOA,
+        3600,
+        "ns1.example.net. hostmaster.example.net. 1 7200 3600 1209600 300",
+    )
+}
+
+/// A referral to `cut`: no AA, no answer, the NS names in the authority section and the given
+/// addresses as glue in the additional section.
+pub(crate) fn referral_to(cut: &str, servers: &[(&str, &[&str])]) -> Result<Reply, Failure> {
+    let mut reply = reply(0, false, Vec::new());
+    reply.referral = true;
+    for (ns, addresses) in servers {
+        reply.delegation.push((wire(cut), wire(ns)));
+        for address in *addresses {
+            reply.glue.push((wire(ns), address.parse().unwrap()));
+        }
+    }
+    Ok(reply)
 }
 
 pub(crate) fn ok(records: Vec<ReplyRecord>) -> Result<Reply, Failure> {

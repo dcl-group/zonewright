@@ -8,7 +8,7 @@
 //! The value layer takes the per-name lock, reads, computes the new member list and calls
 //! [`WholeSet::write`] or [`WholeSet::delete`]; this file maps those onto the API:
 //!
-//! - read: `getRecordSet` with the name relative to the zone and type `TXT`, under the zone-ID
+//! - read: `getRecordSet` with the absolute name and type `TXT`, under the zone-ID
 //!   cache. A `404` with a freshly resolved zone ID is "no record set"; with a cached ID the zone
 //!   is first confirmed with `DnsZone.get`, since the same status answers a missing zone;
 //! - write without a prior set: `additions` only, with the configured or requested TTL;
@@ -17,18 +17,70 @@
 //! - delete: `deletions` only. A record set cannot hold no data (documented `data` range 1 to
 //!   100), so the last value is removed by deleting the set.
 //!
-//! Which status or operation error a failed condition produces is not documented; a refusal is
+//! A failed condition is refused with `400` and code 9 (observed, `rrset.rs`); a refusal is
 //! interpreted against a new read (`rrset.rs`), and a changed set is `Error::Conflict`, which the
 //! value layer answers by running the operation once more. A write sent once and answered with an
 //! unknown outcome (a 5xx, a timeout, an operation still running) is `Error::Transient`.
 //!
 //! TXT dialect (design sections 4.4 and 11.2): read by [`read_txt`], the one rule both levels
 //! read TXT data by, so that the record level and these operations agree on what a record
-//! holds. Plain values, the only ones the capabilities accept, are written unquoted, as the
-//! TXT-level version proven against the live API did and as lego does (`Data:
-//! []string{value}`, yandexcloud.go:224-238), except a value with `;`, `(` or `)`, which is
-//! written in double quotes ([`write_txt`]). Either form reads back as the same value at both
-//! levels.
+//! holds. A value is written by [`write_txt`]: a plain value unquoted, as the TXT-level version
+//! proven against the live API did and as lego does (`Data: []string{value}`,
+//! yandexcloud.go:224-238), except one with `;`, `(` or `)`; every other value as the canonical
+//! text, quoted 255-octet chunks with the escapes `\"`, `\\` and `\DDD`, which is also what the
+//! record level writes. Either form reads back as the same value at both levels.
+//!
+//! Observed against the live API of Yandex Cloud on 2026-12-06 (plain `updateRecordSets`
+//! requests, the listing, and the answers of the zone's two name servers to a TXT question for
+//! each name). The API stores and lists a `data` element exactly as sent, quoted or not, except
+//! that it splits text longer than 255 octets itself; the name servers serve the master-file
+//! reading of the element:
+//!
+//! | `data` sent                              | listed as                 | served as                                    |
+//! | ---------------------------------------- | ------------------------- | -------------------------------------------- |
+//! | `hello`                                  | as sent                   | `"hello"`                                    |
+//! | `two words`                              | as sent                   | `"two" "words"`                              |
+//! | `v=spf1 include:_spf.example.net ~all`  | as sent                   | `"v=spf1" "include:_spf.example.net" "~all"` |
+//! | `a;b`                                    | as sent                   | `"a"`                                        |
+//! | `v=DKIM1; k=rsa; p=abc`                  | as sent                   | `"v=DKIM1"`                                  |
+//! | `(paren)`                                | as sent                   | `"paren"`                                    |
+//! | `"two words"`                            | as sent                   | `"two words"`                                |
+//! | `"a;b"`                                  | as sent                   | `"a;b"`                                      |
+//! | `"a" "b"`                                | as sent                   | `"a" "b"`                                    |
+//! | `"in\"ner"`                              | as sent                   | `"in\"ner"`                                  |
+//! | `"back\\slash"`                          | as sent                   | `"back\\slash"`                              |
+//! | `"caf\195\169"`                          | as sent                   | `"caf\195\169"`                              |
+//! | `"` + 300 times `a` + `"`                | `"<255 a>" "<45 a>"`      | two strings, of 255 and 45 octets            |
+//! | 300 times `a`, unquoted                  | `<255 a> <45 a>`          | two strings, of 255 and 45 octets            |
+//! | `"<255 a>" "<45 a>"`                     | as sent                   | two strings, of 255 and 45 octets            |
+//!
+//! Text outside ASCII in `data` is refused, quoted or not: `400`, code 3, "Non-ascii characters
+//! in record data are not allowed"; the `\DDD` form of the same octets is accepted (the row
+//! above). Two equal elements in one `data` are refused: `400`, code 3, "Validation failed: ...
+//! additions[0].data: Elements must be unique". So the escapes of the canonical text are what
+//! the API takes, the value operations accept a value of any bytes
+//! (`Capabilities::txt_plain_only` is false), and a value the client wrote as one long quoted
+//! string or as 255-octet chunks reads back as the same value from the split form.
+//!
+//! A second probe of the same day (plain requests, the listing, the name servers) added the
+//! edges: `""` is accepted and served as one empty string; `"a""b"`, two quoted strings with
+//! nothing between them, is accepted, listed as sent and served as the two strings `"a" "b"`;
+//! unquoted `back\\slash` (an escaped backslash outside quotes) is accepted, listed as sent and
+//! served as `back\slash`, so an escape outside quotes is read as in a master file; one element
+//! of more than 1024 characters is refused (`400`, code 3, "Validation failed: ... Length must
+//! be in the range of 1 to 1024"), which is the client's own bound ([`MAX_ELEMENT`]); and two
+//! elements that spell the same value differently (`same` and `"same"`) are refused (`400`,
+//! code 3, "RecordSet.data cannot have duplicates"), so the API compares the values, not the
+//! texts. The value layer never adds a value the set already holds in any spelling, so the
+//! client sends no such pair.
+//!
+//! The client's own writes were then run against the live API (`live_yandex_cloud_assumptions`,
+//! 2026-12-06): values with a quote, a backslash, text outside ASCII and a semicolon, written
+//! by `set_rrset` and by the value operations, were read back as written and served by both
+//! name servers as the same values.
+//!
+//! Not observed: a quoted string directly followed or preceded by an unquoted one (`"a"b`,
+//! `a"b"`), and an unterminated quote; such data stay non-canonical.
 
 use serde_json::{Map, Value};
 
@@ -42,14 +94,16 @@ use crate::redact::Detail;
 use crate::values::{Member, SetRead, SetState, TxtBase, TxtRecord, TxtSet, WholeSet, WriteTtl};
 
 use super::client::YandexCloud;
-use super::rrset::{RecordSet, data_of, relative, ttl_of};
+use super::records::MAX_ELEMENT;
+use super::rrset::{RecordSet, absolute, data_of, ttl_of};
 
 /// Characters the master file format gives a meaning outside double quotes, other than
 /// whitespace, `"` and `\`: `;` starts a comment, `(` and `)` group lines.
 // Source: https://yandex.cloud/en/docs/dns/concepts/resource-record, TXT ("The service uses
 // MASTER FILES format.", linked to RFC 1035 section 5; "According to the format specification,
 // `;` outside double quotes marks the beginning of a comment"), read 2026-11-15; RFC 1035
-// section 5.1 (`(` and `)`).
+// section 5.1 (`(` and `)`). Observed on 2026-12-06 (module documentation): unquoted `a;b` is
+// served as `"a"` and unquoted `(paren)` as `"paren"`.
 const SPECIAL: [char; 3] = [';', '(', ')'];
 
 /// The value of TXT data, the one rule both levels read TXT by: the record level
@@ -60,20 +114,38 @@ const SPECIAL: [char; 3] = [';', '(', ')'];
 /// be perceived as multiple strings." So the data are read as master-file character-strings
 /// separated by whitespace, each quoted (with the escapes of RFC 1035 section 5.1) or unquoted,
 /// and the value is their concatenation (design section 4.4): `"ab" "c"`, `ab c`, `"ab" c` and
-/// `abc` all hold `abc`. What the format leaves the API to decide is `None`, read as
-/// non-canonical data by the record level and never taken for a value of ours here (an add puts
-/// the value next to it, a remove answers `NotPresent`):
+/// `abc` all hold `abc`.
 ///
-/// - an unquoted string with `;`, `(` or `)`: a comment or a group in the format, so the value
-///   the API returns them in is not the record's value (the page: to use `;`, "enclose the
-///   string containing it in double quotes");
-/// - strings not separated by whitespace (`"a""b"`, `a"b"`), an unterminated quote, data that
-///   hold no string, and data with a character outside ASCII (the page: "Resource records only
-///   support ASCII characters").
+/// Observed against the live API of Yandex Cloud on 2026-12-06 (the table of the module
+/// documentation): this is what the zone's name servers serve. Unquoted `two words` is served
+/// as the two strings `"two"` and `"words"`, and is read here as those two strings, the value
+/// `twowords`, which is also what the inspector reads from the servers' answer (a TXT value is
+/// the concatenation of its strings, design section 4.4); it is not read as `two words`. The
+/// forms the API stores a long value in, `"<255>" "<45>"` and unquoted `<255> <45>`, read as the
+/// one value of 300 octets that was written.
+///
+/// What a reader gets as a canonical value must be what DNS serves, so everything this rule
+/// does not decide with the servers' answers behind it is `None`, read as non-canonical data by
+/// the record level and never taken for a value of ours here (an add puts the value next to it,
+/// a remove answers `NotPresent`):
+///
+/// - an unquoted string with `;`, `(` or `)`. The servers were seen to serve `a;b` as `"a"`,
+///   `v=DKIM1; k=rsa; p=abc` as `"v=DKIM1"` and `(paren)` as `"paren"`: the text after `;` is a
+///   comment and the parentheses are grouping, as in a master file. The client does not rebuild
+///   that reading from three samples (a comment that swallows a later quoted string, nested or
+///   unbalanced parentheses and a `;` inside them were not asked), and data in which most of
+///   what was typed is not served are more useful to a caller shown as they are than as the
+///   canonical value of the fragment that survived (the page: to use `;`, "enclose the string
+///   containing it in double quotes");
+/// - a quoted string and an unquoted one with nothing between them (`"a"b`, `a"b"`; two quoted
+///   strings with nothing between them, `"a""b"`, are the two strings, as observed), an
+///   unterminated quote, data that hold no string, and data with a character outside ASCII (the page: "Resource records only
+///   support ASCII characters"; observed: the API refuses such data, so it lists none).
 // Source: https://yandex.cloud/en/docs/dns/concepts/resource-record, TXT, read 2026-11-15. The
 // page's ANAME section shows unquoted TXT examples with spaces and `;` (`v=spf1
 // redirect=_spf.example.com`, `v=DKIM1; k=rsa; t=s; p=`) that the TXT section's rule reads as
-// several strings and as a comment; the rule of the TXT section is followed.
+// several strings and as a comment; the rule of the TXT section is followed, and the
+// observation of 2026-12-06 confirms it.
 pub(super) fn read_txt(data: &str) -> Option<Txt> {
     let blank = |c: char| c.is_ascii_whitespace();
     if !data.is_ascii() {
@@ -95,7 +167,10 @@ pub(super) fn read_txt(data: &str) -> Option<Txt> {
         if !token.starts_with('"') && token.contains(SPECIAL) {
             return None;
         }
-        if tail.chars().next().is_some_and(|c| !blank(c)) {
+        // Whitespace separates strings; a quoted string may also be followed at once by
+        // another quoted one (observed: `"a""b"` is served as `"a" "b"`).
+        let glued_quotes = token.starts_with('"') && tail.starts_with('"');
+        if tail.chars().next().is_some_and(|c| !blank(c)) && !glued_quotes {
             return None;
         }
         let string = TxtDialect::Presentation.read(token)?;
@@ -120,20 +195,26 @@ fn closing_quote(text: &str) -> Option<usize> {
     None
 }
 
-/// The data element for a plain value being added: the value itself, unquoted, or in double
-/// quotes when it holds a character of [`SPECIAL`], which unquoted would be a comment or a group
-/// ([`read_txt`]). A plain value holds no `"`, `\` or whitespace, so the quoted form needs no
-/// escape. `None` for a value that is not valid UTF-8.
+/// The data element for a value being added, or `None` when it does not fit one element.
+///
+/// A plain value (design section 4.4: 1 to 255 printable ASCII octets without space, `"` and
+/// `\`) without a character of [`SPECIAL`] is written as it is, unquoted. Every other value is
+/// written as its canonical text: double-quoted strings of at most 255 octets separated by one
+/// space, `"` as `\"`, `\` as `\\` and every octet outside printable ASCII as `\DDD`. That
+/// covers a value with `;`, `(` or `)`, which unquoted would be a comment or a group
+/// ([`read_txt`]), a value with a space, which unquoted would be several strings, and a value
+/// with bytes outside ASCII, which the API refuses as they are and takes in the `\DDD` form
+/// (observed on 2026-12-06, module documentation). The element is at most [`MAX_ELEMENT`]
+/// characters, counted on the text sent.
 // Source: https://yandex.cloud/en/docs/dns/concepts/resource-record, TXT ("If you want to use
 // the `;` character in a TXT record, enclose the string containing it in double quotes"), read
 // 2026-11-15.
 pub(super) fn write_txt(value: &Txt) -> Option<String> {
-    let text = TxtDialect::Raw.write(value)?;
-    if text.contains(SPECIAL) {
-        TxtDialect::Presentation.write(value)
-    } else {
-        Some(text)
-    }
+    let text = match TxtDialect::Raw.write(value) {
+        Some(text) if value.is_plain() && !text.contains(SPECIAL) => text,
+        _ => TxtDialect::Presentation.write(value)?,
+    };
+    (text.chars().count() <= MAX_ELEMENT).then_some(text)
 }
 
 /// The record type as the API spells it.
@@ -216,7 +297,7 @@ impl WholeSet for YandexCloud {
 }
 
 impl YandexCloud {
-    /// A new record set: the name relative to the zone, the caller's or the configured TTL.
+    /// A new record set: the absolute name, the caller's or the configured TTL.
     /// The API carries the TTL as a string (an int64 in proto3 JSON).
     fn new_set(
         &self,
@@ -234,7 +315,7 @@ impl YandexCloud {
         let mut set = Map::new();
         set.insert(
             "name".into(),
-            Value::String(relative(zone, name)?.to_owned()),
+            Value::String(absolute(zone, name)?.to_owned()),
         );
         set.insert("type".into(), Value::String(TXT.to_owned()));
         set.insert("ttl".into(), Value::String(ttl.to_string()));
@@ -269,7 +350,9 @@ fn data(members: &[Member<'_, String>]) -> Result<Vec<Value>, Error> {
         let text = match member {
             Member::Kept(record) => record.handle.clone(),
             Member::Added(value) => write_txt(value).ok_or(Error::InvalidInput {
-                detail: Detail::constant("the TXT value cannot be written in this dialect"),
+                detail: Detail::constant(
+                    "the TXT value does not fit one data element of 1024 characters",
+                ),
                 code: None,
                 maybe_applied: false,
             })?,

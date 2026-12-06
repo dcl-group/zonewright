@@ -32,28 +32,87 @@
 //! Every one of these is the type's presentation format (RFC 1035 section 5) with absolute names,
 //! which is what the canonical text of design section 4.3 is. So a value is written as its
 //! canonical text and read with `RecordData::from_provider`, held to the stated format: names
-//! "with a dot at the end" and TXT "wrapped in `\"`". No source says what a name without the
-//! trailing dot inside a value, or unquoted TXT text, means (relative to the zone or absolute;
-//! one string or several), so such a value is kept as non-canonical data (design section 4.9):
-//! it never compares equal to an absolute name or to a quoted value, and a `set_rrset` that asks
-//! for one replaces it rather than answering `Unchanged`. Two limits keep the client within what
-//! the sources establish:
+//! "with a dot at the end" and TXT "wrapped in `\"`".
 //!
-//! - Escapes. No source says how the API treats a backslash escape (`\"`, `\\`, `\DDD`) in
-//!   content. Canonical text needs one for a TXT or CAA value with `"`, `\` or a byte outside
-//!   printable ASCII, and for a name with such a label. Such a value is not sent
-//!   ([`RrsetBase::can_send`] is false, `Error::InvalidInput`) unless the rrset already holds a
-//!   record with that value, which is then written back exactly as the API returned it (design
-//!   section 11.2). Printable ASCII without `"` and `\`, spaces included and of any length in
-//!   quoted 255-octet chunks, is sent.
-//! - Types. DNAME, HTTPS and SVCB are in the API's `AllowedRecordTypes` and in the control
-//!   panel's list, but no source gives their content form, so they are not in `record_types`:
-//!   they appear in a listing (canonical where their text parses, non-canonical otherwise) and
-//!   cannot be read alone or written. SOA is read-only: "created automatically ... cannot be
-//!   edited or deleted" (<https://docs.selectel.ru/en/networks-services/dns/records/add-record/>);
-//!   its content form is not documented either, which is harmless for a type that is only read:
-//!   text the parser refuses is carried as non-canonical data. TLSA is not accepted by the API
-//!   (not in `AllowedRecordTypes`).
+//! # What the live API does with content
+//!
+//! Observed against the live API of Selectel on 2026-12-06 (creates and updates of rrsets under
+//! a label of the test's own, each answer kept; then the listing of the zone; then questions to
+//! the zone's four authoritative name servers):
+//!
+//! - TXT content must be quoted. `hello`, `two words` and unquoted UTF-8 text are refused with
+//!   `422` (`Not in expected format (parsed as '"hello"')`; `Data field in DNS should start with
+//!   quote (") at position 0 of 'two words'`). Accepted, listed back byte for byte and served as
+//!   the octets the text denotes: `"hello"`; `"a" "b"` (served as two strings); `"in\"ner"`;
+//!   `"back\\slash"`; `"caf\195\169"` (served as the two octets); `"v=DKIM1; k=rsa; p=abc"`;
+//!   and raw UTF-8 inside quotes, which the listing returns as raw UTF-8 and the name servers
+//!   serve as its UTF-8 octets.
+//! - One quoted string of 300 octets is accepted by a create and by an update, listed back as
+//!   one string and served as two strings of 255 and 45 octets. The split form `"<255>" "<45>"`
+//!   is accepted, listed as written and served the same.
+//! - Two records with equal content in one `records` list are refused with `422` (`Duplicate
+//!   record in RRset <name> IN TXT with content ...`), by a create and by an update; nothing is
+//!   written. The same holds for two equal A records.
+//! - A name without the trailing dot inside a value is refused with `422`: CNAME
+//!   `target.example.net` and `www` (`Not in expected format (parsed as 'www.')`), MX
+//!   `10 mx.example.net`, and NS, SRV and DNAME values alike. With the dot the value is
+//!   accepted, listed as written and served absolute (CNAME, MX, SRV, DNAME, SVCB and HTTPS
+//!   targets).
+//! - DNAME `target.example.net.` is accepted, listed and served, and so are ALIAS and SSHFP
+//!   values in their canonical text. HTTPS and SVCB content is taken only in the API's own
+//!   spelling, which a refusal states (`Not in expected format (parsed as '1 . alpn=h2')` for
+//!   `1 . alpn="h2"`); [`svcb_content`] has every value sent and its answer.
+//! - CAA `0 issue "letsencrypt.org"`, `0 issue "ca.example.net; policy=ev"`,
+//!   `128 issuewild ";"` and `0 issue "ca.example.net; account=\"x\""` are accepted, listed as
+//!   written and served.
+//! - TXT `""` is accepted and served as one empty string. `"a""b"` is refused with `422`
+//!   (`parsed as '"a" "b"'`). An rrset of the two records `"ab"` and `"a" "b"` is accepted and
+//!   both are served: the API compares the text of contents, not their value, so one rrset can
+//!   hold one value twice.
+//! - TLSA is refused with `400`; the message lists the accepted types: A, AAAA, ALIAS, CAA,
+//!   CNAME, DNAME, HTTPS, MX, NS, SOA, SRV, SVCB, SSHFP, TXT.
+//!
+//! What the client does with that:
+//!
+//! - TXT. Canonical TXT text is quoted 255-octet chunks with `\"`, `\\` and `\DDD` escapes
+//!   (design section 4.4), each of which the API was observed to accept and to serve as the
+//!   octets it denotes, so every TXT value is written as its canonical text, at record level and
+//!   by the TXT value operations (`txt.rs`). Reading goes by [`read_txt`]: content of quoted
+//!   strings is decoded, several strings joined, so another writer's single string longer than
+//!   255 octets and raw UTF-8 inside quotes compare equal to the value the client would write
+//!   split and with `\DDD` escapes.
+//! - Names. A value with a name is written with the trailing dot, the only form the API takes.
+//!   A name without the dot in a listing was not observed (the API refuses to store one); should
+//!   another interface of the provider produce one, it is kept as non-canonical data (design
+//!   section 4.9), as is unquoted TXT text: it never compares equal to an absolute name or to a
+//!   quoted value, and a `set_rrset` that asks for one replaces it rather than answering
+//!   `Unchanged`.
+//! - HTTPS and SVCB ([`svcb_content`]). The API takes these two types only in its own spelling:
+//!   parameters in key order, the `alpn` value unquoted (canonical text quotes it), the `ech`
+//!   and `keyNNNNN` values quoted. The client writes that spelling, and only for values whose
+//!   spelling the API was observed to accept or stated itself in a refusal; [`svcb_content`]
+//!   lists the forms and says which of them rest on a statement of the API alone
+//!   (`no-default-alpn`, `ech`, `keyNNNNN`). Every other value is not sent
+//!   ([`RrsetBase::can_send`] is false, `Error::InvalidInput`): an `alpn` identifier with a
+//!   character other than a letter, a digit, `/` and `.`, a `keyNNNNN` value of anything but
+//!   letters and digits, and parameters in alias mode. An rrset that already holds such a
+//!   record keeps it, written back exactly as the API returned it (design section 11.2).
+//! - CAA. Canonical CAA text has the value quoted, with the escapes of TXT content; the API
+//!   accepted and served a value with `\"` inside, so every CAA value is written as its
+//!   canonical text.
+//! - Escapes in names. A name with a label that needs an escape was not part of any
+//!   observation: a value with one is not sent unless the rrset already holds a record with
+//!   it, as above.
+//! - Types. SOA is read-only: "created automatically ... cannot be edited or deleted"
+//!   (<https://docs.selectel.ru/en/networks-services/dns/records/add-record/>); its content form
+//!   is not documented, which is harmless for a type that is only read: text the parser refuses
+//!   is carried as non-canonical data. TLSA is not accepted by the API.
+//! - Equal contents. The record layer never asks for one value twice and keeps a record it does
+//!   not replace exactly as read, so the client does not send two equal contents. An rrset in
+//!   which another writer stored one value in two spellings reads as that value once
+//!   (`RrSet` holds a value once); a write that keeps the value writes both records back as
+//!   read, and one that drops it drops both, as does the removal of the value by the TXT value
+//!   operations.
 //!
 //! The NS rrset at the apex is created with the zone and "cannot be edited or deleted" (same
 //! page; the Terraform docs say NS records can be managed "only for a subdomain"); the record
@@ -75,7 +134,7 @@ use crate::locks::NameLocks;
 use crate::meta::Capabilities;
 use crate::name::DomainName;
 use crate::provider::ZoneListing;
-use crate::record::{RecordData, RecordType, RrsetTtl, Txt, TxtDialect};
+use crate::record::{RecordData, RecordType, RrsetTtl, SvcParam, Svcb, Txt, TxtDialect};
 use crate::redact::Detail;
 use crate::rrsets::{self, Current, Found, Listing, Member, RrsetBase, SetTtl, Stored, WholeSet};
 
@@ -88,15 +147,19 @@ pub(super) const MAX_RECORDS: usize = 100;
 
 /// The value of TXT content, the one rule both levels read TXT by: the record level here
 /// ([`read_content`]) and the TXT value operations (`txt.rs`). Content "wrapped in `\"`", one
-/// quoted string or several separated by whitespace, is read by the strict presentation parser
-/// (design section 4.4), several strings joined. Anything else is `None`: unquoted text, text
-/// mixing quoted and unquoted parts, an unterminated quote. No source says what such content
-/// means (one string or several; joined how), so the record level reports it as non-canonical
-/// data and the TXT value operations never take it for a value of theirs: an add puts the value
-/// next to it, a remove answers `NotPresent`.
-// Source: Terraform docs (module documentation): TXT "Any text wrapped in `\"`"; the OpenAPI
-// describes `content` only as "the content of the DNS record". Several quoted strings are what
-// the record level writes for a value longer than 255 octets (design section 11.2).
+/// quoted string or several separated by whitespace, is read by the presentation parser in the
+/// provider reading (design section 4.4): escapes resolved, raw UTF-8 taken as its octets,
+/// several strings joined, a string longer than 255 octets taken whole. Anything else is `None`:
+/// unquoted text, text mixing quoted and unquoted parts, an unterminated quote. The API refuses
+/// to store such content, so what it would mean in a listing is not known; the record level
+/// reports it as non-canonical data and the TXT value operations never take it for a value of
+/// theirs: an add puts the value next to it, a remove answers `NotPresent`.
+// Source: Terraform docs (module documentation): TXT "Any text wrapped in `\"`".
+// Observed against the live API of Selectel on 2026-12-06 (creates of TXT rrsets, the listing,
+// and the answers of the zone's name servers): unquoted content is refused with 422; the
+// listing returns quoted content byte for byte as written, including `\"`, `\\`, `\DDD`, raw
+// UTF-8, several strings and one string of 300 octets, and the name servers serve the octets
+// this function reads from it (the 300-octet string as strings of 255 and 45 octets).
 pub(super) fn read_txt(content: &str) -> Option<Txt> {
     if !content.trim_start().starts_with('"') {
         return None;
@@ -104,13 +167,17 @@ pub(super) fn read_txt(content: &str) -> Option<Txt> {
     TxtDialect::Presentation.read(content)
 }
 
-/// A value as the API returned it, held to the documented form (see the module documentation):
-/// TXT content by [`read_txt`], and a value with a name that lacks the trailing dot (one that
-/// reads differently relative to `zone` than absolute) is non-canonical data.
+/// A value as the API returned it, held to the form the API accepts (see the module
+/// documentation): TXT content by [`read_txt`], and a value with a name that lacks the trailing
+/// dot (one that reads differently relative to `zone` than absolute) is non-canonical data.
 // Source: Terraform docs (module documentation): CNAME, ALIAS and SRV targets and MX hosts
-// "with a dot at the end"; TXT "Any text wrapped in `\"`". Neither the Terraform docs nor
-// https://docs.selectel.ru/en/networks-services/dns/records/add-record/ (read 2026-11-14) say
-// what a name without the dot or unquoted text means.
+// "with a dot at the end"; TXT "Any text wrapped in `\"`".
+// Observed against the live API of Selectel on 2026-12-06 (creates of CNAME and MX rrsets): a
+// name without the trailing dot is refused with 422, "Not in expected format (parsed as
+// '<the same with a dot>')", for `target.example.net`, `www` and `10 mx.example.net`; with the
+// dot the value is listed as written. A name without the dot was therefore not seen in a
+// listing, and whether another interface of the provider can store one is not known: one found
+// is not given a meaning here.
 pub(super) fn read_content(zone: &DomainName, rtype: RecordType, content: &str) -> RecordData {
     if rtype == RecordType::TXT {
         return read_txt(content)
@@ -130,10 +197,155 @@ pub(super) fn read_content(zone: &DomainName, rtype: RecordType, content: &str) 
     absolute
 }
 
-/// The API's text for a value, or `None` when the client cannot send it: non-canonical data,
-/// and canonical text with a backslash escape (see the module documentation).
-pub(super) fn write_content(data: &RecordData) -> Option<String> {
-    (data.is_canonical() && !data.as_str().contains('\\')).then(|| data.as_str().to_owned())
+/// The API's text for a value of type `rtype`, or `None` when the client cannot send it (see
+/// the module documentation): non-canonical data; an HTTPS or SVCB value outside the forms of
+/// [`svcb_content`]; and, for every type but TXT and CAA, canonical text with a backslash
+/// escape, which only a name with an unusual label has.
+// Observed against the live API of Selectel on 2026-12-06 (creates of TXT and CAA rrsets, then
+// the listing and the name servers): canonical TXT text with `\"`, `\\` and `\DDD` is accepted,
+// listed back unchanged and served as the octets it denotes, and so is the CAA value
+// `0 issue "ca.example.net; account=\"x\""`. `\\` and `\DDD` inside a CAA value were not sent;
+// they are written as in TXT content, the same quoted string. No name with an escape was sent.
+pub(super) fn write_content(rtype: RecordType, data: &RecordData) -> Option<String> {
+    if !data.is_canonical() {
+        return None;
+    }
+    if rtype == RecordType::TXT || rtype == RecordType::CAA {
+        return Some(data.as_str().to_owned());
+    }
+    if rtype == RecordType::HTTPS || rtype == RecordType::SVCB {
+        return svcb_content(data);
+    }
+    (!data.as_str().contains('\\')).then(|| data.as_str().to_owned())
+}
+
+/// HTTPS or SVCB data in the API's spelling, or `None` for a value whose spelling at the API
+/// is not known. The spelling is `<priority> <target>` and, in service mode, the parameters in
+/// ascending key order, as canonical data has them:
+///
+/// | Parameter         | Written as                                              |
+/// | ----------------- | ------------------------------------------------------- |
+/// | `mandatory`       | `mandatory=<key>,<key>`, keys by name                   |
+/// | `alpn`            | `alpn=<id>,<id>`, unquoted                              |
+/// | `no-default-alpn` | `no-default-alpn`                                       |
+/// | `port`            | `port=<number>`                                         |
+/// | `ipv4hint`        | `ipv4hint=<address>,<address>`                          |
+/// | `ech`             | `ech="<base64>"`, quoted                                |
+/// | `ipv6hint`        | `ipv6hint=<address>,<address>`                          |
+/// | `keyNNNNN`        | `keyNNNNN="<value>"`, quoted                            |
+///
+/// An `alpn` identifier is written when it is made of ASCII letters, digits, `/` and `.`, and a
+/// `keyNNNNN` value when it is made of ASCII letters and digits.
+///
+/// Not written: an `alpn` identifier or a `keyNNNNN` value with any other octet, a `mandatory`
+/// list that names a `keyNNNNN`, a name with an escaped label, and parameters in alias mode.
+// Observed against the live API of Selectel on 2026-12-06 (creates of HTTPS and SVCB rrsets in
+// two probes and one run of the live tests, the listing, and the zone's name servers). Accepted
+// and listed as sent: `1 svc.example.net. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1`,
+// `1 svc.example.net. port=443`, `1 svc.example.net.`, `2 svc.example.net.`,
+// `0 alias.example.net.` (both types), `1 . alpn=h2`, `1 . ipv6hint=2001:db8::1`,
+// `1 . ipv4hint=192.0.2.1,192.0.2.2`, `1 . mandatory=alpn alpn=h2`, `1 . alpn=http/1.1,h2`.
+// Refused with 422, "Not in expected format (parsed as '<the API's spelling>')":
+// `1 . alpn="h2"` (parsed as `1 . alpn=h2`), `1 . port=443 alpn=h2` (`1 . alpn=h2 port=443`),
+// `1 . no-default-alpn alpn=h2` (`1 . alpn=h2 no-default-alpn`), `1 . ech=<base64>`
+// (`1 . ech="<base64>"`) and `1 . key65000=abc` (`1 . key65000="abc"`). So the API takes
+// exactly its own spelling: parameters in key order, `ech` and `keyNNNNN` values quoted, the
+// others not.
+//
+// Three forms are written on the strength of the spelling the API stated in such a refusal,
+// without having been accepted in a request: `no-default-alpn` after `alpn`, the quoted `ech`
+// value and the quoted `keyNNNNN` value. The spellings the API stated for `"hello"`, for names
+// with the trailing dot and for `1 . alpn=h2` were each accepted when sent. Also not sent
+// themselves: several keys in `mandatory`, several `ipv6hint` addresses (lists of `alpn`
+// identifiers and of `ipv4hint` addresses were), and a `keyNNNNN` value other than `abc`, which
+// is why only letters and digits are written there. Parameters in alias mode were not sent.
+fn svcb_content(data: &RecordData) -> Option<String> {
+    let svcb = Svcb::from_data(data).ok()?;
+    let target = svcb.target.to_string();
+    if target.contains('\\') || (svcb.priority == 0 && !svcb.params.is_empty()) {
+        return None;
+    }
+    let mut out = format!("{} {target}", svcb.priority);
+    for param in &svcb.params {
+        out.push(' ');
+        match param {
+            SvcParam::Mandatory(keys) => {
+                let names = keys
+                    .iter()
+                    .map(|&key| svc_key_name(key))
+                    .collect::<Option<Vec<&str>>>()?;
+                out.push_str("mandatory=");
+                out.push_str(&names.join(","));
+            }
+            SvcParam::Alpn(ids) => {
+                let plain = |b: &u8| b.is_ascii_alphanumeric() || *b == b'/' || *b == b'.';
+                let ids = ids
+                    .iter()
+                    .map(|id| {
+                        (!id.is_empty() && id.iter().all(plain))
+                            .then(|| std::str::from_utf8(id).ok())
+                            .flatten()
+                    })
+                    .collect::<Option<Vec<&str>>>()?;
+                out.push_str("alpn=");
+                out.push_str(&ids.join(","));
+            }
+            SvcParam::NoDefaultAlpn => out.push_str("no-default-alpn"),
+            SvcParam::Port(port) => out.push_str(&format!("port={port}")),
+            SvcParam::Ipv4Hint(addresses) => {
+                let list: Vec<String> = addresses.iter().map(ToString::to_string).collect();
+                out.push_str("ipv4hint=");
+                out.push_str(&list.join(","));
+            }
+            SvcParam::Ech(_) => {
+                // Canonical text has the base64 value unquoted, without characters that would
+                // need an escape.
+                let value = canonical_param(data, "ech=")?;
+                out.push_str(&format!("ech=\"{value}\""));
+            }
+            SvcParam::Ipv6Hint(addresses) => {
+                let list: Vec<String> = addresses.iter().map(ToString::to_string).collect();
+                out.push_str("ipv6hint=");
+                out.push_str(&list.join(","));
+            }
+            SvcParam::Other { key, value } => {
+                if value.is_empty() || !value.iter().all(u8::is_ascii_alphanumeric) {
+                    return None;
+                }
+                let value = std::str::from_utf8(value).ok()?;
+                out.push_str(&format!("key{key}=\"{value}\""));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The name of a key of RFC 9460 as `mandatory` lists it, or `None` for a key without a name.
+// Source: RFC 9460 section 14.3.2 (the initial contents of the SvcParamKeys registry).
+fn svc_key_name(key: u16) -> Option<&'static str> {
+    Some(match key {
+        1 => "alpn",
+        2 => "no-default-alpn",
+        3 => "port",
+        4 => "ipv4hint",
+        5 => "ech",
+        6 => "ipv6hint",
+        _ => return None,
+    })
+}
+
+/// The value of the parameter that canonical `data` writes as `<prefix><value>`, when it is
+/// unquoted base64 text.
+fn canonical_param<'a>(data: &'a RecordData, prefix: &str) -> Option<&'a str> {
+    data.as_str()
+        .split(' ')
+        .find_map(|field| field.strip_prefix(prefix))
+        .filter(|value| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        })
 }
 
 impl RrsetBase for SelectelV2 {
@@ -153,8 +365,8 @@ impl RrsetBase for SelectelV2 {
         Some(MAX_RECORDS)
     }
 
-    fn can_send(&self, _rtype: RecordType, data: &RecordData) -> bool {
-        write_content(data).is_some()
+    fn can_send(&self, rtype: RecordType, data: &RecordData) -> bool {
+        write_content(rtype, data).is_some()
     }
 }
 
@@ -230,7 +442,7 @@ impl WholeSet for SelectelV2 {
                     ..record.handle.clone()
                 }),
                 Member::Added(data) => Ok(Record {
-                    content: write_content(data).ok_or(Error::InvalidInput {
+                    content: write_content(rtype, data).ok_or(Error::InvalidInput {
                         detail: Detail::constant(
                             "the provider's encoding of this record data is not established",
                         ),

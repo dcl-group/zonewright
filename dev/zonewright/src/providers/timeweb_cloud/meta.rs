@@ -6,7 +6,10 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! TXT value operations and the record-level operations for the types whose write fields and
-//! listing fields the API description establishes (see `records.rs`).
+//! listing fields the API description or an observed answer of the live API establishes (see
+//! `records.rs`).
+
+use std::time::Duration;
 
 use crate::id::ProviderId;
 use crate::meta::{
@@ -19,9 +22,22 @@ use crate::record::RecordType;
 pub(crate) static META: ProviderMeta = ProviderMeta {
     id: ProviderId::TimewebCloud,
     name: "Timeweb Cloud",
-    verified: false,
-    default_propagation_timeout: None,
+    verified: true,
+    // Observed against the live API of Timeweb Cloud on 2026-12-06
+    // (`live_timeweb_cloud_add_and_remove`, `live_timeweb_cloud_record_round_trip`, four waits
+    // at the zone's four name servers): a change was served by `ns4.timeweb.org` after 81 to
+    // 250 s, by `ns1.timeweb.ru` and `ns2.timeweb.ru` after 255 to 305 s and by
+    // `ns3.timeweb.org` after 354 to 583 s. The general default of 300 s was too short in every
+    // wait.
+    // In a probe of the same day the name servers were asked 6, 11 and 16 minutes after the
+    // last write: `ns1.timeweb.ru`, `ns2.timeweb.ru` and `ns4.timeweb.org` served everything at
+    // the first look, `ns3.timeweb.org` (still at the old SOA serial at 6 minutes) at the second.
+    // The later runs of `live_timeweb_cloud_assumptions` that day waited for every name server
+    // eight times: 286 to 585 s in five of them, and 757, 760 and 869 s in the other three. A wait
+    // of 869 s is too close to 900 s to keep that default, hence 1200 s.
+    default_propagation_timeout: Some(Duration::from_secs(1200)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -44,11 +60,11 @@ const FIELDS: &[ConfigField] = &[
         kind: FieldKind::Ttl {
             min: 60,
             max: 86400,
-            provider_default: true,
+            provider_default: false,
         },
-        default: Some("provider_default"),
+        default: Some("600"),
         label: "Record TTL, s",
-        help: "TTL of new records, in seconds, or provider_default (also null) to leave the choice to the provider.",
+        help: "TTL of new records, in seconds; 600 is what the provider gives a record written without one.",
         advanced: true,
     },
     ConfigField {
@@ -72,20 +88,31 @@ const CAPABILITIES: Capabilities = Capabilities {
     delete_rrset: true,
     add_txt_value: true,
     remove_txt_value: true,
-    // The types whose create object (`create-dns-v2`) and listing fields (`dns-record`) the API
-    // description gives. SRV is left out: the listing documents no fields for its priority,
-    // weight, port and target, and the create has no weight. The API documents no other type.
+    // The types whose create object (`create-dns-v2`) and listing fields the API description or
+    // an observed answer gives. The description's listing schema (`dns-record`) has no fields
+    // for the port and the target of an SRV record.
+    // Observed against the live API of Timeweb Cloud on 2026-12-06 (a plain `POST` of an SRV
+    // record, `GET`s of two listings and queries of the zone's name servers; `records.rs`,
+    // "SRV"): the listing states `data.host`, `data.port`, `data.priority`, `data.service` and
+    // `data.protocol`; the create has no weight and the record is served with the weight 0. So
+    // SRV is a record-level type, written with the weight 0 only. The API documents no other
+    // type.
     record_types: TypeSet::Listed(&[
         RecordType::A,
         RecordType::AAAA,
         RecordType::CNAME,
         RecordType::MX,
+        RecordType::SRV,
         RecordType::TXT,
     ]),
     read_only_types: &[],
-    // The encoding of values with spaces, quotes, backslashes or non-ASCII bytes is not
-    // established for this API (design section 4.4).
-    txt_plain_only: true,
+    // Observed against the live API of Timeweb Cloud on 2026-12-06 (plain `POST`s of TXT
+    // records and queries of the name servers; `txt.rs`): a value with a space inside and one
+    // of 300 characters were accepted, listed and served as sent (the long one as two strings);
+    // a value with `"`, with `\` or outside ASCII is refused, and spaces at the ends are
+    // trimmed. So the value operations take more than plain values; the client's own check
+    // (`TxtBase::check_value`) refuses, before any request, what the API refuses or changes.
+    txt_plain_only: false,
     // Every value is a record of its own, created and deleted by identifier (design section
     // 3.5).
     txt_values: ValueGuarantee::PerValue,
@@ -95,14 +122,25 @@ const CAPABILITIES: Capabilities = Capabilities {
     atomic_rrset_write: false,
     // Every record has its own `ttl` (a number of seconds); no range is documented, so the
     // range is the settings form's (an assumption, see the client).
+    // Observed against the live API of Timeweb Cloud on 2026-12-06 (`live_timeweb_cloud_probes`):
+    // an A record was created with TTL 60 and with TTL 86400, and each read back with that TTL.
+    // Values outside the range were not tried.
     ttl: TtlSupport::PerRecord {
         min: 60,
         max: 86_400,
     },
-    // A record created without `ttl` (optional in the create schema) has the provider's choice
-    // and lists without one: it reads as the provider's default. Whether a `PATCH` without
-    // `ttl` turns an explicit TTL into that choice is not documented, so the default can be
-    // requested only for new records.
-    provider_default_ttl: ProviderDefaultTtl::ForNewRecords,
+    // Observed against the live API of Timeweb Cloud on 2026-12-06 (`live_timeweb_cloud_probes`,
+    // `live_timeweb_cloud_add_and_remove`, and plain requests of a probe): an AAAA, a TXT and
+    // an A record created without `ttl` were answered, listed and served with TTL 600; a
+    // `PATCH` without `ttl` set the TTL of a record to 600, from 3600 and again from 120. So
+    // what the provider does for a write without a TTL is fill in the number 600, and no
+    // listing states a record without a TTL: every record has an explicit TTL and no read
+    // reports "the provider's default". That is `Absent` (decided by the maintainer on
+    // 2026-12-06; design section 13.4, item 25): a request for the provider's default is
+    // refused before any request, the `ttl` setting is a number (default 600), and every
+    // create and update states its TTL.
+    provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: false,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

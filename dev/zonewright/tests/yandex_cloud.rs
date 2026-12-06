@@ -35,6 +35,7 @@ use zonewright_mock::yandex_cloud::{
 };
 
 use common::echo::{CANARY_KEY, CANARY_USER, LogCapture, REDACTED, assert_clean, dialects};
+use common::live::Dns;
 use common::{context, dn};
 
 // ---- Fixtures ----------------------------------------------------------------------------------
@@ -134,6 +135,26 @@ fn last_update(mock: &YandexCloudMock) -> Value {
 
 fn data(mock: &YandexCloudMock) -> Vec<String> {
     mock.control().txt(ZONE, NAME)
+}
+
+/// [`data`] under a name that a local `data` does not shadow.
+fn data_of(mock: &YandexCloudMock) -> Vec<String> {
+    data(mock)
+}
+
+/// A foreign writer creates the TXT set at [`NAME`] with the one data element `element`,
+/// through the mock's `updateRecordSets` and not through the client under test: the plain
+/// request the probe of 2026-12-06 sent. Returns the data as the mock stored them.
+async fn foreign_txt(mock: &YandexCloudMock, element: &str) -> Vec<String> {
+    let body = json!({"additions": [{
+        "name": "_acme-challenge.example.org.",
+        "type": "TXT",
+        "ttl": "60",
+        "data": [element],
+    }]});
+    let (status, answer) = mock.control().update_record_sets(ZONE, &body).await;
+    assert_eq!(status, 200, "{element}: {answer}");
+    data(mock)
 }
 
 /// The owner name of most record-level tests.
@@ -855,9 +876,9 @@ async fn yandex_cloud_stale_zone_id() {
     assert_eq!(data(&mock), ["v2", "v3"]);
 }
 
-/// Every operation is offered; a record type outside the record-level list (TLSA, which the
-/// API does not accept, and types the record types page does not describe) is
-/// `UnsupportedRecordType` for get, set and delete, before any request.
+/// Every operation is offered; a record type outside the record-level list (the types the
+/// record types page does not describe, other than TLSA, which the live API was observed to
+/// accept on 2026-12-06) is `UnsupportedRecordType` for get, set and delete, before any request.
 #[tokio::test]
 async fn yandex_cloud_unsupported_operations_send_nothing() {
     let (mock, client) = setup().await;
@@ -875,7 +896,6 @@ async fn yandex_cloud_unsupported_operations_send_nothing() {
     }
     let unknown = RecordData::parse(RecordType::from_code(65_280), "\\# 1 00").unwrap();
     for (rtype, data) in [
-        (RecordType::TLSA, rd(RecordType::TLSA, "3 1 1 0a1b")),
         (
             RecordType::DNAME,
             rd(RecordType::DNAME, "target.example.net."),
@@ -958,8 +978,10 @@ async fn yandex_cloud_writes_are_sent_once() {
 
 // ---- Record sets and operations ----------------------------------------------------------------
 
-/// The first value creates the set: the name relative to the zone, the configured TTL as a
-/// string, the value unquoted; no deletion.
+/// The first value creates the set: the name absolute, lowercase, with the trailing dot (the
+/// form the live API was observed to store as sent on 2026-12-06; a name without the dot is
+/// taken as relative to the zone), the configured TTL as a string, the value unquoted; no
+/// deletion.
 #[tokio::test]
 async fn yandex_cloud_add_creates_rrset() {
     let (mock, client) = setup().await;
@@ -968,10 +990,18 @@ async fn yandex_cloud_add_creates_rrset() {
     assert_eq!(body["deletions"], json!([]));
     assert_eq!(
         body["additions"],
-        json!([{"name": "_acme-challenge", "type": "TXT", "ttl": "60", "data": ["AAA"]}])
+        json!([{
+            "name": "_acme-challenge.example.org.",
+            "type": "TXT",
+            "ttl": "60",
+            "data": ["AAA"],
+        }])
     );
     let read = mock.log().matching(Some("GET"), GET_SET).pop().unwrap();
-    assert_eq!(read.query.as_deref(), Some("name=_acme-challenge&type=TXT"));
+    assert_eq!(
+        read.query.as_deref(),
+        Some("name=_acme-challenge.example.org.&type=TXT")
+    );
     let set = mock.control().rrset(ZONE, NAME, "TXT").unwrap();
     assert_eq!(set.ttl, "60");
 
@@ -997,19 +1027,35 @@ async fn yandex_cloud_add_creates_rrset() {
         .unwrap();
     assert_eq!(set.ttl, "300");
 
-    // A value that is not plain is refused before any request.
-    let requests = mock.log().len();
-    let e = add(&client, "two words").await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
-    assert_eq!(mock.log().len(), requests);
+    // A name given with uppercase letters is sent lowercase: the API refuses an uppercase one.
+    client
+        .add_txt_value(
+            &zone(),
+            &DomainName::parse("_ACME-Challenge.Upper.Example.ORG").unwrap(),
+            &txt("DDD"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        last_update(&mock)["additions"][0]["name"],
+        "_acme-challenge.upper.example.org."
+    );
 
-    // The zone apex is addressed as `@`.
+    // The zone apex is addressed by the zone's own name, never as `@`.
     client
         .add_txt_value(&zone(), &zone(), &txt("apex"), None)
         .await
         .unwrap();
-    assert_eq!(last_update(&mock)["additions"][0]["name"], "@");
+    assert_eq!(last_update(&mock)["additions"][0]["name"], "example.org.");
     assert_eq!(mock.control().txt(ZONE, ZONE), ["apex"]);
+    let read = mock.log().matching(Some("GET"), GET_SET).pop().unwrap();
+    assert_eq!(read.query.as_deref(), Some("name=example.org.&type=TXT"));
+    // No request names a record set in another form.
+    for entry in mock.log().matching(Some("GET"), GET_SET) {
+        let query = entry.query.unwrap_or_default();
+        assert!(query.contains(".example.org.&") || query.starts_with("name=example.org.&"));
+    }
 }
 
 /// A refusal carries the gRPC `code` of the error body, in decimal, and a failed operation the
@@ -2040,13 +2086,20 @@ fn api_text(text: &str) -> String {
 
 /// Every writable type in the record-level list goes through set, get and list with canonical
 /// equality (an internationalized name, a wildcard, the apex, a long TXT value and multi-value
-/// sets among them), is written in the form of the record types page with the name relative to
-/// the zone, is `Unchanged` on a repeat without a write, and is deleted under an exact
-/// expectation.
+/// sets, TLSA, and a TXT value with a quote, a backslash, a semicolon and bytes outside ASCII
+/// among them), is written in the form of the record types page with the absolute name, is
+/// `Unchanged` on a repeat without a write, and is deleted under an exact expectation. The mock
+/// refuses text outside ASCII and stores what it is sent, as the live API was observed to on
+/// 2026-12-06, so the stored text shows the `\DDD` form of those bytes.
 #[tokio::test]
 async fn yandex_cloud_record_round_trips() {
     let (mock, client) = setup().await;
     let long = Txt::new("k".repeat(300)).unwrap().to_data().unwrap();
+    let escaped = Txt::new("say \"hi\"; back\\slash caf\u{e9}".as_bytes())
+        .unwrap()
+        .to_data()
+        .unwrap();
+    assert_eq!(escaped.as_str(), r#""say \"hi\"; back\\slash caf\195\169""#);
     let idn = DomainName::parse("пример.example.org").unwrap().to_string();
     let cases: Vec<(String, RecordType, Vec<String>)> = vec![
         (
@@ -2077,6 +2130,8 @@ async fn yandex_cloud_record_round_trips() {
                 "0 issue \"ca.example.net\"".into(),
                 "128 iodef \"mailto:ops@example.org\"".into(),
                 "0 issue \";\"".into(),
+                // An escaped quote: accepted and served as written by the live API.
+                "0 issue \"ca.example.net; account=\\\"x\\\"\"".into(),
             ],
         ),
         (
@@ -2124,6 +2179,15 @@ async fn yandex_cloud_record_round_trips() {
                 "\"v=spf1 mx -all\"".into(),
                 long.as_str().to_owned(),
                 "\"plain\"".into(),
+                escaped.as_str().to_owned(),
+            ],
+        ),
+        (
+            "_25._tcp.example.org".into(),
+            RecordType::TLSA,
+            vec![
+                "3 1 1 0000000000000000000000000000000000000000000000000000000000000000".into(),
+                "2 0 1 a1b2c3d4".into(),
             ],
         ),
     ];
@@ -2140,13 +2204,11 @@ async fn yandex_cloud_record_round_trips() {
         );
         let body = last_update(&mock);
         assert_eq!(body["deletions"], json!([]), "{rtype}");
-        let relative = dn(name).relative_to(&zone()).unwrap().to_owned();
-        let relative = if relative.is_empty() {
-            "@".to_owned()
-        } else {
-            relative
-        };
-        assert_eq!(body["additions"][0]["name"], json!(relative), "{rtype}");
+        assert_eq!(
+            body["additions"][0]["name"],
+            json!(dn(name).as_str()),
+            "{rtype}"
+        );
         let set = mock
             .control()
             .rrset(ZONE, name, &rtype.to_string())
@@ -2200,8 +2262,8 @@ async fn yandex_cloud_record_round_trips() {
 
 /// Values the API returns in another valid spelling read as canonical data and compare equal
 /// to the canonical form; writing the same set back is `Unchanged` and leaves the provider's
-/// text alone. (A name without the trailing dot, or `@`, inside a value is not another spelling:
-/// `yandex_cloud_dotless_names_inside_values_are_non_canonical`.)
+/// text alone. (For a name without the trailing dot, or `@`, inside a value see
+/// `yandex_cloud_dotless_names_inside_values`.)
 #[tokio::test]
 async fn yandex_cloud_reads_provider_spellings() {
     let (mock, client) = setup().await;
@@ -2223,6 +2285,19 @@ async fn yandex_cloud_reads_provider_spellings() {
             "HTTPS",
             "1 . alpn=h2 port=8443",
             "1 . alpn=\"h2\" port=8443",
+        ),
+        // The API stores `alpn` in the spelling it was given (observed on 2026-12-06: both
+        // listed as sent, both served as `alpn="h2"`): either reads as the one value, and
+        // writing that value is `Unchanged` whichever is stored.
+        (
+            "HTTPS",
+            "1 . alpn=\"h2,h3\" port=8443",
+            "1 . alpn=\"h2,h3\" port=8443",
+        ),
+        (
+            "CAA",
+            "0 issue \"ca.example.net; account=\\\"x\\\"\"",
+            "0 issue \"ca.example.net; account=\\\"x\\\"\"",
         ),
         // A closing quote that runs into the next parameter: two parameters in a provider's
         // answer, as up to 0.2.3 (`RecordData::parse` refuses such text from an application).
@@ -2271,16 +2346,25 @@ async fn yandex_cloud_reads_provider_spellings() {
     assert_eq!(read.records(), [txt("plain-value").to_data().unwrap()]);
 }
 
-/// Names inside values: the record types page spells them absolute with the trailing dot and
-/// never says what a name without it, or `@`, inside a value means (its ANAME section shows
-/// dotless names that are absolute; its master-file sentence is in the TXT section). Such a
-/// value is non-canonical data, whether it looks relative or absolute: it equals neither the
-/// absolute nor the relative reading, so `Expect::Matches` with either reading fails and writes
-/// nothing, `Expect::Matches` with the value as read succeeds, a `set_rrset` of either reading
-/// replaces it (one write), and get and list report the provider's text. A name with the dot
-/// is canonical and compares equal.
+/// Names inside values. Observed against the live API on 2026-12-06: a CNAME target, an MX
+/// exchange, an SRV target and an HTTPS target without the trailing dot are listed as sent and
+/// served by the name servers as absolute names (SVCB, which shares the form of HTTPS, is read
+/// the same way). Such a value therefore reads as the canonical absolute name, the value the
+/// mock publishes and the inspector sees: `Expect::Matches` with the absolute reading holds, a
+/// `set_rrset` of it is `Unchanged` and leaves the provider's text alone, the relative reading
+/// fails the expectation, and a write that adds another value sends the provider's text back
+/// verbatim.
+///
+/// For the other types (NS, whose served form was not seen, and ANAME here) the dotless form
+/// was not observed, and `@` for none (as a CNAME value the API refuses it): the record types page never says what they mean (its ANAME section shows dotless names
+/// that are absolute; its master-file sentence is in the TXT section). Such a value is
+/// non-canonical data, whether it looks relative or absolute: it equals neither the absolute
+/// nor the relative reading, so `Expect::Matches` with either reading fails and writes nothing,
+/// `Expect::Matches` with the value as read succeeds, a `set_rrset` of either reading replaces
+/// it (one write), and get and list report the provider's text. A name with the dot is
+/// canonical and compares equal.
 #[tokio::test]
-async fn yandex_cloud_dotless_names_inside_values_are_non_canonical() {
+async fn yandex_cloud_dotless_names_inside_values() {
     // Type, the provider's text, the absolute reading (none for `@`), the relative reading.
     let cases: &[(&str, &str, Option<&str>, &str)] = &[
         (
@@ -2289,13 +2373,19 @@ async fn yandex_cloud_dotless_names_inside_values_are_non_canonical() {
             Some("mail.example.org."),
             "mail.example.org.example.org.",
         ),
+        (
+            "CNAME",
+            "target.example.net",
+            Some("target.example.net."),
+            "target.example.net.example.org.",
+        ),
         ("CNAME", "www", Some("www."), "www.example.org."),
         ("CNAME", "@", None, "example.org."),
         (
             "MX",
-            "10 mx.example.org",
-            Some("10 mx.example.org."),
-            "10 mx.example.org.example.org.",
+            "10 mx.example.net",
+            Some("10 mx.example.net."),
+            "10 mx.example.net.example.org.",
         ),
         ("MX", "10 mail", Some("10 mail."), "10 mail.example.org."),
         ("MX", "10 @", None, "10 example.org."),
@@ -2328,9 +2418,100 @@ async fn yandex_cloud_dotless_names_inside_values_are_non_canonical() {
         ),
         ("ANAME", "www", Some("www."), "www.example.org."),
         ("ANAME", "@", None, "example.org."),
+        (
+            "HTTPS",
+            "1 svc.example.net alpn=h2",
+            Some("1 svc.example.net. alpn=h2"),
+            "1 svc.example.net.example.org. alpn=h2",
+        ),
+        (
+            "SVCB",
+            "1 svc port=8443",
+            Some("1 svc. port=8443"),
+            "1 svc.example.org. port=8443",
+        ),
     ];
+    let observed = |rtype: &str| matches!(rtype, "CNAME" | "MX" | "SRV" | "HTTPS" | "SVCB");
     let name = "m.sub.example.org";
+    // The observed forms: canonical, absolute.
+    for &(rtype_name, provider, absolute, relative) in cases {
+        let (Some(absolute), true) = (absolute, observed(rtype_name)) else {
+            continue;
+        };
+        let rtype: RecordType = rtype_name.parse().unwrap();
+        let (mock, client) = setup().await;
+        mock.control()
+            .insert_rrset(ZONE, name, rtype_name, "600", &[provider]);
+        let expected = rrset(name, rtype, Some(600), &[absolute]);
+        let read = client
+            .get_rrset(&zone(), &dn(name), rtype)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read, expected, "{rtype} {provider}");
+        assert!(read.records()[0].is_canonical(), "{rtype} {provider}");
+        let listing = client.list_rrsets(&zone()).await.unwrap();
+        assert!(listing.rrsets.contains(&expected), "{rtype} {provider}");
+        // What the reader gets is what DNS serves: the mock publishes the same value.
+        let published = zonewright_mock::changes::ChangeSource::published(&mock);
+        // (The mock publishes `alpn` in the spelling stored, so the text of an HTTPS value is
+        // not compared here.)
+        assert!(
+            rtype == RecordType::HTTPS || format!("{published:?}").contains(absolute),
+            "{rtype} {provider}: {published:?}"
+        );
+        // The relative reading is not the value.
+        let wanted = rrset(name, rtype, None, &[absolute]);
+        let e = client
+            .set_rrset(
+                &zone(),
+                &wanted,
+                Expect::Matches(&rrset(name, rtype, Some(600), &[relative])),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.kind(),
+            ErrorKind::PreconditionFailed,
+            "{rtype} {provider}"
+        );
+        // Asking for the value held changes nothing, the provider's spelling included.
+        assert_eq!(
+            client
+                .set_rrset(&zone(), &wanted, Expect::Matches(&expected))
+                .await
+                .unwrap(),
+            SetOutcome::Unchanged,
+            "{rtype} {provider}"
+        );
+        assert_eq!(writes(&mock), 0, "{rtype} {provider}");
+        assert_eq!(stored(&mock, name, rtype_name), [provider]);
+        let second = match rtype {
+            RecordType::MX => Some("20 second.example.net."),
+            RecordType::SRV => Some("1 1 443 second.example.net."),
+            RecordType::HTTPS | RecordType::SVCB => Some("2 second.example.net."),
+            _ => None,
+        };
+        if let Some(second) = second {
+            // A write that adds a value sends the one held back as it was read.
+            let both = rrset(name, rtype, None, &[absolute, second]);
+            assert_eq!(
+                client
+                    .set_rrset(&zone(), &both, Expect::Matches(&expected))
+                    .await
+                    .unwrap(),
+                SetOutcome::Replaced,
+                "{provider}"
+            );
+            let body = last_update(&mock);
+            assert_eq!(body["deletions"][0]["data"], json!([provider]));
+            assert_eq!(body["additions"][0]["data"], json!([provider, second]));
+        }
+    }
     for &(rtype, provider, absolute, relative) in cases {
+        if absolute.is_some() && observed(rtype) {
+            continue;
+        }
         let rtype_name = rtype;
         let rtype: RecordType = rtype.parse().unwrap();
         for reading in absolute.into_iter().chain([relative]) {
@@ -2452,11 +2633,16 @@ async fn yandex_cloud_txt_levels_agree() {
         (r#""a\"b""#, Some(r#""a\"b""#), "ab"),
         // Empty.
         (r#""""#, Some(r#""""#), "x"),
-        // Undecided: a comment or a group outside quotes, strings not separated by
-        // whitespace, an unterminated quote.
+        // Two quoted strings with nothing between them: two strings (observed on 2026-12-06:
+        // served as `"a" "b"`).
+        (r#""a""b""#, Some(r#""ab""#), "ab"),
+        // An escaped backslash outside quotes (observed: served as `back\slash`).
+        (r"back\\slash", Some(r#""back\\slash""#), "x"),
+        // Undecided: a comment or a group outside quotes, a quoted string and an unquoted one
+        // with nothing between them, an unterminated quote.
         ("a;b", None, "a;b"),
         ("a(b)", None, "a(b)"),
-        (r#""a""b""#, None, "ab"),
+        (r#""a"b"#, None, "ab"),
         (r#"a"b""#, None, "ab"),
         (r#""a" b ""#, None, "ab"),
     ];
@@ -2570,6 +2756,271 @@ async fn yandex_cloud_txt_round_trips_through_both_levels() {
         );
         assert!(data(&mock).is_empty(), "{probe}");
     }
+}
+
+/// A TXT value of any bytes goes through both levels (the application finding "OPER-1"): a
+/// quote, a backslash, a semicolon with a space, text outside ASCII, bytes that are not text,
+/// and more than 255 octets. It is written as quoted strings with the escapes `\"`, `\\` and
+/// `\DDD`, never as bytes outside ASCII, which the API refuses (observed on 2026-12-06, as the
+/// mock does); it reads back as the same value at both levels, and each level finds and removes
+/// what the other wrote.
+#[tokio::test]
+async fn yandex_cloud_txt_values_of_any_bytes() {
+    let long = "z".repeat(300);
+    let cases: Vec<(Vec<u8>, String)> = vec![
+        (b"say \"hi\"".to_vec(), r#""say \"hi\"""#.into()),
+        (br"back\slash".to_vec(), r#""back\\slash""#.into()),
+        ("caf\u{e9}".as_bytes().to_vec(), r#""caf\195\169""#.into()),
+        (
+            "\u{44e}\u{43d}\u{438}".as_bytes().to_vec(),
+            r#""\209\142\208\189\208\184""#.into(),
+        ),
+        (
+            b"v=DKIM1; k=rsa; p=abc".to_vec(),
+            r#""v=DKIM1; k=rsa; p=abc""#.into(),
+        ),
+        (b"two words".to_vec(), r#""two words""#.into()),
+        (vec![0xff, 0x00, b'"'], r#""\255\000\"""#.into()),
+        (
+            long.clone().into_bytes(),
+            format!("\"{}\" \"{}\"", "z".repeat(255), "z".repeat(45)),
+        ),
+    ];
+    assert!(!ProviderId::YandexCloud.meta().capabilities.txt_plain_only);
+    for (bytes, expected) in &cases {
+        let value = Txt::new(bytes.clone()).unwrap();
+        let data = value.to_data().unwrap();
+        let set = RrSet::new(name(), RecordType::TXT, None, [data.clone()]).unwrap();
+
+        // The value operations, then the record level.
+        let (mock, client) = setup().await;
+        assert_eq!(
+            client
+                .add_txt_value(&zone(), &name(), &value, None)
+                .await
+                .unwrap(),
+            AddOutcome::Created,
+            "{expected}"
+        );
+        assert_eq!(data_of(&mock), [expected.as_str()]);
+        assert!(expected.is_ascii());
+        let read = client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.records(), std::slice::from_ref(&data), "{expected}");
+        assert_eq!(
+            client
+                .add_txt_value(&zone(), &name(), &value, None)
+                .await
+                .unwrap(),
+            AddOutcome::AlreadyPresent,
+            "{expected}"
+        );
+        assert_eq!(
+            client.set_rrset(&zone(), &set, Expect::Any).await.unwrap(),
+            SetOutcome::Unchanged,
+            "{expected}"
+        );
+        assert_eq!(writes(&mock), 1, "{expected}");
+        // A second value joins it; the first is sent back as read, and removed alone.
+        assert_eq!(add(&client, "plain").await.unwrap(), AddOutcome::Appended);
+        assert_eq!(data_of(&mock), [expected.as_str(), "plain"]);
+        assert_eq!(
+            client
+                .remove_txt_value(&zone(), &name(), &value)
+                .await
+                .unwrap(),
+            RemoveOutcome::Removed,
+            "{expected}"
+        );
+        assert_eq!(data_of(&mock), ["plain"]);
+
+        // The record level, then the value operations.
+        let (mock, client) = setup().await;
+        assert_eq!(
+            client
+                .set_rrset(&zone(), &set, Expect::Absent)
+                .await
+                .unwrap(),
+            SetOutcome::Created,
+            "{expected}"
+        );
+        assert_eq!(data_of(&mock), [expected.as_str()]);
+        assert_eq!(
+            client
+                .get_rrset(&zone(), &name(), RecordType::TXT)
+                .await
+                .unwrap()
+                .unwrap()
+                .records(),
+            std::slice::from_ref(&data),
+            "{expected}"
+        );
+        assert_eq!(
+            client
+                .remove_txt_value(&zone(), &name(), &value)
+                .await
+                .unwrap(),
+            RemoveOutcome::RrsetDeleted,
+            "{expected}"
+        );
+        assert!(data_of(&mock).is_empty(), "{expected}");
+    }
+
+    // A value too long for one data element of 1024 characters is refused before any request,
+    // at both levels: 255 octets outside ASCII are 1020 characters in the `\DDD` form, 257 are
+    // more than 1024.
+    let (mock, client) = setup().await;
+    let fits = Txt::new(vec![0xe9; 255]).unwrap();
+    assert_eq!(
+        client
+            .add_txt_value(&zone(), &name(), &fits, None)
+            .await
+            .unwrap(),
+        AddOutcome::Created
+    );
+    let requests = mock.log().len();
+    let too_long = Txt::new(vec![0xe9; 257]).unwrap();
+    let e = client
+        .add_txt_value(&zone(), &name(), &too_long, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(writes(&mock), 1);
+    assert!(mock.log().len() > requests, "the read is made first");
+}
+
+/// The forms the live API was observed to store a long value in on 2026-12-06, a quoted string
+/// of 300 octets as `"<255>" "<45>"` and an unquoted word of 300 octets as `<255> <45>`, read as
+/// the one value that was written, at both levels. The mock splits a long string it is sent the
+/// same way.
+#[tokio::test]
+async fn yandex_cloud_reads_the_split_form_of_a_long_value() {
+    let value = "q".repeat(300);
+    let (head, tail) = value.split_at(255);
+    for (sent, listed) in [
+        (format!("\"{value}\""), format!("\"{head}\" \"{tail}\"")),
+        (value.clone(), format!("{head} {tail}")),
+    ] {
+        let (mock, client) = setup().await;
+        // A foreign writer sends one long string through the API; the API splits it.
+        let foreign = foreign_txt(&mock, &sent).await;
+        assert_eq!(foreign, [listed.as_str()], "stored split");
+        let read = client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.records(), [txt(&value).to_data().unwrap()]);
+        assert_eq!(
+            add(&client, &value).await.unwrap(),
+            AddOutcome::AlreadyPresent
+        );
+        // The strict deletion carries the split form as read, so the removal is accepted.
+        assert_eq!(
+            remove(&client, &value).await.unwrap(),
+            RemoveOutcome::RrsetDeleted
+        );
+        assert!(data_of(&mock).is_empty());
+    }
+}
+
+/// The answers the live API was observed to give on 2026-12-06, in the mock's shapes, and what
+/// the client makes of each.
+#[tokio::test]
+async fn yandex_cloud_observed_refusals_are_classified() {
+    // A folder that does not exist: `400`, code 9, with the provider's message.
+    let (mock, _) = setup().await;
+    let mut config = settings(&mock);
+    config.folder_id = Some("b1gnosuchfolder00001".into());
+    let client =
+        YandexCloud::new(config, credentials(&test_key().private_pem), &context()).unwrap();
+    let e = client.check([&zone()]).await.unwrap_err();
+    match &e {
+        Error::Rejected {
+            status,
+            detail,
+            code,
+            ..
+        } => {
+            assert_eq!(*status, Some(400));
+            assert_eq!(
+                detail.as_str(),
+                "Folder with id b1gnosuchfolder00001 not found"
+            );
+            assert_eq!(code.as_ref().map(|c| c.as_str()), Some("9"));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // "Some of added RecordSets already exist": a set created by another writer between the
+    // read and the write. `Expect::Absent` ends in `PreconditionFailed`, an add keeps both.
+    let (mock, client) = setup().await;
+    let hook = mock.control().clone();
+    mock.faults().push(Fault::on("POST", UPDATE).run(move || {
+        hook.insert_rrset(ZONE, REC, "A", "300", &["192.0.2.9"]);
+    }));
+    let e = client
+        .set_rrset(
+            &zone(),
+            &rrset(REC, RecordType::A, None, &["192.0.2.1"]),
+            Expect::Absent,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PreconditionFailed, "{e:?}");
+    assert_eq!(writes(&mock), 1);
+    assert_eq!(stored(&mock, REC, "A"), ["192.0.2.9"]);
+    let hook = mock.control().clone();
+    mock.faults().push(Fault::on("POST", UPDATE).run(move || {
+        hook.append_txt(ZONE, NAME, "foreign");
+    }));
+    assert_eq!(add(&client, "ours").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(data_of(&mock), ["foreign", "ours"]);
+
+    // "Some of deleted RecordSets have been changed": a foreign value joined the set. The
+    // repeat keeps it.
+    let hook = mock.control().clone();
+    mock.faults().push(Fault::on("POST", UPDATE).run(move || {
+        hook.append_txt(ZONE, NAME, "foreign2");
+    }));
+    assert_eq!(
+        remove(&client, "ours").await.unwrap(),
+        RemoveOutcome::Removed
+    );
+    assert_eq!(data_of(&mock), ["foreign", "foreign2"]);
+
+    // "Some of deleted RecordSets not found": the set was deleted by another writer. A removal
+    // has nothing left to do; a replacement runs again from the new state and creates the set.
+    let hook = mock.control().clone();
+    mock.faults().push(Fault::on("POST", UPDATE).run(move || {
+        hook.delete_rrset(ZONE, NAME, "TXT");
+    }));
+    let outcome = remove(&client, "foreign").await.unwrap();
+    assert!(
+        matches!(outcome, RemoveOutcome::Removed | RemoveOutcome::NotPresent),
+        "{outcome:?}"
+    );
+    assert!(data_of(&mock).is_empty());
+    mock.control()
+        .insert_rrset(ZONE, NAME, "TXT", "60", &["old"]);
+    let hook = mock.control().clone();
+    mock.faults().push(Fault::on("POST", UPDATE).run(move || {
+        hook.delete_rrset(ZONE, NAME, "TXT");
+    }));
+    assert_eq!(add(&client, "new").await.unwrap(), AddOutcome::Created);
+    assert_eq!(data_of(&mock), ["new"]);
+
+    // An operation is done when the write is answered: the Operation API is not asked.
+    assert_eq!(mock.log().count(Some("GET"), OPERATIONS), 0);
+
+    // A token the API no longer accepts: `401` with code 16; the client renews it once.
+    mock.control().revoke_tokens();
+    let issued = mock.control().tokens_issued();
+    assert_eq!(add(&client, "after").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(mock.control().tokens_issued(), issued + 1);
 }
 
 /// The answer to `getRecordSet` must be the record set asked for: another name or type is
@@ -2745,7 +3196,12 @@ async fn yandex_cloud_set_replaces_and_keeps_the_description() {
         last_update(&mock),
         json!({
             "deletions": [],
-            "additions": [{"name": "fresh", "type": "A", "ttl": "60", "data": ["192.0.2.1"]}]
+            "additions": [{
+                "name": "fresh.example.org.",
+                "type": "A",
+                "ttl": "60",
+                "data": ["192.0.2.1"],
+            }]
         })
     );
 }
@@ -2876,8 +3332,8 @@ async fn yandex_cloud_protected_sets_send_nothing() {
             .unwrap()
             .query
             .as_deref(),
-        Some("name=%40&type=NS"),
-        "the apex is addressed as @"
+        Some("name=example.org.&type=NS"),
+        "the apex is addressed by the zone's absolute name"
     );
     let delegation = rrset(
         "sub.example.org",
@@ -2939,18 +3395,17 @@ async fn yandex_cloud_record_level_value_limit() {
     assert_eq!(stored(&mock, REC, "A").len(), 100);
 }
 
-/// Values whose form the sources do not establish are not sent (an escape, a byte outside
-/// ASCII, a data element over 1024 characters, a CAA tag or an SVCB parameter the record types
-/// page does not name); one the set already holds is written back exactly as the API returned
-/// it. Non-canonical data can be written back, never introduced.
+/// Values whose form neither a source nor an observation establishes are not sent (an escape
+/// outside TXT, a data element over 1024 characters, a CAA tag or an SVCB parameter the record
+/// types page does not name); one the set already holds is written back exactly as the API
+/// returned it. Non-canonical data can be written back, never introduced. (TXT with escapes is
+/// sent: `yandex_cloud_txt_values_of_any_bytes`.)
 #[tokio::test]
 async fn yandex_cloud_escapes_and_non_canonical_data() {
     let (mock, client) = setup().await;
     let control = mock.control();
     let too_long = Txt::new("x".repeat(1020)).unwrap().to_data().unwrap();
     for (rtype, text) in [
-        (RecordType::TXT, "\"say \\\"hi\\\"\""),
-        (RecordType::TXT, "\"caf\\195\\169\""),
         (RecordType::TXT, too_long.as_str()),
         (RecordType::CAA, "0 issue \"a\\\\b\""),
         (RecordType::CAA, "0 issuemail \"ca.example.net\""),
@@ -2967,8 +3422,9 @@ async fn yandex_cloud_escapes_and_non_canonical_data() {
     }
     assert_eq!(writes(&mock), 0);
 
-    // Held by the provider: kept verbatim while a plain value joins it.
-    let held = "\"say \\\"hi\\\"\"";
+    // Held by the provider in a spelling the client would not write: kept verbatim while
+    // another value joins it.
+    let held = "\"say\\032\\\"hi\\\"\"";
     control.insert_rrset(ZONE, REC, "TXT", "600", &[held]);
     let both = rrset(REC, RecordType::TXT, None, &[held, "\"plain words\""]);
     assert_eq!(
@@ -3022,7 +3478,7 @@ async fn yandex_cloud_escapes_and_non_canonical_data() {
 }
 
 /// The listing holds every record set of every type, also outside the record-level list
-/// (TLSA), SOA and the apex NS set included; data the parser refuses is non-canonical; what the
+/// (SSHFP), SOA and the apex NS set included; data the parser refuses is non-canonical; what the
 /// model cannot hold (an unknown type name, an owner name that is not a valid name or cannot be
 /// interpreted, two records of a singleton type) is in `skipped`, with one `WARN` event. Names
 /// spelled relative to the zone give the same listing.
@@ -3036,7 +3492,7 @@ async fn yandex_cloud_listing_reports_skipped_sets() {
     control.insert_rrset(ZONE, ZONE, "NS", "3600", &["ns1.yandexcloud.test."]);
     control.insert_rrset(ZONE, REC, "A", "600", &["192.0.2.1"]);
     control.insert_rrset(ZONE, REC, "TXT", "600", &["\"v=spf1 -all\""]);
-    control.insert_rrset(ZONE, "_25._tcp.example.org", "TLSA", "600", &["3 1 1 0A1B"]);
+    control.insert_rrset(ZONE, "_25._tcp.example.org", "SSHFP", "600", &["1 1 ABCD"]);
     control.insert_rrset(ZONE, "odd.example.org", "A", "600", &["not-an-address"]);
     control.insert_rrset(ZONE, "w.example.org", "WIZARD", "600", &["magic"]);
     let long_label = format!("{}.example.org", "x".repeat(64));
@@ -3050,7 +3506,7 @@ async fn yandex_cloud_listing_reports_skipped_sets() {
     );
 
     let expected_sets = [
-        ("_25._tcp.example.org.", RecordType::TLSA),
+        ("_25._tcp.example.org.", RecordType::SSHFP),
         ("example.org.", RecordType::NS),
         ("example.org.", RecordType::SOA),
         ("odd.example.org.", RecordType::A),
@@ -3073,8 +3529,8 @@ async fn yandex_cloud_listing_reports_skipped_sets() {
         assert_eq!(sets, expected, "{names:?}");
         assert_eq!(
             listing.rrsets[0].records()[0].as_str(),
-            "3 1 1 0a1b",
-            "TLSA parses"
+            "1 1 abcd",
+            "SSHFP parses"
         );
         assert_eq!(
             listing.rrsets[4],
@@ -3245,7 +3701,7 @@ async fn yandex_cloud_record_operations_leave_other_sets_alone() {
     assert!(control.rrset(ZONE, REC, "A").is_none());
     // Every read asked for exactly the name and the type of the operation.
     for read in mock.log().matching(Some("GET"), GET_SET) {
-        assert_eq!(read.query.as_deref(), Some("name=rec&type=A"));
+        assert_eq!(read.query.as_deref(), Some("name=rec.example.org.&type=A"));
     }
 }
 
@@ -3495,6 +3951,21 @@ async fn yandex_cloud_record_stale_zone_id() {
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
+/// The connection check and the listings; writes nothing (`common::live::read_only`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_yandex_cloud_read_only() {
+    common::live::read_only(ProviderId::YandexCloud).await;
+}
+
+/// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
+/// (`common::live::probes`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_yandex_cloud_probes() {
+    common::live::probes(ProviderId::YandexCloud).await;
+}
+
 fn live_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("set {key} to run the live test"))
 }
@@ -3521,6 +3992,7 @@ fn random_u64() -> u64 {
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_yandex_cloud_add_and_remove() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_YANDEX_CLOUD_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_YANDEX_CLOUD_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_YANDEX_CLOUD_ZONE"));
@@ -3547,6 +4019,7 @@ async fn live_yandex_cloud_add_and_remove() {
         txt(&format!("zw-live-{tag:016x}-q")),
     ];
 
+    common::live::announce("add_and_remove", &[&name, &probe]);
     let body = {
         let (client, zone, name, values) =
             (client.clone(), zone.clone(), name.clone(), values.clone());
@@ -3566,6 +4039,16 @@ async fn live_yandex_cloud_add_and_remove() {
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
+            // What the API accepted is what the name servers serve.
+            let served = values.iter().map(|v| v.to_data().unwrap()).collect();
+            common::live::dns(
+                ProviderId::YandexCloud,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(served),
+            )
+            .await;
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::Removed
@@ -3578,6 +4061,14 @@ async fn live_yandex_cloud_add_and_remove() {
                 client.remove_txt_value(&zone, &name, b).await.unwrap(),
                 RemoveOutcome::RrsetDeleted
             );
+            common::live::dns(
+                ProviderId::YandexCloud,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(vec![]),
+            )
+            .await;
         })
     };
     let mut outcome = body.await;
@@ -3637,9 +4128,7 @@ async fn live_yandex_cloud_add_and_remove() {
             cleanup.push(format!("{e}"));
         }
     }
-    if !cleanup.is_empty() {
-        eprintln!("cleanup failed: {cleanup:?}");
-    }
+    common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -3649,15 +4138,15 @@ async fn live_yandex_cloud_add_and_remove() {
 /// A record-level round trip on names the test generates (`_zw-live-<random>-rr` and
 /// `-cn` below the zone the maintainer names): A with a TTL, TXT with spaces, a `;` and more
 /// than 255 characters, HTTPS with an unquoted `alpn`, and a CNAME whose target lies in the zone
-/// (written absolute with the trailing dot; the read-back shows how the API spells it: a
-/// spelling without the dot reads as non-canonical data and fails the comparison, which is
-/// what this probe is for). Created with `Expect::Absent`,
+/// (written absolute with the trailing dot; the run of 2026-12-06 read it back as written).
+/// Created with `Expect::Absent`,
 /// read back, `Unchanged` when written again, listed, replaced under `Expect::Matches`; the
 /// sets are deleted afterwards, also when the body failed, and only while they hold nothing but
 /// what the test wrote.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_yandex_cloud_record_round_trip() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_YANDEX_CLOUD_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_YANDEX_CLOUD_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_YANDEX_CLOUD_ZONE"));
@@ -3726,6 +4215,7 @@ async fn live_yandex_cloud_record_round_trip() {
         [rd(RecordType::HTTPS, "1 . alpn=h3,h2 port=8443")],
     )
     .unwrap();
+    common::live::announce("record_round_trip", &[&records, &cname_name]);
     {
         let record_body = tokio::spawn({
             let (client, zone, records) = (client.clone(), zone.clone(), records.clone());
@@ -3758,6 +4248,15 @@ async fn live_yandex_cloud_record_round_trip() {
                 }
                 let listing = client.list_rrsets(&zone).await.unwrap();
                 assert!(listing.rrsets.contains(&a_set));
+                // What the API accepted is what the name servers serve.
+                common::live::dns(
+                    ProviderId::YandexCloud,
+                    &zone,
+                    &records,
+                    RecordType::A,
+                    Dns::Exact(a_set.records().to_vec()),
+                )
+                .await;
                 eprintln!("record-level probe: skipped {:?}", listing.skipped);
                 assert_eq!(
                     client
@@ -3826,8 +4325,8 @@ async fn live_yandex_cloud_record_round_trip() {
             Err(e) => cleanup.push(format!("{e}")),
         }
     }
-    // The CNAME the test wrote, also when the API spells its target without the trailing dot
-    // (read as non-canonical data).
+    // The CNAME the test wrote, also if the API returned its target in a spelling the client
+    // reads as non-canonical data.
     let our_cname = |record: &RecordData| {
         cname_set.records().contains(record)
             || (!record.is_canonical()
@@ -3856,9 +4355,233 @@ async fn live_yandex_cloud_record_round_trip() {
         Ok(None) => {}
         Err(e) => cleanup.push(format!("{e}")),
     }
-    if !cleanup.is_empty() {
-        eprintln!("cleanup failed: {cleanup:?}");
+    common::live::report_cleanup("record_round_trip", &cleanup);
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
     }
+    assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
+}
+
+/// What this client assumes about the API beyond the round trips above, on names the test
+/// generates below the zone the maintainer names (`_zw-live-<random>-as`, `-av` and `-tl`):
+///
+/// - TXT values with a quote, a backslash, text outside ASCII and a semicolon with spaces,
+///   written through `set_rrset` (one set of four values) and through `add_txt_value` (the same
+///   four, one by one, at another name), each read back as the same value, and each set checked
+///   at the zone's name servers; `remove_txt_value` then removes them one by one, down to the
+///   deletion of the set, which the name servers are asked about too;
+/// - a TLSA record set: created, read back, `Unchanged` when written again, and checked at the
+///   name servers.
+///
+/// Passed against the live API on 2026-12-06: every step above, each set as written at both
+/// name servers, and no request to the Operation API.
+///
+/// A CNAME whose target a foreign writer stored without the trailing dot cannot be produced
+/// through the public API, which writes names with the dot; that reading is left to the probe.
+///
+/// Everything is removed afterwards, also when the body failed: the values with the value
+/// operations, the sets only while they hold nothing but what the test wrote.
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_yandex_cloud_assumptions() {
+    common::live::log();
+    let (client, zone) = common::live::client(ProviderId::YandexCloud);
+    let tag = random_u64();
+    let set_name = zone.prepend(&format!("_zw-live-{tag:016x}-as")).unwrap();
+    let value_name = zone.prepend(&format!("_zw-live-{tag:016x}-av")).unwrap();
+    let tlsa_name = zone.prepend(&format!("_zw-live-{tag:016x}-tl")).unwrap();
+    let values: Vec<Txt> = [
+        format!("zw-live {tag:016x} says \"hi\""),
+        format!("zw-live-{tag:016x}-back\\slash"),
+        format!("zw-live-{tag:016x}-caf\u{e9}-\u{44e}\u{43d}\u{438}"),
+        format!("v=zw-live{tag:016x}; k=rsa; p=abc"),
+    ]
+    .into_iter()
+    .map(|text| Txt::new(text.into_bytes()).unwrap())
+    .collect();
+    let data: Vec<RecordData> = values.iter().map(|v| v.to_data().unwrap()).collect();
+    let txt_set = RrSet::new(set_name.clone(), RecordType::TXT, None, data.clone()).unwrap();
+    let tlsa_set = RrSet::new(
+        tlsa_name.clone(),
+        RecordType::TLSA,
+        Some(RrsetTtl::from_secs(120).unwrap()),
+        [
+            rd(
+                RecordType::TLSA,
+                "3 1 1 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            ),
+            rd(RecordType::TLSA, &format!("2 0 1 {tag:016x}")),
+        ],
+    )
+    .unwrap();
+
+    common::live::announce("assumptions", &[&set_name, &value_name, &tlsa_name]);
+    let body = tokio::spawn({
+        let (client, zone) = (client.clone(), zone.clone());
+        let (set_name, value_name, tlsa_name) =
+            (set_name.clone(), value_name.clone(), tlsa_name.clone());
+        let (values, data) = (values.clone(), data.clone());
+        let (txt_set, tlsa_set) = (txt_set.clone(), tlsa_set.clone());
+        async move {
+            // Record level: the four values in one set.
+            assert_eq!(
+                client
+                    .set_rrset(&zone, &txt_set, Expect::Absent)
+                    .await
+                    .unwrap(),
+                SetOutcome::Created
+            );
+            let read = client
+                .get_rrset(&zone, &set_name, RecordType::TXT)
+                .await
+                .unwrap()
+                .unwrap();
+            eprintln!("assumptions probe: TXT set read back as {read:?}");
+            assert!(read.same_records(&txt_set), "{read:?}");
+            assert_eq!(
+                client
+                    .set_rrset(&zone, &txt_set, Expect::Any)
+                    .await
+                    .unwrap(),
+                SetOutcome::Unchanged
+            );
+            common::live::dns(
+                ProviderId::YandexCloud,
+                &zone,
+                &set_name,
+                RecordType::TXT,
+                Dns::Exact(data.clone()),
+            )
+            .await;
+
+            // Value operations: the same four values, one by one.
+            for (index, value) in values.iter().enumerate() {
+                let expected = if index == 0 {
+                    AddOutcome::Created
+                } else {
+                    AddOutcome::Appended
+                };
+                assert_eq!(
+                    client
+                        .add_txt_value(&zone, &value_name, value, None)
+                        .await
+                        .unwrap(),
+                    expected,
+                    "value {index}"
+                );
+                assert_eq!(
+                    client
+                        .add_txt_value(&zone, &value_name, value, None)
+                        .await
+                        .unwrap(),
+                    AddOutcome::AlreadyPresent,
+                    "value {index}"
+                );
+                common::live::dns(
+                    ProviderId::YandexCloud,
+                    &zone,
+                    &value_name,
+                    RecordType::TXT,
+                    Dns::Exact(data[..=index].to_vec()),
+                )
+                .await;
+            }
+            let read = client
+                .get_rrset(&zone, &value_name, RecordType::TXT)
+                .await
+                .unwrap()
+                .unwrap();
+            eprintln!("assumptions probe: added values read back as {read:?}");
+            assert_eq!(read.records().len(), data.len(), "{read:?}");
+            assert!(data.iter().all(|d| read.records().contains(d)), "{read:?}");
+            for (index, value) in values.iter().enumerate() {
+                let last = index + 1 == values.len();
+                assert_eq!(
+                    client
+                        .remove_txt_value(&zone, &value_name, value)
+                        .await
+                        .unwrap(),
+                    if last {
+                        RemoveOutcome::RrsetDeleted
+                    } else {
+                        RemoveOutcome::Removed
+                    },
+                    "value {index}"
+                );
+                common::live::dns(
+                    ProviderId::YandexCloud,
+                    &zone,
+                    &value_name,
+                    RecordType::TXT,
+                    Dns::Exact(data[index + 1..].to_vec()),
+                )
+                .await;
+            }
+
+            // TLSA.
+            assert_eq!(
+                client
+                    .set_rrset(&zone, &tlsa_set, Expect::Absent)
+                    .await
+                    .unwrap(),
+                SetOutcome::Created
+            );
+            let read = client
+                .get_rrset(&zone, &tlsa_name, RecordType::TLSA)
+                .await
+                .unwrap()
+                .unwrap();
+            eprintln!("assumptions probe: TLSA read back as {read:?}");
+            assert_eq!(read, tlsa_set);
+            assert_eq!(
+                client
+                    .set_rrset(&zone, &tlsa_set, Expect::Any)
+                    .await
+                    .unwrap(),
+                SetOutcome::Unchanged
+            );
+            common::live::dns(
+                ProviderId::YandexCloud,
+                &zone,
+                &tlsa_name,
+                RecordType::TLSA,
+                Dns::Exact(tlsa_set.records().to_vec()),
+            )
+            .await;
+        }
+    });
+    let outcome = body.await;
+
+    // Cleanup: the values this test added, with the value operations; then the two sets, only
+    // while they hold nothing but what the test wrote.
+    let mut cleanup = Vec::new();
+    for value in &values {
+        if let Err(e) = client.remove_txt_value(&zone, &value_name, value).await {
+            cleanup.push(format!("{e}"));
+        }
+    }
+    for (name, set) in [(&set_name, &txt_set), (&tlsa_name, &tlsa_set)] {
+        match client.get_rrset(&zone, name, set.rtype()).await {
+            Ok(Some(current)) => {
+                if current.records().iter().all(|r| set.records().contains(r)) {
+                    if let Err(e) = client
+                        .delete_rrset(&zone, name, set.rtype(), Expect::Matches(&current))
+                        .await
+                    {
+                        cleanup.push(format!("{e}"));
+                    }
+                } else {
+                    cleanup.push(format!(
+                        "{} at the test's name holds foreign records",
+                        set.rtype()
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => cleanup.push(format!("{e}")),
+        }
+    }
+    common::live::report_cleanup("assumptions", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -3940,6 +4663,264 @@ mod dns_link {
         );
         // The private zone of the same name is not published a second time.
         assert_eq!(mock.published().zones, ["example.org"]);
+    }
+
+    /// What a reader gets as a canonical value is what DNS serves. Every form of TXT data and
+    /// of a name inside a CNAME or MX value that the probe of 2026-12-06 sent to the live API
+    /// is sent to the mock the same way (a plain `updateRecordSets`, as a foreign writer), and
+    /// the mock serves it as the live name servers were seen to. The client then reads either
+    /// exactly the served value, or non-canonical data (the unquoted forms with `;` or
+    /// parentheses, of which only a fragment is served).
+    #[tokio::test]
+    async fn yandex_cloud_a_canonical_read_is_what_dns_serves() {
+        let (mock, client) = setup().await;
+        let dns = DnsMock::start(Role::Authoritative).await;
+        let link = link(&mock, &dns, LinkOptions::new());
+        let a300 = "a".repeat(300);
+        let split = format!("\"{}\" \"{}\"", "a".repeat(255), "a".repeat(45));
+        // Label, type, the data sent, what the name servers served, canonical when read.
+        let cases: Vec<(&str, RecordType, String, String, bool)> = vec![
+            (
+                "t-bare",
+                RecordType::TXT,
+                "hello".into(),
+                "\"hello\"".into(),
+                true,
+            ),
+            (
+                "t-bare-space",
+                RecordType::TXT,
+                "two words".into(),
+                "\"two\" \"words\"".into(),
+                true,
+            ),
+            (
+                "t-bare-semi",
+                RecordType::TXT,
+                "a;b".into(),
+                "\"a\"".into(),
+                false,
+            ),
+            (
+                "t-bare-spf",
+                RecordType::TXT,
+                "v=spf1 include:_spf.example.net ~all".into(),
+                "\"v=spf1\" \"include:_spf.example.net\" \"~all\"".into(),
+                true,
+            ),
+            (
+                "t-bare-dkim",
+                RecordType::TXT,
+                "v=DKIM1; k=rsa; p=abc".into(),
+                "\"v=DKIM1\"".into(),
+                false,
+            ),
+            (
+                "t-bare-paren",
+                RecordType::TXT,
+                "(paren)".into(),
+                "\"paren\"".into(),
+                false,
+            ),
+            (
+                "t-quoted-space",
+                RecordType::TXT,
+                "\"two words\"".into(),
+                "\"two words\"".into(),
+                true,
+            ),
+            (
+                "t-quoted-semi",
+                RecordType::TXT,
+                "\"a;b\"".into(),
+                "\"a;b\"".into(),
+                true,
+            ),
+            (
+                "t-two",
+                RecordType::TXT,
+                "\"a\" \"b\"".into(),
+                "\"a\" \"b\"".into(),
+                true,
+            ),
+            (
+                "t-inner-quote",
+                RecordType::TXT,
+                "\"in\\\"ner\"".into(),
+                "\"in\\\"ner\"".into(),
+                true,
+            ),
+            (
+                "t-backslash",
+                RecordType::TXT,
+                "\"back\\\\slash\"".into(),
+                "\"back\\\\slash\"".into(),
+                true,
+            ),
+            (
+                "t-decimal",
+                RecordType::TXT,
+                "\"caf\\195\\169\"".into(),
+                "\"caf\\195\\169\"".into(),
+                true,
+            ),
+            (
+                "t-empty",
+                RecordType::TXT,
+                "\"\"".into(),
+                "\"\"".into(),
+                true,
+            ),
+            (
+                "t-glued",
+                RecordType::TXT,
+                "\"a\"\"b\"".into(),
+                "\"a\" \"b\"".into(),
+                true,
+            ),
+            (
+                "t-esc-bare",
+                RecordType::TXT,
+                "back\\\\slash".into(),
+                "\"back\\\\slash\"".into(),
+                true,
+            ),
+            (
+                "t-long-bare",
+                RecordType::TXT,
+                a300.clone(),
+                split.clone(),
+                true,
+            ),
+            (
+                "t-long-one",
+                RecordType::TXT,
+                format!("\"{a300}\""),
+                split.clone(),
+                true,
+            ),
+            (
+                "t-long-split",
+                RecordType::TXT,
+                split.clone(),
+                split.clone(),
+                true,
+            ),
+            (
+                "c-dot",
+                RecordType::CNAME,
+                "target.example.net.".into(),
+                "target.example.net.".into(),
+                true,
+            ),
+            (
+                "c-nodot",
+                RecordType::CNAME,
+                "target.example.net".into(),
+                "target.example.net.".into(),
+                true,
+            ),
+            (
+                "c-rel",
+                RecordType::CNAME,
+                "www".into(),
+                "www.".into(),
+                true,
+            ),
+            (
+                "m-dot",
+                RecordType::MX,
+                "10 mx.example.net.".into(),
+                "10 mx.example.net.".into(),
+                true,
+            ),
+            (
+                "m-nodot",
+                RecordType::MX,
+                "10 mx.example.net".into(),
+                "10 mx.example.net.".into(),
+                true,
+            ),
+        ];
+        for (label, rtype, sent, _, _) in &cases {
+            let body = serde_json::json!({"additions": [{
+                "name": format!("{label}.probe.example.org."),
+                "type": rtype.to_string(),
+                "ttl": "60",
+                "data": [sent],
+            }]});
+            let (status, answer) = mock.control().update_record_sets(ZONE, &body).await;
+            assert_eq!(status, 200, "{label}: {answer}");
+        }
+        link.settled().await;
+        assert_eq!(link.skipped(), 0);
+        for (label, rtype, sent, served, canonical) in &cases {
+            let name = format!("{label}.probe.example.org");
+            let answered = values(ask(dns.addr(), &name, *rtype).await);
+            assert_eq!(answered, [rd(*rtype, served)], "{label}: served");
+            let read = client
+                .get_rrset(&zone(), &crate::common::dn(&name), *rtype)
+                .await
+                .unwrap()
+                .unwrap();
+            if *canonical {
+                assert_eq!(read.records(), answered, "{label}: read");
+            } else {
+                assert!(!read.records()[0].is_canonical(), "{label}");
+                assert_eq!(read.records()[0].as_str(), sent, "{label}");
+                assert_ne!(read.records(), answered, "{label}");
+            }
+        }
+
+        // Values the client writes, with a quote, a backslash, a semicolon and text outside
+        // ASCII, at both levels: served as written. And a TLSA set.
+        let bytes = "say \"hi\"; back\\slash caf\u{e9}".as_bytes();
+        let value = zonewright::Txt::new(bytes).unwrap();
+        client
+            .add_txt_value(&zone(), &crate::common::dn(NAME), &value, None)
+            .await
+            .unwrap();
+        let set = zonewright::RrSet::new(
+            crate::common::dn(REC),
+            RecordType::TXT,
+            None,
+            [value.to_data().unwrap()],
+        )
+        .unwrap();
+        client
+            .set_rrset(&zone(), &set, Expect::Absent)
+            .await
+            .unwrap();
+        let tlsa = rrset(
+            "_25._tcp.example.org",
+            RecordType::TLSA,
+            Some(300),
+            &["3 1 1 0000000000000000000000000000000000000000000000000000000000000000"],
+        );
+        client
+            .set_rrset(&zone(), &tlsa, Expect::Absent)
+            .await
+            .unwrap();
+        link.settled().await;
+        // The link converts no TLSA data, so that set is the one it skips.
+        assert_eq!(link.skipped(), 1);
+        for name in [NAME, REC] {
+            assert_eq!(
+                values(ask(dns.addr(), name, RecordType::TXT).await),
+                [value.to_data().unwrap()],
+                "{name}"
+            );
+        }
+        // The TLSA set is published as stored, which is what the live name servers were seen to
+        // serve on 2026-12-06.
+        let published = mock.published();
+        let served = published
+            .rrsets
+            .iter()
+            .find(|c| c.name == "_25._tcp.example.org" && c.rtype == "TLSA")
+            .and_then(|c| c.rrset.as_ref())
+            .expect("the TLSA set is published");
+        assert_eq!(served.values, [tlsa.records()[0].as_str()]);
     }
 
     /// CNAME and MX data written through the client are served with names fully qualified.

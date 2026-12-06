@@ -29,13 +29,47 @@
 //! - `DELETE …/records/{id}` deletes one record (lego's fixture answers `success`);
 //! - `POST …/commit` publishes every staged change of the zone; `POST …/rollback` discards them.
 //!
-//! Answers this mock invents because the documentation is silent. A test that depends on one of
-//! them proves only how the client handles that answer, not that the provider gives it:
+//! Behavior observed against the live API of nic.ru on 2026-12-06 (runs of the client's live
+//! tests and probes of plain requests in one zone), which the mock follows by default:
 //!
-//! - a `fail` answer has HTTP status 200 (the documentation says "HTTP with the error code" for
-//!   most calls and "HTTP with the error code 200" for one; lego's tests serve its error fixture
-//!   with 200);
-//! - the record listing shows the staged state of the zone, including changes not committed;
+//! - the record listing shows the staged state of the zone: a record staged with `PUT` and never
+//!   committed was listed with an identifier of its own next to the committed records, and the
+//!   listed `zone` element, like the zone in `GET /zones`, had `has-changes="true"`;
+//! - a name inside the zone in a record's value is listed relative to the zone, staged and
+//!   committed alike: an NS, a CNAME and an MX record sent with the absolute target
+//!   `ns.label.example.org.` were listed with the target `ns.label`, in `name` and `idn-name`
+//!   alike, in the answer to the `PUT` and in every listing; targets outside the zone were listed
+//!   absolute, with the trailing dot;
+//! - `POST …/commit` of a zone whose staged records include an NS record with a target inside
+//!   the zone that has no address record there was answered with HTTP status `409` and a `fail`
+//!   document: code `4019`, text `Address record for host 'ns.label' not found in current zone.
+//!   Add necessary record or enter absolute value`. Nothing was published, the record stayed
+//!   staged, `has-changes` stayed `true`, and every later commit got the same answer. With an A
+//!   record at the target's name staged in the same change the commit was answered 200
+//!   `success`. A CNAME record whose target is a name inside the zone at which nothing exists
+//!   was committed too: the check was seen for NS only;
+//! - `POST …/rollback` of that zone was answered 200 with `<status>success</status>` and no
+//!   data; afterwards `has-changes` was `false`, the staged record was gone from the listing and
+//!   the records committed before were still listed;
+//! - a commit and a rollback of a zone without staged changes were each answered 200 `success`,
+//!   and `has-changes` stayed `false`;
+//! - `DELETE …/records/{id}` of a committed record and the commit after it were each answered
+//!   200 `success`, and `has-changes` was `false` after the commit.
+//!
+//! Answers this mock invents because the documentation is silent and no run has shown them. A
+//! test that depends on one of them proves only how the client handles that answer, not that the
+//! provider gives it:
+//!
+//! - every `fail` answer other than the refused commit above has HTTP status 200 (the
+//!   documentation says "HTTP with the error code" for most calls and "HTTP with the error code
+//!   200" for one; lego's tests serve its error fixture with 200);
+//! - an AAAA record at the target's name satisfies the commit's check as an A record does; the
+//!   mock checks every staged NS record whatever was staged since the last commit, and names
+//!   the first one that fails. A commit applied through the [`Control`] or by a fault hook is
+//!   not checked;
+//! - the targets of SRV, PTR and DNAME records inside the zone are stored relative as those of
+//!   NS, CNAME and MX records are (seen for these three only); a target that is the zone itself
+//!   is stored as sent;
 //! - an unknown service or zone answers code `4026` "zone not found"; an unknown record `4030`
 //!   "record not found"; a malformed or unsupported record `4004`;
 //! - a refused token request answers `400` with `{"error":"invalid_grant"}` or
@@ -46,9 +80,9 @@
 //!   (section 4.6 also shows SOA, HINFO, NAPTR and RP; the client does not send them); any other
 //!   type is refused with `4004`; other types exist only through the control;
 //! - the text of each field is stored as sent, trimmed, and listed as stored (a name keeps or
-//!   lacks its trailing dot as sent).
+//!   lacks its trailing dot as sent), except a name inside the zone, described above.
 //!
-//! Error texts are invented.
+//! Error texts are invented, except that of the refused commit.
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`NicruMock::changes`], the records of one name and type grouped into one rrset, and a
@@ -259,6 +293,27 @@ impl Inner {
         for z in self.zones.iter_mut().filter(|z| z.id == zone) {
             z.has_changes = false;
         }
+    }
+
+    /// The target, as stored, of the first staged NS record of `zone` whose target is a name
+    /// inside the zone without a staged A or AAAA record: what makes a commit request fail
+    /// (module documentation; observed with an A record, invented for AAAA).
+    fn ns_without_address(&self, zone: &Zone) -> Option<String> {
+        let suffix = format!(".{}.", zone.name);
+        let of_zone = || self.staged.iter().filter(|r| r.zone_id == zone.id);
+        of_zone()
+            .filter(|r| r.rtype == "NS" && r.raw.is_none())
+            .filter_map(|r| r.strings.first())
+            .find(|target| {
+                let host = absolute(target, &zone.name).to_lowercase();
+                let inside = host.ends_with(&suffix) || host == format!("{}.", zone.name);
+                inside
+                    && !of_zone().any(|r| {
+                        matches!(r.rtype.as_str(), "A" | "AAAA")
+                            && absolute(&r.name, &zone.name).to_lowercase() == host
+                    })
+            })
+            .cloned()
     }
 
     /// Stages a record of zone `zone_id` (see [`Control::stage_record`]); returns its identifier.
@@ -892,13 +947,27 @@ fn xml(body: String) -> Response {
 
 const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n";
 
-/// A `fail` answer with one error.
+/// A `fail` answer with one error, with HTTP status 200.
 fn fail(code: &str, text: &str) -> Response {
-    xml(format!(
-        "{HEAD}<response>\n  <status>fail</status>\n  <errors>\n    <error code=\"{code}\">{}</error>\n  </errors>\n</response>\n",
-        esc(text)
-    ))
+    fail_with(StatusCode::OK, code, text)
 }
+
+/// A `fail` answer with one error and the HTTP status `status`.
+fn fail_with(status: StatusCode, code: &str, text: &str) -> Response {
+    (
+        status,
+        [("content-type", "text/xml; charset=UTF-8")],
+        format!(
+            "{HEAD}<response>\n  <status>fail</status>\n  <errors>\n    <error code=\"{code}\">{}</error>\n  </errors>\n</response>\n",
+            esc(text)
+        ),
+    )
+        .into_response()
+}
+
+/// The code of a commit refused for an NS target without an address record (module
+/// documentation, observed).
+const NO_ADDRESS_RECORD: &str = "4019";
 
 /// A `success` answer with `data` inside `<data>`, or without `<data>` for `None`.
 fn success(data: Option<&str>) -> Response {
@@ -1246,6 +1315,15 @@ async fn add_records(
             return fail("4004", "the ttl is not a number");
         }
         let name = relative(&name, &zone.name);
+        let mut strings = strings;
+        if let Some((_, paths)) = shape(&rtype) {
+            // Observed for NS, CNAME and MX: a name inside the zone is stored relative to it.
+            for (path, field) in paths.iter().zip(&mut strings) {
+                if path.last() == Some(&"name") {
+                    *field = relative_target(field, &zone.name);
+                }
+            }
+        }
         let id = inner.new_id();
         created.push(Record {
             id,
@@ -1359,6 +1437,20 @@ fn relative(name: &str, zone: &str) -> String {
     }
 }
 
+/// A name in a record's value as stored: an absolute name below `zone` loses the zone's suffix
+/// and is lowercased (observed); any other name, the zone's own included, stays as sent (how
+/// the provider states the zone itself as a target was not observed).
+fn relative_target(name: &str, zone: &str) -> String {
+    let lower = name.to_lowercase();
+    match lower
+        .strip_suffix('.')
+        .and_then(|absolute| absolute.strip_suffix(&format!(".{zone}")))
+    {
+        Some(rest) if !rest.is_empty() => rest.to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
 async fn delete_record(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -1398,6 +1490,18 @@ async fn commit(
         Ok(zone) => zone,
         Err(r) => return r,
     };
+    if let Some(host) = inner.ns_without_address(&zone) {
+        // Observed: status 409, this code and this text; nothing is published and the staged
+        // records stay.
+        return fail_with(
+            StatusCode::CONFLICT,
+            NO_ADDRESS_RECORD,
+            &format!(
+                "Address record for host '{host}' not found in current zone. Add necessary \
+                 record or enter absolute value"
+            ),
+        );
+    }
     let before = inner.published();
     inner.commit(zone.id);
     inner.report(&before, Origin::Api);
@@ -1478,5 +1582,18 @@ mod tests {
         assert_eq!(relative("A.Example.Org.", "example.org"), "a");
         assert_eq!(relative("example.org.", "example.org"), "@");
         assert_eq!(relative("x.other.net.", "example.org"), "x.other.net.");
+        assert_eq!(
+            relative_target("NS.Label.Example.Org.", "example.org"),
+            "ns.label"
+        );
+        assert_eq!(
+            relative_target("X.Other.net.", "example.org"),
+            "X.Other.net."
+        );
+        assert_eq!(
+            relative_target("example.org.", "example.org"),
+            "example.org."
+        );
+        assert_eq!(relative_target("www", "example.org"), "www");
     }
 }

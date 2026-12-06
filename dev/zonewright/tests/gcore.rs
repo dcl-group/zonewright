@@ -266,6 +266,30 @@ async fn gcore_concurrent_sets_are_serialized() {
 
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
+async fn live_gcore_read_only() {
+    gcore_shared::live_read_only::<Family>().await;
+}
+
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_gcore_probes() {
+    gcore_shared::live_probes::<Family>().await;
+}
+
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_gcore_rate_probe() {
+    gcore_shared::live_rate_probe::<Family>().await;
+}
+
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_gcore_paging() {
+    gcore_shared::live_paging::<Family>().await;
+}
+
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
 async fn live_gcore_add_and_remove() {
     gcore_shared::live_add_and_remove::<Family>().await;
 }

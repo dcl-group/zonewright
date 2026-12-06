@@ -22,12 +22,15 @@
 //!   "to be committed" and the zone is committed once for the whole operation (up to three
 //!   attempts). The published rrset thus goes from the old set to the new one in one step: a
 //!   replacement is never published half-applied. `atomic_rrset_write` stays false all the
-//!   same, since it says whether a replacement is one request;
+//!   same, since it says whether a replacement is one request. A commit the provider refuses
+//!   for what is staged is not repeated: the operation's edits are rolled back and the refusal
+//!   is the result (`Nicru::commit_own`);
 //! - after the layer has returned an error with edits possibly staged, the zone is listed again
 //!   and rolled back (Docs 4.2) if it has staged changes; an edit that was certainly refused
 //!   stages nothing and only clears the mark. A commit or rollback whose attempts all fail is
 //!   followed by one more listing: a clean zone loses its mark, staged changes confirm it, and a
-//!   failed listing leaves it unconfirmed.
+//!   failed listing leaves it unconfirmed. A mark confirmed after an attempt of unknown outcome
+//!   is unsure, and nothing is rolled back under it (see `Mark`).
 //!
 //! The commit and the rollback happen after the record layer has released the name lock, which
 //! `crate::rrsets` holds only inside its functions, but while the zone lock is still held: every
@@ -46,11 +49,16 @@
 //! `get_rrset` and `list_rrsets` take the zone lock too, so they never see this process's edits
 //! between staging and commit, and they first settle staged changes this process left behind
 //! under a confirmed mark (commit or rollback, as the mark says), as a write does; under an
-//! unconfirmed mark they refuse the zone, as a write does. The documentation says neither
-//! that the record listing shows the published records nor that it shows the staged ones
-//! ("resource records which are already created in the zone file", Docs 4.5.2). A zone with
-//! other staged changes, by `GET /zones` or by the `has-changes` attribute of the record listing
-//! itself, is therefore not read: `Error::Rejected`.
+//! unconfirmed mark they refuse the zone, as a write does. The record listing shows the staged
+//! state of the zone, not the published one. The documentation does not say so ("resource
+//! records which are already created in the zone file", Docs 4.5.2). Observed against the live
+//! API of nic.ru on 2026-12-06 (plain requests, in a zone left with one staged record): `GET
+//! …/records` listed the record that was staged and never committed, with an identifier of its
+//! own, next to the committed records, and both the listed `zone` element and the zone in `GET
+//! /zones` had `has-changes="true"`; after a rollback the record was gone from the listing and
+//! both attributes were `false`. A zone with other staged changes, by `GET /zones` or by the
+//! `has-changes` attribute of the record listing itself, is therefore not read:
+//! `Error::Rejected`.
 //! The same check makes a write refuse a zone in which a foreign edit was staged between its zone
 //! lookup and its record listing.
 //!
@@ -76,11 +84,49 @@
 //!
 //! (1) Domain names. Every example of the documentation writes them absolute with the trailing
 //! dot (4.5.1, 4.5.2 and each subsection), and 4.6.8 says the PTR host name is "absolute host
-//! name (with the dot at the end of the name)". They are written so. A name read without the
-//! trailing dot is not interpreted (the document does not say whether it is relative to the
-//! zone); its record is carried as non-canonical data. A name whose canonical text needs a
-//! backslash escape is not written: no source shows how the API takes one. The root (`.`) is
-//! written as `<name>.</name>`, as the NAPTR example of 4.6.12 shows it.
+//! name (with the dot at the end of the name)". They are written so. A name whose canonical
+//! text needs a backslash escape is not written: no source shows how the API takes one. The
+//! root (`.`) is written as `<name>.</name>`, as the NAPTR example of 4.6.12 shows it.
+//!
+//! A name read with the trailing dot is absolute; one read without it is a name relative to
+//! the zone and reads as the absolute name below the zone (`ns.label` in the zone
+//! `example.org` as `ns.label.example.org.`). The documentation does not say so. Observed
+//! against the live API of nic.ru on 2026-12-06 (`live_nicru_probes` and two probes of plain
+//! requests): an NS, a CNAME and an MX record sent with the target `ns.<label>.<zone>.`,
+//! absolute with the trailing dot as this client writes every name, were listed with the
+//! target `ns.<label>`, in `name` and `idn-name` alike, in the answer to the `PUT`, in the
+//! listing while they were staged and in the listing after the commit; a CNAME sent with the
+//! target `target.example.net.` and the provider's own NS and MX records, whose targets are
+//! outside the zone, were listed absolute with the trailing dot. So the provider states every
+//! target inside the zone relative, whatever form it was sent in, and what is read equals
+//! what was written and what the name servers answer. The rule is applied to every name the
+//! client reads in a value: NS, CNAME and MX as observed, and SRV, PTR, DNAME and the two
+//! names of SOA by inference. They are the same `name` element (4.6), the zone-file
+//! convention the listing follows for owner names gives a dotless name no other meaning, and
+//! a provider that turns an absolute name inside the zone into a relative one in three
+//! elements would have to treat the others differently for the inference to be wrong; read
+//! as non-canonical data instead, such a set could not be written back unchanged. Not
+//! observed, and still carried as non-canonical data: `@` or an empty name inside a value
+//! (how the API states the zone itself as a target is unknown).
+//!
+//! The same runs showed what the provider checks at the commit and not at the edit: an NS
+//! record whose target `ns.<label>` had no address record in the zone was accepted by `PUT
+//! …/records` and refused by every commit (`409`, code 4019, "Address record for host
+//! `ns.<label>` not found in current zone. Add necessary record or enter absolute value").
+//! Writing the target absolute is not a way around the check: an absolute name inside the
+//! zone is the same host to the provider. With an A record at `ns.<label>` staged in the same
+//! change, the NS record was committed (200). A CNAME record whose target is a name inside
+//! the zone at which nothing exists was staged and committed (200) as well, so the check is
+//! about NS as far as observed. The client does not make this check itself before it stages
+//! an NS record. Whether an AAAA record, a CNAME or a wildcard at the name satisfies it, and
+//! whether MX or SRV targets are checked, was not seen; a check of the client's own that is
+//! stricter than the provider's would refuse writes the provider accepts (the committed
+//! CNAME shows how easily a guess would be), and one that is looser changes nothing. The
+//! provider's refusal at the commit is exact, and the client answers it by rolling its
+//! staged edits back and returning the refusal (`Nicru::commit_own`), which costs a commit
+//! and a rollback and leaves nothing behind (`live_nicru_assumptions` passed against the
+//! live API on 2026-12-06: the refused commit was followed by one rollback answered 200,
+//! and the zone took writes afterwards).
 //! (2) Not at the zone apex (design section 3.4; refused by the record layer).
 //! (3) TXT dialect `Raw` on read and write, as for the TXT value operations: the example of 4.6.9
 //! carries `Location this machine: City` in a `string` element for the record
@@ -115,7 +161,7 @@ use crate::rrsets::{
 
 use super::Pending;
 use super::api::{Content, EditError, Rr, Shape, TXT, shape};
-use super::client::{Nicru, rejected};
+use super::client::{Commit, Nicru, keep, rejected};
 use super::txt::FOREIGN_CHANGES;
 
 /// How TXT data is read: each `string` is the text itself (module documentation, note 3).
@@ -137,16 +183,16 @@ pub(super) const STAGED_READ: &str = "the zone has staged changes that are not c
 
 /// A value as the API listed it, for a record of type `rtype`: canonical where its fields parse,
 /// non-canonical otherwise (design section 4.9).
-pub(super) fn read_record(rtype: RecordType, rr: &Rr) -> RecordData {
+pub(super) fn read_record(rtype: RecordType, rr: &Rr, zone: &DomainName) -> RecordData {
     match rtype {
         RecordType::TXT => read_txt(rr),
-        RecordType::A | RecordType::AAAA => read_address(rtype, &rr.fields),
+        RecordType::A | RecordType::AAAA => read_address(rtype, &rr.fields, zone),
         RecordType::CNAME | RecordType::NS | RecordType::PTR | RecordType::DNAME => {
-            read_target(rtype, &rr.fields)
+            read_target(rtype, &rr.fields, zone)
         }
-        RecordType::MX => read_mx(&rr.fields),
-        RecordType::SRV => read_srv(&rr.fields),
-        RecordType::SOA => read_soa(&rr.fields),
+        RecordType::MX => read_mx(&rr.fields, zone),
+        RecordType::SRV => read_srv(&rr.fields, zone),
+        RecordType::SOA => read_soa(&rr.fields, zone),
         _ => read_other(&rr.fields),
     }
 }
@@ -160,56 +206,86 @@ fn composed(fields: &[Option<String>]) -> String {
         .join(" ")
 }
 
+/// A domain name in a listed value, as an absolute name: one with the trailing dot as it is,
+/// one without it as a name relative to `zone` (module documentation, note 1). `None` for `@`,
+/// which no listing has shown inside a value, for an empty name and for one that does not form
+/// a name below the zone.
+fn listed_name(name: &str, zone: &DomainName) -> Option<String> {
+    if name.ends_with('.') {
+        return Some(name.to_owned());
+    }
+    if name.is_empty() || name == "@" {
+        return None;
+    }
+    let absolute = TargetName::from_relative(name, zone).ok()?;
+    Some(absolute.as_str().to_owned())
+}
+
 /// `fields` as presentation text of `rtype`, parsed strictly. Every field must be present, and
-/// the fields at `names` must be absolute names with the trailing dot (module documentation,
-/// note 1); otherwise, and when the text does not parse, the composed text is non-canonical.
-fn read_fields(rtype: RecordType, fields: &[Option<String>], names: &[usize]) -> RecordData {
-    let text = composed(fields);
-    let complete = !fields.is_empty() && fields.iter().all(Option::is_some);
-    let absolute = names.iter().all(|&index| {
-        fields
-            .get(index)
-            .and_then(Option::as_deref)
-            .is_some_and(|name| name.ends_with('.'))
-    });
-    if complete && absolute {
-        RecordData::from_provider(rtype, &text, None, TXT_READ)
+/// the fields at `names` must be domain names [`listed_name`] reads, which are made absolute;
+/// otherwise, and when the text does not parse, the fields as listed are non-canonical data.
+fn read_fields(
+    rtype: RecordType,
+    fields: &[Option<String>],
+    names: &[usize],
+    zone: &DomainName,
+) -> RecordData {
+    let listed = composed(fields);
+    if fields.is_empty() || !fields.iter().all(Option::is_some) {
+        return RecordData::non_canonical(&listed);
+    }
+    let mut parts = Vec::with_capacity(fields.len());
+    for (index, field) in fields.iter().enumerate() {
+        let field = field.as_deref().unwrap_or_default();
+        if names.contains(&index) {
+            match listed_name(field, zone) {
+                Some(name) => parts.push(name),
+                None => return RecordData::non_canonical(&listed),
+            }
+        } else {
+            parts.push(field.to_owned());
+        }
+    }
+    let data = RecordData::from_provider(rtype, &parts.join(" "), None, TXT_READ);
+    if data.is_canonical() {
+        data
     } else {
-        RecordData::non_canonical(&text)
+        // What the listing stated, not the text with the names completed.
+        RecordData::non_canonical(&listed)
     }
 }
 
 /// A and AAAA: the address, the text of the type's element.
 // Source: Docs 4.6.2 (`<a>IP</a>`), 4.6.3 (`<aaaa>ipv6</aaaa>`).
-fn read_address(rtype: RecordType, fields: &[Option<String>]) -> RecordData {
-    read_fields(rtype, fields, &[])
+fn read_address(rtype: RecordType, fields: &[Option<String>], zone: &DomainName) -> RecordData {
+    read_fields(rtype, fields, &[], zone)
 }
 
-/// CNAME, NS, PTR and DNAME: one absolute name in the element's `name`.
+/// CNAME, NS, PTR and DNAME: one name in the element's `name`, absolute or relative to the zone.
 // Source: Docs 4.6.4 (`<cname><name>canonical</name></cname>`), 4.6.5 (`<ns><name>`), 4.6.8
 // (`<ptr><name>`, "absolute host name (with the dot at the end of the name)"), 4.6.10
 // (`<dname><name>`).
-fn read_target(rtype: RecordType, fields: &[Option<String>]) -> RecordData {
-    read_fields(rtype, fields, &[0])
+fn read_target(rtype: RecordType, fields: &[Option<String>], zone: &DomainName) -> RecordData {
+    read_fields(rtype, fields, &[0], zone)
 }
 
-/// MX: `preference`, then the absolute name in `exchange/name`.
+/// MX: `preference`, then the name in `exchange/name`.
 // Source: Docs 4.6.6 (`<mx><preference>priority</preference><exchange><name>mail-relay</name>
 // </exchange></mx>`).
-fn read_mx(fields: &[Option<String>]) -> RecordData {
-    read_fields(RecordType::MX, fields, &[1])
+fn read_mx(fields: &[Option<String>], zone: &DomainName) -> RecordData {
+    read_fields(RecordType::MX, fields, &[1], zone)
 }
 
-/// SRV: `priority`, `weight`, `port`, then the absolute name in `target/name`.
+/// SRV: `priority`, `weight`, `port`, then the name in `target/name`.
 // Source: Docs 4.6.7 (`<srv><priority>`, `<weight>`, `<port>`, `<target><name>`).
-fn read_srv(fields: &[Option<String>]) -> RecordData {
-    read_fields(RecordType::SRV, fields, &[3])
+fn read_srv(fields: &[Option<String>], zone: &DomainName) -> RecordData {
+    read_fields(RecordType::SRV, fields, &[3], zone)
 }
 
 /// SOA: `mname/name`, `rname/name`, `serial`, `refresh`, `retry`, `expire`, `minimum`.
 // Source: Docs 4.6.1 and the listing example of 4.5.2.
-fn read_soa(fields: &[Option<String>]) -> RecordData {
-    read_fields(RecordType::SOA, fields, &[0, 1])
+fn read_soa(fields: &[Option<String>], zone: &DomainName) -> RecordData {
+    read_fields(RecordType::SOA, fields, &[0, 1], zone)
 }
 
 /// HINFO, NAPTR, RP and any other type: the crate has no canonical text for them (design section
@@ -488,6 +564,8 @@ impl<'a> RecordOp<'a> {
             Err(failed) => {
                 if !failed.refused {
                     self.update_progress(|p| p.unknown = true);
+                    // The edit may be applied whatever happens next.
+                    keep();
                 }
                 Err(failed.error)
             }
@@ -519,7 +597,9 @@ impl<'a> RecordOp<'a> {
                 // The layer stages every edit of its plan before it returns success: what is
                 // staged now is exactly this operation's complete change.
                 self.client.mark_for(zone, Pending::Commit);
-                self.client.commit_own(zone, &service, false).await?;
+                self.client
+                    .commit_own(zone, &service, Commit::Write)
+                    .await?;
                 Ok(value)
             }
             Err(error) if progress.staged == 0 && !progress.unknown => {
@@ -596,7 +676,7 @@ impl PerRecord for RecordOp<'_> {
         let records = records
             .into_iter()
             .map(|rr| Stored {
-                data: read_record(rtype, &rr),
+                data: read_record(rtype, &rr, zone),
                 // The API documents no disabled records.
                 enabled: true,
                 ttl: read_ttl(rr.ttl),
@@ -760,7 +840,7 @@ impl Nicru {
             // The smallest TTL of the set (design section 3.6, `TtlSupport::PerRecord`).
             group.ttl = RrsetTtl::of_records([group.ttl, ttl]);
             if let Some(rtype) = rtype.filter(|&t| shown(t)) {
-                group.records.push(read_record(rtype, rr));
+                group.records.push(read_record(rtype, rr, zone));
             }
         }
         let mut out = Listing::new(zone);
@@ -820,6 +900,61 @@ mod tests {
         RecordData::parse(rtype, text).unwrap()
     }
 
+    fn zone() -> DomainName {
+        DomainName::parse("example.org").unwrap()
+    }
+
+    /// A name listed without the trailing dot is a name below the zone: the provider lists
+    /// every target inside the zone so (observed on 2026-12-06 for NS, CNAME and MX). `@` and
+    /// an empty name inside a value were not observed and stay non-canonical data.
+    #[test]
+    fn names_listed_relative_are_names_below_the_zone() {
+        for (rtype, fields, canonical) in [
+            (
+                RecordType::NS,
+                vec![Some("ns.label")],
+                "ns.label.example.org.",
+            ),
+            (RecordType::CNAME, vec![Some("www")], "www.example.org."),
+            (RecordType::CNAME, vec![Some("WWW")], "www.example.org."),
+            (
+                RecordType::MX,
+                vec![Some("10"), Some("ns.label")],
+                "10 ns.label.example.org.",
+            ),
+            (RecordType::PTR, vec![Some("host")], "host.example.org."),
+            (RecordType::DNAME, vec![Some("other")], "other.example.org."),
+            (
+                RecordType::SRV,
+                vec![Some("0"), Some("5"), Some("5060"), Some("sip")],
+                "0 5 5060 sip.example.org.",
+            ),
+            // Without the trailing dot a name is never read as absolute.
+            (
+                RecordType::MX,
+                vec![Some("10"), Some("mail.example.org")],
+                "10 mail.example.org.example.org.",
+            ),
+        ] {
+            let got = read_record(rtype, &rr(&rtype.to_string(), &fields, None), &zone());
+            assert!(got.is_canonical(), "{rtype} {fields:?}");
+            assert_eq!(got.as_str(), canonical, "{rtype}");
+            // What is read is what the client writes for that value, so a write of the value
+            // read changes nothing.
+            assert_eq!(got, data(rtype, canonical), "{rtype}");
+        }
+        for (rtype, fields, kept) in [
+            (RecordType::CNAME, vec![Some("@")], "@"),
+            (RecordType::NS, vec![Some("")], ""),
+            (RecordType::MX, vec![Some("10"), Some("@")], "10 @"),
+            (RecordType::CNAME, vec![Some("bad name")], "bad name"),
+        ] {
+            let got = read_record(rtype, &rr(&rtype.to_string(), &fields, None), &zone());
+            assert!(!got.is_canonical(), "{rtype} {fields:?}");
+            assert_eq!(got.as_str(), kept, "{rtype}");
+        }
+    }
+
     /// `stage` holds the edit's future once, where it awaits it: it builds the future from the
     /// closure instead of taking it by value. The edit here holds 4 KiB across an await point.
     /// Measured on aarch64-apple-darwin with rustc 1.100.0 and 1.99.1, debug and release: the
@@ -853,6 +988,7 @@ mod tests {
                         maybe_applied: false,
                     },
                     refused: false,
+                    stated: false,
                 });
             }
             Ok(())
@@ -915,13 +1051,14 @@ mod tests {
                 "ns3-l2.nic.ru. dns.nic.ru. 2011112002 1440 3600 2592000 600",
             ),
         ] {
-            let got = read_record(rtype, &rr(&rtype.to_string(), &fields, None));
+            let got = read_record(rtype, &rr(&rtype.to_string(), &fields, None), &zone());
             assert!(got.is_canonical(), "{rtype} {fields:?}");
             assert_eq!(got.as_str(), canonical, "{rtype}");
         }
         let txt = read_record(
             RecordType::TXT,
             &rr("TXT", &[], Some("Location this machine: City")),
+            &zone(),
         );
         assert_eq!(txt.as_str(), "\"Location this machine: City\"");
     }
@@ -935,13 +1072,7 @@ mod tests {
                 "not an address",
             ),
             (RecordType::A, vec![None], ""),
-            (RecordType::CNAME, vec![Some("www")], "www"),
             (RecordType::CNAME, vec![Some("@")], "@"),
-            (
-                RecordType::MX,
-                vec![Some("10"), Some("mail.example.org")],
-                "10 mail.example.org",
-            ),
             (
                 RecordType::MX,
                 vec![Some("70000"), Some("mail.example.org.")],
@@ -958,7 +1089,7 @@ mod tests {
                 "PC-Intel-700mhz RUEL 6.0",
             ),
         ] {
-            let got = read_record(rtype, &rr(&rtype.to_string(), &fields, None));
+            let got = read_record(rtype, &rr(&rtype.to_string(), &fields, None), &zone());
             assert!(!got.is_canonical(), "{rtype} {fields:?}");
             assert_eq!(got.as_str(), kept, "{rtype}");
         }
@@ -1000,7 +1131,7 @@ mod tests {
             assert_eq!(values, expected, "{rtype}");
             // Read back through the same fields, the value is the same.
             let fields: Vec<Option<&str>> = values.iter().map(|v| Some(v.as_str())).collect();
-            let back = read_record(rtype, &rr(&rtype.to_string(), &fields, None));
+            let back = read_record(rtype, &rr(&rtype.to_string(), &fields, None), &zone());
             assert_eq!(back, data(rtype, text), "{rtype}");
         }
         let Some(Encoded::Strings(strings)) = encode(

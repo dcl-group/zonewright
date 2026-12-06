@@ -11,7 +11,10 @@
 //!   SOA in the authority section when the zone has one (its TTL the smaller of the record's TTL
 //!   and its MINIMUM, RFC 2308 section 3).
 //! - [`Role::Recursive`]: a resolver over the same data, without zones: no AA, RA set, CNAME
-//!   chains followed across all of its data; negative answers carry no SOA.
+//!   chains followed across all of its data. A negative answer carries, in the authority
+//!   section, the SOA of the closest name at or above the name it ends at that has a SOA record
+//!   in the data, as a resolver passes on the SOA of the zone that gave the answer; none when
+//!   there is no such record.
 //!
 //! A CNAME chain is followed for at most 16 records; a longer chain, or a loop, is answered with
 //! the first 16 records, NOERROR and nothing in the authority section.
@@ -873,6 +876,17 @@ impl State {
             .cloned()
     }
 
+    /// The closest name at or above `name` that owns a SOA record.
+    fn closest_soa(&self, name: &str) -> Option<String> {
+        self.records
+            .iter()
+            .filter(|record| {
+                record.rtype == TYPE_SOA && (record.owner == name || within(name, &record.owner))
+            })
+            .map(|record| record.owner.clone())
+            .max_by_key(String::len)
+    }
+
     fn resolve(&self, name: &str, rtype: u16) -> Resolution {
         let zone = match self.role {
             Role::Authoritative => match self.zone_of(name) {
@@ -950,7 +964,13 @@ impl State {
         };
         // RFC 2308 section 3: the SOA of a negative answer carries the smaller of its own TTL
         // and its MINIMUM field. A SOA given as `Data::Raw` is sent as stored.
-        let authority = zone
+        // A resolver has no zones: the SOA it passes on is that of the closest name at or above
+        // the last name that has one.
+        let apex = match &zone {
+            Some(zone) => Some(zone.clone()),
+            None => self.closest_soa(&current),
+        };
+        let authority = apex
             .as_ref()
             .map(|zone| {
                 let mut soa = self.rrset(zone, TYPE_SOA);
@@ -2114,6 +2134,32 @@ mod tests {
         let answer = udp(mock.addr(), &octets).await;
         assert_eq!(answer.metadata.response_code, ResponseCode::NoError);
         assert!(answer.answers.is_empty());
+        assert!(answer.authorities.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_resolver_passes_on_the_soa_of_the_closest_name_that_has_one() {
+        let mock = DnsMock::start(Role::Recursive).await;
+        mock.add("example.test", TYPE_SOA, 3600, soa(60));
+        mock.add("sub.example.test", TYPE_SOA, 3600, soa(60));
+        mock.add("www.example.test", TYPE_A, 60, Data::a([192, 0, 2, 1]));
+        for (name, owner) in [
+            ("nope.example.test.", "example.test."),
+            ("www.example.test.", "example.test."),
+            ("a.b.sub.example.test.", "sub.example.test."),
+        ] {
+            let (octets, _) = query(name, RecordType::TXT, true);
+            let answer = udp(mock.addr(), &octets).await;
+            assert!(answer.answers.is_empty(), "{name}");
+            assert_eq!(answer.authorities.len(), 1, "{name}");
+            assert_eq!(answer.authorities[0].record_type(), RecordType::SOA);
+            assert_eq!(answer.authorities[0].name.to_string(), owner, "{name}");
+            assert!(!answer.metadata.authoritative);
+        }
+        // No SOA at or above the name: nothing in the authority section, as before.
+        let (octets, _) = query("nope.other.test.", RecordType::TXT, true);
+        let answer = udp(mock.addr(), &octets).await;
+        assert_eq!(answer.metadata.response_code, ResponseCode::NXDomain);
         assert!(answer.authorities.is_empty());
     }
 

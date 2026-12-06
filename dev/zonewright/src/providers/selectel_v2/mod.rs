@@ -6,9 +6,11 @@
 //! feature `selectel_v2`.
 //!
 //! This version offers `check`, `list_zones`, the record-level operations (`list_rrsets`,
-//! `get_rrset`, `set_rrset`, `delete_rrset`) for A, AAAA, ALIAS, CAA, CNAME, MX, NS, SRV, SSHFP and
-//! TXT, with SOA read-only, and the TXT value operations on plain values. Every write reads the
-//! rrset and writes it back whole: a concurrent writer outside this process can lose its change
+//! `get_rrset`, `set_rrset`, `delete_rrset`) for A, AAAA, ALIAS, CAA, CNAME, DNAME, HTTPS, MX, NS,
+//! SRV, SSHFP, SVCB and TXT, with SOA read-only, and the TXT value operations on values of any
+//! bytes (the client's `records.rs` says which HTTPS and SVCB values are written). Every write
+//! reads the rrset and writes it back whole: a concurrent writer outside this process can lose its
+//! change
 //! (see [`Preconditions::ReadThenWrite`](crate::Preconditions::ReadThenWrite) and
 //! [`ValueGuarantee::ReadThenWrite`](crate::ValueGuarantee::ReadThenWrite)).
 

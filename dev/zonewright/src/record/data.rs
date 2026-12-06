@@ -85,9 +85,23 @@ impl RecordData {
         &self.text
     }
 
-    /// False for a value a provider returned that the crate could not parse; such a value is kept
-    /// as the provider's text and compares by that text (design section 4.9,
-    /// `docs/design/04-normalization.md` in the repository).
+    /// False for a value a provider returned that the crate could not parse, or whose reading
+    /// at that provider is not established; such a value is kept as the provider's text and
+    /// compares by that text (design section 4.9, `docs/design/04-normalization.md` in the
+    /// repository). It is never equal to a canonical value, also one of the same text.
+    ///
+    /// A non-canonical value can be a member of an [`RrSet`](crate::RrSet) and can be written
+    /// back, never introduced. [`Provider::set_rrset`](crate::Provider::set_rrset) reads the
+    /// rrset first. A non-canonical member of the requested set that the rrset at the provider
+    /// holds, with exactly that text, is kept: the client does not parse, re-encode or
+    /// normalize it, and the provider's record stays as it is. Where the API works with
+    /// individual records, no request touches it; where a write carries the whole rrset, the
+    /// record goes back as the provider returned it. A non-canonical member the provider does
+    /// not hold is [`Error::InvalidInput`](crate::Error::InvalidInput) after that read and
+    /// before any write. So a set that was listed can be written back with members added or
+    /// removed, also after it was stored and deserialized, and a set with a non-canonical
+    /// member cannot be copied to another name, zone or provider. Leaving the member out of
+    /// the requested set removes the record like any other.
     pub fn is_canonical(&self) -> bool {
         self.canonical
     }

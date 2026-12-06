@@ -5,14 +5,14 @@
 //! references to the provider's documentation (hard rule 3).
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
-//! record-level operations for the types whose content form a source establishes (the client's
-//! `records.rs` gives the sources; DNAME, HTTPS and SVCB are left out until theirs is), and the
-//! TXT value operations on plain values.
+//! record-level operations for every type the API accepts (the client's `records.rs` gives the
+//! sources and what was observed at the live API; SOA is read-only, and HTTPS and SVCB are
+//! written in the forms listed there), and the TXT value operations on values of any bytes.
 
 use crate::id::ProviderId;
 use crate::meta::{
-    Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
-    TtlSupport, TypeSet, ValueGuarantee,
+    Capabilities, ConfigField, FieldConstraint, FieldKind, Preconditions, ProviderDefaultTtl,
+    ProviderMeta, TtlSupport, TypeSet, ValueGuarantee,
 };
 use crate::record::RecordType;
 
@@ -23,6 +23,8 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     verified: true,
     default_propagation_timeout: None,
     fields: FIELDS,
+    // The client's `config.rs` (`validate`): both given and neither given are refused.
+    constraints: &[FieldConstraint::ExactlyOne(&["project_id", "project_name"])],
     capabilities: CAPABILITIES,
 };
 
@@ -55,7 +57,10 @@ const FIELDS: &[ConfigField] = &[
         kind: FieldKind::Text,
         default: None,
         label: "Project name",
-        help: "The name of the project that holds the zones; give exactly one of project_id and project_name.",
+        // With a name the client learns the project's ID from the identity service: the token
+        // answer states it (`token.project.id`), and the client needs it to tell the project's
+        // zones from zones of other projects the API lists (the client's `own_project`).
+        help: "The name of the project that holds the zones, whose ID the client takes from the identity service's token answer; give exactly one of project_id and project_name.",
         advanced: false,
     },
     ConfigField {
@@ -139,28 +144,38 @@ const CAPABILITIES: Capabilities = Capabilities {
         RecordType::ALIAS,
         RecordType::CAA,
         RecordType::CNAME,
+        RecordType::DNAME,
+        RecordType::HTTPS,
         RecordType::MX,
         RecordType::NS,
         RecordType::SOA,
         RecordType::SRV,
         RecordType::SSHFP,
+        RecordType::SVCB,
         RecordType::TXT,
     ]),
     // Created with the zone and not editable (design section 3.4; the provider's documentation,
     // see the client's `records.rs`).
     read_only_types: &[RecordType::SOA],
-    // The encoding of values with spaces, quotes, backslashes or non-ASCII bytes is not
-    // established for this API (design section 4.4).
-    txt_plain_only: true,
+    // Observed against the live API of Selectel on 2026-12-06 (creates of TXT rrsets, the
+    // listing, the zone's name servers): quoted content with spaces, `\"`, `\\`, `\DDD` and
+    // more than 255 octets is accepted and served as the octets it denotes (the client's
+    // `records.rs`), so the TXT value operations take any value (design section 4.4).
+    txt_plain_only: false,
     // The rrset is replaced whole by PATCH, which carries no condition (design section 3.5).
     txt_values: ValueGuarantee::ReadThenWrite,
     preconditions: Preconditions::ReadThenWrite,
     // One create or update request carries the whole rrset.
     atomic_rrset_write: true,
+    // The documented range. The live API was observed to accept an update with TTL 59
+    // (2026-12-06, the client's `config.rs`), so its own lower bound is below the documented
+    // one and not known; the client does not write below what is documented.
     ttl: TtlSupport::PerRrset {
         min: 60,
         max: 604_800,
     },
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: false,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

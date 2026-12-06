@@ -20,18 +20,22 @@ use crate::redact::Detail;
 pub(super) const DEFAULT_BASE_URL: &str = "https://api360.yandex.net";
 
 /// TTL of a new record when the caller gives none.
-// Assumption (not documented): 300. The create page requires `ttl` and states no default and no
-// range; lego uses 21600 (providers/dns/yandex360/yandex360.go line 49). A short TTL helps an
-// ACME challenge. Being wrong changes only how long a resolver may cache the challenge value.
+// The client's own choice: 300. The create page requires `ttl` and states no default, and the
+// live API refuses a create without one (`400` "invalid ttl", observed on 2026-12-06), so there
+// is no provider default to take; lego uses 21600 (providers/dns/yandex360/yandex360.go line
+// 49), which is also the TTL of the records the provider's console made in the observed domain.
+// A short TTL helps an ACME challenge.
 pub(super) const DEFAULT_TTL: u32 = 300;
 
-/// TTL range the client accepts, in seconds.
-// Assumption (not documented): the create page says only "TTL in seconds" and states no range.
-// 60 to 86400 is a conservative range: one minute to one day. Being wrong refuses a TTL the API
-// would accept, or sends one the API refuses, which comes back as `Error::Rejected` with
-// nothing written.
-pub(super) const TTL_MIN: u32 = 60;
-pub(super) const TTL_MAX: u32 = 86_400;
+/// TTL range the client accepts, in seconds: 0 to 2147483647, every TTL the record model
+/// holds.
+// Source: the create page says only "TTL in seconds" and states no range.
+// Observed against the live API of Yandex 360 on 2026-12-06 (creates of A records with the
+// `ttl` 0, 1, 59, 60, 299, 86400, 604800 and 2147483647): each was answered `200` and listed
+// with the TTL that was sent. A larger number was not tried; the record model has none (RFC
+// 2181 section 8). A TTL between two observed ones is taken to be accepted as they were.
+pub(super) const TTL_MIN: u32 = 0;
+pub(super) const TTL_MAX: u32 = 2_147_483_647;
 
 /// Most digits of the organization ID. The API states an integer (`orgId`, `integer`); lego holds
 /// it as an `int64`, which has at most 19 digits.
@@ -51,8 +55,8 @@ pub struct Yandex360Config {
     pub base_url: String,
     /// The numeric ID of the Yandex 360 organization. Required.
     pub org_id: String,
-    /// TTL of a new record, in seconds: 60 to 86400, default 300. The range is the client's own,
-    /// and the one a requested TTL is checked against: the documentation states none.
+    /// TTL of a new record, in seconds: 0 to 2147483647, default 300. The provider's API was
+    /// seen to accept both ends of the range and has no default TTL of its own.
     #[serde(default = "default_ttl")]
     pub ttl: RrsetTtl,
 }
@@ -90,7 +94,7 @@ impl Yandex360Config {
             RrsetTtl::Explicit(ttl) if (TTL_MIN..=TTL_MAX).contains(&ttl.as_secs()) => {
                 ttl.as_secs()
             }
-            RrsetTtl::Explicit(_) => return Err(config("ttl must be between 60 and 86400")),
+            RrsetTtl::Explicit(_) => return Err(config("ttl must be between 0 and 2147483647")),
             RrsetTtl::ProviderDefault => {
                 return Err(config(
                     "ttl cannot be provider_default: the provider has no default TTL of its own",

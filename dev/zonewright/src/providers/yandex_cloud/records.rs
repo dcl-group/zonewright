@@ -50,32 +50,73 @@
 //! These are the presentation formats of the types (RFC 1035 section 5), which is what the
 //! canonical text of design section 4.3 is.
 //!
+//! TLSA is not on the page, and earlier versions of this client and of `PROVIDERS.md` concluded
+//! from that, and from the record-level implementation before them, that "the API does not
+//! accept TLSA". Observed against the live API of Yandex Cloud on 2026-12-06 (a plain
+//! `updateRecordSets` request, then the listing): a TLSA record set with the data `3 1 1` and 64
+//! hexadecimal digits was accepted (`200`, the operation done) and listed as sent. The
+//! documentation and the observed behavior disagree; the code follows the observation: TLSA is
+//! in `record_types`, read with the strict parser and written as its canonical text (usage,
+//! selector, matching type, the association data in lowercase hexadecimal: RFC 6698 section
+//! 2.2). A second probe and the client's live test of the same day: the zone's name servers
+//! serve a TLSA set as written.
+//!
 //! Names inside values. The page's examples for CNAME, MX, NS, PTR, SRV, SVCB, HTTPS and SOA
 //! spell names absolute with the trailing dot; the fields are described as an "FQDN". The page
 //! never says what a name without the trailing dot inside a value means, and never mentions `@`.
 //! Its ANAME section shows dotless names that are plainly absolute (`example.com.website.
 //! yandexcloud.net`, and `10 mx.example.com` for the zone `example.com.`); the sentence "The
 //! service uses MASTER FILES format", in which a dotless name would be relative to the zone,
-//! stands in the TXT section and speaks of `;`, quotes and spaces in TXT. So a value whose name
-//! lacks the trailing dot (one that reads differently relative to the zone than absolute), and
-//! `@`, are non-canonical data (design section 4.9): never read as relative, never read as
-//! absolute, never equal to a canonical value, so a `set_rrset` that asks for a canonical value
-//! replaces them rather than answering `Unchanged`, and a listing shows the provider's text.
+//! stands in the TXT section and speaks of `;`, quotes and spaces in TXT.
+//!
+//! Observed against the live API of Yandex Cloud on 2026-12-06 (plain `updateRecordSets`
+//! requests, the listing, and the answers of the zone's two name servers): the CNAME data
+//! `target.example.net` and `www` and the MX data `10 mx.example.net`, without the trailing dot,
+//! are accepted and listed as sent, and the name servers serve them as the absolute names
+//! `target.example.net.`, `www.` and `mx.example.net.`, not as names relative to the zone. So,
+//! unlike a master file, a name inside a value is absolute with or without the dot.
+//!
+//! A second probe of the same day showed the same for the SRV data `10 20 5060
+//! sip.example.net` and the HTTPS data `1 svc.example.net alpn=h2`: accepted, listed as sent,
+//! served with the targets `sip.example.net.` and `svc.example.net.`. The NS data
+//! `ns.example.net` was accepted and listed as sent too, but what is served for it was not
+//! seen: the set is a delegation, which a server states in the authority section, and the
+//! probe read the answer section. `@` as a CNAME value is refused (`400`, code 3,
+//! "RecordSet.data\[0\] is invalid").
+//!
+//! [`read_content`] therefore reads a CNAME, MX, SRV, HTTPS or SVCB value whose name lacks the
+//! trailing dot as the canonical absolute name, the value DNS serves and the inspector sees.
+//! SVCB itself was not asked: it is read like HTTPS because the two share one presentation and
+//! wire format (RFC 9460 section 9) and the record types page describes them as one form; that
+//! is an inference, recorded as one. The provider's text is not rewritten for that: a
+//! `set_rrset` that asks for the canonical value finds it held and answers `Unchanged`, and a
+//! write that changes another member of the set sends this one back verbatim, as read. For NS
+//! (accepted, the served form not seen), PTR and ANAME (not asked), and for `@` in a value of
+//! any type, the value stays non-canonical data (design section 4.9): never read as relative,
+//! never read as absolute, never equal to a canonical value, so a `set_rrset` that asks for a
+//! canonical value replaces it rather than answering `Unchanged`, and a listing shows the
+//! provider's text.
 //!
 //! TXT is read by `txt::read_txt`, the rule the TXT value operations read by too: the TXT
 //! section's master-file statement ("The space character serves as a separator. If an input
 //! string has spaces, it will be perceived as multiple strings."), unquoted text with spaces
-//! being several strings. Data that rule leaves undecided are non-canonical.
+//! being several strings, which is what the name servers were seen to serve (`txt.rs` has the
+//! table). Data that rule leaves undecided are non-canonical.
 //!
 //! A value is written as its canonical text, names absolute with the trailing dot as in the
 //! page's examples, with these limits, each checked by [`write_content`]:
 //!
-//! - Escapes. No source says how the API treats a backslash escape. A value whose canonical text
-//!   needs one (a TXT or CAA value with `"`, `\` or a byte outside printable ASCII; a name with
-//!   such a label) is not sent; the page also says "Only ASCII characters are supported".
-//!   Printable ASCII TXT without `"` and `\`, spaces included, is sent as quoted 255-octet chunks
-//!   ("Chunks longer than 255 characters are split automatically", same page; design section
-//!   11.2).
+//! - Escapes. A TXT value is sent as quoted 255-octet chunks ("Chunks longer than 255
+//!   characters are split automatically", same page; design section 11.2) with the escapes of
+//!   the canonical text: `\"`, `\\`, and `\DDD` for every octet outside printable ASCII.
+//!   Observed on 2026-12-06 (`txt.rs`): the API takes each of the three inside a quoted string
+//!   and the name servers serve the octets they denote, while text outside ASCII as such is
+//!   refused (`400`, code 3; the page: "Only ASCII characters are supported"). A CAA value with
+//!   an escaped quote (`0 issue "ca.example.net; account=\"x\""`) was accepted and served as
+//!   written (second probe of the same day), so a CAA value whose canonical text needs `\"` is
+//!   sent. No other escape was observed outside TXT and no source describes one, so a CAA
+//!   value with `\` or a byte outside printable ASCII, and a name with a label that needs an
+//!   escape, are not sent.
 //! - Length. A data element is at most 1024 characters ([listRecordSets]; the page: "TXT records
 //!   have a maximum length of 1024 characters"), counted on the text sent.
 //! - CAA. Only the tags the page lists: `issue`, `issuewild`, `iodef`, `contactemail`,
@@ -89,13 +130,16 @@
 //! - ANAME. The page's example (`example.com.website.yandexcloud.net`) has no trailing dot; the
 //!   client writes the canonical name with the dot, the absolute form the page uses for CNAME,
 //!   to which ANAME "is similar", and reads a dotless name as non-canonical data, as above.
-//! - SOA is read only (design section 3.4); TLSA is not accepted by the API (it is not on the
-//!   page) and is not in `record_types`. A type the API lists that is outside `record_types` is
-//!   still listed, canonical where its text parses.
+//! - SOA is read only (design section 3.4). A type the API lists that is outside `record_types`
+//!   is still listed, canonical where its text parses.
 //!
-//! A canonical value read from the API that the caller asks for again is `Unchanged`, and the provider's text is left as it is; a write keeps
-//! every element it does not change verbatim as it was read, and the strict condition protects the
-//! set.
+//! A canonical value read from the API that the caller asks for again is `Unchanged`, and the
+//! provider's text is left as it is; a write keeps every element it does not change verbatim as
+//! it was read, and the strict condition protects the set.
+//!
+//! Two equal elements in one `data` are refused by the API (`400`, code 3, "Elements must be
+//! unique", observed on 2026-12-06). The record layer never sends a value the set already
+//! holds, so the client sends none.
 //!
 //! # Attributes the model does not carry
 //!
@@ -119,13 +163,13 @@ use crate::redact::Detail;
 use crate::rrsets::{self, Current, Found, Listing, Member, RrsetBase, SetTtl, Stored, WholeSet};
 
 use super::client::YandexCloud;
-use super::rrset::{RecordSet, data_of, relative, ttl_of};
+use super::rrset::{RecordSet, absolute, data_of, ttl_of};
 use super::txt::{MAX_DATA, read_txt};
 
 /// Longest data element.
 // Source: https://yandex.cloud/en/docs/dns/api-ref/DnsZone/listRecordSets (`data[]`: "The
 // maximum string length in characters for each value is 1024").
-const MAX_ELEMENT: usize = 1024;
+pub(super) const MAX_ELEMENT: usize = 1024;
 
 /// CAA tags the record types page lists.
 // Source: https://yandex.cloud/en/docs/dns/concepts/resource-record, CAA.
@@ -138,9 +182,17 @@ const CAA_TAGS: &[&str] = &[
 ];
 
 /// A value as the API returned it (see the module documentation): TXT by `txt::read_txt`; any
-/// other type by the strict parser, except that a value with a name that lacks the trailing dot
-/// (one that reads differently relative to `zone` than absolute), or with `@`, is non-canonical
-/// data.
+/// other type by the strict parser, names read as absolute. A CNAME, MX, SRV, HTTPS or SVCB
+/// value whose name lacks the trailing dot is the canonical absolute name. A value of another
+/// type with such a name (one that reads differently relative to `zone` than absolute), and a
+/// value of any type with `@`, are non-canonical data.
+///
+/// Observed against the live API of Yandex Cloud on 2026-12-06 (plain `updateRecordSets`
+/// requests, the listing, the answers of the zone's two name servers): the CNAME data
+/// `target.example.net` and `www`, the MX data `10 mx.example.net`, the SRV data `10 20 5060
+/// sip.example.net` and the HTTPS data `1 svc.example.net alpn=h2` are listed as sent and
+/// served with the names `target.example.net.`, `www.`, `mx.example.net.`, `sip.example.net.`
+/// and `svc.example.net.`. SVCB was not asked; it is read like HTTPS (module documentation).
 // Source: https://yandex.cloud/en/docs/dns/concepts/resource-record (read 2026-11-15): names in
 // the examples absolute with the trailing dot, fields described as "FQDN"; nothing on dotless
 // names or `@` inside values; the dotless ANAME section examples are absolute.
@@ -158,7 +210,17 @@ pub(super) fn read_content(zone: &DomainName, rtype: RecordType, content: &str) 
             .as_ref()
             != Some(&absolute)
     {
-        return RecordData::non_canonical(content);
+        let observed = matches!(
+            rtype,
+            RecordType::CNAME
+                | RecordType::MX
+                | RecordType::SRV
+                | RecordType::HTTPS
+                | RecordType::SVCB
+        ) && !content.split_ascii_whitespace().any(|field| field == "@");
+        if !observed {
+            return RecordData::non_canonical(content);
+        }
     }
     absolute
 }
@@ -166,7 +228,14 @@ pub(super) fn read_content(zone: &DomainName, rtype: RecordType, content: &str) 
 /// The API's text for a value, or `None` when the client cannot send it (see the module
 /// documentation).
 pub(super) fn write_content(rtype: RecordType, data: &RecordData) -> Option<String> {
-    if !data.is_canonical() || data.as_str().contains('\\') {
+    // The escapes of the canonical text are established for TXT, and `\"` alone for CAA.
+    let text = data.as_str();
+    let escapes_known = match rtype {
+        RecordType::TXT => true,
+        RecordType::CAA => !text.replace("\\\"", "").contains('\\'),
+        _ => !text.contains('\\'),
+    };
+    if !data.is_canonical() || !escapes_known {
         return None;
     }
     let text = match rtype {
@@ -178,6 +247,7 @@ pub(super) fn write_content(rtype: RecordType, data: &RecordData) -> Option<Stri
         | RecordType::NS
         | RecordType::PTR
         | RecordType::SRV
+        | RecordType::TLSA
         | RecordType::TXT => Some(data.as_str().to_owned()),
         RecordType::CAA => caa_content(data),
         RecordType::SVCB | RecordType::HTTPS => svcb_content(data),
@@ -344,7 +414,7 @@ impl WholeSet for YandexCloud {
                 let mut set = Map::new();
                 set.insert(
                     "name".into(),
-                    Value::String(relative(zone, name)?.to_owned()),
+                    Value::String(absolute(zone, name)?.to_owned()),
                 );
                 set.insert("type".into(), Value::String(type_name.clone()));
                 set.insert("ttl".into(), Value::String(ttl.to_string()));
@@ -405,10 +475,13 @@ fn replaced(prior: &RecordSet, data: Vec<Value>, ttl: SetTtl) -> Value {
     Value::Object(set)
 }
 
-/// The owner name of a listed record set. A name with the trailing dot is absolute, `@` is the
-/// apex, and any other text is relative to the zone, as the API takes names (`rrset.rs`).
-/// Text without the trailing dot that ends with the zone's own name could be either an absolute
-/// name or a relative one, and is not interpreted: `None`, which the listing reports as skipped.
+/// The owner name of a listed record set. A name with the trailing dot is absolute, the only
+/// form the API was seen to return (observed on 2026-12-06, `rrset.rs`: the listing and
+/// `getRecordSet` state every name absolute with the trailing dot, whatever form it was sent
+/// in). The other forms are read defensively and were never observed in an answer: `@` is the
+/// apex, and any other text is relative to the zone, as the API takes names without the dot in
+/// a request. Text without the trailing dot that ends with the zone's own name is not
+/// interpreted: `None`, which the listing reports as skipped.
 // Source: https://yandex.cloud/en/docs/dns/api-ref/DnsZone/listRecordSets (`name`: "Domain
 // name"; the filter example `name="works.on.my.machine."` spells a name absolute with the
 // dot); lego yandexcloud.go:136 (names relative to the zone).
@@ -538,9 +611,38 @@ mod tests {
             send(RecordType::CAA, "0 issuemail \"ca.example.net\""),
             None
         );
-        assert_eq!(send(RecordType::TXT, "\"say \\\"hi\\\"\""), None);
+        // TXT: the escapes of the canonical text, `\DDD` for an octet outside printable ASCII.
+        assert_eq!(
+            send(RecordType::TXT, "\"say \\\"hi\\\"\"").as_deref(),
+            Some("\"say \\\"hi\\\"\"")
+        );
+        assert_eq!(
+            write_content(
+                RecordType::TXT,
+                &crate::record::Txt::new("caf\u{e9} \\".as_bytes())
+                    .unwrap()
+                    .to_data()
+                    .unwrap()
+            )
+            .as_deref(),
+            Some("\"caf\\195\\169 \\\\\"")
+        );
+        // No escape is established for another type.
+        assert_eq!(send(RecordType::CAA, "0 issue \"a\\\\b\""), None);
+        // An escaped quote in a CAA value was observed to be accepted and served as written.
+        assert_eq!(
+            send(
+                RecordType::CAA,
+                "0 issue \"ca.example.net; account=\\\"x\\\"\""
+            )
+            .as_deref(),
+            Some("0 issue \"ca.example.net; account=\\\"x\\\"\"")
+        );
         assert_eq!(send(RecordType::SOA, "a. b. 1 2 3 4 5"), None);
-        assert_eq!(send(RecordType::TLSA, "3 1 1 0a1b"), None);
+        assert_eq!(
+            send(RecordType::TLSA, "3 1 1 0A1B").as_deref(),
+            Some("3 1 1 0a1b")
+        );
         let long = format!("\"{}\"", "a".repeat(1100));
         assert_eq!(send(RecordType::TXT, &long), None);
         let fits = format!("\"{}\"", "a".repeat(1000));

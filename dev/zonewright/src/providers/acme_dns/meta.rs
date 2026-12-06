@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use crate::id::ProviderId;
 use crate::meta::{
-    Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
-    TtlSupport, TypeSet, ValueGuarantee,
+    Capabilities, ConfigField, FieldKind, JsonShape, Preconditions, ProviderDefaultTtl,
+    ProviderMeta, TtlSupport, TypeSet, ValueGuarantee,
 };
 
 /// The metadata of acme-dns.
@@ -23,6 +23,7 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     verified: false,
     default_propagation_timeout: Some(Duration::from_secs(60)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -42,7 +43,9 @@ const FIELDS: &[ConfigField] = &[
         key: "registrations",
         secret: true,
         required: true,
-        kind: FieldKind::Multiline,
+        kind: FieldKind::Json {
+            shape: JsonShape::ObjectOrArray,
+        },
         default: None,
         label: "Registrations (JSON)",
         help: "The answer of the server's register call: an object or an array of objects with username, password, subdomain and fulldomain; every challenge name needs a CNAME to its fulldomain.",
@@ -76,4 +79,6 @@ const CAPABILITIES: Capabilities = Capabilities {
     // The server's TTL is the only one: an add may ask for it.
     provider_default_ttl: ProviderDefaultTtl::Requestable,
     asynchronous: false,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

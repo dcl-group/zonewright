@@ -21,11 +21,12 @@ use crate::record::RecordType;
 pub(crate) static META: ProviderMeta = ProviderMeta {
     id: ProviderId::Gcore,
     name: "Gcore",
-    verified: false,
+    verified: true,
     // Source: lego providers/dns/internal/gcore/provider.go:19 (`DefaultPropagationTimeout =
     // 360 * time.Second`), which lego's Gcore provider uses (providers/dns/gcore/gcore.go).
     default_propagation_timeout: Some(Duration::from_secs(360)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -102,7 +103,10 @@ const CAPABILITIES: Capabilities = Capabilities {
     atomic_rrset_write: true,
     // One TTL per rrset (`InputRRSet.ttl`, `uint32`). No range is documented: the client takes
     // RFC 2181's and leaves a plan's minimum (`min_ttl` of the client's limits in the Gcore spec)
-    // to the API.
+    // to the API. Observed against the live API on 2026-12-05 (`live_gcore_probes`, a zone on
+    // the Free plan): a create with TTL 1 is refused with `400` ("You can not use ttl values
+    // less than 120s on the Free plan."), which the client reports as `Rejected`; one with TTL
+    // 2147483647 is stored and read back as written.
     ttl: TtlSupport::PerRrset {
         min: 1,
         max: 2_147_483_647,
@@ -111,4 +115,6 @@ const CAPABILITIES: Capabilities = Capabilities {
     // which a read shows as a number: there is no TTL of the provider's own to read or ask for.
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: false,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

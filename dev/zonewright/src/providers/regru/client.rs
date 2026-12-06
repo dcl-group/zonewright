@@ -8,7 +8,9 @@
 //! The domain's name is the key of every call, so there are no zone identifiers to cache and
 //! none to go stale.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::Mutex;
 
 use secrecy::{ExposeSecret as _, SecretString};
 
@@ -41,15 +43,24 @@ use super::config::{self, RegruConfig, RegruCredentials};
 /// a request (`ValueGuarantee::PerValue`); a writer outside this process can at worst cause a
 /// duplicate of our own value.
 ///
-/// The record-level operations cover A, AAAA and TXT, the types whose add function and listing
-/// form the documentation gives. Replacing an rrset is several requests (creates, then removals by
-/// content) and not atomic (`atomic_rrset_write` is false), and a writer outside this process that
-/// changes the rrset between the read and the writes is not detected
-/// (`Preconditions::ReadThenWrite`).
+/// The record-level operations cover A, AAAA, TXT, CNAME, MX, NS, SRV and CAA, and read HTTPS
+/// without writing it. Replacing an
+/// rrset is several requests (creates, then removals by content) and not atomic
+/// (`atomic_rrset_write` is false), and a writer outside this process that changes the rrset
+/// between the read and the writes is not detected (`Preconditions::ReadThenWrite`).
+///
+/// The API answers `success` for some adds it does not store: a TXT text the name already holds,
+/// and one that differs from a held text only in the case of letters. Every add and every removal
+/// is therefore followed by a read of the zone, and an operation reports a change only when that
+/// read shows it. A TXT value that cannot be stored next to its case twin is `Error::Rejected`.
 ///
 /// The API has no zone listing, so `list_zones` is unsupported. No add function has a TTL
 /// parameter: the zone's settings decide, and a requested TTL is refused. Every call is a `POST`,
-/// reads included; only the reads are repeated automatically.
+/// reads included; only the reads are repeated automatically, and only after a failure of the
+/// transport or an HTTP status that allows it. The API states its rate limit in a `200` answer,
+/// which ends the operation with `Error::RateLimited` and is never repeated by the client: a
+/// request sent during a refusal appears to prolong it. The default
+/// `min_request_interval_ms` of 3000 keeps one client within the documented limit.
 ///
 /// A zone is read whole, in one answer, before anything is written; a zone whose records do not
 /// fit the transport's 4 MiB limit cannot be used and fails with `Error::Protocol`.
@@ -59,6 +70,9 @@ pub struct Regru {
     pub(super) api: Api,
     /// The per-name locks of the context.
     pub(super) locks: NameLocks,
+    /// The TXT contents the TXT value operations last read at a name, for the check after a
+    /// removal that nothing else went with it (`txt.rs`).
+    pub(super) txt_seen: Mutex<HashMap<DomainName, Vec<String>>>,
 }
 
 impl fmt::Debug for Regru {
@@ -110,6 +124,7 @@ impl Regru {
                 SecretString::from(password.to_owned()),
             ),
             locks: ctx.locks().clone(),
+            txt_seen: Mutex::new(HashMap::new()),
             config,
         })
     }

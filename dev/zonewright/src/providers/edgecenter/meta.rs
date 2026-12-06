@@ -26,6 +26,7 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     // (providers/dns/edgecenter/edgecenter.go:38).
     default_propagation_timeout: Some(Duration::from_secs(360)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -122,4 +123,6 @@ const CAPABILITIES: Capabilities = Capabilities {
     // shows as a number: there is no TTL of the provider's own to read or ask for.
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: false,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

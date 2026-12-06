@@ -27,6 +27,7 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     // 1200").
     default_propagation_timeout: Some(Duration::from_secs(1200)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -122,4 +123,6 @@ const CAPABILITIES: Capabilities = Capabilities {
     // "no TTL of its own"; the client always sends a number.
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: false,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

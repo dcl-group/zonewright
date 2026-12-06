@@ -7,21 +7,25 @@
 //! requests, creates first and deletes last (the record layer decides the order). The record
 //! layer does the checks, takes the per-name lock, reads, evaluates the expectation and computes
 //! the requests; this file turns them into the API's calls, all addressed to the owner name
-//! itself (the zone, or the full name below it), as the TXT value operations are (`txt.rs`):
+//! itself (the zone, or the full name below it; for SRV the name the service belongs to, see
+//! "SRV" below), as the TXT value operations are (`txt.rs`):
 //!
-//! - read: the listings of the zone and of every subdomain the domain's answer states, every
-//!   page (`api::Api::zone_listings`), each record placed at its owner name (`names.rs`), then
-//!   the records of exactly the requested type at exactly the requested name. A record of the
-//!   requested type that may be at the name, or may be at another one, is `Error::Protocol`:
-//!   nothing is read, written or deleted on a guess;
+//! - read: the listings of the zone and of every subdomain the domain's answer states, and the
+//!   listing of the requested name when it is neither, every page (`api::Api::zone_listings`),
+//!   each record placed at its owner name (`names.rs`), then the records of exactly the
+//!   requested type at exactly the requested name. A record of the requested type that may be at
+//!   the name, or may be at another one, is `Error::Protocol`: nothing is read, written or
+//!   deleted on a guess;
 //! - create: `POST /v2/domains/{name}/dns-records`, sent once, with the type's fields and the
-//!   TTL the layer chose. A `404` is told apart by a lookup of the zone (`Error::ZoneNotFound`,
-//!   or the provider's refusal of the name);
+//!   TTL the layer chose. A `404` is told apart by a lookup of the zone: `Error::ZoneNotFound`,
+//!   or the name is not a subdomain yet; it is then added, the TXT record the provider puts at
+//!   a new subdomain is deleted, and the create is sent once more (`subdomains.rs`);
 //! - update: `PATCH /v2/domains/{name}/dns-records/{id}`, sent once. Its body is the create's
 //!   whole per-type object, so it carries the record's value (the new one for a CNAME replaced in
-//!   place, otherwise the value exactly as the listing stated it), the MX priority, and the TTL
-//!   (the requested one, otherwise the record's own as read). A `404` means the record went away
-//!   after the read: nothing was written, `Error::Conflict`, and the caller's repeat reads again;
+//!   place, otherwise the value exactly as the listing stated it), the MX priority or the SRV
+//!   fields, and the TTL (the requested one, otherwise the record's own as listed). A `404`
+//!   means the record went away after the read: nothing was written, `Error::Conflict`, and the
+//!   caller's repeat reads again;
 //! - delete: `DELETE /v2/domains/{name}/dns-records/{id}`, repeated by the transport
 //!   (idempotent). A `404` counts as done once a new read no longer shows the value: the domain
 //!   may have been deleted and created again with the value under a new identifier, which is
@@ -31,9 +35,10 @@
 //!
 //! Source of every row: the public API description, <https://timeweb.cloud/api-docs> (the
 //! OpenAPI document `https://timeweb.cloud/api-docs-data/bundle.json`, version `1.0.0`, read on
-//! 2026-11-14): the write side is the per-type request objects of the schema `create-dns-v2`,
-//! the body of the `v2` create and update; the read side is the listing's record schema
-//! `dns-record`, whose `data` has `value`, `priority` and `subdomain` only.
+//! 2026-11-14, and on 2026-12-06 for SRV): the write side is the per-type request objects of the
+//! schema `create-dns-v2`, the body of the `v2` create and update; the read side is the
+//! listing's record schema `dns-record`, whose `data` has `value`, `priority` and `subdomain`
+//! only, and for SRV the fields the live API was observed to list.
 //!
 //! | Type  | Written as                                   | Canonical text from the listing |
 //! | ----- | -------------------------------------------- | ------------------------------- |
@@ -41,27 +46,113 @@
 //! | AAAA  | `value`, "IPv6 address" (example `2001:db8::1`) | `value`                      |
 //! | CNAME | `value`, "canonical name (the target domain)" (1) | `value` (2)                |
 //! | MX    | `value`, "mail server name" (1), and `priority` | `<priority> <value>` (2)     |
+//! | SRV   | `service`, `protocol`, `priority`, `port`, `host` (1) (4) | `<priority> 0 <port> <host>` (2) (4) |
 //! | TXT   | `value`, "the record's text value" (3)       | `value` (3)                     |
 //!
 //! (1) Written without a trailing dot, as every example of the description spells a host name
 //! (`somedomain.ru`); never the root (a null MX: no source shows how the API takes it) and never
 //! a name whose canonical text needs a backslash escape. (2) A host name without a trailing dot
-//! is absolute, which is how `RecordData::parse` reads it. Assumption (not documented): that the
-//! API never states a host name relative to the domain; such a name would be read as absolute,
-//! which can only make a value compare unequal to what a caller expects, never delete a record
-//! that was not read. (3) TXT dialect `Raw` on write, `Auto` on read (design section 11.2), and
-//! only plain values are written (`Txt::is_plain`), as for the TXT value operations: how the API
-//! treats spaces, quotes, escapes and long values is not established.
+//! is absolute, which is how `RecordData::parse` reads it. Observed against the live API of
+//! Timeweb Cloud on 2026-12-06 (plain `POST`s and `GET`s, and queries of the zone's name
+//! servers): an MX record created with the value `mx.example.net` and a CNAME record created
+//! with `target.example.net` were listed with exactly these values, and the name servers served
+//! the CNAME target as `target.example.net.` and the SRV target `sip.example.net` as
+//! `sip.example.net.`; a name relative to the domain was not seen. (3) TXT dialect `Raw` on
+//! write, `Auto` on read (design section 11.2). Written is a value the API was observed to
+//! store as it is sent: printable ASCII without `"` and `\`, with no space at either end and
+//! no two spaces in a row, of any length (`txt.rs` has the rule and the observations). A value
+//! of more than 255 octets is one `value` in the API and several strings in the DNS; it reads
+//! back as the one value it is. (4) See "SRV".
 //!
 //! Text the parser refuses (an MX without a whole-number `priority`, an address that does not
 //! parse) is kept as non-canonical data (design section 4.9): listed, compared by text, written
 //! back only as it is.
 //!
-//! SRV is not a record-level type here: its create object (`service`, `protocol`, `priority`,
-//! `port`, `host`) has no weight, and the listing documents no field for its port and target, so
-//! an SRV record can neither be written nor read in full. A listing carries an SRV record, and
-//! any type the description does not name, with its `value` through the strict parser, which
-//! normally keeps it as non-canonical data.
+//! A type the description does not name is carried by a listing with its `value` through the
+//! strict parser, which normally keeps it as non-canonical data; it is not a record-level type.
+//!
+//! # SRV
+//!
+//! Observed against the live API of Timeweb Cloud on 2026-12-06 (plain requests, `api.rs`): an
+//! SRV record is created through the path of the name its service belongs to, with the service
+//! and the protocol as fields: `POST /v2/domains/label.<zone>/dns-records` with `{"type":
+//! "SRV", "service": "_sip", "protocol": "_tcp", "priority": 10, "port": 5060, "host":
+//! "sip.example.net"}` made the record the name servers served as `_sip._tcp.label.<zone>. SRV
+//! 10 0 5060 sip.example.net.`. A body with `weight` was refused (`400`, "property weight should
+//! not exist"), and the served weight was 0. The record was listed with `data.host`,
+//! `data.port`, `data.priority`, `data.service` (`_sip`) and `data.protocol` (`_TCP`, in upper
+//! case), without `data.value`, and deleted through the path of `label.<zone>`.
+//!
+//! So, for an rrset of type SRV at the owner name `<service>.<protocol>.<name>`:
+//!
+//! - the two leftmost labels of the owner name are the `service` and the `protocol`, sent as the
+//!   name spells them (in lower case), and the rest is the name of every path. Both labels must
+//!   begin with an underscore, which the description requires of both fields ("must begin with
+//!   an underscore"); an SRV rrset at another name is `Error::InvalidInput` before any request;
+//! - the API has no field for the weight and serves 0, so only a value with the weight 0 can be
+//!   written; another weight is `Error::InvalidInput` before any request. A record reads as
+//!   `<priority> 0 <port> <host>.`;
+//! - the name of the path may need a subdomain like any other name (`subdomains.rs`); the
+//!   provider's TXT record is then looked for at that name, not at the owner name;
+//! - an update (a TTL change) sends the SRV object with the record's fields as listed, and a
+//!   delete names the record's identifier, both through the path of the name the service
+//!   belongs to: `live_timeweb_cloud_assumptions` did both against the live API on 2026-12-06
+//!   (`200` and `204`). Where that name begins with an underscore the path is the record's
+//!   owner name instead (`path_of`).
+//!
+//! # Records the provider accepts and does not publish
+//!
+//! A name whose leftmost label begins with an underscore takes records without being a
+//! subdomain, and cannot be made one (`subdomains.rs`). What the provider's name servers do
+//! with a record at such a name depends on its type. All of it observed against the live API of
+//! Timeweb Cloud on 2026-12-06, with plain requests of several probes, the listings, and queries
+//! of the zone's four name servers once all four answered with one SOA serial:
+//!
+//! - CNAME (`_acme-challenge.label`, `_c-label`), TXT (`_t-label`) and MX (`_mx-label`): served;
+//! - A (`_u-label`) and AAAA (`_u6-label`): the create is `201`, the record is in the listing of
+//!   its name, and every name server answers `NXDOMAIN` for the name, at every look. The zone
+//!   goes on being published (a TXT record created next to the AAAA record was served after
+//!   about 300 s);
+//! - SRV whose service belongs to such a name (created through the path of `_p-label.<zone>`
+//!   with the service `_sip` and the protocol `_tcp`, so of the owner
+//!   `_sip._tcp._p-label.<zone>`): the create is `201` and the record is listed, and **the name
+//!   servers then take no change of the zone at all while the record exists**. In two separate
+//!   runs the SOA serial stayed where it was and a TXT record created right after it was not
+//!   served within 15 minutes; the first time this happened the serial stood still for 36
+//!   minutes, while records were created and deleted, and moved on within five minutes of that
+//!   record being deleted; the second time the waiting TXT record was served 360 s after the
+//!   SRV record was deleted. A CNAME and an AAAA record at underscore names, tried alone the same
+//!   way, did not do this.
+//!
+//! So `set_rrset` refuses, with `Error::InvalidInput` and before any request:
+//!
+//! - an A or AAAA rrset at a name whose leftmost label begins with an underscore: the write
+//!   would report success for a record that never appears;
+//! - an SRV rrset whose service belongs to such a name (`_sip._tcp._p-label.<zone>`): the write
+//!   would stop the publication of the whole zone. An SRV rrset whose service belongs to the zone
+//!   or to an ordinary name is written.
+//!
+//! The refusals go by the name, since that is what was observed. A record of these kinds that
+//! another writer made is still read by `get_rrset` of its name and removed by `delete_rrset`,
+//! which for the SRV record is what lets the zone be published again: the delete goes through
+//! the path of the record's owner name (see `path_of`). `list_rrsets` shows the A and AAAA
+//! records only by `get_rrset` (their names are no subdomains) and reports such an SRV record
+//! in `skipped`, so an SRV entry in `skipped` at this provider is worth looking at when the
+//! zone has stopped changing.
+//!
+//! # Wildcards
+//!
+//! Observed against the live API of Timeweb Cloud on 2026-12-06 (plain requests and queries of
+//! the name servers): a create at `*.w.label.<zone>` was `404` while `w.label` was a subdomain
+//! and `*.w.label` was not; `POST /v1/domains/{zone}/subdomains/*.w.label` was `201`; the create
+//! was then `201`, the record was in the listing of `*.w.label.<zone>`, the domain's answer
+//! stated `*.w.label.<zone>` among its subdomains, and all four name servers answered a query
+//! for `x.w.label.<zone>` with the record. So a wildcard is a name like any other here: it
+//! needs its own subdomain, which the client adds when the create asks for it (and whose TXT
+//! record from the provider it deletes, `subdomains.rs`). The probe sent `*` in the path as it
+//! is; the client's URL builder sends it as `%2A`, which the live API took the same way
+//! (`live_timeweb_cloud_assumptions` of that day: the subdomain, the create, the listing and
+//! the delete of a wildcard A record, which the name servers served).
 //!
 //! # Attributes the model does not carry
 //!
@@ -72,33 +163,62 @@
 //! layer: a write without a TTL leaves every record's own, a write with one sets it on every
 //! record (design section 3.6).
 //!
-//! A record without `ttl` (optional in the create schema, absent or `null` in the listing) has
-//! the provider's choice and reads as `RrsetTtl::ProviderDefault`. A create that asks for the
-//! provider's default sends no `ttl`. Whether an update without `ttl` turns an explicit TTL into
-//! the provider's choice is not documented, so `ProviderDefaultTtl::ForNewRecords`: the record
-//! layer refuses a write that would need it, after the read and before any write.
+//! # TTL
+//!
+//! Observed against the live API of Timeweb Cloud on 2026-12-06 (plain `POST`s, `PATCH`es and
+//! `GET`s of one A record, `api.rs`): a record created without `ttl` was answered and listed
+//! with TTL 600; a `PATCH` without `ttl` set the TTL to 600, from 3600 and again from 120. Two
+//! things follow:
+//!
+//! - every update states the TTL the record is to have: the requested one, otherwise the
+//!   record's own as the listing stated it (the number itself, also one the model cannot hold).
+//!   An update never leaves the TTL out to keep it;
+//! - "the provider's default" is not a state a record can be in: the provider fills in the
+//!   number 600 when a record is written without `ttl`, and no listing was seen to state a
+//!   record without a TTL. Every record has an explicit TTL, which is
+//!   `ProviderDefaultTtl::Absent` (decided by the maintainer on 2026-12-06; design section 13.4,
+//!   item 25): a request for `RrsetTtl::ProviderDefault` is refused before any request, the
+//!   `ttl` setting is a number whose default is that 600, and every create states its TTL. A
+//!   record the listing states without `ttl` (the schema allows it; not observed) reads with no
+//!   TTL stated, and a record joining it is created with the `ttl` setting.
 //!
 //! # The listing of a zone
 //!
-//! The listing of a domain is "all user DNS records of a domain or subdomain"; whether the
-//! domain's listing includes the records of its subdomains is not stated. The description
-//! requires a record below the domain to be at a subdomain created beforehand, and the domain's
-//! answer (`GET /v1/domains/{zone}`, `domain.subdomains`, required) states every subdomain with
-//! its full name. `list_rrsets` therefore reads the zone's listing and the listing of every
-//! stated subdomain, takes each record once (by its identifier) and places it at its owner name
-//! (`names.rs`); a read of one name reads and places exactly the same way, so `get_rrset` of a
-//! name returns exactly the rrset the listing shows there. A record whose name is ambiguous is
-//! in `skipped` (`SkipReason::UnsupportedName`, under the zone's name), and so is every rrset
-//! such a record may belong to (`SkipReason::NotPlainRecords`, under its name): `get_rrset`
-//! answers `Error::Protocol` for those. A record at a name that is neither the zone nor a
-//! stated subdomain, and that the zone's listing does not show either, cannot be found: the
-//! description rules such a record out, while lego creates records without creating a
-//! subdomain first (see `api.rs`); only a live run tells whether the provider then creates the
-//! subdomain. The provider's "default DNS records" (`GET /v1/domains/{fqdn}/default-dns-records`)
-//! are a separate listing whose relation to the published zone is not described; they are not
-//! part of what this client reads or writes.
+//! Observed against the live API of Timeweb Cloud on 2026-12-06 (`api.rs`): the zone's listing
+//! holds the TXT records of every name of the zone (and SRV records without their names, see
+//! below), and the listing of a name holds the records of the other types at exactly that name. The domain's answer (`GET /v1/domains/{zone}`,
+//! `domain.subdomains`, required) states every subdomain with its full name. `list_rrsets`
+//! therefore reads the zone's listing and the listing of every stated subdomain, takes each
+//! record once (by its identifier) and places it at its owner name (`names.rs`); a read of one
+//! name reads and places the same way, so `get_rrset` of a name returns exactly the rrset the
+//! listing shows there. A record whose name is ambiguous is in `skipped`
+//! (`SkipReason::UnsupportedName`, under the zone's name), and so is every rrset such a record
+//! may belong to (`SkipReason::NotPlainRecords`, under its name): `get_rrset` answers
+//! `Error::Protocol` for those.
 //!
-//! Every read costs the domain's answer plus one listing per subdomain (and per page).
+//! What `list_rrsets` cannot enumerate: a record of a type other than TXT at a name that is not
+//! the zone and not among the subdomains the domain's answer states. The API offers no list of
+//! such names, and they exist: a name whose leftmost label begins with an underscore takes
+//! records without being a subdomain (an A record at `_u-label`, a CNAME at
+//! `_acme-challenge.www`), and so may a name whose subdomain was deleted. The listing of the
+//! zone is silent about these records; it reports nothing in `skipped` for them, because it
+//! does not learn that they exist. An SRV record is found when the name its service belongs to
+//! is the zone or a stated subdomain; one whose service belongs to another name is known to
+//! exist, because the zone's listing states every SRV record without its name, and is reported
+//! in `skipped` (`SkipReason::UnsupportedName`, under the zone's name), since no listing the
+//! zone's read makes says where it is (`names.rs`, "SRV records in the zone's listing"). `get_rrset`, and the read every write begins with, do find
+//! all of them: they ask the listing of the requested name itself, where `404` means that the
+//! name holds nothing but, possibly, TXT records. So for such a name `get_rrset` can return an
+//! rrset that `list_rrsets` does not show. TXT records are complete in both.
+//!
+//! The provider's "default DNS records" (`GET /v1/domains/{fqdn}/default-dns-records`) are a
+//! separate listing whose relation to the published zone is not described; they are not part of
+//! what this client reads or writes.
+//!
+//! Every read costs the domain's answer plus one listing per subdomain (and per page), and for
+//! a read of a name that is not a subdomain one listing more; a listing of the zone asks one
+//! listing more for each distinct service and protocol of the SRV records that no subdomain's
+//! listing placed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -108,13 +228,13 @@ use crate::locks::NameLocks;
 use crate::meta::Capabilities;
 use crate::name::{DomainName, TargetName};
 use crate::provider::{SkipReason, ZoneListing};
-use crate::record::{Mx, RecordData, RecordType, RrsetTtl, Ttl, Txt, TxtDialect};
+use crate::record::{Mx, RecordData, RecordType, RrSet, RrsetTtl, Srv, Ttl, Txt, TxtDialect};
 use crate::redact::Detail;
 use crate::rrsets::{
     self, Listing, Neighbors, PerRecord, RecordUpdate, RecordsRead, RrsetBase, SetTtl, Step, Stored,
 };
 
-use super::api::{Created, Deleted, NewRecord, Record, Updated};
+use super::api::{Deleted, NewRecord, Record, Updated};
 use super::client::TimewebCloud;
 use super::names::{self, Owner};
 
@@ -137,6 +257,7 @@ pub(super) fn read_record(rtype: RecordType, record: &Record) -> RecordData {
         RecordType::AAAA => read_aaaa(value),
         RecordType::CNAME => read_cname(value),
         RecordType::MX => read_mx(record, value),
+        RecordType::SRV => read_srv(record, value),
         RecordType::TXT => read_txt(value),
         other => read_other(other, value),
     }
@@ -182,7 +303,24 @@ fn read_txt(value: &str) -> RecordData {
     RecordData::from_provider(RecordType::TXT, value, None, TXT_READ)
 }
 
-/// SRV and every type the description does not name: `value` through the strict parser.
+/// SRV: `priority`, `port` and the target in `host`, with the weight 0. A record that lacks one
+/// of the three is non-canonical data: its `host`, or its `value` when it states that instead.
+// Observed against the live API of Timeweb Cloud on 2026-12-06 (module documentation, "SRV"):
+// the listing states `data.host`, `data.port` and `data.priority` and no weight, and the name
+// servers served the weight 0.
+fn read_srv(record: &Record, value: &str) -> RecordData {
+    match (record.priority(), record.port(), record.host()) {
+        (Some(priority), Some(port), Some(host)) => RecordData::from_provider(
+            RecordType::SRV,
+            &format!("{priority} 0 {port} {host}"),
+            None,
+            TXT_READ,
+        ),
+        (_, _, host) => RecordData::non_canonical(host.unwrap_or(value)),
+    }
+}
+
+/// Every type the description does not name: `value` through the strict parser.
 // Source: none for the text form (the listing documents only `value` and `priority`); text the
 // parser refuses is carried as non-canonical data, which is harmless for a type that is only
 // listed.
@@ -192,22 +330,28 @@ fn read_other(rtype: RecordType, value: &str) -> RecordData {
 
 // ---- Writing -------------------------------------------------------------------------------------
 
-/// A value as the API takes it: `value` and, for MX, `priority`.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Encoded {
-    /// The `value` field.
-    pub(super) value: String,
-    /// The MX `priority`.
-    pub(super) priority: Option<u64>,
-}
-
-impl Encoded {
-    fn value(value: String) -> Encoded {
-        Encoded {
-            value,
-            priority: None,
-        }
-    }
+/// A value as the API takes it: the fields of its type's object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Encoded {
+    /// A, AAAA, CNAME and TXT: `value`.
+    Value(String),
+    /// MX: `priority` and `value`.
+    Mx {
+        /// The preference.
+        priority: u64,
+        /// The exchange.
+        value: String,
+    },
+    /// SRV: `priority`, `port` and `host`; the service and the protocol come from the owner
+    /// name.
+    Srv {
+        /// The priority.
+        priority: u64,
+        /// The port.
+        port: u64,
+        /// The target.
+        host: String,
+    },
 }
 
 /// The API's fields for a canonical value of `rtype`, or `None` when the client cannot send it
@@ -221,6 +365,7 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
         RecordType::AAAA => write_aaaa(data),
         RecordType::CNAME => write_cname(data),
         RecordType::MX => write_mx(data),
+        RecordType::SRV => write_srv(data),
         RecordType::TXT => write_txt(data),
         _ => None,
     }
@@ -230,14 +375,14 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
 // Source: `create-dns-v2` "A запись": `type`, `value` ("IPv4 address", example `192.168.1.0`)
 // required, `ttl` optional.
 fn write_a(data: &RecordData) -> Option<Encoded> {
-    Some(Encoded::value(data.as_str().to_owned()))
+    Some(Encoded::Value(data.as_str().to_owned()))
 }
 
 /// AAAA: the canonical address (RFC 5952) as `value`.
 // Source: `create-dns-v2` "AAAA запись": `type`, `value` ("IPv6 address", example
 // `2001:db8::1`) required, `ttl` optional.
 fn write_aaaa(data: &RecordData) -> Option<Encoded> {
-    Some(Encoded::value(data.as_str().to_owned()))
+    Some(Encoded::Value(data.as_str().to_owned()))
 }
 
 /// CNAME: the target, without its trailing dot, as `value`.
@@ -247,7 +392,7 @@ fn write_cname(data: &RecordData) -> Option<Encoded> {
     TargetName::parse(data.as_str())
         .ok()
         .and_then(|target| host(&target))
-        .map(Encoded::value)
+        .map(Encoded::Value)
 }
 
 /// MX: the preference as `priority`, the exchange, without its trailing dot, as `value`.
@@ -256,18 +401,36 @@ fn write_cname(data: &RecordData) -> Option<Encoded> {
 // the priority)", example 10) required, `ttl` optional.
 fn write_mx(data: &RecordData) -> Option<Encoded> {
     let mx = Mx::from_data(data).ok()?;
-    Some(Encoded {
-        priority: Some(u64::from(mx.preference)),
-        ..Encoded::value(host(&mx.exchange)?)
+    Some(Encoded::Mx {
+        priority: u64::from(mx.preference),
+        value: host(&mx.exchange)?,
     })
 }
 
-/// TXT: a plain value, itself, as `value`.
+/// SRV: `priority`, `port` and the target, without its trailing dot, as `host`; only a value
+/// whose weight is 0.
+// Source: `create-dns-v2` "SRV запись": `type`, `service`, `protocol`, `priority` ("the target
+// host's priority"), `port` ("the TCP or UDP port the service runs on") and `host` ("the
+// canonical name of the host that provides the service", example `somedomain.ru`) required,
+// `ttl` optional; no weight.
+// Observed against the live API of Timeweb Cloud on 2026-12-06 (module documentation, "SRV"):
+// a body with `weight` is refused, and the record is served with the weight 0.
+fn write_srv(data: &RecordData) -> Option<Encoded> {
+    let srv = Srv::from_data(data).ok().filter(|srv| srv.weight == 0)?;
+    Some(Encoded::Srv {
+        priority: u64::from(srv.priority),
+        port: u64::from(srv.port),
+        host: host(&srv.target)?,
+    })
+}
+
+/// TXT: a value the API stores as it is sent (`txt::sendable`), itself, as `value`; a value
+/// longer than 255 octets too, as one `value`.
 // Source: `create-dns-v2` "TXT запись": `type`, `value` ("the record's text value") required,
 // `ttl` optional; lego timewebcloud.go line 115 (commit `012a2c1e01`) sends the value unquoted.
 fn write_txt(data: &RecordData) -> Option<Encoded> {
-    let txt = Txt::from_data(data).ok().filter(Txt::is_plain)?;
-    TXT_WRITE.write(&txt).map(Encoded::value)
+    let txt = Txt::from_data(data).ok().filter(super::txt::sendable)?;
+    TXT_WRITE.write(&txt).map(Encoded::Value)
 }
 
 /// A host name as `value`: without its trailing dot, as the description's examples spell it;
@@ -282,17 +445,225 @@ fn host(name: &TargetName) -> Option<String> {
 
 // ---- The record layer ----------------------------------------------------------------------------
 
-/// What a write back needs of a listed record: its identifier, and its `value` and `priority`
-/// exactly as the listing stated them.
+/// Where the API takes an SRV record of the owner name `name`: the service and the protocol,
+/// which are the name's two leftmost labels, and the name of the path, which is the rest
+/// (module documentation, "SRV"). `None` when the name does not have that form within `zone`.
+fn srv_place(zone: &DomainName, name: &DomainName) -> Option<(String, String, DomainName)> {
+    let mut labels = name.labels();
+    let service = labels.next().filter(|label| label.starts_with('_'))?;
+    let protocol = labels.next().filter(|label| label.starts_with('_'))?;
+    let at = name.parent()?.parent()?;
+    at.is_within(zone)
+        .then(|| (service.to_owned(), protocol.to_owned(), at))
+}
+
+/// Whether the leftmost label of `name` begins with an underscore.
+fn underscore_name(name: &DomainName) -> bool {
+    name.labels()
+        .next()
+        .is_some_and(|label| label.starts_with('_'))
+}
+
+/// The name of the path of an update or a delete of a record of `rtype` read at `name`, and for
+/// an SRV record the other name to try when the first is answered "not found".
+///
+/// A record of another type is addressed by its own name. An SRV record is addressed by the
+/// name its service belongs to, except where that name begins with an underscore: then by its
+/// owner name. An SRV record read at a name without the two labels (one the listing states
+/// without service and protocol) is addressed by that name.
+// Observed against the live API of Timeweb Cloud on 2026-12-06: an SRV record of the owner
+// `_sip._tcp.label.<zone>`, `label` a subdomain, was updated (`200`) and deleted (`204`)
+// through the path of `label.<zone>` (`live_timeweb_cloud_assumptions`, the first probe). An
+// SRV record of the owner `_sip._tcp._p-label.<zone>`, created through the path of
+// `_p-label.<zone>`, which is no subdomain, was answered `404` `domain_not_found` to a
+// `DELETE` through that path and `204` through the path of its owner name (plain requests of
+// two later probes). The other path was tried in neither case, hence the second name: a delete
+// answered "not found" through the first is sent through the other before it counts as an
+// answer.
+fn path_of(
+    zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+) -> (DomainName, Option<DomainName>) {
+    if rtype == RecordType::SRV
+        && let Some((_, _, at)) = srv_place(zone, name)
+    {
+        return if at != *zone && underscore_name(&at) {
+            (name.clone(), Some(at))
+        } else {
+            (at, Some(name.clone()))
+        };
+    }
+    (name.clone(), None)
+}
+
+fn bad_srv_name() -> Error {
+    Error::InvalidInput {
+        detail: Detail::constant(
+            "the provider takes an SRV record by its service and protocol: the name must begin \
+             with two labels that each begin with an underscore, such as _sip._tcp",
+        ),
+        code: None,
+        maybe_applied: false,
+    }
+}
+
+/// What `set_rrset` refuses before any request for an rrset this API cannot hold or does not
+/// publish: an A or AAAA rrset at a name whose leftmost label begins with an underscore, an SRV
+/// rrset whose service belongs to such a name (module documentation, "Records the provider
+/// accepts and does not publish"), an SRV rrset at a name without the service and protocol
+/// labels, and an SRV value with a weight other than 0 (module documentation, "SRV"). The record layer's own checks follow.
+pub(super) fn check_set(zone: &DomainName, rrset: &RrSet) -> Result<(), Error> {
+    if !rrset.name().is_within(zone) {
+        return Ok(());
+    }
+    if matches!(rrset.rtype(), RecordType::A | RecordType::AAAA) && underscore_name(rrset.name()) {
+        return Err(Error::InvalidInput {
+            detail: Detail::constant(
+                "the provider accepts an A or AAAA record at a name that begins with an \
+                 underscore and its name servers never serve it (observed on 2026-12-06), so \
+                 it is not written",
+            ),
+            code: None,
+            maybe_applied: false,
+        });
+    }
+    if rrset.rtype() != RecordType::SRV {
+        return Ok(());
+    }
+    let Some((_, _, at)) = srv_place(zone, rrset.name()) else {
+        return Err(bad_srv_name());
+    };
+    if at != *zone && underscore_name(&at) {
+        return Err(Error::InvalidInput {
+            detail: Detail::constant(
+                "the provider accepts an SRV record whose service belongs to a name that begins \
+                 with an underscore and then publishes no change of the whole zone while the \
+                 record exists (observed on 2026-12-06), so it is not written",
+            ),
+            code: None,
+            maybe_applied: false,
+        });
+    }
+    let weighted = rrset
+        .records()
+        .iter()
+        .filter_map(|data| Srv::from_data(data).ok())
+        .any(|srv| srv.weight != 0);
+    if weighted {
+        return Err(Error::InvalidInput {
+            detail: Detail::constant(
+                "the provider's API has no field for the weight of an SRV record and serves 0; \
+                 only a value with the weight 0 can be written",
+            ),
+            code: None,
+            maybe_applied: false,
+        });
+    }
+    Ok(())
+}
+
+/// The body of a create or an update: the fields of `encoded` for the type spelled
+/// `type_name`, for SRV with the `service` and the `protocol`.
+fn body<'a>(
+    type_name: &'a str,
+    encoded: &'a Encoded,
+    service: Option<(&'a str, &'a str)>,
+    ttl: Option<u32>,
+) -> NewRecord<'a> {
+    let record = NewRecord {
+        rtype: type_name,
+        ttl,
+        ..NewRecord::default()
+    };
+    match encoded {
+        Encoded::Value(value) => NewRecord {
+            value: Some(value),
+            ..record
+        },
+        Encoded::Mx { priority, value } => NewRecord {
+            value: Some(value),
+            priority: Some(*priority),
+            ..record
+        },
+        Encoded::Srv {
+            priority,
+            port,
+            host,
+        } => NewRecord {
+            service: service.map(|(service, _)| service),
+            protocol: service.map(|(_, protocol)| protocol),
+            priority: Some(*priority),
+            port: Some(*port),
+            host: Some(host),
+            ..record
+        },
+    }
+}
+
+/// What a write back needs of a listed record: its identifier, its TTL and the fields of its
+/// type exactly as the listing stated them.
 #[derive(Clone, Debug)]
 pub(crate) struct Handle {
     /// The identifier; the listing's schema allows a record without one, which can be read but
     /// neither changed nor deleted.
     id: Option<u64>,
+    /// `ttl` as stated, in seconds: what an update that keeps the TTL sends (module
+    /// documentation, "TTL").
+    ttl: Option<u32>,
     /// `data.value` as stated.
     value: Option<String>,
     /// `data.priority` as stated, when a non-negative whole number.
     priority: Option<u64>,
+    /// `data.port` as stated, when a non-negative whole number.
+    port: Option<u64>,
+    /// `data.host` as stated.
+    host: Option<String>,
+}
+
+impl Handle {
+    fn of(record: &Record) -> Handle {
+        Handle {
+            id: record.id(),
+            ttl: record.ttl(),
+            value: record.value().map(str::to_owned),
+            priority: record.priority(),
+            port: record.port(),
+            host: record.host().map(str::to_owned),
+        }
+    }
+
+    /// The fields of the record's type as listed, for a body that writes them back. An error
+    /// when the listing does not state what the type's object requires.
+    fn listed(&self, rtype: RecordType) -> Result<Encoded, Error> {
+        if rtype == RecordType::SRV {
+            return match (self.priority, self.port, self.host.clone()) {
+                (Some(priority), Some(port), Some(host)) => Ok(Encoded::Srv {
+                    priority,
+                    port,
+                    host,
+                }),
+                _ => Err(protocol(
+                    "the provider lists the SRV record without a usable priority, port or host, \
+                     so it cannot be written back",
+                )),
+            };
+        }
+        let value = self
+            .value
+            .clone()
+            .ok_or_else(|| protocol("the provider lists the record without its value"))?;
+        if rtype != RecordType::MX {
+            return Ok(Encoded::Value(value));
+        }
+        match self.priority {
+            Some(priority) => Ok(Encoded::Mx { priority, value }),
+            None => Err(protocol(
+                "the provider lists the MX record without a usable priority, so it cannot be \
+                 written back",
+            )),
+        }
+    }
 }
 
 impl RrsetBase for TimewebCloud {
@@ -343,40 +714,36 @@ fn identifier(record: &Stored<Handle>) -> Result<u64, Error> {
     })
 }
 
-/// The `value` and `priority` an update of `record` sends: the new data's encoding, or the
-/// record's own as listed. An error for an update the client cannot write: the listing states
-/// no value to send back, or an MX record without a usable priority.
+/// The fields an update of `record` sends: the new data's encoding, or the record's own as
+/// listed. An error for an update the client cannot write: the listing does not state what the
+/// type's object requires (a value, an MX priority, the SRV fields).
 fn written_back(
     rtype: RecordType,
     record: &Stored<Handle>,
     update: &RecordUpdate<'_>,
-) -> Result<(String, Option<u64>), Error> {
+) -> Result<Encoded, Error> {
     if update.enable {
         // Every record this client reads is enabled, so the layer never asks for this.
         return Err(protocol("the provider has no disabled records to enable"));
     }
-    let (value, priority) = match update.data {
-        Some(data) => {
-            let encoded = encode(rtype, data).ok_or_else(not_sendable)?;
-            (encoded.value, encoded.priority)
-        }
-        // The body is the whole object: the value goes back exactly as it was listed.
-        None => (
-            record
-                .handle
-                .value
-                .clone()
-                .ok_or_else(|| protocol("the provider lists the record without its value"))?,
-            record.handle.priority,
-        ),
-    };
-    if rtype == RecordType::MX && priority.is_none() {
-        return Err(protocol(
-            "the provider lists the MX record without a usable priority, so it cannot be \
-             written back",
-        ));
+    match update.data {
+        Some(data) => encode(rtype, data).ok_or_else(not_sendable),
+        // The body is the whole object: the fields go back exactly as they were listed.
+        None => record.handle.listed(rtype),
     }
-    Ok((value, priority))
+}
+
+/// The `ttl` an update of `record` sends: the requested one, otherwise the record's own exactly
+/// as listed.
+// Observed against the live API of Timeweb Cloud on 2026-12-06 (plain `PATCH`es of one A
+// record): a body without `ttl` set the TTL to 600, from 3600 and again from 120. A `PATCH`
+// does not keep a TTL it does not state, so the TTL to keep is always sent; it is left out only
+// for a record the listing stated without one (not observed).
+fn update_ttl(record: &Stored<Handle>, update: &RecordUpdate<'_>) -> Option<u32> {
+    match update.ttl {
+        Some(ttl) => api_ttl(Some(ttl)),
+        None => record.handle.ttl,
+    }
 }
 
 impl PerRecord for TimewebCloud {
@@ -391,7 +758,7 @@ impl PerRecord for TimewebCloud {
         name: &DomainName,
         rtype: RecordType,
     ) -> Result<RecordsRead<Handle, Neighbors>, Error> {
-        let listings = self.api.zone_listings(zone).await?;
+        let listings = self.api.zone_listings(zone, Some(name)).await?;
         let mut records = Vec::new();
         let mut others = Vec::new();
         for placed in names::place(zone, &listings)? {
@@ -421,11 +788,7 @@ impl PerRecord for TimewebCloud {
                 // The API documents no disabled records.
                 enabled: true,
                 ttl: read_ttl(record.ttl()),
-                handle: Handle {
-                    id: record.id(),
-                    value: record.value().map(str::to_owned),
-                    priority: record.priority(),
-                },
+                handle: Handle::of(record),
             })
             .collect();
         Ok(RecordsRead {
@@ -444,31 +807,21 @@ impl PerRecord for TimewebCloud {
         ttl: SetTtl,
     ) -> Result<(), Error> {
         let encoded = encode(rtype, data).ok_or_else(not_sendable)?;
-        // The provider's default (requested, configured or as read) is sent as no `ttl`, and
-        // so is a TTL the read could not state: the provider decides.
-        let ttl = api_ttl(ttl.resolve(self.ttl));
+        // Always a number: the setting where the read stated no TTL for the set.
+        let ttl = api_ttl(ttl.resolve(self.ttl).or(Some(self.ttl)));
         let type_name = rtype.to_string();
-        let record = NewRecord {
-            rtype: &type_name,
-            value: &encoded.value,
-            priority: encoded.priority,
-            ttl,
-        };
-        match self.api.create_record(name, &record).await? {
-            Created::Done => Ok(()),
-            // Nothing was written. Either the domain does not exist (any more), or the provider
-            // does not take the name as a subdomain of it; only a lookup tells them apart.
-            Created::NotFound(refusal) => Err(if self.api.zone_exists(zone).await? {
-                refusal
-            } else {
-                Error::zone_not_found(zone.clone())
-            }),
+        if rtype == RecordType::SRV {
+            let (service, protocol, at) = srv_place(zone, name).ok_or_else(bad_srv_name)?;
+            let record = body(&type_name, &encoded, Some((&service, &protocol)), ttl);
+            return self.create_at(zone, &at, &record).await;
         }
+        let record = body(&type_name, &encoded, None, ttl);
+        self.create_at(zone, name, &record).await
     }
 
     async fn update(
         &self,
-        _zone: &DomainName,
+        zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
         _context: &Neighbors,
@@ -476,21 +829,16 @@ impl PerRecord for TimewebCloud {
         update: &RecordUpdate<'_>,
     ) -> Result<(), Error> {
         let id = identifier(record)?;
-        let (value, priority) = written_back(rtype, record, update)?;
+        let encoded = written_back(rtype, record, update)?;
+        let ttl = update_ttl(record, update);
         let type_name = rtype.to_string();
-        let body = NewRecord {
-            rtype: &type_name,
-            value: &value,
-            priority: if rtype == RecordType::MX {
-                priority
-            } else {
-                None
-            },
-            // A TTL that is not changed is sent as read: whether an update without one keeps it
-            // is not documented.
-            ttl: api_ttl(update.ttl.or(record.ttl)),
-        };
-        match self.api.update_record(name, id, &body).await? {
+        let place = srv_place(zone, name).filter(|_| rtype == RecordType::SRV);
+        let service = place
+            .as_ref()
+            .map(|(service, protocol, _)| (service.as_str(), protocol.as_str()));
+        let (at, _) = path_of(zone, name, rtype);
+        let body = body(&type_name, &encoded, service, ttl);
+        match self.api.update_record(&at, id, &body).await? {
             Updated::Done => Ok(()),
             // The record, or the domain, went away after the read; nothing was written.
             Updated::NotFound => Err(Error::Conflict {
@@ -509,7 +857,14 @@ impl PerRecord for TimewebCloud {
         record: &Stored<Handle>,
     ) -> Result<(), Error> {
         let id = identifier(record)?;
-        if let Deleted::NotFound = self.api.delete_record(name, id).await? {
+        let (at, other) = path_of(zone, name, rtype);
+        let mut answer = self.api.delete_record(&at, id).await?;
+        if let (Deleted::NotFound, Some(other)) = (&answer, &other) {
+            // An SRV record has two names a path can state, and which one the provider takes
+            // was observed to depend on the name its service belongs to (`path_of`).
+            answer = self.api.delete_record(other, id).await?;
+        }
+        if let Deleted::NotFound = answer {
             // The record is gone, or the domain is and was created again. Only a new read tells
             // them apart.
             let now = self.read(zone, name, rtype).await?;
@@ -528,22 +883,31 @@ impl PerRecord for TimewebCloud {
 
     /// Refuses, before the first write, a plan with a step this client cannot send: an update
     /// or a delete of a record the listing states without an identifier, an update whose body
-    /// cannot be written. Otherwise the steps before it (the creates come first for a type that
-    /// is not a singleton) would be applied and the set left half replaced.
+    /// cannot be written, a create of an SRV record at a name without the service and protocol
+    /// labels. Otherwise the steps before it (the creates come first for a type that is not a
+    /// singleton) would be applied and the set left half replaced.
     fn check_plan(
         &self,
-        _zone: &DomainName,
-        _name: &DomainName,
+        zone: &DomainName,
+        name: &DomainName,
         rtype: RecordType,
         _context: &Neighbors,
         steps: &[Step<'_, Handle>],
     ) -> Result<(), Error> {
+        let srv_without_place = rtype == RecordType::SRV && srv_place(zone, name).is_none();
         steps.iter().try_for_each(|step| match step {
             Step::Update { record, update } => {
                 identifier(record)?;
+                if srv_without_place {
+                    return Err(protocol(
+                        "the provider lists an SRV record at a name without its service and \
+                         protocol, so it cannot be written back",
+                    ));
+                }
                 written_back(rtype, record, update).map(|_| ())
             }
             Step::Delete(record) => identifier(record).map(|_| ()),
+            Step::Create { .. } if srv_without_place => Err(bad_srv_name()),
             Step::Create { .. } => Ok(()),
         })
     }
@@ -559,17 +923,14 @@ impl PerRecord for TimewebCloud {
 
 // ---- Listing -------------------------------------------------------------------------------------
 
-/// A record's TTL as listed: `ProviderDefault` for a record without one (the provider's
-/// choice), `None` for a number outside the model's range.
+/// A record's TTL as listed; `None` (not stated) for a record without one (a form the schema
+/// allows and the live API was not seen to state, module documentation, "TTL") and for a number
+/// outside the model's range.
 pub(super) fn read_ttl(secs: Option<u32>) -> Option<RrsetTtl> {
-    match secs {
-        None => Some(RrsetTtl::ProviderDefault),
-        Some(secs) => RrsetTtl::from_secs(secs).ok(),
-    }
+    secs.and_then(|secs| RrsetTtl::from_secs(secs).ok())
 }
 
-/// The `ttl` a create or an update sends: the number, or none for the provider's choice (and
-/// for a TTL the read could not state, which has always been sent as none).
+/// The `ttl` a create sends, or an update that changes the TTL: the number.
 pub(super) fn api_ttl(ttl: Option<RrsetTtl>) -> Option<u32> {
     ttl.and_then(RrsetTtl::explicit).map(Ttl::as_secs)
 }
@@ -586,10 +947,18 @@ struct Group {
 impl TimewebCloud {
     /// `list_rrsets`: the zone's listing and the listing of every subdomain the provider states
     /// for the zone, all pages, each record once, grouped by owner name and type (see the module
-    /// documentation).
+    /// documentation, which also says which records this cannot find).
     pub(super) async fn list_zone(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         rrsets::check_list(self, zone)?;
-        let listings = self.api.zone_listings(zone).await?;
+        let mut listings = self.api.zone_listings(zone, None).await?;
+        // The zone's listing states SRV records without their names; the ones no other listing
+        // placed may be at the zone itself, which the listing of that name settles (`names.rs`,
+        // "SRV records in the zone's listing").
+        for name in names::srv_owners_to_ask(zone, &listings)? {
+            if let Some(listed) = self.api.listing_of(&name).await? {
+                listings.push(listed);
+            }
+        }
         let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
         // The rrsets an ambiguous record may belong to: (name, type key).
         let mut uncertain: BTreeSet<(DomainName, String)> = BTreeSet::new();
@@ -652,9 +1021,11 @@ impl TimewebCloud {
 
 #[cfg(test)]
 mod tests {
-    use super::{Encoded, encode, read_record};
+    use super::{Encoded, body, check_set, encode, path_of, read_record, srv_place};
+    use crate::error::ErrorKind;
+    use crate::name::DomainName;
     use crate::providers::timeweb_cloud::api::Record;
-    use crate::record::{RecordData, RecordType};
+    use crate::record::{RecordData, RecordType, RrSet};
 
     fn record(rtype: &str, value: &str, priority: serde_json::Value) -> Record {
         serde_json::from_value(serde_json::json!({
@@ -787,14 +1158,14 @@ mod tests {
             (RecordType::TXT, "\"v1\"", "v1", None),
         ] {
             let encoded = encode(rtype, &data(rtype, text)).unwrap();
-            assert_eq!(
-                encoded,
-                Encoded {
+            let expected = match priority {
+                Some(priority) => Encoded::Mx {
+                    priority,
                     value: value.to_owned(),
-                    priority
                 },
-                "{rtype} {text}"
-            );
+                None => Encoded::Value(value.to_owned()),
+            };
+            assert_eq!(encoded, expected, "{rtype} {text}");
             // Read back through the same fields, the value is the same.
             let priority = priority.map_or(serde_json::Value::Null, |p| serde_json::json!(p));
             assert_eq!(read(rtype, value, priority), data(rtype, text), "{rtype}");
@@ -806,9 +1177,15 @@ mod tests {
         for (rtype, text) in [
             (RecordType::MX, "0 ."),
             (RecordType::CNAME, "a\\.b.example.net."),
-            (RecordType::TXT, "\"two words\""),
+            // What the API refuses or would change: a space at either end, `"`, `\`.
+            (RecordType::TXT, "\" lead\""),
+            (RecordType::TXT, "\"trail \""),
+            (RecordType::TXT, "\"two  spaces\""),
             (RecordType::TXT, "\"quo\\\"te\""),
+            (RecordType::TXT, "\"back\\\\slash\""),
+            // An SRV weight other than 0: the API has no field for it.
             (RecordType::SRV, "1 5 5060 sip.example.org."),
+            (RecordType::SRV, "1 0 5060 ."),
             (RecordType::CAA, "0 issue \"ca.example.net\""),
             (RecordType::NS, "ns1.example.net."),
             (RecordType::TLSA, "3 1 1 0a1b"),
@@ -819,5 +1196,232 @@ mod tests {
             );
         }
         assert!(encode(RecordType::A, &RecordData::non_canonical("x")).is_none());
+    }
+
+    /// TXT values the live API was observed to store as sent on 2026-12-06: with a space
+    /// inside, and of more than 255 octets, which goes out as one `value` and reads back, from
+    /// one `value`, as the same data.
+    #[test]
+    fn txt_values_with_spaces_and_long_values_are_sent_as_they_are() {
+        let long = "a".repeat(300);
+        for value in [
+            "two words",
+            "v=spf1 include:_spf.example.net ~all",
+            long.as_str(),
+        ] {
+            let wanted = crate::record::Txt::new(value).unwrap().to_data().unwrap();
+            assert_eq!(
+                encode(RecordType::TXT, &wanted),
+                Some(Encoded::Value(value.to_owned())),
+                "{value}"
+            );
+            let listed = read(RecordType::TXT, value, serde_json::Value::Null);
+            assert_eq!(listed, wanted, "{value}");
+        }
+    }
+
+    fn dn(s: &str) -> DomainName {
+        DomainName::parse(s).unwrap()
+    }
+
+    /// An SRV record as the live API was observed to list it on 2026-12-06 (invented values).
+    fn srv_listed() -> Record {
+        serde_json::from_value(serde_json::json!({
+            "data": {"host": "sip.example.net", "port": 5060, "priority": 10,
+                     "protocol": "_TCP", "service": "_sip"},
+            "id": 7001, "ttl": 600, "type": "SRV", "fqdn": "voice.example.org"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_srv_record_reads_with_the_weight_zero() {
+        let got = read_record(RecordType::SRV, &srv_listed());
+        assert!(got.is_canonical());
+        assert_eq!(got.as_str(), "10 0 5060 sip.example.net.");
+        // Without one of the three fields it is non-canonical data.
+        let partial: Record = serde_json::from_value(serde_json::json!({
+            "data": {"host": "sip.example.net", "priority": 10,
+                     "protocol": "_TCP", "service": "_sip"},
+            "id": 7001, "ttl": 600, "type": "SRV", "fqdn": "voice.example.org"
+        }))
+        .unwrap();
+        let got = read_record(RecordType::SRV, &partial);
+        assert!(!got.is_canonical());
+        assert_eq!(got.as_str(), "sip.example.net");
+    }
+
+    #[test]
+    fn an_srv_value_writes_the_observed_body() {
+        let value = data(RecordType::SRV, "10 0 5060 sip.example.net.");
+        let encoded = encode(RecordType::SRV, &value).unwrap();
+        assert_eq!(
+            encoded,
+            Encoded::Srv {
+                priority: 10,
+                port: 5060,
+                host: "sip.example.net".to_owned()
+            }
+        );
+        let sent =
+            serde_json::to_value(body("SRV", &encoded, Some(("_sip", "_tcp")), None)).unwrap();
+        // The body the live API accepted on 2026-12-06: no `weight`, no `value`, no `ttl`.
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "type": "SRV", "service": "_sip", "protocol": "_tcp",
+                "priority": 10, "port": 5060, "host": "sip.example.net"
+            })
+        );
+        // The bodies of the other types carry their own fields only.
+        let mx = encode(RecordType::MX, &data(RecordType::MX, "10 mx.example.net.")).unwrap();
+        assert_eq!(
+            serde_json::to_value(body("MX", &mx, None, Some(300))).unwrap(),
+            serde_json::json!({"type": "MX", "value": "mx.example.net", "priority": 10, "ttl": 300})
+        );
+        let a = encode(RecordType::A, &data(RecordType::A, "192.0.2.1")).unwrap();
+        assert_eq!(
+            serde_json::to_value(body("A", &a, None, None)).unwrap(),
+            serde_json::json!({"type": "A", "value": "192.0.2.1"})
+        );
+    }
+
+    #[test]
+    fn an_srv_name_gives_the_service_the_protocol_and_the_path() {
+        let zone = dn("example.org");
+        assert_eq!(
+            srv_place(&zone, &dn("_sip._tcp.voice.example.org")),
+            Some((
+                "_sip".to_owned(),
+                "_tcp".to_owned(),
+                dn("voice.example.org")
+            ))
+        );
+        assert_eq!(
+            srv_place(&zone, &dn("_sip._tcp.example.org")),
+            Some(("_sip".to_owned(), "_tcp".to_owned(), zone.clone()))
+        );
+        for name in [
+            "example.org",
+            "voice.example.org",
+            "_sip.example.org",
+            "_sip.tcp.example.org",
+            "sip._tcp.example.org",
+            "_tcp.example.org",
+        ] {
+            assert_eq!(srv_place(&zone, &dn(name)), None, "{name}");
+        }
+        // The two labels reach into the zone's own name: nothing is left for the path.
+        assert_eq!(
+            srv_place(&dn("_tcp.example.org"), &dn("_sip._tcp.example.org")),
+            None
+        );
+        // The path of an update or a delete, and the other name a delete tries.
+        let owner = dn("_sip._tcp.voice.example.org");
+        assert_eq!(
+            path_of(&zone, &owner, RecordType::SRV),
+            (dn("voice.example.org"), Some(owner.clone()))
+        );
+        assert_eq!(
+            path_of(&zone, &dn("_sip._tcp.example.org"), RecordType::SRV),
+            (zone.clone(), Some(dn("_sip._tcp.example.org")))
+        );
+        // Below a name that begins with an underscore: the owner name first (observed against
+        // the live API on 2026-12-06: the other path is "not found").
+        let hidden = dn("_sip._tcp._p.example.org");
+        assert_eq!(
+            path_of(&zone, &hidden, RecordType::SRV),
+            (hidden.clone(), Some(dn("_p.example.org")))
+        );
+        assert_eq!(path_of(&zone, &owner, RecordType::TXT), (owner, None));
+        assert_eq!(
+            path_of(&zone, &dn("voice.example.org"), RecordType::SRV),
+            (dn("voice.example.org"), None)
+        );
+    }
+
+    #[test]
+    fn an_srv_set_the_api_cannot_hold_is_refused_before_any_request() {
+        let zone = dn("example.org");
+        let set = |name: &str, values: &[&str]| {
+            RrSet::new(
+                dn(name),
+                RecordType::SRV,
+                None,
+                values.iter().map(|v| data(RecordType::SRV, v)),
+            )
+            .unwrap()
+        };
+        let kind = |rrset: &RrSet| check_set(&zone, rrset).map_err(|e| e.kind());
+        assert_eq!(
+            kind(&set(
+                "_sip._tcp.voice.example.org",
+                &["10 0 5060 sip.example.net."]
+            )),
+            Ok(())
+        );
+        // A weight other than 0, also beside a value that could be written.
+        assert_eq!(
+            kind(&set(
+                "_sip._tcp.voice.example.org",
+                &["10 0 5060 sip.example.net.", "10 20 5061 sip2.example.net."]
+            )),
+            Err(ErrorKind::InvalidInput)
+        );
+        // A name without the service and protocol labels.
+        assert_eq!(
+            kind(&set("voice.example.org", &["10 0 5060 sip.example.net."])),
+            Err(ErrorKind::InvalidInput)
+        );
+        // A service that belongs to a name beginning with an underscore: the record would stop
+        // the zone's publication (observed against the live API on 2026-12-06).
+        for name in ["_sip._tcp._p.example.org", "_sip._tcp._p.voice.example.org"] {
+            assert_eq!(
+                kind(&set(name, &["10 0 5060 sip.example.net."])),
+                Err(ErrorKind::InvalidInput),
+                "{name}"
+            );
+        }
+        // At the zone itself and below an ordinary name it is written.
+        assert_eq!(
+            kind(&set(
+                "_sip._tcp.example.org",
+                &["10 0 5060 sip.example.net."]
+            )),
+            Ok(())
+        );
+        // An A or AAAA set at a name that begins with an underscore is never served.
+        for (rtype, value) in [
+            (RecordType::A, "192.0.2.1"),
+            (RecordType::AAAA, "2001:db8::1"),
+        ] {
+            let at =
+                |name: &str| RrSet::new(dn(name), rtype, None, vec![data(rtype, value)]).unwrap();
+            assert_eq!(
+                check_set(&zone, &at("_u.example.org")).map_err(|e| e.kind()),
+                Err(ErrorKind::InvalidInput)
+            );
+            assert_eq!(
+                check_set(&zone, &at("u_v.example.org")).map_err(|e| e.kind()),
+                Ok(())
+            );
+        }
+        // A name outside the zone is the record layer's to refuse.
+        assert_eq!(
+            kind(&set(
+                "_sip._tcp.example.net",
+                &["10 20 5060 sip.example.net."]
+            )),
+            Ok(())
+        );
+        // Other types are not looked at.
+        let a = RrSet::new(
+            dn("voice.example.org"),
+            RecordType::A,
+            None,
+            vec![data(RecordType::A, "192.0.2.1")],
+        )
+        .unwrap();
+        assert_eq!(check_set(&zone, &a).map_err(|e| e.kind()), Ok(()));
     }
 }

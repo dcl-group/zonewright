@@ -107,7 +107,7 @@ pub(crate) struct Classified {
 
 impl Classified {
     /// An answer that was read, or a failure other than an unreadable answer.
-    fn of(answer: Answer) -> Classified {
+    pub(crate) fn of(answer: Answer) -> Classified {
         Classified {
             answer,
             unreadable: false,
@@ -124,15 +124,21 @@ impl Classified {
 }
 
 /// Maps the outcome of one exchange to an [`Answer`], noting an answer that could not be read.
-pub(crate) fn classify(outcome: Result<Reply, Failure>, ask: &Ask, mode: Mode) -> Classified {
-    match outcome {
-        Ok(reply) => classify_reply(&reply, ask, mode),
+/// The reply is handed back when there was one.
+pub(crate) fn classify(
+    outcome: Result<Reply, Failure>,
+    ask: &Ask,
+    mode: Mode,
+) -> (Classified, Option<Reply>) {
+    let classified = match &outcome {
+        Ok(reply) => classify_reply(reply, ask, mode),
         Err(Failure::Timeout) => Classified::of(Answer::Timeout),
         Err(Failure::Network(detail) | Failure::Other(detail)) => {
-            Classified::of(Answer::Failed(detail))
+            Classified::of(Answer::Failed(detail.clone()))
         }
-        Err(Failure::Unreadable(detail)) => Classified::unreadable(detail),
-    }
+        Err(Failure::Unreadable(detail)) => Classified::unreadable(detail.clone()),
+    };
+    (classified, outcome.ok())
 }
 
 fn classify_reply(reply: &Reply, ask: &Ask, mode: Mode) -> Classified {
@@ -285,7 +291,7 @@ mod tests {
 
     /// The public answer of a classification; the tests of the flag call [`super::classify`].
     fn classify(outcome: Result<Reply, Failure>, ask: &Ask, mode: Mode) -> Answer {
-        super::classify(outcome, ask, mode).answer
+        super::classify(outcome, ask, mode).0.answer
     }
 
     fn ask(name: &str, rtype: RecordType) -> Ask {
@@ -555,7 +561,8 @@ mod tests {
             )),
             &q,
             lookup,
-        );
+        )
+        .0;
         assert_eq!(
             read.answer,
             Answer::Failed("the answer could not be decoded".into())
@@ -566,7 +573,7 @@ mod tests {
             vec![bad("a.example.org")],
             vec![good.clone(), bad("a.example.org")],
         ] {
-            let read = super::classify(Ok(reply(0, false, records)), &q, lookup);
+            let read = super::classify(Ok(reply(0, false, records)), &q, lookup).0;
             assert_eq!(
                 read.answer,
                 Answer::Failed("invalid record data: broken".into())
@@ -576,7 +583,8 @@ mod tests {
         // The CNAME that stands in the way of another question.
         let txt = ask("a.example.org", RecordType::TXT);
         for mode in [SERVER, RESOLVER, lookup] {
-            let read = super::classify(Ok(reply(0, true, vec![bad("a.example.org")])), &txt, mode);
+            let read =
+                super::classify(Ok(reply(0, true, vec![bad("a.example.org")])), &txt, mode).0;
             assert!(matches!(read.answer, Answer::Failed(_)), "{mode:?}");
             assert!(read.unreadable, "{mode:?}");
         }
@@ -606,7 +614,7 @@ mod tests {
             (Ok(reply(3, false, vec![])), &q),
         ];
         for (outcome, question) in others {
-            let read = super::classify(outcome.clone(), question, lookup);
+            let read = super::classify(outcome.clone(), question, lookup).0;
             assert!(!read.unreadable, "{outcome:?}: {read:?}");
         }
     }

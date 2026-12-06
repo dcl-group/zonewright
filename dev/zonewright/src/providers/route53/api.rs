@@ -937,6 +937,7 @@ impl Api {
             },
             400 if RATE_CODES.contains(&code) => Error::RateLimited {
                 retry_after: None,
+                code: None,
                 maybe_applied: false,
             },
             400 if auth => Error::Auth {

@@ -612,10 +612,21 @@ async fn cloudflare_concurrent_adds_are_serialized() {
 /// and the read repeated: a removal never reports `NotPresent` for a value that is there. A
 /// write that meets the stale identifier fails cleanly with a retryable error and drops it; the
 /// next operation succeeds.
+///
+/// A records call under the identifier of a deleted zone was observed to be answered `403`
+/// with code 10000 (live API, 2026-12-06), which is what the mock answers; the `404` the
+/// client also understands is the mock's switch.
 #[tokio::test]
 async fn cloudflare_stale_zone_id() {
+    for not_found in [false, true] {
+        stale_zone_id(not_found).await;
+    }
+}
+
+async fn stale_zone_id(not_found: bool) {
     let (mock, client) = setup().await;
     let control = mock.control();
+    control.set_unknown_zone_not_found(not_found);
     for value in ["v1", "v2"] {
         add(&client, value).await.unwrap();
     }
@@ -1005,11 +1016,175 @@ async fn cloudflare_txt_dialect() {
         );
     }
     assert_eq!(writes(&mock), 0);
-    // Values the client's dialect cannot carry are refused before any request.
-    for bad in ["two words", "quo\"te", "back\\slash", "caf\u{e9}"] {
-        let e = add(&client, bad).await.unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{bad}: {e:?}");
+}
+
+/// TXT content in each form that was tried against the live API on 2026-12-06 (the client's
+/// `records.rs`, "TXT content"), as the API stored it: every form reads as the value the name
+/// server served, at both levels, and a value the zone holds in any form is not written
+/// again. Unquoted content with a backslash is the exception: it is non-canonical data and
+/// matches no value.
+#[tokio::test]
+async fn cloudflare_txt_content_reads_as_observed() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let forms = [
+        ("plain", "plain"),
+        ("two words", "two words"),
+        ("semi;colon", "semi;colon"),
+        (r#""quoted plain""#, "quoted plain"),
+        (r#""two words 2""#, "two words 2"),
+        (r#""semi;colon2""#, "semi;colon2"),
+        (r#""a\"b""#, "a\"b"),
+        (r#""a\\b""#, "a\\b"),
+        (r#"c"d"#, "c\"d"),
+        (r#""caf\195\169""#, "caf\u{e9}"),
+        ("th\u{e9}", "th\u{e9}"),
+        (r#""part one" "part two""#, "part onepart two"),
+        (r#""ABC""#, "ABC"),
+    ];
+    for (stored, _) in &forms {
+        control.insert_record("example.org", NAME, "TXT", stored, 120);
     }
+    let read = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.records().len(), forms.len());
+    for (stored, value) in &forms {
+        let data = txt(value).to_data().unwrap();
+        assert!(read.contains(&data), "{stored} is not read as {value:?}");
+        assert_eq!(
+            add(&client, value).await.unwrap(),
+            AddOutcome::AlreadyPresent,
+            "{stored}"
+        );
+    }
+    // Written back as read: nothing to do.
+    assert_eq!(
+        client.set_rrset(&zone(), &read, Expect::Any).await.unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(writes(&mock), 0);
+
+    // Unquoted content with a backslash: the name server served `ab` for `a\b`.
+    control.insert_record("example.org", REC, "TXT", r"a\b", 120);
+    let odd = client
+        .get_rrset(&zone(), &dn(REC), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!odd.records()[0].is_canonical());
+    assert_eq!(odd.records()[0].as_str(), r"a\b");
+    for value in [r"a\b", "ab"] {
+        let removed = client
+            .remove_txt_value(&zone(), &dn(REC), &txt(value))
+            .await
+            .unwrap();
+        assert_eq!(removed, RemoveOutcome::NotPresent, "{value}");
+    }
+    assert_eq!(writes(&mock), 0);
+}
+
+/// TXT values are written in one form at both levels, quoted character-strings with RFC 1035
+/// escapes, which the API stores as sent: a repeat finds the value and writes nothing. What
+/// was not observed is refused before any write: an empty value, control octets, octets above
+/// 0x7E that are not UTF-8, and text outside ASCII in a value of more than 255 octets.
+#[tokio::test]
+async fn cloudflare_txt_values_are_written_quoted_with_escapes() {
+    let (mock, client) = setup().await;
+    let long = "z".repeat(300);
+    let written = [
+        ("plain", r#""plain""#.to_owned()),
+        ("two words", r#""two words""#.to_owned()),
+        (" spaces  kept ", r#"" spaces  kept ""#.to_owned()),
+        ("semi;colon=1", r#""semi;colon=1""#.to_owned()),
+        ("quo\"te", r#""quo\"te""#.to_owned()),
+        ("back\\slash", r#""back\\slash""#.to_owned()),
+        ("caf\u{e9}", r#""caf\195\169""#.to_owned()),
+        (
+            long.as_str(),
+            format!("\"{}\" \"{}\"", "z".repeat(255), "z".repeat(45)),
+        ),
+    ];
+    // The value level.
+    for (value, content) in &written {
+        assert!(add(&client, value).await.is_ok(), "{value}");
+        assert!(
+            contents(&mock, NAME, "TXT").contains(content),
+            "{value} is not stored as {content}"
+        );
+        assert_eq!(
+            add(&client, value).await.unwrap(),
+            AddOutcome::AlreadyPresent,
+            "{value}"
+        );
+    }
+    assert_eq!(writes(&mock), written.len());
+    // The record level: the same contents, and a set read back equal is unchanged.
+    let set = RrSet::new(
+        dn(REC),
+        RecordType::TXT,
+        None,
+        written
+            .iter()
+            .map(|(value, _)| txt(value).to_data().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let mut expected: Vec<String> = written.iter().map(|(_, c)| c.clone()).collect();
+    expected.sort();
+    assert_eq!(contents(&mock, REC, "TXT"), expected);
+    let read = client
+        .get_rrset(&zone(), &dn(REC), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.same_records(&set));
+    assert_eq!(
+        client.set_rrset(&zone(), &read, Expect::Any).await.unwrap(),
+        SetOutcome::Unchanged
+    );
+    for (value, _) in &written {
+        assert_ne!(
+            remove(&client, value).await.unwrap(),
+            RemoveOutcome::NotPresent,
+            "{value}"
+        );
+    }
+
+    // Not observed, so not sent.
+    let before = (writes(&mock), record_writes(&mock));
+    let mut high = "\u{e9}".repeat(100).into_bytes();
+    high.extend(vec![b'z'; 100]);
+    let refused: [(&str, Vec<u8>); 5] = [
+        ("empty", Vec::new()),
+        ("a control octet", b"a\nb".to_vec()),
+        ("DEL", vec![b'a', 0x7f]),
+        ("octets that are not UTF-8", vec![b'a', 0xff, 0xfe]),
+        ("text outside ASCII in more than 255 octets", high),
+    ];
+    for (what, bytes) in &refused {
+        let value = Txt::new(bytes.clone()).unwrap();
+        let e = client
+            .add_txt_value(&zone(), &name(), &value, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{what}: {e:?}");
+        let set = RrSet::new(dn(REC), RecordType::TXT, None, [value.to_data().unwrap()]).unwrap();
+        let e = client
+            .set_rrset(&zone(), &set, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{what}: {e:?}");
+    }
+    assert_eq!((writes(&mock), record_writes(&mock)), before);
 }
 
 /// What the API answers to a create of a record that exists is not documented. The client does
@@ -1403,6 +1578,98 @@ async fn cloudflare_refused_read_under_cached_zone_id_looks_up_again() {
     assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
     assert_eq!((lookups(), reads()), (4, 6));
     assert_eq!(writes(&mock), 1);
+}
+
+/// What follows a `403` with code 10000, the answer observed against the live API on
+/// 2026-12-06 for a records call under the identifier of a deleted zone, which a token
+/// without the permission gets too. Under a cached identifier the zone is looked up by name
+/// once: no zone is `ZoneNotFound`; the same identifier again and the refusal stands as
+/// `Forbidden`. A refused write is not repeated. In no case is the client left with an
+/// identifier it cannot use: the next operation works when the zone does.
+#[tokio::test]
+async fn cloudflare_forbidden_under_a_cached_zone_id() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let refusal = r#"{"success":false,"errors":[{"code":10000,"message":"Authentication error"}],"messages":[],"result":null}"#;
+    let lookups = || mock.log().count(Some("GET"), ZONES);
+    let reads = || mock.log().count(Some("GET"), RECORDS);
+    add(&client, "v1").await.unwrap();
+    assert_eq!((lookups(), reads(), writes(&mock)), (1, 1, 1));
+
+    // The zone was deleted: its identifier is refused, and the name is not found.
+    control.remove_zone("example.org");
+    let e = add(&client, "v2").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+    assert_eq!((lookups(), reads(), writes(&mock)), (2, 2, 1));
+    let e = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+    assert_eq!((lookups(), reads()), (3, 2));
+    // Created again, it is found under its new identifier.
+    control.insert_zone("example.org");
+    assert_eq!(add(&client, "v2").await.unwrap(), AddOutcome::Created);
+    assert_eq!((lookups(), reads(), writes(&mock)), (4, 3, 2));
+
+    // The token lost its grant: the read is refused under the cached identifier and under
+    // the one looked up again, which is the same.
+    mock.faults()
+        .push(Fault::on("GET", RECORDS).times(2).respond(403, refusal));
+    let e = add(&client, "v3").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Forbidden, "{e:?}");
+    assert_eq!((lookups(), reads(), writes(&mock)), (5, 5, 2));
+    assert_eq!(add(&client, "v3").await.unwrap(), AddOutcome::Appended);
+    assert_eq!((lookups(), reads(), writes(&mock)), (5, 6, 3));
+
+    // A token that may read and not write: the write is refused once, the zone still has
+    // its identifier, and the refusal stands at both levels.
+    mock.faults()
+        .push(Fault::on("POST", RECORDS).respond(403, refusal));
+    let e = add(&client, "v4").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Forbidden, "{e:?}");
+    assert!(!e.maybe_applied());
+    assert_eq!((lookups(), reads()), (6, 7));
+    assert_eq!(mock.log().count(Some("POST"), RECORDS), 4);
+    mock.faults()
+        .push(Fault::on("DELETE", RECORD).respond(403, refusal));
+    let e = client
+        .delete_rrset(&zone(), &name(), RecordType::TXT, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Forbidden, "{e:?}");
+    assert_eq!(lookups(), 7);
+    assert_eq!(control.txt_values(NAME), ["v2", "v3"]);
+    assert_eq!(remove(&client, "v2").await.unwrap(), RemoveOutcome::Removed);
+}
+
+/// The rate limit as observed against the live API on 2026-12-06: `429` with
+/// `retry-after: 300`, the two `ratelimit` headers and an empty body. The wait is longer than
+/// the transport sleeps inside a call, so the call ends at once, after one request, with
+/// `RateLimited` and the wait for the application.
+#[tokio::test]
+async fn cloudflare_rate_limit_as_observed() {
+    let (mock, client) = setup().await;
+    let limited = || {
+        Fault::on("GET", RECORDS)
+            .header("retry-after", "300")
+            .header("ratelimit", r#""default";r=0;t=300"#)
+            .header("ratelimit-policy", r#""default";q=1200;w=300"#)
+            .respond(429, "")
+    };
+    let started = std::time::Instant::now();
+    mock.faults().push(limited());
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert_eq!(e.retry_after(), Some(Duration::from_secs(300)));
+    assert!(!e.maybe_applied());
+    mock.faults().push(limited());
+    let e = client.list_rrsets(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert_eq!(e.retry_after(), Some(Duration::from_secs(300)));
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 2);
+    assert_eq!(writes(&mock), 0);
+    assert!(started.elapsed() < Duration::from_secs(10));
 }
 
 /// A zone that is not active is reported as unusable and writes to it are refused.
@@ -1823,7 +2090,7 @@ fn cloudflare_capabilities_match_the_client() {
     );
     assert_eq!(caps.provider_default_ttl, ProviderDefaultTtl::Requestable);
     assert_eq!(caps.txt_values, ValueGuarantee::PerValue);
-    assert!(caps.txt_plain_only);
+    assert!(!caps.txt_plain_only);
 }
 
 // ---- Record level ------------------------------------------------------------------------------
@@ -2746,7 +3013,8 @@ async fn cloudflare_protected_sets_send_nothing() {
     assert!(mock.log().is_empty());
 }
 
-/// Values whose encoding no source establishes (a TXT or CAA value that needs an escape, the
+/// Values whose encoding no source establishes (a TXT value with a control octet or with
+/// octets that are not UTF-8, a CAA value outside printable ASCII, the
 /// root as an MX exchange or SRV target) and non-canonical data the provider does not hold are
 /// refused after the read and before any write; a non-canonical record the provider holds is
 /// written back by leaving it alone.
@@ -2755,8 +3023,8 @@ async fn cloudflare_escapes_and_non_canonical_data() {
     let (mock, client) = setup().await;
     let control = mock.control();
     let refused = [
-        rrset(REC, RecordType::TXT, None, &["\"say \\\"hi\\\"\""]),
-        rrset(REC, RecordType::TXT, None, &["\"caf\\195\\169\""]),
+        rrset(REC, RecordType::TXT, None, &["\"line\\010feed\""]),
+        rrset(REC, RecordType::TXT, None, &["\"\\255\\254\""]),
         rrset(REC, RecordType::MX, None, &["0 ."]),
         rrset("_x._tcp.example.org", RecordType::SRV, None, &["0 0 0 ."]),
         rrset(REC, RecordType::CAA, None, &["0 issue \"caf\\195\\169\""]),
@@ -2975,6 +3243,38 @@ async fn cloudflare_listing_reads_every_page() {
     let listing = client.list_rrsets(&zone()).await.unwrap();
     assert_eq!(listing.rrsets.len(), 12);
     assert_eq!(mock.log().count(Some("GET"), RECORDS), 3);
+}
+
+/// The listing as observed against the live API on 2026-12-06: 110 records come in two pages
+/// of the client's page size, and an empty zone states zero pages and is read with one
+/// request.
+#[tokio::test]
+async fn cloudflare_listing_pages_as_observed() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert!(listing.rrsets.is_empty() && listing.skipped.is_empty());
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 1);
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap(),
+        None
+    );
+    for i in 0..110 {
+        control.insert_record(
+            "example.org",
+            &format!("t{i}.example.org"),
+            "TXT",
+            &format!("\"v{i}\""),
+            60,
+        );
+    }
+    mock.log().clear();
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(listing.rrsets.len(), 110);
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 2);
 }
 
 /// A record listing that ends before its stated page count is an error for the listing, a
@@ -3326,6 +3626,21 @@ async fn cloudflare_record_level_secret_echo() {
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
+/// The connection check and the listings; writes nothing (`common::live::read_only`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_cloudflare_read_only() {
+    common::live::read_only(ProviderId::Cloudflare).await;
+}
+
+/// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
+/// (`common::live::probes`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_cloudflare_probes() {
+    common::live::probes(ProviderId::Cloudflare).await;
+}
+
 fn live_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("set {key} to run the live test"))
 }
@@ -3345,10 +3660,13 @@ fn random_u64() -> u64 {
 }
 
 /// Adds and removes two values under a generated label in the zone the maintainer names, and
-/// removes exactly the values it added afterwards, also when the body failed.
+/// removes exactly the values it added afterwards, also when the body failed. With both values
+/// in place and after the last removal, the zone's name servers are asked for the set
+/// (`common::live::dns`).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_cloudflare_add_and_remove() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_CLOUDFLARE_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_CLOUDFLARE_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_CLOUDFLARE_ZONE"));
@@ -3368,6 +3686,7 @@ async fn live_cloudflare_add_and_remove() {
         txt(&format!("zw-live-{tag:016x}-a")),
         txt(&format!("zw-live-{tag:016x}-b")),
     ];
+    common::live::announce("add_and_remove", &[&name]);
 
     let body = {
         let (client, zone, name, values) =
@@ -3389,6 +3708,15 @@ async fn live_cloudflare_add_and_remove() {
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
+            // What the API accepted is what the zone's name servers serve.
+            common::live::dns(
+                ProviderId::Cloudflare,
+                &zone,
+                &name,
+                RecordType::TXT,
+                common::live::Dns::Exact(values.iter().map(|v| v.to_data().unwrap()).collect()),
+            )
+            .await;
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::Removed
@@ -3401,6 +3729,14 @@ async fn live_cloudflare_add_and_remove() {
                 client.remove_txt_value(&zone, &name, b).await.unwrap(),
                 RemoveOutcome::RrsetDeleted
             );
+            common::live::dns(
+                ProviderId::Cloudflare,
+                &zone,
+                &name,
+                RecordType::TXT,
+                common::live::Dns::Exact(Vec::new()),
+            )
+            .await;
         })
     };
     let outcome = body.await;
@@ -3409,12 +3745,10 @@ async fn live_cloudflare_add_and_remove() {
     let mut cleanup = Vec::new();
     for value in &values {
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
-            cleanup.push(format!("{e}"));
+            cleanup.push(format!("{name} TXT: {e}"));
         }
     }
-    if !cleanup.is_empty() {
-        eprintln!("cleanup failed: {cleanup:?}");
-    }
+    common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -3423,10 +3757,14 @@ async fn live_cloudflare_add_and_remove() {
 
 /// Creates, reads, replaces and deletes an A rrset and a TXT rrset at a generated name in the
 /// zone the maintainer names, and deletes exactly those two rrsets afterwards, also when the body
-/// failed. The name is new, so nothing else lives there.
+/// failed. The name is new, so nothing else lives there. After each create, after the replacement
+/// and after each delete, the zone's name servers are asked for the set (`common::live::dns`).
+/// Both sets are written with the smallest TTL the client accepts, so that a name server which
+/// keeps an answer for the TTL it had does not outlast the wait.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_cloudflare_record_round_trip() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_CLOUDFLARE_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_CLOUDFLARE_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_CLOUDFLARE_ZONE"));
@@ -3451,14 +3789,24 @@ async fn live_cloudflare_record_round_trip() {
         )
         .unwrap()
     };
-    let a1 = set(RecordType::A, Some(300), &["192.0.2.1", "192.0.2.2"]);
+    let a1 = set(RecordType::A, Some(60), &["192.0.2.1", "192.0.2.2"]);
     let a2 = set(RecordType::A, None, &["192.0.2.2", "192.0.2.3"]);
-    let txt = set(RecordType::TXT, Some(120), &["\"zw live record\""]);
+    let txt = set(RecordType::TXT, Some(60), &["\"zw live record\""]);
+    common::live::announce("record_round_trip", &[&name]);
 
     let body = {
         let (client, zone, name) = (client.clone(), zone.clone(), name.clone());
         let (a1, a2, txt) = (a1.clone(), a2.clone(), txt.clone());
         tokio::spawn(async move {
+            let served = |rtype: RecordType, records: &[RecordData]| {
+                common::live::dns(
+                    ProviderId::Cloudflare,
+                    &zone,
+                    &name,
+                    rtype,
+                    common::live::Dns::Exact(records.to_vec()),
+                )
+            };
             assert_eq!(
                 client.set_rrset(&zone, &a1, Expect::Absent).await.unwrap(),
                 SetOutcome::Created
@@ -3469,6 +3817,7 @@ async fn live_cloudflare_record_round_trip() {
                 .unwrap()
                 .unwrap();
             assert_eq!(read, a1);
+            served(RecordType::A, a1.records()).await;
             assert_eq!(
                 client.set_rrset(&zone, &a1, Expect::Any).await.unwrap(),
                 SetOutcome::Unchanged
@@ -3487,12 +3836,14 @@ async fn live_cloudflare_record_round_trip() {
                 .unwrap();
             assert!(read.same_records(&a2));
             assert_eq!(read.ttl(), a1.ttl());
+            served(RecordType::A, a2.records()).await;
             assert_eq!(
                 client.set_rrset(&zone, &txt, Expect::Absent).await.unwrap(),
                 SetOutcome::Created
             );
             let listing = client.list_rrsets(&zone).await.unwrap();
             assert!(listing.rrsets.contains(&txt), "{:?}", listing.rrsets);
+            served(RecordType::TXT, txt.records()).await;
             assert_eq!(
                 client
                     .delete_rrset(&zone, &name, RecordType::A, Expect::Matches(&read))
@@ -3500,6 +3851,19 @@ async fn live_cloudflare_record_round_trip() {
                     .unwrap(),
                 DeleteOutcome::Deleted
             );
+            assert_eq!(
+                client.get_rrset(&zone, &name, RecordType::A).await.unwrap(),
+                None
+            );
+            served(RecordType::A, &[]).await;
+            assert_eq!(
+                client
+                    .delete_rrset(&zone, &name, RecordType::TXT, Expect::Matches(&txt))
+                    .await
+                    .unwrap(),
+                DeleteOutcome::Deleted
+            );
+            served(RecordType::TXT, &[]).await;
         })
     };
     let outcome = body.await;
@@ -3508,16 +3872,1045 @@ async fn live_cloudflare_record_round_trip() {
     let mut cleanup = Vec::new();
     for rtype in [RecordType::A, RecordType::TXT] {
         if let Err(e) = client.delete_rrset(&zone, &name, rtype, Expect::Any).await {
-            cleanup.push(format!("{e}"));
+            cleanup.push(format!("{name} {rtype}: {e}"));
         }
     }
-    if !cleanup.is_empty() {
-        eprintln!("cleanup failed: {cleanup:?}");
-    }
+    common::live::report_cleanup("record_round_trip", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
+}
+
+/// Method and status of every request attempt since `mark`, for the record of a live run.
+fn live_sent(mark: usize) -> String {
+    let sent: Vec<String> = common::live::log()
+        .since(mark)
+        .iter()
+        .map(|s| match s.status {
+            Some(status) => format!("{} {status}", s.method),
+            None => format!("{} no answer", s.method),
+        })
+        .collect();
+    format!("[{}]", sent.join(", "))
+}
+
+/// The methods of the writes (anything but a `GET`) among the attempts since `mark`, in order.
+fn live_writes(mark: usize) -> Vec<String> {
+    common::live::log()
+        .since(mark)
+        .into_iter()
+        .map(|s| s.method)
+        .filter(|method| method != "GET")
+        .collect()
+}
+
+/// `common::live::dns` as a result instead of a panic, so that a test which collects its
+/// findings goes on after a name the servers do not serve as expected. The helper prints each
+/// server's last answer itself.
+async fn live_served(
+    zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    expected: common::live::Dns,
+) -> bool {
+    let (zone, name) = (zone.clone(), name.clone());
+    tokio::spawn(async move {
+        common::live::dns(ProviderId::Cloudflare, &zone, &name, rtype, expected).await;
+    })
+    .await
+    .is_ok()
+}
+
+/// What the name servers are asked about a set the API holds (`present`) or no longer holds.
+///
+/// Every type but CAA: exactly the set, or no such rrset. CAA: the records are in the answer, or
+/// none of them is, because the provider's name servers may add CAA records of their own to a
+/// name that has one: "Cloudflare adds CAA records automatically when you have Universal SSL and
+/// add any CAA records to your zone", and "these records will not appear in the Cloudflare
+/// dashboard" (<https://developers.cloudflare.com/ssl/edge-certificates/caa-records/>, read on
+/// 2026-12-07). The printed answers show whether they did.
+fn live_question(set: &RrSet, present: bool) -> common::live::Dns {
+    let records = set.records().to_vec();
+    match (set.rtype(), present) {
+        (RecordType::CAA, true) => common::live::Dns::Present(records),
+        (RecordType::CAA, false) => common::live::Dns::Absent(records),
+        (_, true) => common::live::Dns::Exact(records),
+        (_, false) => common::live::Dns::Exact(Vec::new()),
+    }
+}
+
+/// The TTL a new rrset gets when the caller states none: the `ttl` of the settings the live
+/// tests run with (120 when they have none; `1` and `"provider_default"` are the provider's
+/// default).
+fn live_setting_ttl() -> RrsetTtl {
+    let settings: serde_json::Value =
+        serde_json::from_str(&live_env("ZONEWRIGHT_LIVE_CLOUDFLARE_SETTINGS")).unwrap();
+    match settings.get("ttl") {
+        None => RrsetTtl::from_secs(120).unwrap(),
+        Some(ttl) if ttl == 1 || ttl == "provider_default" => RrsetTtl::ProviderDefault,
+        Some(ttl) => RrsetTtl::from_secs(u32::try_from(ttl.as_u64().unwrap()).unwrap()).unwrap(),
+    }
+}
+
+/// Exercises what the client assumes and the provider's documentation does not show (design
+/// section 13, item 17, and the assumptions marked in `src/providers/cloudflare/`), in the zone
+/// `ZONEWRIGHT_LIVE_CLOUDFLARE_ZONE` under one generated label
+/// `<ZONEWRIGHT_LIVE_CLOUDFLARE_PREFIX>-<16 hex digits>`; it writes nothing at the zone itself.
+/// Every step prints what it met (`live: assumptions: ...`), a step that does not meet what the
+/// client assumes is noted and the run goes on, and the test fails at its end with the list:
+/// one run shows everything.
+///
+/// Sets that a later step changes or deletes are written with the smallest TTL the client
+/// accepts (60), because a name server may serve a changed rrset from a cache for the TTL it had.
+/// The two sets that exist for their TTL (the one of the settings, the provider's default) are
+/// asked for last after the deletes.
+///
+/// 1. The zone itself, read only: the connection check, and the NS rrset at the zone as the
+///    client reads it (the client's sources say the zone's own NS set is not a record of the
+///    API; what the read returns is printed, not judged).
+/// 2. One rrset or more of every type the capabilities say the client writes (A, AAAA, CAA,
+///    CNAME, MX, NS, PTR, SRV, TLSA, TXT), each created with `Expect::Absent` by one `POST` per
+///    record, read back equal and canonical with `get_rrset`, with the TTL asked for, and
+///    `Unchanged` without a write when set again:
+///    - names: the label itself, names below it, a wildcard (`*.wild`), `_svc._tcp` and
+///      `_443._tcp.tls` below it; a read finds a set only when the `name` and `type` filters of
+///      the listing take the name the client sends, and when every listing answer carries
+///      `result_info.total_pages`;
+///    - sets of two members (A, AAAA, MX, NS, PTR, SRV, TLSA), of three (CAA) and of seven
+///      (TXT);
+///    - CNAME, MX, NS, PTR and SRV targets outside the zone and inside it, and a CNAME to the
+///      zone itself, all sent without the trailing dot;
+///    - CAA with the tags `issue`, `issuewild` and `iodef`, the flags 0 and 128, and a value
+///      with a `;` and a space (`data.flags`, `data.tag`, `data.value`);
+///    - SRV from `data.priority`, `data.weight`, `data.port`, `data.target` with the whole
+///      owner name in `name`; TLSA from `data.usage`, `data.selector`, `data.matching_type`
+///      and `data.certificate` in lowercase hex; MX from `content` and `priority`;
+///    - TXT values, each written as quoted strings with escapes: a plain one, one with a
+///      space, `;` and `=`, one of 300 octets (two quoted strings in `content`), one with
+///      double quotes, one with a backslash, one with a character outside ASCII, and one with
+///      a space at each end and two in a row;
+///    - TTLs: 60 on most sets, none on one set (the `ttl` of the settings applies) and the
+///      provider's default (`ttl: 1`, "automatic") on another, which must read back as the
+///      provider's default.
+/// 3. `list_rrsets` holds every one of those sets under the same name with the same TTL, and
+///    nothing else under the label; what it skipped under the label is printed, as is the number
+///    of listing requests (more than one only for a zone of more than 100 records).
+/// 4. Every authoritative name server serves each set (`common::live::dns`), the wildcard asked
+///    by its own name. This is also the check that the records are not proxied: a create into a
+///    new rrset sends no `proxied` field, and a proxied A, AAAA or CNAME record would be
+///    answered with the provider's own addresses. CAA sets are asked for as "these records are
+///    in the answer" (`live_question`). The NS set is a delegation, which a name server answers
+///    with a referral and not with the set, so it is read through the API only.
+/// 5. A change of the TTL alone, 60 to 120 and back, on an A, MX, SRV, CAA, TLSA, TXT and CNAME
+///    set: one `PATCH` per record with the type and the TTL, which must leave the value and the
+///    type's other fields (`priority`, `data`) as they were; then the set created with the
+///    provider's default is given an explicit TTL and turned back into the provider's default
+///    by `PATCH` with `ttl: 1`, where a repeat is `Unchanged`. Afterwards the name servers still
+///    serve the MX, SRV, CAA and TLSA sets.
+/// 6. Replacements without a TTL, which must keep the TTL of the set: an A set that keeps one
+///    member (the `POST` before the `DELETE`), a CNAME target (one `PATCH` in place), an MX set
+///    in which one exchange changes only its priority, an SRV set in which one target changes
+///    only its port, a TXT set in which one value changes, and a CAA set that becomes `issue`
+///    with `issuewild ";"`. Each is asked for at the name servers.
+/// 7. What the client refuses: TXT values whose handling was not observed (no octet at all, a
+///    control octet, octets that are not UTF-8, text outside ASCII in more than 255 octets)
+///    through `set_rrset` (`InvalidInput`, no write) and `add_txt_value` (`InvalidInput`, no
+///    request); a null MX and an SRV with the root target (`InvalidInput`, no write); HTTPS,
+///    SVCB, SSHFP and DS rrsets (`UnsupportedRecordType`, no request).
+/// 8. TXT value operations: a value with spaces, double quotes, a backslash and a character
+///    outside ASCII joins the set the record level wrote with one `POST`, takes
+///    the TTL of the set, is served with the others, and leaves with one `DELETE`; then two
+///    clients of different contexts add one value at one name at once, which shows what the API
+///    answers to a create of a record that exists already (the client's sources document no such
+///    refusal): both creates accepted, or one refused and reported as `Conflict`. The number of
+///    `DELETE` requests of the removal says how many records there were.
+/// 9. Deletes: the TXT set by two clients of different contexts at once (one of them may be
+///    answered `404`, which the client confirms by a read), every other set by one with
+///    `Expect::Matches`; a read at once afterwards finds nothing, and then no name server serves
+///    any of them.
+///
+/// After two questions the name servers did not answer as expected within the wait, the
+/// remaining questions are skipped and noted as not asked: each failed one waits for the whole
+/// propagation timeout.
+///
+/// Not covered, because a single ordinary account cannot show it or the client never sends it:
+/// the TXT values of step 7, a name with an escape and the root name as a target (the client
+/// refuses to send them), the raw text of an answer (never printed; the test sees it as the
+/// client reads it, and the forms of TXT content were observed with plain requests, see the
+/// client's `records.rs`), a zone identifier gone stale (observed with plain requests, see the
+/// client's `api.rs`), a zone that is not active, two active zones of one name, records that
+/// are proxied or differ in `proxied`, `private_routing` or `settings`, comments and tags (the
+/// client sends none and cannot read them), a rate-limit answer and a listing of more than one
+/// page (both observed with plain requests, see the client's `api.rs`), a refused or expired
+/// token, and an Enterprise zone's TTL of 30.
+///
+/// About 300 requests and 45 questions to the name servers. Everything it created is deleted
+/// afterwards by name and type, also when a step failed; it touches nothing else.
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_cloudflare_assumptions() {
+    const TEST: &str = "assumptions";
+    /// Name-server questions that may fail before the rest are skipped.
+    const DNS_FAILURES: usize = 2;
+    /// The smallest TTL the client accepts.
+    const TTL: u32 = 60;
+
+    let id = ProviderId::Cloudflare;
+    let (client, zone) = common::live::client(id);
+    // A second client with a context, and so with name locks, of its own.
+    let (other, _) = common::live::client(id);
+    let capabilities = id.meta().capabilities;
+    let prefix = common::live::env("ZONEWRIGHT_LIVE_CLOUDFLARE_PREFIX");
+    let setting_ttl = live_setting_ttl();
+    let tag = format!("{:016x}", random_u64());
+    let base = zone.prepend(&format!("{prefix}-{tag}")).unwrap();
+    assert_ne!(base, zone);
+    // `prepend` takes one label, and some of the names below have two or three.
+    let owner = {
+        let base = base.clone();
+        move |labels: &str| {
+            labels
+                .rsplit('.')
+                .filter(|label| !label.is_empty())
+                .fold(base.clone(), |name, label| name.prepend(label).unwrap())
+        }
+    };
+    let short = Some(RrsetTtl::from_secs(TTL).unwrap());
+    let automatic = Some(RrsetTtl::ProviderDefault);
+    let set = |labels: &str, rtype: RecordType, ttl: Option<RrsetTtl>, texts: &[String]| {
+        RrSet::new(
+            owner(labels),
+            rtype,
+            ttl,
+            texts.iter().map(|t| rd(rtype, t)),
+        )
+        .unwrap()
+    };
+    let texts = |texts: &[&str]| texts.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+    let host = owner("host");
+    // The first value is the one a replacement changes; the others stay.
+    let txt_kept = [
+        txt(&format!("v=DKIM1; k=rsa; p={tag}")),
+        txt(&"z".repeat(300)),
+        txt(&format!("zw-live-{tag}-say-\"hi\"")),
+        txt(&format!("zw-live-{tag}-back\\slash")),
+        txt(&format!("zw-live-{tag}-caf\u{e9}")),
+        txt(&format!(" zw-live-{tag}  spaces ")),
+    ];
+    let txt_values: Vec<Txt> = [txt(&format!("zw-live-{tag}-a"))]
+        .into_iter()
+        .chain(txt_kept.iter().cloned())
+        .collect();
+    let sets: Vec<RrSet> = vec![
+        // The address of the name the targets inside the zone point at; written first.
+        set(
+            "host",
+            RecordType::A,
+            short,
+            &texts(&["192.0.2.1", "192.0.2.2"]),
+        ),
+        set("*.wild", RecordType::A, short, &texts(&["192.0.2.20"])),
+        set(
+            "v6",
+            RecordType::AAAA,
+            short,
+            &texts(&["2001:db8::10", "2001:db8::11"]),
+        ),
+        set(
+            "",
+            RecordType::CAA,
+            short,
+            &texts(&[
+                "0 issue \"letsencrypt.org\"",
+                "0 issuewild \"ca.example.net\"",
+                "0 iodef \"mailto:security@example.net\"",
+            ]),
+        ),
+        set(
+            "caa-critical",
+            RecordType::CAA,
+            short,
+            &texts(&["128 issue \"ca.example.net\""]),
+        ),
+        set(
+            "caa-params",
+            RecordType::CAA,
+            short,
+            &texts(&["0 issue \"ca.example.net; account=12345\""]),
+        ),
+        set(
+            "alias",
+            RecordType::CNAME,
+            short,
+            &texts(&["target.example.net."]),
+        ),
+        set("alias-in", RecordType::CNAME, short, &[host.to_string()]),
+        set("alias-apex", RecordType::CNAME, short, &[zone.to_string()]),
+        set(
+            "mx",
+            RecordType::MX,
+            short,
+            &[format!("10 {host}"), "20 mx.example.net.".to_owned()],
+        ),
+        // A name server outside the zone and one inside it that has an address record.
+        set(
+            "sub",
+            RecordType::NS,
+            short,
+            &[host.to_string(), "ns.zw-live.example.net.".to_owned()],
+        ),
+        set(
+            "ptr",
+            RecordType::PTR,
+            short,
+            &[host.to_string(), "ptr.example.net.".to_owned()],
+        ),
+        set(
+            "_svc._tcp",
+            RecordType::SRV,
+            short,
+            &[
+                format!("10 20 5060 {host}"),
+                "20 0 5061 sip.example.net.".to_owned(),
+            ],
+        ),
+        set(
+            "_443._tcp.tls",
+            RecordType::TLSA,
+            short,
+            &[
+                format!("3 1 1 {}", "ab".repeat(32)),
+                format!("2 0 1 {}", "cd".repeat(32)),
+            ],
+        ),
+        RrSet::new(
+            owner("txt"),
+            RecordType::TXT,
+            short,
+            txt_values.iter().map(|v| v.to_data().unwrap()),
+        )
+        .unwrap(),
+        set("ttl-setting", RecordType::A, None, &texts(&["192.0.2.30"])),
+        set(
+            "ttl-auto",
+            RecordType::A,
+            automatic,
+            &texts(&["192.0.2.31"]),
+        ),
+    ];
+    // Every type the capabilities say the client writes has a set.
+    let zonewright::TypeSet::Listed(types) = capabilities.record_types else {
+        panic!("the client's record types are not a list");
+    };
+    for rtype in types.iter().filter(|t| capabilities.can_write(**t)) {
+        assert!(
+            sets.iter().any(|s| s.rtype() == *rtype),
+            "no set of type {rtype}"
+        );
+    }
+    for s in &sets {
+        assert!(capabilities.can_write(s.rtype()), "{}", s.rtype());
+        assert!(s.name() != &zone, "a set at the zone itself");
+    }
+    // Names of the steps that expect a refusal or add values; cleaned up like the sets.
+    let extra = [
+        (owner("txt-refused"), RecordType::TXT),
+        (owner("mx-refused"), RecordType::MX),
+        (owner("_refused._tcp"), RecordType::SRV),
+        (owner("race"), RecordType::TXT),
+    ];
+    let mut created: Vec<(DomainName, RecordType)> =
+        sets.iter().map(|s| (s.name().clone(), s.rtype())).collect();
+    created.extend(extra.iter().cloned());
+    common::live::announce(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+    );
+
+    let body = tokio::spawn({
+        let (client, zone, base, sets, owner, tag, txt_kept) = (
+            client.clone(),
+            zone.clone(),
+            base.clone(),
+            sets.clone(),
+            owner.clone(),
+            tag.clone(),
+            txt_kept.clone(),
+        );
+        async move {
+            let log = common::live::log();
+            // What did not meet the client's assumption; the run goes on.
+            let mut failed: Vec<String> = Vec::new();
+            let mut note = |ok: bool, what: String| {
+                if !ok {
+                    eprintln!("live: {TEST}: FAILED: {what}");
+                    failed.push(what);
+                }
+                ok
+            };
+            let mut dns_failures = 0_usize;
+            // Asks the name servers, unless too many questions failed already.
+            macro_rules! served {
+                ($set:expr, $present:expr, $when:expr) => {{
+                    let set: &RrSet = $set;
+                    let what = format!("{} {} {}", set.name(), set.rtype(), $when);
+                    if dns_failures >= DNS_FAILURES {
+                        note(
+                            false,
+                            format!("not asked at the name servers ({what}): earlier waits failed"),
+                        );
+                    } else if !live_served(
+                        &zone,
+                        set.name(),
+                        set.rtype(),
+                        live_question(set, $present),
+                    )
+                    .await
+                    {
+                        dns_failures += 1;
+                        note(
+                            false,
+                            format!("the name servers do not answer as expected: {what}"),
+                        );
+                    }
+                }};
+            }
+            let host = owner("host");
+            let data = |rtype: RecordType, text: &str| rd(rtype, text);
+
+            // 1. The zone itself, read only.
+            let report = client.check([&zone]).await.unwrap();
+            assert!(
+                report.credentials_verified && report.zones[0].found,
+                "{report:?}"
+            );
+            let apex_ns = client.get_rrset(&zone, &zone, RecordType::NS).await;
+            eprintln!("live: {TEST}: the zone's NS rrset reads as {apex_ns:?}");
+            note(
+                apex_ns.is_ok(),
+                "the read of the zone's NS rrset failed".to_owned(),
+            );
+
+            // 2. Every set: created, read back equal and canonical, unchanged on a repeat.
+            // `written` holds each set as the API is expected to hold it from here on.
+            let mut written: Vec<RrSet> = Vec::new();
+            for set in &sets {
+                let (name, rtype) = (set.name(), set.rtype());
+                let expected = set.clone().with_ttl(set.ttl().or(Some(setting_ttl)));
+                let mark = log.mark();
+                let outcome = client.set_rrset(&zone, set, Expect::Absent).await;
+                eprintln!(
+                    "live: {TEST}: create {name} {rtype} TTL {:?} {:?}: {outcome:?}, sent {}",
+                    set.ttl(),
+                    set.records(),
+                    live_sent(mark)
+                );
+                if !note(
+                    matches!(outcome, Ok(SetOutcome::Created)),
+                    format!("create {name} {rtype}: {outcome:?}"),
+                ) {
+                    continue;
+                }
+                let writes = live_writes(mark);
+                note(
+                    writes.len() == set.records().len() && writes.iter().all(|m| m == "POST"),
+                    format!("create {name} {rtype} is not one POST per record: {writes:?}"),
+                );
+                written.push(expected.clone());
+                let mark = log.mark();
+                let read = client.get_rrset(&zone, name, rtype).await;
+                eprintln!(
+                    "live: {TEST}: read {name} {rtype}: {read:?}, sent {}",
+                    live_sent(mark)
+                );
+                let equal = matches!(&read, Ok(Some(read)) if read.same_records(set)
+                    && read.records().iter().all(RecordData::is_canonical));
+                note(
+                    equal,
+                    format!("{name} {rtype} does not read back as written: {read:?}"),
+                );
+                if let Ok(Some(read)) = &read {
+                    note(
+                        read.ttl() == expected.ttl(),
+                        format!(
+                            "{name} {rtype} written with TTL {:?} reads {:?}, expected {:?}",
+                            set.ttl(),
+                            read.ttl(),
+                            expected.ttl()
+                        ),
+                    );
+                }
+                if !equal {
+                    continue;
+                }
+                let mark = log.mark();
+                let repeat = client.set_rrset(&zone, set, Expect::Any).await;
+                eprintln!(
+                    "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
+                    live_sent(mark)
+                );
+                note(
+                    matches!(repeat, Ok(SetOutcome::Unchanged)) && live_writes(mark).is_empty(),
+                    format!("a repeat of {name} {rtype} is not unchanged: {repeat:?}"),
+                );
+            }
+
+            // 3. The listing of the zone.
+            let mark = log.mark();
+            let listing = client.list_rrsets(&zone).await;
+            eprintln!(
+                "live: {TEST}: the listing: {:?}, sent {}",
+                listing
+                    .as_ref()
+                    .map(|l| (l.rrsets.len(), l.skipped.len()))
+                    .map_err(ToString::to_string),
+                live_sent(mark)
+            );
+            match &listing {
+                Ok(listing) => {
+                    let suffix = format!(".{}", base.as_str());
+                    for skipped in &listing.skipped {
+                        eprintln!(
+                            "live: {TEST}: the listing skipped {} {}: {:?}",
+                            skipped.name, skipped.type_name, skipped.reason
+                        );
+                    }
+                    let below: Vec<&RrSet> = listing
+                        .rrsets
+                        .iter()
+                        .filter(|l| l.name() == &base || l.name().as_str().ends_with(&suffix))
+                        .collect();
+                    for listed in &below {
+                        eprintln!(
+                            "live: {TEST}: listed {} {} TTL {:?}: {:?}",
+                            listed.name(),
+                            listed.rtype(),
+                            listed.ttl(),
+                            listed.records()
+                        );
+                    }
+                    for set in &written {
+                        note(
+                            below.contains(&set),
+                            format!(
+                                "{} {} is not in the listing as written, with its TTL",
+                                set.name(),
+                                set.rtype()
+                            ),
+                        );
+                    }
+                    note(
+                        below.len() == written.len(),
+                        format!(
+                            "the listing holds {} rrsets under the label, {} were written",
+                            below.len(),
+                            written.len()
+                        ),
+                    );
+                }
+                Err(e) => {
+                    note(false, format!("the listing failed: {e:?}"));
+                }
+            }
+
+            // 4. The name servers.
+            for set in &written {
+                if set.rtype() == RecordType::NS {
+                    eprintln!(
+                        "live: dns: SKIPPED for {} NS (a delegation is answered with a referral)",
+                        set.name()
+                    );
+                    continue;
+                }
+                served!(set, true, "as created");
+            }
+
+            // 5. A change of the TTL alone: one `PATCH` per record, the value untouched.
+            let longer = Some(RrsetTtl::from_secs(120).unwrap());
+            let mut ttl_steps: Vec<(&str, RecordType, Option<RrsetTtl>)> = Vec::new();
+            for (labels, rtype) in [
+                ("host", RecordType::A),
+                ("mx", RecordType::MX),
+                ("_svc._tcp", RecordType::SRV),
+                ("", RecordType::CAA),
+                ("_443._tcp.tls", RecordType::TLSA),
+                ("txt", RecordType::TXT),
+                ("alias", RecordType::CNAME),
+            ] {
+                ttl_steps.push((labels, rtype, longer));
+                ttl_steps.push((labels, rtype, short));
+            }
+            // The provider's default into an explicit TTL, and an explicit one into the
+            // provider's default, on the set that exists for it: no later step changes its
+            // records, and it is asked for last after the deletes.
+            ttl_steps.push(("ttl-auto", RecordType::A, short));
+            ttl_steps.push(("ttl-auto", RecordType::A, automatic));
+            for (labels, rtype, ttl) in ttl_steps {
+                let name = owner(labels);
+                let Some(slot) = written
+                    .iter_mut()
+                    .find(|w| w.name() == &name && w.rtype() == rtype)
+                else {
+                    continue;
+                };
+                let retuned = slot.clone().with_ttl(ttl);
+                let mark = log.mark();
+                let outcome = client.set_rrset(&zone, &retuned, Expect::Any).await;
+                eprintln!(
+                    "live: {TEST}: TTL alone on {name} {rtype}, {:?} to {ttl:?}: {outcome:?}, \
+                     sent {}",
+                    slot.ttl(),
+                    live_sent(mark)
+                );
+                let writes = live_writes(mark);
+                let read = client.get_rrset(&zone, &name, rtype).await;
+                eprintln!("live: {TEST}: after the TTL change {name} {rtype} reads {read:?}");
+                let ok = matches!(outcome, Ok(SetOutcome::Replaced))
+                    && matches!(&read, Ok(Some(read)) if read == &retuned);
+                note(
+                    ok,
+                    format!(
+                        "a change of the TTL of {name} {rtype} to {ttl:?} did not leave the set \
+                         with its records and the new TTL: {outcome:?}, then {read:?}"
+                    ),
+                );
+                note(
+                    writes.len() == retuned.records().len() && writes.iter().all(|m| m == "PATCH"),
+                    format!(
+                        "a change of the TTL of {name} {rtype} is not one PATCH per record: \
+                         {writes:?}"
+                    ),
+                );
+                // Whatever the read shows is what the next step starts from.
+                if let Ok(Some(read)) = &read {
+                    *slot = slot.clone().with_ttl(read.ttl());
+                }
+                if ok && ttl == automatic {
+                    let mark = log.mark();
+                    let repeat = client.set_rrset(&zone, &retuned, Expect::Any).await;
+                    eprintln!(
+                        "live: {TEST}: repeat of the provider's default TTL on {name} {rtype}: \
+                         {repeat:?}, sent {}",
+                        live_sent(mark)
+                    );
+                    note(
+                        matches!(repeat, Ok(SetOutcome::Unchanged)) && live_writes(mark).is_empty(),
+                        format!(
+                            "a repeat of the provider's default TTL on {name} {rtype} is not \
+                             unchanged: {repeat:?}"
+                        ),
+                    );
+                }
+            }
+            for (labels, rtype) in [
+                ("mx", RecordType::MX),
+                ("_svc._tcp", RecordType::SRV),
+                ("", RecordType::CAA),
+                ("_443._tcp.tls", RecordType::TLSA),
+            ] {
+                let name = owner(labels);
+                if let Some(set) = written
+                    .iter()
+                    .find(|w| w.name() == &name && w.rtype() == rtype)
+                {
+                    served!(set, true, "after the TTL changes");
+                }
+            }
+
+            // 6. Replacements without a TTL: the set keeps the one it has.
+            let replacements: Vec<(&str, RecordType, Vec<RecordData>)> = vec![
+                (
+                    "host",
+                    RecordType::A,
+                    vec![
+                        data(RecordType::A, "192.0.2.2"),
+                        data(RecordType::A, "192.0.2.3"),
+                    ],
+                ),
+                (
+                    "alias",
+                    RecordType::CNAME,
+                    vec![data(RecordType::CNAME, host.as_str())],
+                ),
+                (
+                    "mx",
+                    RecordType::MX,
+                    vec![
+                        data(RecordType::MX, &format!("30 {host}")),
+                        data(RecordType::MX, "20 mx.example.net."),
+                    ],
+                ),
+                (
+                    "_svc._tcp",
+                    RecordType::SRV,
+                    vec![
+                        data(RecordType::SRV, &format!("10 20 5062 {host}")),
+                        data(RecordType::SRV, "20 0 5061 sip.example.net."),
+                    ],
+                ),
+                (
+                    "txt",
+                    RecordType::TXT,
+                    [txt(&format!("zw-live-{tag}-b"))]
+                        .iter()
+                        .chain(&txt_kept)
+                        .map(|v| v.to_data().unwrap())
+                        .collect(),
+                ),
+                (
+                    "",
+                    RecordType::CAA,
+                    vec![
+                        data(RecordType::CAA, "0 issue \"letsencrypt.org\""),
+                        data(RecordType::CAA, "0 issuewild \";\""),
+                    ],
+                ),
+            ];
+            for (labels, rtype, records) in replacements {
+                let name = owner(labels);
+                let Some(slot) = written
+                    .iter_mut()
+                    .find(|w| w.name() == &name && w.rtype() == rtype)
+                else {
+                    continue;
+                };
+                let after = RrSet::new(name.clone(), rtype, None, records).unwrap();
+                let mark = log.mark();
+                let outcome = client.set_rrset(&zone, &after, Expect::Any).await;
+                eprintln!(
+                    "live: {TEST}: replace {name} {rtype} with {:?}: {outcome:?}, sent {}",
+                    after.records(),
+                    live_sent(mark)
+                );
+                let writes = live_writes(mark);
+                let read = client.get_rrset(&zone, &name, rtype).await;
+                eprintln!("live: {TEST}: after the replacement {name} {rtype} reads {read:?}");
+                let ok = matches!(outcome, Ok(SetOutcome::Replaced))
+                    && matches!(&read, Ok(Some(read)) if read.same_records(&after));
+                note(
+                    ok,
+                    format!("the replacement of {name} {rtype} did not hold: {outcome:?}"),
+                );
+                if let Ok(Some(read)) = &read {
+                    note(
+                        read.ttl() == slot.ttl(),
+                        format!(
+                            "{name} {rtype} replaced without a TTL reads {:?}, the set had {:?}",
+                            read.ttl(),
+                            slot.ttl()
+                        ),
+                    );
+                }
+                let first_delete = writes.iter().position(|m| m == "DELETE");
+                let last_create = writes.iter().rposition(|m| m == "POST");
+                note(
+                    if rtype == RecordType::CNAME {
+                        writes == ["PATCH"]
+                    } else {
+                        !matches!((last_create, first_delete), (Some(c), Some(d)) if d < c)
+                    },
+                    format!(
+                        "the replacement of {name} {rtype} is not one PATCH (CNAME) or creates \
+                         before deletes: {writes:?}"
+                    ),
+                );
+                if !ok {
+                    continue;
+                }
+                // What the set holds from here on, for the steps below.
+                *slot = after.with_ttl(slot.ttl());
+                let set = slot.clone();
+                served!(&set, true, "as replaced");
+            }
+
+            // 7. What the client refuses before it writes.
+            let (refused_txt, refused_mx, refused_srv) = (
+                owner("txt-refused"),
+                owner("mx-refused"),
+                owner("_refused._tcp"),
+            );
+            let mut high = "\u{e9}".repeat(100).into_bytes();
+            high.extend(vec![b'z'; 100]);
+            let odd_values = [
+                ("no octet", Txt::new(Vec::new()).unwrap()),
+                ("a control octet", txt(&format!("zw-live-{tag}-line\nfeed"))),
+                (
+                    "octets that are not UTF-8",
+                    Txt::new(vec![b'z', b'w', 0xff, 0xfe]).unwrap(),
+                ),
+                (
+                    "text outside ASCII in more than 255 octets",
+                    Txt::new(high).unwrap(),
+                ),
+            ];
+            for (what, value) in &odd_values {
+                let set = RrSet::new(
+                    refused_txt.clone(),
+                    RecordType::TXT,
+                    short,
+                    [value.to_data().unwrap()],
+                )
+                .unwrap();
+                let mark = log.mark();
+                let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
+                eprintln!(
+                    "live: {TEST}: a TXT value with {what} through set_rrset: {:?}, sent {}",
+                    outcome.as_ref().map_err(Error::kind),
+                    live_sent(mark)
+                );
+                note(
+                    matches!(&outcome, Err(e) if e.kind() == ErrorKind::InvalidInput)
+                        && live_writes(mark).is_empty(),
+                    format!("a TXT value with {what} was not refused before a write"),
+                );
+                let mark = log.mark();
+                let outcome = client
+                    .add_txt_value(&zone, &refused_txt, value, short)
+                    .await;
+                eprintln!(
+                    "live: {TEST}: a TXT value with {what} through add_txt_value: {:?}, sent {}",
+                    outcome.as_ref().map_err(Error::kind),
+                    live_sent(mark)
+                );
+                note(
+                    matches!(&outcome, Err(e) if e.kind() == ErrorKind::InvalidInput)
+                        && log.since(mark).is_empty(),
+                    format!("a TXT value with {what} was not refused by add_txt_value"),
+                );
+            }
+            for (name, rtype, text) in [
+                (&refused_mx, RecordType::MX, "0 ."),
+                (&refused_srv, RecordType::SRV, "0 0 0 ."),
+            ] {
+                let set = RrSet::new(name.clone(), rtype, short, [data(rtype, text)]).unwrap();
+                let mark = log.mark();
+                let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
+                eprintln!(
+                    "live: {TEST}: {rtype} {text:?} through set_rrset: {:?}, sent {}",
+                    outcome.as_ref().map_err(Error::kind),
+                    live_sent(mark)
+                );
+                note(
+                    matches!(&outcome, Err(e) if e.kind() == ErrorKind::InvalidInput)
+                        && live_writes(mark).is_empty(),
+                    format!("{rtype} {text:?} was not refused before a write"),
+                );
+            }
+            for (rtype, text) in [
+                (RecordType::HTTPS, "1 . alpn=\"h2\"".to_owned()),
+                (
+                    RecordType::SVCB,
+                    "1 svc.example.net. port=\"8443\"".to_owned(),
+                ),
+                (RecordType::SSHFP, format!("4 2 {}", "ab".repeat(32))),
+                // A type without a canonical form of its own, in the generic form: key tag
+                // 12345, algorithm 13, digest type 2 and a digest of 32 octets.
+                (
+                    "DS".parse().unwrap(),
+                    format!("\\# 36 30390d02{}", "ab".repeat(32)),
+                ),
+            ] {
+                let name = owner("unsupported");
+                let Ok(record) = RecordData::parse(rtype, &text) else {
+                    eprintln!("live: {TEST}: {rtype} {text:?} does not parse; not tried");
+                    continue;
+                };
+                let set = RrSet::new(name, rtype, short, [record]).unwrap();
+                let mark = log.mark();
+                let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
+                eprintln!(
+                    "live: {TEST}: a {rtype} rrset through set_rrset: {:?}, sent {}",
+                    outcome.as_ref().map_err(Error::kind),
+                    live_sent(mark)
+                );
+                note(
+                    matches!(&outcome, Err(e) if e.kind() == ErrorKind::UnsupportedRecordType)
+                        && log.since(mark).is_empty(),
+                    format!("a {rtype} rrset was not refused before any request"),
+                );
+            }
+
+            // 8. TXT value operations.
+            let txt_name = owner("txt");
+            if let Some(txt_set) = written
+                .iter()
+                .find(|w| w.name() == &txt_name && w.rtype() == RecordType::TXT)
+                .cloned()
+            {
+                // A value the value operations refused until the forms were observed.
+                let joined = txt(&format!("zw-live {tag} \"joined\" back\\slash caf\u{e9}"));
+                let mark = log.mark();
+                let added = client.add_txt_value(&zone, &txt_name, &joined, None).await;
+                eprintln!(
+                    "live: {TEST}: a value added to {txt_name} TXT: {added:?}, sent {}",
+                    live_sent(mark)
+                );
+                note(
+                    matches!(added, Ok(AddOutcome::Appended)) && live_writes(mark) == ["POST"],
+                    format!("a value added to the TXT set: {added:?}"),
+                );
+                let with_joined = RrSet::new(
+                    txt_name.clone(),
+                    RecordType::TXT,
+                    txt_set.ttl(),
+                    txt_set
+                        .records()
+                        .iter()
+                        .cloned()
+                        .chain([joined.to_data().unwrap()]),
+                )
+                .unwrap();
+                let read = client.get_rrset(&zone, &txt_name, RecordType::TXT).await;
+                eprintln!("live: {TEST}: with the value {txt_name} TXT reads {read:?}");
+                let holds = matches!(&read, Ok(Some(read)) if read == &with_joined);
+                note(
+                    holds,
+                    "the TXT set does not hold its values and the added one with the TTL of the \
+                     set"
+                    .to_owned(),
+                );
+                if holds {
+                    served!(&with_joined, true, "with the added value");
+                }
+                let mark = log.mark();
+                let removed = client.remove_txt_value(&zone, &txt_name, &joined).await;
+                eprintln!(
+                    "live: {TEST}: the value removed from {txt_name} TXT: {removed:?}, sent {}",
+                    live_sent(mark)
+                );
+                note(
+                    matches!(removed, Ok(RemoveOutcome::Removed))
+                        && live_writes(mark) == ["DELETE"],
+                    format!("the value removed from the TXT set: {removed:?}"),
+                );
+                let read = client.get_rrset(&zone, &txt_name, RecordType::TXT).await;
+                note(
+                    matches!(&read, Ok(Some(read)) if read == &txt_set),
+                    format!("after the removal the TXT set reads {read:?}"),
+                );
+            }
+            // One value added by two clients that share no lock: what does the API answer to a
+            // create of a record that exists already?
+            let race_name = owner("race");
+            let race_value = txt(&format!("zw-live-{tag}-race"));
+            let mark = log.mark();
+            let (a, b) = tokio::join!(
+                client.add_txt_value(&zone, &race_name, &race_value, short),
+                other.add_txt_value(&zone, &race_name, &race_value, short),
+            );
+            eprintln!(
+                "live: {TEST}: one value added at {race_name} TXT by two clients at once: {a:?} \
+                 and {b:?}, sent {}",
+                live_sent(mark)
+            );
+            let fine = |o: &Result<AddOutcome, Error>| match o {
+                Ok(_) => true,
+                Err(e) => e.kind() == ErrorKind::Conflict,
+            };
+            note(
+                fine(&a) && fine(&b) && (a.is_ok() || b.is_ok()),
+                format!("one value added by two clients at once: {a:?} and {b:?}"),
+            );
+            let mark = log.mark();
+            let removed = client
+                .remove_txt_value(&zone, &race_name, &race_value)
+                .await;
+            let deletes = live_writes(mark);
+            eprintln!(
+                "live: {TEST}: the value removed from {race_name} TXT: {removed:?}, sent {}; the \
+                 API held {} record(s) with it",
+                live_sent(mark),
+                deletes.len()
+            );
+            note(
+                matches!(removed, Ok(RemoveOutcome::RrsetDeleted)),
+                format!("the value added by two clients was not removed: {removed:?}"),
+            );
+            let read = client.get_rrset(&zone, &race_name, RecordType::TXT).await;
+            note(
+                matches!(read, Ok(None)),
+                format!("after the removal {race_name} TXT reads {read:?}"),
+            );
+
+            // 9. Deletes, and a read at once after each.
+            for set in &written {
+                let (name, rtype) = (set.name(), set.rtype());
+                let mark = log.mark();
+                if rtype == RecordType::TXT {
+                    // Two clients that do not share a lock: both read the records, both delete
+                    // them, and the slower one is answered that a record is not there.
+                    let (a, b) = tokio::join!(
+                        client.delete_rrset(&zone, name, rtype, Expect::Any),
+                        other.delete_rrset(&zone, name, rtype, Expect::Any),
+                    );
+                    eprintln!(
+                        "live: {TEST}: two deletes of {name} {rtype} at once: {a:?} and {b:?}, \
+                         sent {}",
+                        live_sent(mark)
+                    );
+                    let done = |o: &Result<DeleteOutcome, Error>| {
+                        matches!(o, Ok(DeleteOutcome::Deleted | DeleteOutcome::NotPresent))
+                    };
+                    note(
+                        done(&a) && done(&b),
+                        format!("two deletes of {name} {rtype} at once: {a:?} and {b:?}"),
+                    );
+                } else {
+                    let outcome = client
+                        .delete_rrset(&zone, name, rtype, Expect::Matches(set))
+                        .await;
+                    eprintln!(
+                        "live: {TEST}: delete {name} {rtype}: {outcome:?}, sent {}",
+                        live_sent(mark)
+                    );
+                    note(
+                        matches!(outcome, Ok(DeleteOutcome::Deleted)),
+                        format!("delete {name} {rtype}: {outcome:?}"),
+                    );
+                }
+                let read = client.get_rrset(&zone, name, rtype).await;
+                note(
+                    matches!(read, Ok(None)),
+                    format!("a read at once after the delete of {name} {rtype}: {read:?}"),
+                );
+            }
+            eprintln!(
+                "live: {TEST}: a read at once after each delete found nothing, unless noted above"
+            );
+            // The sets that had a longer TTL than the smallest are asked for last.
+            let lasting = [owner("ttl-setting"), owner("ttl-auto")];
+            let (slow, quick): (Vec<&RrSet>, Vec<&RrSet>) = written
+                .iter()
+                .filter(|set| set.rtype() != RecordType::NS)
+                .partition(|set| lasting.contains(set.name()));
+            for set in quick.into_iter().chain(slow) {
+                served!(set, false, "after its delete");
+            }
+            failed
+        }
+    });
+    let outcome = body.await;
+
+    // Cleanup: every name and type the test wrote at, all below its own random label.
+    let mut left = Vec::new();
+    for (name, rtype) in &created {
+        if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            left.push(format!("{name} {rtype}: {e}"));
+        }
+    }
+    common::live::report_cleanup(TEST, &left);
+    let failed = match outcome {
+        Ok(failed) => failed,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    };
+    assert!(left.is_empty(), "cleanup failed: {left:?}");
+    assert!(
+        failed.is_empty(),
+        "{} assumptions did not hold:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
 }
 
 /// The provider's default TTL (design section 3.6): `1`, "automatic". A set created with it,

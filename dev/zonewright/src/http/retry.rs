@@ -636,6 +636,7 @@ impl Http {
             None if retry_left => Ok(backoff(attempt)),
             _ => Err(Error::RateLimited {
                 retry_after: wait,
+                code: None,
                 maybe_applied: applied,
             }),
         }

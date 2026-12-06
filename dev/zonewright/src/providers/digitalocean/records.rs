@@ -12,9 +12,11 @@
 //!   side (the filters' exactness is not documented);
 //! - create: `POST …/records`, sent once, with the absolute name (the form `txt.rs` sends, see
 //!   `api::NewRecord`), the type's fields and the TTL the layer chose;
-//! - update: `PATCH …/records/{id}`, sent once, with the type and only the attributes that change
-//!   (a TTL, or the value of a CNAME replaced in place). A `404` means the record went away after
-//!   the read: nothing was written, `Error::Conflict`, and the caller's repeat reads again;
+//! - update: `PATCH …/records/{id}`, sent once, with the type and the attributes that change (a
+//!   TTL, or the value of a CNAME replaced in place); for a CNAME, MX, NS or CAA record the value
+//!   is stated again in every edit, because the API checks the form of `data` on an edit too (see
+//!   "Edits" below). A `404` means the record went away after the read: nothing was written,
+//!   `Error::Conflict`, and the caller's repeat reads again;
 //! - delete: `DELETE …/records/{id}`, repeated by the transport (idempotent). A `404` counts as
 //!   done only when a new read finds no record with the value at the name: the domain may have
 //!   been deleted and created again with the value under a new identifier.
@@ -46,19 +48,26 @@
 //! | NS    | `data`, the name server (1)           | API example, dns-update |
 //! | MX    | `<priority> <data>` (1)               | API, dns-update         |
 //! | SRV   | `<priority> <weight> <port> <data>`   | API, dns-update         |
-//! | CAA   | `<flags> <tag> "<data>"` (2)          | API, dns-update, limits |
-//! | TXT   | `data`, the value itself (3)          | lego, dns-update        |
+//! | CAA   | `<flags> <tag> "<data>"` (2)          | API, limits, observed   |
+//! | TXT   | `data`, the value itself (3)          | lego, observed          |
 //! | SOA   | `data`, read only (4)                 | API                     |
 //!
-//! (1) Written absolute with a trailing dot. (2) `data` is the bare property value. (3) TXT
-//! dialect `Raw` on write, `Auto` on read. (4) Through the strict parser, else non-canonical.
+//! (1) Written absolute with a trailing dot. (2) `data` is the bare property value for `iodef`;
+//! for `issue` and `issuewild` it is the CA's domain name with a final dot, which is not part of
+//! the value (see "CAA" below). (3) TXT dialect `Raw` on write and on read (see "TXT" below). (4) Through the
+//! strict parser, else non-canonical.
 //!
 //! Reading: a host name in `data` without a trailing dot is absolute (the API's own NS example
-//! states `ns1.digitalocean.com`), which is how `RecordData::parse` reads it. Assumption (not
-//! documented): that the API never states a host name in `data` relative to the domain; such a
-//! name would be read as absolute, which can only make a value compare unequal to the one a
-//! caller expects, never delete a record that was not read. A host name stated as exactly `@`
-//! is the domain itself (see `stated_host`). Text the parser refuses — a missing `priority`, a
+//! states `ns1.digitalocean.com`), which is how `RecordData::parse` reads it. Observed against
+//! the live API of DigitalOcean on 2026-12-06 (a probe of plain requests): an MX record created
+//! with `data` `mx.example.net.` is stated `mx.example.net`; a CNAME record created with
+//! `www.<zone>.` is stated `www.<zone>`, absolute without the final dot and not relative to the
+//! domain; the NS records of the domain itself are stated `ns1.digitalocean.com`; a CAA record
+//! with the tag `issue` created with `letsencrypt.org.` is stated `letsencrypt.org`. In the live
+//! tests of that day every target inside the zone, outside it and the zone itself read back
+//! equal to what was written. A host name stated as exactly `@` is the domain itself (see
+//! `stated_host`); that form comes from the provider's Terraform provider and was not seen in
+//! an answer. Text the parser refuses — a missing `priority`, a
 //! field out of range — is kept as non-canonical data (design section 4.9): listed, compared by
 //! text, written back only as it is.
 //!
@@ -67,12 +76,104 @@
 //!
 //! - host names: absolute with a trailing dot, never the root (`.`, a null MX or an SRV "no
 //!   service": no source shows how the API takes it) and never with a backslash escape;
-//! - TXT: plain values only (`Txt::is_plain`: 1 to 255 printable ASCII octets without space, `"`
-//!   or `\`), the values the TXT value operations send. How the API treats spaces, quotes,
-//!   escapes and values longer than one character-string is not established;
+//! - TXT: the value itself as `data`, for every value the API was observed to take as it is
+//!   (see "TXT" below); a value with a backslash and the few forms that were not observed are
+//!   refused. The TXT value operations follow the same rule;
 //! - CAA: the tags `issue`, `issuewild` and `iodef` (the API: "Valid values are ..."), flags 0 to
 //!   255, and a value of printable ASCII without space, `"`, `\` and `;` (limits: no `;` value and
-//!   no parameters).
+//!   no parameters); for `issue` and `issuewild` the value must also be a domain name without a
+//!   final dot (see "CAA" below).
+//!
+//! # TXT
+//!
+//! Observed against the live API of DigitalOcean on 2026-12-06 (a probe of plain requests: a
+//! create with each `data`, the `data` of the answer and of a later listing, and what a name
+//! server of the zone served). The API takes `data` as the value itself, with no quoting or
+//! escaping of its own, states it back exactly as sent, and serves its octets:
+//!
+//! - `plain`, `two words` and `semi;colon` are each served as one string with that text;
+//! - a double quote is an octet like any other: `a"b` is served as the string `a"b`, and
+//!   `"quoted plain"` and `"two words"`, sent with the quote characters, are served as strings
+//!   that contain the quotes; `"part one" "part two"` is one string with both pairs of quotes
+//!   and the space in it;
+//! - `café` in UTF-8 is stated back as sent and served as its octets;
+//! - 300 times `x` is stated back as sent and served as two character-strings of 255 and 45
+//!   octets;
+//! - every `data` with a backslash was answered `422` `unprocessable_entity`, "Data does not
+//!   support newlines" (the data had no newline): `"a\"b"`, `"a\\b"`, `a\b` and
+//!   `"caf\195\169"`.
+//!
+//! So the client reads `data` as the value, quotes included (dialect `Raw`; until then it read
+//! `data` that begins with a quote as zone-file text, which would have dropped quotes the value
+//! holds), and writes a value as its text. The record model holds a TXT value as its octets and
+//! not as a list of strings (design section 4.4), so a long value compares equal to what the
+//! name servers serve in pieces of 255 octets. Refused before any request, with
+//! `Error::InvalidInput` (`sendable_txt`):
+//!
+//! - a value with a backslash: the API refuses it;
+//! - a value that is not valid UTF-8: JSON text cannot carry it and the API has no escape;
+//! - not observed, and so not sent: an empty value, a value with a control character (the
+//!   refusal above names newlines), and a value that begins or ends with a space (whether the
+//!   API keeps such a space was not asked).
+//!
+//! The longest value observed is 300 octets; the client sets no bound of its own below the
+//! record model's, and a longer value the API refuses comes back as `Error::Rejected`.
+//!
+//! # CAA
+//!
+//! Observed against the live API of DigitalOcean on 2026-12-06 (`live_digitalocean_assumptions`):
+//! a create of a CAA record with the tag `issue` and `data` `letsencrypt.org`, and one with the
+//! flags 128 and `data` `ca.example.net`, was answered `422` `unprocessable_entity`, "Data needs
+//! to be a FQDN with issue or issuewild"; a create with the tag `iodef` and `data`
+//! `mailto:security@example.net` was accepted, read back equal and served by the name servers.
+//! dns-update (digitalocean.rs lines 398 to 405) sends the bare value for every tag, which the
+//! API therefore refuses for two of them. DigitalOcean's own Terraform provider
+//! (`digitalocean/domain/resource_record.go` at commit `5c5eea1`, lines 218 to 222) appends a
+//! final dot to the `data` of a CAA record it reads, so its users state the CA's domain with the
+//! dot.
+//!
+//! The client therefore sends the value of an `issue` or `issuewild` record with a final dot
+//! appended, and removes one final dot from the `data` of such a record it reads: the value in
+//! the record model is the one RFC 8659 defines (`letsencrypt.org`), with or without the dot in
+//! the API's answer. Observed against the live API of DigitalOcean on 2026-12-06 (the second run
+//! of `live_digitalocean_assumptions`): sets with `0 issue "letsencrypt.org"`, `0 issuewild
+//! "ca.example.net"` and `128 issue "ca.example.net"`, sent with the dot, were created, read back
+//! equal through the client and served by the name servers as the value without the dot. The
+//! API's answer states the value without the dot (a probe of plain requests the same day: a
+//! record created with `letsencrypt.org.` is stated `letsencrypt.org`); the client reads both
+//! forms. A value that is refused before any request, with
+//! `Error::InvalidInput`, because no source shows a form the API takes for it:
+//!
+//! - an empty value, or `;` ("no CA may issue"): the limits page says `;` is not supported;
+//! - a value with parameters (`ca.example.net; account=1`): the limits page says name-value
+//!   parameters are not supported;
+//! - an `issue` or `issuewild` value that is not a domain name, or that ends with a dot itself:
+//!   the dot the client would append and the one it removes on a read could not be told apart.
+//!
+//! # Edits
+//!
+//! Observed against the live API of DigitalOcean on 2026-12-06
+//! (`live_digitalocean_assumptions`): a `PATCH` of an MX record that carried the type and a new
+//! `ttl` and no `data` was answered `422` `unprocessable_entity`, "Data needs to end with a dot
+//! (.)". The record had been created with `data` `host.<label>.<zone>.` or `mx.example.net.`,
+//! ending with the dot, and the create was accepted and the record served. So the API checks the
+//! `data` of the whole record on an edit, and what it keeps for an MX record created with the
+//! final dot does not pass that check. The same `PATCH` with the type and a `ttl` alone was
+//! answered `200` for the two records of an A set and of an SRV set, and a `PATCH` of a CNAME
+//! record with the type and a new `data` ending with the dot was answered `200`.
+//!
+//! The client therefore states the value again, in the form a create sends, in every edit of a
+//! CNAME, MX, NS or CAA record (`restated_in_an_edit`). For MX this is what the refusal asks
+//! for. Observed against the live API of DigitalOcean on 2026-12-06 (the second run of
+//! `live_digitalocean_assumptions`), each a change of the TTL alone answered `200` and read back
+//! with the value unchanged: an MX edit with `data` ending with the dot, `priority` and `ttl`;
+//! an NS and a CNAME edit with `data` ending with the dot and `ttl`; a CAA edit with `flags`,
+//! `tag`, `ttl` and `data` (with the final dot for `issue` and `issuewild`, bare for `iodef`);
+//! and an A, AAAA, SRV and TXT edit with the type and the TTL alone, which is how the client
+//! edits those four types. Not observed: whether an NS, CNAME or CAA edit without `data` would
+//! be refused as the MX one was; the client does not send one. A record whose stored value the
+//! client cannot encode (non-canonical data) is edited with the type and the TTL alone, and the
+//! API's answer stands.
 //!
 //! The API documents no record that is disabled, no comment and no other attribute the model
 //! does not carry; per-record TTLs are the one, and the layer keeps them: a write without a TTL
@@ -104,12 +205,25 @@ use crate::rrsets::{
 use super::api::{Extra, NewRecord, Record, RecordPatch, Written, normalize_name};
 use super::client::{DigitalOcean, create_ttl};
 
-/// How TXT data is read: quoted text as presentation format, anything else as the value
-/// (design section 11.2).
-const TXT_READ: TxtDialect = TxtDialect::Auto;
+/// How TXT data is read: `data` is the value itself, quotes included (module documentation,
+/// "TXT": observed against the live API on 2026-12-06).
+pub(super) const TXT_READ: TxtDialect = TxtDialect::Raw;
 
-/// How TXT data is written: the value itself (lego digitalocean.go line 129).
-const TXT_WRITE: TxtDialect = TxtDialect::Raw;
+/// How TXT data is written: the value itself (lego digitalocean.go line 129; module
+/// documentation, "TXT").
+pub(super) const TXT_WRITE: TxtDialect = TxtDialect::Raw;
+
+/// The client sends this TXT value: valid UTF-8 of at least one character, without a backslash
+/// and without a control character, that neither begins nor ends with a space (module
+/// documentation, "TXT": the backslash is what the API refuses, the rest was not observed).
+pub(super) fn sendable_txt(value: &Txt) -> bool {
+    value.as_str().is_some_and(|text| {
+        !text.is_empty()
+            && !text.starts_with(' ')
+            && !text.ends_with(' ')
+            && !text.chars().any(|c| c == '\\' || c.is_control())
+    })
+}
 
 /// The CAA tags the API accepts.
 // Source: OpenAPI `models/domain_record.yml`, `tag`: "Valid values are "issue", "issuewild", or
@@ -213,20 +327,27 @@ fn read_srv(record: &Record, data: &str) -> RecordData {
     }
 }
 
-/// CAA: `flags`, `tag` and the property value, bare, in `data`.
+/// CAA: `flags`, `tag` and the property value, unquoted, in `data`; for `issue` and `issuewild`
+/// one final dot of `data` is not part of the value (module documentation, "CAA").
 // Source: API, `flags` ("An unsigned integer between 0-255 used for CAA records"), `tag` ("The
 // parameter tag for CAA records") and `data` ("For a CAA record, it would contain the domain name
 // of the CA"). dns-update digitalocean.rs lines 99 to 103 and 398 to 405 (the value in `data`,
-// unquoted).
+// unquoted). The final dot: the refusal observed on 2026-12-06 and the Terraform provider's
+// read, both in the module documentation.
 fn read_caa(record: &Record, data: &str) -> RecordData {
     let flags = number(record.flags.as_ref()).and_then(|f| u8::try_from(f).ok());
     let tag = record.tag.as_deref();
     if let (Some(flags), Some(tag)) = (flags, tag) {
+        // Tags compare case-insensitively (RFC 8659 section 4.1; design section 4.5).
+        let tag = tag.to_ascii_lowercase();
+        let value = match data.strip_suffix('.') {
+            Some(domain) if caa_names_a_domain(&tag) && !domain.is_empty() => domain,
+            _ => data,
+        };
         let caa = Caa {
             flags,
-            // Tags compare case-insensitively (RFC 8659 section 4.1; design section 4.5).
-            tag: tag.to_ascii_lowercase(),
-            value: data.as_bytes().to_vec(),
+            tag,
+            value: value.as_bytes().to_vec(),
         };
         if let Ok(parsed) = caa.to_data() {
             return parsed;
@@ -240,9 +361,9 @@ fn read_caa(record: &Record, data: &str) -> RecordData {
     ))
 }
 
-/// TXT: the value in `data`, read with the `Auto` rule.
-// Source: lego digitalocean.go line 129 (the value itself in `data`); design section 11.2
-// (`Auto` on read).
+/// TXT: the value itself in `data`, quotes included.
+// Source: lego digitalocean.go line 129 (the value itself in `data`); observed against the live
+// API on 2026-12-06 (module documentation, "TXT").
 fn read_txt(data: &str) -> RecordData {
     RecordData::from_provider(RecordType::TXT, data, None, TXT_READ)
 }
@@ -377,9 +498,18 @@ fn write_srv(data: &RecordData) -> Option<Encoded> {
     })
 }
 
-/// CAA: `flags`, `tag`, and the bare value as `data`.
+/// The CAA tags whose value is the domain name of a CA, which the API takes with a final dot.
+fn caa_names_a_domain(tag: &str) -> bool {
+    matches!(tag, "issue" | "issuewild")
+}
+
+/// CAA: `flags`, `tag`, and as `data` the value: bare for `iodef`, with a final dot appended for
+/// `issue` and `issuewild` (module documentation, "CAA").
 // Source: API, `domain_record_caa` (`name`, `data`, `flags`, `tag` required), the valid tags;
-// dns-update digitalocean.rs lines 398 to 405; limits (no `;` value, no parameters).
+// limits (no `;` value, no parameters). Observed against the live API of DigitalOcean on
+// 2026-12-06 (`live_digitalocean_assumptions`): `iodef` with the bare value
+// `mailto:security@example.net` was accepted; `issue` with the bare value `letsencrypt.org` was
+// answered `422`, "Data needs to be a FQDN with issue or issuewild".
 fn write_caa(data: &RecordData) -> Option<Encoded> {
     let caa = Caa::from_data(data).ok()?;
     if !CAA_TAGS.contains(&caa.tag.as_str()) {
@@ -393,7 +523,16 @@ fn write_caa(data: &RecordData) -> Option<Encoded> {
     if !plain {
         return None;
     }
-    let value = String::from_utf8(caa.value).ok()?;
+    let mut value = String::from_utf8(caa.value).ok()?;
+    if caa_names_a_domain(&caa.tag) {
+        // A domain name, and not one that ends with a dot itself: on a read one final dot is
+        // removed, so such a value would not come back as written.
+        let domain = TargetName::parse(&format!("{value}.")).ok()?;
+        if value.ends_with('.') || domain.is_root() {
+            return None;
+        }
+        value.push('.');
+    }
     Some(Encoded {
         flags: Some(caa.flags),
         tag: Some(caa.tag),
@@ -401,10 +540,11 @@ fn write_caa(data: &RecordData) -> Option<Encoded> {
     })
 }
 
-/// TXT: a plain value, itself, as `data`.
-// Source: lego digitalocean.go line 129; dns-update digitalocean.rs line 390.
+/// TXT: the value itself as `data`, where the client sends it ([`sendable_txt`]).
+// Source: lego digitalocean.go line 129; dns-update digitalocean.rs line 390; observed against
+// the live API on 2026-12-06 (module documentation, "TXT").
 fn write_txt(data: &RecordData) -> Option<Encoded> {
-    let txt = Txt::from_data(data).ok().filter(Txt::is_plain)?;
+    let txt = Txt::from_data(data).ok().filter(sendable_txt)?;
     TXT_WRITE.write(&txt).map(Encoded::data)
 }
 
@@ -433,6 +573,18 @@ impl RrsetBase for DigitalOcean {
     fn can_send(&self, rtype: RecordType, data: &RecordData) -> bool {
         encode(rtype, data).is_some()
     }
+}
+
+/// An edit of a record of this type states its value again, in the form a create sends, also
+/// when only the TTL changes (module documentation, "Edits").
+// Observed against the live API of DigitalOcean on 2026-12-06 (`live_digitalocean_assumptions`):
+// MX refused without `data` (`422`, "Data needs to end with a dot (.)") and accepted with it; NS,
+// CNAME and CAA accepted with it; A, AAAA, SRV and TXT accepted without it.
+fn restated_in_an_edit(rtype: RecordType) -> bool {
+    matches!(
+        rtype,
+        RecordType::CNAME | RecordType::MX | RecordType::NS | RecordType::CAA
+    )
 }
 
 fn not_sendable() -> Error {
@@ -535,6 +687,9 @@ impl PerRecord for DigitalOcean {
         }
         let encoded = match update.data {
             Some(data) => Some(encode(rtype, data).ok_or_else(not_sendable)?),
+            // The value stays. Where the API checks `data` on every edit it is stated again;
+            // a stored value the client cannot encode is left to the API.
+            None if restated_in_an_edit(rtype) => encode(rtype, &record.data),
             None => None,
         };
         let type_name = rtype.to_string();
@@ -717,6 +872,26 @@ mod tests {
                 serde_json::json!({"flags": 0, "tag": "issue"}),
                 "0 issue \"letsencrypt.org\"",
             ),
+            // The final dot the API takes for `issue` and `issuewild` is not part of the value.
+            (
+                RecordType::CAA,
+                "letsencrypt.org.",
+                serde_json::json!({"flags": 0, "tag": "issue"}),
+                "0 issue \"letsencrypt.org\"",
+            ),
+            (
+                RecordType::CAA,
+                "ca.example.net.",
+                serde_json::json!({"flags": 128, "tag": "IssueWild"}),
+                "128 issuewild \"ca.example.net\"",
+            ),
+            // For `iodef` a final dot is part of the value.
+            (
+                RecordType::CAA,
+                "https://example.org/report.",
+                serde_json::json!({"flags": 0, "tag": "iodef"}),
+                "0 iodef \"https://example.org/report.\"",
+            ),
             (
                 RecordType::CAA,
                 "mailto:sec@example.org",
@@ -729,12 +904,16 @@ mod tests {
                 none.clone(),
                 "\"v=spf1 -all\"",
             ),
+            // `data` is the value itself: quotes in it are part of the value (observed against
+            // the live API on 2026-12-06).
             (
                 RecordType::TXT,
                 "\"quoted\" \"two\"",
                 none.clone(),
-                "\"quotedtwo\"",
+                "\"\\\"quoted\\\" \\\"two\\\"\"",
             ),
+            (RecordType::TXT, "a\"b", none.clone(), "\"a\\\"b\""),
+            (RecordType::TXT, "café", none.clone(), "\"caf\\195\\169\""),
             (RecordType::CNAME, "@", none.clone(), "example.org."),
             (RecordType::NS, "@", none.clone(), "example.org."),
             (
@@ -849,9 +1028,36 @@ mod tests {
             (
                 RecordType::CAA,
                 "128 issuewild \"ca.example.net\"",
-                serde_json::json!({"data": "ca.example.net", "flags": 128, "tag": "issuewild"}),
+                serde_json::json!({"data": "ca.example.net.", "flags": 128, "tag": "issuewild"}),
+            ),
+            (
+                RecordType::CAA,
+                "0 issue \"letsencrypt.org\"",
+                serde_json::json!({"data": "letsencrypt.org.", "flags": 0, "tag": "issue"}),
+            ),
+            (
+                RecordType::CAA,
+                "0 iodef \"mailto:security@example.net\"",
+                serde_json::json!({
+                    "data": "mailto:security@example.net", "flags": 0, "tag": "iodef"
+                }),
             ),
             (RecordType::TXT, "\"v1\"", serde_json::json!({"data": "v1"})),
+            (
+                RecordType::TXT,
+                "\"two words\"",
+                serde_json::json!({"data": "two words"}),
+            ),
+            (
+                RecordType::TXT,
+                "\"say \\\"hi\\\"\"",
+                serde_json::json!({"data": "say \"hi\""}),
+            ),
+            (
+                RecordType::TXT,
+                "\"caf\\195\\169\"",
+                serde_json::json!({"data": "café"}),
+            ),
         ] {
             let encoded = encode(rtype, &data(rtype, text)).unwrap();
             assert_eq!(fields(&encoded), expected, "{rtype} {text}");
@@ -869,11 +1075,20 @@ mod tests {
             (RecordType::MX, "0 ."),
             (RecordType::SRV, "0 0 0 ."),
             (RecordType::CNAME, "a\\.b.example.net."),
-            (RecordType::TXT, "\"two words\""),
-            (RecordType::TXT, "\"quo\\\"te\""),
+            (RecordType::TXT, "\"back\\\\slash\""),
+            (RecordType::TXT, "\"\""),
+            (RecordType::TXT, "\" leading\""),
+            (RecordType::TXT, "\"trailing \""),
+            (RecordType::TXT, "\"line\\010feed\""),
+            (RecordType::TXT, "\"not\\255utf8\""),
             (RecordType::CAA, "0 issue \";\""),
             (RecordType::CAA, "0 issue \"ca.example.net; account=1\""),
             (RecordType::CAA, "0 issue \"\""),
+            (RecordType::CAA, "0 issuewild \";\""),
+            (RecordType::CAA, "0 issue \"ca.example.net.\""),
+            (RecordType::CAA, "0 issue \".\""),
+            (RecordType::CAA, "0 issue \"ca..example.net\""),
+            (RecordType::CAA, "0 iodef \"\""),
             (RecordType::CAA, "0 contactemail \"a@example.org\""),
             (
                 RecordType::SOA,

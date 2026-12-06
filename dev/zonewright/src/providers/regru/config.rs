@@ -23,10 +23,17 @@ pub(super) const DEFAULT_BASE_URL: &str = "https://api.reg.ru/api/regru2";
 /// Default minimum time between two requests, in milliseconds.
 // Source: the documentation, section 1.2, states a limit of 1200 requests per hour for a client
 // and for an IP address, at once: one request per three seconds on average. The interval below
-// (1000 ms, design section 5.7, `RateGate`) is not derived from the documentation: it spaces
-// the few requests of one operation, while staying within the hourly limit is the
-// application's concern; it is a setting, so an application can widen it.
-pub(super) const DEFAULT_INTERVAL_MS: u64 = 1000;
+// (design section 5.7, `RateGate`) is that average.
+// Observed against the live API of reg.ru on 2026-12-06 (live tests and two probes of `nop`):
+// with requests 1 s apart, the earlier default, the 13th request within about 25 seconds and
+// every one after it was answered `IP_EXCEEDED_ALLOWED_CONNECTION_RATE`, and one request a
+// minute was still answered so 14 minutes later; a call succeeded after about an hour without
+// requests. Then 26 requests 3 s apart, and later about 45 requests 3.2 s apart, met no refusal.
+// So the service enforces a limit over a short window that the documentation does not state,
+// requests during a refusal appear to prolong it, and an interval of 1 s is too short. The
+// interval spaces the requests of one client only; it is a setting, so an application whose
+// address is shared by several clients can widen it.
+pub(super) const DEFAULT_INTERVAL_MS: u64 = 3000;
 
 /// Largest interval the setting accepts, in milliseconds.
 pub(super) const MAX_INTERVAL_MS: u64 = 60_000;
@@ -38,10 +45,15 @@ pub(super) const MAX_INTERVAL_MS: u64 = 60_000;
 pub struct RegruConfig {
     /// The user name (login) of the account.
     pub username: String,
-    /// Minimum time between two requests, in milliseconds: 0 to 60000, default 1000.
+    /// Minimum time between two requests, in milliseconds: 0 to 60000, default 3000, the average
+    /// the provider's documented limit of 1200 requests an hour allows.
     ///
     /// The spacing applies to the requests of this client only: two clients of one account, in
-    /// one process or in several, are not spaced against each other.
+    /// one process or in several, are not spaced against each other, while the provider counts
+    /// the requests of an IP address together. Observed on 2026-12-06: a dozen requests within
+    /// half a minute were followed by a refusal of every request (`Error::RateLimited`) that
+    /// lasted more than a quarter of an hour and that further requests appeared to prolong, so
+    /// a smaller interval, or several clients behind one address, call for care.
     #[serde(default = "default_interval")]
     pub min_request_interval_ms: u64,
     /// API endpoint; default `https://api.reg.ru/api/regru2`.

@@ -386,11 +386,16 @@ a whole rrset, which can hold values another writer added after the read: it is 
     the request's own answers decide: a refusal says `false`, a request that may have been carried
     out says `true`. nic.ru sends the commit or rollback up to three times, and every attempt
     counts, not only the last: one that got no answer may have been applied although the next was
-    refused. Since nic.ru answers its own refusals with status `200`, which counts as a 2xx, `false`
-    remains for a refusal by HTTP status and a request that was never sent. The read does not force
-    the flag as the write does: what the request would publish or discard was staged or stored and
-    reported by the earlier call, and the request is the only one of the read that changes anything.
-    The error text still says what is left undone.
+    refused. Since nic.ru answers most of its own refusals with status `200`, which counts as a 2xx,
+    `false` remains for a refusal by HTTP status and a request that was never sent. One nic.ru error
+    clears what its call reported: a commit the provider refuses for what is staged, followed by a
+    rollback answered with success, returns `Rejected` with `false` although the edits before it
+    were answered with success, because the rollback discarded them before anything was published;
+    not when a commit of the same call was or may have been applied, or an edit ended without a
+    known outcome (section 11.3). The read does not force the flag as the write does: what the
+    request would publish or discard was staged or stored and reported by the earlier call, and the
+    request is the only one of the read that changes anything. The error text still says what is
+    left undone.
   - Which variants have the field: all that a call can return. The checks made before any request
     (`Unsupported`, `UnsupportedRecordType`, `NameOutsideZone`, a local `InvalidInput`, `Config`)
     normally come first and answer `false`, but nothing in the type keeps a client from deciding one
@@ -438,13 +443,13 @@ a whole rrset, which can hold values another writer added after the read: it is 
   toward both.
 - Page sizes are the documented maxima where a source states one, otherwise the documented default
   (Cloudflare's record listing states a far larger maximum and uses the default): 1000 rrsets
-  (Selectel v2), 1000 record sets (Yandex Cloud), 100 records (Cloudflare records, Cloud.ru, Timeweb
-  Cloud), 200 (DigitalOcean), 300 rrsets and 100 zones (Route 53), 50 (Hetzner zones and rrsets,
-  Cloudflare zones, Yandex 360 records), 10 (Yandex 360 domains). With 1000 pages the smallest of
-  these still covers 10 000 entries. A client whose provider returns a whole zone in one response
-  (VK Cloud's zone and record listings, reg.ru, nic.ru, Porkbun) is bounded by the 4 MiB cap alone,
-  and its rustdoc says so. Raising any of the three limits is not a breaking change. A zone beyond
-  them fails to list with an error that says why; it is never returned in part.
+  (Selectel v2), 1000 record sets (Yandex Cloud), 1000 records (Yandex 360), 100 records (Cloudflare
+  records, Cloud.ru, Timeweb Cloud), 200 (DigitalOcean), 300 rrsets and 100 zones (Route 53), 50
+  (Hetzner zones and rrsets, Cloudflare zones), 10 (Yandex 360 domains). With 1000 pages the
+  smallest of these still covers 10 000 entries. A client whose provider returns a whole zone in one
+  response (VK Cloud's zone and record listings, reg.ru, nic.ru, Porkbun) is bounded by the 4 MiB
+  cap alone, and its rustdoc says so. Raising any of the three limits is not a breaking change. A
+  zone beyond them fails to list with an error that says why; it is never returned in part.
 - Status mapping shared by all clients unless a client documents an exception: 401 → `Auth`, 403 →
   `Forbidden`, 429 → section 5.3, 5xx → `Transient`, other non-success → the client's classifier,
   which returns `Rejected`, `Conflict`, `ZoneNotFound` or `Protocol`. Providers that answer 200 with
@@ -746,8 +751,10 @@ canary credentials, and asserts that the log is not empty and contains none of t
   `401` is `Error::Auth`; so is `400`, and a `200` is accepted like the documented `201`: both are
   assumptions, marked in the code, and neither can cause a write.
 - `RateGate`: at most one request per configured interval per client, for providers with
-  undocumented limits (reg.ru 1000 ms, Beget 1000 ms, nic.ru 500 ms) and for EdgeCenter's documented
-  4 requests per second (250 ms); the interval is `min_request_interval_ms`.
+  undocumented limits (Beget 1000 ms, nic.ru 500 ms), for EdgeCenter's documented 4 requests per
+  second (250 ms) and for reg.ru (3000 ms: the average its documented 1200 requests an hour allow;
+  on 2026-12-06 a dozen requests within half a minute were answered with a rate refusal that then
+  lasted for many minutes); the interval is `min_request_interval_ms`.
 - `Poller`: the bounded polling of section 3.7. A look that fails with `RateLimited` or `Transient`
   is followed by another while looks remain; a client's look therefore reports a status it cannot
   read as the end of the polling (`PollStep::Failed`), not as a failed look.

@@ -5,13 +5,15 @@
 //! references to the provider's documentation (hard rule 3).
 //!
 //! Capabilities describe what this version of the crate implements: `check`, the TXT value
-//! operations on plain values, and the record-level operations for A, AAAA and TXT. The API has no
-//! zone listing.
+//! operations, and the record-level operations for A, AAAA, TXT, CNAME, MX, NS, SRV and CAA. The
+//! API has no zone listing.
+
+use std::time::Duration;
 
 use crate::id::ProviderId;
 use crate::meta::{
-    Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
-    TtlSupport, TypeSet, ValueGuarantee,
+    Capabilities, ConfigField, FieldConstraint, FieldKind, Preconditions, ProviderDefaultTtl,
+    ProviderMeta, TtlSupport, TypeSet, ValueGuarantee,
 };
 use crate::record::RecordType;
 
@@ -19,9 +21,19 @@ use crate::record::RecordType;
 pub(crate) static META: ProviderMeta = ProviderMeta {
     id: ProviderId::Regru,
     name: "reg.ru",
-    verified: false,
-    default_propagation_timeout: None,
+    verified: true,
+    // Observed against the live API of reg.ru on 2026-12-06 (`live_regru_add_and_remove` twice
+    // and `live_regru_record_round_trip`, six waits at the 16 addresses behind `ns1.reg.ru` and
+    // `ns2.reg.ru`): a written set was served by every address after 135, 154 and 262 s, and a
+    // removed set was gone from every address after 251, 278 and 297 s, each counted from the
+    // start of the wait, a few seconds after the write. A probe of the same day found every
+    // record served by both names five minutes after the last write. The general default of
+    // 300 s is too close to the longest wait seen (297 s); 600 s is twice that.
+    default_propagation_timeout: Some(Duration::from_secs(600)),
     fields: FIELDS,
+    // The client's `config.rs` (`RegruCredentials::identity`): a certificate without its key,
+    // or a key without its certificate, is refused.
+    constraints: &[FieldConstraint::AllOrNone(&["tls_cert_pem", "tls_key_pem"])],
     capabilities: CAPABILITIES,
 };
 
@@ -72,7 +84,7 @@ const FIELDS: &[ConfigField] = &[
         secret: false,
         required: false,
         kind: FieldKind::Integer { min: 0, max: 60000 },
-        default: Some("1000"),
+        default: Some("3000"),
         label: "Minimum request interval, ms",
         help: "Minimum time between two requests to the provider, in milliseconds.",
         advanced: true,
@@ -98,14 +110,33 @@ const CAPABILITIES: Capabilities = Capabilities {
     delete_rrset: true,
     add_txt_value: true,
     remove_txt_value: true,
-    // The types whose add function, listing form and removal the documentation gives (9.2, 9.3,
-    // 9.9, 9.11, 9.18). CAA, CNAME, HTTPS, MX, NS and SRV have add functions, but the listing's
-    // content form for them is not documented (see `records.rs`).
-    record_types: TypeSet::Listed(&[RecordType::A, RecordType::AAAA, RecordType::TXT]),
-    read_only_types: &[],
+    // A, AAAA and TXT: the types whose add function, listing form and removal the documentation
+    // gives (9.2, 9.3, 9.9, 9.11, 9.18). CNAME, MX, NS, SRV and CAA: observed against the live
+    // API of reg.ru on 2026-12-06 (probe: each was added, listed, served by both name servers
+    // and removed; `records.rs` has the forms). HTTPS: observed on the same day in one form
+    // (`zone/add_https` accepted, the record listed, its removal found by one spelling of the
+    // content only; what the name servers serve was not asked), so the client reads it and does
+    // not write it.
+    record_types: TypeSet::Listed(&[
+        RecordType::A,
+        RecordType::AAAA,
+        RecordType::TXT,
+        RecordType::CNAME,
+        RecordType::MX,
+        RecordType::NS,
+        RecordType::SRV,
+        RecordType::CAA,
+        RecordType::HTTPS,
+    ]),
+    read_only_types: &[RecordType::HTTPS],
     // The documentation allows only alphanumeric ASCII characters in the text of a TXT record
-    // (9.9); the encoding of anything else is not established (design section 4.4).
-    txt_plain_only: true,
+    // (9.9). Observed against the live API of reg.ru on 2026-12-06 (probe): the API does not
+    // enforce that; it stored and served texts with `-`, `_`, spaces, `=`, `:`, `~` and `;`, and
+    // a text of 300 characters. A second probe: a `"` inside a text is stored and served as
+    // written, a `\` is dropped by the name servers, and quotes around a text are stripped. The
+    // client sends printable ASCII, spaces and `"` inside the text included, without `\` and
+    // without a `"` or a space at either end (`txt.rs`), which is more than plain values.
+    txt_plain_only: false,
     // Every value is a record of its own, identified by its content and removed by it (design
     // section 3.5).
     txt_values: ValueGuarantee::PerValue,
@@ -114,9 +145,14 @@ const CAPABILITIES: Capabilities = Capabilities {
     // Individual records without IDs: a replacement is several requests.
     atomic_rrset_write: false,
     // No add function has a TTL parameter (documentation 9.2, 9.3, 9.9), and the listing states
-    // none per record (9.11).
+    // none per record (9.11). Observed against the live API of reg.ru on 2026-12-06 (live tests
+    // and probe): the add functions of the other types were called without one, a set written
+    // without a TTL read back with `RrsetTtl::ProviderDefault`, and both name servers served
+    // every record of the probe with a TTL of 86400.
     ttl: TtlSupport::NotSettable,
     // The provider's TTL is the only one: records read with it, and a write may ask for it.
     provider_default_ttl: ProviderDefaultTtl::Requestable,
     asynchronous: false,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

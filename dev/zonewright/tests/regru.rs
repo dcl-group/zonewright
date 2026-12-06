@@ -29,6 +29,7 @@ use zonewright_mock::echo::{EchoServer, Echoed, Render};
 use zonewright_mock::regru::{RegruMock, Seed, parse_form};
 
 use common::echo::{CANARY_KEY, CANARY_PASSWORD, LogCapture, REDACTED, assert_clean, dialects};
+use common::live::Dns;
 use common::{context, dn};
 
 // ---- Fixtures ----------------------------------------------------------------------------------
@@ -591,13 +592,25 @@ async fn regru_name_outside_zone_sends_nothing() {
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 }
 
-/// A value the capabilities do not accept and any TTL (the API cannot set one) are refused
-/// before any request; a value the capabilities accept but the provider's text rules refuse is
-/// `InvalidInput` and writes nothing.
+/// A value the client does not send (a backslash, which the name servers drop; a quote at either
+/// end, which the API strips when there is one at both; an octet outside printable ASCII, a space
+/// at either end, an empty value) and any TTL (the API
+/// cannot set one) are refused before any request; a value the client sends but the provider
+/// refuses is `InvalidInput` with the provider's code and writes nothing.
 #[tokio::test]
 async fn regru_invalid_input_sends_nothing() {
     let (mock, client) = setup().await;
-    for value in ["two words", "quo\"te", "back\\slash"] {
+    for value in [
+        "back\\slash",
+        "\"quoted\"",
+        "\"open",
+        "close\"",
+        "юникод",
+        "tab\tinside",
+        " leading",
+        "trailing ",
+        "",
+    ] {
         let e = add(&client, value).await.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value}: {e:?}");
         let e = remove(&client, value).await.unwrap_err();
@@ -617,12 +630,313 @@ async fn regru_invalid_input_sends_nothing() {
     }
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 
-    // The documentation allows only alphanumeric characters in the text; a plain value with a
-    // hyphen is sent, and the API's refusal is the answer.
-    let e = add(&client, "with-hyphen").await.unwrap_err();
+    // The limit on the length is the provider's (the mock's is invented): the value is sent, and
+    // the refusal is the answer.
+    let e = add(&client, &"x".repeat(3000)).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(e.provider_code().map(|c| c.as_str()), Some("TEXT_TOOLONG"));
     assert!(mock.control().records().is_empty());
     assert_eq!(mock.log().count(Some("POST"), ADD), 1);
+}
+
+/// Design item 30. The texts `zone/add_txt` was observed to accept on 2026-12-06 are added as
+/// they are, read back as the same values and removed: a DNS-01 value with `-` and `_`, a text
+/// with spaces, an SPF text, a semicolon, a text with a double quote inside (stored and served as
+/// written) and a text of 300 characters. The capabilities no longer say that only plain values
+/// are taken.
+#[tokio::test]
+async fn regru_txt_values_beyond_the_documented_alphabet() {
+    let (mock, client) = setup().await;
+    assert!(!ProviderId::Regru.meta().capabilities.txt_plain_only);
+    let long = "a".repeat(300);
+    let values = [
+        "abc-def_ghi",
+        "wJalrXUtnFEMI_K7MDENG-bPxRfiCYEXAMPLEKEYab01",
+        "two words",
+        "v=spf1 include:_spf.example.net ~all",
+        "semi;colon",
+        "quo\"te",
+        long.as_str(),
+    ];
+    for (n, value) in values.iter().enumerate() {
+        let expected = if n == 0 {
+            AddOutcome::Created
+        } else {
+            AddOutcome::Appended
+        };
+        assert_eq!(add(&client, value).await.unwrap(), expected, "{value}");
+        assert_eq!(
+            add(&client, value).await.unwrap(),
+            AddOutcome::AlreadyPresent,
+            "{value}"
+        );
+    }
+    // The API holds each text as it was written.
+    assert_eq!(mock.control().txt("example.org", SUB), values);
+    let set = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut read: Vec<Txt> = set
+        .records()
+        .iter()
+        .map(|d| Txt::from_data(d).unwrap())
+        .collect();
+    let mut wanted: Vec<Txt> = values.iter().map(|v| txt(v)).collect();
+    read.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    wanted.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    assert_eq!(read, wanted);
+    for value in values {
+        remove(&client, value).await.unwrap();
+    }
+    assert!(mock.control().records().is_empty());
+    // Every removal named the whole text.
+    let removed: Vec<String> = mock
+        .log()
+        .matching(Some("POST"), REMOVE)
+        .iter()
+        .map(|request| input_of(request)["content"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(removed, values);
+
+    // The record level takes the same values, a quote inside one included.
+    let spf = rr(
+        "example.org",
+        RecordType::TXT,
+        &[
+            "\"v=spf1 include:_spf.example.net ~all\"",
+            "\"abc-def_ghi\"",
+            "\"say \\\"hi\\\" twice\"",
+        ],
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &spf, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &zone(), RecordType::TXT)
+            .await
+            .unwrap(),
+        Some(spf)
+    );
+    assert_eq!(
+        stored(&mock, "@", "TXT"),
+        [
+            "abc-def_ghi",
+            "say \"hi\" twice",
+            "v=spf1 include:_spf.example.net ~all"
+        ]
+    );
+    // A foreign text with a backslash, which the API lists as written and its name servers serve
+    // without the backslash, is not read as a value: non-canonical data at the record level, and
+    // at the TXT value level a foreign value that is never ours and never removed.
+    mock.control()
+        .add_record("example.org", "odd", "TXT", "quo\"te");
+    mock.control()
+        .add_record("example.org", "odd", "TXT", "back\\slash");
+    let odd = client
+        .get_rrset(&zone(), &dn("odd.example.org"), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut read: Vec<(String, bool)> = odd
+        .records()
+        .iter()
+        .map(|d| (d.as_str().to_owned(), d.is_canonical()))
+        .collect();
+    read.sort();
+    assert_eq!(
+        read,
+        [
+            ("\"quo\\\"te\"".to_owned(), true),
+            ("back\\slash".to_owned(), false)
+        ]
+    );
+    let odd_name = dn("odd.example.org");
+    assert_eq!(
+        client
+            .add_txt_value(&zone(), &odd_name, &txt("backslash"), None)
+            .await
+            .unwrap(),
+        AddOutcome::Appended
+    );
+    assert_eq!(
+        client
+            .remove_txt_value(&zone(), &odd_name, &txt("backslash"))
+            .await
+            .unwrap(),
+        RemoveOutcome::Removed
+    );
+    assert_eq!(
+        mock.control().txt("example.org", "odd"),
+        ["quo\"te", "back\\slash"]
+    );
+    // The client does not send a text outside ASCII; the API's refusal of one, as it was
+    // observed, is `InvalidInput` with the provider's code.
+    mock.faults().push(Fault::on("POST", ADD).respond(
+        200,
+        domain_error(
+            "TEXT_CONTAINS_INVALID_CHARACTERS",
+            "Text contains invalid characters",
+        ),
+    ));
+    let e = add(&client, "refused").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(
+        e.provider_code().map(|c| c.as_str()),
+        Some("TEXT_CONTAINS_INVALID_CHARACTERS")
+    );
+}
+
+/// A text the API does not store. Observed on 2026-12-06: an add of a text that equals a held
+/// text when the case of letters is ignored is answered `success` and stores nothing. The client
+/// reads the zone after the add and reports `Rejected`, never `Created` or `Appended`; the held
+/// value stays, and once it is removed the other one can be added.
+#[tokio::test]
+async fn regru_case_twin_is_not_reported_as_added() {
+    let (mock, client) = setup().await;
+    assert_eq!(
+        add(&client, "zwprobeab").await.unwrap(),
+        AddOutcome::Created
+    );
+    assert_eq!(
+        add(&client, "zwprobeabcd").await.unwrap(),
+        AddOutcome::Appended
+    );
+    let e = add(&client, "ZWPROBEAB").await.unwrap_err();
+    assert!(matches!(e, Error::Rejected { .. }), "{e:?}");
+    assert!(format!("{e}").contains("case of letters"), "{e}");
+    assert!(!e.is_retryable());
+    // The add was sent and answered `success`; nothing was stored.
+    assert_eq!(mock.log().count(Some("POST"), ADD), 3);
+    assert_eq!(
+        mock.control().txt("example.org", SUB),
+        ["zwprobeab", "zwprobeabcd"]
+    );
+    // The twin is not ours to remove, and is not mistaken for the value.
+    assert_eq!(
+        remove(&client, "ZWPROBEAB").await.unwrap(),
+        RemoveOutcome::NotPresent
+    );
+    assert_eq!(
+        remove(&client, "zwprobeab").await.unwrap(),
+        RemoveOutcome::Removed
+    );
+    assert_eq!(
+        add(&client, "ZWPROBEAB").await.unwrap(),
+        AddOutcome::Appended
+    );
+    assert_eq!(
+        mock.control().txt("example.org", SUB),
+        ["zwprobeabcd", "ZWPROBEAB"]
+    );
+
+    // A `success` for an add that stored nothing, without a twin to explain it, is `Protocol`.
+    mock.faults()
+        .push(Fault::on("POST", ADD).respond(200, domain_ok(json!({}))));
+    let e = add(&client, "lost").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(e.maybe_applied());
+    assert_eq!(add(&client, "lost").await.unwrap(), AddOutcome::Appended);
+
+    // The record level refuses the same before any write: a set with two texts that differ only
+    // in case, a text next to its twin, and a replacement of a text by its twin.
+    let writes_before = record_writes(&mock);
+    let records_before = mock.control().records();
+    let owner = "twin.example.org";
+    let both = rr(owner, RecordType::TXT, &["\"abc\"", "\"ABC\""]);
+    let e = client
+        .set_rrset(&zone(), &both, Expect::Any)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Rejected { .. }), "{e:?}");
+    assert!(!e.maybe_applied());
+    mock.control()
+        .add_record("example.org", "twin", "TXT", "abc");
+    for texts in [&["\"abc\"", "\"Abc\""][..], &["\"ABC\""][..]] {
+        let e = client
+            .set_rrset(&zone(), &rr(owner, RecordType::TXT, texts), Expect::Any)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Rejected { .. }), "{texts:?}: {e:?}");
+        assert!(!e.maybe_applied());
+    }
+    assert_eq!(record_writes(&mock), writes_before);
+    assert_eq!(mock.control().txt("example.org", "twin"), ["abc"]);
+    assert_eq!(mock.control().records().len(), records_before.len() + 1);
+    // Deleting the set first makes room for the twin.
+    client
+        .delete_rrset(&zone(), &dn(owner), RecordType::TXT, Expect::Any)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .set_rrset(
+                &zone(),
+                &rr(owner, RecordType::TXT, &["\"ABC\""]),
+                Expect::Absent
+            )
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    assert_eq!(mock.control().txt("example.org", "twin"), ["ABC"]);
+}
+
+/// Design item 43. Observed on 2026-12-06: a removal by content removes the record with exactly
+/// that content and leaves one whose content only begins with it; a removal that matches nothing
+/// is answered `RR_NOT_FOUND`. A value that another writer removed between the read and the
+/// removal is gone all the same, so the answer "nothing found" is not an error.
+#[tokio::test]
+async fn regru_removal_matches_the_exact_content() {
+    let (mock, client) = setup().await;
+    add(&client, "zwprobeab").await.unwrap();
+    add(&client, "zwprobeabcd").await.unwrap();
+    assert_eq!(
+        remove(&client, "zwprobeab").await.unwrap(),
+        RemoveOutcome::Removed
+    );
+    assert_eq!(mock.control().txt("example.org", SUB), ["zwprobeabcd"]);
+    // The longer one does not take the shorter with it either.
+    add(&client, "zwprobeab").await.unwrap();
+    assert_eq!(
+        remove(&client, "zwprobeabcd").await.unwrap(),
+        RemoveOutcome::Removed
+    );
+    assert_eq!(mock.control().txt("example.org", SUB), ["zwprobeab"]);
+
+    // Another writer removes the value after the read: the API finds nothing to remove
+    // (`RR_NOT_FOUND`, the mock's own answer), the read after the removal shows the value gone,
+    // and that is the outcome asked for.
+    let hook = mock.control().clone();
+    mock.faults().push(Fault::on("POST", REMOVE).run(move || {
+        hook.remove_records("example.org", SUB, "TXT");
+    }));
+    assert_eq!(
+        remove(&client, "zwprobeab").await.unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
+    assert!(mock.control().records().is_empty());
+    assert_eq!(mock.log().count(Some("POST"), REMOVE), 3);
+
+    // "Nothing found" while the record is still listed is not a removal.
+    add(&client, "kept").await.unwrap();
+    mock.faults().push(Fault::on("POST", REMOVE).respond(
+        200,
+        domain_error("RR_NOT_FOUND", "12345|_acme-challenge|TXT||kept"),
+    ));
+    let e = remove(&client, "kept").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert_eq!(mock.control().txt("example.org", SUB), ["kept"]);
+    assert_eq!(
+        remove(&client, "kept").await.unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
 }
 
 /// `Created`, `Appended` for a second value (the apex and the wildcard of one certificate share
@@ -972,6 +1286,20 @@ async fn regru_writes_are_sent_once() {
             .push(Fault::on("POST", ADD).respond(200, body));
         let e = add(&client, "AAA").await.unwrap_err();
         assert_eq!(e.kind(), kind, "{e:?}");
+        // A rate refusal says which limit was reached: the address's or the account's.
+        if kind == ErrorKind::RateLimited {
+            let code = e.provider_code().map(|code| code.as_str().to_owned());
+            assert!(
+                matches!(
+                    code.as_deref(),
+                    Some(
+                        "IP_EXCEEDED_ALLOWED_CONNECTION_RATE"
+                            | "ACCOUNT_EXCEEDED_ALLOWED_CONNECTION_RATE"
+                    )
+                ),
+                "{e:?}"
+            );
+        }
         assert_eq!(adds(), 4 + n);
     }
     assert!(mock.control().records().is_empty());
@@ -1031,26 +1359,27 @@ async fn regru_reads_are_retried() {
     let reads = || mock.log().count(Some("POST"), READ);
     mock.faults().push(Fault::on("POST", READ).status(502));
     add(&client, "AAA").await.unwrap();
-    assert_eq!(reads(), 2);
+    // The read before the add, repeated once, and the read after it.
+    assert_eq!(reads(), 3);
 
     mock.faults()
         .push(Fault::on("POST", READ).rate_limited("1"));
     add(&client, "BBB").await.unwrap();
-    assert_eq!(reads(), 4);
+    assert_eq!(reads(), 6);
 
     mock.faults()
         .push(Fault::on("POST", READ).rate_limited("120"));
     let e = add(&client, "CCC").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
     assert_eq!(e.retry_after(), Some(Duration::from_secs(120)));
-    assert_eq!(reads(), 5);
+    assert_eq!(reads(), 7);
 
     mock.faults()
         .push(Fault::on("POST", READ).times(3).status(503));
     let e = add(&client, "CCC").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
     assert!(e.is_retryable());
-    assert_eq!(reads(), 8);
+    assert_eq!(reads(), 10);
     // Nothing was written by the failed ones.
     assert_eq!(mock.control().txt("example.org", SUB), ["AAA", "BBB"]);
 }
@@ -1116,8 +1445,9 @@ async fn regru_request_shapes() {
     );
     // `zone/clear` deletes every record of the zone: never called.
     assert_eq!(mock.log().count(None, "/api/regru2/zone/clear"), 0);
-    // One read per operation, and one more after the remove, which confirms it.
-    assert_eq!(mock.log().count(Some("POST"), READ), 4);
+    // One read per operation, and one more after each add and after the remove, which confirms
+    // it.
+    assert_eq!(mock.log().count(Some("POST"), READ), 6);
 }
 
 /// The zone itself is `@`; names below the zone are relative, several labels deep as well.
@@ -1870,9 +2200,32 @@ fn regru_config_keys_match_metadata() {
     assert!(caps.list_rrsets && caps.get_rrset && caps.set_rrset && caps.delete_rrset);
     assert_eq!(
         caps.record_types,
-        zonewright::TypeSet::Listed(&[RecordType::A, RecordType::AAAA, RecordType::TXT])
+        zonewright::TypeSet::Listed(&[
+            RecordType::A,
+            RecordType::AAAA,
+            RecordType::TXT,
+            RecordType::CNAME,
+            RecordType::MX,
+            RecordType::NS,
+            RecordType::SRV,
+            RecordType::CAA,
+            RecordType::HTTPS,
+        ])
     );
-    assert!(caps.read_only_types.is_empty());
+    // HTTPS is read from a listing and not written: one form of it was observed.
+    assert_eq!(caps.read_only_types, [RecordType::HTTPS]);
+    assert!(caps.can_read(RecordType::HTTPS) && !caps.can_write(RecordType::HTTPS));
+    assert!(!caps.txt_plain_only);
+    // The documented average of 1200 requests an hour, and a wait for the name servers above
+    // the longest one observed (297 s).
+    assert_eq!(
+        RegruConfig::new("u".to_owned()).min_request_interval_ms,
+        3000
+    );
+    assert_eq!(
+        meta.default_propagation_timeout,
+        Some(Duration::from_secs(600))
+    );
     assert!(!caps.atomic_rrset_write);
     assert_eq!(caps.preconditions, zonewright::Preconditions::ReadThenWrite);
     assert!(!caps.ttl.accepts(60));
@@ -1883,6 +2236,25 @@ fn regru_config_keys_match_metadata() {
 /// Fault patterns of the record-level add functions.
 const ADD_A: &str = "/api/regru2/zone/add_alias";
 const ADD_AAAA: &str = "/api/regru2/zone/add_aaaa";
+const ADD_CNAME: &str = "/api/regru2/zone/add_cname";
+const ADD_MX: &str = "/api/regru2/zone/add_mx";
+const ADD_NS: &str = "/api/regru2/zone/add_ns";
+const ADD_SRV: &str = "/api/regru2/zone/add_srv";
+const ADD_CAA: &str = "/api/regru2/zone/add_caa";
+
+/// Every add function.
+const ADDS: [&str; 8] = [
+    ADD_A, ADD_AAAA, ADD, ADD_CNAME, ADD_MX, ADD_NS, ADD_SRV, ADD_CAA,
+];
+
+/// The zone's own NS set, which every listing of the mock holds as the live listing does.
+fn zone_ns() -> RrSet {
+    rr(
+        "example.org",
+        RecordType::NS,
+        &["ns1.reg.ru.", "ns2.reg.ru."],
+    )
+}
 
 /// A record value in canonical text.
 fn rdata(rtype: RecordType, text: &str) -> RecordData {
@@ -1902,12 +2274,12 @@ fn rr(owner: &str, rtype: RecordType, texts: &[&str]) -> RrSet {
     .unwrap()
 }
 
-/// Number of record write requests of any kind: the three add functions and the removal.
+/// Number of record write requests of any kind: the add functions and the removal.
 fn record_writes(mock: &RegruMock) -> usize {
     let log = mock.log();
-    log.count(Some("POST"), ADD_A)
-        + log.count(Some("POST"), ADD_AAAA)
-        + log.count(Some("POST"), ADD)
+    ADDS.iter()
+        .map(|path| log.count(Some("POST"), path))
+        .sum::<usize>()
         + log.count(Some("POST"), REMOVE)
 }
 
@@ -1942,6 +2314,29 @@ async fn regru_record_round_trips() {
             &["\"abcDEF123\""],
         ),
         rr("*.example.org", RecordType::TXT, &["\"wild\""]),
+        // The types observed on 2026-12-06, in the values the probe wrote.
+        rr("c.example.org", RecordType::CNAME, &["target.example.net."]),
+        rr(
+            "x.example.org",
+            RecordType::MX,
+            &["10 mx.example.net.", "20 mx2.example.net."],
+        ),
+        rr(
+            "n.example.org",
+            RecordType::NS,
+            &["ns.example.net.", "ns2.example.net."],
+        ),
+        rr(
+            "_sip._tcp.s.example.org",
+            RecordType::SRV,
+            &["10 20 5060 sip.example.net.", "10 30 5061 sip.example.net."],
+        ),
+        rr(
+            "a.example.org",
+            RecordType::CAA,
+            &["0 issue \"letsencrypt.org\"", "0 issuewild \";\""],
+        ),
+        rr("*.w.example.org", RecordType::A, &["192.0.2.7"]),
     ];
     for set in &sets {
         let label = format!("{} {}", set.name(), set.rtype());
@@ -1978,10 +2373,50 @@ async fn regru_record_round_trips() {
     }
     let listing = client.list_rrsets(&zone()).await.unwrap();
     assert!(listing.skipped.is_empty(), "{:?}", listing.skipped);
-    assert_eq!(listing.rrsets.len(), sets.len());
+    // And the zone's own NS set, which the listing holds too.
+    assert_eq!(listing.rrsets.len(), sets.len() + 1);
+    assert!(listing.rrsets.contains(&zone_ns()), "{listing:?}");
     for set in &sets {
         assert!(listing.rrsets.contains(set), "{set:?}");
     }
+    // The listing forms of the five types, as they were observed: a name absolute with its dot,
+    // the preference, the record number and the priority in `prio`, the SRV content without its
+    // priority, the CAA value in quotes.
+    let listed = |sub: &str, rtype: &str| {
+        let mut records: Vec<(String, u32)> = mock
+            .control()
+            .records()
+            .into_iter()
+            .filter(|r| r.sub == sub && r.rtype == rtype)
+            .map(|r| (r.content, r.prio))
+            .collect();
+        records.sort();
+        records
+    };
+    let pairs = |pairs: &[(&str, u32)]| -> Vec<(String, u32)> {
+        pairs.iter().map(|(c, p)| ((*c).to_owned(), *p)).collect()
+    };
+    assert_eq!(listed("c", "CNAME"), pairs(&[("target.example.net.", 0)]));
+    assert_eq!(
+        listed("x", "MX"),
+        pairs(&[("mx.example.net.", 10), ("mx2.example.net.", 20)])
+    );
+    assert_eq!(
+        listed("n", "NS"),
+        pairs(&[("ns.example.net.", 1), ("ns2.example.net.", 2)])
+    );
+    assert_eq!(
+        listed("_sip._tcp.s", "SRV"),
+        pairs(&[
+            ("20 5060 sip.example.net.", 10),
+            ("30 5061 sip.example.net.", 10)
+        ])
+    );
+    assert_eq!(
+        listed("a", "CAA"),
+        pairs(&[("0 issue \"letsencrypt.org\"", 0), ("0 issuewild \";\"", 0)])
+    );
+    assert_eq!(stored(&mock, "*.w", "A"), ["192.0.2.7"]);
 
     // The names and contents the API stores.
     assert_eq!(stored(&mock, "@", "A"), ["192.0.2.1", "192.0.2.2"]);
@@ -2192,10 +2627,11 @@ async fn regru_set_any_replaces_and_delete_converges() {
     assert!(stored(&mock, "dup", "TXT").is_empty());
 }
 
-/// Refusals before any request: SOA, NS (the apex NS set among them) and every type without an
-/// established content form are `UnsupportedRecordType`; a TTL (the API cannot set one), an
-/// expectation about another name or type and `Expect::Absent` on a delete are `InvalidInput`;
-/// a name outside the zone is `NameOutsideZone`.
+/// Refusals before any request: SOA and every type whose form was not observed (SVCB, whose add
+/// function the API refuses, among them) are `UnsupportedRecordType`; a write of the
+/// NS set at the zone's apex, a TTL (the API cannot set one), an expectation about another name
+/// or type and `Expect::Absent` on a delete are `InvalidInput`; a name outside the zone is
+/// `NameOutsideZone`.
 #[tokio::test]
 async fn regru_record_refusals_send_nothing() {
     let (mock, client) = setup().await;
@@ -2205,13 +2641,19 @@ async fn regru_record_refusals_send_nothing() {
         &["ns1.reg.ru. admin.example.org. 1 7200 3600 1209600 300"],
     );
     let apex_ns = rr("example.org", RecordType::NS, &["ns1.example.net."]);
-    let mx = rr("example.org", RecordType::MX, &["10 mail.example.org."]);
-    let cname = rr(
-        "www.example.org",
-        RecordType::CNAME,
-        &["target.example.net."],
-    );
-    for set in [&soa, &apex_ns, &mx, &cname] {
+    let svcb = rr("example.org", RecordType::SVCB, &["1 svc.example.net."]);
+    let tlsa = rr("_443._tcp.example.org", RecordType::TLSA, &["3 1 1 00"]);
+    let e = client
+        .set_rrset(&zone(), &apex_ns, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    let e = client
+        .delete_rrset(&zone(), &zone(), RecordType::NS, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    for set in [&soa, &svcb, &tlsa] {
         let e = client
             .set_rrset(&zone(), set, Expect::Any)
             .await
@@ -2280,7 +2722,8 @@ async fn regru_record_refusals_send_nothing() {
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 }
 
-/// A TXT value outside plain values, and non-canonical data the provider does not hold, are
+/// A TXT value the client does not send (a backslash, a quote or a space at an end), a root name as
+/// a target, a CAA value with a quote, and non-canonical data the provider does not hold, are
 /// refused after the read and before any write: their encoding is not established. Non-canonical
 /// data the provider holds is written back by leaving its record alone.
 #[tokio::test]
@@ -2297,8 +2740,16 @@ async fn regru_values_without_an_encoding_are_refused() {
     assert!(!raw.is_canonical());
     assert_eq!(raw.as_str(), "192.0.2.01");
     for set in [
-        rr("www.example.org", RecordType::TXT, &["\"two words\""]),
-        rr("www.example.org", RecordType::TXT, &["\"quo\\\"te\""]),
+        rr("www.example.org", RecordType::TXT, &["\"back\\\\slash\""]),
+        rr("www.example.org", RecordType::TXT, &["\"\\\"quoted\\\"\""]),
+        rr("www.example.org", RecordType::TXT, &["\" leading\""]),
+        rr("www.example.org", RecordType::MX, &["0 ."]),
+        rr("_sip._tcp.example.org", RecordType::SRV, &["0 0 0 ."]),
+        rr(
+            "www.example.org",
+            RecordType::CAA,
+            &["0 issue \"quo\\\"te\""],
+        ),
         RrSet::new(dn("www.example.org"), RecordType::A, None, [raw.clone()]).unwrap(),
     ] {
         let e = client
@@ -2333,10 +2784,10 @@ async fn regru_values_without_an_encoding_are_refused() {
 }
 
 /// The listing holds every rrset: the types this client reads as canonical data (an unparseable
-/// value non-canonical, copies of one content as one member), any other known type whose content
-/// form is not documented as non-canonical data, and in `skipped` the types whose value includes
-/// a priority kept apart from `content`, a type name that is no type, and a name that is not a
-/// valid owner name.
+/// value non-canonical, copies of one content as one member; an MX or an SRV record from its
+/// `prio` and its content; an HTTPS record in the one form observed), any other known type and
+/// an HTTPS record in another form as non-canonical data, and in `skipped` SVCB, a type name that
+/// is no type, and a name that is not a valid owner name.
 #[tokio::test]
 async fn regru_listing_reports_skipped_sets() {
     let (mock, client) = setup().await;
@@ -2347,11 +2798,23 @@ async fn regru_listing_reports_skipped_sets() {
     control.add_record("example.org", "www", "A", "not an address");
     control.add_record("example.org", "@", "TXT", "\"quoted\"");
     control.add_record("example.org", "@", "TXT", "plain");
-    control.add_record("example.org", "mail", "CNAME", "mx10.example.org");
-    control.add_record("example.org", "sub", "NS", "ns1.example.net");
-    control.add_record("example.org", "@", "MX", "mail");
-    control.add_record("example.org", "_sip._udp", "SRV", "sip.example.org");
+    control.add_record("example.org", "mail", "CNAME", "mx10.example.org.");
+    control.add_record_with_prio("example.org", "sub", "NS", "ns1.example.net.", 1);
+    control.add_record_with_prio("example.org", "@", "MX", "mail.example.org.", 10);
+    control.add_record_with_prio(
+        "example.org",
+        "_sip._udp",
+        "SRV",
+        "5 5060 sip.example.org.",
+        1,
+    );
+    // An SRV content that is not `<weight> <port> <target>`.
+    control.add_record_with_prio("example.org", "_x._udp", "SRV", "sip.example.org.", 1);
+    control.add_record("example.org", "caa", "CAA", "0 issue \"ca.example.net\"");
+    control.add_record("example.org", "tlsa", "TLSA", "3 1 1 00");
     control.add_record("example.org", "@", "HTTPS", ".");
+    control.add_record_with_prio("example.org", "h", "HTTPS", ". \"alpn=h2\"", 1);
+    control.add_record_with_prio("example.org", "@", "SVCB", "svc.example.net.", 1);
     control.add_record("example.org", "@", "FORWARD", "https://example.net/");
     control.add_record("example.org", "bad..name", "A", "192.0.2.3");
     let listing = client.list_rrsets(&zone()).await.unwrap();
@@ -2365,17 +2828,7 @@ async fn regru_listing_reports_skipped_sets() {
     let mut expected = vec![
         (
             "example.org.".to_owned(),
-            "MX".to_owned(),
-            SkipReason::NotPlainRecords,
-        ),
-        (
-            "example.org.".to_owned(),
-            "HTTPS".to_owned(),
-            SkipReason::NotPlainRecords,
-        ),
-        (
-            "_sip._udp.example.org.".to_owned(),
-            "SRV".to_owned(),
+            "SVCB".to_owned(),
             SkipReason::NotPlainRecords,
         ),
         (
@@ -2419,16 +2872,40 @@ async fn regru_listing_reports_skipped_sets() {
         find("example.org", RecordType::TXT),
         &rr("example.org", RecordType::TXT, &["\"plain\"", "\"quoted\""])
     );
+    for set in [
+        rr(
+            "mail.example.org",
+            RecordType::CNAME,
+            &["mx10.example.org."],
+        ),
+        rr("sub.example.org", RecordType::NS, &["ns1.example.net."]),
+        rr("example.org", RecordType::MX, &["10 mail.example.org."]),
+        rr(
+            "_sip._udp.example.org",
+            RecordType::SRV,
+            &["1 5 5060 sip.example.org."],
+        ),
+        rr(
+            "caa.example.org",
+            RecordType::CAA,
+            &["0 issue \"ca.example.net\""],
+        ),
+        rr("h.example.org", RecordType::HTTPS, &["1 . alpn=\"h2\""]),
+        zone_ns(),
+    ] {
+        assert_eq!(find(set.name().as_str(), set.rtype()), &set);
+    }
     for (owner, rtype, text) in [
-        ("mail.example.org", RecordType::CNAME, "mx10.example.org"),
-        ("sub.example.org", RecordType::NS, "ns1.example.net"),
+        ("example.org", RecordType::HTTPS, "."),
+        ("_x._udp.example.org", RecordType::SRV, "sip.example.org."),
+        ("tlsa.example.org", RecordType::TLSA, "3 1 1 00"),
     ] {
         let set = find(owner, rtype);
         assert_eq!(set.records().len(), 1);
         assert_eq!(set.records()[0].as_str(), text);
         assert!(!set.records()[0].is_canonical(), "{owner} {rtype}");
     }
-    assert_eq!(listing.rrsets.len(), 5, "{listing:?}");
+    assert_eq!(listing.rrsets.len(), 13, "{listing:?}");
     // A listing writes nothing.
     assert_eq!(record_writes(&mock), 0);
 }
@@ -2544,9 +3021,9 @@ async fn regru_record_operations_touch_only_their_rrset() {
     assert_eq!(mock.log().count(Some("POST"), REMOVE), 3);
 }
 
-/// The zone's listing shows every record at the name, so data next to a CNAME is refused after
-/// the read and before any write (RFC 1034 section 3.6.2). A CNAME itself is not writable here,
-/// so only this direction exists. A CNAME at another name does not count.
+/// The zone's listing shows every record at the name, so data next to a CNAME, and a CNAME next
+/// to other data, is refused after the read and before any write (RFC 1034 section 3.6.2). A
+/// CNAME at another name does not count.
 #[tokio::test]
 async fn regru_cname_next_to_other_data_is_refused() {
     let (mock, client) = setup().await;
@@ -2575,6 +3052,32 @@ async fn regru_cname_next_to_other_data_is_refused() {
         client.set_rrset(&zone(), &set, Expect::Any).await.unwrap(),
         SetOutcome::Created
     );
+    // The other direction: a CNAME where there is data, the zone's apex (which holds the zone's
+    // NS set) included.
+    let writes = record_writes(&mock);
+    for owner in ["www2.example.org", "example.org"] {
+        let cname = rr(owner, RecordType::CNAME, &["target.example.net."]);
+        let err = client
+            .set_rrset(&zone(), &cname, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{owner}: {err}");
+    }
+    assert_eq!(record_writes(&mock), writes);
+    // A CNAME is one record: replacing it removes the old target and adds the new one.
+    let other = rr(
+        "other.example.org",
+        RecordType::CNAME,
+        &["new.example.net."],
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &other, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(stored(&mock, "other", "CNAME"), ["new.example.net."]);
 }
 
 /// A replacement creates every missing record before it removes any surplus one. A failure after
@@ -2661,7 +3164,9 @@ async fn regru_replacement_creates_before_it_deletes() {
 async fn regru_blank_content_is_never_removed() {
     let (mock, client) = setup().await;
     let control = mock.control();
-    for (sub, blank) in [("www", " "), ("mail", "")] {
+    // Also blank: a content of nothing but double quotes, which the API, which strips quotes
+    // around a text, might take as no content.
+    for (sub, blank) in [("www", " "), ("mail", ""), ("q", "\"\""), ("q2", " \" \" ")] {
         let owner = format!("{sub}.example.org");
         control.add_record("example.org", sub, "A", "192.0.2.1");
         control.add_record("example.org", sub, "A", blank);
@@ -2809,7 +3314,8 @@ async fn regru_record_writes_are_sent_once() {
 /// The record requests as the documentation describes them: `zone/add_alias` and
 /// `zone/add_aaaa` with `subdomain` and `ipaddr`, `zone/add_txt` with `subdomain` and `text`,
 /// `zone/remove_record` with `subdomain`, `record_type` and `content`; no TTL, no priority, the
-/// credentials as form fields of their own.
+/// credentials as form fields of their own. The requests of the other types are in
+/// `regru_observed_types_request_shapes`.
 #[tokio::test]
 async fn regru_record_request_shapes() {
     let (mock, client) = setup().await;
@@ -2863,6 +3369,511 @@ async fn regru_record_request_shapes() {
         let form = form_of(&request);
         let keys: Vec<&str> = form.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["username", "password", "input_format", "input_data"]);
+    }
+}
+
+/// Design item 21. The requests of the five types observed on 2026-12-06, field for field as
+/// the probe sent them, and their removals: by content alone for a CNAME and a CAA record, with
+/// the listed `prio` as `priority` for an MX, an NS and an SRV record, without which the API
+/// finds nothing (the mock answers `RR_NOT_FOUND` as the API did).
+#[tokio::test]
+async fn regru_observed_types_request_shapes() {
+    let (mock, client) = setup().await;
+    let sets = [
+        rr("c.example.org", RecordType::CNAME, &["target.example.net."]),
+        rr("x.example.org", RecordType::MX, &["10 mx.example.net."]),
+        rr("n.example.org", RecordType::NS, &["ns.example.net."]),
+        rr(
+            "_sip._tcp.label.example.org",
+            RecordType::SRV,
+            &["10 20 5060 sip.example.net."],
+        ),
+        rr(
+            "a.example.org",
+            RecordType::CAA,
+            &["0 issue \"letsencrypt.org\""],
+        ),
+    ];
+    for set in &sets {
+        assert_eq!(
+            client
+                .set_rrset(&zone(), set, Expect::Absent)
+                .await
+                .unwrap(),
+            SetOutcome::Created,
+            "{set:?}"
+        );
+        assert_eq!(
+            client
+                .get_rrset(&zone(), set.name(), set.rtype())
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(set)
+        );
+    }
+    let input = |path: &str| {
+        let requests = mock.log().matching(Some("POST"), path);
+        requests.iter().map(input_of).collect::<Vec<Value>>()
+    };
+    let domains = json!([{"dname": "example.org"}]);
+    assert_eq!(
+        input(ADD_CNAME),
+        [
+            json!({"domains": domains, "subdomain": "c", "canonical_name": "target.example.net.", "output_content_type": "plain"})
+        ]
+    );
+    assert_eq!(
+        input(ADD_MX),
+        [
+            json!({"domains": domains, "subdomain": "x", "mail_server": "mx.example.net.", "priority": 10, "output_content_type": "plain"})
+        ]
+    );
+    assert_eq!(
+        input(ADD_NS),
+        [
+            json!({"domains": domains, "subdomain": "n", "dns_server": "ns.example.net.", "record_number": 1, "output_content_type": "plain"})
+        ]
+    );
+    // `service` is the whole owner name below the zone; there is no `subdomain`.
+    assert_eq!(
+        input(ADD_SRV),
+        [
+            json!({"domains": domains, "service": "_sip._tcp.label", "priority": 10, "weight": 20, "target": "sip.example.net.", "port": 5060, "output_content_type": "plain"})
+        ]
+    );
+    assert_eq!(
+        input(ADD_CAA),
+        [
+            json!({"domains": domains, "subdomain": "a", "flags": 0, "tag": "issue", "value": "letsencrypt.org", "output_content_type": "plain"})
+        ]
+    );
+
+    for set in &sets {
+        assert_eq!(
+            client
+                .delete_rrset(&zone(), set.name(), set.rtype(), Expect::Matches(set))
+                .await
+                .unwrap(),
+            DeleteOutcome::Deleted,
+            "{set:?}"
+        );
+    }
+    assert!(mock.control().records().is_empty());
+    assert_eq!(
+        input(REMOVE),
+        [
+            json!({"domains": domains, "subdomain": "c", "record_type": "CNAME", "content": "target.example.net.", "output_content_type": "plain"}),
+            json!({"domains": domains, "subdomain": "x", "record_type": "MX", "content": "mx.example.net.", "priority": 10, "output_content_type": "plain"}),
+            json!({"domains": domains, "subdomain": "n", "record_type": "NS", "content": "ns.example.net.", "priority": 1, "output_content_type": "plain"}),
+            json!({"domains": domains, "subdomain": "_sip._tcp.label", "record_type": "SRV", "content": "20 5060 sip.example.net.", "priority": 10, "output_content_type": "plain"}),
+            json!({"domains": domains, "subdomain": "a", "record_type": "CAA", "content": "0 issue \"letsencrypt.org\"", "output_content_type": "plain"}),
+        ]
+    );
+}
+
+/// HTTPS as it was observed on 2026-12-06: listed as `<target> "<value>"` with the priority in
+/// `prio`. The client reads that form as `<prio> <target> <value>` and writes nothing: a set and
+/// a delete are refused before any request.
+#[tokio::test]
+async fn regru_https_is_read_and_not_written() {
+    let (mock, client) = setup().await;
+    let owner = dn("h.example.org");
+    mock.control()
+        .add_record_with_prio("example.org", "h", "HTTPS", ". \"alpn=h2\"", 1);
+    let listed = rr("h.example.org", RecordType::HTTPS, &["1 . alpn=\"h2\""]);
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &owner, RecordType::HTTPS)
+            .await
+            .unwrap(),
+        Some(listed.clone())
+    );
+    let requests = mock.log().len();
+    let other = rr("h.example.org", RecordType::HTTPS, &["1 . alpn=\"h3\""]);
+    for set in [&listed, &other] {
+        let e = client
+            .set_rrset(&zone(), set, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::UnsupportedRecordType, "{e:?}");
+    }
+    let e = client
+        .delete_rrset(&zone(), &owner, RecordType::HTTPS, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::UnsupportedRecordType, "{e:?}");
+    assert_eq!(mock.log().len(), requests);
+    assert_eq!(mock.control().records().len(), 1);
+}
+
+/// A removal that takes more than the record it named is not reported as success. The live API
+/// was observed to match a content exactly in the one case tried; the mock is switched to match
+/// loosely (a content that begins with the given one, letter case ignored) to show what the
+/// client does if the API ever does: after each removal it looks for the other records it had
+/// read, and a missing one is `Protocol` with `maybe_applied`, at both levels.
+#[tokio::test]
+async fn regru_removal_that_takes_more_is_reported() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    control.set_loose_removal(true);
+
+    // TXT value level: removing `abc` also takes `abcdef` and `ABC`.
+    for content in ["abc", "abcdef", "other"] {
+        control.add_record("example.org", SUB, "TXT", content);
+    }
+    let e = remove(&client, "abc").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(e.maybe_applied());
+    assert!(format!("{e}").contains("removed more"), "{e}");
+    assert_eq!(control.txt("example.org", SUB), ["other"]);
+    // A removal that takes only its own record passes, with the switch on.
+    control.add_record("example.org", SUB, "TXT", "xyz");
+    assert_eq!(
+        remove(&client, "xyz").await.unwrap(),
+        RemoveOutcome::Removed
+    );
+    assert_eq!(control.txt("example.org", SUB), ["other"]);
+
+    // Record level: a replacement removes `192.0.2.1`, which takes `192.0.2.10` with it.
+    let www = "www.example.org";
+    control.add_record("example.org", "www", "A", "192.0.2.1");
+    control.add_record("example.org", "www", "A", "192.0.2.10");
+    let wanted = rr(www, RecordType::A, &["192.0.2.10"]);
+    let e = client
+        .set_rrset(&zone(), &wanted, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(e.maybe_applied());
+    assert!(stored(&mock, "www", "A").is_empty());
+    // The repeat starts from the zone as it is and converges.
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+
+    // A delete of a whole rrset removes its records one by one; the ones a removal of this
+    // operation took legitimately are not counted as lost, and with exact matching nothing is.
+    control.set_loose_removal(false);
+    for content in ["192.0.2.1", "192.0.2.2", "192.0.2.3"] {
+        control.add_record("example.org", "three", "A", content);
+    }
+    assert_eq!(
+        client
+            .delete_rrset(
+                &zone(),
+                &dn("three.example.org"),
+                RecordType::A,
+                Expect::Any
+            )
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    for value in ["one", "two", "three"] {
+        add(&client, value).await.unwrap();
+    }
+    for value in ["one", "two", "three"] {
+        remove(&client, value).await.unwrap();
+    }
+    assert_eq!(control.txt("example.org", SUB), ["other"]);
+}
+
+/// An MX, an NS or an SRV record is identified by its content and its `prio` together: two MX
+/// records with one exchange and different preferences are two values, a replacement removes
+/// exactly the one that goes, and a record listed without a readable `prio` cannot be removed,
+/// which is found before any write.
+#[tokio::test]
+async fn regru_priority_is_part_of_what_a_removal_names() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let owner = "x.example.org";
+    let both = rr(
+        owner,
+        RecordType::MX,
+        &["10 mx.example.net.", "20 mx.example.net."],
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &both, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let one = rr(owner, RecordType::MX, &["20 mx.example.net."]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &one, Expect::Matches(&both))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let left: Vec<(String, u32)> = control
+        .records()
+        .into_iter()
+        .map(|r| (r.content, r.prio))
+        .collect();
+    assert_eq!(left, [("mx.example.net.".to_owned(), 20)]);
+    let removes = mock.log().matching(Some("POST"), REMOVE);
+    assert_eq!(removes.len(), 1);
+    assert_eq!(input_of(&removes[0])["priority"], 10);
+
+    // A removal the API answers "nothing found" while the record is listed (here: the listing
+    // states another `prio` than the API matches) is not reported as done.
+    mock.faults().push(Fault::on("POST", REMOVE).respond(
+        200,
+        domain_error("RR_NOT_FOUND", "12345|x|MX||mx.example.net."),
+    ));
+    let e = client
+        .delete_rrset(&zone(), &dn(owner), RecordType::MX, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert_eq!(control.records().len(), 1);
+
+    // A listing without `prio` for such a record: the value is not readable, and a plan that
+    // would remove the record is refused before any write.
+    let writes = record_writes(&mock);
+    mock.faults().push(Fault::on("POST", READ).times(3).respond(
+        200,
+        domain_ok(json!({"rrs": [
+            {"subname": "x", "rectype": "MX", "content": "mx.example.net."},
+        ]})),
+    ));
+    let read = client
+        .get_rrset(&zone(), &dn(owner), RecordType::MX)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!read.records()[0].is_canonical());
+    for result in [
+        client
+            .delete_rrset(&zone(), &dn(owner), RecordType::MX, Expect::Any)
+            .await
+            .map(|o| format!("{o:?}")),
+        client
+            .set_rrset(&zone(), &both, Expect::Any)
+            .await
+            .map(|o| format!("{o:?}")),
+    ] {
+        let e = result.unwrap_err();
+        assert!(matches!(e, Error::Rejected { .. }), "{e:?}");
+        assert!(!e.maybe_applied());
+    }
+    assert_eq!(record_writes(&mock), writes);
+}
+
+/// An NS record gets a record number no NS record of the name has, from 1 up: the number is what
+/// the listing calls `prio`, and what a removal has to name.
+#[tokio::test]
+async fn regru_ns_records_are_numbered() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let owner = "n.example.org";
+    control.add_record_with_prio("example.org", "n", "NS", "ns2.example.net.", 2);
+    let wanted = rr(
+        owner,
+        RecordType::NS,
+        &["ns1.example.net.", "ns2.example.net.", "ns3.example.net."],
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let mut numbers: Vec<(String, u32)> = control
+        .records()
+        .into_iter()
+        .map(|r| (r.content, r.prio))
+        .collect();
+    numbers.sort();
+    assert_eq!(
+        numbers,
+        [
+            ("ns1.example.net.".to_owned(), 1),
+            ("ns2.example.net.".to_owned(), 2),
+            ("ns3.example.net.".to_owned(), 3),
+        ]
+    );
+    // The removal of the middle one names its number.
+    let fewer = rr(
+        owner,
+        RecordType::NS,
+        &["ns1.example.net.", "ns3.example.net."],
+    );
+    client
+        .set_rrset(&zone(), &fewer, Expect::Any)
+        .await
+        .unwrap();
+    let removes = mock.log().matching(Some("POST"), REMOVE);
+    assert_eq!(removes.len(), 1);
+    assert_eq!(input_of(&removes[0])["content"], "ns2.example.net.");
+    assert_eq!(input_of(&removes[0])["priority"], 2);
+    // The zone's own NS set is listed and read, and not written.
+    assert_eq!(
+        client
+            .get_rrset(&zone(), &zone(), RecordType::NS)
+            .await
+            .unwrap(),
+        Some(zone_ns())
+    );
+}
+
+/// A create is confirmed by a read for every type: an add the API answered `success` that the
+/// listing does not show is `Protocol`, and the repeat converges.
+#[tokio::test]
+async fn regru_record_create_unconfirmed_is_protocol() {
+    let (mock, client) = setup().await;
+    for (path, set) in [
+        (ADD_A, rr("u.example.org", RecordType::A, &["192.0.2.1"])),
+        (
+            ADD_MX,
+            rr("u.example.org", RecordType::MX, &["10 mx.example.net."]),
+        ),
+        (
+            ADD_CAA,
+            rr(
+                "u.example.org",
+                RecordType::CAA,
+                &["0 issue \"ca.example.net\""],
+            ),
+        ),
+    ] {
+        mock.faults()
+            .push(Fault::on("POST", path).respond(200, domain_ok(json!({}))));
+        let e = client
+            .set_rrset(&zone(), &set, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Protocol, "{path}: {e:?}");
+        assert!(e.maybe_applied());
+        assert_eq!(
+            client.set_rrset(&zone(), &set, Expect::Any).await.unwrap(),
+            SetOutcome::Created,
+            "{path}"
+        );
+    }
+}
+
+/// Design item 24 and the other codes observed on 2026-12-06. A zone under a top-level domain the
+/// registrar does not serve is answered `INVALID_DOMAIN_NAME_FORMAT` and a name the account does
+/// not hold `DOMAIN_NOT_FOUND` (both the mock's own answers, worded as observed): each is "zone
+/// not found" for `check` and for every operation. `IP_INVALID` is `InvalidInput` with its code.
+#[tokio::test]
+async fn regru_observed_error_codes() {
+    let (mock, client) = setup().await;
+    for missing in ["nosuch.invalid", "nosuch-example.ru"] {
+        let missing = dn(missing);
+        let report = client.check([&missing]).await.unwrap();
+        assert!(report.credentials_verified);
+        assert!(!report.zones[0].found && report.zones[0].detail.is_none());
+        let e = client
+            .get_rrset(&missing, &missing, RecordType::A)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::ZoneNotFound { .. }), "{missing}: {e:?}");
+        let e = client.list_rrsets(&missing).await.unwrap_err();
+        assert!(matches!(e, Error::ZoneNotFound { .. }), "{missing}: {e:?}");
+        let e = client
+            .add_txt_value(&missing, &missing, &txt("AAA"), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::ZoneNotFound { .. }), "{missing}: {e:?}");
+    }
+    assert_eq!(record_writes(&mock), 0);
+    // The client sends only addresses, so the API's answer for text that is none is injected,
+    // in the entry of the domain as it was observed.
+    mock.faults().push(
+        Fault::on("POST", ADD_A).respond(200, domain_error("IP_INVALID", "Invalid IP address")),
+    );
+    let e = client
+        .set_rrset(
+            &zone(),
+            &rr("e.example.org", RecordType::A, &["192.0.2.1"]),
+            Expect::Any,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(e.provider_code().map(|c| c.as_str()), Some("IP_INVALID"));
+}
+
+/// The rate refusal as it was observed on 2026-12-06: status 200, the code at the top level of
+/// the answer, no header that states a wait. It is `RateLimited` without a wait, and the client
+/// sends nothing more: not a repeat of a read, which a transport-level failure would get, and not
+/// the rest of the operation. A request during a refusal appeared to prolong it.
+#[tokio::test]
+async fn regru_rate_refusal_is_never_repeated() {
+    let (mock, client) = setup().await;
+    let refusal = || {
+        json!({
+            "charset": "utf-8", "error_code": "IP_EXCEEDED_ALLOWED_CONNECTION_RATE",
+            "error_params": {"command_name": "nop"},
+            "error_text": "IP exceeded allowed connection rate",
+            "messagestore": null, "result": "error",
+        })
+        .to_string()
+    };
+    // The credentials call: one request, no zone call after it.
+    mock.faults()
+        .push(Fault::on("POST", NOP).times(5).respond(200, refusal()));
+    let e = client.check(&[zone()]).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert_eq!(e.retry_after(), None);
+    assert!(!e.maybe_applied());
+    assert_eq!(mock.log().len(), 1);
+    mock.faults().clear();
+
+    // A read: one request.
+    mock.faults()
+        .push(Fault::on("POST", READ).times(5).respond(200, refusal()));
+    let e = client.list_rrsets(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert_eq!(mock.log().count(Some("POST"), READ), 1);
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert_eq!(mock.log().count(Some("POST"), READ), 2);
+    assert_eq!(writes(&mock), 0);
+    mock.faults().clear();
+
+    // The read that confirms an add: the add was sent, so the outcome is not known, and nothing
+    // follows the refusal.
+    mock.faults().push(
+        Fault::on("POST", READ)
+            .skip(1)
+            .times(5)
+            .respond(200, refusal()),
+    );
+    let before = mock.log().len();
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert!(e.maybe_applied());
+    assert_eq!(mock.log().len(), before + 3);
+    mock.faults().clear();
+    // The repeat, once the refusal is over, finds the value.
+    assert_eq!(
+        add(&client, "AAA").await.unwrap(),
+        AddOutcome::AlreadyPresent
+    );
+
+    // The same code in the entry of a domain, and the account's code.
+    for body in [
+        domain_error("IP_EXCEEDED_ALLOWED_CONNECTION_RATE", "slow down"),
+        top_error("ACCOUNT_EXCEEDED_ALLOWED_CONNECTION_RATE", "slow down"),
+    ] {
+        mock.faults()
+            .push(Fault::on("POST", REMOVE).times(5).respond(200, body));
+        let removes = mock.log().count(Some("POST"), REMOVE);
+        let e = remove(&client, "AAA").await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+        assert_eq!(mock.log().count(Some("POST"), REMOVE), removes + 1);
+        mock.faults().clear();
     }
 }
 
@@ -2977,6 +3988,21 @@ async fn regru_secret_echo_record_level() {
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
+/// The connection check and the listings; writes nothing (`common::live::read_only`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_regru_read_only() {
+    common::live::read_only(ProviderId::Regru).await;
+}
+
+/// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
+/// (`common::live::probes`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_regru_probes() {
+    common::live::probes(ProviderId::Regru).await;
+}
+
 fn live_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("set {key} to run the live test"))
 }
@@ -3001,6 +4027,7 @@ fn random_u64() -> u64 {
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_regru_add_and_remove() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_REGRU_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_REGRU_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_REGRU_ZONE"));
@@ -3016,12 +4043,13 @@ async fn live_regru_add_and_remove() {
     );
     let tag = random_u64();
     let name = zone.prepend(&format!("_zw-live-{tag:016x}")).unwrap();
-    // The API accepts only alphanumeric characters in the text of a TXT record.
+    // Alphanumeric values, the documented alphabet; `live_regru_assumptions` writes the others.
     let values = [
         txt(&format!("zwlive{tag:016x}a")),
         txt(&format!("zwlive{tag:016x}b")),
     ];
 
+    common::live::announce("add_and_remove", &[&name]);
     let body = {
         let (client, zone, name, values) =
             (client.clone(), zone.clone(), name.clone(), values.clone());
@@ -3042,6 +4070,16 @@ async fn live_regru_add_and_remove() {
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
+            // What the API accepted is what the name servers serve.
+            let served = values.iter().map(|v| v.to_data().unwrap()).collect();
+            common::live::dns(
+                ProviderId::Regru,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(served),
+            )
+            .await;
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::Removed
@@ -3054,13 +4092,26 @@ async fn live_regru_add_and_remove() {
                 client.remove_txt_value(&zone, &name, b).await.unwrap(),
                 RemoveOutcome::RrsetDeleted
             );
+            common::live::dns(
+                ProviderId::Regru,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(vec![]),
+            )
+            .await;
         })
     };
     let outcome = body.await;
 
     // Record level, on a second generated name: A and AAAA sets created, replaced, read back,
     // listed and deleted.
+    // The sets carry the provider's default TTL, which is what a read states. Observed against
+    // the live API of reg.ru on 2026-12-06 (`live_regru_add_and_remove`): an A set written
+    // without a TTL read back with `RrsetTtl::ProviderDefault`, and the name servers served the
+    // TXT set of this test with TTL 86400.
     let records_name = zone.prepend(&format!("zw-live-{tag:016x}")).unwrap();
+    common::live::announce("add_and_remove", &[&records_name]);
     let records = {
         let (client, zone, name) = (client.clone(), zone.clone(), records_name.clone());
         tokio::spawn(async move {
@@ -3068,7 +4119,7 @@ async fn live_regru_add_and_remove() {
                 RrSet::new(
                     name.clone(),
                     RecordType::A,
-                    None,
+                    Some(RrsetTtl::ProviderDefault),
                     texts
                         .iter()
                         .map(|t| RecordData::parse(RecordType::A, t).unwrap()),
@@ -3098,7 +4149,7 @@ async fn live_regru_add_and_remove() {
             let v6 = RrSet::new(
                 name.clone(),
                 RecordType::AAAA,
-                None,
+                Some(RrsetTtl::ProviderDefault),
                 [RecordData::parse(RecordType::AAAA, "2001:db8::1").unwrap()],
             )
             .unwrap();
@@ -3138,9 +4189,7 @@ async fn live_regru_add_and_remove() {
             cleanup.push(format!("{e}"));
         }
     }
-    if !cleanup.is_empty() {
-        eprintln!("cleanup failed: {cleanup:?}");
-    }
+    common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = records_outcome {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -3153,10 +4202,11 @@ async fn live_regru_add_and_remove() {
 /// A record-level round trip on its own: creates, reads, replaces, lists and deletes an A rrset
 /// and a TXT rrset at a generated name in the zone the maintainer names, and deletes exactly
 /// those two rrsets afterwards, also when the body failed. The name is new, so nothing else lives
-/// there. The API sets no TTL, so every set is written without one.
+/// there. The API sets no TTL, so every set carries the provider's default.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_regru_record_round_trip() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_REGRU_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_REGRU_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_REGRU_ZONE"));
@@ -3175,7 +4225,7 @@ async fn live_regru_record_round_trip() {
         .prepend(&format!("zw-live-{tag:016x}-records"))
         .unwrap();
     let set = |rtype: RecordType, data: Vec<RecordData>| {
-        RrSet::new(name.clone(), rtype, None, data).unwrap()
+        RrSet::new(name.clone(), rtype, Some(RrsetTtl::ProviderDefault), data).unwrap()
     };
     let a1 = set(
         RecordType::A,
@@ -3191,12 +4241,13 @@ async fn live_regru_record_round_trip() {
             rdata(RecordType::A, "192.0.2.3"),
         ],
     );
-    // The API accepts only alphanumeric characters in the text of a TXT record.
+    // Alphanumeric values, the documented alphabet; `live_regru_assumptions` writes the others.
     let text = set(
         RecordType::TXT,
         vec![txt(&format!("zwlive{tag:016x}r")).to_data().unwrap()],
     );
 
+    common::live::announce("record_round_trip", &[&name]);
     let body = {
         let (client, zone, name) = (client.clone(), zone.clone(), name.clone());
         let (a1, a2, text) = (a1.clone(), a2.clone(), text.clone());
@@ -3205,6 +4256,15 @@ async fn live_regru_record_round_trip() {
                 client.set_rrset(&zone, &a1, Expect::Absent).await.unwrap(),
                 SetOutcome::Created
             );
+            // What the API accepted is what the name servers serve.
+            common::live::dns(
+                ProviderId::Regru,
+                &zone,
+                &name,
+                RecordType::A,
+                Dns::Exact(a1.records().to_vec()),
+            )
+            .await;
             let read = client
                 .get_rrset(&zone, &name, RecordType::A)
                 .await
@@ -3245,6 +4305,14 @@ async fn live_regru_record_round_trip() {
                     .unwrap(),
                 DeleteOutcome::Deleted
             );
+            common::live::dns(
+                ProviderId::Regru,
+                &zone,
+                &name,
+                RecordType::A,
+                Dns::Exact(vec![]),
+            )
+            .await;
             assert_eq!(
                 client.get_rrset(&zone, &name, RecordType::A).await.unwrap(),
                 None
@@ -3267,9 +4335,184 @@ async fn live_regru_record_round_trip() {
             cleanup.push(format!("{e}"));
         }
     }
-    if !cleanup.is_empty() {
-        eprintln!("cleanup failed: {cleanup:?}");
+    common::live::report_cleanup("record_round_trip", &cleanup);
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
     }
+    assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
+}
+
+/// What the client does since the observations of 2026-12-06, asked of the live API: TXT values
+/// beyond the documented alphabet (one with `-` and `_`, one with spaces and a double quote
+/// inside) through
+/// `add_txt_value` and `remove_txt_value` and through `set_rrset`, and a CNAME, an MX, an NS (a
+/// delegation to a name server outside the zone), an SRV and a CAA rrset written, listed, served
+/// and deleted. Every name is generated, so nothing else lives there, and exactly those names
+/// are cleaned up afterwards, also when the body failed.
+///
+/// Everything is written first and the name servers are asked afterwards, so that the wait for
+/// them (two and a half to five minutes when observed) is paid once. The NS set is a delegation,
+/// which an authoritative server answers with a referral and not with the set, so it is read
+/// back through the API and not asked at the name servers. A removal of a CNAME and of a CAA
+/// record by its content, which the probe did not make, is exercised here.
+///
+/// About 63 API calls, 3 s apart with the default interval: a little over three minutes of
+/// requests, plus the wait for the name servers. The run of 2026-12-06, before the value with a
+/// quote was added, made 63 requests, took 290 s and met no rate refusal. Run it alone, and not
+/// right after another test.
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_regru_assumptions() {
+    common::live::log();
+    let settings = live_env("ZONEWRIGHT_LIVE_REGRU_SETTINGS");
+    let credentials = live_env("ZONEWRIGHT_LIVE_REGRU_CREDENTIALS");
+    let zone = dn(&live_env("ZONEWRIGHT_LIVE_REGRU_ZONE"));
+    let ctx = Context::new(zonewright::ContextOptions::default()).unwrap();
+    let client = Arc::new(
+        AnyProvider::from_json(
+            ProviderId::Regru,
+            &settings,
+            &SecretString::from(credentials),
+            &ctx,
+        )
+        .unwrap(),
+    );
+    let tag = random_u64();
+    let label = format!("zw-live-{tag:016x}");
+    let at = |prefix: &str| dn(&format!("{prefix}{label}.{}", zone.without_dot()));
+    let values_name = at("_");
+    // A DNS-01 value is base64url text, usually with `-` or `_`; the second value has spaces
+    // and a double quote inside (a space alone passed on 2026-12-06).
+    let values = [
+        txt(&format!("zw-live_{tag:016x}-a")),
+        txt(&format!("zw live \"{tag:016x}\" b")),
+    ];
+    let set = |name: &DomainName, rtype: RecordType, texts: &[&str]| {
+        RrSet::new(
+            name.clone(),
+            rtype,
+            Some(RrsetTtl::ProviderDefault),
+            texts.iter().map(|t| rdata(rtype, t)),
+        )
+        .unwrap()
+    };
+    let text_a = format!("\"v=zw1 \\\"live_{tag:016x}\\\"-set ~all\"");
+    let text_b = format!("\"zw-live_{tag:016x}-set\"");
+    let sets = vec![
+        set(&at("t."), RecordType::TXT, &[&text_a, &text_b]),
+        set(&at("c."), RecordType::CNAME, &["target.example.net."]),
+        set(&at("x."), RecordType::MX, &["10 mx.example.net."]),
+        set(
+            &at("_sip._tcp."),
+            RecordType::SRV,
+            &["10 20 5060 sip.example.net."],
+        ),
+        set(&at("a."), RecordType::CAA, &["0 issue \"letsencrypt.org\""]),
+        // A delegation to a name server outside the zone.
+        set(&at("n."), RecordType::NS, &["ns.zw-live.example.net."]),
+    ];
+
+    let mut names: Vec<&DomainName> = vec![&values_name];
+    names.extend(sets.iter().map(RrSet::name));
+    common::live::announce("assumptions", &names);
+    let body = {
+        let (client, zone, name, values, sets) = (
+            client.clone(),
+            zone.clone(),
+            values_name.clone(),
+            values.clone(),
+            sets.clone(),
+        );
+        tokio::spawn(async move {
+            let report = client.check([&zone]).await.unwrap();
+            assert!(report.zones[0].found, "{report:?}");
+            let [a, b] = &values;
+            assert_eq!(
+                client.add_txt_value(&zone, &name, a, None).await.unwrap(),
+                AddOutcome::Created
+            );
+            assert_eq!(
+                client.add_txt_value(&zone, &name, b, None).await.unwrap(),
+                AddOutcome::Appended
+            );
+            for set in &sets {
+                assert_eq!(
+                    client.set_rrset(&zone, set, Expect::Absent).await.unwrap(),
+                    SetOutcome::Created,
+                    "{set:?}"
+                );
+            }
+            // One listing reads everything back.
+            let listing = client.list_rrsets(&zone).await.unwrap();
+            for set in &sets {
+                assert!(listing.rrsets.contains(set), "{set:?}: {listing:?}");
+            }
+            let served: Vec<RecordData> = values.iter().map(|v| v.to_data().unwrap()).collect();
+            let value_set = listing
+                .rrsets
+                .iter()
+                .find(|s| s.name() == &name && s.rtype() == RecordType::TXT)
+                .unwrap_or_else(|| panic!("{name} TXT missing: {listing:?}"));
+            for value in &served {
+                assert!(value_set.records().contains(value), "{value_set:?}");
+            }
+            // What the API accepted is what the name servers serve.
+            common::live::dns(
+                ProviderId::Regru,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(served),
+            )
+            .await;
+            for set in sets.iter().filter(|set| set.rtype() != RecordType::NS) {
+                common::live::dns(
+                    ProviderId::Regru,
+                    &zone,
+                    set.name(),
+                    set.rtype(),
+                    Dns::Exact(set.records().to_vec()),
+                )
+                .await;
+            }
+            assert_eq!(
+                client.remove_txt_value(&zone, &name, a).await.unwrap(),
+                RemoveOutcome::Removed
+            );
+            assert_eq!(
+                client.remove_txt_value(&zone, &name, b).await.unwrap(),
+                RemoveOutcome::RrsetDeleted
+            );
+            for set in &sets {
+                assert_eq!(
+                    client
+                        .delete_rrset(&zone, set.name(), set.rtype(), Expect::Matches(set))
+                        .await
+                        .unwrap(),
+                    DeleteOutcome::Deleted,
+                    "{set:?}"
+                );
+            }
+        })
+    };
+    let outcome = body.await;
+
+    // Cleanup: exactly the values and the rrsets this test created, at its own names.
+    let mut cleanup = Vec::new();
+    for value in &values {
+        if let Err(e) = client.remove_txt_value(&zone, &values_name, value).await {
+            cleanup.push(format!("{e}"));
+        }
+    }
+    for set in &sets {
+        if let Err(e) = client
+            .delete_rrset(&zone, set.name(), set.rtype(), Expect::Any)
+            .await
+        {
+            cleanup.push(format!("{e}"));
+        }
+    }
+    common::live::report_cleanup("assumptions", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -3292,21 +4535,26 @@ mod over_dns {
     async fn regru_txt_value_is_served_over_dns() {
         let (mock, client) = setup().await;
         let dns = DnsMock::start(Role::Authoritative).await;
-        // `common::link::txt_round_trip` writes a value with a hyphen, which `add_txt` refuses
-        // (only alphanumeric ASCII); the same round trip with a value reg.ru takes.
+        // A value with a hyphen and an underscore, as a DNS-01 value has them, and one with a
+        // double quote inside, which is served as written.
         let link = link(&mock, &dns, LinkOptions::new());
-        add(&client, "roundtrip1").await.unwrap();
+        add(&client, "round-trip_1").await.unwrap();
+        add(&client, "quo\"te").await.unwrap();
         link.settled().await;
+        let mut served = values(ask(dns.addr(), NAME, RecordType::TXT).await);
+        served.sort();
         assert_eq!(
-            values(ask(dns.addr(), NAME, RecordType::TXT).await),
-            [txt("roundtrip1")]
+            served,
+            [rd(RecordType::TXT, "\"quo\\\"te\""), txt("round-trip_1")]
         );
-        remove(&client, "roundtrip1").await.unwrap();
+        remove(&client, "quo\"te").await.unwrap();
+        remove(&client, "round-trip_1").await.unwrap();
         link.settled().await;
         let answer = ask(dns.addr(), NAME, RecordType::TXT).await;
         assert!(is_absent(&answer), "{answer:?}");
-        // The API has no TTL: what the client writes is published without one, and a value the
-        // API answers quoted is served the same.
+        // The API has no TTL: what the client writes is published with the TTL the provider's
+        // name servers were observed to serve (86400), and a value the API answers quoted is
+        // served the same.
         mock.control().set_quoted(true);
         client
             .set_rrset(
@@ -3317,10 +4565,31 @@ mod over_dns {
             .await
             .unwrap();
         add(&client, "abc123").await.unwrap();
-        // The client cannot write a CNAME; another writer can, with the target as reg.ru holds
-        // it, without the trailing dot.
+        // A CNAME through the client, and an MX with its preference.
+        client
+            .set_rrset(
+                &zone(),
+                &rr(
+                    "alias.example.org",
+                    RecordType::CNAME,
+                    &["target.example.net."],
+                ),
+                Expect::Absent,
+            )
+            .await
+            .unwrap();
+        client
+            .set_rrset(
+                &zone(),
+                &rr("mail.example.org", RecordType::MX, &["10 mx.example.net."]),
+                Expect::Absent,
+            )
+            .await
+            .unwrap();
+        // What the name servers were observed to do with a backslash: a text another writer
+        // stored with one is served without it.
         mock.control()
-            .add_record("example.org", "alias", "CNAME", "target.example.net");
+            .add_record("example.org", "b", "TXT", "back\\slash");
         // A domain on other name servers is not published.
         mock.control()
             .add_record("elsewhere.example", SUB, "TXT", "elsewhere");
@@ -3340,11 +4609,19 @@ mod over_dns {
         let published = zonewright_mock::changes::ChangeSource::published(&mock);
         assert_eq!(published.zones, ["example.org"]);
         assert!(published.rrsets.iter().all(|c| c.zone == "example.org"));
+        assert_eq!(
+            values(ask(dns.addr(), "b.example.org", RecordType::TXT).await),
+            [txt("backslash")]
+        );
+        assert_eq!(
+            values(ask(dns.addr(), "mail.example.org", RecordType::MX).await),
+            [rd(RecordType::MX, "10 mx.example.net.")]
+        );
         assert!(
             published
                 .rrsets
                 .iter()
-                .all(|c| c.rrset.as_ref().unwrap().ttl.is_none())
+                .all(|c| c.rrset.as_ref().unwrap().ttl == Some(86_400))
         );
         assert_eq!(link.skipped(), 0);
     }

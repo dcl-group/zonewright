@@ -3,13 +3,23 @@
 //! Compiled with the feature `inspector`. The inspector holds no secrets and has no connection
 //! to the provider clients. It
 //!
-//! - finds the authoritative name servers of a zone, through recursive resolvers or from a list
-//!   the application gives ([`NsDiscovery`]);
+//! - finds the authoritative name servers of a zone: through recursive resolvers, by following
+//!   the delegations from the root, or from a list the application gives ([`NsDiscovery`]),
+//!   and says which it was ([`Inspector::discover`], [`NsSource`]);
+//! - finds the zone an arbitrary name belongs to, with that zone's name servers
+//!   ([`Inspector::discover_zone_of`]): for an application that has a name (a mail exchanger,
+//!   a PTR name, a subdomain) and does not know where its zone begins;
+//! - follows a question through CNAME links at the authoritative servers, also into other
+//!   zones, and reports every link with its zone and the answers of each server
+//!   ([`Inspector::resolve`]);
 //! - asks any question of any record type at one server ([`Inspector::query_server`]), at every
 //!   configured resolver ([`Inspector::query_recursive`]) or at every server of a zone
-//!   ([`Inspector::observe`]);
+//!   ([`Inspector::observe`]), also at the servers of one earlier discovery
+//!   ([`Inspector::observe_at`]) and with one deadline for a group of calls
+//!   ([`Inspector::within`]);
 //! - waits until every server of a zone satisfies a set of [`Expectation`]s in the same round
-//!   ([`Inspector::wait`]) and reports per server ([`Report`]);
+//!   ([`Inspector::wait`]) and reports per server ([`Report`]), also under the deadline of a
+//!   check ([`Within::wait`]);
 //! - implements [`CnameLookup`](crate::dns01::CnameLookup) over the resolvers with a quorum of
 //!   two, for [`follow_cname`](crate::dns01::follow_cname).
 //!
@@ -39,13 +49,16 @@
 //! about.
 
 mod answer;
+mod chain;
 mod cname;
 mod config;
 mod discovery;
 mod exchange;
+mod iterative;
 #[cfg(test)]
 mod testing;
 mod wait;
+mod within;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -54,15 +67,18 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use tokio::time::Instant;
 
+pub use chain::{ChainEnd, ChainLink, Resolution};
 pub use config::{
-    AddressRefusal, InspectorConfig, IpFamilies, NameServer, NotAsked, NsDiscovery,
-    PUBLIC_RESOLVERS,
+    AddressRefusal, InspectorConfig, IpFamilies, NameServer, NotAsked, NsDiscovery, NsSource,
+    PUBLIC_RESOLVERS, ROOT_SERVERS,
 };
+pub use discovery::{Discovery, DiscoveryFailure};
 pub use wait::{Report, ServerReport, WaitOptions};
+pub use within::Within;
 
 use answer::{Classified, Mode, classify};
 use discovery::NsCache;
-use exchange::{Ask, NetTransport, Transport, bounded};
+use exchange::{Ask, NetTransport, Reply, Transport, bounded};
 
 use crate::name::{DomainName, TargetName};
 use crate::record::{RecordData, RecordType, Ttl};
@@ -70,9 +86,16 @@ use crate::record::{RecordData, RecordType, Ttl};
 /// The `tracing` target of the inspector's events.
 const TARGET: &str = "zonewright::inspector";
 
+/// The deadline of a call made through [`Inspector::within`]; `None` for a call without one.
+pub(crate) type Until = Option<Instant>;
+
 /// The kind of answer in the event of a question that was dropped before it had an answer. Not
 /// the name of an [`Answer`] variant: nothing was returned.
 const CANCELED: &str = "canceled";
+
+/// The kind of answer in the event of a question of a discovery from the root that was
+/// answered with a referral. Any other question with that answer is `not_authoritative`.
+const REFERRAL: &str = "referral";
 
 /// Observes DNS: discovers name servers, asks questions, waits for expectations.
 ///
@@ -158,7 +181,9 @@ pub enum Answer {
     ServFail,
     /// An answer without the AA flag, or a referral, from a server queried as authoritative.
     NotAuthoritative,
-    /// No acceptable answer arrived within the query timeout.
+    /// No acceptable answer arrived within the query timeout, or before the deadline of a call
+    /// made through [`Inspector::within`]; a question such a deadline left no time for is not
+    /// sent and has this answer too ([`Within::remaining`] is then zero).
     Timeout,
     /// Anything else: another response code, a malformed message, a network error. The text is
     /// at most 512 bytes without control characters and quotes no record data.
@@ -305,15 +330,28 @@ pub enum InspectorError {
     /// Discovery could not establish the complete list of servers: no resolver returned an NS
     /// set for the zone, no resolver answered an address question for one of its NS names (a
     /// lookup failure, as opposed to an answer that there is no address), a resolver returned
-    /// an unreadable value, or the discovery timeout passed. Usually transient; nothing is
-    /// cached.
+    /// an unreadable value, or the discovery timeout passed. From the root: no root server
+    /// gave a usable answer, the delegations could not be followed down to the zone, a server
+    /// answered with authority that the name is not a delegated zone, or the address of a name
+    /// server could not be established. `cause` tells these apart. Usually transient; nothing
+    /// is cached.
     #[error("no usable name servers for zone {zone}: {detail}")]
     #[non_exhaustive]
     NoNameServers {
-        /// The zone.
+        /// The zone; from [`Inspector::discover_zone_of`], the name whose zone was looked for,
+        /// while that zone is not known.
         zone: DomainName,
-        /// Why.
+        /// Why, for a person.
         detail: String,
+        /// Why, for code: what an application reads to decide between repeating the call,
+        /// asking a resolver instead ([`Inspector::query_recursive`]) and giving up.
+        cause: DiscoveryFailure,
+        /// `Some` when this call asked nothing: the inspector remembered that a discovery
+        /// from the root found the root unreachable this long ago
+        /// ([`InspectorConfig::root_unreachable_ttl`]), and the cause is
+        /// [`DiscoveryFailure::RootUnreachable`]. `None` for a failure this call established
+        /// itself.
+        remembered: Option<Duration>,
     },
     /// The zone has more name servers than the limits allow; the list is never truncated.
     #[error("zone {zone} has {count} name server addresses, more than the configured limit")]
@@ -341,11 +379,17 @@ impl InspectorError {
     ///
     /// - [`Config`](InspectorError::Config) and [`InvalidInput`](InspectorError::InvalidInput):
     ///   false. The configuration or the request has to change.
-    /// - [`NoNameServers`](InspectorError::NoNameServers): true. Its usual causes pass (a
-    ///   resolver that did not answer, a failed address lookup, the discovery timeout), and a
-    ///   failed discovery is not cached, so a repeat discovers anew. A name that is not a
+    /// - [`NoNameServers`](InspectorError::NoNameServers): true, unless its `cause` is
+    ///   [`DiscoveryFailure::NotDelegated`]. Its usual causes pass (a resolver or a root server
+    ///   that did not answer, a failed address lookup, the discovery timeout, the deadline of a
+    ///   call made through [`Inspector::within`]), and a failed discovery is not cached, so a
+    ///   repeat discovers anew. The one failure the inspector can remember, when the
+    ///   application sets [`InspectorConfig::root_unreachable_ttl`], is retryable too: the
+    ///   repeat asks again once that time has passed. With discovery through resolvers a name that is not a
     ///   delegated zone fails the same way every time and the error does not tell the two
-    ///   apart: bound the repeats.
+    ///   apart: bound the repeats. Discovery from the root does tell them apart: an
+    ///   authoritative answer that the name is not a delegated zone is `NotDelegated`, and
+    ///   repeating the call does not help until the delegation changes.
     /// - [`TooManyNameServers`](InspectorError::TooManyNameServers): false. The delegation or
     ///   the configured limits have to change.
     /// - [`Timeout`](InspectorError::Timeout): true when every name server the wait waited for
@@ -360,7 +404,9 @@ impl InspectorError {
             InspectorError::Config { .. }
             | InspectorError::InvalidInput { .. }
             | InspectorError::TooManyNameServers { .. } => false,
-            InspectorError::NoNameServers { .. } => true,
+            InspectorError::NoNameServers { cause, .. } => {
+                !matches!(cause, DiscoveryFailure::NotDelegated)
+            }
             InspectorError::Timeout { report } => {
                 let unasked = report
                     .servers
@@ -390,9 +436,37 @@ impl InspectorError {
     }
 
     fn no_servers(zone: &DomainName, detail: &str) -> InspectorError {
+        InspectorError::no_servers_because(zone, DiscoveryFailure::Other, detail)
+    }
+
+    fn no_servers_because(
+        zone: &DomainName,
+        cause: DiscoveryFailure,
+        detail: &str,
+    ) -> InspectorError {
         InspectorError::NoNameServers {
             zone: zone.clone(),
             detail: bounded(detail),
+            cause,
+            remembered: None,
+        }
+    }
+
+    /// The error of a discovery from the root that was not started, because the root was
+    /// found unreachable `age` ago with `detail`.
+    fn remembered_root_unreachable(
+        zone: &DomainName,
+        age: Duration,
+        detail: &str,
+    ) -> InspectorError {
+        InspectorError::NoNameServers {
+            zone: zone.clone(),
+            detail: bounded(&format!(
+                "the root was found unreachable {} s ago and is not asked again yet: {detail}",
+                age.as_secs()
+            )),
+            cause: DiscoveryFailure::RootUnreachable,
+            remembered: Some(age),
         }
     }
 }
@@ -401,12 +475,14 @@ impl Inspector {
     /// An inspector with this configuration. Fails with [`InspectorError::Config`] for a zero
     /// timeout, `max_servers` of zero, `max_questions` of zero or above
     /// [`InspectorConfig::QUESTIONS_CEILING`], `max_questions_per_round` above
-    /// [`InspectorConfig::QUESTIONS_PER_ROUND_CEILING`] or below `max_questions`, more than 16
+    /// [`InspectorConfig::QUESTIONS_PER_ROUND_CEILING`] or below `max_questions`,
+    /// `max_cname_links` above [`InspectorConfig::CNAME_LINKS_CEILING`], more than 16
     /// resolvers, a resolver listed twice, recursive discovery without resolvers, a static
     /// list that is empty or longer than `max_servers` or holds a server that is not asked, or
     /// a resolver or static name-server address no query can be sent to: port 0, the
     /// unspecified address (`0.0.0.0`, `::`) or a multicast address. Loopback and private
-    /// addresses are accepted in both lists.
+    /// addresses are accepted in both lists. For discovery from the root: no root hint, more
+    /// than 32, none in the configured address families, or one no query can be sent to.
     ///
     /// No socket is opened here.
     pub fn new(config: InspectorConfig) -> Result<Inspector, InspectorError> {
@@ -416,11 +492,174 @@ impl Inspector {
         })
     }
 
-    /// The authoritative servers of `zone`, by the configured discovery. With recursive
-    /// discovery the list also holds the servers that are not asked, with the reason
-    /// ([`NameServer::not_asked`]); a static list is returned as given.
+    /// The authoritative servers of `zone`, by the configured discovery. A discovered list also
+    /// holds the servers that are not asked, with the reason ([`NameServer::not_asked`]); a
+    /// static list is returned as given. [`Inspector::discover`] returns the same list together
+    /// with where it came from.
     pub async fn name_servers(&self, zone: &DomainName) -> Result<Vec<NameServer>, InspectorError> {
         self.engine.name_servers(zone).await
+    }
+
+    /// The authoritative servers of `zone` and where the list came from, as one value that
+    /// later calls can be pinned to: [`Inspector::observe_at`] and [`Inspector::wait_at`] ask
+    /// exactly the servers of a [`Discovery`] and discover nothing themselves.
+    ///
+    /// This is how one check reads all of its rows from one source: discover once, show
+    /// [`Discovery::source`], and run every round of the check against that value. The servers
+    /// are found as by [`Inspector::name_servers`], the cache included.
+    ///
+    /// ```no_run
+    /// use zonewright::inspector::{Inspector, InspectorConfig, Question};
+    /// use zonewright::{DomainName, RecordType};
+    ///
+    /// # async fn check() -> Result<(), Box<dyn std::error::Error>> {
+    /// let inspector = Inspector::new(InspectorConfig::default())?;
+    /// let zone = DomainName::parse("example.org")?;
+    /// let servers = inspector.discover(&zone).await?;
+    /// println!("asking the name servers found through {}", servers.source());
+    /// let mx = [Question::new(zone.clone(), RecordType::MX)];
+    /// let txt = [Question::new(zone.clone(), RecordType::TXT)];
+    /// // Both rounds ask the same servers, whatever the cache or the delegation does meanwhile.
+    /// let first = inspector.observe_at(&servers, &mx).await?;
+    /// let second = inspector.observe_at(&servers, &txt).await?;
+    /// # let _ = (first, second);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn discover(&self, zone: &DomainName) -> Result<Discovery, InspectorError> {
+        self.engine.discovery(zone, None).await
+    }
+
+    /// The zone `name` belongs to and that zone's authoritative servers, in one call: for a
+    /// name whose zone apex the application does not know (a mail exchanger, a PTR name, a
+    /// subdomain, the target of a CNAME). [`Discovery::zone`] of the result is the apex; the
+    /// value pins [`Inspector::observe_at`] and [`Inspector::wait_at`] like the result of
+    /// [`Inspector::discover`], and any name at or below that apex can be asked through it.
+    ///
+    /// The name does not have to exist: a name that is not in the DNS still belongs to the
+    /// zone whose servers say so. A name that is an apex is its own zone; a name below a
+    /// delegated child zone belongs to the child, not to the parent; an empty non-terminal and
+    /// a name that is a CNAME belong to the zone that holds them. The top of the tree is the
+    /// root zone: a name under a top-level domain that does not exist belongs to it.
+    ///
+    /// How the zone is found depends on [`InspectorConfig::discovery`] (design section 8.13,
+    /// `docs/design/08-inspector.md` in the repository):
+    ///
+    /// - [`NsDiscovery::Iterative`]: the delegations are followed from the root with the
+    ///   question `name SOA`, down to the servers of the deepest zone cut at or above the
+    ///   name. Their authoritative answer names the zone: the name itself when it has a SOA
+    ///   record, otherwise the owner of the SOA record in the authority section of the
+    ///   negative answer. The zone's NS set and the addresses are then established as by
+    ///   [`Inspector::discover`]. When the deepest delegation leads to servers none of which
+    ///   answers, the delegated zone is returned with the delegation's servers, as rows that
+    ///   will say so, and is not cached.
+    /// - [`NsDiscovery::Recursive`]: the resolvers are asked for `name SOA`, one at a time
+    ///   until one answers, and the zone is read from the answer the same way; then its NS
+    ///   set and the addresses, as by [`Inspector::discover`].
+    /// - [`NsDiscovery::Static`]: the servers of the list are asked for `name SOA`, one at a
+    ///   time until one answers, and the zone is read from the answer the same way. The list
+    ///   itself is the result's servers. The answer needs the AA flag unless
+    ///   [`InspectorConfig::accept_static_without_aa`] is set, and a server that never puts a
+    ///   SOA record into its answers cannot name a zone.
+    ///
+    /// In every mode, an answer that does not name the zone although it says something about
+    /// the name (the name is a CNAME, which cannot be an apex, or a negative answer carries no
+    /// SOA record) moves the question one label up, at most 8 times. Nothing else climbs the
+    /// labels: the usual cost over [`Inspector::discover`] is one question.
+    ///
+    /// Errors are those of [`Inspector::discover`], with the name in the place of the zone
+    /// while the zone is not known. The zone found for a name is cached like the list of the
+    /// zone ([`InspectorConfig::ns_cache_ttl`]; not for a static list), so a name added below
+    /// a new delegation can be reported under the parent zone for that long.
+    ///
+    /// ```no_run
+    /// use zonewright::inspector::{Inspector, InspectorConfig, NsDiscovery, Question};
+    /// use zonewright::{DomainName, RecordType};
+    ///
+    /// # async fn check() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut config = InspectorConfig::default();
+    /// config.discovery = NsDiscovery::from_root();
+    /// let inspector = Inspector::new(config)?;
+    /// let host = DomainName::parse("mx1.mail.example.org")?;
+    /// let servers = inspector.discover_zone_of(&host).await?;
+    /// println!("{host} is in the zone {}", servers.zone());
+    /// let rows = inspector
+    ///     .observe_at(&servers, &[Question::new(host, RecordType::A)])
+    ///     .await?;
+    /// # let _ = rows;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn discover_zone_of(&self, name: &DomainName) -> Result<Discovery, InspectorError> {
+        self.engine.discovery_of(name, None).await
+    }
+
+    /// Asks `question` at the authoritative servers of the zone its name belongs to and
+    /// follows CNAME records, also into other zones, until a name answers the question itself
+    /// (design section 8.14, `docs/design/08-inspector.md` in the repository).
+    ///
+    /// For each name, starting with the name of the question: the zone of the name and its
+    /// servers are found as by [`Inspector::discover_zone_of`], every server is asked the
+    /// question at that name, and when a server answers with a CNAME the walk goes on at the
+    /// target. The [`Resolution`] holds one [`ChainLink`] per name asked, with the zone, the
+    /// source of the server list and the answer of every server, and says how the walk ended
+    /// ([`ChainEnd`]); [`Resolution::answers`] are the rows of the name it ended at.
+    ///
+    /// The rules of the chain are those of [`follow_cname`](crate::dns01::follow_cname),
+    /// which this call runs: at most [`InspectorConfig::max_cname_links`] links (default 8),
+    /// and a target that is a name already asked is a loop.
+    ///
+    /// A CNAME is followed when at least one server of the zone answers it and no server
+    /// names another target. Servers that say different things about a name are therefore
+    /// not an error, and not hidden: every row is in the link, and
+    /// [`ChainLink::servers_agree`] is false for it. Two different targets end the walk
+    /// ([`ChainEnd::Conflict`]).
+    ///
+    /// `Err` is [`InspectorError::InvalidInput`] only, for a type that cannot be asked.
+    /// Whatever goes wrong on the way is in the result: a zone that could not be found ends
+    /// the walk with [`ChainEnd::Failed`] and its error, and the links before it are kept.
+    ///
+    /// Each name costs one discovery, bounded by [`InspectorConfig::discovery_timeout`], and
+    /// one question to every server of its zone. Without a deadline a long chain of slow
+    /// zones can take that many times those bounds: [`Within::resolve`] gives the whole walk
+    /// one budget.
+    pub async fn resolve(&self, question: &Question) -> Result<Resolution, InspectorError> {
+        self.engine.resolve(question, None).await
+    }
+
+    /// The same calls with one deadline for all of them: `budget` from now.
+    ///
+    /// The value returned is a view of this inspector whose calls, taken together, do not run
+    /// past the deadline: discovery, every question to a name server or a resolver, and every
+    /// link of a CNAME chain followed through it ([`Within`] implements
+    /// [`CnameLookup`](crate::dns01::CnameLookup)). The clock starts here, not at the first
+    /// call. The limits of the configuration stay in force: the deadline only ever shortens a
+    /// call. A zero budget is accepted; every call then returns at once with nothing sent.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use zonewright::dns01::follow_cname;
+    /// use zonewright::inspector::{Inspector, InspectorConfig, Question};
+    /// use zonewright::{DomainName, RecordType};
+    ///
+    /// # async fn check() -> Result<(), Box<dyn std::error::Error>> {
+    /// let inspector = Inspector::new(InspectorConfig::default())?;
+    /// let zone = DomainName::parse("example.org")?;
+    /// let name = DomainName::parse("_acme-challenge.example.org")?;
+    /// // Eight seconds for the whole check of this name.
+    /// let check = inspector.within(Duration::from_secs(8));
+    /// let chain = follow_cname(&check, &name, 8).await?;
+    /// let servers = check.discover(&zone).await?;
+    /// let rows = check
+    ///     .observe_at(&servers, &[Question::new(name, RecordType::TXT)])
+    ///     .await?;
+    /// # let _ = (chain, rows);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn within(&self, budget: Duration) -> Within<'_> {
+        Within::new(self, budget)
     }
 
     /// One question to one server, recursion not desired. A type that cannot be asked
@@ -433,14 +672,7 @@ impl Inspector {
     /// address is one of the static list, because the address here is not taken from that
     /// list. A caller that wants a static list read without AA uses [`Inspector::observe`].
     pub async fn query_server(&self, server: SocketAddr, question: &Question) -> Answer {
-        match ask_for(question, false) {
-            Ok(ask) => {
-                self.engine
-                    .ask(server, &ask, Mode::Server { require_aa: true })
-                    .await
-            }
-            Err(detail) => Answer::Failed(detail),
-        }
+        self.engine.query_server(server, question, None).await
     }
 
     /// One question to every configured resolver, recursion desired, all at once. The result
@@ -452,8 +684,11 @@ impl Inspector {
     /// section is empty and whose authority section holds NS records and no SOA, a referral,
     /// means that the resolver did not recurse: it is [`Answer::Failed`], never
     /// [`Answer::NoData`] or [`Answer::NxDomain`].
+    ///
+    /// The source of these answers is the resolvers, each named by its address in the result,
+    /// not the zone's name servers: no discovery runs and no name server is asked.
     pub async fn query_recursive(&self, question: &Question) -> Vec<(SocketAddr, Answer)> {
-        self.engine.query_recursive(question).await
+        self.engine.query_recursive(question, None).await
     }
 
     /// One round: every question at every name server of the zone, at most 128 questions in
@@ -477,6 +712,21 @@ impl Inspector {
         questions: &[Question],
     ) -> Result<Vec<(NameServer, Vec<Answer>)>, InspectorError> {
         self.engine.observe(zone, questions).await
+    }
+
+    /// [`Inspector::observe`] at the servers of an earlier [`Inspector::discover`]: one round
+    /// of every question at every server of `servers`, with no discovery and no look at the
+    /// cache. Every name must be within [`Discovery::zone`]; the limits are those of
+    /// [`Inspector::observe`].
+    ///
+    /// Answers need the AA flag, unless the list is a static one
+    /// ([`NsSource::Static`]) and [`InspectorConfig::accept_static_without_aa`] is set.
+    pub async fn observe_at(
+        &self,
+        servers: &Discovery,
+        questions: &[Question],
+    ) -> Result<Vec<(NameServer, Vec<Answer>)>, InspectorError> {
+        self.engine.observe_at(servers, questions, None).await
     }
 
     /// Polls until every name server of the zone satisfies every expectation in the same round
@@ -509,6 +759,20 @@ impl Inspector {
     ) -> Result<Report, InspectorError> {
         self.engine.wait(zone, expectations, options).await
     }
+
+    /// [`Inspector::wait`] at the servers of an earlier [`Inspector::discover`]: no discovery
+    /// runs, and every round asks exactly the servers of `servers`. Every name must be within
+    /// [`Discovery::zone`]. [`Report::source`] repeats [`Discovery::source`].
+    pub async fn wait_at(
+        &self,
+        servers: &Discovery,
+        expectations: &[Expectation],
+        options: &WaitOptions,
+    ) -> Result<Report, InspectorError> {
+        self.engine
+            .wait_at(servers, expectations, options, None)
+            .await
+    }
 }
 
 /// The inspector's logic over any [`Transport`].
@@ -528,9 +792,26 @@ impl<T: Transport> Engine<T> {
         })
     }
 
-    /// One question to one address, bounded by the query timeout, classified per `mode`.
-    pub(crate) async fn ask(&self, server: SocketAddr, ask: &Ask, mode: Mode) -> Answer {
-        self.ask_classified(server, ask, mode).await.answer
+    /// One question to one address, bounded by the query timeout and by `until`, classified
+    /// per `mode`.
+    pub(crate) async fn ask(
+        &self,
+        server: SocketAddr,
+        ask: &Ask,
+        mode: Mode,
+        until: Until,
+    ) -> Answer {
+        self.ask_classified(server, ask, mode, until).await.answer
+    }
+
+    async fn query_server(&self, server: SocketAddr, question: &Question, until: Until) -> Answer {
+        match ask_for(question, false) {
+            Ok(ask) => {
+                self.ask(server, &ask, Mode::Server { require_aa: true }, until)
+                    .await
+            }
+            Err(detail) => Answer::Failed(detail),
+        }
     }
 
     /// [`Engine::ask`], with what the public [`Answer`] does not say: whether an answer arrived
@@ -540,7 +821,37 @@ impl<T: Transport> Engine<T> {
         server: SocketAddr,
         ask: &Ask,
         mode: Mode,
+        until: Until,
     ) -> Classified {
+        self.ask_reply(server, ask, mode, until, false).await.0
+    }
+
+    /// [`Engine::ask_classified`], with the reply the classification was made from when one
+    /// arrived: discovery from the root reads the delegation in it.
+    ///
+    /// The question is bounded by the query timeout and by `until`, whichever is earlier. A
+    /// question `until` leaves no time for is not sent: it is [`Answer::Timeout`] without an
+    /// exchange and without an event, since nothing went out.
+    ///
+    /// With `descent`, the question is one of a discovery from the root, and the event of a
+    /// question that was answered with a referral says so.
+    pub(crate) async fn ask_reply(
+        &self,
+        server: SocketAddr,
+        ask: &Ask,
+        mode: Mode,
+        until: Until,
+        descent: bool,
+    ) -> (Classified, Option<Reply>) {
+        let now = Instant::now();
+        if until.is_some_and(|at| at <= now) {
+            return (Classified::of(Answer::Timeout), None);
+        }
+        // An instant that cannot be represented is one the other bound ends first.
+        let limit = match (now.checked_add(self.config.query_timeout), until) {
+            (Some(own), Some(at)) => Some(own.min(at)),
+            (own, at) => own.or(at),
+        };
         let mut unanswered = Unanswered {
             server,
             rtype: ask.rtype,
@@ -548,19 +859,30 @@ impl<T: Transport> Engine<T> {
             started: Instant::now(),
             armed: true,
         };
-        let outcome = tokio::time::timeout(
-            self.config.query_timeout,
-            self.transport.exchange(server, ask),
-        )
-        .await
+        let exchange = self.transport.exchange(server, ask);
+        let outcome = match limit {
+            Some(at) => tokio::time::timeout_at(at, exchange).await,
+            None => tokio::time::timeout(self.config.query_timeout, exchange).await,
+        }
         .unwrap_or(Err(exchange::Failure::Timeout));
         unanswered.armed = false;
-        let classified = classify(outcome, ask, mode);
-        unanswered.emit(classified.answer.kind());
-        classified
+        let (classified, reply) = classify(outcome, ask, mode);
+        let referral = descent
+            && classified.answer == Answer::NotAuthoritative
+            && reply.as_ref().is_some_and(|reply| reply.referral);
+        unanswered.emit(if referral {
+            REFERRAL
+        } else {
+            classified.answer.kind()
+        });
+        (classified, reply)
     }
 
-    async fn query_recursive(&self, question: &Question) -> Vec<(SocketAddr, Answer)> {
+    async fn query_recursive(
+        &self,
+        question: &Question,
+        until: Until,
+    ) -> Vec<(SocketAddr, Answer)> {
         let ask = match ask_for(question, true) {
             Ok(ask) => ask,
             Err(detail) => {
@@ -575,7 +897,7 @@ impl<T: Transport> Engine<T> {
         let ask = &ask;
         join_all(self.config.resolvers.iter().map(|resolver| async move {
             let answer = self
-                .ask(*resolver, ask, Mode::Resolver { follow: true })
+                .ask(*resolver, ask, Mode::Resolver { follow: true }, until)
                 .await;
             (*resolver, answer)
         }))

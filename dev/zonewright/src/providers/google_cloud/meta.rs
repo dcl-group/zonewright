@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use crate::id::ProviderId;
 use crate::meta::{
-    Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
-    TtlSupport, TypeSet, ValueGuarantee,
+    Capabilities, ConfigField, FieldKind, JsonShape, Preconditions, ProviderDefaultTtl,
+    ProviderMeta, TtlSupport, TypeSet, ValueGuarantee,
 };
 use crate::record::RecordType;
 
@@ -27,6 +27,7 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     // env.GetOrDefaultSecond(EnvPropagationTimeout, 180*time.Second)`).
     default_propagation_timeout: Some(Duration::from_secs(180)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -46,7 +47,9 @@ const FIELDS: &[ConfigField] = &[
         key: "managed_zones",
         secret: false,
         required: false,
-        kind: FieldKind::Multiline,
+        kind: FieldKind::Json {
+            shape: JsonShape::Object,
+        },
         default: None,
         label: "Managed zones (JSON)",
         help: "A JSON object mapping zone names to managed zone names or IDs, for a service account whose role is granted on managed zones (listing zones still needs dns.managedZones.list on the project) or for a name held by several managed zones.",
@@ -56,7 +59,9 @@ const FIELDS: &[ConfigField] = &[
         key: "service_account_key",
         secret: true,
         required: true,
-        kind: FieldKind::Multiline,
+        kind: FieldKind::Json {
+            shape: JsonShape::Object,
+        },
         default: None,
         label: "Service account key (JSON)",
         help: "The JSON key file of a service account with the DNS Administrator role (roles/dns.admin) on the project or the managed zones.",
@@ -155,4 +160,6 @@ const CAPABILITIES: Capabilities = Capabilities {
     },
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: true,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

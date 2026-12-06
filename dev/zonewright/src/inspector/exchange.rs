@@ -15,11 +15,11 @@
 //! count) are unit-tested with scripted datagrams on the same clock.
 
 use std::future::Future;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{DNSClass, Name, RecordType as WireType};
+use hickory_proto::rr::{DNSClass, Name, RData, RecordType as WireType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::Instant;
@@ -63,6 +63,18 @@ pub(crate) struct Reply {
     /// Read for an answer without AA, from a resolver or from a name server when AA is not
     /// required.
     pub(crate) referral: bool,
+    /// The NS records of class IN in the authority section: owner and target, both in
+    /// uncompressed wire form with ASCII letters lowercased. Read only by discovery from the
+    /// root, and only when `referral` is set.
+    pub(crate) delegation: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The A and AAAA records of class IN in the additional section: owner in wire form, and
+    /// the address. Read only by discovery from the root, as the glue of a referral.
+    pub(crate) glue: Vec<(Vec<u8>, IpAddr)>,
+    /// The owners of the SOA records of class IN in the authority section, in uncompressed
+    /// wire form with ASCII letters lowercased. Read only to find the zone a name belongs to:
+    /// the SOA of a negative answer is owned by the apex of the zone that gave it (RFC 2308
+    /// section 3).
+    pub(crate) soa: Vec<Vec<u8>>,
 }
 
 /// One record of the answer section.
@@ -546,11 +558,41 @@ fn reply_from(received: &Received) -> Result<Reply, Failure> {
     };
     let referral =
         answers.is_empty() && authority_has(WireType::NS) && !authority_has(WireType::SOA);
+    let mut delegation = Vec::new();
+    for record in &received.message.authorities {
+        if record.dns_class == DNSClass::IN
+            && let RData::NS(target) = &record.data
+        {
+            delegation.push((name_to_wire(&record.name), name_to_wire(&target.0)));
+        }
+    }
+    let mut glue = Vec::new();
+    for record in &received.message.additionals {
+        if record.dns_class != DNSClass::IN {
+            continue;
+        }
+        let ip = match &record.data {
+            RData::A(address) => IpAddr::V4(address.0),
+            RData::AAAA(address) => IpAddr::V6(address.0),
+            _ => continue,
+        };
+        glue.push((name_to_wire(&record.name), ip));
+    }
+    let soa = received
+        .message
+        .authorities
+        .iter()
+        .filter(|record| record.dns_class == DNSClass::IN && record.record_type() == WireType::SOA)
+        .map(|record| name_to_wire(&record.name))
+        .collect();
     Ok(Reply {
         rcode: u16::from(received.message.metadata.response_code),
         authoritative: received.message.metadata.authoritative,
         records,
         referral,
+        delegation,
+        glue,
+        soa,
     })
 }
 
@@ -763,6 +805,9 @@ mod tests {
     }
 
     /// An authoritative answer to `query` with one TXT record holding `value`.
+    // `TXT::new` is deprecated since `hickory-proto` 0.26.4 in favor of `try_new`, which 0.26.3,
+    // the lower bound of the requirement, does not have.
+    #[allow(deprecated)]
     fn records(query: &Message, value: &str) -> Vec<u8> {
         let mut message = response(query, ResponseCode::NoError);
         message.add_answer(Record::from_rdata(
@@ -808,7 +853,7 @@ mod tests {
         };
         let started = Instant::now();
         let answer = engine
-            .ask(server(), &ask, Mode::Server { require_aa: true })
+            .ask(server(), &ask, Mode::Server { require_aa: true }, None)
             .await;
         (answer, started.elapsed())
     }

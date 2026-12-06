@@ -3,14 +3,27 @@
 //! `records.rs` (the record layer) call these with the API's type name; the rules for each answer
 //! live here once.
 //!
-//! - read: `getRecordSet` with the name relative to the zone and the type, under the zone-ID
+//! - read: `getRecordSet` with the absolute name ([`absolute`]) and the type, under the zone-ID
 //!   cache. A `404` with a freshly resolved zone ID is "no record set"; with a cached ID the zone
 //!   is first confirmed with `DnsZone.get`, since the same status answers a missing zone.
-//! - after a write: which status or operation error a failed condition of the strict call
-//!   produces is not documented. Every refusal is therefore followed by a new read: a set that
+//! - after a write: the documentation does not say which status or operation error a failed
+//!   condition of the strict call produces (what was observed is below), and the client does
+//!   not depend on it. Every refusal is followed by a new read: a set that
 //!   differs from the one the write was conditional on (or a zone that is now known under
 //!   another ID) is `Error::Conflict`, which both layers answer by running the operation once
 //!   more; a delete whose set is gone now is a success; otherwise the refusal is the error.
+//!
+//! Observed against the live API of Yandex Cloud on 2026-12-06 (plain `updateRecordSets` and
+//! `getRecordSet` requests): a failed condition of the strict call is refused in the answer to
+//! the request itself, `400` with the gRPC code 9 (`FAILED_PRECONDITION`) in the body, whichever
+//! condition failed; only the message tells the three apart: "Some of added RecordSets already
+//! exist: {name: ...; type: ...}", "Some of deleted RecordSets have been changed: {...}" and
+//! "Some of deleted RecordSets not found: {...}". The documented error mapping would give `409`
+//! for the first and `404` for the last; the API does not. A missing record set is `404` with
+//! code 5 and "RecordSet not found: ...", an unknown zone identifier `404` with code 5 and `Zone
+//! not found: <id>`. The client does not match on these texts: the new read after a refusal
+//! decides the same three cases from the state itself and stays right if a text changes, and the
+//! `DnsZone.get` after a `404` under a cached identifier does the same for the two `404`s.
 
 use serde_json::Value;
 
@@ -100,7 +113,7 @@ impl YandexCloud {
     ) -> Result<Attempt<Option<Value>>, Error> {
         match self
             .api
-            .record_set(&id.id, relative(zone, name)?, rtype)
+            .record_set(&id.id, absolute(zone, name)?, rtype)
             .await?
         {
             Found::Set(set) if answers(zone, name, rtype, &set) => Ok(Attempt::Done(Some(set))),
@@ -161,17 +174,34 @@ impl YandexCloud {
     }
 }
 
-/// The name relative to the zone as the API takes it; `@` for the zone apex.
-// Source: lego yandexcloud.go:136 and :211-214 (the sub-domain relative to the zone). The apex
-// is `@` in the provider's console ("Matches zone name (@)",
-// https://yandex.cloud/en/docs/dns/operations/resource-record-create). Assumption (not
-// documented): the API reads `@` the same way. If it does not, a read at the apex finds nothing
-// and a create is refused by the strict call when a set exists, so nothing is overwritten.
-pub(super) fn relative<'a>(zone: &DomainName, name: &'a DomainName) -> Result<&'a str, Error> {
-    match name.relative_to(zone) {
-        Some("") => Ok("@"),
-        Some(relative) => Ok(relative),
-        None => Err(Error::name_outside_zone(name.clone(), zone.clone())),
+/// The owner name as the client sends it, in `getRecordSet` and in a record set of
+/// `updateRecordSets`: absolute, lowercase (a [`DomainName`] is), with the trailing dot. A name
+/// outside the zone is refused here, before any request.
+///
+/// Observed against the live API of Yandex Cloud on 2026-12-06 (plain `updateRecordSets`
+/// requests, then the listing): a name sent with the trailing dot is stored as sent, and the
+/// listing states every name that way. A name sent without the trailing dot is taken as relative
+/// to the zone even when it ends with the zone's own name: `n.label.example.org` in the zone
+/// `example.org.` was stored as `n.label.example.org.example.org.`, and `n-rel.label` as
+/// `n-rel.label.example.org.`. A name with an uppercase letter is refused: `400`, code 3,
+/// "RecordSet.name is invalid: '...'". A second probe of the same day: `@` as a name is the zone
+/// itself, in `updateRecordSets` (the answer and the listing state the zone's name) and in
+/// `getRecordSet`; `getRecordSet` takes a name without the trailing dot as relative to the zone
+/// too (`p1.label` is found; `p1.label.example.org` is looked up as
+/// `p1.label.example.org.example.org.`: `404`) and answers an uppercase name with `404`; a name
+/// outside the zone is refused by `updateRecordSets` with `400`, code 9, "'...' does not belong
+/// to zone '...'". Only the absolute form is sent: it is the one form that means the same name
+/// whatever the name ends with, and it needs no spelling of its own for the apex.
+// Source: https://yandex.cloud/en/docs/dns/api-ref/DnsZone/getRecordSet and
+// https://yandex.cloud/en/docs/dns/api-ref/DnsZone/updateRecordSets (`name`: "Domain name"; the
+// filter example of listRecordSets, `name="works.on.my.machine."`, spells a name absolute with
+// the dot). lego yandexcloud.go:136 and :211-214 sends the sub-domain relative to the zone, which
+// the observation above shows is accepted too.
+pub(super) fn absolute<'a>(zone: &DomainName, name: &'a DomainName) -> Result<&'a str, Error> {
+    if name.is_within(zone) {
+        Ok(name.as_str())
+    } else {
+        Err(Error::name_outside_zone(name.clone(), zone.clone()))
     }
 }
 

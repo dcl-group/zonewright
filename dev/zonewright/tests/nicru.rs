@@ -30,6 +30,7 @@ use common::echo::{
     CANARY_KEY, CANARY_PASSWORD, CANARY_TOKEN, CANARY_USER, Dialect, LogCapture, REDACTED,
     assert_clean, dialects,
 };
+use common::live::Dns;
 use common::{context, dn};
 
 // ---- Fixtures ----------------------------------------------------------------------------------
@@ -2042,13 +2043,14 @@ async fn nicru_record_round_trips() {
     assert_eq!(published(&mock, "xn--bcher-kva", "A"), ["192.0.2.3"]);
     assert_eq!(published(&mock, "*", "AAAA"), ["2001:db8::1"]);
     assert_eq!(published(&mock, "www", "CNAME"), ["target.example.net."]);
+    // A name inside the zone is stored relative to it, as the live API lists it.
     assert_eq!(
         published(&mock, "@", "MX"),
-        ["10 mail.example.org.", "20 backup.example.net."]
+        ["10 mail", "20 backup.example.net."]
     );
     assert_eq!(
         published(&mock, "_sip._tcp", "SRV"),
-        ["1 5 5060 sip.example.org.", "2 0 5061 sip2.example.org."]
+        ["1 5 5060 sip", "2 0 5061 sip2"]
     );
     assert_eq!(published(&mock, "1.2", "PTR"), ["host.example.net."]);
     assert_eq!(published(&mock, "old", "DNAME"), ["example.net."]);
@@ -2315,7 +2317,7 @@ async fn nicru_values_without_an_encoding_are_refused() {
 }
 
 /// Everything the API lists is reported: canonical sets, SOA and the apex NS set, data that
-/// does not parse as non-canonical members (a host name without the trailing dot, an address
+/// does not parse as non-canonical members (a host name stated as `@`, an address
 /// that is none, the types without a canonical form), and what cannot be an rrset in
 /// `skipped` (a type whose element no source shows, an unknown type name, an invalid owner
 /// name). A listed set with a non-canonical member can be written back with a member added.
@@ -2332,7 +2334,7 @@ async fn nicru_listing_reports_skipped_sets() {
     );
     control.insert_record("example.org", "@", "NS", "ns3-l2.nic.ru.", None);
     control.insert_record("example.org", "@", "NS", "ns4-l2.nic.ru.", None);
-    control.insert_record("example.org", "rel", "MX", "10 mail", Some("300"));
+    control.insert_record("example.org", "rel", "MX", "10 @", Some("300"));
     control.insert_raw(
         "example.org",
         "odd",
@@ -2371,7 +2373,7 @@ async fn nicru_listing_reports_skipped_sets() {
     assert_eq!(find("example.org", "NS").records().len(), 2);
     let mx = find("rel.example.org", "MX");
     assert!(!mx.records()[0].is_canonical());
-    assert_eq!(mx.records()[0].as_str(), "10 mail");
+    assert_eq!(mx.records()[0].as_str(), "10 @");
     let odd = find("odd.example.org", "A");
     assert!(!odd.records()[0].is_canonical());
     let hw = find("hw.example.org", "HINFO");
@@ -2428,7 +2430,7 @@ async fn nicru_listing_reports_skipped_sets() {
     assert_eq!((puts(&mock), deletes(&mock)), (1, 0));
     assert_eq!(
         published(&mock, "rel", "MX"),
-        ["10 mail", "20 backup.example.net."]
+        ["10 @", "20 backup.example.net."]
     );
     // The listed set with its non-canonical member is unchanged; a non-canonical member the
     // zone does not hold is refused before any edit.
@@ -2756,7 +2758,7 @@ async fn nicru_failed_commit_and_rollback_are_settled_by_the_next_operation() {
     mock.faults()
         .push(Fault::on("DELETE", RECORD).respond(200, fail_body("4004", "refused")));
     mock.faults()
-        .push(Fault::on("POST", ROLLBACK).always().status(502));
+        .push(Fault::on("POST", ROLLBACK).always().status(403));
     let e = client
         .set_rrset(&zone(), &next, Expect::Any)
         .await
@@ -3155,7 +3157,7 @@ async fn nicru_settling_a_confirmed_mark_unconfirms_it_first() {
     mock.faults()
         .push(Fault::on("DELETE", RECORD).respond(200, fail_body("4004", "refused")));
     mock.faults()
-        .push(Fault::on("POST", ROLLBACK).times(3).status(502));
+        .push(Fault::on("POST", ROLLBACK).times(3).status(403));
     let wanted = rr("www.example.org", RecordType::A, None, &["192.0.2.2"]);
     let e = client
         .set_rrset(&zone(), &wanted, Expect::Any)
@@ -3430,7 +3432,674 @@ async fn nicru_record_writes_are_sent_once() {
     assert_eq!((puts(&mock), deletes(&mock), commits(&mock)), (4, 4, 2));
 }
 
+// ---- A commit the provider refuses for what is staged -----------------------------------------
+
+/// The provider's refusal of a commit as observed on 2026-12-06: status 409, a `fail` document.
+fn refused_commit() -> Fault {
+    Fault::on("POST", COMMIT).respond(
+        409,
+        fail_body(
+            "4019",
+            "Address record for host 'ns' not found in current zone. Add necessary record or \
+             enter absolute value",
+        ),
+    )
+}
+
+/// The delegation the live run of 2026-12-06 wrote: an NS rrset whose target is a name inside
+/// the zone that has no address record.
+fn delegation_without_address() -> RrSet {
+    rr(
+        "sub.label.example.org",
+        RecordType::NS,
+        None,
+        &["ns.label.example.org."],
+    )
+}
+
+/// The sequence that blocked a zone on the live API on 2026-12-06: an AAAA rrset is written and
+/// committed, then an NS rrset whose target is inside the zone and has no address record is
+/// staged and refused at the commit (`409`, code 4019). The commit is not repeated, the staged
+/// record is rolled back with one request, the error is the provider's refusal with nothing
+/// applied, and the zone takes the next write and delete.
+#[tokio::test]
+async fn nicru_commit_refused_for_content_is_rolled_back() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let v6 = rr(
+        "v6.label.example.org",
+        RecordType::AAAA,
+        None,
+        &["2001:db8::10"],
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &v6, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    assert_eq!((commits(&mock), rollbacks(&mock)), (1, 0));
+
+    let e = client
+        .set_rrset(&zone(), &delegation_without_address(), Expect::Absent)
+        .await
+        .unwrap_err();
+    let Error::Rejected { status, code, .. } = &e else {
+        panic!("{e:?}");
+    };
+    assert_eq!(*status, Some(409), "{e:?}");
+    assert_eq!(code.as_ref().map(|c| c.as_str()), Some("4019"), "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert!(!e.is_retryable(), "{e:?}");
+    let text = e.to_string();
+    assert!(
+        text.contains("Address record for host 'ns.label' not found in current zone"),
+        "{text}"
+    );
+    assert!(text.contains("rolled back"), "{text}");
+    // One commit, refused; one rollback.
+    assert_eq!((commits(&mock), rollbacks(&mock)), (2, 1));
+    assert!(settled(&mock));
+    assert!(control.staged("sub.label", "NS").is_empty());
+    assert_eq!(published(&mock, "v6.label", "AAAA"), ["2001:db8::10"]);
+    let report = client.check(&[zone()]).await.unwrap();
+    assert!(report.zones[0].found);
+    assert!(report.zones[0].detail.is_none(), "{report:?}");
+
+    // The zone is not blocked: a write and the deletions go through, without another rollback.
+    let a = rr("a.label.example.org", RecordType::A, None, &["192.0.2.1"]);
+    assert_eq!(
+        client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap(),
+        SetOutcome::Created
+    );
+    for (name, rtype) in [
+        ("a.label.example.org", RecordType::A),
+        ("v6.label.example.org", RecordType::AAAA),
+    ] {
+        assert_eq!(
+            client
+                .delete_rrset(&zone(), &dn(name), rtype, Expect::Any)
+                .await
+                .unwrap(),
+            DeleteOutcome::Deleted
+        );
+    }
+    assert_eq!(
+        client
+            .delete_rrset(
+                &zone(),
+                &dn("sub.label.example.org"),
+                RecordType::NS,
+                Expect::Any
+            )
+            .await
+            .unwrap(),
+        DeleteOutcome::NotPresent
+    );
+    assert_eq!((commits(&mock), rollbacks(&mock)), (5, 1));
+    assert!(settled(&mock));
+    assert!(control.published_all("example.org").is_empty());
+}
+
+/// Targets inside the zone, which the API lists relative to the zone (observed on 2026-12-06
+/// for NS, CNAME and MX): with an A record at the name server's name the delegation is
+/// committed, and each set reads back as the absolute names it was written with, by `get_rrset`
+/// and in the listing. Writing a set again changes nothing and sends no edit; a replacement
+/// deletes exactly the old record; a deletion removes the set. A record listed with `@` as its
+/// target stays non-canonical data.
+#[tokio::test]
+async fn nicru_targets_inside_the_zone_read_back_as_written() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let glue = rr("ns.label.example.org", RecordType::A, None, &["192.0.2.71"]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &glue, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let inside = "ns.label.example.org.";
+    let sets = [
+        rr("sub.label.example.org", RecordType::NS, None, &[inside]),
+        rr("c.label.example.org", RecordType::CNAME, None, &[inside]),
+        rr(
+            "m.label.example.org",
+            RecordType::MX,
+            None,
+            &["10 ns.label.example.org.", "20 backup.example.net."],
+        ),
+        rr(
+            "_sip._tcp.label.example.org",
+            RecordType::SRV,
+            None,
+            &["0 5 5060 ns.label.example.org."],
+        ),
+    ];
+    for set in &sets {
+        let rtype = set.rtype();
+        assert_eq!(
+            client
+                .set_rrset(&zone(), set, Expect::Absent)
+                .await
+                .unwrap(),
+            SetOutcome::Created,
+            "{rtype}"
+        );
+        assert_eq!(
+            client.get_rrset(&zone(), set.name(), rtype).await.unwrap(),
+            Some(with_default_ttl(set)),
+            "{rtype}"
+        );
+        let before = writes(&mock);
+        assert_eq!(
+            client.set_rrset(&zone(), set, Expect::Any).await.unwrap(),
+            SetOutcome::Unchanged,
+            "{rtype}"
+        );
+        assert_eq!(writes(&mock), before, "{rtype}");
+    }
+    assert_eq!(rollbacks(&mock), 0);
+    // What the API holds: the name relative to the zone.
+    assert_eq!(published(&mock, "sub.label", "NS"), ["ns.label"]);
+    assert_eq!(published(&mock, "c.label", "CNAME"), ["ns.label"]);
+    assert_eq!(
+        published(&mock, "m.label", "MX"),
+        ["10 ns.label", "20 backup.example.net."]
+    );
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert!(listing.skipped.is_empty(), "{:?}", listing.skipped);
+    for set in &sets {
+        assert!(listing.rrsets.contains(&with_default_ttl(set)), "{set:?}");
+    }
+
+    // A replacement that keeps the member inside the zone stages one record and no deletion;
+    // one that drops it deletes exactly that record.
+    let mx = &sets[2];
+    let wider = rr(
+        "m.label.example.org",
+        RecordType::MX,
+        None,
+        &[
+            "10 ns.label.example.org.",
+            "20 backup.example.net.",
+            "30 other.example.net.",
+        ],
+    );
+    let (puts_before, deletes_before) = (puts(&mock), deletes(&mock));
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wider, Expect::Matches(&with_default_ttl(mx)))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(
+        (puts(&mock), deletes(&mock)),
+        (puts_before + 1, deletes_before)
+    );
+    let outside = rr(
+        "m.label.example.org",
+        RecordType::MX,
+        None,
+        &["20 backup.example.net.", "30 other.example.net."],
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &outside, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(
+        (puts(&mock), deletes(&mock)),
+        (puts_before + 1, deletes_before + 1)
+    );
+    assert_eq!(
+        published(&mock, "m.label", "MX"),
+        ["20 backup.example.net.", "30 other.example.net."]
+    );
+    for set in &sets {
+        assert_eq!(
+            client
+                .delete_rrset(&zone(), set.name(), set.rtype(), Expect::Any)
+                .await
+                .unwrap(),
+            DeleteOutcome::Deleted,
+            "{}",
+            set.rtype()
+        );
+    }
+    assert!(settled(&mock));
+
+    // The zone itself as a target was not observed: `@` in a value is not interpreted.
+    control.insert_record("example.org", "apex-alias", "CNAME", "@", None);
+    let read = client
+        .get_rrset(&zone(), &dn("apex-alias.example.org"), RecordType::CNAME)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!read.records()[0].is_canonical(), "{read:?}");
+    assert_eq!(read.records()[0].as_str(), "@");
+}
+
+/// The commit's check is about NS as far as observed: a CNAME whose target is a name inside the
+/// zone at which nothing exists is committed.
+#[tokio::test]
+async fn nicru_cname_to_a_missing_name_inside_the_zone_is_committed() {
+    let (mock, client) = setup().await;
+    let alias = rr(
+        "d.label.example.org",
+        RecordType::CNAME,
+        None,
+        &["nothing.label.example.org."],
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &alias, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    assert_eq!((commits(&mock), rollbacks(&mock)), (1, 0));
+    assert_eq!(published(&mock, "d.label", "CNAME"), ["nothing.label"]);
+    assert_eq!(
+        client
+            .get_rrset(&zone(), alias.name(), RecordType::CNAME)
+            .await
+            .unwrap(),
+        Some(with_default_ttl(&alias))
+    );
+}
+
+/// The same refusal ends a TXT value operation the same way: one commit, one rollback, the
+/// provider's refusal with nothing applied, and the next add goes through.
+#[tokio::test]
+async fn nicru_refused_commit_of_a_txt_value_is_rolled_back() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    add(&client, "AAA").await.unwrap();
+    mock.faults().push(refused_commit());
+    let e = add(&client, "BBB").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert_eq!(e.provider_code().map(|c| c.as_str()), Some("4019"), "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert_eq!((commits(&mock), rollbacks(&mock)), (2, 1));
+    assert!(settled(&mock));
+    assert_eq!(control.staged_txt(REL), ["AAA"]);
+    assert_eq!(control.published_txt(REL), ["AAA"]);
+    assert_eq!(add(&client, "BBB").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(control.published_txt(REL), ["AAA", "BBB"]);
+
+    // A removal that deletes two records commits each deletion: when the second commit is
+    // refused, the first deletion is published, so the call may have changed something.
+    control.insert_record("example.org", REL, "TXT", "BBB", None);
+    mock.faults().push(
+        Fault::on("POST", COMMIT)
+            .when(skip_first())
+            .respond(409, fail_body("4019", "refused")),
+    );
+    let e = remove(&client, "BBB").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(rollbacks(&mock), 2);
+    assert!(settled(&mock));
+    assert_eq!(control.published_txt(REL), ["AAA", "BBB"]);
+}
+
+/// A predicate for a fault that lets the first matching request through.
+fn skip_first() -> impl Fn(&zonewright_mock::LoggedRequest) -> bool + Send + Sync + 'static {
+    let seen = std::sync::atomic::AtomicBool::new(false);
+    move |_| seen.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Staged changes that may be another writer's are never rolled back. The first commit attempt
+/// is applied with its answer lost, and before the second attempt another writer stages a
+/// record the provider refuses to commit. The client cannot tell whose the staged changes are:
+/// it sends no rollback, says so in the error, and refuses the zone until a person has settled
+/// it. The foreign record stays staged.
+#[tokio::test]
+async fn nicru_refused_commit_of_possibly_foreign_changes_is_not_rolled_back() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let hook = control.clone();
+    mock.faults().push(
+        Fault::on("POST", COMMIT)
+            .run(move || {
+                hook.commit("example.org");
+                hook.stage_record("example.org", "sub", "NS", "ns", Some("300"));
+            })
+            .status(502),
+    );
+    let e = add(&client, "AAA").await.unwrap_err();
+    let Error::Rejected { status, code, .. } = &e else {
+        panic!("{e:?}");
+    };
+    assert_eq!(*status, Some(409), "{e:?}");
+    assert_eq!(code.as_ref().map(|c| c.as_str()), Some("4019"), "{e:?}");
+    // The first attempt may have published the value, and here it did.
+    assert!(e.maybe_applied(), "{e:?}");
+    let text = e.to_string();
+    assert!(text.contains("did not roll them back"), "{text}");
+    assert!(text.contains("may not be its own"), "{text}");
+    assert_eq!((commits(&mock), rollbacks(&mock)), (2, 0));
+    assert_eq!(control.published_txt(REL), ["AAA"]);
+    assert_eq!(control.staged("sub", "NS").len(), 1);
+    assert!(control.has_changes("example.org"));
+
+    // Later operations refuse the zone and send neither a commit nor a rollback.
+    let e = add(&client, "BBB").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert_eq!(
+        client.list_rrsets(&zone()).await.unwrap_err().kind(),
+        ErrorKind::Rejected
+    );
+    let report = client.check(&[zone()]).await.unwrap();
+    assert!(report.zones[0].detail.is_some(), "{report:?}");
+    assert_eq!((commits(&mock), rollbacks(&mock)), (2, 0));
+    assert_eq!(control.staged("sub", "NS").len(), 1);
+
+    // Once the other writer's change is settled by hand the zone is usable again.
+    control.rollback("example.org");
+    assert_eq!(add(&client, "BBB").await.unwrap(), AddOutcome::Appended);
+}
+
+/// A commit that fails in a way that may pass is still sent three times and reported as
+/// `Transient`, and the next operation commits what stayed staged: a 5xx, and a `fail` answer
+/// with status 200, which says nothing final (no commit was observed answered so).
+#[tokio::test]
+async fn nicru_transient_commit_failure_is_still_retried() {
+    for attempt in 0..2 {
+        let (mock, client) = setup().await;
+        let fault = Fault::on("POST", COMMIT).times(3);
+        mock.faults().push(if attempt == 0 {
+            fault.status(503)
+        } else {
+            fault.respond(200, fail_body("4019", "refused"))
+        });
+        let e = add(&client, "AAA").await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Transient, "{attempt}: {e:?}");
+        assert!(e.maybe_applied(), "{attempt}: {e:?}");
+        assert_eq!((commits(&mock), rollbacks(&mock)), (3, 0), "{attempt}");
+        assert!(mock.control().has_changes("example.org"));
+        assert_eq!(
+            add(&client, "AAA").await.unwrap(),
+            AddOutcome::AlreadyPresent,
+            "{attempt}"
+        );
+        assert_eq!((commits(&mock), rollbacks(&mock)), (4, 0), "{attempt}");
+        assert_eq!(mock.control().published_txt(REL), ["AAA"]);
+    }
+}
+
+/// The rollback after a refused commit fails too: the error says both, the zone still holds the
+/// refused record, and the next operation in the zone sends the rollback again, not the commit,
+/// before it does its own work.
+#[tokio::test]
+async fn nicru_failed_rollback_after_a_refused_commit_is_reported() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    mock.faults()
+        .push(Fault::on("POST", ROLLBACK).always().status(403));
+    let e = client
+        .set_rrset(&zone(), &delegation_without_address(), Expect::Absent)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    let text = e.to_string();
+    assert!(text.contains("(code 4019)"), "{text}");
+    assert!(
+        text.contains("the rollback that should discard them failed"),
+        "{text}"
+    );
+    assert!(text.contains("the zone still holds them"), "{text}");
+    assert_eq!((commits(&mock), rollbacks(&mock)), (1, 3));
+    assert!(control.has_changes("example.org"));
+    assert_eq!(control.staged("sub.label", "NS").len(), 1);
+    let report = client.check(&[zone()]).await.unwrap();
+    assert!(report.zones[0].detail.is_some(), "{report:?}");
+
+    mock.faults().clear();
+    let a = rr("a.label.example.org", RecordType::A, None, &["192.0.2.1"]);
+    assert_eq!(
+        client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap(),
+        SetOutcome::Created
+    );
+    // The rollback first, then the write's own commit: the refused commit is never repeated.
+    assert_eq!((commits(&mock), rollbacks(&mock)), (2, 4));
+    assert!(settled(&mock));
+    assert!(control.staged("sub.label", "NS").is_empty());
+    assert_eq!(published(&mock, "a.label", "A"), ["192.0.2.1"]);
+}
+
+/// Staged changes an earlier operation left under a confirmed mark, which the provider then
+/// refuses to commit, are rolled back by the next operation, read or write, which returns the
+/// refusal; the operation after it finds a clean zone. Nothing loops on the commit.
+#[tokio::test]
+async fn nicru_refused_leftovers_are_rolled_back_by_the_next_operation() {
+    for read in [true, false] {
+        let (mock, client) = setup().await;
+        let control = mock.control();
+        // Refused by its status, so that the staged changes stay certainly this process's.
+        mock.faults()
+            .push(Fault::on("POST", COMMIT).times(3).status(403));
+        let e = client
+            .set_rrset(&zone(), &delegation_without_address(), Expect::Absent)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+        assert_eq!((commits(&mock), rollbacks(&mock)), (3, 0));
+        assert!(control.has_changes("example.org"));
+
+        let sub = dn("sub.label.example.org");
+        let e = if read {
+            client
+                .get_rrset(&zone(), &sub, RecordType::NS)
+                .await
+                .unwrap_err()
+        } else {
+            add(&client, "AAA").await.unwrap_err()
+        };
+        assert_eq!(e.kind(), ErrorKind::Rejected, "{read}: {e:?}");
+        assert_eq!(e.provider_code().map(|c| c.as_str()), Some("4019"), "{e:?}");
+        assert!(!e.maybe_applied(), "{read}: {e:?}");
+        assert!(
+            e.to_string()
+                .contains("an earlier operation of this process"),
+            "{e}"
+        );
+        assert_eq!((commits(&mock), rollbacks(&mock)), (4, 1), "{read}");
+        assert!(settled(&mock));
+        assert!(control.published_all("example.org").is_empty());
+
+        assert_eq!(
+            client
+                .get_rrset(&zone(), &sub, RecordType::NS)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+        assert_eq!((commits(&mock), rollbacks(&mock)), (5, 1), "{read}");
+    }
+}
+
+/// The uncertainty of a commit travels with the mark. The first commit attempt of an operation
+/// is applied with its answer lost, another writer then stages a record, and the other two
+/// attempts fail without an answer that settles anything: the zone shows staged changes, and
+/// they are the other writer's. When the provider refuses the next operation's commit of them,
+/// nothing is rolled back: the refusal is reported with the reason, the foreign record stays
+/// staged, and the zone is refused until a person has settled it.
+#[tokio::test]
+async fn nicru_refused_commit_under_an_unsure_mark_is_not_rolled_back() {
+    for read in [true, false] {
+        let (mock, client) = setup().await;
+        let control = mock.control();
+        let hook = control.clone();
+        mock.faults().push(
+            Fault::on("POST", COMMIT)
+                .run(move || {
+                    hook.commit("example.org");
+                    hook.stage_record("example.org", "foreign-edit", "TXT", "pending", None);
+                })
+                .status(502),
+        );
+        mock.faults()
+            .push(Fault::on("POST", COMMIT).times(2).status(502));
+        let e = add(&client, "AAA").await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+        assert_eq!((commits(&mock), rollbacks(&mock)), (3, 0));
+        assert_eq!(control.published_txt(REL), ["AAA"]);
+        assert_eq!(control.staged_txt("foreign-edit"), ["pending"]);
+
+        // The next operation commits under the mark, and the provider refuses what is staged.
+        mock.faults().push(refused_commit());
+        let e = if read {
+            client
+                .get_rrset(&zone(), &name(), RecordType::TXT)
+                .await
+                .unwrap_err()
+        } else {
+            add(&client, "BBB").await.unwrap_err()
+        };
+        let Error::Rejected { status, code, .. } = &e else {
+            panic!("{read}: {e:?}");
+        };
+        assert_eq!(*status, Some(409), "{e:?}");
+        assert_eq!(code.as_ref().map(|c| c.as_str()), Some("4019"), "{e:?}");
+        // The read sent one commit, which was refused; a write says unknown, as for any
+        // failed commit.
+        assert_eq!(e.maybe_applied(), !read, "{e:?}");
+        let text = e.to_string();
+        assert!(text.contains("did not roll them back"), "{text}");
+        assert!(text.contains("may not be its own"), "{text}");
+        assert_eq!((commits(&mock), rollbacks(&mock)), (4, 0), "{read}");
+        assert_eq!(control.staged_txt("foreign-edit"), ["pending"]);
+        assert!(control.has_changes("example.org"));
+
+        // The zone stays refused, and nothing is sent that could change its staged state.
+        let e = add(&client, "BBB").await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+        assert_eq!(
+            client.list_rrsets(&zone()).await.unwrap_err().kind(),
+            ErrorKind::Rejected
+        );
+        assert_eq!((commits(&mock), rollbacks(&mock)), (4, 0), "{read}");
+        assert_eq!(control.staged_txt("foreign-edit"), ["pending"]);
+    }
+}
+
+/// The same for a rollback. The first rollback attempt of a failed replacement is applied with
+/// its answer lost, another writer then stages a record, and the other attempts fail without
+/// an answer that settles anything. The zone shows staged changes that are the other writer's:
+/// no later operation rolls them back, and the zone is refused until a person has settled it.
+#[tokio::test]
+async fn nicru_rollback_under_an_unsure_mark_is_not_repeated() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let www = dn("www.example.org");
+    control.insert_record("example.org", "www", "A", "192.0.2.1", None);
+    mock.faults()
+        .push(Fault::on("DELETE", RECORD).respond(200, fail_body("4004", "refused")));
+    let hook = control.clone();
+    mock.faults().push(
+        Fault::on("POST", ROLLBACK)
+            .run(move || {
+                hook.rollback("example.org");
+                hook.stage_record("example.org", "foreign-edit", "A", "192.0.2.9", None);
+            })
+            .status(502),
+    );
+    mock.faults()
+        .push(Fault::on("POST", ROLLBACK).times(2).status(502));
+    let wanted = rr("www.example.org", RecordType::A, None, &["192.0.2.2"]);
+    let e = client
+        .set_rrset(&zone(), &wanted, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert_eq!((commits(&mock), rollbacks(&mock)), (0, 3));
+    assert_eq!(control.staged("foreign-edit", "A").len(), 1);
+
+    for _ in 0..2 {
+        let e = client
+            .get_rrset(&zone(), &www, RecordType::A)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+        assert!(!e.maybe_applied(), "{e:?}");
+        let e = client
+            .set_rrset(&zone(), &wanted, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    }
+    let report = client.check(&[zone()]).await.unwrap();
+    assert!(report.zones[0].detail.is_some(), "{report:?}");
+    assert_eq!((commits(&mock), rollbacks(&mock)), (0, 3));
+    assert_eq!(control.staged("foreign-edit", "A").len(), 1);
+    assert_eq!(published(&mock, "www", "A"), ["192.0.2.1"]);
+
+    // Settled by hand, the zone is usable again.
+    control.rollback("example.org");
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+}
+
+/// A 3xx in answer to a write is not a certain refusal: the transport counts it as possibly
+/// applied. A commit attempt answered so, followed by the provider's refusal, is therefore not
+/// followed by a rollback; and an edit answered so is settled by a listing, not taken for
+/// refused.
+#[tokio::test]
+async fn nicru_redirect_to_a_write_is_an_unknown_outcome() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    mock.faults().push(Fault::on("POST", COMMIT).status(302));
+    mock.faults().push(refused_commit());
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert_eq!(e.provider_code().map(|c| c.as_str()), Some("4019"));
+    assert!(e.maybe_applied(), "{e:?}");
+    assert!(e.to_string().contains("did not roll them back"), "{e}");
+    assert_eq!((commits(&mock), rollbacks(&mock)), (2, 0));
+    assert_eq!(control.staged_txt(REL), ["AAA"]);
+
+    // An edit answered with a redirect: the zone is listed again before the mark is cleared.
+    let (mock, client) = setup().await;
+    mock.faults().push(Fault::on("PUT", RECORDS).status(302));
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    // The operation's own lookup, and the one that settles the edit.
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 2);
+    assert_eq!((commits(&mock), rollbacks(&mock)), (0, 0));
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+}
+
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
+
+/// The connection check and the listings; writes nothing (`common::live::read_only`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_nicru_read_only() {
+    common::live::read_only(ProviderId::Nicru).await;
+}
+
+/// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
+/// (`common::live::probes`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_nicru_probes() {
+    common::live::probes(ProviderId::Nicru).await;
+}
 
 fn live_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("set {key} to run the live test"))
@@ -3456,6 +4125,7 @@ fn random_u64() -> u64 {
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_nicru_add_and_remove() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_NICRU_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_NICRU_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_NICRU_ZONE"));
@@ -3476,6 +4146,7 @@ async fn live_nicru_add_and_remove() {
         txt(&format!("zw-live-{tag:016x}-b")),
     ];
 
+    common::live::announce("add_and_remove", &[&name]);
     let body = {
         let (client, zone, name, values) =
             (client.clone(), zone.clone(), name.clone(), values.clone());
@@ -3497,6 +4168,16 @@ async fn live_nicru_add_and_remove() {
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
+            // What the API accepted is what the name servers serve.
+            let served = values.iter().map(|v| v.to_data().unwrap()).collect();
+            common::live::dns(
+                ProviderId::Nicru,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(served),
+            )
+            .await;
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::Removed
@@ -3509,6 +4190,14 @@ async fn live_nicru_add_and_remove() {
                 client.remove_txt_value(&zone, &name, b).await.unwrap(),
                 RemoveOutcome::RrsetDeleted
             );
+            common::live::dns(
+                ProviderId::Nicru,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(vec![]),
+            )
+            .await;
         })
     };
     let outcome = body.await;
@@ -3520,9 +4209,7 @@ async fn live_nicru_add_and_remove() {
             cleanup.push(format!("{e}"));
         }
     }
-    if !cleanup.is_empty() {
-        eprintln!("cleanup failed: {cleanup:?}");
-    }
+    common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -3536,6 +4223,7 @@ async fn live_nicru_add_and_remove() {
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_nicru_record_round_trip() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_NICRU_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_NICRU_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_NICRU_ZONE"));
@@ -3552,6 +4240,7 @@ async fn live_nicru_record_round_trip() {
     let tag = random_u64();
     let name = zone.prepend(&format!("zw-live-{tag:016x}")).unwrap();
 
+    common::live::announce("record_round_trip", &[&name]);
     let body = {
         let (client, zone, name) = (client.clone(), zone.clone(), name.clone());
         tokio::spawn(async move {
@@ -3566,6 +4255,15 @@ async fn live_nicru_record_round_trip() {
                 client.set_rrset(&zone, &a, Expect::Absent).await.unwrap(),
                 SetOutcome::Created
             );
+            // What the API accepted is what the name servers serve.
+            common::live::dns(
+                ProviderId::Nicru,
+                &zone,
+                &name,
+                RecordType::A,
+                Dns::Exact(a.records().to_vec()),
+            )
+            .await;
             assert_eq!(
                 client.get_rrset(&zone, &name, RecordType::A).await.unwrap(),
                 Some(a.clone())
@@ -3613,6 +4311,7 @@ async fn live_nicru_record_round_trip() {
                     DeleteOutcome::Deleted
                 );
                 assert_eq!(client.get_rrset(&zone, &name, rtype).await.unwrap(), None);
+                common::live::dns(ProviderId::Nicru, &zone, &name, rtype, Dns::Exact(vec![])).await;
             }
         })
     };
@@ -3625,9 +4324,261 @@ async fn live_nicru_record_round_trip() {
             cleanup.push(format!("{e}"));
         }
     }
-    if !cleanup.is_empty() {
-        eprintln!("cleanup failed: {cleanup:?}");
+    common::live::report_cleanup("record_round_trip", &cleanup);
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
     }
+    assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
+}
+
+/// What the client assumes since the observations of 2026-12-06, against the live API, under
+/// one generated label in the zone the maintainer names. An NS rrset whose target is a name
+/// inside the zone without an address record is refused: the client returns the provider's
+/// refusal (`Rejected`, nothing applied) after rolling its staged record back, and the zone is
+/// not blocked afterwards: it shows no staged changes, and an A rrset is written and deleted.
+/// An NS rrset whose target is an absolute name outside the zone is written, read back and
+/// deleted. Targets inside the zone, which the API lists relative to it: an A rrset at a name,
+/// and an NS, a CNAME and an MX rrset whose target is that name, are each written, read back
+/// equal to what was written, found unchanged by a second write, and deleted.
+///
+/// The zone must have no staged changes when the test starts. Afterwards the test deletes
+/// exactly the rrsets it may have created, also when the body failed, trying each deletion up
+/// to three times (an operation that finds this process's refused changes staged rolls them
+/// back and returns the refusal; its repeat does the work), and then checks that the zone
+/// shows no staged changes. The client has no call that only rolls a zone back: if a run is
+/// killed, or the cleanup reports that staged changes are left, the maintainer runs
+/// `./live-probe.local.sh nicru_state clean`.
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_nicru_assumptions() {
+    let log = common::live::log();
+    let settings = live_env("ZONEWRIGHT_LIVE_NICRU_SETTINGS");
+    let credentials = live_env("ZONEWRIGHT_LIVE_NICRU_CREDENTIALS");
+    let zone = dn(&live_env("ZONEWRIGHT_LIVE_NICRU_ZONE"));
+    let ctx = Context::new(zonewright::ContextOptions::default()).unwrap();
+    let client = Arc::new(
+        AnyProvider::from_json(
+            ProviderId::Nicru,
+            &settings,
+            &SecretString::from(credentials),
+            &ctx,
+        )
+        .unwrap(),
+    );
+    let tag = random_u64();
+    let base = zone.prepend(&format!("zw-live-{tag:016x}")).unwrap();
+    let sub = base.prepend("sub").unwrap();
+    let out = base.prepend("out").unwrap();
+    let host = base.prepend("a").unwrap();
+    // A name server inside the zone, at a name without any record.
+    let inside = format!("ns.{}", base.as_str());
+    let refused = RrSet::new(
+        sub.clone(),
+        RecordType::NS,
+        None,
+        [rdata(RecordType::NS, &inside)],
+    )
+    .unwrap();
+    let delegation = RrSet::new(
+        out.clone(),
+        RecordType::NS,
+        None,
+        [rdata(RecordType::NS, "ns.zw-live.example.net.")],
+    )
+    .unwrap();
+    let a = RrSet::new(
+        host.clone(),
+        RecordType::A,
+        None,
+        [rdata(RecordType::A, "192.0.2.1")],
+    )
+    .unwrap();
+    // A host inside the zone with an address record, and three sets that name it.
+    let gw = base.prepend("gw").unwrap();
+    let gateway = RrSet::new(
+        gw.clone(),
+        RecordType::A,
+        None,
+        [rdata(RecordType::A, "192.0.2.71")],
+    )
+    .unwrap();
+    let naming = |label: &str, rtype: RecordType, text: String| {
+        RrSet::new(
+            base.prepend(label).unwrap(),
+            rtype,
+            None,
+            [rdata(rtype, &text)],
+        )
+        .unwrap()
+    };
+    let in_zone = [
+        naming("d", RecordType::NS, gw.as_str().to_owned()),
+        naming("c", RecordType::CNAME, gw.as_str().to_owned()),
+        naming("m", RecordType::MX, format!("10 {}", gw.as_str())),
+    ];
+    // In the order of the cleanup: the delegation before the address record it needs.
+    let mut written = vec![
+        (sub.clone(), RecordType::NS),
+        (host.clone(), RecordType::A),
+        (out.clone(), RecordType::NS),
+    ];
+    written.extend(in_zone.iter().map(|set| (set.name().clone(), set.rtype())));
+    written.push((gw.clone(), RecordType::A));
+
+    let names: Vec<&DomainName> = written.iter().map(|(name, _)| name).collect();
+    common::live::announce("assumptions", &names);
+    let body = {
+        let (client, zone) = (client.clone(), zone.clone());
+        let (refused, delegation, a) = (refused.clone(), delegation.clone(), a.clone());
+        let (gateway, in_zone) = (gateway.clone(), in_zone.clone());
+        tokio::spawn(async move {
+            let report = client.check([&zone]).await.unwrap();
+            assert!(report.zones[0].found, "{report:?}");
+            assert!(report.zones[0].detail.is_none(), "{report:?}");
+
+            // The refused delegation: the provider's refusal, and nothing left staged.
+            let mark = log.mark();
+            let outcome = client.set_rrset(&zone, &refused, Expect::Absent).await;
+            eprintln!(
+                "live: assumptions: an NS set with a target inside the zone gave {outcome:?}"
+            );
+            for sent in log.since(mark) {
+                eprintln!("live: assumptions: it sent {sent:?}");
+            }
+            let e = outcome.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+            assert!(!e.maybe_applied(), "{e:?}");
+            let report = client.check([&zone]).await.unwrap();
+            assert!(report.zones[0].detail.is_none(), "{report:?}");
+            assert_eq!(
+                client
+                    .get_rrset(&zone, refused.name(), RecordType::NS)
+                    .await
+                    .unwrap(),
+                None
+            );
+
+            // The zone is not blocked.
+            assert_eq!(
+                client.set_rrset(&zone, &a, Expect::Absent).await.unwrap(),
+                SetOutcome::Created
+            );
+            assert_eq!(
+                client
+                    .delete_rrset(&zone, a.name(), RecordType::A, Expect::Any)
+                    .await
+                    .unwrap(),
+                DeleteOutcome::Deleted
+            );
+
+            // A name server outside the zone.
+            assert_eq!(
+                client
+                    .set_rrset(&zone, &delegation, Expect::Absent)
+                    .await
+                    .unwrap(),
+                SetOutcome::Created
+            );
+            let read = client
+                .get_rrset(&zone, delegation.name(), RecordType::NS)
+                .await
+                .unwrap();
+            eprintln!("live: assumptions: the NS set outside the zone reads back as {read:?}");
+            assert_eq!(read.unwrap().records(), delegation.records());
+            assert_eq!(
+                client
+                    .delete_rrset(&zone, delegation.name(), RecordType::NS, Expect::Any)
+                    .await
+                    .unwrap(),
+                DeleteOutcome::Deleted
+            );
+
+            // Targets inside the zone: what is read is what was written.
+            assert_eq!(
+                client
+                    .set_rrset(&zone, &gateway, Expect::Absent)
+                    .await
+                    .unwrap(),
+                SetOutcome::Created
+            );
+            for set in &in_zone {
+                let rtype = set.rtype();
+                assert_eq!(
+                    client.set_rrset(&zone, set, Expect::Absent).await.unwrap(),
+                    SetOutcome::Created,
+                    "{rtype}"
+                );
+                let read = client.get_rrset(&zone, set.name(), rtype).await.unwrap();
+                eprintln!(
+                    "live: assumptions: {rtype} to a name inside the zone reads back as {read:?}"
+                );
+                assert_eq!(read.unwrap().records(), set.records(), "{rtype}");
+                let mark = log.mark();
+                assert_eq!(
+                    client.set_rrset(&zone, set, Expect::Any).await.unwrap(),
+                    SetOutcome::Unchanged,
+                    "{rtype}"
+                );
+                assert!(
+                    log.since(mark).iter().all(|sent| sent.method == "GET"),
+                    "{rtype}: {:?}",
+                    log.since(mark)
+                );
+            }
+            for set in &in_zone {
+                assert_eq!(
+                    client
+                        .delete_rrset(&zone, set.name(), set.rtype(), Expect::Any)
+                        .await
+                        .unwrap(),
+                    DeleteOutcome::Deleted,
+                    "{}",
+                    set.rtype()
+                );
+            }
+            assert_eq!(
+                client
+                    .delete_rrset(&zone, gateway.name(), RecordType::A, Expect::Any)
+                    .await
+                    .unwrap(),
+                DeleteOutcome::Deleted
+            );
+            let report = client.check([&zone]).await.unwrap();
+            assert!(report.zones[0].detail.is_none(), "{report:?}");
+        })
+    };
+    let outcome = body.await;
+
+    // Cleanup: the rrsets of the generated names only, then the zone's staged state.
+    let mut cleanup = Vec::new();
+    for (name, rtype) in &written {
+        let mut last = None;
+        for _ in 0..3 {
+            match client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+                Ok(_) => {
+                    last = None;
+                    break;
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        if let Some(e) = last {
+            cleanup.push(format!("{name} {rtype}: {e}"));
+        }
+    }
+    match client.check([&zone]).await {
+        Ok(report) => {
+            if let Some(detail) = report.zones.first().and_then(|z| z.detail.as_ref()) {
+                cleanup.push(format!(
+                    "staged changes ({detail}); run ./live-probe.local.sh nicru_state clean"
+                ));
+            }
+        }
+        Err(e) => cleanup.push(format!(
+            "the zone's staged state is unknown ({e}); run ./live-probe.local.sh nicru_state clean"
+        )),
+    }
+    common::live::report_cleanup("assumptions", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }

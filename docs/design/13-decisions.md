@@ -19,11 +19,12 @@ Raising it later is a one-line change and, before 1.0, a minor-version event.
 Before 1.0 a breaking change raises the second number. To keep that rare:
 
 - `#[non_exhaustive]` enums: `ProviderId`, `Error` and each of its variants, `ErrorKind`,
-  `Operation`, `NameError`, `RecordError`, `RrsetTtl`, `FieldKind`, `TypeSet`, `Preconditions`,
-  `TtlSupport`, `ProviderDefaultTtl`, `ValueGuarantee`, `SkipReason`, `Expect`, `SetOutcome`,
-  `DeleteOutcome`, `AddOutcome`, `RemoveOutcome`, `SvcParam`, `AnyProvider`, `CnameError`, and in
-  the inspector `Answer` and its variant `Records`, `Condition`, `NsDiscovery`, `IpFamilies`,
-  `NotAsked`, `AddressRefusal`, `InspectorError` and each of its variants.
+  `Operation`, `NameError`, `RecordError`, `RrsetTtl`, `FieldKind`, `JsonShape`, `FieldConstraint`,
+  `TypeSet`, `Preconditions`, `TtlSupport`, `ProviderDefaultTtl`, `ValueGuarantee`, `SkipReason`,
+  `Expect`, `SetOutcome`, `DeleteOutcome`, `AddOutcome`, `RemoveOutcome`, `SvcParam`, `AnyProvider`,
+  `CnameError`, and in the inspector `Answer` and its variant `Records`, `Condition`, `NsDiscovery`,
+  `NsSource`, `IpFamilies`, `NotAsked`, `AddressRefusal`, `DiscoveryFailure`, `InspectorError` and
+  each of its variants.
 - `#[non_exhaustive]` structs: `ProviderMeta`, `ConfigField`, `Capabilities`, `CheckReport`,
   `ZoneCheck`, `ZoneInfo`, `ZoneListing`, `SkippedRrset`, `ContextOptions`, `HttpProxy`, every
   `…Config` and `…Credentials`, `yandex_cloud::AuthorizedKey`, `CnameChain`, `InspectorConfig`,
@@ -162,7 +163,8 @@ DNS-01 and the inspector:
     wildcards, as one earlier implementation did, pushed the same step into every caller.
 38. **CAA policy lookups and CNAME-target policy are out.** Section 7.4.
 39. **Inspector: own transport over `hickory-proto`, discovery through recursive resolvers or a
-    static list, no iterative descent.** Section 8.1.
+    static list.** Section 8.1. Descent from the root was left out at first and added on 2026-12-06
+    as a third way (decision 111).
 40. **Every round asks every server; success is one round in which all agree.** Section 8.6.
 41. **Default resolvers are three public ones; the application can replace them.** It works out of
     the box; see open point 4. **Discovered private addresses are refused by default** (section 8.3,
@@ -711,5 +713,215 @@ Added later:
       default recursion limit. Rejected: raising the recursion limit or asking applications to box
       the calls, which moves the defect to every caller; a hand-written future with a pinned field,
       which needs `unsafe` or a new dependency.
+109.  **A list of name servers has a source, and a check can be pinned to one list.** 2026-12-06.
+      Section 8.11. `Inspector::discover` returns a `Discovery`: the zone, the servers and an
+      `NsSource` (`Static`, `Recursive`, `Iterative`); `observe_at` and `wait_at` ask exactly the
+      servers of one such value, without a discovery and without the cache; `Report::source` repeats
+      the source. Asked for by an application that shows a person where the rows of a zone check
+      came from and reads all rows of one check from one place. `Discovery` has private fields and
+      no constructor, so the only lists an application makes up are static ones and
+      `accept_static_without_aa` keeps reaching those alone. Everything is additive: `observe`,
+      `wait` and `name_servers` are unchanged. Rejected: a session type that owns the list and
+      repeats every method; a source on each `NameServer`, where a static server has none to tell.
+110.  **One deadline for several calls is a view of the inspector, `Within`.** 2026-12-06. Section
+      8.11. `Inspector::within(budget)` gives every call made through its result the same deadline:
+      discovery, questions, and the links of a CNAME chain (`Within` implements `CnameLookup`). The
+      deadline reaches the one place where a question is sent, so a question it cuts is
+      `Answer::Timeout` and the rows answered in time are kept; a discovery it cuts is
+      `NoNameServers` with the cause `DiscoveryFailure::TimedOut`. The budget is a `Duration`
+      (decision 7 of `AGENTS.md`'s list: only `std::time` in the public API). Rejected: a field in
+      `InspectorConfig`, since a budget belongs to a check and one inspector serves many; a
+      parameter on every method, a breaking change to each; leaving it to a timeout the application
+      wraps around its calls, which loses the rows that were answered.
+      `InspectorError::NoNameServers` gained the field `cause`, which its `#[non_exhaustive]`
+      allows.
+111.  **Discovery from the root is a third `NsDiscovery`, and the crate does not fall back to
+      resolvers on its own.** 2026-12-06. Section 8.12, open point 5.
+      `NsDiscovery::Iterative(roots)` follows the delegations from the root hints, which are a
+      setting with the IANA list compiled in as `ROOT_SERVERS`; `Recursive` stays the default. The
+      zone's own NS set, given with authority, is preferred, and the delegation's NS names are used
+      when no delegated server gives it, so that a zone whose servers do not answer is a list of
+      rows that say so. Glue only shows the way: it is taken for names at or below the referring
+      server's cut, in the configured families, through the address policy, and never becomes a
+      server of the result. When no root server gives a usable answer the error says so
+      (`RootUnreachable`) and the application chooses what to ask instead. Rejected: a fallback to
+      the resolvers inside the discovery, which would return a list found another way than
+      configured under the same call, mix two sources in one check, and send zone names to the
+      default public resolvers on behalf of an application that chose the root to avoid exactly
+      that; a priming query and a cache of delegations across discoveries, for a discovery of about
+      ten questions whose result is cached; questions in parallel, where each step depends on the
+      last.
+112.  **What a build with `inspector` alone holds is a promise with a test.** 2026-12-06. Section
+      9.5. No HTTP stack, no TLS stack and no provider code, checked by a test that reads
+      `cargo tree`; and a caret requirement on `hickory-proto`, so that an application on the same
+      release line resolves one copy, checked by a test that reads the manifests. Rejected: a gate
+      command in the documentation only, which is run when somebody remembers it.
+113.  **The number of attempts of a request is not a setting.** Decided by the maintainer on
+      2026-12-05. Section 5.3. An application asked for `ContextOptions::max_attempts` to align the
+      crate with its own deadlines, found no recorded decision, and withdrew the request; it is not
+      implemented. The bound stays a private constant of the transport (three attempts, counting the
+      first, for idempotent requests only). An application bounds a call from outside:
+      `connect_timeout` and `request_timeout` bound each attempt, and its own timeout around the
+      call bounds the whole (see the decision on `cancel_safe` below before dropping a call). The
+      rustdoc of `ContextOptions` says what is and is not adjustable; the TLS configuration is the
+      other thing that is not (decision 66).
+114.  **The crate does not say whether a dropped or expired write is still in flight.** 2026-12-06.
+      Sections 2.6 and 3.2. Asked for by an application whose ACME rows stay due for an hour after a
+      call it gave up on. Not implemented: a client keeps no record of its calls, the crate persists
+      nothing (`AGENTS.md`, out of scope), a dropped future has no state left to ask, and what a
+      provider is still doing with a request it received is not something every API reports; a
+      registry of calls in the `Context` would answer for one process only and would have to guess
+      for a write whose answer was lost. What an application does instead is in the rustdoc of the
+      `Provider` trait and of `Error::maybe_applied`: it does not drop the call but runs it in a
+      task and waits for the task, or it reads the rrset and repeats the write, which reads first
+      and converges (section 3.2). Rejected: a `Context` method that lists calls in flight, for the
+      reasons above.
+115.  **Cross-field rules of a configuration are a list in `ProviderMeta`.** 2026-12-06. Section
+      2.5. `ProviderMeta::constraints` is a list of `FieldConstraint`: `ExactlyOne`, `AtLeastOne`
+      and `AllOrNone`, each over field keys, settings and credentials alike. Declared for Selectel
+      v2 (`project_id`, `project_name`: exactly one), Yandex Cloud (`folder_id`, `zone_ids`: at
+      least one; the client accepts both together) and reg.ru (`tls_cert_pem`, `tls_key_pem`:
+      together or not at all); these are all the rules over two or more keys that a client's
+      validation has. A key is given when it has a value other than `null`; an empty `zone_ids`
+      document counts as not given, which is how that client reads it. A conformance test builds
+      every client with every combination of a constraint's keys and holds the declaration to the
+      result. `FieldConstraint::holds` and `ProviderMeta::violated_constraints` are the check a form
+      makes. Not expressed, because they are not rules over which keys are given: DNSimple needs
+      `account_id` with a user token, which only the API can tell from an account token; OVHcloud's
+      `base_url` replaces `endpoint`, whose value is then not read; the RFC 2136 `server` must be a
+      loopback address when the context is `loopback_only`. Rejected: a group name on `ConfigField`,
+      which says that fields belong together but not how; a JSON Schema of the configuration, a
+      second description of what the types already state, in a language most forms would have to
+      interpret in full.
+116.  **A field that takes a JSON document has the kind `FieldKind::Json { shape }`.** 2026-12-06.
+      Section 2.5. The kind tells a generated form to offer a multi-line input and lets it check
+      that the text parses and is an object (`JsonShape::Object`) or an object or an array
+      (`JsonShape::ObjectOrArray`) before it sends. Five fields have it: Yandex Cloud `zone_ids` and
+      `authorized_key`, Google Cloud DNS `managed_zones` and `service_account_key`, acme-dns
+      `registrations`. The value is a string holding the document's text, which every one of them
+      accepts (a conformance test builds each client that way); where a client also accepts the
+      document as a JSON value, its settings type says so. `FieldKind::Multiline` is left for text
+      that is not JSON: the PEM fields of reg.ru, which stay multi-line text because a form can do
+      nothing more with a PEM block than keep its line breaks. Rejected: a format hint next to
+      `Multiline`, which an application that does not know the hint renders as free text, as before;
+      a schema of the document, which the help text and the rustdoc of the settings type state for a
+      person, and which a form cannot do much with for a key file the operator pastes.
+117.  **The bounds of an integer field are exact in an IEEE 754 double.** 2026-12-06. Section 2.5. A
+      form generated in a browser reads the metadata as JSON, where a number is a double:
+      `i64::MAX`, the former upper bound of DNSimple's `account_id`, arrives as 2^63. Every bound of
+      `FieldKind::Integer` lies within −(2^53 − 1) ..= 2^53 − 1 (`FieldKind::MAX_SAFE_INTEGER`),
+      checked by a conformance test. Where a client accepts more, the metadata states the bound it
+      can state: DNSimple's `account_id` is bounded at 2^53 − 1 in the metadata while the client's
+      validation still accepts up to `i64::MAX`. Rejected: a string kind for identifiers, which
+      would change what the stored settings hold for `account_id` (a number today).
+118.  **Two warnings are capability flags: `list_is_transfer` and `cancel_safe`.** 2026-12-06.
+      Sections 2.5 and 3.2. `Capabilities::list_is_transfer` is true where `list_rrsets` is a zone
+      transfer (RFC 2136), so that an application can warn its operator: a server may log or refuse
+      an AXFR. `Capabilities::cancel_safe` is false where dropping a write can leave the zone in a
+      state the client then refuses until a person repairs it (nic.ru: staged changes whose origin
+      the client cannot show; section 11.3), so that an application knows not to cancel a call
+      there. Both are `bool`, like `atomic_rrset_write` and `asynchronous` next to them, and both
+      are set for every provider. `cancel_safe` promises no more than section 3.2 does: at a
+      provider where it is true, a dropped write is a write of unknown outcome, and a repeat
+      converges. OVHcloud is `true`: what a dropped write leaves there is published by the client's
+      next operation in the zone, and nothing is refused. Rejected: an enum of ways a drop can go
+      wrong, with one provider to describe; a note in `ProviderMeta`, which an application cannot
+      branch on.
+119.  **`Error::detail()` returns the `Detail` of the kinds that carry one.** 2026-12-06. Section
+      2.9. `Detail` was public already (it is a field of nine variants and of `ZoneCheck`), so the
+      accessor exposes nothing new and is consistent with hard rule 1: the text is the one `Display`
+      prints after the kind's prefix, built from a constant or by the client's scrubber. Its rustdoc
+      says what the text is not: a stable identifier, or a scrubbed text when the error was built
+      outside the crate. The method matches every variant without a wildcard arm, and a unit test
+      destructures every field of every variant, so that a new variant or a new field does not
+      compile until it is decided whether it is a detail.
+120.  **The safe reading of an unknown variant is documented on each metadata enum.** 2026-12-06.
+      Section 2.5. `FieldKind`, `JsonShape`, `FieldConstraint`, `TypeSet`, `Preconditions`,
+      `TtlSupport`, `ProviderDefaultTtl` and `ValueGuarantee` are `#[non_exhaustive]`, and an
+      application cannot construct a future variant to test its wildcard arm. Each enum now has a
+      section "Unknown variants" in its rustdoc. In short: an unknown field kind is not rendered and
+      its key not sent (for a required field the form cannot configure the provider); an unknown
+      type set offers no record-level operation, and the helpers `can_read` and `can_write` avoid
+      the question; an unknown TTL support means writing sets without a TTL; an unknown precondition
+      or value guarantee is read as the weakest one; an unknown default-TTL level means never
+      requesting the provider's default; an unknown constraint is treated as holding and left to the
+      client's own refusal; an unknown shape accepts any JSON. Where the enum has helper methods,
+      the documentation points at them first: they know every variant of the version they are
+      compiled with.
+121.  **What `set_rrset` accepts for TXT is not a capability of its own.** 2026-12-06. Sections 2.5
+      and 4.4. `Capabilities::txt_plain_only` describes the TXT value operations. The record level
+      has per-client limits (a backslash escape at Cloudflare and the other clients whose encoding
+      of it is not established, and limits on the length or the form of a value at some), decided by
+      each client's `can_send` after the operation's read. They are stated in `PROVIDERS.md` and not
+      in the metadata; the rustdoc of `txt_plain_only` now says what the flag tells an application
+      about `set_rrset`: where it is true, a TXT value whose canonical text needs a backslash escape
+      should be taken as not writable. Left open for the maintainer or the lead: a flag or an enum
+      that states the record-level limit exactly needs every client's `can_send` classified, and a
+      conformance test that calls it without a network read.
+122.  **The zone of a name is read from the answer to `name SOA`; `discover(zone)` does not look for
+      the zone.** 2026-12-06. Section 8.13. `Inspector::discover_zone_of(name)` returns a
+      `Discovery` whose zone is the apex of the zone the name belongs to, in every discovery mode:
+      from the servers the delegations lead to, from the resolvers, or from the servers of the
+      static list. It replaces the statement that there is no walking up the labels. The SOA of a
+      negative answer names the zone at any depth in one question, and tells a child zone from its
+      parent where one server answers for both; the question moves one label up only from a name
+      that is a CNAME or whose negative answer carries no SOA, at most 8 times. With a static list
+      the zone of a name is what the listed servers say, and nothing is assumed when they say
+      nothing. The zone found for a name is cached with the list. Rejected: asking for the NS set of
+      each ancestor (a question per label, and wrong where one of them fails); reading the SOA
+      beside a CNAME (it can describe the target's zone); a second result type; taking the deepest
+      zone cut of the descent for the zone.
+123.  **`Inspector::resolve` follows CNAME links at the authoritative servers through
+      `dns01::follow_cname`, and reports servers that disagree instead of failing.** 2026-12-06.
+      Section 8.14. One walker: the limit and the loop rule are those of `follow_cname`, run over a
+      private `CnameLookup` that finds the zone of each name, asks its servers and keeps the rows.
+      The result holds every name asked with its zone, source and per-server answers, and how the
+      walk ended; everything but an unaskable type is in the result, not in an error, so a chain
+      that breaks at its third name still shows the first two. A CNAME is followed when at least one
+      server answers it and none names another target; `ChainLink::servers_agree` shows the rest.
+      The limit is `InspectorConfig::max_cname_links`, default 8, at most 16. Rejected: a quorum as
+      in the resolver lookup of section 8.7, which decides where a challenge is published and fails
+      closed, where this call reports; stopping at the first disagreement.
+124.  **A wait can run under the deadline of a check, and the report says when the deadline ended
+      it.** 2026-12-06. Section 8.11. `Within::wait` and `Within::wait_at` end at the earlier of the
+      wait's own timeout and the deadline, with discovery counted against the deadline.
+      `Report::deadline_reached` is true when the deadline ended the wait; no round starts at or
+      after the deadline, so the rows are never those of a round that could ask nothing, except when
+      the budget was spent before the first round. Rejected: a new error variant, since the caller
+      holds the same report either way.
+125.  **A walk gives up at the root after two silent root servers, and the inspector can remember an
+      unreachable root; it still does not fall back.** 2026-12-06. Section 8.12; decision 111
+      stands. Asking thirteen silent root hints in turn took longer than the discovery timeout, so a
+      root behind a firewall ended as `TimedOut` and never as `RootUnreachable`; two query timeouts
+      now give that cause, and a root server that answers something unusable does not count toward
+      the two. `InspectorConfig::root_unreachable_ttl`, zero by default, makes the inspector
+      remember that failure and fail the discoveries from the root for that long without asking,
+      with `remembered: Some(age)` in `NoNameServers`. Off by default because a failed discovery is
+      otherwise not cached and a repeat is expected to ask. Rejected: a default of 60 s; remembering
+      a discovery that a deadline or the discovery timeout ended.
+126.  **Timeweb Cloud has no provider's default TTL: `ProviderDefaultTtl::Absent`.** 2026-12-06,
+      decided by the maintainer after the live runs of that day. Sections 2.5, 2.8, 3.6 and 11.3;
+      section 13.4, item 25; it replaces what decision 56 says about Timeweb Cloud. A record written
+      without `ttl` gets 600 and is listed with 600, and a `PATCH` without `ttl` sets 600 as well,
+      so the provider's default is a number a write fills in and no read reports another state.
+      `ForNewRecords` let a write ask for the default once and refused the same write afterwards,
+      because the read then stated 600; `Requestable` would have sent an update on every repeat and
+      reported a change each time. With `Absent` a request for the provider's default is
+      `InvalidInput` before any request, every create and update states its TTL, and the `ttl`
+      setting is a number whose default is 600. A missing key and `null` keep working and mean that
+      600; the stored string `"provider_default"` is `Error::Config`, as for every provider without
+      the capability, and is the one thing an application has to change. Rejected: accepting
+      `"provider_default"` as 600, which would make the setting accept a spelling the capabilities
+      refuse. `ForNewRecords` stays in the public enum without a provider.
+127.  **A list taken from the parent's delegation says so and is never shortened; a cached list
+      keeps its age.** 2026-12-06. Sections 8.12 and 8.13, after a review.
+      `Discovery::from_delegation` and `Report::from_delegation` are true for the list discovery
+      from the root returns when no delegated server answers for the zone, so an application that
+      requires the zone's own NS set can tell; a delegation from which a referral's reading left
+      something out (an unreadable NS value, more than 16 names, more than 8 glue addresses of a
+      name and family) is an error instead of a shorter list. A flag rather than a fourth
+      `NsSource`: the source says who named the servers, which is still the descent from the root.
+      In the cache, a list served for a new name is not stored again and the name's entry takes the
+      age of the list, so lookups of new names cannot keep a list alive past `ns_cache_ttl`.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

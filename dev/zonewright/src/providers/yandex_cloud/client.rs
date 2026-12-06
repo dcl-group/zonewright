@@ -47,8 +47,9 @@ const NOT_CONFIGURED: &str = "the zone is not in zone_ids, and no folder_id is c
 /// strict call, which refuses a write when the set changed after the client read it: a TXT
 /// value operation never overwrites another writer's change, inside this process or outside it
 /// (`ValueGuarantee::Conditional`), and a record-level write is conditional on the set it read
-/// (`Preconditions::Atomic`). Writes complete through a provider-side operation that the client
-/// polls.
+/// (`Preconditions::Atomic`). Writes complete through a provider-side operation; the client polls
+/// it unless the answer to the write already states it done, as every answer of the live API
+/// observed on 2026-12-06 did.
 ///
 /// Zones are the public zones of the configured folder, or the zones whose IDs are configured.
 /// Zone identifiers are cached for the life of the client; a stale one is detected and resolved

@@ -10,12 +10,17 @@
 //!   place it (`names.rs`), then the records of type TXT at exactly the requested name. Every
 //!   record at the name is seen and no identifier needs to be remembered between operations. A
 //!   TXT record whose stated name may be the requested name or another one is refused
-//!   (`Error::Protocol`): a value is never taken for ours, nor deleted, on a guess;
+//!   (`Error::Protocol`): a value is never taken for ours, nor deleted, on a guess. Observed
+//!   against the live API of Timeweb Cloud on 2026-12-06 (`api.rs`): the zone's listing holds
+//!   the TXT records of every name of the zone, so the TXT records of a name that is not a
+//!   subdomain, as a challenge name is, are read too;
 //! - create: `POST /v2/domains/{name}/dns-records`, sent once, with the value and the TTL the
 //!   value layer chose (the rrset's as read when the name has TXT records, else the caller's,
-//!   else the configured one, else none, so that the provider decides). No subdomain is created
-//!   first, as lego does not create one (see the API module); if the provider insists, the
-//!   create is refused and nothing is written;
+//!   else the configured one, else none, so that the provider decides: 600 was observed). A
+//!   name whose leftmost label begins with an underscore, as a challenge name does, was observed
+//!   to need no subdomain. At another name that is not a subdomain yet the create is answered
+//!   `404`; the subdomain is then added, the TXT record the provider puts at a new subdomain is
+//!   deleted, and the create is sent once more (`subdomains.rs`);
 //! - delete: `DELETE /v2/domains/{name}/dns-records/{id}`. An answer "not found" says that the
 //!   record, or the whole domain with it, is gone; a domain deleted and created again could hold
 //!   the value under a new identifier, so it counts as done only after a new read finds no record
@@ -23,8 +28,34 @@
 //!
 //! TXT dialect (design sections 4.4 and 11.2): read `Auto`, write `Raw`. The create's `value` is
 //! described as the record's text, and lego sends the value itself, unquoted
-//! (providers/dns/timewebcloud/timewebcloud.go line 115 at commit `012a2c1e01`). Plain values,
-//! the only ones the capabilities accept, need no escape.
+//! (providers/dns/timewebcloud/timewebcloud.go line 115 at commit `012a2c1e01`).
+//!
+//! # What the API accepts as a value
+//!
+//! Observed against the live API of Timeweb Cloud on 2026-12-06 (plain `POST`s of TXT records
+//! in two probes, the listings afterwards, and queries of the zone's four name servers once all
+//! of them had the change):
+//!
+//! - accepted with `201`: `two words`, `semi;colon`, `v=spf1 include:_spf.example.net ~all`,
+//!   and a value of 300 letters. The name servers served `two words` and `lead and trail` as
+//!   one string each, and the 300 letters as two strings of 255 and 45; the zone's listing
+//!   stated the 300 letters as one `value`;
+//! - changed: a value sent as ` lead and trail `, with a space at each end, came back in the
+//!   create's answer, was listed and was served as `lead and trail`. The API trims spaces at
+//!   the ends;
+//! - refused with `400` `validation_error`: `"quoted"`, `in"ner`, `back\slash` and a value of
+//!   Cyrillic letters.
+//!
+//! So the client sends a value that the API was seen to store as it is, and refuses every other
+//! before any request ([`sendable`]): 1 or more printable ASCII octets (0x20 to 0x7E) without
+//! `"` and `\`, with no space at either end (the provider would store another value than the
+//! one asked for, and a later removal would not find it) and no two spaces in a row (what the
+//! API does with those was not observed). The rule is the same for the TXT value operations
+//! and for a TXT value of `set_rrset`; `Capabilities::txt_plain_only` is false. A value longer
+//! than 255 octets is sent as one `value`, as the 300 letters were, and reads back as the one
+//! value it is; a length the API refuses (300 is the longest observed) is the API's refusal,
+//! with nothing written. A value read from the listing is taken as it is stated, compared and
+//! removed like any other.
 
 use crate::error::Error;
 use crate::id::ProviderId;
@@ -35,7 +66,7 @@ use crate::record::{Txt, TxtDialect};
 use crate::redact::Detail;
 use crate::values::{PerRecord, PerRecordRead, TxtBase, TxtRecord, WriteTtl};
 
-use super::api::{Created, Deleted, NewRecord, TXT};
+use super::api::{Deleted, NewRecord, TXT};
 use super::client::TimewebCloud;
 use super::names::{self, Owner};
 use super::records::{ambiguous, api_ttl, read_ttl};
@@ -58,6 +89,35 @@ impl TxtBase for TimewebCloud {
     fn locks(&self) -> &NameLocks {
         &self.locks
     }
+
+    fn check_value(&self, value: &Txt) -> Result<(), Error> {
+        if sendable(value) {
+            return Ok(());
+        }
+        Err(Error::InvalidInput {
+            detail: Detail::constant(
+                "the provider stores a TXT value unchanged only when it is printable ASCII \
+                 without quotes and backslashes, with no space at either end and no two spaces \
+                 in a row",
+            ),
+            code: None,
+            maybe_applied: false,
+        })
+    }
+}
+
+/// Whether the API stores `value` as it is sent (module documentation, "What the API accepts as
+/// a value"): at least one octet, all printable ASCII without `"` and `\`, no space at either
+/// end and no two spaces in a row.
+pub(super) fn sendable(value: &Txt) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|&b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+        && bytes.first() != Some(&b' ')
+        && bytes.last() != Some(&b' ')
+        && !bytes.windows(2).any(|pair| pair == b"  ")
 }
 
 impl PerRecord for TimewebCloud {
@@ -70,7 +130,9 @@ impl PerRecord for TimewebCloud {
         zone: &DomainName,
         name: &DomainName,
     ) -> Result<PerRecordRead<Option<u64>>, Error> {
-        let listings = self.api.zone_listings(zone).await?;
+        // The TXT records of every name are in the zone's listing, so the listing of the name
+        // itself is not asked for.
+        let listings = self.api.zone_listings(zone, None).await?;
         let mut records = Vec::new();
         for placed in names::place(zone, &listings)? {
             if placed.record.rtype != TXT {
@@ -103,24 +165,15 @@ impl PerRecord for TimewebCloud {
             code: None,
             maybe_applied: false,
         })?;
-        // The provider's default (requested, configured or as read) is sent as no `ttl`.
-        let ttl = api_ttl(ttl.resolve(self.ttl));
+        // Always a number: the setting where the read stated no TTL for the name's records.
+        let ttl = api_ttl(ttl.resolve(self.ttl).or(Some(self.ttl)));
         let record = NewRecord {
             rtype: TXT,
-            value: &data,
-            priority: None,
+            value: Some(&data),
             ttl,
+            ..NewRecord::default()
         };
-        match self.api.create_record(name, &record).await? {
-            Created::Done => Ok(()),
-            // Nothing was written. Either the domain does not exist (any more), or the provider
-            // does not take the name as a subdomain of it; only a lookup tells them apart.
-            Created::NotFound(refusal) => Err(if self.api.zone_exists(zone).await? {
-                refusal
-            } else {
-                Error::zone_not_found(zone.clone())
-            }),
-        }
+        self.create_at(zone, name, &record).await
     }
 
     async fn delete(

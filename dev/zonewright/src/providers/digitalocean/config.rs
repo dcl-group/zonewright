@@ -20,17 +20,24 @@ use crate::redact::Detail;
 pub(super) const DEFAULT_BASE_URL: &str = "https://api.digitalocean.com/v2";
 
 /// TTL of a new record when the caller gives none.
-// Source: lego providers/dns/digitalocean/digitalocean.go:49 (`DO_TTL`, default 30).
+// Source: lego providers/dns/digitalocean/digitalocean.go:49 (`DO_TTL`, default 30). The client
+// sends a TTL with every create. Observed against the live API of DigitalOcean on 2026-12-06 (a
+// probe of plain requests): a record created without a `ttl` member was stored with 1800, which
+// is not this default and never applies to a record the client creates.
 pub(super) const DEFAULT_TTL: u32 = 30;
 
 /// TTL range the client accepts, in seconds.
 // Source for the minimum: https://docs.digitalocean.com/products/networking/dns/details/limits/
-// ("All DNS records require a minimum TTL value of 30 seconds"). Assumption (not documented):
-// the maximum; neither the API reference nor the limits page states one, and 86400 is the
-// usual one-day ceiling. Being wrong only refuses a TTL the API would accept; a value the API
-// refuses comes back as `Error::Rejected` and writes nothing.
+// ("All DNS records require a minimum TTL value of 30 seconds"). The maximum is not documented.
+// Observed against the live API of DigitalOcean on 2026-12-06 (a probe of plain requests, `POST
+// /v2/domains/{zone}/records`, and the live tests): a `ttl` of 29, 1 and 0 was answered `422`
+// `unprocessable_entity`, "record ttl must be greater than 30", while 30 itself was accepted in
+// the live tests, so the bound is 30 inclusive whatever the message says; a `ttl` of 86401,
+// 604800 and 2147483647 was answered `201` and stored and returned as sent. 2147483647 is also
+// the largest TTL the record model holds (RFC 2181 section 8), so the client sets no bound of
+// its own above.
 pub(super) const TTL_MIN: u32 = 30;
-pub(super) const TTL_MAX: u32 = 86_400;
+pub(super) const TTL_MAX: u32 = 2_147_483_647;
 
 /// Settings of the DigitalOcean client: the non-secret part of its configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,7 +46,7 @@ pub(super) const TTL_MAX: u32 = 86_400;
 pub struct DigitalOceanConfig {
     /// API endpoint; default `https://api.digitalocean.com/v2`.
     pub base_url: String,
-    /// TTL of a new record, in seconds: 30 to 86400, default 30.
+    /// TTL of a new record, in seconds: 30 to 2147483647, default 30.
     pub ttl: RrsetTtl,
 }
 
@@ -60,7 +67,7 @@ impl DigitalOceanConfig {
             RrsetTtl::Explicit(ttl) if (TTL_MIN..=TTL_MAX).contains(&ttl.as_secs()) => {
                 ttl.as_secs()
             }
-            RrsetTtl::Explicit(_) => return Err(config("ttl must be between 30 and 86400")),
+            RrsetTtl::Explicit(_) => return Err(config("ttl must be between 30 and 2147483647")),
             RrsetTtl::ProviderDefault => {
                 return Err(config(
                     "ttl cannot be provider_default: the provider has no default TTL of its own",

@@ -6,7 +6,7 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations for the types whose fields the sources establish (see the client's
-//! `records.rs`) and the TXT value operations on plain values.
+//! `records.rs`) and the TXT value operations.
 
 use std::time::Duration;
 
@@ -21,9 +21,10 @@ use crate::record::RecordType;
 pub(crate) static META: ProviderMeta = ProviderMeta {
     id: ProviderId::Cloudflare,
     name: "Cloudflare",
-    verified: false,
+    verified: true,
     default_propagation_timeout: Some(Duration::from_secs(120)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -91,9 +92,12 @@ const CAPABILITIES: Capabilities = Capabilities {
     ]),
     // Every listed type can be written; the apex NS set is refused by the record layer.
     read_only_types: &[],
-    // The API documents TXT content as quoted character strings, but how it treats quotes,
-    // backslashes and non-ASCII bytes inside them is not established (design section 4.4).
-    txt_plain_only: true,
+    // Observed against the live API of Cloudflare on 2026-12-06 (the client's `records.rs`,
+    // "TXT content"): quoted content is read by zone-file rules, so a value with a space, a
+    // `"`, a `\` or UTF-8 text outside ASCII is written in quoted strings with escapes, at
+    // both levels. What was not observed (an empty value, control octets, octets above 0x7E
+    // that are not UTF-8 text or in a value of more than 255 octets) is refused.
+    txt_plain_only: false,
     // Every value is a record of its own; requests name only our records (design section 3.5).
     txt_values: ValueGuarantee::PerValue,
     // The expectation is evaluated on a read; the writes carry no condition.
@@ -110,4 +114,6 @@ const CAPABILITIES: Capabilities = Capabilities {
     // TTL. The TTL of a proxied record is always automatic; an explicit one is refused there.
     provider_default_ttl: ProviderDefaultTtl::Requestable,
     asynchronous: false,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

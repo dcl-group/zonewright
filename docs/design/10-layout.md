@@ -55,8 +55,9 @@ dev/
                          ps256.rs (yandex_cloud), rs256.rs (google_cloud), rsa_pem.rs (the
                          RSA key of the two signers; the PEM armor is read by
                          http/pem.rs), sigv4.rs (route53)  (__crypto)
-      inspector/         mod.rs, config.rs, exchange.rs, discovery.rs, answer.rs,
-                         wait.rs, cname.rs; testing.rs (test builds only)         (inspector)
+      inspector/         mod.rs, config.rs, exchange.rs, discovery.rs, iterative.rs,
+                         answer.rs, wait.rs, within.rs, cname.rs, chain.rs; testing.rs
+                         (test builds only)                                       (inspector)
       providers/
         mod.rs           one `pub mod` per provider; AnyProvider; the forwarding macro
         stored.rs        private; the parser of the settings and credentials objects, used by
@@ -77,7 +78,7 @@ dev/
                          cloud_ru, gandi content.rs, rrset.rs; desec, google_cloud, hetzner,
                          selectel_v2, yandex_cloud rrset.rs; route53 content.rs; rfc2136
                          transport.rs, tsig.rs, wire.rs, axfr.rs (zone transfer), listing.rs
-                         (`list_rrsets` from a transfer); timeweb_cloud names.rs;
+                         (`list_rrsets` from a transfer); timeweb_cloud names.rs, subdomains.rs;
                          azure_dns, google_cloud live.rs (ignored live tests that call the
                          client's low-level operations, section 12.5)
         gcore_shared/    mod.rs (the shared client core), api.rs, content.rs, records.rs, txt.rs;

@@ -268,6 +268,18 @@ async fn edgecenter_concurrent_sets_are_serialized() {
 
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
+async fn live_edgecenter_read_only() {
+    gcore_shared::live_read_only::<Family>().await;
+}
+
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_edgecenter_probes() {
+    gcore_shared::live_probes::<Family>().await;
+}
+
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
 async fn live_edgecenter_add_and_remove() {
     gcore_shared::live_add_and_remove::<Family>().await;
 }

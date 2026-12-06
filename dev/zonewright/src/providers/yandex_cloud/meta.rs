@@ -6,12 +6,12 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations for the types whose data form a source establishes (the client's
-//! `records.rs` gives the sources), and the TXT value operations on plain values.
+//! `records.rs` gives the sources), and the TXT value operations on values of any bytes.
 
 use crate::id::ProviderId;
 use crate::meta::{
-    Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
-    TtlSupport, TypeSet, ValueGuarantee,
+    Capabilities, ConfigField, FieldConstraint, FieldKind, JsonShape, Preconditions,
+    ProviderDefaultTtl, ProviderMeta, TtlSupport, TypeSet, ValueGuarantee,
 };
 use crate::record::RecordType;
 
@@ -19,9 +19,20 @@ use crate::record::RecordType;
 pub(crate) static META: ProviderMeta = ProviderMeta {
     id: ProviderId::YandexCloud,
     name: "Yandex Cloud",
-    verified: false,
+    verified: true,
+    // No provider-specific value: the application uses its own default. Observed against the
+    // live API of Yandex Cloud on 2026-12-06 (the live tests of this client, which ask the
+    // zone's two name servers after each write): a new record set was served at the first look,
+    // milliseconds after the write returned, and a removed one was no longer served about 6
+    // seconds after its removal. The field is for a provider known to need more or less than
+    // usual (`ProviderMeta`), and the provider states no recommendation (design section 11.3);
+    // one day's runs on one zone show nothing unusual, so none is stated.
     default_propagation_timeout: None,
     fields: FIELDS,
+    // The client's `config.rs` (`validate`): refused when there is neither a folder nor a zone
+    // in `zone_ids`; both together are accepted (zones listed in `zone_ids` are used by their
+    // ID, every other zone is looked up in the folder).
+    constraints: &[FieldConstraint::AtLeastOne(&["folder_id", "zone_ids"])],
     capabilities: CAPABILITIES,
 };
 
@@ -41,7 +52,9 @@ const FIELDS: &[ConfigField] = &[
         key: "zone_ids",
         secret: false,
         required: false,
-        kind: FieldKind::Multiline,
+        kind: FieldKind::Json {
+            shape: JsonShape::Object,
+        },
         default: None,
         label: "Zone IDs (JSON)",
         help: "A JSON object mapping zone names to zone IDs, for accounts whose role is granted on zones; at least one of folder_id and zone_ids is required.",
@@ -51,7 +64,9 @@ const FIELDS: &[ConfigField] = &[
         key: "authorized_key",
         secret: true,
         required: true,
-        kind: FieldKind::Multiline,
+        kind: FieldKind::Json {
+            shape: JsonShape::Object,
+        },
         default: None,
         label: "Service account authorized key (JSON)",
         help: "The authorized key of a service account with the dns.editor role on the zones to manage.",
@@ -125,8 +140,9 @@ const CAPABILITIES: Capabilities = Capabilities {
     delete_rrset: true,
     add_txt_value: true,
     remove_txt_value: true,
-    // The types of the Cloud DNS record types page (design section 11.2). TLSA is not accepted
-    // by the API.
+    // The types of the Cloud DNS record types page (design section 11.2), and TLSA, which the
+    // page does not list and the API accepts (observed on 2026-12-06; the client's `records.rs`
+    // records the discrepancy).
     record_types: TypeSet::Listed(&[
         RecordType::A,
         RecordType::AAAA,
@@ -140,13 +156,15 @@ const CAPABILITIES: Capabilities = Capabilities {
         RecordType::SOA,
         RecordType::SRV,
         RecordType::SVCB,
+        RecordType::TLSA,
         RecordType::TXT,
     ]),
     // Created with the zone (design section 3.4; the client's `records.rs`).
     read_only_types: &[RecordType::SOA],
-    // The encoding of values with spaces, quotes, backslashes or non-ASCII bytes is not
-    // established for this API (design section 4.4).
-    txt_plain_only: true,
+    // A value of any bytes is written as quoted strings with the escapes `\"`, `\\` and `\DDD`,
+    // which the API was observed to take and its name servers to serve as the octets they
+    // denote (2026-12-06; the client's `txt.rs`).
+    txt_plain_only: false,
     // Every write carries the old set in the strict call's deletions (design sections 3.4 and
     // 3.5).
     txt_values: ValueGuarantee::Conditional,
@@ -156,10 +174,17 @@ const CAPABILITIES: Capabilities = Capabilities {
     // What the API accepts for a TTL a caller requests: 0 to 2147483647
     // (https://yandex.cloud/en/docs/dns/api-ref/DnsZone/updateRecordSets, `ttl`). The narrower
     // range of the `ttl` setting (config.rs) concerns the configured default only.
+    // Observed against the live API of Yandex Cloud on 2026-12-06 (`live_yandex_cloud_probes`:
+    // `set_rrset` with each bound, then `get_rrset`): a record set with the TTL 0 and one with
+    // the TTL 2147483647 were accepted and read back with that TTL.
     ttl: TtlSupport::PerRrset {
         min: 0,
         max: 2_147_483_647,
     },
     provider_default_ttl: ProviderDefaultTtl::Absent,
+    // A write is answered with an `Operation`, which the API documents as possibly unfinished.
+    // Every one observed on 2026-12-06 was finished in that answer (the client's `api.rs`).
     asynchronous: true,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

@@ -159,8 +159,10 @@ impl Rrset {
         // non-zero `filter_set_id` is taken for the same: an assumption, not documented (the
         // EdgeCenter spec says "For internal use", the Gcore spec says nothing), chosen because
         // refusing a plain rrset is a visible error while overwriting a dynamic one would
-        // silently drop its configuration. Whether a plain rrset carries the member is for a
-        // live run to show.
+        // silently drop its configuration. Observed against the live API of Gcore on 2026-12-05
+        // (`live_gcore_assumptions`, `live_gcore_probes`): plain rrsets of the types A, AAAA,
+        // CAA, CNAME, MX, NS, SRV and TXT, each just created, were read back and none was taken
+        // for dynamic. Not observed for EdgeCenter.
         let dynamic = non_empty(&wire.pickers)
             || non_empty(&wire.filters)
             || wire.filter_set_id.is_some_and(|id| id != 0)
@@ -270,7 +272,8 @@ impl Api {
     // the EdgeCenter spec, `GET /v2/zones/{name}` (`ItemZoneResponse` with `zone`); lego
     // `GetZone` and the SDK `Zone` decode `{"name": …}` directly. A `404` for a zone that does
     // not exist: lego `guessZone` tries the next candidate on any error, the SDK returns the
-    // status, and the EdgeCenter spec documents `404`.
+    // status, and the EdgeCenter spec documents `404`. Observed against the live API of Gcore
+    // on 2026-12-05 (`live_gcore_probes`): a zone the account does not hold answers `404`.
     pub(super) async fn zone(&self, zone: &DomainName) -> Result<Option<Zone>, Error> {
         let url = self
             .base
@@ -338,7 +341,9 @@ impl Api {
     /// API answers for a missing rrset and for a missing zone alike.
     // Source: the Gcore spec and the EdgeCenter spec, `GET /v2/zones/{zoneName}/{rrsetName}/
     // {rrsetType}` (`OutputRRSet`); the EdgeCenter spec documents `404`; dns-update
-    // (`providers/gcore.rs`, `fetch_rrset`) maps a `404` to "not found".
+    // (`providers/gcore.rs`, `fetch_rrset`) maps a `404` to "not found". Observed against the
+    // live API of Gcore on 2026-12-05 (`live_gcore_probes`, `live_gcore_rate_probe`): `404` for
+    // a missing rrset of an existing zone and for an rrset of a zone the account does not hold.
     pub(super) async fn rrset(
         &self,
         zone: &DomainName,
@@ -383,6 +388,10 @@ impl Api {
     // Source: the Gcore spec and the EdgeCenter spec, `POST /v2/zones/{zoneName}/{rrsetName}/
     // {rrsetType}` with `InputRRSet`, 200 with `OutputRRSet`; lego `AddRRSet` creates with
     // `POST` when the read found no rrset.
+    // Observed against the live API of Gcore on 2026-12-06 (plain requests: a create, then two
+    // more creates of the same rrset, one with another value and one with the same): the
+    // repeats were answered `409` with `{"error":"rrset is already exists"}` and the rrset
+    // read back unchanged. Not observed for EdgeCenter.
     pub(super) async fn create(
         &self,
         zone: &DomainName,
@@ -437,7 +446,9 @@ impl Api {
 
     /// The path of one rrset. A wildcard owner's `*` is percent-encoded (`%2A`) by the path
     /// encoder, as Go's `url.JoinPath` in lego and the SDK encodes it; how the API treats `*` in a
-    /// path is not documented: an assumption for a live run to confirm.
+    /// path is not documented. Observed against the live API of Gcore on 2026-12-05
+    /// (`live_gcore_assumptions`): an A set at a wildcard owner was created, read, found in the
+    /// listing and deleted through `%2A` paths. Not observed for EdgeCenter.
     fn rrset_url(&self, zone: &DomainName, name: &DomainName, rtype: &str) -> Result<Url, Error> {
         self.base
             .url()
@@ -465,6 +476,13 @@ impl Api {
     /// follows what was received. Neither is `order_by` sent: the order across pages is the
     /// server's. The listing ends on an empty page ([`next_offset`]); a page that repeats the
     /// one before it is `Error::Protocol`, and `pager::collect` stops at its page limit.
+    ///
+    /// Observed against the live API of Gcore on 2026-12-05 (`live_gcore_paging`): a zone of 121
+    /// rrsets was listed in 13 requests, every rrset once. With the end rule of [`next_offset`]
+    /// that count means pages of 10 and a `total_amount` that is the total of the listing, on
+    /// which the listing ended without an empty page. A listing that fits in one page (10 zones,
+    /// 1 rrset; `live_gcore_read_only`) took two requests, the second for the empty page. Not
+    /// observed for EdgeCenter.
     async fn list<T: DeserializeOwned, U>(
         &self,
         url: U,

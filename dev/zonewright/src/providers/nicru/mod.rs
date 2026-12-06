@@ -10,7 +10,8 @@
 //! Every value is a record of its own, so a request never names a foreign value. Changes are
 //! staged and published by a commit that covers the whole zone: the client refuses a zone that
 //! has staged changes it did not make, publishes all edits of one operation with one commit,
-//! rolls back the edits of an operation that failed part-way, and refuses a zone whose staged
+//! rolls back the edits of an operation that failed part-way and its own staged changes that the
+//! provider refuses to commit, and refuses a zone whose staged
 //! changes it cannot show to be its own (an edit, commit or rollback whose outcome stayed
 //! unknown). A zone left with such staged changes, or with this process's staged changes when the
 //! process ends, has to be committed or rolled back by hand.
@@ -64,6 +65,13 @@ pub(crate) struct State {
 /// it does not establish: that a writer outside the process staged nothing between the
 /// operation's read and the listing, or after the listing, once the zone lock is released.
 ///
+/// A confirmed mark also records whether one of the failed attempts before the listing ended
+/// without a known outcome (`unsure`). After such an attempt the listing cannot show whose the
+/// staged changes are: the attempt may have been applied and the changes listed may be a
+/// foreign writer's. Under an unsure mark the client never sends a rollback: a mark pending
+/// rollback makes every operation refuse the zone, and a commit the provider refuses for what
+/// is staged is reported without the rollback that otherwise follows it.
+///
 /// Only a confirmed mark is acted on (committed or rolled back) by a later operation. An
 /// unconfirmed mark on a zone with staged changes makes every operation refuse the zone
 /// (`Error::Rejected`) until the staged changes are committed or rolled back by hand; a zone
@@ -76,6 +84,13 @@ pub(crate) struct Mark {
     /// A listing after the last request that could change the staged state showed staged
     /// changes.
     pub(crate) confirmed: bool,
+    /// A commit or rollback attempt before the confirming listing ended without a known outcome.
+    /// It may have been applied, which emptied the staged state, and what the listing then
+    /// showed may be what a writer outside the process staged afterwards: the staged changes
+    /// may no longer be this process's alone. A commit is still sent under such a mark, as
+    /// under any confirmed one, but nothing is ever rolled back under it: a rollback could
+    /// discard the other writer's changes (hard rule 2). Meaningful only with `confirmed`.
+    pub(crate) unsure: bool,
 }
 
 /// What the next operation in a zone does with staged changes of this process it finds there,
@@ -86,7 +101,8 @@ pub(crate) enum Pending {
     /// They are a complete change (one TXT edit, or every edit of a record-level operation):
     /// commit them.
     Commit,
-    /// They may be part of a record-level change that did not finish: roll them back, so that a
-    /// half-applied replacement is never published.
+    /// They may be part of a record-level change that did not finish, or the provider refused to
+    /// commit them and the rollback after that did not succeed: roll them back, so that a
+    /// half-applied replacement is never published and a refused change does not stay staged.
     Rollback,
 }

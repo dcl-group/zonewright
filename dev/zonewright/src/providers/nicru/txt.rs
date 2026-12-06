@@ -22,7 +22,10 @@
 //!   with foreign changes: whether the staged changes are ours is unknown. A zone found without
 //!   staged changes has its mark cleared, confirmed or not: nothing of ours can be pending
 //!   there, and a stale mark must not later make a foreign edit look like ours;
-//! - (d) the commit is tried up to three times; if all fail, `Error::Transient`.
+//! - (d) the commit is tried up to three times; if all fail, `Error::Transient`. A commit the
+//!   provider answers with a stated refusal of what is staged is not repeated: the client rolls
+//!   its staged change back and returns the refusal, or, when the staged changes may not be its
+//!   own, leaves them and says so (`Nicru::commit_own`).
 //!
 //! The value layer takes the per-name lock and then calls [`PerRecord::read`] and the writes of
 //! one operation on an [`Op`], which exists for that one operation: it takes the zone lock in
@@ -57,7 +60,7 @@ use crate::redact::Detail;
 use crate::values::{PerRecord, PerRecordRead, TxtBase, TxtRecord, WriteTtl};
 
 use super::api::TXT;
-use super::client::{Nicru, rejected};
+use super::client::{Commit, Nicru, rejected};
 use super::records::{api_ttl, read_ttl};
 
 /// How TXT text is read.
@@ -198,7 +201,7 @@ impl PerRecord for Op<'_> {
             .add_txt(&service, zone, owner, &text, ttl)
             .await
         {
-            Ok(()) => self.client.commit_own(zone, &service, false).await,
+            Ok(()) => self.client.commit_own(zone, &service, Commit::Write).await,
             Err(failed) => {
                 // Even when the staging turns out to have happened and is committed now, the
                 // operation reports the edit's error: the repeat reads the zone and reports
@@ -225,7 +228,7 @@ impl PerRecord for Op<'_> {
             .delete_record(&service, zone, &record.handle)
             .await
         {
-            Ok(()) => self.client.commit_own(zone, &service, false).await,
+            Ok(()) => self.client.commit_own(zone, &service, Commit::Write).await,
             Err(failed) => {
                 // Even when the deletion turns out to have been staged and is committed now,
                 // the operation reports the edit's error; its repeat reads the zone.

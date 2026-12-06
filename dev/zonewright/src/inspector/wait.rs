@@ -9,8 +9,8 @@ use tokio::time::Instant;
 use super::answer::Mode;
 use super::exchange::{Ask, Transport};
 use super::{
-    Answer, Condition, Engine, Expectation, InspectorConfig, InspectorError, NameServer, Question,
-    ask_for,
+    Answer, Condition, Discovery, Engine, Expectation, InspectorConfig, InspectorError, NameServer,
+    NsSource, Question, Until, ask_for,
 };
 use crate::name::DomainName;
 
@@ -119,6 +119,28 @@ pub struct Report {
     /// wait with a non-zero count means the expectations were met at every server that was
     /// asked, and these servers were not checked.
     pub unaskable_ignored: usize,
+    /// Where the list of name servers came from: the source of every row of this report. The
+    /// list is fixed for the whole wait, so one report has one source.
+    pub source: NsSource,
+    /// True when the deadline of a call made through
+    /// [`Inspector::within`](super::Inspector::within) ended the wait, and not its own
+    /// [`WaitOptions::timeout`] ([`Within::wait`](super::Within::wait),
+    /// [`Within::wait_at`](super::Within::wait_at)): the deadline had passed when the last
+    /// round ended, or it left no time for another round after the pause. Only in the report
+    /// of an [`InspectorError::Timeout`]; always false for a wait without such a deadline and
+    /// for a satisfied one.
+    ///
+    /// The rows are those of the last round that ran. When the deadline passed during that
+    /// round, a question of it without an answer by then is [`Answer::Timeout`], and so is
+    /// one the deadline left no time to send: such a row says that the server was not heard
+    /// in time, not that it stayed silent for [`InspectorConfig::query_timeout`].
+    pub deadline_reached: bool,
+    /// True when the name servers of this report are the delegation the zone's parent holds
+    /// and not the zone's own NS set ([`Discovery::from_delegation`]): no server of the zone
+    /// gave its NS set with authority when the list was discovered. A satisfied wait then
+    /// says that the servers the parent names agree, without the zone having confirmed that
+    /// they are all of its servers.
+    pub from_delegation: bool,
 }
 
 /// True when `answer` satisfies `condition` (the table of design section 8.6). Only an answer
@@ -202,6 +224,31 @@ fn validate_values(expectation: &Expectation) -> Result<(), InspectorError> {
     Ok(())
 }
 
+/// Checks the request of a wait: the options, the questions and the expected values. The
+/// questions in the transport's form, in the order of the expectations.
+fn validate_wait(
+    zone: &DomainName,
+    expectations: &[Expectation],
+    options: &WaitOptions,
+    max_questions: usize,
+) -> Result<Vec<Ask>, InspectorError> {
+    if options.jitter_percent > MAX_JITTER_PERCENT {
+        return Err(InspectorError::invalid("jitter_percent is more than 50"));
+    }
+    if options.interval < WaitOptions::MIN_INTERVAL {
+        return Err(InspectorError::invalid("interval is shorter than 1 s"));
+    }
+    let asks = validate_questions(
+        zone,
+        expectations.iter().map(|e| &e.question),
+        max_questions,
+    )?;
+    for expectation in expectations {
+        validate_values(expectation)?;
+    }
+    Ok(asks)
+}
+
 /// Distinct questions and, per input position, the index of its question among them.
 fn dedup(asks: Vec<Ask>) -> (Vec<Ask>, Vec<usize>) {
     let mut unique: Vec<Ask> = Vec::with_capacity(asks.len());
@@ -243,12 +290,18 @@ impl<T: Transport> Engine<T> {
     /// The answers of a server are in the order of `asks`; a server that is not asked gets
     /// [`Answer::NotAsked`] for each, without a query.
     ///
-    /// The servers are those of [`Engine::name_servers`]: the static list when there is one,
-    /// whose answers are read without AA when the configuration says so, and discovered
-    /// servers otherwise, which always need AA.
-    async fn round(&self, servers: &[NameServer], asks: &[Ask]) -> Vec<Vec<Answer>> {
+    /// The servers are those of a [`Discovery`]: a static list, whose answers are read
+    /// without AA when the configuration says so, or discovered servers, which always need AA.
+    /// No question outlasts `until`.
+    async fn round(
+        &self,
+        servers: &[NameServer],
+        source: NsSource,
+        asks: &[Ask],
+        until: Until,
+    ) -> Vec<Vec<Answer>> {
         let mode = Mode::Server {
-            require_aa: !self.config.reads_without_aa(),
+            require_aa: !self.config.reads_without_aa(source),
         };
         // Built with loops rather than closures: a closure here makes the future's `Send`
         // bound fail to be proven for every lifetime. The size is bounded by
@@ -257,7 +310,7 @@ impl<T: Transport> Engine<T> {
         for server in servers {
             if let Some(addr) = server.query_addr() {
                 for ask in asks {
-                    pending.push(self.ask(addr, ask, mode));
+                    pending.push(self.ask(addr, ask, mode, until));
                 }
             }
         }
@@ -303,11 +356,38 @@ impl<T: Transport> Engine<T> {
         zone: &DomainName,
         questions: &[Question],
     ) -> Result<Vec<(NameServer, Vec<Answer>)>, InspectorError> {
-        let asks = validate_questions(zone, questions.iter(), self.config.max_questions)?;
-        let servers = self.name_servers(zone).await?;
-        self.check_round_size(&servers, asks.len())?;
-        let answers = self.round(&servers, &asks).await;
-        Ok(servers.into_iter().zip(answers).collect())
+        self.observe_until(zone, questions, None).await
+    }
+
+    /// One round at the servers of `zone`, discovered first; all of it ends by `until`.
+    pub(crate) async fn observe_until(
+        &self,
+        zone: &DomainName,
+        questions: &[Question],
+        until: Until,
+    ) -> Result<Vec<(NameServer, Vec<Answer>)>, InspectorError> {
+        // Validated before discovery, so that an invalid request sends nothing.
+        validate_questions(zone, questions.iter(), self.config.max_questions)?;
+        let discovery = self.discovery(zone, until).await?;
+        self.observe_at(&discovery, questions, until).await
+    }
+
+    /// One round at the servers of `discovery`, without a discovery; it ends by `until`.
+    pub(crate) async fn observe_at(
+        &self,
+        discovery: &Discovery,
+        questions: &[Question],
+        until: Until,
+    ) -> Result<Vec<(NameServer, Vec<Answer>)>, InspectorError> {
+        let asks = validate_questions(
+            discovery.zone(),
+            questions.iter(),
+            self.config.max_questions,
+        )?;
+        let servers = discovery.servers();
+        self.check_round_size(servers, asks.len())?;
+        let answers = self.round(servers, discovery.source(), &asks, until).await;
+        Ok(servers.iter().cloned().zip(answers).collect())
     }
 
     pub(crate) async fn wait(
@@ -316,23 +396,40 @@ impl<T: Transport> Engine<T> {
         expectations: &[Expectation],
         options: &WaitOptions,
     ) -> Result<super::Report, InspectorError> {
-        if options.jitter_percent > MAX_JITTER_PERCENT {
-            return Err(InspectorError::invalid("jitter_percent is more than 50"));
-        }
-        if options.interval < WaitOptions::MIN_INTERVAL {
-            return Err(InspectorError::invalid("interval is shorter than 1 s"));
-        }
-        let asks = validate_questions(
-            zone,
-            expectations.iter().map(|e| &e.question),
-            self.config.max_questions,
-        )?;
-        for expectation in expectations {
-            validate_values(expectation)?;
-        }
+        // Validated before discovery, so that an invalid request sends nothing.
+        self.wait_until(zone, expectations, options, None).await
+    }
+
+    /// [`Engine::wait`] with discovery and every round ended by `until`.
+    pub(crate) async fn wait_until(
+        &self,
+        zone: &DomainName,
+        expectations: &[Expectation],
+        options: &WaitOptions,
+        until: Until,
+    ) -> Result<super::Report, InspectorError> {
+        // Validated before discovery, so that an invalid request sends nothing.
+        validate_wait(zone, expectations, options, self.config.max_questions)?;
+        let discovery = self.discovery(zone, until).await?;
+        self.wait_at(&discovery, expectations, options, until).await
+    }
+
+    /// The wait at the servers of `discovery`. With `until`, no round and no pause runs past
+    /// that instant: the wait ends at the earlier of its own timeout and `until`, and the
+    /// report says which it was.
+    pub(crate) async fn wait_at(
+        &self,
+        discovery: &Discovery,
+        expectations: &[Expectation],
+        options: &WaitOptions,
+        until: Until,
+    ) -> Result<super::Report, InspectorError> {
+        let zone = discovery.zone();
+        let asks = validate_wait(zone, expectations, options, self.config.max_questions)?;
         let (asks, index) = dedup(asks);
-        let servers = self.name_servers(zone).await?;
-        self.check_round_size(&servers, asks.len())?;
+        let servers = discovery.servers();
+        let source = discovery.source();
+        self.check_round_size(servers, asks.len())?;
 
         // Servers that cannot be asked, left out of the condition when the option is on. The
         // list is fixed for the whole wait, so the count is too.
@@ -353,7 +450,7 @@ impl<T: Transport> Engine<T> {
         let mut rounds: u32 = 0;
         loop {
             rounds = rounds.saturating_add(1);
-            let answers = self.round(&servers, &asks).await;
+            let answers = self.round(servers, source, &asks, until).await;
             let elapsed = start.elapsed();
             let mut reports = Vec::with_capacity(servers.len());
             for ((server, server_answers), first) in
@@ -381,11 +478,14 @@ impl<T: Transport> Engine<T> {
                 && reports
                     .iter()
                     .all(|report| report.satisfied || (ignore && report.server.reason().is_some()));
-            let report = Report {
+            let mut report = Report {
                 servers: reports,
                 rounds,
                 elapsed,
                 unaskable_ignored,
+                source,
+                deadline_reached: false,
+                from_delegation: discovery.from_delegation(),
             };
             if done {
                 if unaskable_ignored > 0 {
@@ -400,11 +500,24 @@ impl<T: Transport> Engine<T> {
                 }
                 return Ok(report);
             }
+            // What the deadline of the call leaves. Once it has passed, this round was cut by
+            // it or sent nothing, and no other can run.
+            let budget = until.map(|at| at.saturating_duration_since(Instant::now()));
+            if budget.is_some_and(|left| left.is_zero()) {
+                report.deadline_reached = true;
+                return Err(InspectorError::Timeout { report });
+            }
             if elapsed >= options.timeout {
                 return Err(InspectorError::Timeout { report });
             }
             let remaining = options.timeout.saturating_sub(elapsed);
             match pause(options.interval, options.jitter_percent, remaining) {
+                // A round that would start at the deadline or after it could ask nothing: the
+                // wait ends with the rows it has.
+                Some(pause) if budget.is_some_and(|left| pause >= left) => {
+                    report.deadline_reached = true;
+                    return Err(InspectorError::Timeout { report });
+                }
                 Some(pause) => tokio::time::sleep(pause).await,
                 None => return Err(InspectorError::Timeout { report }),
             }

@@ -21,6 +21,7 @@ node_modules/
 .env.*
 !.env.example
 *.local.*
+live-logs/
 .ssh/
 
 # Agent working copies (git worktree)

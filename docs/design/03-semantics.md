@@ -49,6 +49,13 @@ someone else's. At nic.ru that record stays unconfirmed when the future is dropp
 is in flight, and the client does not act on staged changes it cannot show to be its own: if the
 zone has staged changes, it is refused until a person commits or rolls them back, so there a repeat
 after such a drop can end in `Error::Rejected` rather than in the converged state.
+`Capabilities::cancel_safe` says so to an application: it is false for nic.ru and true for every
+other provider, where the paragraph above is the whole of it (section 13.3, decision 118).
+
+The crate does not say whether a write that was dropped, or that ended with an open outcome, is
+still in flight at the provider: a client keeps no record of its calls, and nothing is persisted
+(section 13.3, decision 114). An application waits for the call instead of dropping it, or reads the
+rrset and repeats the write.
 
 ### 3.3 Per-name serialization
 
@@ -301,8 +308,9 @@ number (`Some(Explicit(n))`), or the provider's default (`Some(ProviderDefault)`
   default" can be the client's default for new sets.
 - A request is checked before any request (section 3.1, check 4) by `Capabilities::accepts_ttl`: a
   number within `Capabilities::ttl`; the provider's default where `provider_default_ttl` is not
-  `Absent`. At a `ForNewRecords` provider (Timeweb Cloud) a write that would turn an existing
-  explicit TTL into the default is `InvalidInput` after the read and before any write.
+  `Absent`. At a `ForNewRecords` provider (none at present; Timeweb Cloud was one until
+  decision 126) a write that would turn an existing explicit TTL into the default is `InvalidInput`
+  after the read and before any write.
 - Where the provider cannot set a TTL (`TtlSupport::NotSettable`), a number is `InvalidInput`; the
   provider's default and `None` are accepted, and every set it reads has the provider's default.
 - Where the API stores a TTL per record (`TtlSupport::PerRecord`), the TTL of a set that was read is
@@ -315,8 +323,7 @@ number (`Some(Explicit(n))`), or the provider's default (`Some(ProviderDefault)`
 - Where the provider has a default (`provider_default_ttl` not `Absent`), a set that has it reads as
   `Some(ProviderDefault)`; a write with `None` leaves it so, and a write of the set as read is
   `Unchanged`. How each client asks for the default is in section 11.3 (Cloudflare `ttl: 1`; Hetzner
-  a create without `ttl` and `change_ttl` with `null`; nic.ru a record without `<ttl>`; Timeweb
-  Cloud a create without `ttl`).
+  a create without `ttl` and `change_ttl` with `null`; nic.ru a record without `<ttl>`).
 - Where it is `Absent`, every set the client reads should carry a TTL. If a read cannot state one (a
   value the model cannot hold, an answer without the field), the set reads with `None`, and a write
   with `None` sends the provider's value back where the client has it, and the client's `ttl`

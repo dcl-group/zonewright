@@ -19,6 +19,21 @@
 //! - [Proto3 JSON]: fields with default values (an empty list, a zero) may be omitted.
 //! - lego `providers/dns/yandexcloud/yandexcloud.go`.
 //!
+//! Observed against the live API of Yandex Cloud on 2026-12-06 (plain requests with a service
+//! account's IAM token; each observation is repeated at the function it concerns):
+//!
+//! - Error bodies are `{"code": <gRPC code number>, "message": "...", "details": [...]}`, as
+//!   [Errors] says. The statuses differ from its mapping in one place: a failed condition of
+//!   `updateRecordSets` is `400` with code 9 whichever condition failed, where the mapping gives
+//!   `ALREADY_EXISTS` 409 and `NOT_FOUND` 404 (`rrset.rs` has the three messages). Invalid input
+//!   is `400` with code 3 (a bad address: "Incorrect format: Invalid address: ..."); a missing
+//!   record set and an unknown zone identifier are `404` with code 5; a bad IAM token is `401`
+//!   with code 16, "UNAUTHENTICATED: The token is invalid"; a folder identifier that does not
+//!   exist is `400` with code 9, "Folder with id ... not found".
+//! - Every `updateRecordSets` was answered with an operation that was `done` in that answer.
+//! - `POST /iam/v1/tokens` accepted JWTs whose `iat` lay up to 900 seconds ahead of and up to
+//!   3000 seconds behind the host's clock, and refused only a lifetime over an hour.
+//!
 //! Endpoints used:
 //!
 //! | Call               | Request                                                        | Success         |
@@ -71,10 +86,17 @@ use crate::redact::{Detail, SecretSlot};
 const PAGE_SIZE: &str = "1000";
 
 /// Lifetime of a signed JWT: 55 minutes, five minutes inside the documented maximum of an hour.
-/// `iat` is the host's clock, and on a host whose clock runs ahead of the service's, `exp` at the
-/// maximum would lie more than an hour after the service's own time. Whether the service checks
-/// that is not documented (design section 13.4, item 41); a JWT is signed for every exchange, so
-/// the shorter lifetime costs nothing. `iat` is not set back: that waits for an observation.
+/// A JWT is signed for every exchange, so the shorter lifetime costs nothing. `iat` is the
+/// host's clock, as it is, with no allowance (design section 13.4, item 41).
+///
+/// Observed against the live API of Yandex Cloud on 2026-12-06 (plain `POST /iam/v1/tokens`
+/// requests, each with a JWT signed for the purpose): a JWT was accepted with `iat` 5, 30, 60,
+/// 300 and 900 seconds ahead of the host's clock and 60, 300 and 3000 seconds behind it, each
+/// with `exp = iat + 3300`; with `iat` at the host's clock, `exp = iat + 3600` was accepted and
+/// `exp = iat + 3660` refused with `401`, code 16, "JWT should not be valid for longer than
+/// PT1H". How far the host's clock was from the service's was not measured. So the service
+/// checks `exp - iat` and, within those distances, not `iat` against its own clock: a host
+/// whose clock is minutes off still gets a token, and setting `iat` back would buy nothing.
 // Source: IAM token for a service account ("exp - iat ≤ 3600").
 const JWT_LIFETIME_S: i64 = 3300;
 
@@ -189,8 +211,9 @@ pub(super) enum Written {
     Done,
     /// The provider refused the change, synchronously or through the operation's error, and
     /// nothing was written. `not_found` is true for a `404`, which can also mean that the zone
-    /// identifier went stale. The caller reads again before it concludes anything: which status
-    /// or operation error a failed condition of the strict call produces is not documented.
+    /// identifier went stale. The caller reads again before it concludes anything, whatever
+    /// status or operation error reported the failed condition (`rrset.rs` has what was
+    /// observed).
     Refused {
         /// The refusal as the error it maps to.
         error: Error,
@@ -228,7 +251,10 @@ struct JwtClaims<'a> {
 }
 
 impl Signer {
-    /// A signed JWT for `now` (Unix seconds), in a zeroizing buffer.
+    /// A signed JWT for `now` (Unix seconds), in a zeroizing buffer: `iat` is `now` itself and
+    /// `exp` is [`JWT_LIFETIME_S`] later. No clock allowance is applied to `iat`: the token
+    /// endpoint was observed on 2026-12-06 to accept an `iat` up to 900 seconds ahead of the
+    /// host's clock and up to 3000 seconds behind it ([`JWT_LIFETIME_S`] has the observation).
     fn jwt(&self, now: i64) -> Result<Zeroizing<String>, Error> {
         let header = JwtHeader {
             typ: "JWT",
@@ -329,11 +355,13 @@ impl Api {
     ///
     /// Answers: 2xx with `iamToken` is the token, its lifetime from `expiresAt`; 400 and 401 are
     /// `Error::Auth`; 403, 429 and 5xx follow the shared mapping; anything else is a refusal.
-    // Source: IamToken.create (200, `iamToken`, `expiresAt`). Assumption (not documented): a JWT
-    // the service cannot accept (signature, `kid`, `iss`, `aud`, times) is answered `400`
-    // (`INVALID_ARGUMENT`) or `401` (`UNAUTHENTICATED`), both reported as an authentication
-    // error. A token request writes nothing, so a wrong classification changes only the kind of
-    // the error.
+    // Source: IamToken.create (200, `iamToken`, `expiresAt`). Observed against the live API of
+    // Yandex Cloud on 2026-12-06 (a `POST /iam/v1/tokens` with `exp = iat + 3660`): a JWT valid
+    // for longer than an hour is answered `401` with code 16. Assumption (not documented, not
+    // observed): a JWT the service cannot accept for another reason (signature, `kid`, `iss`,
+    // `aud`) is answered `400` (`INVALID_ARGUMENT`) or `401` (`UNAUTHENTICATED`), both reported
+    // as an authentication error. A token request writes nothing, so a wrong classification
+    // changes only the kind of the error.
     async fn fetch(&self) -> Result<Token, Error> {
         #[derive(Serialize)]
         struct Exchange<'a> {
@@ -399,6 +427,11 @@ impl Api {
     // Source: DnsZone.list (`folderId`, `pageSize`, `pageToken`; `nextPageToken` while more
     // results exist). The `filter` parameter matches the zone's resource name, not its DNS
     // suffix, so it is not used.
+    // Observed against the live API of Yandex Cloud on 2026-12-06 (the client's `check` with a
+    // folder identifier that does not exist): `400` with code 9, "Folder with id ... not found".
+    // It is reported as `Rejected` with that message and code, like every other `400`: only the
+    // message's wording tells it from another failed precondition, and the client does not
+    // classify by wording.
     pub(super) async fn zones(&self, folder: &str) -> Result<Vec<Zone>, Error> {
         pager::collect(None::<String>, |token| async move {
             let mut url = self
@@ -440,19 +473,19 @@ impl Api {
             .map(Some)
     }
 
-    /// The record set `name` of type `rtype` in zone `zone_id`. `name` is relative to the zone.
+    /// The record set `name` of type `rtype` in zone `zone_id`. `name` is absolute, with the
+    /// trailing dot (`rrset::absolute`).
     // Source: DnsZone.getRecordSet (`name`, `type`); Errors (the gRPC code `NOT_FOUND` maps to
     // 404); lego yandexcloud.go:211-222 sends the name relative to the zone and reads an error
     // whose text is "RecordSet not found" as an absent record set.
-    // Assumption (not documented): a missing record set is answered 404. The getRecordSet page
-    // lists no error, the error mapping gives the status of `NOT_FOUND` but not which calls use
-    // it, and lego matches the error text, not a status. If a missing set gets another status,
-    // the read fails with that refusal instead of reporting "no set": an add then fails rather
-    // than creates, and a removal fails rather than reports `NotPresent`; nothing is written. If
-    // a 404 can also mean something else, a cached zone ID is confirmed with `DnsZone.get` first
-    // (txt.rs), and a write after a wrong "no set" carries no deletion and is refused by the
-    // strict call when a set exists ("Attempted to add record with existing name and type"), so
-    // no foreign value is overwritten.
+    // Observed against the live API of Yandex Cloud on 2026-12-06 (plain `getRecordSet`
+    // requests with the absolute name): an existing set is `200` with the `RecordSet`, its name
+    // absolute with the trailing dot; a missing one is `404` with code 5 and "RecordSet not
+    // found: RecordSet.Id(dnsZoneId=..., name=..., rrType=...)". An unknown zone identifier is
+    // `404` with code 5 too ("Zone not found: <id>", seen on `listRecordSets`), so the status
+    // alone does not say which is missing: a cached zone ID is confirmed with `DnsZone.get`
+    // first (`rrset.rs`), and a write after a wrong "no set" carries no deletion and is refused
+    // by the strict call when a set exists, so no foreign value is overwritten.
     pub(super) async fn record_set(
         &self,
         zone_id: &str,
@@ -488,10 +521,18 @@ impl Api {
     /// Every record set of zone `zone_id`, all pages, as the JSON objects the API returned; `None`
     /// for a `404` (the zone is not known under this identifier). A listing is complete or it
     /// fails.
+    // Observed against the live API of Yandex Cloud on 2026-12-06 (plain `listRecordSets`
+    // requests): `pageSize=2` gives two record sets and a `nextPageToken`; `pageSize=1001` is
+    // `400` (code 3, "Validation failed: ... page_size: Value must be less than or equal to
+    // 1000"); `pageSize=0` gives the whole (small) zone without a token; a token that is not
+    // one the API issued is `400` (code 3, "Invalid page token"). The token is opaque and is
+    // sent back as received. `DnsZone.list` with `pageSize=1` gives one zone and a token.
     // Source: DnsZone.listRecordSets (`pageSize`, at most 1000; `pageToken`; `nextPageToken` while
     // more results exist). The `filter` parameter is not used: the whole zone is listed. A `404`
     // for a zone that does not exist follows the error mapping (`NOT_FOUND`); the caller treats
     // it as a possibly stale zone identifier and resolves the zone again (design section 3.8).
+    // Observed against the live API of Yandex Cloud on 2026-12-06 (a plain `listRecordSets` with
+    // an invented zone identifier): `404` with code 5, "Zone not found: <id>".
     pub(super) async fn record_sets(&self, zone_id: &str) -> Result<Option<Vec<Value>>, Error> {
         let missing = std::sync::atomic::AtomicBool::new(false);
         let sets = pager::collect(None::<String>, |token| {
@@ -542,6 +583,11 @@ impl Api {
     // Deleted record is not found; Found record with matched type and name but different TTL,
     // value, or description; Attempted to add record with existing name and type"; 200 with an
     // Operation). Upsert (`upsertRecordSets`) is not used: it carries no condition.
+    // Observed against the live API of Yandex Cloud on 2026-12-06 (plain requests): each of the
+    // three conditions, when it fails, is refused in the answer to this request with `400` and
+    // code 9 (`rrset.rs` has the messages), and nothing is written; invalid data are `400` with
+    // code 3. An accepted change is `200` with an operation that is already `done` and carries
+    // the applied diff in `response`.
     pub(super) async fn update_record_sets(
         &self,
         zone_id: &str,
@@ -574,9 +620,19 @@ impl Api {
         self.finish(operation).await
     }
 
-    /// Waits until `operation` is done (design section 3.7). An operation still running after
-    /// the last poll is `Error::Transient`, and so is a poll that fails, unless the failure is
-    /// one the poller follows with another poll.
+    /// Waits until `operation` is done (design section 3.7). An operation that the answer to
+    /// the write already states as done is the outcome, and the Operation API is not asked. An
+    /// operation still running after the last poll is `Error::Transient`, and so is a poll that
+    /// fails, unless the failure is one the poller follows with another poll.
+    ///
+    /// Observed against the live API of Yandex Cloud on 2026-12-06 (plain requests: an
+    /// `updateRecordSets` that removed one of two values and one that removed a whole record
+    /// set, each followed at once by six `getRecordSet` and six Operation API requests without a
+    /// pause): the operation was `"done": true` in the answer to the `POST` itself, as in every
+    /// other write of that day; each read showed the new state (one value left; `404` for the
+    /// removed set); and the Operation API stated the same operation done each time. No pending
+    /// state was observable, so at this provider the wait costs no request. The polling below
+    /// stays for the unfinished operation the API documents.
     async fn finish(&self, operation: Operation) -> Result<Written, Error> {
         if operation.done {
             return Ok(self.outcome(operation));

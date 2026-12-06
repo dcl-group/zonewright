@@ -80,6 +80,9 @@ impl Gcore {
         // OpenAPI's description of the scheme spells it `apikey`; the header name is
         // case-insensitive, and whether the scheme word is too is not stated, so the form the
         // prose and both clients use is sent.
+        // Observed against the live API of Gcore on 2026-12-06 (plain reads of a zone): the
+        // scheme word was accepted as `APIKey`, `apikey`, `APIKEY`, `Apikey` and `ApiKey`;
+        // `Bearer` with the same token was answered `401`.
         let http = Http::builder(ctx, ProviderId::Gcore)
             .endpoint(&settings.api)
             .auth_header("api_token", AUTHORIZATION, "APIKey ", token)

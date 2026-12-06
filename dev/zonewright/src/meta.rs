@@ -27,6 +27,12 @@ pub struct ProviderMeta {
     pub default_propagation_timeout: Option<Duration>,
     /// Every key of the settings object and of the credentials object.
     pub fields: &'static [ConfigField],
+    /// The rules of the provider's configuration that involve more than one key: which keys
+    /// are alternatives and which belong together. Empty for most providers. Every rule here is
+    /// one the client enforces when it is built ([`Error::Config`](crate::Error::Config)); a
+    /// generated form uses the list to show the choice and to refuse an incomplete form before
+    /// it is sent. See [`FieldConstraint`] for what "given" means.
+    pub constraints: &'static [FieldConstraint],
     /// What the provider's client in this version of the crate can do.
     pub capabilities: Capabilities,
 }
@@ -36,6 +42,80 @@ impl ProviderMeta {
     #[must_use]
     pub fn field(&self, key: &str) -> Option<&'static ConfigField> {
         self.fields.iter().find(|field| field.key == key)
+    }
+
+    /// The [`constraints`](ProviderMeta::constraints) that do not hold when exactly the keys in
+    /// `given` are given, in the order of the list; nothing when all of them hold. `given` holds
+    /// keys of the settings object and of the credentials object alike; a key that is no field
+    /// of the provider is ignored.
+    ///
+    /// For a form that validates before it sends: a configuration with a violated constraint is
+    /// refused when the client is built. The reverse does not hold. A configuration that keeps
+    /// every constraint can still be refused, for a missing required key or a value that is
+    /// not acceptable.
+    pub fn violated_constraints<'a>(
+        &self,
+        given: &'a [&'a str],
+    ) -> impl Iterator<Item = &'static FieldConstraint> + use<'a> {
+        let constraints: &'static [FieldConstraint] = self.constraints;
+        constraints
+            .iter()
+            .filter(move |constraint| !constraint.holds(given))
+    }
+}
+
+/// A rule of a provider's configuration that involves more than one key
+/// ([`ProviderMeta::constraints`]).
+///
+/// Every key a constraint names is an optional field ([`ConfigField::required`] false) of the
+/// provider; the keys of one constraint can be settings keys, credentials keys or both.
+///
+/// A key is given when its object holds it with a value other than `null`. Two refinements, as
+/// the clients read their configuration: a [`FieldKind::Json`] field whose document is empty
+/// (`{}`) is not given, and an empty string is given (and then refused for its own reason), so a
+/// form leaves an empty input out of the object instead of sending `""`.
+///
+/// # Unknown variants
+///
+/// The enum is `#[non_exhaustive]`. A constraint an application does not know cannot be
+/// checked by it: the safe reading is to treat it as holding, show the fields it names
+/// ([`FieldConstraint::keys`]) as the ordinary optional fields they are, and rely on the error
+/// of building the client, which states the rule in words. [`FieldConstraint::holds`] knows
+/// every variant of the version it is compiled with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FieldConstraint {
+    /// Exactly one of these keys is given: the keys are alternatives, and one of them is
+    /// needed.
+    ExactlyOne(&'static [&'static str]),
+    /// At least one of these keys is given; several may be.
+    AtLeastOne(&'static [&'static str]),
+    /// These keys are given together or not at all.
+    AllOrNone(&'static [&'static str]),
+}
+
+impl FieldConstraint {
+    /// The keys the constraint is about, at least two.
+    #[must_use]
+    pub const fn keys(&self) -> &'static [&'static str] {
+        match *self {
+            FieldConstraint::ExactlyOne(keys)
+            | FieldConstraint::AtLeastOne(keys)
+            | FieldConstraint::AllOrNone(keys) => keys,
+        }
+    }
+
+    /// The constraint holds when exactly the keys in `given` are given. Keys the constraint
+    /// does not name are ignored, and so is a key listed twice.
+    #[must_use]
+    pub fn holds(&self, given: &[&str]) -> bool {
+        let keys = self.keys();
+        let count = keys.iter().filter(|key| given.contains(key)).count();
+        match self {
+            FieldConstraint::ExactlyOne(_) => count == 1,
+            FieldConstraint::AtLeastOne(_) => count >= 1,
+            FieldConstraint::AllOrNone(_) => count == 0 || count == keys.len(),
+        }
     }
 }
 
@@ -62,21 +142,51 @@ pub struct ConfigField {
 }
 
 /// The kind of value a [`ConfigField`] takes.
+///
+/// # Unknown variants
+///
+/// The enum is `#[non_exhaustive]`: a later version can add a kind. An application that meets
+/// a kind it does not know cannot tell what JSON value the key takes (a string, a number,
+/// something else), so it cannot build a valid one. The safe reading is "not offered": do not
+/// render the field and do not send the key. For an optional field that is all there is to do:
+/// the default applies. For a required field it means that the form cannot configure this
+/// provider, which the application should say instead of sending a configuration without the
+/// key. Rendering an unknown kind as a text input is not safe: the value would be sent as a
+/// string where the client may expect another JSON type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FieldKind {
     /// A short string.
     Text,
-    /// Long or multi-line text (a PEM block, a JSON document).
+    /// Long or multi-line text that is not a JSON document (a PEM block). The value is a
+    /// string; line breaks are part of it.
     Multiline,
     /// A URL.
     Url,
     /// An integer within the bounds, inclusive.
+    ///
+    /// Both bounds are integers an IEEE 754 double holds exactly: they lie within
+    /// -(2^53 - 1) ..= 2^53 - 1 ([`FieldKind::MAX_SAFE_INTEGER`]), so a consumer that reads
+    /// numbers as doubles (a browser's `JSON.parse`) gets the bounds as stated. Where the range
+    /// a client accepts reaches further, the metadata states the bound it can state, and a
+    /// value beyond it is outside what a generated form offers.
     Integer {
         /// Smallest accepted value.
         min: i64,
         /// Largest accepted value.
         max: i64,
+    },
+    /// A JSON document of the given shape: a key file, a map of names to identifiers.
+    ///
+    /// The value of the key is a string that holds the document's text, as the operator pasted
+    /// it; every field of this kind accepts that. A form renders a multi-line input and can
+    /// check, before it sends, that the text parses as JSON and has the shape. What the
+    /// document must contain is in [`ConfigField::help`] and in the rustdoc of the provider's
+    /// settings or credentials type, which also says where the document is accepted as a JSON
+    /// value in place of the string.
+    Json {
+        /// What the document's top level is.
+        shape: JsonShape,
     },
     /// A TTL ([`RrsetTtl`](crate::RrsetTtl)): a number of seconds within the bounds, inclusive,
     /// and, when `provider_default` is true, also the string `"provider_default"`. Every key
@@ -90,6 +200,29 @@ pub enum FieldKind {
         /// TTL. Equal to [`ProviderDefaultTtl::can_request`] of the provider's capabilities.
         provider_default: bool,
     },
+}
+
+impl FieldKind {
+    /// 2^53 - 1 (9007199254740991), JavaScript's `Number.MAX_SAFE_INTEGER`: every integer up
+    /// to it, and down to its negation, is held exactly by an IEEE 754 double and told apart
+    /// from its neighbors. No bound of a [`FieldKind::Integer`] is larger, and none is smaller
+    /// than its negation.
+    pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+}
+
+/// The top level of the document a [`FieldKind::Json`] field takes.
+///
+/// # Unknown variants
+///
+/// The enum is `#[non_exhaustive]`. For a shape an application does not know, the safe reading
+/// is "any JSON document": check only that the text parses, and leave the rest to the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JsonShape {
+    /// A JSON object.
+    Object,
+    /// A JSON object, or an array of objects.
+    ObjectOrArray,
 }
 
 /// What a provider's client can do in this version of the crate.
@@ -118,7 +251,24 @@ pub struct Capabilities {
     pub record_types: TypeSet,
     /// Types within `record_types` that can be read but not written.
     pub read_only_types: &'static [RecordType],
-    /// The TXT value operations accept only [`Txt::is_plain`](crate::Txt::is_plain) values.
+    /// The TXT value operations accept only [`Txt::is_plain`](crate::Txt::is_plain) values:
+    /// how the provider's API treats spaces, quotes, backslashes and bytes outside printable
+    /// ASCII in TXT data is not established, so the client does not guess an encoding. Another
+    /// value is [`Error::InvalidInput`](crate::Error::InvalidInput) before any request.
+    ///
+    /// The flag is also what an application has to go by for
+    /// [`Provider::set_rrset`](crate::Provider::set_rrset) of a TXT set, whose limits no flag
+    /// states exactly. Where it is true, an application that wants to know before it tries
+    /// treats a TXT value whose canonical text needs a backslash escape (a `"`, a `\` or a
+    /// byte outside printable ASCII in the value) as one the client does not write: a client
+    /// whose encoding of such a value is not established refuses a new one with `InvalidInput`
+    /// ("the provider's encoding of this record data is not established"), after the
+    /// operation's read and before any write.
+    /// Where the flag is false, the client has an established encoding for such values at both
+    /// levels. At either setting a client can have further limits of its own (the length of a
+    /// value, for example), which the provider's notes in `PROVIDERS.md` state and which are
+    /// refused in the same way. A plain value is written by every client that
+    /// writes TXT.
     pub txt_plain_only: bool,
     /// What the TXT value operations guarantee against writers outside this process.
     pub txt_values: ValueGuarantee,
@@ -143,6 +293,43 @@ pub struct Capabilities {
     pub provider_default_ttl: ProviderDefaultTtl,
     /// Writes complete through a provider-side operation that the client polls.
     pub asynchronous: bool,
+    /// [`Provider::list_rrsets`](crate::Provider::list_rrsets) is a zone transfer (AXFR, RFC
+    /// 5936) from a DNS server, not a listing call of a provider's API (RFC 2136). A transfer
+    /// carries the whole zone, needs a permission of its own at the server (the key must be
+    /// allowed to transfer the zone), and is an event a server's operator may log, alert on or
+    /// refuse, so an application may want to warn before it lists, or to list rarely. No other
+    /// operation of such a client transfers the zone: `get_rrset` and the reads inside the
+    /// writes are ordinary queries.
+    ///
+    /// False: the listing is an ordinary read of the provider's API. Also false where
+    /// `list_rrsets` is not offered.
+    pub list_is_transfer: bool,
+    /// Dropping the future of a call before it completes leaves nothing behind that later calls
+    /// do not settle on their own.
+    ///
+    /// True: a dropped call is like a call that failed with
+    /// [`Error::maybe_applied`](crate::Error::maybe_applied) true. A write may have been
+    /// carried out in full, in part or not at all, and repeating the call reads what is there
+    /// and converges on the requested state. An application may put its own timeout around a
+    /// call and drop it.
+    ///
+    /// False: a write that is dropped after its first request was sent can leave the zone in a
+    /// state in which the client refuses every later operation in it, reads included, until a
+    /// person repairs the zone at the provider. An application must not drop such a call: it
+    /// lets the call run to its end, for example in a task of its own that nothing cancels, and
+    /// puts a timeout around waiting for the task rather than around the call. The one such
+    /// provider is nic.ru. Its edits are staged and published by a commit that covers the whole
+    /// zone; a dropped write can leave its edits staged, the client cannot show afterwards that
+    /// the staged changes are its own, and it does not commit or roll back changes that may be
+    /// another writer's: every operation in the zone is `Error::Rejected` until the staged
+    /// changes are committed or rolled back by hand. A call that runs to its end settles what
+    /// it staged, by its commit or by a rollback, and leaves that state behind only when a
+    /// request of it and the listing that should establish its outcome both fail.
+    ///
+    /// Where the flag is false it holds for every call, not only for the writes: a read at
+    /// nic.ru first commits or rolls back what an unfinished write of this process left staged,
+    /// so it can be the call that is dropped part-way.
+    pub cancel_safe: bool,
 }
 
 impl Capabilities {
@@ -198,6 +385,14 @@ impl Capabilities {
 }
 
 /// A set of record types.
+///
+/// # Unknown variants
+///
+/// The enum is `#[non_exhaustive]`. [`Capabilities::can_read`] and [`Capabilities::can_write`]
+/// answer for every variant of the version they are compiled with, so an application that asks
+/// them never meets an unknown one. An application that matches on the enum itself reads a
+/// variant it does not know as "no type is known to be supported" and offers no record-level
+/// operation for the provider: "not offered" is the right reading here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TypeSet {
@@ -209,6 +404,12 @@ pub enum TypeSet {
 }
 
 /// How a write's precondition ([`Expect`](crate::Expect)) is checked.
+///
+/// # Unknown variants
+///
+/// The enum is `#[non_exhaustive]`. The safe reading of a variant an application does not know
+/// is the weaker guarantee, [`Preconditions::ReadThenWrite`]: assume that a change by another
+/// writer between the read and the write is not detected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Preconditions {
@@ -220,6 +421,15 @@ pub enum Preconditions {
 }
 
 /// How TTLs can be set at a provider.
+///
+/// # Unknown variants
+///
+/// The enum is `#[non_exhaustive]`. [`TtlSupport::accepts`] and [`Capabilities::accepts_ttl`]
+/// answer for every variant of the version they are compiled with. An application that matches
+/// on the enum itself reads a variant it does not know as "no TTL can be asked for": it writes
+/// sets that state no TTL (`None`), which every client accepts (an existing rrset keeps its
+/// TTL, a new one gets the client's `ttl` setting), and offers no TTL input. "Not offered" is
+/// the right reading for the TTL input, not for the write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TtlSupport {
@@ -267,6 +477,14 @@ impl TtlSupport {
 /// TTL keeps it. A write that asks for the provider's default where this does not allow it is
 /// [`Error::InvalidInput`](crate::Error::InvalidInput), and a `ttl` setting that asks for it is
 /// [`Error::Config`](crate::Error::Config).
+///
+/// # Unknown variants
+///
+/// The enum is `#[non_exhaustive]`. The methods below answer for every variant of the version
+/// they are compiled with. An application that matches on the enum itself reads a variant it
+/// does not know like [`ProviderDefaultTtl::Absent`] for what it asks (it never requests the
+/// provider's default) and stays prepared for a read that reports
+/// [`RrsetTtl::ProviderDefault`](crate::RrsetTtl::ProviderDefault).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProviderDefaultTtl {
@@ -313,6 +531,17 @@ impl ProviderDefaultTtl {
 /// How far "a TXT value operation never overwrites or deletes a foreign value" holds when
 /// someone outside this process writes to the same rrset at the same time
 /// (design section 3.5, `docs/design/03-semantics.md` in the repository).
+///
+/// Whether the TXT value operations are offered is said by [`Capabilities::add_txt_value`] and
+/// [`Capabilities::remove_txt_value`], not by this enum.
+///
+/// # Unknown variants
+///
+/// The enum is `#[non_exhaustive]`. The safe reading of a variant an application does not know
+/// is the weakest guarantee: assume that a value added by a writer outside the process at the
+/// same time can be lost ([`ValueGuarantee::ReadThenWrite`]) and that a value written earlier
+/// need not stay ([`ValueGuarantee::Rotating`]). Reading it as [`ValueGuarantee::NotOffered`]
+/// is safe as well and merely gives up operations the capability flags say are there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ValueGuarantee {
@@ -336,7 +565,8 @@ pub enum ValueGuarantee {
 #[cfg(test)]
 mod tests {
     use super::{
-        Capabilities, Preconditions, ProviderDefaultTtl, TtlSupport, TypeSet, ValueGuarantee,
+        Capabilities, FieldConstraint, FieldKind, Preconditions, ProviderDefaultTtl, TtlSupport,
+        TypeSet, ValueGuarantee,
     };
     use crate::error::Operation;
     use crate::record::{RecordType, RrsetTtl};
@@ -358,7 +588,46 @@ mod tests {
         ttl: TtlSupport::PerRrset { min: 60, max: 3600 },
         provider_default_ttl: ProviderDefaultTtl::Absent,
         asynchronous: false,
+        list_is_transfer: false,
+        cancel_safe: true,
     };
+
+    #[test]
+    fn constraints_count_the_given_keys() {
+        let one = FieldConstraint::ExactlyOne(&["a", "b"]);
+        let some = FieldConstraint::AtLeastOne(&["a", "b"]);
+        let both = FieldConstraint::AllOrNone(&["a", "b"]);
+        assert_eq!(one.keys(), ["a", "b"]);
+        // (given, exactly one, at least one, all or none)
+        let cases: [(&[&str], bool, bool, bool); 6] = [
+            (&[], false, false, true),
+            (&["a"], true, true, false),
+            (&["b"], true, true, false),
+            (&["a", "b"], false, true, true),
+            // Keys the constraint does not name, and a key given twice, change nothing.
+            (&["c"], false, false, true),
+            (&["a", "a", "c"], true, true, false),
+        ];
+        for (given, exactly, at_least, all_or_none) in cases {
+            assert_eq!(one.holds(given), exactly, "{given:?}");
+            assert_eq!(some.holds(given), at_least, "{given:?}");
+            assert_eq!(both.holds(given), all_or_none, "{given:?}");
+        }
+    }
+
+    #[test]
+    fn the_safe_integer_bound_is_exact_in_a_double() {
+        let max = FieldKind::MAX_SAFE_INTEGER;
+        assert_eq!(max, (1_i64 << 53) - 1);
+        // Reason for the casts: the test is about what a double holds.
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        {
+            assert_eq!(max as f64 as i64, max);
+            assert_eq!((-max) as f64 as i64, -max);
+            // The next integer is not told apart from its neighbor.
+            assert_eq!((max + 2) as f64, (max + 1) as f64);
+        }
+    }
 
     #[test]
     fn supports_follows_the_flags() {

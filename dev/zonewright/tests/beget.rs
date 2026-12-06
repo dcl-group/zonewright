@@ -29,6 +29,7 @@ use zonewright_mock::echo::{EchoServer, Echoed, Render};
 
 use common::echo::{CANARY_KEY, CANARY_PASSWORD, CANARY_TOKEN, LogCapture, REDACTED};
 use common::echo::{Dialect, assert_clean, dialects};
+use common::live::Dns;
 use common::{context, dn};
 
 // ---- Fixtures ----------------------------------------------------------------------------------
@@ -1782,6 +1783,21 @@ fn beget_config_keys_match_metadata() {
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
+/// The connection check and the listings; writes nothing (`common::live::read_only`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_beget_read_only() {
+    common::live::read_only(ProviderId::Beget).await;
+}
+
+/// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
+/// (`common::live::probes`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_beget_probes() {
+    common::live::probes(ProviderId::Beget).await;
+}
+
 fn live_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("set {key} to run the live test"))
 }
@@ -1809,6 +1825,7 @@ fn random_u64() -> u64 {
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_beget_add_and_remove() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_BEGET_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_BEGET_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_BEGET_ZONE"));
@@ -1829,6 +1846,7 @@ async fn live_beget_add_and_remove() {
         txt(&format!("zw-live-{tag:016x}-b")),
     ];
 
+    common::live::announce("add_and_remove", &[&name]);
     let body = {
         let (client, zone, name, values) =
             (client.clone(), zone.clone(), name.clone(), values.clone());
@@ -1849,6 +1867,16 @@ async fn live_beget_add_and_remove() {
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
+            // What the API accepted is what the name servers serve.
+            let served = values.iter().map(|v| v.to_data().unwrap()).collect();
+            common::live::dns(
+                ProviderId::Beget,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(served),
+            )
+            .await;
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::Removed
@@ -1861,6 +1889,14 @@ async fn live_beget_add_and_remove() {
                 client.remove_txt_value(&zone, &name, b).await.unwrap(),
                 RemoveOutcome::RrsetDeleted
             );
+            common::live::dns(
+                ProviderId::Beget,
+                &zone,
+                &name,
+                RecordType::TXT,
+                Dns::Exact(vec![]),
+            )
+            .await;
         })
     };
     let outcome = body.await;
@@ -1872,9 +1908,7 @@ async fn live_beget_add_and_remove() {
             cleanup.push(format!("{e}"));
         }
     }
-    if !cleanup.is_empty() {
-        eprintln!("cleanup failed: {cleanup:?}");
-    }
+    common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }

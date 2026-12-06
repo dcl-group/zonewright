@@ -1,6 +1,6 @@
 //! Configuration of the inspector (design section 8.2).
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::Duration;
 
 use super::InspectorError;
@@ -12,6 +12,59 @@ pub const PUBLIC_RESOLVERS: &[SocketAddr] = &[
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53)),
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 53)),
 ];
+
+const fn root_v4(a: u8, b: u8, c: u8, d: u8) -> SocketAddr {
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), 53))
+}
+
+const fn root_v6(segments: [u16; 8]) -> SocketAddr {
+    let [a, b, c, d, e, f, g, h] = segments;
+    SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::new(a, b, c, d, e, f, g, h),
+        53,
+        0,
+        0,
+    ))
+}
+
+/// The root servers, `a.root-servers.net` to `m.root-servers.net`, port 53: the thirteen IPv4
+/// addresses, then the thirteen IPv6 addresses in the same order. The root hints of
+/// [`NsDiscovery::from_root`].
+///
+/// From the root hints file IANA publishes, <https://www.internic.net/domain/named.root> (last
+/// update 2026-11-12, root zone version 2026111201; read on 2026-12-06). Which of them are
+/// asked follows [`InspectorConfig::ip_families`].
+pub const ROOT_SERVERS: &[SocketAddr] = &[
+    root_v4(198, 41, 0, 4),
+    root_v4(170, 247, 170, 2),
+    root_v4(192, 33, 4, 12),
+    root_v4(199, 7, 91, 13),
+    root_v4(192, 203, 230, 10),
+    root_v4(192, 5, 5, 241),
+    root_v4(192, 112, 36, 4),
+    root_v4(198, 97, 190, 53),
+    root_v4(192, 36, 148, 17),
+    root_v4(192, 58, 128, 30),
+    root_v4(193, 0, 14, 129),
+    root_v4(199, 7, 83, 42),
+    root_v4(202, 12, 27, 33),
+    root_v6([0x2001, 0x503, 0xba3e, 0, 0, 0, 0x2, 0x30]),
+    root_v6([0x2801, 0x1b8, 0x10, 0, 0, 0, 0, 0xb]),
+    root_v6([0x2001, 0x500, 0x2, 0, 0, 0, 0, 0xc]),
+    root_v6([0x2001, 0x500, 0x2d, 0, 0, 0, 0, 0xd]),
+    root_v6([0x2001, 0x500, 0xa8, 0, 0, 0, 0, 0xe]),
+    root_v6([0x2001, 0x500, 0x2f, 0, 0, 0, 0, 0xf]),
+    root_v6([0x2001, 0x500, 0x12, 0, 0, 0, 0, 0xd0d]),
+    root_v6([0x2001, 0x500, 0x1, 0, 0, 0, 0, 0x53]),
+    root_v6([0x2001, 0x7fe, 0, 0, 0, 0, 0, 0x53]),
+    root_v6([0x2001, 0x503, 0xc27, 0, 0, 0, 0x2, 0x30]),
+    root_v6([0x2001, 0x7fd, 0, 0, 0, 0, 0, 0x1]),
+    root_v6([0x2001, 0x500, 0x9f, 0, 0, 0, 0, 0x42]),
+    root_v6([0x2001, 0xdc3, 0, 0, 0, 0, 0, 0x35]),
+];
+
+/// Upper bound on the root hints of one configuration: the published list has 26 addresses.
+pub(crate) const MAX_ROOT_HINTS: usize = 32;
 
 /// Upper bound on the resolvers of one configuration. Every resolver may be asked during one
 /// discovery, and every resolver is asked by one CNAME lookup, so the list is kept short.
@@ -32,6 +85,80 @@ pub enum NsDiscovery {
     /// [`InspectorError::Config`] at construction: port 0, the unspecified address (`0.0.0.0`,
     /// `::`) or a multicast address, also as an IPv4-mapped IPv6 address.
     Static(Vec<NameServer>),
+    /// Follow the delegations from these root servers down to the zone, asking no resolver
+    /// (design section 8.12, `docs/design/08-inspector.md` in the repository). The list is the
+    /// root hints; [`NsDiscovery::from_root`] is this variant with [`ROOT_SERVERS`].
+    ///
+    /// The zone's own NS set is taken from one of its servers, and the address of every name
+    /// server is established the same way, from the root. What a referral names is asked on
+    /// port 53 and only where the address policy accepts the address;
+    /// [`InspectorConfig::ip_families`] decides which root hints, which glue and which
+    /// address records are used. The servers found always need the AA flag. One discovery
+    /// asks at most 160 questions, one at a time, within
+    /// [`InspectorConfig::discovery_timeout`]; the result is cached like that of
+    /// [`NsDiscovery::Recursive`].
+    ///
+    /// [`InspectorConfig::resolvers`] is not used by this discovery, and nothing falls back
+    /// to it: when no root server gives a usable answer the discovery fails with
+    /// [`DiscoveryFailure::RootUnreachable`](super::DiscoveryFailure::RootUnreachable), and
+    /// the application decides what to ask instead. The resolvers still serve
+    /// [`Inspector::query_recursive`](super::Inspector::query_recursive) and the CNAME lookup.
+    ///
+    /// The hints are the application's choice, like the resolvers: no address policy applies
+    /// to them, so a private root or a stub server of a test can stand in. At least one and
+    /// at most 32, at least one of them in the configured address families, none with port 0,
+    /// the unspecified address or a multicast address:
+    /// [`InspectorError::Config`] otherwise.
+    Iterative(Vec<SocketAddr>),
+}
+
+impl NsDiscovery {
+    /// Discovery from the root with the root hints compiled into the crate:
+    /// [`NsDiscovery::Iterative`] over [`ROOT_SERVERS`].
+    #[must_use]
+    pub fn from_root() -> NsDiscovery {
+        NsDiscovery::Iterative(ROOT_SERVERS.to_vec())
+    }
+}
+
+/// Where a list of name servers came from: what an application shows as the source of the
+/// answers it read from them.
+///
+/// The servers of a list are the zone's authoritative name servers in every case; the source
+/// says who named them. Answers of [`Inspector::query_recursive`](super::Inspector::query_recursive)
+/// have no such value: their source is the resolver each one is paired with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NsSource {
+    /// The list the application configured ([`NsDiscovery::Static`]).
+    Static,
+    /// The configured recursive resolvers named the servers ([`NsDiscovery::Recursive`]).
+    Recursive,
+    /// The delegations were followed from the root servers, and no resolver was asked
+    /// ([`NsDiscovery::Iterative`]).
+    Iterative,
+}
+
+impl NsSource {
+    /// A short stable name: `static`, `recursive` or `iterative`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NsSource::Static => "static",
+            NsSource::Recursive => "recursive",
+            NsSource::Iterative => "iterative",
+        }
+    }
+}
+
+impl std::fmt::Display for NsSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NsSource::Static => "the configured static list",
+            NsSource::Recursive => "the configured recursive resolvers",
+            NsSource::Iterative => "the delegations from the root",
+        })
+    }
 }
 
 /// Address families of discovered name servers to query.
@@ -236,7 +363,10 @@ impl std::fmt::Display for AddressRefusal {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct InspectorConfig {
-    /// Recursive resolvers. Default: [`PUBLIC_RESOLVERS`]. At most 16, each server once: a
+    /// Recursive resolvers. Default: [`PUBLIC_RESOLVERS`]. They serve discovery through
+    /// resolvers ([`NsDiscovery::Recursive`]),
+    /// [`Inspector::query_recursive`](super::Inspector::query_recursive) and the CNAME lookup;
+    /// the list may be empty when none of these is used. At most 16, each server once: a
     /// second entry for an address already listed is
     /// [`InspectorError::Config`](super::InspectorError::Config), so that one resolver cannot
     /// give both answers of the CNAME quorum. An IPv4-mapped IPv6 address is compared as its
@@ -253,9 +383,13 @@ pub struct InspectorConfig {
     /// unspecified address (`0.0.0.0`, `::`) or a multicast address, also as an IPv4-mapped
     /// IPv6 address. A resolver on this host is `127.0.0.1` or `::1`, not `0.0.0.0`.
     pub resolvers: Vec<SocketAddr>,
-    /// How name servers are found. Default: [`NsDiscovery::Recursive`].
+    /// How name servers are found. Default: [`NsDiscovery::Recursive`]. The other ways are a
+    /// list of the application's ([`NsDiscovery::Static`]) and the delegations from the root
+    /// ([`NsDiscovery::from_root`]).
     pub discovery: NsDiscovery,
-    /// Address families of discovered name servers to query. Default: [`IpFamilies::V4`].
+    /// Address families of discovered name servers to query. Default: [`IpFamilies::V4`]. For
+    /// discovery from the root also the families of the root servers and of the servers on the
+    /// way down that are asked.
     pub ip_families: IpFamilies,
     /// Limit for one question to one server, including a TCP retry. Default 3 s.
     ///
@@ -311,7 +445,8 @@ pub struct InspectorConfig {
     /// (RFC 2308 sections 2.1 and 2.2.1: without AA, such a negative answer cannot be told from
     /// a referral). An answer with the AA flag is read exactly as with the option off.
     ///
-    /// The option never applies to discovered servers ([`NsDiscovery::Recursive`]): for them
+    /// The option never applies to discovered servers ([`NsDiscovery::Recursive`],
+    /// [`NsDiscovery::Iterative`]): for them
     /// the AA flag is always required, because a recursive or lame server must never count as
     /// the zone's authority. With recursive discovery the option has no effect. It does not
     /// apply to [`Inspector::query_server`](super::Inspector::query_server) either, which takes
@@ -340,6 +475,36 @@ pub struct InspectorConfig {
     /// `ceil(asked servers × distinct questions / 128) × query_timeout`. With the defaults:
     /// 1024 questions, 8 × 3 s = 24 s. At the ceiling: 8192 questions, 64 × `query_timeout`.
     pub max_questions_per_round: usize,
+    /// Most CNAME links [`Inspector::resolve`](super::Inspector::resolve) follows. Default 8,
+    /// the value of [`CNAME_CHAIN_MAX`](crate::dns01::CNAME_CHAIN_MAX); at most
+    /// [`InspectorConfig::CNAME_LINKS_CEILING`] (16). A chain of exactly this many links is
+    /// followed to its end; one more ends the call with
+    /// [`ChainEnd::TooLong`](super::ChainEnd::TooLong). Zero follows none: a name that is a
+    /// CNAME then ends the call that way at once.
+    ///
+    /// Every link costs the discovery of the zone of its name and one question to every
+    /// server of that zone, so the limit also bounds what one call asks of servers the
+    /// application does not run.
+    pub max_cname_links: usize,
+    /// How long a discovery from the root ([`NsDiscovery::Iterative`]) that found the root
+    /// unreachable is remembered. Default zero: nothing is remembered, and every discovery
+    /// asks the root servers again.
+    ///
+    /// With a value above zero, a discovery that ends with
+    /// [`DiscoveryFailure::RootUnreachable`](super::DiscoveryFailure::RootUnreachable) is
+    /// remembered by the inspector for this long. Until then every discovery from the root,
+    /// of any zone, fails at once with the same cause and sends nothing; the error says that
+    /// it was remembered and how long ago the root was found unreachable (the field
+    /// `remembered` of [`InspectorError::NoNameServers`](super::InspectorError::NoNameServers)).
+    /// A list of name servers that is still in the cache is returned as before. An application
+    /// that falls back to resolvers when the root cannot be reached then pays the timeouts of
+    /// the root servers once per this period instead of once per check; 60 s is a reasonable
+    /// value.
+    ///
+    /// Only that one failure is remembered: not a discovery that timed out or that the
+    /// deadline of a call ended, and nothing about a single zone. Without effect on the other
+    /// kinds of discovery.
+    pub root_unreachable_ttl: Duration,
 }
 
 impl Default for InspectorConfig {
@@ -356,6 +521,8 @@ impl Default for InspectorConfig {
             accept_static_without_aa: false,
             max_questions: 32,
             max_questions_per_round: 1024,
+            max_cname_links: crate::dns01::CNAME_CHAIN_MAX,
+            root_unreachable_ttl: Duration::ZERO,
         }
     }
 }
@@ -372,13 +539,27 @@ impl InspectorConfig {
     /// run, which is why there is a ceiling at all.
     pub const QUESTIONS_PER_ROUND_CEILING: usize = 8192;
 
+    /// The largest accepted `max_cname_links`: 16. A chain that long is already a
+    /// misconfiguration; resolvers give up at about that length.
+    pub const CNAME_LINKS_CEILING: usize = 16;
+
     /// Questions of one round in flight at the same time: 128, fixed. Each holds one socket.
     pub const QUESTIONS_IN_FLIGHT: usize = 128;
 
-    /// True when answers from the configured servers are read without requiring the AA flag:
-    /// only for a static list with [`InspectorConfig::accept_static_without_aa`] set.
-    pub(crate) fn reads_without_aa(&self) -> bool {
-        self.accept_static_without_aa && matches!(self.discovery, NsDiscovery::Static(_))
+    /// True when answers from the servers of a list from `source` are read without requiring
+    /// the AA flag: only for a static list with [`InspectorConfig::accept_static_without_aa`]
+    /// set.
+    pub(crate) fn reads_without_aa(&self, source: NsSource) -> bool {
+        self.accept_static_without_aa && source == NsSource::Static
+    }
+
+    /// The source of the lists the configured discovery returns.
+    pub(crate) fn source(&self) -> NsSource {
+        match &self.discovery {
+            NsDiscovery::Recursive => NsSource::Recursive,
+            NsDiscovery::Static(_) => NsSource::Static,
+            NsDiscovery::Iterative(_) => NsSource::Iterative,
+        }
     }
 
     /// Checks the configuration; the reasons are the `Config` errors of [`Inspector::new`].
@@ -417,6 +598,13 @@ impl InspectorConfig {
             return Err(InspectorError::config(&format!(
                 "max_questions_per_round ({}) is less than max_questions ({})",
                 self.max_questions_per_round, self.max_questions
+            )));
+        }
+        if self.max_cname_links > Self::CNAME_LINKS_CEILING {
+            return Err(InspectorError::config(&format!(
+                "max_cname_links is {}, more than the ceiling of {}",
+                self.max_cname_links,
+                Self::CNAME_LINKS_CEILING
             )));
         }
         if self.resolvers.len() > MAX_RESOLVERS {
@@ -463,6 +651,27 @@ impl InspectorConfig {
                             "static name server {addr} {why}"
                         )));
                     }
+                }
+            }
+            NsDiscovery::Iterative(roots) => {
+                if roots.is_empty() {
+                    return fail("discovery from the root needs at least one root hint");
+                }
+                if roots.len() > MAX_ROOT_HINTS {
+                    return fail("more than 32 root hints");
+                }
+                for root in roots {
+                    if let Some(why) = unusable(*root) {
+                        return Err(InspectorError::config(&format!("root hint {root} {why}")));
+                    }
+                }
+                let families = self.ip_families;
+                let asked = roots.iter().any(|root| match root.ip().to_canonical() {
+                    IpAddr::V4(_) => families.wants_v4(),
+                    IpAddr::V6(_) => families.wants_v6(),
+                });
+                if !asked {
+                    return fail("no root hint is in the configured address families");
                 }
             }
         }
@@ -635,5 +844,81 @@ mod tests {
             assert_eq!(refusal(&with_static(addr)), None, "{addr}");
         }
         assert_eq!(refusal(&InspectorConfig::default()), None);
+    }
+
+    /// The compiled-in root hints are the addresses of the root hints file IANA publishes
+    /// (<https://www.internic.net/domain/named.root>, last update 2026-11-12, root zone
+    /// version 2026111201), copied here as text on 2026-12-06.
+    #[test]
+    fn the_root_hints_are_the_published_ones() {
+        let published = [
+            ("a", "198.41.0.4", "2001:503:ba3e::2:30"),
+            ("b", "170.247.170.2", "2801:1b8:10::b"),
+            ("c", "192.33.4.12", "2001:500:2::c"),
+            ("d", "199.7.91.13", "2001:500:2d::d"),
+            ("e", "192.203.230.10", "2001:500:a8::e"),
+            ("f", "192.5.5.241", "2001:500:2f::f"),
+            ("g", "192.112.36.4", "2001:500:12::d0d"),
+            ("h", "198.97.190.53", "2001:500:1::53"),
+            ("i", "192.36.148.17", "2001:7fe::53"),
+            ("j", "192.58.128.30", "2001:503:c27::2:30"),
+            ("k", "193.0.14.129", "2001:7fd::1"),
+            ("l", "199.7.83.42", "2001:500:9f::42"),
+            ("m", "202.12.27.33", "2001:dc3::35"),
+        ];
+        let expected: Vec<SocketAddr> = published
+            .iter()
+            .map(|(_, v4, _)| *v4)
+            .chain(published.iter().map(|(_, _, v6)| *v6))
+            .map(|ip| SocketAddr::new(ip.parse().unwrap(), 53))
+            .collect();
+        assert_eq!(ROOT_SERVERS, expected);
+        // Every one of them is an address a query can be sent to, and the list fits the limit.
+        assert!(ROOT_SERVERS.iter().all(|root| unusable(*root).is_none()));
+        assert!(ROOT_SERVERS.len() <= MAX_ROOT_HINTS);
+        let NsDiscovery::Iterative(roots) = NsDiscovery::from_root() else {
+            panic!("from_root is discovery from the root");
+        };
+        assert_eq!(roots, ROOT_SERVERS);
+    }
+
+    #[test]
+    fn root_hints_are_checked_like_the_other_configured_addresses() {
+        let with_roots = |roots: &[&str]| InspectorConfig {
+            resolvers: Vec::new(),
+            discovery: NsDiscovery::Iterative(roots.iter().map(|a| a.parse().unwrap()).collect()),
+            ..InspectorConfig::default()
+        };
+        assert_eq!(
+            refusal(&with_roots(&[])).as_deref(),
+            Some("discovery from the root needs at least one root hint")
+        );
+        assert_eq!(
+            refusal(&with_roots(&["192.0.2.1:53", "224.0.0.251:53"])).as_deref(),
+            Some("root hint 224.0.0.251:53 is a multicast address")
+        );
+        assert_eq!(
+            refusal(&with_roots(&["[2001:db8::1]:53"])).as_deref(),
+            Some("no root hint is in the configured address families")
+        );
+        // An IPv4-mapped address is an IPv4 hint.
+        assert_eq!(refusal(&with_roots(&["[::ffff:192.0.2.1]:53"])), None);
+        assert_eq!(refusal(&with_roots(&["127.0.0.1:5353"])), None);
+        let many: Vec<String> = (0..33).map(|i| format!("192.0.2.{i}:53")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(
+            refusal(&with_roots(&many)).as_deref(),
+            Some("more than 32 root hints")
+        );
+        assert_eq!(refusal(&with_roots(&many[1..33])), None);
+        let mut from_root = InspectorConfig {
+            discovery: NsDiscovery::from_root(),
+            ..InspectorConfig::default()
+        };
+        for families in [IpFamilies::V4, IpFamilies::V6, IpFamilies::Both] {
+            from_root.ip_families = families;
+            assert_eq!(refusal(&from_root), None);
+        }
+        assert_eq!(from_root.source(), NsSource::Iterative);
     }
 }

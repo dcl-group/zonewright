@@ -193,10 +193,13 @@ key naming that key for every such key of the metadata, a JSON array refused as 
 credentials and as a JSON text inside the credentials of acme-dns, Yandex Cloud and Google Cloud DNS
 (section 2.8), an unsupported operation returning `Unsupported` with zero requests (every endpoint
 of the sample configuration points at a loopback TCP listener and UDP socket that must see nothing),
-every default endpoint being `https`, a scan that no file under `src/providers/` calls `Detail::new`
-or a text-taking `Error` constructor, and a scan that every provider's test file defines the
-required test names of sections 12.2 and 12.3, derived from the provider's capabilities (and, for
-`stale_zone_id`, from whether its sources use the zone-ID cache; for the two provider-code tests,
+every default endpoint being `https`, the cross-field constraints of the metadata being the ones the
+clients enforce (each client built with every combination of a constraint's keys), every
+`FieldKind::Json` field accepting its document as a string, the bounds of every integer field lying
+within ±(2^53 − 1), a scan that no file under `src/providers/` calls `Detail::new` or a text-taking
+`Error` constructor, and a scan that every provider's test file defines the required test names of
+sections 12.2 and 12.3, derived from the provider's capabilities (and, for `stale_zone_id`, from
+whether its sources use the zone-ID cache; for the two provider-code tests,
 `refusal_carries_the_provider_code` and `provider_code_never_carries_a_credential`, from whether its
 sources make a provider code), with these explicit exceptions: `rfc2136` has its own secret test,
 `rfc2136_secret_not_in_errors`, instead of `secret_echo`, and is not held to the provider-code tests
@@ -238,10 +241,10 @@ Every live test reads:
 - `ZONEWRIGHT_LIVE_<ID>_ZONE`: a zone the test may write to;
 
 with `<ID>` the provider ID in upper case (`ZONEWRIGHT_LIVE_SELECTEL_V2_ZONE`). The assumptions
-tests and the two tests inside the crate also read `ZONEWRIGHT_LIVE_<ID>_PREFIX`: the label prefix
-under which they create their names (`<prefix>-<random>`). The deSEC assumptions test reads two
-more, both optional and skipped when unset: `ZONEWRIGHT_LIVE_DESEC_SCOPED_CREDENTIALS`, the
-credentials JSON of a second token whose policies restrict writes, and
+tests, the probes and the two tests inside the crate also read `ZONEWRIGHT_LIVE_<ID>_PREFIX`: the
+label prefix under which they create their names (`<prefix>-<random>`). The deSEC assumptions test
+reads two more, both optional and skipped when unset: `ZONEWRIGHT_LIVE_DESEC_SCOPED_CREDENTIALS`,
+the credentials JSON of a second token whose policies restrict writes, and
 `ZONEWRIGHT_LIVE_DESEC_SCOPED_NAME`, the name that token's policy allows. A missing required
 variable fails the test with a message naming it. The inspector has no live test.
 
@@ -267,7 +270,37 @@ Four kinds of live test exist:
   the service enforces the `If-Match` and `If-None-Match` conditions every write of the client
   carries, including a stale ETag, which no public operation can produce since each reads first.
 
-Which client has which:
+The tests of Gcore and EdgeCenter were extended on 2026-12-05, before their first live run, and
+those of Timeweb Cloud, Yandex Cloud, Yandex 360, nic.ru, reg.ru and Beget on 2026-12-06; the other
+providers' tests take the same changes when their turn comes. The helpers are in
+`tests/common/live.rs`, where the read-only test and the probes are written once for any provider:
+
+- A live test prints the names it is about to write before it writes, and after its cleanup either
+  that everything was removed or each entry that was not: the lines by which a person finds what a
+  failed or killed run left in the zone.
+- The crate's `tracing` events from `DEBUG` up go to standard error (method, path and status of
+  every request), and the transport's events are also collected, so that a test can print or assert
+  the statuses of a step. Events of the HTTP stack below the crate are left out.
+- With the `inspector` feature, the add-and-remove and round-trip tests ask every authoritative name
+  server of the zone after each write and wait until all serve exactly what was written, and after
+  the removal until none does; a timeout fails the test with each server's last answer. The wait is
+  the provider's default propagation timeout, or `ZONEWRIGHT_LIVE_DNS_TIMEOUT_SECS`.
+  `ZONEWRIGHT_LIVE_DNS=off` skips the step, for a zone that is not delegated to the provider;
+  without the feature it is skipped too, and either skip is printed.
+- **Read only**, `live_<id>_read_only`: the connection check, the zone listing and the record
+  listing of the zone. It writes nothing, and is the first test to run against a new account.
+- **Probes**, `live_<id>_probes`: the check and a read of a zone the account does not hold, with the
+  statuses printed; an AAAA and an NS set written and read back; a create with the smallest and with
+  the largest TTL the client accepts, where a refusal is an observation and not a failure. A client
+  without record-level writes (Beget) runs the first part alone.
+- **Paging**, `live_gcore_paging`, for Gcore alone: creates 120 A sets
+  (`ZONEWRIGHT_LIVE_PAGING_SETS` overrides the number), lists the zone, asserts that each set is in
+  the listing once and prints the number of listing requests.
+- **Rate probe**, `live_gcore_rate_probe`, for Gcore alone: up to 100 reads of an absent name in a
+  row, stopped at the first refusal; it prints the count, the time and the statuses, and writes
+  nothing.
+
+Which client has which of the four kinds above:
 
 | Provider        | Add and remove | Round trip | Assumptions | Conditions of a write |
 | --------------- | :------------: | :--------: | :---------: | :-------------------: |
@@ -275,26 +308,26 @@ Which client has which:
 | `azure_dns`     |       -        |     -      |     yes     |          yes          |
 | `beget`         |      yes       |     -      |      -      |           -           |
 | `cloud_ru`      |      yes       |    yes     |      -      |           -           |
-| `cloudflare`    |      yes       |    yes     |      -      |           -           |
+| `cloudflare`    |      yes       |    yes     |     yes     |           -           |
 | `desec`         |      yes       |    yes     |     yes     |           -           |
-| `digitalocean`  |      yes       |    yes     |      -      |           -           |
+| `digitalocean`  |      yes       |    yes     |     yes     |           -           |
 | `dnsimple`      |      yes       |     -      |     yes     |           -           |
 | `edgecenter`    |      yes       |    yes     |     yes     |           -           |
 | `gandi`         |      yes       |    yes     |     yes     |           -           |
 | `gcore`         |      yes       |    yes     |     yes     |           -           |
 | `google_cloud`  |      yes       |    yes     |     yes     |          yes          |
 | `hetzner`       |      yes       |    yes     |      -      |           -           |
-| `nicru`         |      yes       |    yes     |      -      |           -           |
+| `nicru`         |      yes       |    yes     |     yes     |           -           |
 | `ovh`           |      yes       |     -      |     yes     |           -           |
 | `porkbun`       |      yes       |     -      |     yes     |           -           |
-| `regru`         |      yes       |    yes     |      -      |           -           |
+| `regru`         |      yes       |    yes     |     yes     |           -           |
 | `rfc2136`       |      yes       |    yes     |      -      |           -           |
 | `route53`       |      yes       |    yes     |      -      |           -           |
-| `selectel_v2`   |      yes       |    yes     |      -      |           -           |
-| `timeweb_cloud` |      yes       |    yes     |      -      |           -           |
+| `selectel_v2`   |      yes       |    yes     |     yes     |           -           |
+| `timeweb_cloud` |      yes       |    yes     |     yes     |           -           |
 | `vk_cloud`      |      yes       |    yes     |      -      |           -           |
-| `yandex_360`    |      yes       |    yes     |      -      |           -           |
-| `yandex_cloud`  |      yes       |    yes     |      -      |           -           |
+| `yandex_360`    |      yes       |    yes     |     yes     |           -           |
+| `yandex_cloud`  |      yes       |    yes     |     yes     |           -           |
 
 The rules that hold for all of them. A live test works only under names it generates
 (`_zw-live-<random>` or `zw-live-<random>` below the zone, or `<prefix>-<random>`). It runs its body
@@ -312,27 +345,26 @@ operation waited out, each cleanup with a budget of its own), so the assumptions
 and the three tests together stay under the limit of 100 writes per hour per domain only when run
 once an hour.
 
-Eleven questions wait for an observation of the live API: on 2026-11-24 the maintainer decided that
-the code stays as it is until each has been answered. Section 13.4 has every one in full, with the
-observation that answers it and the code the answer would change; this is the list of what a live
-run should establish beyond what the tests above assert. The tests do not ask these yet, and what
-items 37, 39 and 41 ask cannot be observed through the public API (a request no operation sends, or
-the body of an answer the client reads by its status), so they need a test inside the crate, like
-the two of the fourth kind above.
+Seven questions wait for an observation of the live API: on 2026-11-24 the maintainer decided that
+the code stays as it is until each has been answered (there were eleven; the one about Gcore's rate
+of requests was answered on 2026-12-05, item 31 of section 13.4, and on 2026-12-06 the ones about
+Timeweb Cloud's listings, item 18, and Selectel v2's long and equal TXT contents, item 44, as well
+as the Yandex Cloud parts of items 40 and 41, and reg.ru's removal matching, item 43). Section 13.4
+has every one in full, with the observation that answers it and the code the answer would change;
+this is the list of what a live run should establish beyond what the tests above assert. The tests
+do not ask these yet, and what items 37, 39 and 41 ask cannot be observed through the public API (a
+request no operation sends, or the body of an answer the client reads by its status), so they need a
+test inside the crate, like the two of the fourth kind above.
 
-| Question for the live API                                                                     | Provider                                                    | Item of 13.4 |
-| --------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | :----------: |
-| While a removal is pending, does a read show the state before or after it; can it still fail? | Hetzner, Route 53, Google Cloud DNS, Yandex Cloud, Cloud.ru |      40      |
-| Is a JWT accepted whose `iat` is ahead of the identity service's clock?                       | Yandex Cloud, Google Cloud DNS                              |      41      |
-| Does the zone's record listing hold the records of its subdomains?                            | Timeweb Cloud                                               |      18      |
-| The syntax of the listing `filter`, and whether the record listing takes one                  | Cloud.ru                                                    |      42      |
-| Does `zone/remove_record` match the given content exactly?                                    | reg.ru                                                      |      43      |
-| The `error.code` of a `404` for a missing zone and of one for a missing record set            | Azure DNS                                                   |      39      |
-| How far `X-Ovh-Timestamp` may be off, and the refusal of one that is                          | OVHcloud                                                    |      37      |
-| Do the domain and record routes need `sharing_id` for a domain of another organization?       | Gandi                                                       |      35      |
-| How the `name` filter of the record listing matches (exactness, letter case, the apex)        | DNSimple                                                    |      34      |
-| Is there a limit on the rate of requests, and how is it answered?                             | Gcore                                                       |      31      |
-| Is a quoted TXT string over 255 octets refused, and a content that one rrset holds twice?     | Selectel v2                                                 |      44      |
+| Question for the live API                                                                     | Provider                                      | Item of 13.4 |
+| --------------------------------------------------------------------------------------------- | --------------------------------------------- | :----------: |
+| While a removal is pending, does a read show the state before or after it; can it still fail? | Hetzner, Route 53, Google Cloud DNS, Cloud.ru |      40      |
+| Is a JWT accepted whose `iat` is ahead of the identity service's clock?                       | Google Cloud DNS                              |      41      |
+| The syntax of the listing `filter`, and whether the record listing takes one                  | Cloud.ru                                      |      42      |
+| The `error.code` of a `404` for a missing zone and of one for a missing record set            | Azure DNS                                     |      39      |
+| How far `X-Ovh-Timestamp` may be off, and the refusal of one that is                          | OVHcloud                                      |      37      |
+| Do the domain and record routes need `sharing_id` for a domain of another organization?       | Gandi                                         |      35      |
+| How the `name` filter of the record listing matches (exactness, letter case, the apex)        | DNSimple                                      |      34      |
 
 A provider moves to "Verified against the live API" in `PROVIDERS.md`, and its `verified` flag turns
 true, only by the maintainer's commit after these tests passed.
@@ -356,6 +388,12 @@ and, for the `zonewright` crate, the clippy lints `unwrap_used`, `expect_used`, 
 sets `unsafe_code` and `missing_docs` itself); `clippy.toml` allows unwrap, expect, panic, indexing,
 `dbg!` and printing in test code. The gates are run by hand from `dev/`; no CI configuration is part
 of the repository.
+
+One test file checks promises about the build rather than behavior: `tests/feature_isolation.rs`
+asks `cargo tree --offline` what a build with the feature `inspector` alone depends on and reads the
+`hickory-proto` requirement from the manifests (section 9.5). It runs in every test run, whatever
+features that run was built with, and needs the `cargo` that runs the tests and the registry cache a
+build has filled; it does not use the network.
 
 Two public features change which transport tests exist. The SOCKS5 tests (`src/http/proxy.rs`,
 `src/http/proxy_tests.rs`, `tests/transport.rs`) are compiled with `socks`, and the tests of the

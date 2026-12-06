@@ -341,8 +341,8 @@ impl Provider for SelectelV2 {
             .await
     }
 
-    /// Every rrset of the zone, all pages. Rrsets of types outside the record-level type list
-    /// (DNAME, HTTPS, SVCB) are listed too; what the model cannot hold is in `skipped`.
+    /// Every rrset of the zone, all pages. An rrset of a type outside the record-level type list
+    /// is listed too; what the model cannot hold is in `skipped`.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
             .observe(self, || self.list_zone(zone))

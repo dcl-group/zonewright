@@ -44,7 +44,12 @@ use super::config::{self, Yandex360Config, Yandex360Credentials};
 ///
 /// The record-level operations work on the same records: replacing an rrset creates the missing
 /// records before it deletes the surplus ones, after a read and without a condition the provider
-/// checks. They cover A, AAAA, CAA, CNAME, MX, SRV and TXT.
+/// checks. They cover A, AAAA, CAA, CNAME, MX, NS, SRV and TXT.
+///
+/// The API refuses a second record with the type, name and value of an existing one, with the
+/// answer it gives to any invalid record. The operations read before they create, so they do
+/// not send such a record; when another writer creates it between the read and the create, the
+/// refusal is followed by a new read and counts as done if the value is there.
 ///
 /// The API requires a TTL in every create and edit. A record created in an existing set takes
 /// the set's TTL, or the TTL a `set_rrset` requests; when the listing states no TTL for the set
@@ -55,8 +60,9 @@ use super::config::{self, Yandex360Config, Yandex360Credentials};
 /// Only domains delegated to Yandex name servers can be managed through the API: `list_zones`
 /// leaves the others out, and `check` reports them as not found, with a detail saying why.
 ///
-/// A listing is read in full, page by page, before anything is written; the answer of a
-/// listing that ends before the total it states is `Error::Protocol`.
+/// A listing is read in full, page by page, before anything is written. A listing whose pages
+/// repeat a record, or hold another number of records than they state, is read again, three
+/// times in all, and is then `Error::Protocol`: never a shorter listing.
 pub struct Yandex360 {
     config: Yandex360Config,
     /// The API.
@@ -175,7 +181,7 @@ impl Provider for Yandex360 {
     }
 
     /// Every record of the domain, all pages, grouped into rrsets. Records of types outside the
-    /// record-level type list are reported too (NS among them, as skipped sets).
+    /// record-level type list are reported too, as skipped sets.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
             .observe(self, || self.list_zone(zone))
@@ -227,9 +233,10 @@ impl Provider for Yandex360 {
     ) -> Result<AddOutcome, Error> {
         Call::add_txt_value(zone, name)
             .observe(self, || async {
-                // The apex is not written (see `txt.rs`). A request that does not fit the provider
-                // is refused before any request (design section 3.1, check 4); the root and
-                // wildcard zones are left to the value layer's own check 2.
+                // The apex is not written by the value operations (see `txt.rs`). A request
+                // that does not fit the provider is refused before any request (design section
+                // 3.1, check 4); the root and wildcard zones are left to the value layer's own
+                // check 2.
                 if name == zone && !zone.is_root() && !zone.is_wildcard() {
                     return Err(super::txt::apex_not_written());
                 }

@@ -21,9 +21,10 @@ use crate::record::RecordType;
 pub(crate) static META: ProviderMeta = ProviderMeta {
     id: ProviderId::Nicru,
     name: "nic.ru",
-    verified: false,
+    verified: true,
     default_propagation_timeout: Some(Duration::from_secs(1200)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -178,4 +179,10 @@ const CAPABILITIES: Capabilities = Capabilities {
     // the value again and deletes the old record (see the client's `records.rs`).
     provider_default_ttl: ProviderDefaultTtl::Requestable,
     asynchronous: false,
+    list_is_transfer: false,
+    // A write dropped after its first edit was sent leaves the zone's mark unconfirmed (the
+    // module documentation, `Mark`): if the edits are still staged, every later operation
+    // refuses the zone until the staged changes are committed or rolled back by hand (the
+    // client's documentation; design sections 3.2 and 11.3).
+    cancel_safe: false,
 };

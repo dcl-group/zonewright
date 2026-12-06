@@ -29,11 +29,18 @@ pub(super) const DEFAULT_TTL: u32 = 600;
 
 /// TTL range the client accepts, in seconds.
 // Source for the minimum: as for `DEFAULT_TTL`. An account whose minimum is lower than the
-// documented "typical" 600 cannot use the lower values through this client. No maximum is
-// documented (`ttl` is an integer), so RFC 2181's is taken and a lower limit of the provider is
-// left to the API: a value it refuses comes back as an error and writes nothing.
+// documented "typical" 600 cannot use the lower values through this client.
+// Observed against the live API of Porkbun on 2026-12-06 (creates of single TXT records with
+// one TTL each, read back and deleted): a create without `ttl`, and one with 0, is listed with
+// 600; 599, 300 and 60 are stored as sent; 1 is stored as 60, raised and not refused. So that
+// account's minimum is 60, below the documented 600, and a TTL below an account's minimum
+// would read back different from what was written: the client keeps the documented 600.
+// No maximum is documented (`ttl` is an integer). Observed in the same probe: 86400 is stored
+// as sent, and 86401 and every larger value tried, up to 2147483647, is refused with 400 and
+// the code `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`, which names no reason. The
+// client refuses such a TTL itself, so that the caller learns what is wrong.
 pub(super) const TTL_MIN: u32 = 600;
-pub(super) const TTL_MAX: u32 = 2_147_483_647;
+pub(super) const TTL_MAX: u32 = 86_400;
 
 /// Settings of the Porkbun client: the non-secret part of its configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +49,7 @@ pub(super) const TTL_MAX: u32 = 2_147_483_647;
 pub struct PorkbunConfig {
     /// API endpoint; default `https://api.porkbun.com/api/json/v3`.
     pub base_url: String,
-    /// TTL of a new record, in seconds: 600 to 2147483647, default 600.
+    /// TTL of a new record, in seconds: 600 to 86400, default 600.
     pub ttl: RrsetTtl,
 }
 
@@ -63,7 +70,7 @@ impl PorkbunConfig {
             RrsetTtl::Explicit(ttl) if (TTL_MIN..=TTL_MAX).contains(&ttl.as_secs()) => {
                 ttl.as_secs()
             }
-            RrsetTtl::Explicit(_) => return Err(config("ttl must be between 600 and 2147483647")),
+            RrsetTtl::Explicit(_) => return Err(config("ttl must be between 600 and 86400")),
             RrsetTtl::ProviderDefault => {
                 return Err(config(
                     "ttl cannot be provider_default: every record at the provider has a TTL of \

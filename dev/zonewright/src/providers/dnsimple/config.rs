@@ -37,8 +37,10 @@ pub(super) const DEFAULT_TTL: u32 = 120;
 pub(super) const TTL_MIN: u32 = 60;
 pub(super) const TTL_MAX: u32 = 259_200;
 
-/// Largest account identifier the settings accept: the metadata states the range as `i64`.
-const ACCOUNT_ID_MAX: u64 = i64::MAX as u64;
+/// Largest account identifier the settings accept: the bound the metadata states for the field,
+/// the largest integer an IEEE 754 double holds exactly (`FieldKind::MAX_SAFE_INTEGER`), so that
+/// a form that carries the number through JSON cannot change it.
+const ACCOUNT_ID_MAX: u64 = (1 << 53) - 1;
 
 /// Settings of the DNSimple client: the non-secret part of its configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

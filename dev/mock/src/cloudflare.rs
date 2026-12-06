@@ -14,8 +14,7 @@
 //!   `name.exact`, case-insensitive; compared here after lowercasing only, with no trimming of
 //!   a trailing dot), `per_page` (1 to 5000000, default 100) and `page`;
 //! - `POST /zones/{zone}/dns_records` takes `type`, `name`, `content`, `ttl` (`1` is automatic,
-//!   otherwise 60 to 86400) and answers `200` with the record; TXT `content` must consist of
-//!   quoted character strings of at most 255 bytes each; names are in Punycode;
+//!   otherwise 60 to 86400) and answers `200` with the record; names are in Punycode;
 //! - `DELETE /zones/{zone}/dns_records/{record}` answers `200` with `result: {id}`;
 //! - `PATCH /zones/{zone}/dns_records/{record}` changes the fields it names and answers `200`
 //!   with the record;
@@ -29,20 +28,37 @@
 //!   `private_routing`; a proxied record's TTL is automatic and cannot be edited;
 //! - the identifiers are 32 characters at most.
 //!
+//! What was observed against the live API of Cloudflare on 2026-12-06 (plain requests; the
+//! client's `api.rs` and `records.rs` have the observations in full), and is mocked as observed:
+//!
+//! - TXT `content` in double quotes is read by zone-file rules and stored in a normal form:
+//!   each quoted string keeps its place, a `\DDD` escape of a printable ASCII character
+//!   becomes the character (`"\065BC"` is stored as `"ABC"`), a character outside ASCII becomes
+//!   the `\DDD` escapes of its UTF-8 octets (`"café"` is stored as `"caf\195\169"`), and
+//!   `\"`, `\\` and the `\DDD` of other octets stay as they are. Content without double
+//!   quotes is stored as sent and published as one character-string of its text without its
+//!   backslashes (`a\b` is published as `"ab"`);
+//! - a record path under a zone identifier the API does not know answers `403`, code `10000`,
+//!   "Authentication error" (observed for the record listing and the create, under a random
+//!   identifier and under the identifier of a zone deleted two seconds before; the update and
+//!   the delete are mocked alike). [`Control::set_unknown_zone_not_found`] switches to the `404`, code `7003`,
+//!   this mock invented before the observation, for the client's handling of a `404`;
+//! - the page count of an empty listing is `0`, and a page past the end of a listing that has
+//!   items states `count` 0, `total_count` 0 and `total_pages` 1;
+//! - a delete of an unknown record answers `404` (the code, `81044`, is not observed).
+//!
 //! Answers this mock invents because the documentation is silent (the schema names only the
 //! failure class `4XX` for every call). A test that depends on one of them proves only how the
 //! client handles that answer, not that the provider gives it:
 //!
 //! - a missing or wrong token answers `401`, code `10000`;
-//! - an unknown zone answers `404`, code `7003` (the code and text are the schema's example of
-//!   a failure; the status is invented), on every zone path;
-//! - a delete of an unknown record answers `404`, code `81044`;
 //! - a create of a record that exists (same zone, name, type and content) answers `400`, code
 //!   `81058` (the client does not read the code: it reads again after any refused create);
-//! - a create that breaks the documented rules (name outside the zone, bad TTL, unquoted or
-//!   over-long TXT content, a missing field) answers `400`, code `9000`;
+//! - a create that breaks the documented rules (name outside the zone, bad TTL, a missing
+//!   field) answers `400`, code `9000`, and so does TXT content in double quotes that is not
+//!   a sequence of quoted strings of at most 255 octets each with no escape but `\"`, `\\`
+//!   and `\DDD` (no other form was tried against the API), and empty TXT content;
 //! - a `per_page` outside the documented range answers `400`, code `9000`;
-//! - the page count of an empty listing is `0`;
 //! - a zone that is not `active` is listed with its status and its record paths answer as
 //!   usual;
 //! - a host name in `content` or `data.target` must be lowercase letters, digits, `-`, `_` and
@@ -75,7 +91,8 @@
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`CloudflareMock::changes`], each record of a name and type grouped into one rrset, and a
 //! [`link`](crate::link::link) serves them over DNS. The published form of a record: its
-//! `content`, a host name with the trailing dot added (CNAME, NS, PTR), MX as
+//! `content` (TXT content without double quotes as one quoted string, see above; in pieces of
+//! 255 octets when it is longer, which is invented), a host name with the trailing dot added (CNAME, NS, PTR), MX as
 //! `<priority> <host>.`, SRV as `<priority> <weight> <port> <target>.`; the TTL of the set is the
 //! smallest TTL of its records, none when every record's TTL is automatic (`1`). A proxied
 //! record is published with its own content (the mock has no proxy addresses), and the status of
@@ -144,7 +161,7 @@ pub struct Record {
     pub name: String,
     /// The record type.
     pub rtype: String,
-    /// The content as stored; TXT content is quoted.
+    /// The content as stored; quoted TXT content is in its normal form (module documentation).
     pub content: String,
     /// TTL in seconds; `1` is automatic.
     pub ttl: u32,
@@ -204,6 +221,15 @@ impl Record {
                     host(&target)
                 )
             }
+            "TXT" if !self.content.trim_start().starts_with('"') => {
+                let text: Vec<u8> = self.content.bytes().filter(|b| *b != b'\\').collect();
+                let strings: Vec<String> = text.chunks(255).map(quoted).collect();
+                if strings.is_empty() {
+                    "\"\"".to_owned()
+                } else {
+                    strings.join(" ")
+                }
+            }
             _ => self.content.clone(),
         }
     }
@@ -249,6 +275,8 @@ struct Inner {
     page_cap: Option<usize>,
     /// When set, the record listing ignores its `name` and `type` filters.
     ignore_filters: bool,
+    /// When set, a record path under an unknown zone identifier answers `404`.
+    unknown_zone_not_found: bool,
 }
 
 impl Inner {
@@ -263,6 +291,7 @@ impl Inner {
             next_id: 0,
             page_cap: None,
             ignore_filters: false,
+            unknown_zone_not_found: false,
         };
         for name in &seed.zones {
             let id = inner.new_id();
@@ -466,6 +495,22 @@ impl Control {
         }
     }
 
+    /// Deletes zone `name` with its records, as its owner would: its identifier is then one
+    /// the mock does not know, and a lookup by name finds nothing.
+    pub fn remove_zone(&self, name: &str) {
+        let name = normalize(name);
+        self.change(|inner| {
+            let ids: Vec<String> = inner
+                .zones
+                .iter()
+                .filter(|z| z.name == name)
+                .map(|z| z.id.clone())
+                .collect();
+            inner.zones.retain(|z| z.name != name);
+            inner.records.retain(|r| !ids.contains(&r.zone_id));
+        });
+    }
+
     /// Deletes zone `name` and creates it again under a new identifier, with the same records
     /// (under new record identifiers). Returns the new zone identifier.
     ///
@@ -505,6 +550,13 @@ impl Control {
     /// the zone (a test switch for a filter looser than documented, not an invented answer).
     pub fn set_ignore_filters(&self, ignore: bool) {
         lock(&self.state).ignore_filters = ignore;
+    }
+
+    /// Makes a record path under a zone identifier the mock does not know answer `404`, code
+    /// `7003`, instead of the observed `403`, code `10000` (module documentation): a test
+    /// switch for the client's handling of a `404`, which the API was never seen to give.
+    pub fn set_unknown_zone_not_found(&self, not_found: bool) {
+        lock(&self.state).unknown_zone_not_found = not_found;
     }
 
     /// Every record.
@@ -646,8 +698,14 @@ fn bad_request(message: &str) -> Response {
     failure(StatusCode::BAD_REQUEST, 9000, message)
 }
 
-fn unknown_zone() -> Response {
-    failure(StatusCode::NOT_FOUND, 7003, "No route for the URI")
+/// The answer of a record path under a zone identifier the mock does not know (module
+/// documentation).
+fn unknown_zone(inner: &Inner) -> Response {
+    if inner.unknown_zone_not_found {
+        failure(StatusCode::NOT_FOUND, 7003, "No route for the URI")
+    } else {
+        failure(StatusCode::FORBIDDEN, 10000, "Authentication error")
+    }
 }
 
 /// A success answer; `info` is the `result_info` of a listing.
@@ -709,6 +767,17 @@ fn page_of(items: &[Value], per_page: usize, page: usize) -> (Vec<Value>, Value)
         .take(per_page)
         .cloned()
         .collect();
+    if page > total_pages && total_pages > 0 {
+        // A page past the end, as observed (module documentation).
+        let info = json!({
+            "page": page,
+            "per_page": per_page,
+            "count": 0,
+            "total_count": 0,
+            "total_pages": 1,
+        });
+        return (slice, info);
+    }
     let info = json!({
         "page": page,
         "per_page": per_page,
@@ -754,7 +823,7 @@ async fn records_list(
         return response;
     }
     if inner.zone(&zone).is_none() {
-        return unknown_zone();
+        return unknown_zone(&inner);
     }
     let (per_page, page) = match paging(&query, inner.page_cap, (1, 5_000_000, 100)) {
         Ok(paging) => paging,
@@ -778,42 +847,61 @@ async fn records_list(
     success(json!(items), Some(info))
 }
 
-/// TXT content must consist of quoted character strings of at most 255 bytes each.
-fn valid_txt_content(content: &str) -> bool {
-    let mut rest = content.trim();
-    if rest.is_empty() {
-        return false;
+/// One character-string in zone-file form: `"` and `\\` escaped, octets outside printable
+/// ASCII as `\DDD`.
+fn quoted(bytes: &[u8]) -> String {
+    let mut out = String::from("\"");
+    for &b in bytes {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(char::from(b)),
+            _ => out.push_str(&format!("\\{b:03}")),
+        }
     }
+    out.push('"');
+    out
+}
+
+/// TXT content as the mock stores it (module documentation): content without double quotes as
+/// sent; quoted character strings of at most 255 octets each in their normal form. `None` for
+/// content the mock refuses.
+fn stored_txt_content(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with('"') {
+        return Some(content.to_owned());
+    }
+    let mut strings = Vec::new();
+    let mut rest = trimmed;
     while !rest.is_empty() {
-        let Some(after) = rest.strip_prefix('"') else {
-            return false;
-        };
-        let mut bytes = 0;
-        let mut escaped = false;
-        let mut end = None;
-        for (i, c) in after.char_indices() {
-            if escaped {
-                escaped = false;
-                bytes += c.len_utf8();
-            } else if c == '\\' {
-                escaped = true;
-                bytes += 1;
-            } else if c == '"' {
-                end = Some(i);
-                break;
-            } else {
-                bytes += c.len_utf8();
+        let mut chars = rest.strip_prefix('"')?.chars();
+        let mut octets: Vec<u8> = Vec::new();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => match chars.next()? {
+                    c @ ('"' | '\\') => octets.push(u8::try_from(c).ok()?),
+                    d if d.is_ascii_digit() => {
+                        let digits: String = [Some(d), chars.next(), chars.next()]
+                            .into_iter()
+                            .collect::<Option<String>>()?;
+                        octets.push(digits.parse::<u8>().ok()?);
+                    }
+                    _ => return None,
+                },
+                c => octets.extend(c.to_string().bytes()),
             }
         }
-        let Some(end) = end else {
-            return false;
-        };
-        if bytes > 255 {
-            return false;
+        if octets.len() > 255 {
+            return None;
         }
-        rest = after[end + 1..].trim_start();
+        strings.push(quoted(&octets));
+        rest = chars.as_str().trim_start();
     }
-    true
+    Some(strings.join(" "))
 }
 
 /// The record types this mock accepts in a write.
@@ -888,13 +976,18 @@ fn validate_fields(record: &mut Record) -> Result<(), Response> {
             return Err(bad_request("the TTL of a proxied record is automatic"));
         }
     }
+    if rtype == "TXT" {
+        let Some(stored) = stored_txt_content(&record.content) else {
+            return Err(bad_request("the content is not valid for the record type"));
+        };
+        record.content = stored;
+    }
     let content = record.content.as_str();
     let valid = match rtype {
         "A" => content.parse::<std::net::Ipv4Addr>().is_ok(),
         "AAAA" => content.parse::<std::net::Ipv6Addr>().is_ok(),
         "CNAME" | "NS" | "PTR" => valid_host(content),
         "MX" => valid_host(content) && record.priority.is_some(),
-        "TXT" => valid_txt_content(content),
         _ => true,
     };
     if !valid {
@@ -1024,7 +1117,7 @@ async fn record_create(
         return response;
     }
     let Some(zone_name) = inner.zone(&zone).map(|z| z.name.clone()) else {
-        return unknown_zone();
+        return unknown_zone(&inner);
     };
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
         return bad_request("the body is not JSON");
@@ -1077,7 +1170,7 @@ async fn record_update(
         return response;
     }
     if inner.zone(&zone).is_none() {
-        return unknown_zone();
+        return unknown_zone(&inner);
     }
     let Some(index) = inner
         .records
@@ -1125,7 +1218,7 @@ async fn record_delete(
         return response;
     }
     if inner.zone(&zone).is_none() {
-        return unknown_zone();
+        return unknown_zone(&inner);
     }
     let published = inner.published();
     let before = inner.records.len();
@@ -1137,4 +1230,96 @@ async fn record_delete(
     }
     inner.report(&published, Origin::Api);
     success(json!({"id": record}), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Record, page_of, stored_txt_content};
+    use serde_json::json;
+
+    /// Each form of TXT content that was tried against the API (module documentation), as
+    /// sent and as stored.
+    #[test]
+    fn txt_content_is_stored_as_observed() {
+        for (sent, stored) in [
+            ("plain", "plain"),
+            ("two words", "two words"),
+            ("semi;colon", "semi;colon"),
+            (r#""quoted plain""#, r#""quoted plain""#),
+            (r#""two words""#, r#""two words""#),
+            (r#""semi;colon""#, r#""semi;colon""#),
+            (r#""a\"b""#, r#""a\"b""#),
+            (r#""a\\b""#, r#""a\\b""#),
+            (r#"a"b"#, r#"a"b"#),
+            (r"a\b", r"a\b"),
+            (r#""caf\195\169""#, r#""caf\195\169""#),
+            ("\"caf\u{e9}\"", r#""caf\195\169""#),
+            ("caf\u{e9}", "caf\u{e9}"),
+            (r#""part one" "part two""#, r#""part one" "part two""#),
+            (r#""\065BC""#, r#""ABC""#),
+        ] {
+            assert_eq!(stored_txt_content(sent).as_deref(), Some(stored), "{sent}");
+        }
+        // Refusals the mock invents: forms that were not tried.
+        for sent in ["", r#""open"#, r#""a" b"#, r#""a\qb""#, r#""\999""#] {
+            assert_eq!(stored_txt_content(sent), None, "{sent}");
+        }
+        assert_eq!(
+            stored_txt_content(&format!("\"{}\"", "z".repeat(256))),
+            None
+        );
+    }
+
+    /// What is published for each form: quoted content as it is stored, unquoted content as
+    /// one string of its text without its backslashes.
+    #[test]
+    fn txt_content_is_published_as_observed() {
+        for (stored, published) in [
+            ("plain", r#""plain""#),
+            ("two words", r#""two words""#),
+            (r#"a"b"#, r#""a\"b""#),
+            (r"a\b", r#""ab""#),
+            ("caf\u{e9}", r#""caf\195\169""#),
+            (r#""a\\b""#, r#""a\\b""#),
+            (r#""part one" "part two""#, r#""part one" "part two""#),
+        ] {
+            let record = Record {
+                rtype: "TXT".into(),
+                content: stored.into(),
+                ..Record::bare()
+            };
+            assert_eq!(record.published_value(), published, "{stored}");
+        }
+    }
+
+    /// The `result_info` of the pages of 110 items by 100, of a page past the end, and of an
+    /// empty listing, as observed.
+    #[test]
+    fn result_info_is_as_observed() {
+        let items: Vec<serde_json::Value> = (0..110).map(|i| json!(i)).collect();
+        let (page, info) = page_of(&items, 100, 1);
+        assert_eq!(page.len(), 100);
+        assert_eq!(
+            info,
+            json!({"page": 1, "per_page": 100, "count": 100, "total_count": 110, "total_pages": 2})
+        );
+        let (page, info) = page_of(&items, 100, 2);
+        assert_eq!(page.len(), 10);
+        assert_eq!(
+            info,
+            json!({"page": 2, "per_page": 100, "count": 10, "total_count": 110, "total_pages": 2})
+        );
+        let (page, info) = page_of(&items, 100, 3);
+        assert!(page.is_empty());
+        assert_eq!(
+            info,
+            json!({"page": 3, "per_page": 100, "count": 0, "total_count": 0, "total_pages": 1})
+        );
+        let (page, info) = page_of(&[], 20, 1);
+        assert!(page.is_empty());
+        assert_eq!(
+            info,
+            json!({"page": 1, "per_page": 20, "count": 0, "total_count": 0, "total_pages": 0})
+        );
+    }
 }

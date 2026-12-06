@@ -27,6 +27,7 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     // `dns01.DefaultPropagationTimeout`, 60 seconds (challenge/dns01/dns_challenge.go).
     default_propagation_timeout: Some(Duration::from_secs(60)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -151,4 +152,6 @@ const CAPABILITIES: Capabilities = Capabilities {
     // is reported without a TTL (see the client's `records.rs`).
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: false,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

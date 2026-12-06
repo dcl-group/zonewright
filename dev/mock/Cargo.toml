@@ -80,6 +80,10 @@ base64 = { version = "0.23.1", optional = true }
 roxmltree = { version = "0.21.2", optional = true }
 
 # dns
+#
+# A bare version, that is a caret range, and the same one as in `dev/zonewright/Cargo.toml`: the
+# mock and the crate under test must resolve one copy of `hickory-proto`, together with the
+# application's own (design section 9.5).
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]

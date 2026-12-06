@@ -10,7 +10,7 @@ use crate::context::Context;
 use crate::error::Error;
 use crate::http::Endpoint;
 use crate::providers::stored::StoredForm;
-use crate::record::RrsetTtl;
+use crate::record::{RrsetTtl, Ttl};
 use crate::redact::Detail;
 
 /// Default API endpoint.
@@ -28,6 +28,12 @@ pub(super) const DEFAULT_BASE_URL: &str = "https://api.timeweb.cloud/api";
 pub(super) const TTL_MIN: u32 = 60;
 pub(super) const TTL_MAX: u32 = 86_400;
 
+/// The `ttl` setting's default, in seconds: the TTL the provider gives a record written without
+/// one.
+// Observed against the live API of Timeweb Cloud on 2026-12-06 (plain `POST`s and `PATCH`es
+// without `ttl`, `records.rs`, "TTL"): such a record is answered and listed with TTL 600.
+pub(super) const DEFAULT_TTL: u32 = 600;
+
 /// Settings of the Timeweb Cloud client: the non-secret part of its configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -35,11 +41,13 @@ pub(super) const TTL_MAX: u32 = 86_400;
 pub struct TimewebCloudConfig {
     /// API endpoint; default `https://api.timeweb.cloud/api`.
     pub base_url: String,
-    /// TTL of a new record: 60 to 86400 seconds, or `"provider_default"` (the default): no TTL
-    /// is sent and the provider chooses. A missing key and `null` mean the provider's default,
-    /// as they always have. The range is the client's own, and the one a requested TTL is
+    /// TTL of a new record: 60 to 86400 seconds, default 600, the TTL the provider itself gives
+    /// a record written without one. A missing key and `null` mean 600: they used to mean "the
+    /// provider's default", which is that number. `"provider_default"` is refused
+    /// (`Error::Config`): every record at the provider has a TTL of its own, and a read never
+    /// reports another state. The range is the client's own, and the one a requested TTL is
     /// checked against: the documentation states none.
-    #[serde(deserialize_with = "ttl_or_provider_default")]
+    #[serde(deserialize_with = "ttl_or_default")]
     pub ttl: RrsetTtl,
 }
 
@@ -47,26 +55,34 @@ impl Default for TimewebCloudConfig {
     fn default() -> TimewebCloudConfig {
         TimewebCloudConfig {
             base_url: DEFAULT_BASE_URL.to_owned(),
-            ttl: RrsetTtl::ProviderDefault,
+            ttl: default_ttl(),
         }
     }
 }
 
-/// `ttl`, with `null` read as the provider's default.
-fn ttl_or_provider_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RrsetTtl, D::Error> {
-    Ok(Option::<RrsetTtl>::deserialize(d)?.unwrap_or(RrsetTtl::ProviderDefault))
+fn default_ttl() -> RrsetTtl {
+    RrsetTtl::Explicit(Ttl::clamped(DEFAULT_TTL))
+}
+
+/// `ttl`, with `null` read as the default: a stored `null` meant "the provider's default",
+/// which is that number.
+fn ttl_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RrsetTtl, D::Error> {
+    Ok(Option::<RrsetTtl>::deserialize(d)?.unwrap_or_else(default_ttl))
 }
 
 impl TimewebCloudConfig {
     /// Checks everything that can be checked without the network. Error texts name the key,
     /// never its value.
     pub(super) fn validate(&self, ctx: &Context) -> Result<Settings, Error> {
-        if let RrsetTtl::Explicit(ttl) = self.ttl
-            && !(TTL_MIN..=TTL_MAX).contains(&ttl.as_secs())
-        {
-            return Err(config(
-                "ttl must be between 60 and 86400, or provider_default",
-            ));
+        match self.ttl {
+            RrsetTtl::Explicit(ttl) if (TTL_MIN..=TTL_MAX).contains(&ttl.as_secs()) => {}
+            RrsetTtl::Explicit(_) => return Err(config("ttl must be between 60 and 86400")),
+            RrsetTtl::ProviderDefault => {
+                return Err(config(
+                    "ttl cannot be provider_default: every record at the provider has a TTL of \
+                     its own (one written without a TTL gets 600)",
+                ));
+            }
         }
         Ok(Settings {
             api: Endpoint::parse("base_url", &self.base_url, ctx)?,
@@ -80,7 +96,7 @@ impl TimewebCloudConfig {
 pub(super) struct Settings {
     /// The API.
     pub(super) api: Endpoint,
-    /// TTL of a new record: a number, or the provider's choice.
+    /// TTL of a new record: always a number.
     pub(super) ttl: RrsetTtl,
 }
 

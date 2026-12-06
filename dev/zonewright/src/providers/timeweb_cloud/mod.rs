@@ -6,15 +6,57 @@
 //! feature `timeweb_cloud`.
 //!
 //! This version offers `check`, `list_zones`, the TXT value operations and the record-level
-//! operations for A, AAAA, CNAME, MX and TXT. The TXT value operations accept plain values only.
-//! The API's unit is the individual record with an identifier, so they create and delete single
-//! records and never write a foreign value (see `ValueGuarantee::PerValue`); a record-level
-//! replacement is several requests, creates before deletes.
+//! operations for A, AAAA, CNAME, MX, SRV (with the weight 0 only) and TXT. A TXT value is
+//! printable ASCII without quotes and backslashes, with no space at either end and no two
+//! spaces in a row, of any length. The API's unit is the individual record with an
+//! identifier, so they create and delete single records and never write a foreign value (see
+//! `ValueGuarantee::PerValue`); a record-level replacement is several requests, creates before
+//! deletes.
 //!
 //! Records are created and deleted with the provider's `v2` calls. Every read, of one name or
-//! of the whole zone, lists the zone and each of its subdomains, so a read of a name and the
-//! listing of the zone always agree; a record whose stated name could be at either of two names
-//! is never guessed at. The client keeps no state between operations.
+//! of the whole zone, lists the zone and each of its subdomains; a record whose stated name
+//! could be at either of two names is never guessed at. The client keeps no state between
+//! operations.
+//!
+//! What an application has to know about this provider, each observed against its live API on
+//! 2026-12-06 and described where the client deals with it:
+//!
+//! - **One kind of record stops the publication of the whole zone.** An SRV record whose
+//!   service belongs to a name that begins with an underscore (an owner such as
+//!   `_sip._tcp._p.example.org`) is accepted and listed by the API, and while it exists the
+//!   provider's name servers take no change of the zone: the SOA serial stands still and
+//!   nothing written afterwards is served. The client refuses to write such a record. One that
+//!   another writer made (the panel, another tool) has the same effect on everything this
+//!   client writes; deleting it, with `delete_rrset` of its name or by hand, lets the zone be
+//!   published again. `list_rrsets` reports such a record in `skipped` as an SRV entry under the
+//!   zone's name (`records.rs`).
+//! - A record at a name below the zone needs that name to be a "subdomain" of the domain,
+//!   unless the name's leftmost label begins with an underscore. The client adds the subdomain
+//!   when a create asks for it and never deletes one (`subdomains.rs`).
+//! - The provider puts a TXT record `v=spf1 include:_spf.timeweb.ru ~all` at every new
+//!   subdomain. The client deletes the one made for a subdomain it added, right away, and
+//!   leaves every other TXT record alone (`subdomains.rs`, with the window this leaves).
+//! - For a name without TXT records of its own the provider's name servers serve that SPF text
+//!   although the API lists no such record, so a TXT query for such a name is not empty
+//!   (`subdomains.rs`).
+//! - `list_rrsets` cannot find a record of a type other than TXT at a name that is neither the
+//!   zone nor one of the domain's subdomains, such as a CNAME at `_acme-challenge.www`;
+//!   `get_rrset` and every write do find it (`records.rs`).
+//! - An A or AAAA record at a name that begins with an underscore is accepted by the API and
+//!   never served by its name servers; the client refuses to write one. CNAME, MX and TXT
+//!   records at such names are served (`records.rs`).
+//! - A subdomain that is deleted takes its records with it; this client never deletes one
+//!   (`subdomains.rs`).
+//! - A wildcard name needs its own subdomain, like any other name (`records.rs`).
+//! - The API trims spaces at the ends of a TXT value and refuses quotes, backslashes and text
+//!   outside ASCII; the client refuses such a value before any request (`txt.rs`).
+//! - An SRV record has no weight: 0 is served, and only 0 can be written (`records.rs`).
+//! - Every record has a TTL of its own: the provider gives 600 to one written without a TTL, so
+//!   there is no "provider's default" to ask for, and the `ttl` setting defaults to 600
+//!   (`records.rs`).
+//! - A change took up to fifteen minutes to reach the slowest of the zone's name servers (869 s
+//!   in the longest wait observed), hence the default propagation timeout of 1200 s
+//!   (`meta.rs`).
 
 pub(crate) mod meta;
 
@@ -28,6 +70,8 @@ mod config;
 mod names;
 #[cfg(feature = "timeweb_cloud")]
 mod records;
+#[cfg(feature = "timeweb_cloud")]
+mod subdomains;
 #[cfg(feature = "timeweb_cloud")]
 mod txt;
 

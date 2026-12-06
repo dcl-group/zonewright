@@ -13,9 +13,9 @@ desired-state diffing, no scheduling, no audit and no metrics.
 
 ## Status
 
-Version 0.3.1. The provider clients are implemented and tested against mocks. One client, Selectel
-v2, is verified against the live API for TXT values, zone listing and the connection check; its
-record operations and the other clients are not yet.
+Version 0.3.1. The provider clients are implemented and tested against mocks. Ten clients are
+verified against the live API: Selectel v2, Gcore, Yandex Cloud, Yandex 360, nic.ru, reg.ru, Timeweb
+Cloud, Porkbun, Cloudflare and DigitalOcean; the other clients are not yet.
 
 [`PROVIDERS.md`](https://github.com/dcl-group/zonewright/blob/main/PROVIDERS.md) is the single list
 of providers, with the state of each client and the definition of "verified". Each provider reports
@@ -169,7 +169,12 @@ fn client_of_account(
 parses in any build, whatever features are enabled. The credentials are passed as one `SecretString`
 holding the JSON text, so a secret is never held in a plain string on its way to the client.
 `ProviderId::meta` describes the settings and credentials fields of a provider, for an application
-that builds its account form from them.
+that builds its account form from them: the kind of every field (`FieldKind`: text, a URL, an
+integer or a TTL with bounds, a JSON document), and in `ProviderMeta::constraints` the rules that
+involve several fields, such as "exactly one of `project_id` and `project_name`".
+`ProviderMeta::violated_constraints` checks a set of filled-in keys against them before the form is
+sent. The enums of the metadata are `#[non_exhaustive]`; the documentation of each says how to read
+a variant a later version adds.
 
 Build one client per stored account and keep it for as long as the account's settings and
 credentials stay the same; do not build one for every call. A client holds what it has learned: the
@@ -182,7 +187,9 @@ one context still take their turns on a name.
 
 `Error::kind` returns an `ErrorKind` with a stable snake_case identifier (`ErrorKind::as_str`) that
 an application can map to its own error codes. `ErrorKind::ALL` lists every kind, so that a test of
-that mapping notices a kind added by a newer version.
+that mapping notices a kind added by a newer version. `Error::detail` returns the text of the error
+without the prefix of its kind, for the kinds that carry one: bounded, without control characters,
+and scrubbed of the client's secrets.
 
 ### Inspector
 
@@ -252,6 +259,200 @@ list are the application's choice, loopback and private addresses included; `Ins
 only an address no query can be sent to (port 0, the unspecified address, a multicast address), with
 `InspectorError::Config`.
 
+#### Finding the name servers
+
+`InspectorConfig::discovery` chooses how the name servers of a zone are found:
+
+| `NsDiscovery`      | The name servers come from                                                     |
+| ------------------ | ------------------------------------------------------------------------------ |
+| `Recursive`        | the resolvers of `InspectorConfig::resolvers` (the default; three public ones) |
+| `Static(servers)`  | the list the application gives, used as given                                  |
+| `from_root()`      | the delegations, followed from the root servers down to the zone; no resolver  |
+| `Iterative(roots)` | the same, starting at root hints of the application's choice                   |
+
+Discovery from the root asks the root servers, then the servers each referral names, until a server
+of the zone gives the zone's NS set with authority; the address of every name server is established
+the same way. Nothing a resolver has cached is involved, and no third party is asked about the zone.
+Glue only shows the way down: it is used for names the referring server answers for, in the address
+families of `InspectorConfig::ip_families`, and only where the address policy accepts the address. A
+discovery asks at most 160 questions, within `discovery_timeout`. The root hints compiled into the
+crate are `inspector::ROOT_SERVERS`.
+
+The crate does not fall back from the root to the resolvers on its own. A discovery that fails says
+why in `InspectorError::NoNameServers { cause, .. }`: `DiscoveryFailure::RootUnreachable` when no
+root server gave a usable answer (none answered, or the network answers DNS itself), `NotDelegated`
+when a server answered with authority that the name is not a delegated zone, `TimedOut`, or `Other`.
+The application decides what follows; `Inspector::query_recursive` asks the configured resolvers,
+which discovery from the root does not use.
+
+#### One source and one deadline for a check
+
+`Inspector::discover` returns the name servers of a zone together with where the list came from
+(`NsSource::Static`, `Recursive` or `Iterative`). `observe_at` and `wait_at` then ask exactly those
+servers, without discovering again, so a check made of several calls reads every row from one list;
+`Report::source` names the source of a wait. `Inspector::within(budget)` gives a group of calls one
+deadline: discovery, the questions, a wait, and the links of a CNAME chain followed through it. A
+wait through it (`Within::wait`, `Within::wait_at`) ends at the earlier of its own timeout and the
+deadline, and `Report::deadline_reached` says when it was the deadline.
+
+```rust,no_run
+use std::time::Duration;
+use zonewright::dns01::follow_cname;
+use zonewright::inspector::{
+    Answer, DiscoveryFailure, Inspector, InspectorConfig, InspectorError, NsDiscovery, Question,
+};
+use zonewright::{DomainName, RecordType};
+
+async fn check_zone() -> Result<(), Box<dyn std::error::Error>> {
+let mut config = InspectorConfig::default();
+config.discovery = NsDiscovery::from_root();
+let inspector = Inspector::new(config)?;
+let zone = DomainName::parse("example.org")?;
+let questions = [
+    Question::new(zone.clone(), RecordType::MX),
+    Question::new(DomainName::parse("_dmarc.example.org")?, RecordType::TXT),
+];
+
+// Eight seconds for everything this check asks.
+let check = inspector.within(Duration::from_secs(8));
+let chain = follow_cname(&check, &DomainName::parse("mail.example.org")?, 8).await;
+match check.discover(&zone).await {
+    Ok(servers) => {
+        println!("name servers found through {}", servers.source());
+        for (server, answers) in check.observe_at(&servers, &questions).await? {
+            for (question, answer) in questions.iter().zip(&answers) {
+                let said = match answer {
+                    Answer::Records { records, .. } => format!("{} value(s)", records.len()),
+                    Answer::NoData | Answer::NxDomain => "no such record".to_owned(),
+                    Answer::Cname(target) => format!("an alias of {target}"),
+                    other => format!("no answer to go by: {other:?}"),
+                };
+                println!("{:?} {} {}: {said}", server.addr, question.name, question.rtype);
+            }
+        }
+    }
+    Err(InspectorError::NoNameServers { cause: DiscoveryFailure::RootUnreachable, .. }) => {
+        // The application's choice: ask the configured resolvers and say so.
+        for (resolver, answer) in check.query_recursive(&questions[0]).await {
+            println!("resolver {resolver}: {answer:?}");
+        }
+    }
+    Err(err) => return Err(err.into()),
+}
+if check.remaining().is_zero() {
+    println!("the budget ran out: rows without an answer may only have been cut short");
+}
+# let _ = chain;
+Ok(())
+}
+```
+
+What one server said is an `Answer`, and its variants keep "there is no such record" apart from "no
+answer was obtained":
+
+| `Answer`                       | Meaning                                                                         |
+| ------------------------------ | ------------------------------------------------------------------------------- |
+| `Records { ttl, records, .. }` | the rrset, values in canonical text, sorted, without duplicates                 |
+| `NoData`                       | the name exists and has no rrset of the type                                    |
+| `NxDomain`                     | the name does not exist                                                         |
+| `Cname(target)`                | the name is an alias; the server did not answer the question itself             |
+| `Refused`                      | the server refused the question                                                 |
+| `ServFail`                     | the server failed to answer                                                     |
+| `NotAuthoritative`             | an answer without the AA flag, or a referral: the server does not hold the zone |
+| `Timeout`                      | no answer within `query_timeout`, or before the deadline of `within`            |
+| `Failed(text)`                 | another response code, a malformed message, a network error                     |
+| `NotAsked(reason)`             | the server was not asked (no address in the families, or an address refused)    |
+
+Only the first three say something about the record; the rest satisfy no expectation, absence
+included. The inspector reads any record type: values are `RecordData` in the same canonical text a
+provider client returns, including PTR and NS in zones under `in-addr.arpa` and `ip6.arpa`.
+
+#### The zone of a name, and CNAME chains
+
+`Inspector::discover` takes a zone apex. For a name whose zone is not known (a mail exchanger, a PTR
+name, a subdomain), `Inspector::discover_zone_of(name)` finds the zone and its name servers in one
+call, in every discovery mode; `Discovery::zone()` of the result is the apex. The name does not have
+to exist, and a name below a delegated child zone belongs to the child.
+
+`Inspector::resolve(question)` asks a question at the name servers and follows CNAME records, also
+into other zones, up to `InspectorConfig::max_cname_links` links (default 8). The result lists every
+name asked with its zone, the source of the server list and the answer of each server, so a check
+can show where an answer came from:
+
+```rust,no_run
+use std::time::Duration;
+use zonewright::inspector::{ChainEnd, Inspector, InspectorConfig, NsDiscovery, Question};
+use zonewright::{DomainName, RecordType};
+
+# async fn check() -> Result<(), Box<dyn std::error::Error>> {
+let mut config = InspectorConfig::default();
+config.discovery = NsDiscovery::from_root();
+let inspector = Inspector::new(config)?;
+let host = DomainName::parse("www.example.org")?;
+// Ten seconds for the whole chain.
+let found = inspector
+    .within(Duration::from_secs(10))
+    .resolve(&Question::new(host, RecordType::A))
+    .await?;
+for link in &found.links {
+    println!("{} is in {} (servers from {})", link.name, link.zone(), link.source());
+    if !link.servers_agree() {
+        println!("  the servers of {} do not agree", link.zone());
+    }
+    for (server, answer) in &link.answers {
+        println!("  {:?}: {answer:?}", server.addr);
+    }
+}
+match &found.end {
+    ChainEnd::Answered => { /* found.answers() are the rows of the last name */ }
+    other => println!("the chain did not end in an answer: {other:?}"),
+}
+# Ok(())
+# }
+```
+
+With discovery from the root, a zone that is delegated to servers none of which answers for it is
+still a list, the one its parent holds, so that the rows can say what is wrong.
+`Discovery::from_delegation()` and `Report::from_delegation` are true for such a list; an
+application that requires the zone's own NS set checks them.
+
+A name server whose address is in a private range is not asked by default: it is a row with
+`NameServer::not_asked` set, and `Answer::NotAsked(reason)` in a round, in a report and in a link.
+`InspectorConfig::allow_private_addresses` lets the private ranges be asked.
+
+With discovery from the root, `InspectorConfig::root_unreachable_ttl` (off by default; 60 s is a
+reasonable value) makes the inspector remember that the root was found unreachable, so that an
+application that falls back to resolvers pays the timeouts once per period and not once per check; a
+remembered failure has `remembered: Some(age)` in `InspectorError::NoNameServers`.
+
+#### Test stands
+
+To send every question of the inspector to one stub DNS server, make the stub the only entry of
+`InspectorConfig::resolvers` and the only server of `NsDiscovery::Static`, and set
+`accept_static_without_aa` if the stub never sets the AA flag. Discovery then asks nobody, the
+rounds and waits ask the stub, and the CNAME lookup and `query_recursive` ask the stub as the
+resolver; the inspector has no other address to send to. `discover_zone_of` and `resolve` ask the
+stub which zone a name belongs to, so for them the stub has to answer a SOA question with the zone's
+SOA record, in the answer or in the authority section of a negative answer. Root hints are a setting
+too (`NsDiscovery::Iterative(vec![stub])`) for a test of the descent itself; what a referral names
+is asked on port 53 and through the address policy, as in production. The crate `zonewright-mock`
+has such a server (`dns::DnsMock`).
+
+#### What the feature brings into a build
+
+Two promises to an application that enables `inspector` and no provider:
+
+- The build holds no HTTP stack, no TLS stack and no provider code: no `reqwest`, `hyper`, `rustls`,
+  `aws-lc-rs`, `ring` or OpenSSL, and nothing that needs a C compiler. Its dependencies are
+  `hickory-proto` (message encoding only), `futures-util`, `fastrand`, `tracing` and `tokio` with
+  sockets, on top of the crate's core. Check it with
+  `cargo tree -p zonewright --no-default-features --features inspector -e normal`; a test of the
+  crate runs the same command.
+- The requirement on `hickory-proto` is a compatible range (`"0.26.3"`, that is `^0.26.3`), never a
+  pinned version, so an application that itself depends on a later `0.26` release resolves one copy.
+  No `hickory` type appears in the crate's public API. A move to the next incompatible `hickory`
+  line comes with a release that raises the crate's second version number.
+
 ### DNS-01 for a delegated challenge
 
 When `_acme-challenge.www.example.org` is a CNAME into another zone, the TXT value belongs at the
@@ -280,14 +481,23 @@ account and removed with `remove_txt_value` after validation.
 Every network call has a timeout (`ContextOptions::connect_timeout` and `request_timeout`), and only
 idempotent requests are retried, a bounded number of times. An operation as a whole has no deadline
 of its own: an application that wants one wraps the call in its own timeout and drops the future.
-Dropping is safe. After a dropped write, and after a failed one whose error says so
-(`Error::maybe_applied()`), the outcome at the provider is unknown, and repeating the same call
-converges on the same state: a repeated `add_txt_value` answers `AlreadyPresent` (`Accepted` at
-acme-dns, whose records cannot be read), a repeated `remove_txt_value` `NotPresent`, a repeated
-`set_rrset` `Unchanged`. One provider needs care: nic.ru stages changes and publishes them with a
-commit, and a zone left with staged changes by an operation that was dropped in mid-request is
-refused by later operations until the staged changes are committed or rolled back in the provider's
-panel.
+Dropping is safe where `Capabilities::cancel_safe` is true, which it is for every provider but one.
+After a dropped write, and after a failed one whose error says so (`Error::maybe_applied()`), the
+outcome at the provider is unknown, and repeating the same call converges on the same state: a
+repeated `add_txt_value` answers `AlreadyPresent` (`Accepted` at acme-dns, whose records cannot be
+read), a repeated `remove_txt_value` `NotPresent`, a repeated `set_rrset` `Unchanged`. The one
+provider whose `cancel_safe` is false is nic.ru: it stages changes and publishes them with a commit,
+and a zone left with staged changes by a write that was dropped part-way is refused by later
+operations until the staged changes are committed or rolled back in the provider's panel. An
+application that serves nic.ru runs each write in a task of its own that nothing cancels and puts
+its timeout around waiting for the task.
+
+The crate has no call that says whether a dropped write, or one whose error left the outcome open,
+is still in flight at the provider: it keeps no state of a call that ended. The application waits
+for the call instead of dropping it, or reads the rrset (`get_rrset`) and repeats the write.
+
+The number of attempts of a request (three, for idempotent requests) is fixed, and the TLS
+configuration is the crate's own; `ContextOptions` lists what can be adjusted.
 
 ### Futures and stack
 

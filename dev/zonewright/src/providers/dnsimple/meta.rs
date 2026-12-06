@@ -25,6 +25,7 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     // `dns01.DefaultPropagationTimeout`, 60 seconds (challenge/dns01/dns_challenge.go).
     default_propagation_timeout: Some(Duration::from_secs(60)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -44,9 +45,12 @@ const FIELDS: &[ConfigField] = &[
         key: "account_id",
         secret: false,
         required: false,
+        // The largest bound an integer field can state (`FieldKind::Integer`), which is also
+        // the largest identifier the client accepts (`config.rs`). The identifiers DNSimple
+        // issues are far below it.
         kind: FieldKind::Integer {
             min: 1,
-            max: i64::MAX,
+            max: FieldKind::MAX_SAFE_INTEGER,
         },
         default: None,
         label: "Account ID",
@@ -120,4 +124,6 @@ const CAPABILITIES: Capabilities = Capabilities {
     // `ttl` is a required member of every record in an answer (OpenAPI `ZoneRecord`).
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: false,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

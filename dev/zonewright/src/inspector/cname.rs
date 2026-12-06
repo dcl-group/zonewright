@@ -7,7 +7,7 @@ use futures_util::stream::FuturesUnordered;
 
 use super::answer::{Classified, Mode};
 use super::exchange::{Ask, Transport};
-use super::{Answer, Engine, Inspector};
+use super::{Answer, Engine, Inspector, Until};
 use crate::dns01::{CnameLookup, LookupError};
 use crate::name::{DomainName, TargetName};
 use crate::record::RecordType;
@@ -131,6 +131,15 @@ fn verdict(
 
 impl<T: Transport> Engine<T> {
     pub(crate) async fn cname(&self, name: &DomainName) -> Result<Option<DomainName>, LookupError> {
+        self.cname_until(name, None).await
+    }
+
+    /// The lookup, ended by `until`: a resolver without an answer by then gave no vote.
+    pub(crate) async fn cname_until(
+        &self,
+        name: &DomainName,
+        until: Until,
+    ) -> Result<Option<DomainName>, LookupError> {
         let ask = Ask {
             name: TargetName::from(name).wire().to_vec(),
             rtype: RecordType::CNAME.code().unwrap_or(5),
@@ -148,7 +157,7 @@ impl<T: Transport> Engine<T> {
         for (position, resolver) in resolvers.iter().enumerate() {
             pending.push(async move {
                 let classified = self
-                    .ask_classified(*resolver, ask, Mode::Resolver { follow: false })
+                    .ask_classified(*resolver, ask, Mode::Resolver { follow: false }, until)
                     .await;
                 (position, said(classified))
             });

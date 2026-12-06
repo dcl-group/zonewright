@@ -1,86 +1,148 @@
 //! Mock of the Timeweb Cloud API: domains, their subdomains and DNS records, with the `v2`
-//! record create, update and delete, the `v1` listings and the `v1` domain answer.
+//! record create, update and delete, the `v1` listings, the `v1` domain answer and the `v1`
+//! calls that add and delete a subdomain.
 //!
-//! Shapes follow the provider's public API description, <https://timeweb.cloud/api-docs> (the
-//! OpenAPI document it is rendered from), the same source the client cites:
+//! By default the mock answers the way the live API was observed to answer on 2026-12-06 (plain
+//! requests of a probe against one zone, the source the client cites in its `api.rs`), and the
+//! provider's public API description, <https://timeweb.cloud/api-docs> (the OpenAPI document it
+//! is rendered from), where nothing was observed. What is neither is invented, listed below and
+//! marked so; a test that depends on an invented answer proves only how the client handles that
+//! answer, not that the provider gives it.
+//!
+//! # Observed against the live API on 2026-12-06 (the default)
+//!
+//! - `GET /api/v1/domains/{fqdn}/dns-records` for a domain holds every TXT record of the domain,
+//!   whatever its name, as `{"data": {"subdomain": …, "value": …}, "id", "ttl", "type": "TXT",
+//!   "fqdn": "<domain>"}` with `data.subdomain` relative to the domain and `null` at the domain
+//!   itself. Of the other records of names below the domain it holds the SRV records only, each
+//!   without `data.subdomain` and with the domain in `fqdn`, so without its name. For a name below a
+//!   domain it holds the records of the other types at exactly that name (not the TXT records
+//!   there, not the records of names below it), each without `data.subdomain` and with `fqdn`,
+//!   the name that was asked. It is `200` for a subdomain without such records and for a name
+//!   that is no subdomain but holds a record of any type (with an empty list when all it holds
+//!   is TXT), and `404` `not_found` "Domain not found" for a name with nothing
+//!   ([`SubdomainForm::Observed`]).
+//! - An SRV record is created through the path of the name its service belongs to, with
+//!   `service`, `protocol`, `priority`, `port` and `host`; a body with `weight` is `400`
+//!   `bad_request` with the message `["property weight should not exist"]`. It is listed in the
+//!   listing of that name as `{"data": {"host", "port", "priority", "protocol", "service"},
+//!   "id", "ttl", "type": "SRV", "fqdn"}`, the protocol in upper case and without `value`, and
+//!   with the same identifier in the listing of `<service>.<protocol>.<name>`, with that longer
+//!   name as `fqdn`. It is published at the longer name with the weight 0.
+//! - A create at a name below the domain whose leftmost label does not begin with an underscore
+//!   needs the name to be a subdomain: otherwise `404` `domain_not_found` "Domain not found",
+//!   for every type. A name whose leftmost label begins with an underscore needs none and does
+//!   not become one ([`SubdomainRule::Observed`]).
+//! - `POST /api/v1/domains/{fqdn}/subdomains/{subdomain}` is `201` with `subdomain` (`fqdn`,
+//!   `id`, `linked_ip`), and `409` `entity_already_exists` "Entity already exists" for a
+//!   subdomain that exists. A new subdomain gets a TXT record `v=spf1 include:_spf.timeweb.ru
+//!   ~all` with an identifier of its own ([`Control::set_subdomain_spf`] turns that off).
+//!   `DELETE` of the same path is `204` and deletes the records of the subdomain with it. A name
+//!   that begins with an underscore cannot be made a subdomain: `400` `bad_subdomain_name`. For
+//!   a domain the account does not hold both calls are `404` `entity_not_found`.
+//! - A delete or an update through the path of a name that does not exist (no subdomain, no
+//!   record of its own) is `404` `domain_not_found`. An SRV record created through an underscore
+//!   name that is no subdomain does not make that name exist: its listing is `404`, and the
+//!   record is deleted through the path of its owner name.
+//! - A record created without `ttl` has TTL 600, in the create's answer and in the listings; an
+//!   update without `ttl` sets the TTL to 600 ([`Control::set_default_ttl`]).
+//! - `limit` up to 500 is accepted; above it the answer is `400` `bad_request` with the message
+//!   `["limit must not be greater than 500"]`. `offset` skips that many records, and
+//!   `meta.total` counts all the records of the listing on every page.
+//! - A TXT value with `"`, with `\` or outside ASCII is `400` `validation_error` "Validation
+//!   error"; values with spaces, with `;` and of 300 characters are accepted. Spaces at the ends
+//!   of a TXT value are trimmed: the answer, the listing and what is published state the value
+//!   without them. A value of more than 255 octets is published as strings of 255.
+//! - An A or AAAA record at a name that begins with an underscore and is no subdomain is
+//!   accepted and listed, and not published: the name servers never served it. CNAME, MX and TXT
+//!   records at such names are published.
+//! - A wildcard name (`*.w`) is a name like any other: it needs its own subdomain, which the
+//!   call that adds a subdomain takes, and is listed by its own name.
+//! - A delete and an update of a record identifier that does not exist are `404`
+//!   `dns_record_not_found` "DNS record not found".
+//! - The answer to a create and to an update: `dns_record` with `id`, `type`, `fqdn` of the
+//!   domain, `ttl` and `data` with the type's fields and the `subdomain` relative to the domain,
+//!   absent at the domain itself.
+//! - The error body: `{status_code, error_code, message, response_id}`; `message` is an array
+//!   of strings in a `bad_request` and a string in the other errors seen.
+//! - MX and CNAME values are stored and listed as sent, without a trailing dot, and published
+//!   as absolute names.
+//!
+//! # From the API description
 //!
 //! - `GET /api/v1/domains` (`getDomains`): `limit` (integer, default 100), `offset` (integer,
 //!   default 0); the answer holds `meta.total` and `domains`, each with `fqdn` and `subdomains`
 //!   (each with `fqdn`, `id`, `linked_ip`).
-//! - `GET /api/v1/domains/{fqdn}/dns-records` (`getDomainDNSRecords`): `fqdn` is the full name of
-//!   a domain or a subdomain; `limit`, `offset`; the answer holds `meta.total` and `dns_records`
-//!   with `type`, `id` (a number, nullable), `ttl` and `data` (`subdomain`, `value`); documented
-//!   errors `400`, `401`, `404`, `429`, `500`.
-//! - `POST /api/v2/domains/{fqdn}/dns-records` (`createDomainDNSRecordV2`): `fqdn` is the domain
-//!   for a record at the apex, else the full name of the subdomain. The body is one of the
-//!   documented per-type objects: `type` and `value` required for `A`, `AAAA`, `TXT`, `CNAME`;
-//!   `type`, `value` and `priority` for `MX`; `type`, `service`, `protocol`, `priority`, `port`
-//!   and `host` for `SRV`; `ttl` optional everywhere, `app_id` optional for `A`. `201` with a
-//!   `dns_record` (`id`, `type`, `fqdn` of the main domain, `data` with `value` and the
-//!   `subdomain` relative to the main domain, absent at the apex, `ttl`); documented errors
-//!   `400`, `401`, `404`, `409`, `429`, `500`.
-//! - `DELETE /api/v2/domains/{fqdn}/dns-records/{record_id}` (`deleteDomainDNSRecordV2`):
-//!   `record_id` an integer; `204`; documented errors `400`, `401`, `404`, `429`, `500`.
-//! - `PATCH /api/v2/domains/{fqdn}/dns-records/{record_id}` (`updateDomainDNSRecordV2`): the
-//!   body is the create's per-type object, checked the same way; `200` with `dns_record`;
-//!   documented errors `400`, `401`, `404`, `409`, `429`, `500`.
 //! - `GET /api/v1/domains/{fqdn}` (`getDomain`): `domain` with `fqdn`, `id` and `subdomains`
-//!   (each with `fqdn`, the full name, `id` and `linked_ip`), plus `response_id`; `404` for a name
-//!   that is not a domain of the account.
-//! - Values per type: A an IPv4 address, AAAA an IPv6 address (the create objects' descriptions);
-//!   the listing states `data.priority` for a record that has one (the `dns-record` schema).
-//! - Every error body is `{status_code, error_code, message, response_id}`; `Authorization:
-//!   Bearer <token>` is required.
+//!   (each with `fqdn`, the full name, `id` and `linked_ip`), plus `response_id`.
+//! - The per-type objects of the create and the update: `type` and `value` required for `A`,
+//!   `AAAA`, `TXT`, `CNAME`; `type`, `value` and `priority` for `MX`; `type`, `service`,
+//!   `protocol`, `priority`, `port` and `host` for `SRV`; `ttl` optional everywhere, `app_id`
+//!   optional for `A`. A an IPv4 address, AAAA an IPv6 address.
+//! - `Authorization: Bearer <token>` is required.
 //!
 //! The deprecated `v1` create and delete are not served: a client that sends them gets `405` (the
 //! listing's path exists for `GET` only) or `404`.
 //!
-//! Answers this mock invents because the documentation is silent, each chosen so that a client
-//! cannot rely on a lenient reading. A test that depends on one of them proves only how the
-//! client handles that answer, not that the provider gives it:
+//! # Invented
 //!
-//! - the form in which a listing states a record's `subdomain`: relative to the main domain with
-//!   `null` for the apex (the default, as the `v2` record schema describes it), or the full name
-//!   ([`SubdomainForm`]);
-//! - which records a listing holds: the listing of a domain holds every record of the domain,
-//!   subdomains included; the listing of a subdomain holds the records at that name and at every
-//!   name below it; a listing of a name that is neither a domain of the account nor a subdomain
-//!   of one is `404`;
-//! - [`Control::remove_subdomain`] removes a subdomain and leaves its records, so that they are
-//!   listed by the domain's listing only (a state the documentation rules out, for tests of a
-//!   client that must not guess);
-//! - a create at a name that is not yet a subdomain creates the subdomain (lego creates records
-//!   at challenge names without creating a subdomain first), unless
-//!   [`Control::set_require_subdomain`] makes it `404`, as the documentation's "created
-//!   beforehand" could mean; a subdomain stays when its last record is deleted;
+//! Answers the mock gives where nothing was observed and the description is silent:
+//!
+//! - in the observed listings: a record of a type other than TXT at the domain itself is in the
+//!   domain's listing, in the form of a name's listing (no `data.subdomain`, `fqdn` the
+//!   domain); an SRV record created through the domain's path likewise;
+//! - what an SRV record whose service belongs to an underscore name does to the zone: the live
+//!   name servers were observed to take no change of the zone while such a record exists; the
+//!   mock goes on publishing everything, that record included;
+//! - that an SRV record is deleted and updated through the path of its owner name as well as
+//!   through the path of the name it was created through, when that name exists (each was
+//!   observed for one kind of name only);
+//! - what a body key outside the type's object is answered with, for keys other than `weight`
+//!   of SRV: the same `400` with "property … should not exist";
+//! - an SRV record follows the rule of every type about subdomains, by the name of its path; a
+//!   service is stored as sent, a protocol in upper case;
+//! - an update checks its body like a create (the TXT validation included) and changes the
+//!   fields of the record's type; an update whose `type` differs from the record's is `400`;
+//! - a `limit` below 1, an `offset` below 0, and a `limit` or `offset` that is not an integer
+//!   are `400`;
+//! - a `ttl` that is not a non-negative integer and a `priority` or `port` that is not an
+//!   integer from 0 to 65535 are `400`;
+//! - a subdomain stays when its last record is deleted;
 //! - how a delete or an update addressed through the path of another name of the same domain is
-//!   answered: the documentation describes `fqdn` as the name of the domain or subdomain the
-//!   record is at and says nothing about other names. By default the record is found by its
-//!   identifier within the domain whatever subdomain the path names, so a client that addresses
-//!   the wrong name deletes or changes the record anyway (the destructive reading,
-//!   [`Addressing::RecordId`]); [`Control::set_addressing`] switches to `404` for a record that
-//!   is not at the name of the path ([`Addressing::OwnName`]);
-//! - a body key that the type's documented object does not have is refused with `400`;
-//! - `limit` above 100 or below 1, an `offset` below 0, and a `limit` or `offset` that is not an
-//!   integer are refused with `400`; `meta.total` counts all the records of the listing;
-//! - a `ttl` that is not a non-negative integer is refused with `400`; a record created without
-//!   `ttl` is listed without one (`null`);
-//! - a `priority` that is not an integer from 0 to 65535 is refused with `400`;
-//! - an update replaces the record's value, priority and TTL with those of the body: a body
-//!   without `ttl` leaves the record without one (the strict reading of "the record will be
-//!   updated with the information provided"); an update whose `type` differs from the record's,
-//!   or that names the record at another name, is `400` and `404`;
-//! - how an SRV record is listed: `value` holds the `host`, `priority` the priority, and the
-//!   other fields are not listed (the listing's schema has no field for them);
-//! - with [`Control::set_domain_listing_scope`] the listing of a domain holds only the records at
-//!   the domain itself, the other reading of "all records of a domain or subdomain";
-//! - the text and `error_code` of every error, the status of a delete of a missing record
-//!   (`404`), and that the mock never answers `409`;
-//! - a record can be listed with `id` as a whole float (`1001.0`, [`Control::set_float_ids`]) or
-//!   with a `null` id ([`Control::set_null_id`]), both allowed by the schema's `number`,
-//!   `nullable`.
+//!   answered. By default the record is found by its identifier within the domain whatever name
+//!   the path states, so a client that addresses the wrong name deletes or changes the record
+//!   anyway (the destructive reading, [`Addressing::RecordId`]); [`Control::set_addressing`]
+//!   switches to `404` for a record that is not at the name of the path
+//!   ([`Addressing::OwnName`]);
+//! - `404` with `not_found` for a domain the account does not have in the listings and the
+//!   domain's answer (the create's `domain_not_found` and the subdomain calls'
+//!   `entity_not_found` were observed); the texts of the errors that were not observed;
+//! - what the name servers serve for a name without TXT records: nothing. The live name servers
+//!   were observed to serve the SPF text there although the API lists no such record; the mock
+//!   publishes exactly the records it holds.
 //!
-//! Error texts are invented.
+//! # Not observed: kept to test that the client does not guess
+//!
+//! Answer switches for forms the description allows and the live API was not seen to give. They
+//! are off by default; a test sets the one it is about:
+//!
+//! - [`SubdomainForm::Relative`], [`SubdomainForm::Full`] and [`SubdomainForm::OwnFqdn`]: every
+//!   listing states every record it holds in one form, whatever the record's type: a
+//!   `data.subdomain` relative to the domain (`null` at the domain itself), a `data.subdomain`
+//!   that is the full name, or no `data.subdomain` and the record's full name in `fqdn`. With
+//!   these forms the listing of a domain holds every record of the domain, subdomains included
+//!   (or, with [`ListingScope::OwnName`], only the records at the domain itself); the listing of
+//!   a subdomain holds the records at that name and at every name below it; the listing of a
+//!   name that is no subdomain is `404`; and an SRV record is listed with its `host` in `value`
+//!   and its priority, nothing else;
+//! - [`SubdomainRule::Created`]: a create at a name that is not a subdomain makes it one (no TXT
+//!   record is added); [`SubdomainRule::Required`]: every name below the domain needs a
+//!   subdomain, also one that begins with an underscore;
+//! - [`Control::set_default_ttl`] with `None`: a record written without `ttl` has none and is
+//!   listed with `"ttl": null`;
+//! - [`Control::remove_subdomain`] removes a subdomain and leaves its records;
+//! - a record listed with `id` as a whole float (`1001.0`, [`Control::set_float_ids`]) or with a
+//!   `null` id ([`Control::set_null_id`]), both allowed by the schema's `number`, `nullable`.
 //!
 //! ```text
 //! let mock = TimewebCloudMock::start(Seed::standard()).await;
@@ -97,11 +159,12 @@
 //! domain), whether or not its subdomain is listed: the listings are the API's view, a DNS server
 //! answers every record of the zone. The form of a value: A and AAAA `value`; TXT `value`, the
 //! text itself, as one quoted character-string (split every 255 bytes); CNAME `value` with the
-//! trailing dot added (a host name in `value` is absolute); MX as `<priority> <host>.`; any other
-//! type as held. Left out: SRV records (the mock holds only their host and priority, not a whole
-//! SRV value) and records of a domain that is not on the account. The answer switches (the
-//! subdomain form, the listing scope, the identifier forms) change only the API's answers, not
-//! what is published. [`Control::reset`] returns the mock to its seed.
+//! trailing dot added (a host name in `value` is absolute); MX as `<priority> <host>.`; SRV, at
+//! `<service>.<protocol>.<name>`, as `<priority> 0 <port> <host>.`; any other type as held. Left
+//! out: an SRV record without a port (one a test inserted with [`Control::insert_record`]) and
+//! records of a domain that is not on the account. The answer switches (the listing form, the
+//! listing scope, the identifier forms) change only the API's answers, not what is published.
+//! [`Control::reset`] returns the mock to its seed.
 
 // Reason: handlers return an axum `Response` as the error of a `Result` to answer early;
 // boxing them would only add noise.
@@ -125,8 +188,18 @@ use crate::{Faults, MockServer, RequestLog};
 /// Path of the API below the server's base URL.
 pub const API_PATH: &str = "/api";
 
-/// Largest `limit` the mock accepts (invented; the documentation states the default only).
-const MAX_LIMIT: u64 = 100;
+/// Largest `limit` the mock accepts (observed: `limit=1000` was refused with "limit must not be
+/// greater than 500").
+const MAX_LIMIT: u64 = 500;
+
+/// The `limit` of a listing that states none (the description's default).
+const DEFAULT_LIMIT: u64 = 100;
+
+/// The TTL of a record written without one (observed).
+const DEFAULT_TTL: u64 = 600;
+
+/// The value of the TXT record a new subdomain gets from the provider (observed).
+pub const SUBDOMAIN_SPF: &str = "v=spf1 include:_spf.timeweb.ru ~all";
 
 /// The documented create objects: type, required keys, optional keys.
 const SHAPES: [(&str, &[&str], &[&str]); 6] = [
@@ -161,22 +234,52 @@ impl Seed {
     }
 }
 
-/// The form in which a listing states a record's `subdomain`.
+/// Which records a listing holds and how it states their names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubdomainForm {
-    /// Relative to the main domain; `null` for the apex.
+    /// What the live API was observed to give on 2026-12-06 (the default; module
+    /// documentation): the listing of a domain holds its TXT records of every name, with
+    /// `data.subdomain` relative to the domain and `fqdn` the domain; the listing of a name
+    /// holds the records of the other types at exactly that name, without `data.subdomain` and
+    /// with `fqdn` the name that was asked. [`ListingScope`] does not apply.
+    Observed,
+    /// Not observed; kept to test that the client does not guess. Every record of a listing
+    /// with `data.subdomain` relative to the main domain; `null` for the apex.
     Relative,
-    /// The full name without a trailing dot, the domain's own name for the apex.
+    /// Not observed; kept to test that the client does not guess. Every record of a listing
+    /// with `data.subdomain` as the full name without a trailing dot, the domain's own name for
+    /// the apex.
     Full,
+    /// Not observed for a whole listing; kept to test that the client does not guess. Every
+    /// record of a listing without `data.subdomain` and with its full owner name without a
+    /// trailing dot in a top-level `fqdn`, also a TXT record and a record at the domain itself.
+    OwnFqdn,
 }
 
-/// Which records the listing of a domain holds.
+/// Which records the listing of a domain holds, for the forms of [`SubdomainForm`] other than
+/// [`SubdomainForm::Observed`]. Not observed in either reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListingScope {
     /// Every record of the domain, those of its subdomains included (the default).
     Everything,
     /// Only the records at the domain itself.
     OwnName,
+}
+
+/// What a create at a name below the domain needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubdomainRule {
+    /// What the live API was observed to do on 2026-12-06 (the default): a name whose leftmost
+    /// label does not begin with an underscore must be a subdomain, or the create is `404`
+    /// `domain_not_found`; a name whose leftmost label begins with an underscore needs no
+    /// subdomain and does not become one.
+    Observed,
+    /// Not observed; kept to test that the client does not guess. A create at a name that is
+    /// not a subdomain makes it one.
+    Created,
+    /// Not observed; kept to test that the client does not guess. Every name below the domain
+    /// must be a subdomain, also one that begins with an underscore.
+    Required,
 }
 
 /// How a delete or an update finds the record its path names.
@@ -201,10 +304,35 @@ pub struct Record {
     pub rtype: String,
     /// The value (for `SRV`, the `host`).
     pub value: String,
-    /// TTL in seconds; `None` when none was given.
+    /// TTL in seconds; `None` for a record without one, which exists only after
+    /// [`Control::set_default_ttl`] with `None`.
     pub ttl: Option<u64>,
     /// The MX or SRV priority; `None` for the other types.
     pub priority: Option<u64>,
+    /// The SRV port; `None` for the other types.
+    pub port: Option<u64>,
+    /// The SRV service as sent, such as `_sip`; `None` for the other types.
+    pub service: Option<String>,
+    /// The SRV protocol in upper case, such as `_TCP`; `None` for the other types.
+    pub protocol: Option<String>,
+}
+
+impl Record {
+    /// The owner name relative to the domain: [`Record::subdomain`], or for an SRV record with
+    /// a service and a protocol `<service>.<protocol>` in lower case before it.
+    pub fn owner(&self) -> String {
+        match (&self.service, &self.protocol) {
+            (Some(service), Some(protocol)) => {
+                let prefix = format!("{service}.{protocol}").to_lowercase();
+                if self.subdomain.is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix}.{}", self.subdomain)
+                }
+            }
+            _ => self.subdomain.clone(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -224,10 +352,13 @@ struct Inner {
     float_ids: bool,
     /// Records the listing shows with a `null` id.
     null_ids: HashSet<u64>,
-    /// A create at a name that is not a subdomain yet is `404`.
-    require_subdomain: bool,
+    rule: SubdomainRule,
     scope: ListingScope,
     addressing: Addressing,
+    /// The TTL of a record written without one; `None`: such a record has none.
+    default_ttl: Option<u64>,
+    /// A subdomain added through the API gets the provider's TXT record.
+    subdomain_spf: bool,
 }
 
 impl Inner {
@@ -242,12 +373,14 @@ impl Inner {
             records: Vec::new(),
             next_id: 1000,
             page_cap: None,
-            form: SubdomainForm::Relative,
+            form: SubdomainForm::Observed,
             float_ids: false,
             null_ids: HashSet::new(),
-            require_subdomain: false,
+            rule: SubdomainRule::Observed,
             scope: ListingScope::Everything,
             addressing: Addressing::RecordId,
+            default_ttl: Some(DEFAULT_TTL),
+            subdomain_spf: true,
         }
     }
 
@@ -270,14 +403,32 @@ impl Inner {
                 "TXT" => quoted(&record.value),
                 "CNAME" => host(&record.value),
                 "MX" => format!("{} {}", record.priority.unwrap_or(0), host(&record.value)),
-                // Only the host and the priority are held: not a whole SRV value.
-                "SRV" => continue,
+                "SRV" => match (record.port, &record.service) {
+                    (Some(port), Some(_)) => format!(
+                        "{} 0 {port} {}",
+                        record.priority.unwrap_or(0),
+                        host(&record.value)
+                    ),
+                    // Only the host and the priority are held: not a whole SRV value.
+                    _ => continue,
+                },
                 _ => record.value.clone(),
             };
-            let name = if record.subdomain.is_empty() {
+            // Observed: an A or AAAA record at an underscore name that is no subdomain is never
+            // served.
+            if matches!(record.rtype.as_str(), "A" | "AAAA")
+                && record.subdomain.starts_with('_')
+                && !self
+                    .subdomains
+                    .contains(&(record.domain.clone(), record.subdomain.clone()))
+            {
+                continue;
+            }
+            let owner = record.owner();
+            let name = if owner.is_empty() {
                 record.domain.clone()
             } else {
-                format!("{}.{}", record.subdomain, record.domain)
+                format!("{owner}.{}", record.domain)
             };
             let ttl = record.ttl.and_then(|t| u32::try_from(t).ok());
             out.record(&record.domain, &name, &record.rtype, ttl, value);
@@ -295,7 +446,7 @@ impl Inner {
     fn addressed(&self, r: &Record, domain: &str, rel: &str, id: u64) -> bool {
         r.id == id
             && r.domain == domain
-            && (self.addressing == Addressing::RecordId || r.subdomain == rel)
+            && (self.addressing == Addressing::RecordId || r.subdomain == rel || r.owner() == rel)
     }
 
     /// The domain of the account that `fqdn` is, or is below, and the name relative to it
@@ -314,6 +465,44 @@ impl Inner {
                 }
             })
             .max_by_key(|(domain, _)| domain.len())
+    }
+
+    /// Whether a create at `rel` (relative to `domain`, not empty) may go ahead, by the rule in
+    /// force; makes the name a subdomain where the rule says so.
+    fn admit(&mut self, domain: &str, rel: &str) -> bool {
+        let key = (domain.to_owned(), rel.to_owned());
+        if self.subdomains.contains(&key) {
+            return true;
+        }
+        match self.rule {
+            SubdomainRule::Observed => rel.starts_with('_'),
+            SubdomainRule::Created => {
+                self.subdomains.insert(key);
+                true
+            }
+            SubdomainRule::Required => false,
+        }
+    }
+
+    /// Whether the name `rel` of `domain` exists for a path that names it: the domain itself, a
+    /// subdomain, or a name that holds a record. An SRV record is held by its owner name, not
+    /// by the name it was created through (observed: the listing of, and a delete through, an
+    /// underscore name that only an SRV record was created through are "not found").
+    fn exists(&self, domain: &str, rel: &str) -> bool {
+        rel.is_empty()
+            || self
+                .subdomains
+                .contains(&(domain.to_owned(), rel.to_owned()))
+            || self.records.iter().any(|r| {
+                r.domain == domain
+                    && (r.owner() == rel || (r.service.is_none() && r.subdomain == rel))
+            })
+    }
+
+    /// The next record identifier.
+    fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
     }
 }
 
@@ -392,6 +581,10 @@ impl TimewebCloudMock {
             .route("/api/v1/domains", get(domains_list))
             .route("/api/v1/domains/{fqdn}", get(domain_get))
             .route("/api/v1/domains/{fqdn}/dns-records", get(records_list))
+            .route(
+                "/api/v1/domains/{fqdn}/subdomains/{subdomain}",
+                post(subdomain_add).delete(subdomain_delete),
+            )
             .route("/api/v2/domains/{fqdn}/dns-records", post(record_create))
             .route(
                 "/api/v2/domains/{fqdn}/dns-records/{id}",
@@ -440,8 +633,9 @@ impl Control {
     }
 
     /// Returns the mock to the seed it was started with: its token and domains, no subdomains,
-    /// no records, identifiers counted from the start again, the default answer forms, listing
-    /// scope and addressing, no page cap, an empty request log and no pending faults. Reports
+    /// no records, identifiers counted from the start again, the default (observed) listings,
+    /// subdomain rule, TTL and addressing, no page cap, an empty request log and no pending
+    /// faults. Reports
     /// the removal of every rrset that was published.
     pub fn reset(&self) {
         self.faults.clear();
@@ -503,7 +697,11 @@ impl Control {
     }
 
     /// Adds a record directly, as another writer would. `name` is absolute or relative to the
-    /// domain; a name below the domain becomes a subdomain. Returns the record's identifier.
+    /// domain. A name below the domain becomes a subdomain where a create would need one: under
+    /// [`SubdomainRule::Observed`] a name whose leftmost label does not begin with an
+    /// underscore, under the other rules every name. No TXT record is added for the subdomain.
+    /// Without `ttl` the record gets the default TTL ([`Control::set_default_ttl`]). Returns
+    /// the record's identifier.
     pub fn insert_record(
         &self,
         domain: &str,
@@ -526,10 +724,13 @@ impl Control {
         priority: Option<u64>,
     ) -> u64 {
         self.change(|inner| {
-            inner.next_id += 1;
-            let id = inner.next_id;
+            let id = inner.new_id();
             let subdomain = relative(name, domain);
-            if !subdomain.is_empty() {
+            let needs = match inner.rule {
+                SubdomainRule::Observed => !subdomain.starts_with('_'),
+                SubdomainRule::Created | SubdomainRule::Required => true,
+            };
+            if !subdomain.is_empty() && needs {
                 inner
                     .subdomains
                     .insert((domain.to_owned(), subdomain.clone()));
@@ -540,15 +741,46 @@ impl Control {
                 subdomain,
                 rtype: rtype.to_owned(),
                 value: value.to_owned(),
-                ttl,
+                ttl: ttl.or(inner.default_ttl),
                 priority,
+                port: None,
+                service: None,
+                protocol: None,
             });
             id
         })
     }
 
-    /// Adds a subdomain of `domain` (`name` absolute or relative), as the documented
-    /// `POST /api/v1/domains/{fqdn}/subdomains/{subdomain}` would.
+    /// Adds an SRV record directly, as another writer would with a create through the path of
+    /// `at` (absolute or relative to the domain): the record of the owner name
+    /// `<service>.<protocol>.<at>`. `at` becomes a subdomain as for [`Control::insert_record`].
+    /// Returns the record's identifier.
+    #[allow(clippy::too_many_arguments)] // Reason: the fields of one SRV record.
+    pub fn insert_srv(
+        &self,
+        domain: &str,
+        at: &str,
+        service: &str,
+        protocol: &str,
+        priority: u64,
+        port: u64,
+        host: &str,
+        ttl: Option<u64>,
+    ) -> u64 {
+        let id = self.insert_record_with(domain, at, "SRV", host, ttl, Some(priority));
+        self.change(|inner| {
+            if let Some(record) = inner.records.iter_mut().find(|r| r.id == id) {
+                record.port = Some(port);
+                record.service = Some(service.to_owned());
+                record.protocol = Some(protocol.to_uppercase());
+            }
+        });
+        id
+    }
+
+    /// Adds a subdomain of `domain` (`name` absolute or relative) to the state: a subdomain as
+    /// it is some time after `POST /api/v1/domains/{fqdn}/subdomains/{subdomain}`, without the
+    /// TXT record the provider puts at a new one.
     pub fn insert_subdomain(&self, domain: &str, name: &str) {
         let subdomain = relative(name, domain);
         lock(&self.state)
@@ -556,7 +788,8 @@ impl Control {
             .insert((domain.to_owned(), subdomain));
     }
 
-    /// Removes the subdomain `name` of `domain` (absolute or relative) and leaves its records.
+    /// Removes the subdomain `name` of `domain` (absolute or relative) and leaves its records
+    /// (what the provider does with them was not observed).
     pub fn remove_subdomain(&self, domain: &str, name: &str) {
         let subdomain = relative(name, domain);
         lock(&self.state)
@@ -569,7 +802,8 @@ impl Control {
         lock(&self.state).addressing = addressing;
     }
 
-    /// Which records the listing of a domain holds.
+    /// Which records the listing of a domain holds, for the forms other than
+    /// [`SubdomainForm::Observed`].
     pub fn set_domain_listing_scope(&self, scope: ListingScope) {
         lock(&self.state).scope = scope;
     }
@@ -611,7 +845,7 @@ impl Control {
         lock(&self.state).page_cap = Some(cap.max(1));
     }
 
-    /// The form in which listings state a record's `subdomain`.
+    /// Which records a listing holds and how it states their names.
     pub fn set_subdomain_form(&self, form: SubdomainForm) {
         lock(&self.state).form = form;
     }
@@ -626,10 +860,23 @@ impl Control {
         lock(&self.state).null_ids.insert(id);
     }
 
-    /// A create at a name that is not a subdomain yet is answered `404` instead of creating the
-    /// subdomain.
-    pub fn set_require_subdomain(&self, require: bool) {
-        lock(&self.state).require_subdomain = require;
+    /// What a create at a name below the domain needs.
+    pub fn set_subdomain_rule(&self, rule: SubdomainRule) {
+        lock(&self.state).rule = rule;
+    }
+
+    /// The TTL of a record written without `ttl`, by a create, by an update or by
+    /// [`Control::insert_record`]: 600 by default, as observed. `None` is not observed and kept
+    /// to test the client's reading of a record without a TTL: such a record then has none and
+    /// is listed with `"ttl": null`.
+    pub fn set_default_ttl(&self, ttl: Option<u64>) {
+        lock(&self.state).default_ttl = ttl;
+    }
+
+    /// Whether a subdomain added through the API gets the provider's TXT record
+    /// ([`SUBDOMAIN_SPF`]); true by default, as observed.
+    pub fn set_subdomain_spf(&self, spf: bool) {
+        lock(&self.state).subdomain_spf = spf;
     }
 }
 
@@ -648,8 +895,8 @@ fn relative(name: &str, domain: &str) -> String {
     }
 }
 
-/// An error answer in the documented shape.
-fn error(status: StatusCode, code: &str, message: &str) -> Response {
+/// An error answer in the documented shape; `message` a string or an array of strings.
+fn error(status: StatusCode, code: &str, message: Value) -> Response {
     (
         status,
         axum::Json(json!({
@@ -662,12 +909,39 @@ fn error(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
+/// `400` `bad_request`, whose message is an array of strings (observed).
 fn bad_request(message: &str) -> Response {
-    error(StatusCode::BAD_REQUEST, "bad_request", message)
+    error(StatusCode::BAD_REQUEST, "bad_request", json!([message]))
 }
 
-fn not_found(message: &str) -> Response {
-    error(StatusCode::NOT_FOUND, "not_found", message)
+/// `400` `validation_error` "Validation error" (observed for a TXT value the API refuses).
+fn validation_error() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "validation_error",
+        json!("Validation error"),
+    )
+}
+
+/// `404` with `code` and a string message.
+fn not_found(code: &str, message: &str) -> Response {
+    error(StatusCode::NOT_FOUND, code, json!(message))
+}
+
+/// `404` `not_found` "Domain not found" (observed for the listing of a name with nothing).
+fn no_domain() -> Response {
+    not_found("not_found", "Domain not found")
+}
+
+/// `404` `domain_not_found` "Domain not found" (observed for a create at a name that needs a
+/// subdomain and is not one).
+fn no_subdomain() -> Response {
+    not_found("domain_not_found", "Domain not found")
+}
+
+/// `404` `dns_record_not_found` "DNS record not found" (observed for a delete and an update).
+fn no_record() -> Response {
+    not_found("dns_record_not_found", "DNS record not found")
 }
 
 /// `Ok` when the request carries the token of the seed.
@@ -679,7 +953,7 @@ fn authorize(state: &Shared, headers: &HeaderMap) -> Result<(), Response> {
         Err(error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
-            "Unauthorized",
+            json!("Unauthorized"),
         ))
     }
 }
@@ -694,9 +968,12 @@ fn paging(state: &Shared, pairs: &[(String, String)]) -> Result<(u64, u64), Resp
                 .map_err(|_| bad_request(&format!("{key} must be a non-negative integer"))),
         }
     };
-    let limit = get("limit", MAX_LIMIT)?;
-    if !(1..=MAX_LIMIT).contains(&limit) {
-        return Err(bad_request("limit must be between 1 and 100"));
+    let limit = get("limit", DEFAULT_LIMIT)?;
+    if limit > MAX_LIMIT {
+        return Err(bad_request("limit must not be greater than 500"));
+    }
+    if limit < 1 {
+        return Err(bad_request("limit must not be less than 1"));
     }
     let offset = get("offset", 0)?;
     let limit = lock(state).page_cap.map_or(limit, |cap| limit.min(cap));
@@ -762,36 +1039,114 @@ fn id_json(inner: &Inner, id: u64) -> Value {
     }
 }
 
-/// A record as a listing states it.
-fn record_json(inner: &Inner, record: &Record) -> Value {
-    let subdomain = match (inner.form, record.subdomain.is_empty()) {
-        (SubdomainForm::Relative, true) => Value::Null,
-        (SubdomainForm::Relative, false) => json!(record.subdomain),
-        (SubdomainForm::Full, true) => json!(record.domain),
-        (SubdomainForm::Full, false) => json!(format!("{}.{}", record.subdomain, record.domain)),
-    };
+/// The `data` fields of a record's type: `value` (and `priority`), or for an SRV record that
+/// has them `host`, `port`, `priority`, `protocol` and `service`.
+fn type_fields(record: &Record) -> Map<String, Value> {
     let mut data = Map::new();
-    data.insert("subdomain".into(), subdomain);
+    if let (Some(port), Some(service), Some(protocol)) =
+        (record.port, &record.service, &record.protocol)
+    {
+        data.insert("host".into(), json!(record.value));
+        data.insert("port".into(), json!(port));
+        data.insert("priority".into(), json!(record.priority.unwrap_or(0)));
+        data.insert("protocol".into(), json!(protocol));
+        data.insert("service".into(), json!(service));
+        return data;
+    }
     data.insert("value".into(), json!(record.value));
     if let Some(priority) = record.priority {
         data.insert("priority".into(), json!(priority));
     }
+    data
+}
+
+/// A record as an observed listing states it: with `fqdn`, and with `data.subdomain` when
+/// `subdomain` gives one (the domain's listing of its TXT records).
+fn observed_json(inner: &Inner, record: &Record, fqdn: &str, subdomain: Option<Value>) -> Value {
+    let mut data = Map::new();
+    if let Some(subdomain) = subdomain {
+        data.insert("subdomain".into(), subdomain);
+    }
+    data.extend(type_fields(record));
     json!({
-        "id": id_json(inner, record.id),
-        "type": record.rtype,
-        "ttl": record.ttl,
         "data": data,
+        "id": id_json(inner, record.id),
+        "ttl": record.ttl,
+        "type": record.rtype,
+        "fqdn": fqdn,
     })
 }
 
-/// A record as the `v2` create states it: the main domain in `fqdn`, the name relative to it
-/// in `data.subdomain`, absent at the apex.
-fn created_json(record: &Record) -> Value {
+/// The observed listing of the domain itself (`rel` empty) or of the name `rel` below it;
+/// `None` for a name that holds nothing and is no subdomain (module documentation).
+fn observed_listing(inner: &Inner, domain: &str, rel: &str) -> Option<Vec<Value>> {
+    let of_domain = inner.records.iter().filter(|r| r.domain == domain);
+    if rel.is_empty() {
+        return Some(
+            of_domain
+                // Observed: the domain's listing also states every SRV record, of whatever
+                // name, in the form of a name's listing with the domain in `fqdn`.
+                .filter(|r| r.rtype == "TXT" || r.subdomain.is_empty() || r.service.is_some())
+                .map(|r| {
+                    let subdomain = (r.rtype == "TXT").then(|| {
+                        if r.subdomain.is_empty() {
+                            Value::Null
+                        } else {
+                            json!(r.subdomain)
+                        }
+                    });
+                    observed_json(inner, r, domain, subdomain)
+                })
+                .collect(),
+        );
+    }
+    let fqdn = format!("{rel}.{domain}");
+    let items: Vec<Value> = of_domain
+        .filter(|r| r.rtype != "TXT" && (r.subdomain == rel || r.owner() == rel))
+        .map(|r| observed_json(inner, r, &fqdn, None))
+        .collect();
+    // Observed: a name that holds TXT records only is answered with an empty list, not `404`;
+    // a name that only an SRV record was created through is `404`.
+    inner.exists(domain, rel).then_some(items)
+}
+
+/// A record as a listing of one of the forms that were not observed states it
+/// ([`SubdomainForm::Relative`], [`SubdomainForm::Full`], [`SubdomainForm::OwnFqdn`]).
+fn record_json(inner: &Inner, record: &Record) -> Value {
+    let full = if record.subdomain.is_empty() {
+        json!(record.domain)
+    } else {
+        json!(format!("{}.{}", record.subdomain, record.domain))
+    };
+    let subdomain = match (inner.form, record.subdomain.is_empty()) {
+        (SubdomainForm::Relative | SubdomainForm::Observed, true) => Value::Null,
+        (SubdomainForm::Relative | SubdomainForm::Observed, false) => json!(record.subdomain),
+        (SubdomainForm::Full | SubdomainForm::OwnFqdn, _) => full,
+    };
     let mut data = Map::new();
+    if inner.form != SubdomainForm::OwnFqdn {
+        data.insert("subdomain".into(), subdomain.clone());
+    }
+    // An SRV record with its host in `value` and its priority, nothing else.
     data.insert("value".into(), json!(record.value));
     if let Some(priority) = record.priority {
         data.insert("priority".into(), json!(priority));
     }
+    let mut listed = Map::new();
+    listed.insert("id".into(), id_json(inner, record.id));
+    listed.insert("type".into(), json!(record.rtype));
+    listed.insert("ttl".into(), json!(record.ttl));
+    listed.insert("data".into(), Value::Object(data));
+    if inner.form == SubdomainForm::OwnFqdn {
+        listed.insert("fqdn".into(), subdomain);
+    }
+    Value::Object(listed)
+}
+
+/// A record as the `v2` create and update state it: the main domain in `fqdn`, the type's
+/// fields and the name relative to the domain in `data.subdomain`, absent at the apex.
+fn created_json(record: &Record) -> Value {
+    let mut data = type_fields(record);
     if !record.subdomain.is_empty() {
         data.insert("subdomain".into(), json!(record.subdomain));
     }
@@ -819,26 +1174,33 @@ async fn records_list(
     };
     let inner = lock(&state);
     let Some((domain, rel)) = inner.locate(&fqdn) else {
-        return not_found("Domain not found");
+        return no_domain();
     };
-    if !rel.is_empty() && !inner.subdomains.contains(&(domain.clone(), rel.clone())) {
-        return not_found("Subdomain not found");
-    }
-    let below = format!(".{rel}");
-    let own_only = inner.scope == ListingScope::OwnName;
-    let items: Vec<Value> = inner
-        .records
-        .iter()
-        .filter(|r| {
-            r.domain == domain
-                && if rel.is_empty() {
-                    !own_only || r.subdomain.is_empty()
-                } else {
-                    r.subdomain == rel || r.subdomain.ends_with(&below)
-                }
-        })
-        .map(|r| record_json(&inner, r))
-        .collect();
+    let items: Vec<Value> = if inner.form == SubdomainForm::Observed {
+        match observed_listing(&inner, &domain, &rel) {
+            Some(items) => items,
+            None => return no_domain(),
+        }
+    } else {
+        if !rel.is_empty() && !inner.subdomains.contains(&(domain.clone(), rel.clone())) {
+            return not_found("not_found", "Subdomain not found");
+        }
+        let below = format!(".{rel}");
+        let own_only = inner.scope == ListingScope::OwnName;
+        inner
+            .records
+            .iter()
+            .filter(|r| {
+                r.domain == domain
+                    && if rel.is_empty() {
+                        !own_only || r.subdomain.is_empty()
+                    } else {
+                        r.subdomain == rel || r.subdomain.ends_with(&below)
+                    }
+            })
+            .map(|r| record_json(&inner, r))
+            .collect()
+    };
     let total = items.len();
     axum::Json(json!({
         "meta": {"total": total},
@@ -851,9 +1213,13 @@ async fn records_list(
 /// The fields of a create or update body, checked against the documented object of its type.
 struct Fields {
     rtype: String,
+    /// `value`, or the `host` of an SRV record.
     value: String,
     ttl: Option<u64>,
     priority: Option<u64>,
+    port: Option<u64>,
+    service: Option<String>,
+    protocol: Option<String>,
 }
 
 /// The fields of a create or update body, checked against the documented object of its type.
@@ -876,7 +1242,8 @@ fn create_fields(body: &[u8]) -> Result<Fields, Response> {
         .keys()
         .find(|k| !required.contains(&k.as_str()) && !optional.contains(&k.as_str()))
     {
-        return Err(bad_request(&format!("{key} is not a field of this type")));
+        // Observed for `weight` in an SRV body.
+        return Err(bad_request(&format!("property {key} should not exist")));
     }
     let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_owned);
     let value = if rtype == "SRV" {
@@ -895,13 +1262,29 @@ fn create_fields(body: &[u8]) -> Result<Fields, Response> {
     if !valid {
         return Err(bad_request("value is not valid for the record type"));
     }
-    let priority = match body.get("priority") {
-        None | Some(Value::Null) => None,
-        Some(v) => match v.as_u64().filter(|p| *p <= 65_535) {
-            Some(priority) => Some(priority),
-            None => return Err(bad_request("priority must be an integer from 0 to 65535")),
-        },
+    // Observed: a TXT value with `"`, with `\` or outside ASCII is refused.
+    if rtype == "TXT" && (value.contains(['"', '\\']) || !value.is_ascii()) {
+        return Err(validation_error());
+    }
+    // Observed: spaces at the ends of a TXT value are trimmed.
+    let value = if rtype == "TXT" {
+        value.trim_matches(' ').to_owned()
+    } else {
+        value
     };
+    let small = |key: &str| -> Result<Option<u64>, Response> {
+        match body.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => match v.as_u64().filter(|n| *n <= 65_535) {
+                Some(number) => Ok(Some(number)),
+                None => Err(bad_request(&format!(
+                    "{key} must be an integer from 0 to 65535"
+                ))),
+            },
+        }
+    };
+    let priority = small("priority")?;
+    let port = small("port")?;
     let ttl = match body.get("ttl") {
         None | Some(Value::Null) => None,
         Some(v) => match v.as_u64() {
@@ -909,11 +1292,23 @@ fn create_fields(body: &[u8]) -> Result<Fields, Response> {
             None => return Err(bad_request("ttl must be a non-negative integer")),
         },
     };
+    let (service, protocol) = if rtype == "SRV" {
+        let (Some(service), Some(protocol)) = (text("service"), text("protocol")) else {
+            return Err(bad_request("service and protocol must be strings"));
+        };
+        // Observed: `_tcp` is stored and listed as `_TCP`, `_sip` as sent.
+        (Some(service), Some(protocol.to_uppercase()))
+    } else {
+        (None, None)
+    };
     Ok(Fields {
         rtype: rtype.to_owned(),
         value,
         ttl,
         priority,
+        port,
+        service,
+        protocol,
     })
 }
 
@@ -928,35 +1323,26 @@ async fn record_create(
     }
     let mut inner = lock(&state);
     let Some((domain, rel)) = inner.locate(&fqdn) else {
-        return not_found("Domain not found");
+        return no_subdomain();
     };
-    let Fields {
-        rtype,
-        value,
-        ttl,
-        priority,
-    } = match create_fields(&body) {
+    let fields = match create_fields(&body) {
         Ok(fields) => fields,
         Err(response) => return response,
     };
-    if !rel.is_empty() {
-        let key = (domain.clone(), rel.clone());
-        if !inner.subdomains.contains(&key) {
-            if inner.require_subdomain {
-                return not_found("Subdomain not found");
-            }
-            inner.subdomains.insert(key);
-        }
+    if !rel.is_empty() && !inner.admit(&domain, &rel) {
+        return no_subdomain();
     }
-    inner.next_id += 1;
     let record = Record {
-        id: inner.next_id,
+        id: inner.new_id(),
         domain,
         subdomain: rel,
-        rtype,
-        value,
-        ttl,
-        priority,
+        rtype: fields.rtype,
+        value: fields.value,
+        ttl: fields.ttl.or(inner.default_ttl),
+        priority: fields.priority,
+        port: fields.port,
+        service: fields.service,
+        protocol: fields.protocol,
     };
     let created = created_json(&record);
     let before = inner.published();
@@ -972,6 +1358,100 @@ async fn record_create(
         .into_response()
 }
 
+/// The domain of the account spelled `fqdn`, as the mock holds it.
+fn own_domain(inner: &Inner, fqdn: &str) -> Option<String> {
+    let fqdn = fqdn.to_lowercase();
+    inner
+        .domains
+        .iter()
+        .find(|d| d.to_lowercase() == fqdn)
+        .cloned()
+}
+
+async fn subdomain_add(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((fqdn, subdomain)): Path<(String, String)>,
+) -> Response {
+    if let Err(response) = authorize(&state, &headers) {
+        return response;
+    }
+    let mut inner = lock(&state);
+    let Some(domain) = own_domain(&inner, &fqdn) else {
+        return not_found("entity_not_found", "Entity not found");
+    };
+    let rel = subdomain.trim_matches('.').to_lowercase();
+    if rel.is_empty() {
+        return bad_request("subdomain must not be empty");
+    }
+    // Observed: a name that begins with an underscore cannot be made a subdomain.
+    if rel.starts_with('_') {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "bad_subdomain_name",
+            json!("Bad subdomain name"),
+        );
+    }
+    if !inner.subdomains.insert((domain.clone(), rel.clone())) {
+        return error(
+            StatusCode::CONFLICT,
+            "entity_already_exists",
+            json!("Entity already exists"),
+        );
+    }
+    if inner.subdomain_spf {
+        // Observed: the provider puts this TXT record at a new subdomain.
+        let before = inner.published();
+        let record = Record {
+            id: inner.new_id(),
+            domain: domain.clone(),
+            subdomain: rel.clone(),
+            rtype: "TXT".to_owned(),
+            value: SUBDOMAIN_SPF.to_owned(),
+            ttl: inner.default_ttl,
+            priority: None,
+            port: None,
+            service: None,
+            protocol: None,
+        };
+        inner.records.push(record);
+        inner.report(&before, Origin::Api);
+    }
+    (
+        StatusCode::CREATED,
+        axum::Json(json!({
+            "subdomain": {"id": 5000, "fqdn": format!("{rel}.{domain}"), "linked_ip": null},
+            "response_id": "00000000-0000-0000-0000-00000000mock",
+        })),
+    )
+        .into_response()
+}
+
+async fn subdomain_delete(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((fqdn, subdomain)): Path<(String, String)>,
+) -> Response {
+    if let Err(response) = authorize(&state, &headers) {
+        return response;
+    }
+    let mut inner = lock(&state);
+    let Some(domain) = own_domain(&inner, &fqdn) else {
+        return not_found("entity_not_found", "Entity not found");
+    };
+    let rel = subdomain.trim_matches('.').to_lowercase();
+    if !inner.subdomains.remove(&(domain.clone(), rel.clone())) {
+        return not_found("not_found", "Subdomain not found");
+    }
+    // Observed: the records of the subdomain are deleted with it.
+    let before = inner.published();
+    inner
+        .records
+        .retain(|r| !(r.domain == domain && r.subdomain == rel));
+    inner.report(&before, Origin::Api);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn record_delete(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -982,11 +1462,14 @@ async fn record_delete(
     }
     let mut inner = lock(&state);
     let Some((domain, rel)) = inner.locate(&fqdn) else {
-        return not_found("Domain not found");
+        return no_domain();
     };
     let Ok(id) = id.parse::<u64>() else {
         return bad_request("record_id must be an integer");
     };
+    if !inner.exists(&domain, &rel) {
+        return no_subdomain();
+    }
     let published = inner.published();
     let before = inner.records.len();
     let doomed: Vec<u64> = inner
@@ -997,7 +1480,7 @@ async fn record_delete(
         .collect();
     inner.records.retain(|r| !doomed.contains(&r.id));
     if inner.records.len() == before {
-        return not_found("DNS record not found");
+        return no_record();
     }
     inner.report(&published, Origin::Api);
     StatusCode::NO_CONTENT.into_response()
@@ -1014,7 +1497,7 @@ async fn record_update(
     }
     let mut inner = lock(&state);
     let Some((domain, rel)) = inner.locate(&fqdn) else {
-        return not_found("Domain not found");
+        return no_domain();
     };
     let Ok(id) = id.parse::<u64>() else {
         return bad_request("record_id must be an integer");
@@ -1023,23 +1506,31 @@ async fn record_update(
         Ok(fields) => fields,
         Err(response) => return response,
     };
+    if !inner.exists(&domain, &rel) {
+        return no_subdomain();
+    }
     let Some(index) = inner
         .records
         .iter()
         .position(|r| inner.addressed(r, &domain, &rel, id))
     else {
-        return not_found("DNS record not found");
+        return no_record();
     };
     let before = inner.published();
+    // Observed: an update without `ttl` sets the TTL to 600.
+    let default_ttl = inner.default_ttl;
     let Some(record) = inner.records.get_mut(index) else {
-        return not_found("DNS record not found");
+        return no_record();
     };
     if record.rtype != fields.rtype {
         return bad_request("the type of a record cannot be changed");
     }
     record.value = fields.value;
-    record.ttl = fields.ttl;
+    record.ttl = fields.ttl.or(default_ttl);
     record.priority = fields.priority;
+    record.port = fields.port;
+    record.service = fields.service;
+    record.protocol = fields.protocol;
     let updated = created_json(record);
     inner.report(&before, Origin::Api);
     axum::Json(json!({
@@ -1065,7 +1556,7 @@ async fn domain_get(
         .enumerate()
         .find(|(_, d)| d.to_lowercase() == fqdn)
     else {
-        return not_found("Domain not found");
+        return no_domain();
     };
     let subdomains: Vec<Value> = inner
         .subdomains

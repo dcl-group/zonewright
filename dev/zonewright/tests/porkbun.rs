@@ -1585,7 +1585,7 @@ fn porkbun_config_keys_match_metadata() {
         meta.default_propagation_timeout,
         Some(Duration::from_secs(600))
     );
-    assert!(!meta.verified);
+    assert!(meta.verified);
 }
 
 // ---- Record level (design sections 3.4, 3.6 and 12.3) ------------------------------------------
@@ -2236,7 +2236,7 @@ async fn porkbun_record_refusals_send_nothing() {
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 
     // The bounds themselves are accepted.
-    for ttl in [600, 2_147_483_647] {
+    for ttl in [600, 86_400] {
         let set = rr("www.example.org", RecordType::A, Some(ttl), &["192.0.2.1"]);
         client.set_rrset(&zone(), &set, Expect::Any).await.unwrap();
         assert_eq!(
@@ -2515,6 +2515,21 @@ async fn porkbun_concurrent_record_writes_are_serialized() {
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
+/// The connection check and the listings; writes nothing (`common::live::read_only`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_porkbun_read_only() {
+    common::live::read_only(ProviderId::Porkbun).await;
+}
+
+/// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
+/// (`common::live::probes`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_porkbun_probes() {
+    common::live::probes(ProviderId::Porkbun).await;
+}
+
 fn live_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("set {key} to run the live test"))
 }
@@ -2534,6 +2549,7 @@ fn random_u64() -> u64 {
 }
 
 fn live_client() -> (Arc<AnyProvider>, DomainName) {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_PORKBUN_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_PORKBUN_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_PORKBUN_ZONE"));
@@ -2580,6 +2596,15 @@ async fn live_porkbun_add_and_remove() {
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
+            // What the API accepted is what the zone's name servers serve.
+            common::live::dns(
+                ProviderId::Porkbun,
+                &zone,
+                &name,
+                RecordType::TXT,
+                common::live::Dns::Exact(values.iter().map(|v| v.to_data().unwrap()).collect()),
+            )
+            .await;
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::Removed
@@ -2588,6 +2613,14 @@ async fn live_porkbun_add_and_remove() {
                 client.remove_txt_value(&zone, &name, b).await.unwrap(),
                 RemoveOutcome::RrsetDeleted
             );
+            common::live::dns(
+                ProviderId::Porkbun,
+                &zone,
+                &name,
+                RecordType::TXT,
+                common::live::Dns::Exact(Vec::new()),
+            )
+            .await;
         })
     };
     let outcome = body.await;
@@ -2632,7 +2665,12 @@ async fn porkbun_live_assumptions() {
     let prefix = live_env("ZONEWRIGHT_LIVE_PORKBUN_PREFIX");
     let tag = format!("{prefix}-{:016x}", random_u64());
     let base = zone.prepend(&tag).unwrap();
-    let owner = |label: &str| base.prepend(label).unwrap();
+    // `prepend` takes one label, and two of the names below have two.
+    let owner = |labels: &str| {
+        labels
+            .rsplit('.')
+            .fold(base.clone(), |name, label| name.prepend(label).unwrap())
+    };
     let rd = |rtype: RecordType, text: &str| RecordData::parse(rtype, text).unwrap();
     let set = move |name: DomainName, rtype: RecordType, texts: &[String]| {
         RrSet::new(name, rtype, None, texts.iter().map(|t| rd(rtype, t))).unwrap()
@@ -2706,6 +2744,17 @@ async fn porkbun_live_assumptions() {
                     set.name(),
                     set.rtype()
                 );
+            }
+            // Every set as the zone's name servers serve it, the wildcard asked by its own name.
+            for set in &sets {
+                common::live::dns(
+                    ProviderId::Porkbun,
+                    &zone,
+                    set.name(),
+                    set.rtype(),
+                    common::live::Dns::Exact(set.records().to_vec()),
+                )
+                .await;
             }
             // An edit of the TTL only.
             let retuned = sets[0]

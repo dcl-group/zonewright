@@ -22,7 +22,7 @@ use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
 
-use super::api::{self, Api};
+use super::api::{self, Api, Written};
 use super::config::{self, CloudflareConfig, CloudflareCredentials};
 use super::txt::Op;
 
@@ -156,6 +156,35 @@ impl Cloudflare {
             None if named.is_empty() => Lookup::Missing,
             None => Lookup::NotActive,
         })
+    }
+
+    /// The answer to a write made under `zone_id`, with one case told apart: a `403` under an
+    /// identifier the zone no longer has is [`Written::NotFound`], the answer of a write whose
+    /// zone is gone, so that it ends as `Error::Conflict` (or, for a delete, with a new read)
+    /// and not as a refused token.
+    // Observed against the live API of Cloudflare on 2026-12-06 (`api.rs`, "Zone
+    // identifiers"): a records call under the identifier of a deleted zone, a create included,
+    // is answered `403` with code 10000, as a call the token may not make is. The transport
+    // returns a `403` as `Error::Forbidden`. A write is refused either way and nothing
+    // was applied, so one lookup by name tells the two apart: the same identifier again means
+    // the refusal is about the token and stands. The write is not repeated under another
+    // identifier: this operation never read that zone (`txt.rs`).
+    pub(super) async fn settle(
+        &self,
+        zone: &DomainName,
+        zone_id: &str,
+        written: Result<Written, Error>,
+    ) -> Result<Written, Error> {
+        let Err(refusal @ Error::Forbidden { .. }) = written else {
+            return written;
+        };
+        match self.find_zone(zone).await {
+            Ok(Lookup::Found(id)) if id != zone_id => Ok(Written::NotFound),
+            Ok(Lookup::Missing) => Ok(Written::NotFound),
+            // The same identifier, a zone that is not usable, or a lookup that failed: the
+            // refusal is what the caller gets.
+            _ => Err(refusal),
+        }
     }
 
     async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {

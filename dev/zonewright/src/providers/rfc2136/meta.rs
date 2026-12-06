@@ -24,6 +24,7 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     verified: false,
     default_propagation_timeout: None,
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -129,4 +130,7 @@ const CAPABILITIES: Capabilities = Capabilities {
     },
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: false,
+    // `list_rrsets` is an AXFR (RFC 5936), signed with the same key (the client's `axfr.rs`).
+    list_is_transfer: true,
+    cancel_safe: true,
 };

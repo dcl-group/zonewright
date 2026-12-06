@@ -32,7 +32,7 @@
 //! | NS     | `content`: host name, no trailing dot             | schema `dns-records_NSRecord` (example)      |
 //! | PTR    | `content`: domain name, no trailing dot           | schema `dns-records_PTRRecord` (example)     |
 //! | MX     | `content`: host name; `priority`                  | schema `dns-records_MXRecord`; dns-update    |
-//! | TXT    | `content`: quoted character strings               | schema `dns-records_TXTRecord`; type ref.    |
+//! | TXT    | `content`: quoted character strings with escapes  | schema `dns-records_TXTRecord`; observed     |
 //! | CAA    | `data`: `flags`, `tag`, `value` (the value as is) | schema `dns-records_CAARecord`; dns-update   |
 //! | SRV    | `data`: `priority`, `weight`, `port`, `target`    | schema `dns-records_SRVRecord`; type ref.    |
 //! | TLSA   | `data`: `usage`, `selector`, `matching_type`, `certificate` (hex) | schema `dns-records_TLSARecord`; dns-update |
@@ -45,10 +45,8 @@
 //! - No source says how a name that needs an escape (`\.`, `\DDD`), or the root name (null MX,
 //!   SRV "no service"), is written. Such a value is not sent ([`RrsetBase::can_send`] is false,
 //!   `Error::InvalidInput`) unless a record with it exists already, which is then left as it is.
-//! - TXT: the schema and the type reference establish quoted strings with spaces and the
-//!   automatic split of long strings, but not how the API treats a backslash escape. A value
-//!   whose canonical text needs one (`"`, `\`, a byte outside printable ASCII) is not sent. CAA
-//!   values outside printable ASCII are not sent either.
+//! - TXT: see "TXT content" below; a value outside what was observed is not sent. CAA values
+//!   outside printable ASCII are not sent either.
 //! - SSHFP, HTTPS and SVCB have `data` objects in the schema, but no source gives the encoding of
 //!   the SSHFP fingerprint, nor the spelling of a non-root HTTPS or SVCB target or the syntax of
 //!   their `value` beyond one example. They are not in `record_types`; a listing carries them as
@@ -61,6 +59,49 @@
 //! whose fields do not give a valid value is carried as non-canonical data (its `content`), never
 //! dropped and never fixed up (design section 4.9).
 //!
+//! Observed against the live API of Cloudflare on 2026-12-06 (`live_cloudflare_assumptions`,
+//! which wrote sets of every type in the table through this client, read them back and asked
+//! the zone's name servers): each form above was accepted, read back equal and served as
+//! written, with targets inside and outside the zone, a CNAME to the zone itself, a wildcard
+//! owner, an SRV whose whole owner name is in `name`, a PTR set in a forward zone, a
+//! delegation to a name server inside the zone and one outside (read through the API only),
+//! and CAA with `issue`, `issuewild`, `iodef`, the flags 128, the value `;` and a value with a
+//! `;` and a space. The name servers served the CAA sets as written, with no record added.
+//!
+//! # TXT content
+//!
+//! Observed against the live API of Cloudflare on 2026-12-06 (plain requests: each content
+//! created, the `content` of the answer and of a listing afterwards, and what the zone's name
+//! server served for the record):
+//!
+//! - Content in double quotes is read by the rules of a zone file (RFC 1035 section 5.1), each
+//!   quoted string one character-string. `"two words"` and `"semi;colon"` were stored as sent
+//!   and served as that string; `"a\"b"` was stored as sent and served as `a"b`; `"a\\b"` was
+//!   stored as sent and served as `a\b`; `"caf\195\169"` was stored as sent and served as the
+//!   two octets; `"part one" "part two"` was stored as sent and served as two
+//!   character-strings.
+//! - The API may rewrite quoted content before it stores it: `"café"` (raw UTF-8 inside the
+//!   quotes) was stored as `"caf\195\169"`, and `"\065BC"` as `"ABC"`. A value therefore
+//!   compares by what it decodes to, never by its text.
+//! - Content without double quotes is stored as sent and served as one character-string of its
+//!   text, spaces included: `plain`, `two words`, `semi;colon`, `a"b`, `café` (served as its
+//!   UTF-8 octets). A backslash in it is lost: `a\b` was served as `ab`.
+//! - `live_cloudflare_assumptions` of the same day wrote, through this client, a value of 300
+//!   octets (two quoted strings) and one with a space, `;` and `=`; both read back equal and
+//!   were served.
+//!
+//! So the client writes every TXT value in one form, its canonical text: quoted
+//! character-strings of at most 255 octets with `\"`, `\\` and `\DDD`, at both levels
+//! (`txt_plain_only` is false). It reads quoted content with the parser and unquoted content
+//! as the value itself; unquoted content with a backslash is carried as non-canonical data
+//! (and holds no value a TXT value operation can match), because one observation does not
+//! establish what the API makes of other backslash sequences there.
+//!
+//! What was not observed is still refused with `Error::InvalidInput` before any write
+//! ([`sendable_txt`]): an empty value, a value with a control octet (below 0x20, or 0x7F), a
+//! value with octets above 0x7E that is not UTF-8 text, and such a value longer than 255
+//! octets, where a multi-octet character could be divided between two character-strings.
+//!
 //! # Attributes the model does not carry
 //!
 //! `comment`, `tags`, `proxied`, `private_routing` (A and AAAA) and `settings` (`ipv4_only`,
@@ -69,7 +110,9 @@
 //! change and the in-place change of a CNAME are `PATCH` requests that name only the changed
 //! field. A new record in an existing rrset takes over `proxied`, `private_routing` and
 //! `settings` when every record read agrees on them, since they change what the name servers
-//! answer; when the records disagree, a write that has to create a record is refused
+//! answer (a create into a new rrset sends none of them; observed against the live API of
+//! Cloudflare on 2026-12-06, `live_cloudflare_assumptions`: such A, AAAA and CNAME records were
+//! served with their own content, so they were not proxied); when the records disagree, a write that has to create a record is refused
 //! (`Error::InvalidInput`) instead of choosing for the caller. A new record gets no comment and
 //! no tags.
 //!
@@ -85,7 +128,11 @@
 //! value cannot be edited"
 //! (<https://developers.cloudflare.com/dns/manage-dns-records/reference/ttl/>): a requested
 //! explicit TTL for a proxied record is `Error::InvalidInput`, while the provider's default is
-//! what a proxied record has anyway.
+//! what a proxied record has anyway. Observed against the live API of Cloudflare on 2026-12-06
+//! (`live_cloudflare_assumptions`): a create with `ttl: 1` read back as `1`; a `PATCH` with the
+//! type and `ttl` alone changed 60 to 120 and back on A, MX, SRV, CAA, TLSA, TXT and CNAME
+//! records and left their values as they were, turned `1` into 60 and 60 into `1`; a `PATCH`
+//! with the type and `content` changed a CNAME target in place.
 //!
 //! Both refusals (a requested TTL for a proxied record, a create into an rrset whose records
 //! disagree) are made in `PerRecord::check_plan`, over every request of the plan before the
@@ -103,7 +150,7 @@ use crate::locks::NameLocks;
 use crate::meta::Capabilities;
 use crate::name::DomainName;
 use crate::provider::ZoneListing;
-use crate::record::{Caa, RecordData, RecordType, RrsetTtl, Tlsa, Ttl, TxtDialect};
+use crate::record::{Caa, RecordData, RecordType, RrsetTtl, Tlsa, Ttl, Txt, TxtDialect};
 use crate::redact::Detail;
 use crate::rrsets::{
     self, Listing, PerRecord, RecordUpdate, RecordsRead, RrsetBase, SetTtl, Step, Stored,
@@ -116,8 +163,44 @@ use super::config::TTL_AUTOMATIC;
 /// The records of one name and type in a listing: the parsed name and the records.
 type Group<'a> = (Option<DomainName>, Vec<&'a Record>);
 
-/// How TXT content is read: quoted text as presentation format, anything else as the value.
-const TXT_READ: TxtDialect = TxtDialect::Auto;
+/// The value of TXT `content` (module documentation, "TXT content"): quoted content through
+/// the parser, unquoted content without a backslash as the value itself. `None` for content
+/// the client cannot read: quoted content the parser refuses, and unquoted content with a
+/// backslash.
+// Observed against the live API of Cloudflare on 2026-12-06 (plain requests, see the module
+// documentation): unquoted `a\b` was stored as sent and served as `ab`; no other backslash
+// sequence in unquoted content was tried.
+pub(super) fn read_txt(content: &str) -> Option<Txt> {
+    if content.trim_start().starts_with('"') {
+        TxtDialect::Presentation.read(content)
+    } else if content.contains('\\') {
+        None
+    } else {
+        TxtDialect::Raw.read(content)
+    }
+}
+
+/// Whether the client sends `value` (module documentation, "TXT content"): what was observed
+/// to be stored and served as sent, in quoted strings with escapes.
+pub(super) fn sendable_txt(value: &Txt) -> bool {
+    let bytes = value.as_bytes();
+    let no_control = bytes.iter().all(|&b| b >= 0x20 && b != 0x7f);
+    let text = bytes.is_ascii() || (value.as_str().is_some() && bytes.len() <= 255);
+    !bytes.is_empty() && no_control && text
+}
+
+/// The refusal of a TXT value the client does not send.
+pub(super) fn unsendable_txt() -> Error {
+    Error::InvalidInput {
+        detail: Detail::constant(
+            "the provider's handling of this TXT value was not observed: the client sends a \
+             non-empty value without control characters, and text outside ASCII only as UTF-8 \
+             of at most 255 octets",
+        ),
+        code: None,
+        maybe_applied: false,
+    }
+}
 
 // ---- Reading -------------------------------------------------------------------------------------
 
@@ -153,10 +236,15 @@ pub(super) fn read_value(rtype: RecordType, record: &Record) -> RecordData {
         {
             RecordData::non_canonical(content)
         }
-        // Every other type: its content, through the strict parser.
+        (None, Some(content)) if rtype == RecordType::TXT => read_txt(content)
+            .and_then(|value| value.to_data().ok())
+            .unwrap_or_else(|| RecordData::non_canonical(content)),
+        // Every other type: its content, through the parser.
         // Source: the schema gives `content` as the value of A, AAAA, CNAME, NS, PTR and TXT;
         // for the other types it is the "formatted content", carried as data where it parses.
-        (None, Some(content)) => RecordData::from_provider(rtype, content, None, TXT_READ),
+        (None, Some(content)) => {
+            RecordData::from_provider(rtype, content, None, TxtDialect::Presentation)
+        }
         (None, None) => RecordData::non_canonical(""),
     }
 }
@@ -266,7 +354,7 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
             write_name(text).map(|name| Encoded::Content(name.to_owned()))
         }
         RecordType::MX => encode_mx(text),
-        RecordType::TXT => encode_txt(text),
+        RecordType::TXT => encode_txt(data),
         RecordType::SRV => encode_srv(text),
         RecordType::CAA => encode_caa(data),
         RecordType::TLSA => encode_tlsa(data),
@@ -284,12 +372,15 @@ fn encode_mx(text: &str) -> Option<Encoded> {
     ))
 }
 
-/// TXT: the canonical quoted text, when it needs no escape.
+/// TXT: the canonical text, quoted character-strings with escapes, for the values the client
+/// sends ([`sendable_txt`]).
 // Source: the schema, `dns-records_TXTRecord.content` ("quoted \"character strings\" (RFC 1035),
 // each with a length of up to 255 bytes"), and the type reference (strings delimited by double
-// quotes, spaces inside).
-fn encode_txt(text: &str) -> Option<Encoded> {
-    (!text.contains('\\')).then(|| Encoded::Content(text.to_owned()))
+// quotes, spaces inside). The escapes: observed against the live API of Cloudflare on
+// 2026-12-06 (module documentation, "TXT content").
+fn encode_txt(data: &RecordData) -> Option<Encoded> {
+    let value = Txt::from_data(data).ok()?;
+    sendable_txt(&value).then(|| Encoded::Content(data.as_str().to_owned()))
 }
 
 /// SRV: the canonical text is `<priority> <weight> <port> <target>`.
@@ -499,14 +590,16 @@ impl PerRecord for Cloudflare {
             private_routing: inherit.private_routing.then_some(true),
             settings: inherit.settings.as_ref(),
         };
-        match self.api.create_record(&context.zone_id, &record).await? {
+        let written = self.api.create_record(&context.zone_id, &record).await;
+        match self.settle(zone, &context.zone_id, written).await? {
             Written::Done => Ok(()),
             Written::NotFound => {
                 self.zones.forget(zone);
                 Err(vanished())
             }
-            // The API documents no refusal for a record that exists already, so a refused
-            // create is followed by a new read (design section 3.5): the value found there now
+            // The API documents no refusal for a record that exists already, and none was
+            // observed (`txt.rs`). So a refused create is followed by a new read (design
+            // section 3.5): the value found there now
             // was created by another writer after this operation's read, nothing was written,
             // and the repeat of the operation finds it. Otherwise, or when the read fails, the
             // refusal is the error. A refusal is a 4xx answer or a 2xx one whose envelope says
@@ -564,11 +657,11 @@ impl PerRecord for Cloudflare {
             data: fields,
             ttl: update.ttl.map(write_ttl),
         };
-        match self
+        let written = self
             .api
             .update_record(&context.zone_id, &record.handle.id, &patch)
-            .await?
-        {
+            .await;
+        match self.settle(zone, &context.zone_id, written).await? {
             Written::Done => Ok(()),
             Written::NotFound => {
                 self.zones.forget(zone);
@@ -603,11 +696,11 @@ impl PerRecord for Cloudflare {
         context: &ReadContext,
         record: &Stored<Handle>,
     ) -> Result<(), Error> {
-        match self
+        let written = self
             .api
             .delete_record(&context.zone_id, &record.handle.id)
-            .await?
-        {
+            .await;
+        match self.settle(zone, &context.zone_id, written).await? {
             Written::Done => Ok(()),
             // The record is gone, or the zone identifier is (a zone recreated with the record
             // in it). Only a new read under a freshly looked-up zone tells them apart.
@@ -728,11 +821,16 @@ impl Cloudflare {
                     .collect(),
             )),
             Err(Error::ZoneNotFound { .. }) => Ok(Attempt::Stale),
-            // Assumption (not documented): the schema names no status for a zone identifier
-            // the API no longer knows, so `404` may not be what a stale one gets. Any refusal
-            // of a read made with a cached identifier is therefore treated as possibly stale:
-            // the zone is looked up again and the read repeated once. Reads change nothing, so
-            // being wrong costs one lookup; a refusal under a fresh identifier is the error.
+            // Observed against the live API of Cloudflare on 2026-12-06 (plain requests,
+            // `api.rs`, "Zone identifiers"): a record listing under an identifier the API does
+            // not know is answered `403` with code 10000, which the transport maps to
+            // `Forbidden`. That a deleted zone's identifier is answered the same way is
+            // inferred. Any refusal of a read made with a cached identifier is therefore
+            // treated as possibly stale: the entry is dropped, the zone is looked up by name
+            // (no zone: `ZoneNotFound`) and the read repeated once. Reads change nothing, so
+            // being wrong costs one lookup and one read; a refusal under a fresh identifier,
+            // the same or another, is the error it is, so a token that lost its grant is
+            // reported as `Forbidden` and not as a missing zone.
             Err(
                 Error::Rejected {
                     status: Some(400..=499),

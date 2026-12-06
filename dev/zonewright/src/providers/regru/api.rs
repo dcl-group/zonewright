@@ -49,6 +49,18 @@
 //!   lines 57 to 77), the form fields `username`, `password`, `input_data` and
 //!   `input_format=json` (client.go lines 84 to 88), and the check of both levels of errors
 //!   (types.go lines 22 to 36).
+//! - Observed against the live API of reg.ru on 2026-12-06 (the live tests of `tests/regru.rs`
+//!   and a probe of plain calls, each call logged with its whole answer). The observations are
+//!   recorded next to the code they decide; in short:
+//!   - an error of a zone function about its parameters comes in the domain's entry of
+//!     `answer.domains`, with `result: "success"` at the top level: `IP_INVALID`,
+//!     `TEXT_CONTAINS_INVALID_CHARACTERS`, `RR_NOT_FOUND`, `DOMAIN_NOT_FOUND` and
+//!     `INVALID_DOMAIN_NAME_FORMAT` were all seen there, each with HTTP status 200;
+//!   - the add functions of CNAME, MX, NS, SRV and CAA, their parameters and the listing form
+//!     of each type (`records.rs` has the table);
+//!   - `zone/remove_record` matches the content exactly and, for MX, NS and SRV, needs the
+//!     listed `prio` as `priority` ([`Api::remove_record`]);
+//!   - the rate limit ([`classify`]).
 //!
 //! Endpoints used, all below the `base_url`, all `POST`:
 //!
@@ -60,13 +72,20 @@
 //! | add an A record       | `/zone/add_alias`            | no         |
 //! | add an AAAA record    | `/zone/add_aaaa`             | no         |
 //! | add a TXT record      | `/zone/add_txt`              | no         |
+//! | add a CNAME record    | `/zone/add_cname`            | no         |
+//! | add an MX record      | `/zone/add_mx`               | no         |
+//! | add an NS record      | `/zone/add_ns`               | no         |
+//! | add an SRV record     | `/zone/add_srv`              | no         |
+//! | add a CAA record      | `/zone/add_caa`              | no         |
 //! | remove by content     | `/zone/remove_record`        | no         |
 //!
 //! HTTP status. The documentation shows every answer, errors included, as a JSON object and
 //! states no status for any of them; lego treats any non-2xx status as an error and reads both
 //! levels of the JSON envelope on a 2xx. The client does the same: the shared status mapping of
 //! the transport applies (401, 403, 429, 5xx), another 4xx is `Error::Rejected`, and the
-//! envelope is read on every 2xx answer.
+//! envelope is read on every 2xx answer. Observed against the live API of reg.ru on 2026-12-06
+//! (live tests and probe): every error seen, the rate refusal and a refused address among them,
+//! came with status 200 and the code in the body.
 //!
 //! The listing is the whole zone in one answer, bounded by the transport's 4 MiB cap alone
 //! (design section 5.4): a zone whose records do not fit fails with `Error::Protocol`, it is
@@ -89,6 +108,16 @@ use crate::redact::Detail;
 pub(super) const TXT: &str = "TXT";
 pub(super) const A: &str = "A";
 pub(super) const AAAA: &str = "AAAA";
+// Observed against the live API of reg.ru on 2026-12-06 (probe: one record of each type added,
+// then `zone/get_resource_records`): the listing spells these types `CNAME`, `MX`, `NS`, `SRV`
+// and `CAA` in `rectype`, and `zone/remove_record` takes the same names in `record_type`.
+pub(super) const CNAME: &str = "CNAME";
+pub(super) const MX: &str = "MX";
+pub(super) const NS: &str = "NS";
+pub(super) const SRV: &str = "SRV";
+pub(super) const CAA: &str = "CAA";
+// Observed on the same day (a second probe): `HTTPS` in `rectype`. The client only reads it.
+pub(super) const HTTPS: &str = "HTTPS";
 
 /// `output_content_type` of every call: the form lego sends, which makes the answer plain
 /// `text/plain` JSON.
@@ -111,6 +140,16 @@ enum Function {
     AddAaaa,
     /// `zone/add_txt`.
     AddTxt,
+    /// `zone/add_cname`.
+    AddCname,
+    /// `zone/add_mx`.
+    AddMx,
+    /// `zone/add_ns`.
+    AddNs,
+    /// `zone/add_srv`.
+    AddSrv,
+    /// `zone/add_caa`.
+    AddCaa,
     /// `zone/remove_record`.
     RemoveRecord,
 }
@@ -125,6 +164,11 @@ impl Function {
             Function::AddAlias => "/zone/add_alias",
             Function::AddAaaa => "/zone/add_aaaa",
             Function::AddTxt => "/zone/add_txt",
+            Function::AddCname => "/zone/add_cname",
+            Function::AddMx => "/zone/add_mx",
+            Function::AddNs => "/zone/add_ns",
+            Function::AddSrv => "/zone/add_srv",
+            Function::AddCaa => "/zone/add_caa",
             Function::RemoveRecord => "/zone/remove_record",
         }
     }
@@ -147,7 +191,10 @@ struct DomainRef<'a> {
 
 /// The `input_data` of a zone call: the one domain and the parameters of the function.
 // Source: the documentation, 9.1, 9.2, 9.3, 9.9, 9.11 and 9.18 (request examples); lego types.go
-// lines 57 to 77.
+// lines 57 to 77. The parameters of the add functions of CNAME, MX, NS, SRV and CAA
+// (`canonical_name`, `mail_server`, `dns_server`, `record_number`, `service`, `target`, `port`,
+// `weight`, `flags`, `tag`, `value`, and `priority` as a JSON number): observed against the live
+// API of reg.ru on 2026-12-06 (probe); each `Api::add_*` function says what was sent and stored.
 #[derive(Serialize)]
 struct Input<'a> {
     domains: [DomainRef<'a>; 1],
@@ -157,6 +204,30 @@ struct Input<'a> {
     ipaddr: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    canonical_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mail_server: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dns_server: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    weight: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flags: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tag: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,6 +244,18 @@ impl<'a> Input<'a> {
             subdomain: None,
             ipaddr: None,
             text: None,
+            canonical_name: None,
+            mail_server: None,
+            dns_server: None,
+            record_number: None,
+            service: None,
+            priority: None,
+            weight: None,
+            target: None,
+            port: None,
+            flags: None,
+            tag: None,
+            value: None,
             content: None,
             record_type: None,
             output_content_type: OUTPUT_CONTENT_TYPE,
@@ -218,7 +301,13 @@ struct DomainEntry {
 
 /// One resource record of a zone as `zone/get_resource_records` returns it; other fields are
 /// ignored.
-// Source: the documentation, 9.11 (`subname`, `rectype`, `content`).
+// Source: the documentation, 9.11 (`subname`, `rectype`, `content`, `prio`).
+// Observed against the live API of reg.ru on 2026-12-06 (probe and live tests): every record is
+// listed as `{"content": …, "prio": <number>, "rectype": …, "state": "A", "subname": …}`, an SRV
+// record with `port` and `weight` (numbers) besides. `prio` is 0 for A, AAAA, TXT, CNAME and CAA
+// records, the preference of an MX record, the priority of an SRV record and the record number
+// of an NS record (the zone's own NS records at `@` are listed too, with 0 and 1). `state` was
+// `A` for every record. A `subname` sent in upper case was listed in lower case.
 #[derive(Debug, Deserialize)]
 pub(super) struct Rr {
     /// The owner name relative to the domain: `@` for the domain itself.
@@ -230,7 +319,62 @@ pub(super) struct Rr {
     /// The content.
     #[serde(default)]
     pub(super) content: Option<String>,
+    /// The priority; `None` when the field is absent or not a number that fits.
+    #[serde(default, deserialize_with = "number")]
+    pub(super) prio: Option<u32>,
 }
+
+/// Reads `prio`: a JSON number, as observed, or a string of digits. The string form was not
+/// observed; it is read so that another spelling of the same number does not make a whole
+/// listing unreadable. Anything else is `None`, and a record whose removal needs the number is
+/// then refused before any write (`records.rs`).
+fn number<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Spelled {
+        Number(u64),
+        Text(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Spelled>::deserialize(deserializer)? {
+        Some(Spelled::Number(n)) => u32::try_from(n).ok(),
+        Some(Spelled::Text(text)) => text.trim().parse().ok(),
+        Some(Spelled::Other(_)) | None => None,
+    })
+}
+
+/// Whether a removal's `content` might be taken by the API as no content at all: it is empty
+/// once white space and double quotes are left out.
+///
+/// Without a content `zone/remove_record` removes every record of the type at the name
+/// (documentation 9.18; observed on 2026-12-06 for TXT, A, CNAME and CAA records). Whether the
+/// API trims white space before it looks at the field is not documented. For double quotes:
+/// observed against the live API of reg.ru on 2026-12-06 (probe), `zone/add_txt` stores a text
+/// sent between double quotes without them, so a content of `""` may well reach the removal as
+/// an empty one. That was not tried, and the listing was never seen to state such a content; the
+/// check is local, asks nothing of the API and costs nothing.
+pub(super) fn blank_content(content: &str) -> bool {
+    content.chars().all(|c| c.is_whitespace() || c == '"')
+}
+
+/// What `zone/remove_record` answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Removal {
+    /// `success`: the API found records to remove.
+    Removed,
+    /// `RR_NOT_FOUND`: nothing matched the request.
+    NotFound,
+}
+
+/// The error code of a removal that matched nothing.
+// Observed against the live API of reg.ru on 2026-12-06 (probe): `zone/remove_record` for a name
+// and content nothing holds answered, in the domain's entry, `"error_code":"RR_NOT_FOUND"` with
+// the `error_text` `<service id>|<subdomain>|<type>||<content>`; the same for an MX, NS or SRV
+// record named without its priority.
+const RR_NOT_FOUND: &str = "RR_NOT_FOUND";
 
 /// What an error code of the documentation's table means for the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +393,39 @@ enum Class {
 /// Source: the documentation, 2.3.3 ("Общие коды ошибок"), the tables of authorization errors,
 /// identification errors, availability errors and other errors, and 9.9 for the `TEXT_*` codes.
 /// Codes the table does not list are `Rejected`.
+///
+/// Observed against the live API of reg.ru on 2026-12-06 (live tests and probe), each with HTTP
+/// status 200:
+///
+/// - `ACCESS_DENIED_FROM_IP` ("Access to API from this IP denied") for every call from an address
+///   outside the account's list of allowed addresses, `nop` included: `Forbidden`;
+/// - `TEXT_CONTAINS_INVALID_CHARACTERS` ("Text contains invalid characters") for a `text` with
+///   non-ASCII letters: `InvalidInput`;
+/// - `IP_INVALID` ("Invalid IP address") for an `ipaddr` that is not an address: `InvalidInput`.
+///   The client sends only canonical addresses, so the code is not expected;
+/// - `RR_NOT_FOUND` for a removal that matches nothing. Only `zone/remove_record` answers it and
+///   [`Api::remove_record`] reads it before this function is asked; from any other call it would
+///   be `Rejected`;
+/// - `DOMAIN_NOT_FOUND` (`Domain <name> not found or not owned by You`) for a valid name under
+///   `.ru` that the account does not hold;
+/// - `INVALID_DOMAIN_NAME_FORMAT` (`<name> is invalid or unsupported zone`) for a name with a
+///   space, for a name with an empty label, and for a well-formed name under a top-level domain
+///   the registrar does not serve (`.invalid`), from `zone/get_resource_records` and, for the
+///   last, from `zone/nop` as well.
+///
+/// The rate limit. The documentation states 1200 requests an hour for a client and for an IP
+/// address (1.2). Observed on the same day: after 12 requests within about 25 seconds (four test
+/// processes one after another, each spacing its own requests 1 s apart) every call, `nop`
+/// included, was answered `IP_EXCEEDED_ALLOWED_CONNECTION_RATE` ("IP exceeded allowed connection
+/// rate", at the top level of the answer, status 200, no `Retry-After` or other header that
+/// states a wait), and kept being answered so for at least 14 minutes while one request a minute
+/// was sent; after about an hour without requests a call succeeded. Afterwards 26 requests 3 s
+/// apart, and later about 45 requests 3.2 s apart, met no refusal. So the service enforces a
+/// limit over a short window that the documentation does not state, and requests sent during a
+/// refusal appear to prolong it. The client therefore never repeats a call answered with either
+/// code: the answer arrives with status 200, which the transport does not retry, and it ends
+/// the operation with `Error::RateLimited` without a wait (the API states none).
+/// `ACCOUNT_EXCEEDED_ALLOWED_CONNECTION_RATE` was not observed.
 fn classify(code: &str) -> Class {
     match code {
         "NO_USERNAME"
@@ -268,15 +445,16 @@ fn classify(code: &str) -> Class {
         // "Reg.API is temporarily unavailable"; an internal error leaves the outcome of a
         // write unknown.
         "SERVICE_UNAVAILABLE" | "INTERNAL_ERROR" => Class::Transient,
-        "TEXT_NOT_FOUND" | "TEXT_TOOLONG" | "TEXT_CONTAINS_INVALID_CHARACTERS" => {
+        "TEXT_NOT_FOUND" | "TEXT_TOOLONG" | "TEXT_CONTAINS_INVALID_CHARACTERS" | "IP_INVALID" => {
             Class::InvalidInput
         }
         // DOMAIN_NOT_FOUND and the SERVICE_* codes name a zone the account does not have.
-        // Assumption, not documented or observed: INVALID_DOMAIN_NAME_FORMAT is classed with
-        // them. The documentation lists the code without saying when it is returned. The zone
-        // names the client sends are valid `DomainName`s, so the code is taken to mean that
-        // reg.ru does not accept the name as one of the account's domains, which for the caller
-        // is a zone it cannot find.
+        // INVALID_DOMAIN_NAME_FORMAT is classed with them: decided by the maintainer on
+        // 2026-12-06 (design section 13.4, item 24). The documentation lists the code without
+        // saying when it is returned; observed on that day (see above), it comes for a malformed
+        // name and for a zone under a top-level domain the registrar does not serve. The crate
+        // validates names before any request, so a malformed name does not reach the API, and a
+        // zone under an unsupported top-level domain is a zone the account does not have.
         "DOMAIN_NOT_FOUND"
         | "SERVICE_NOT_FOUND"
         | "SERVICE_ID_NOT_FOUND"
@@ -349,8 +527,11 @@ impl Api {
         Ok(rrs)
     }
 
-    /// Adds a TXT record with `text` at `sub` ("@" for the zone itself). Sent once: the
-    /// documentation does not say what a repeated add does.
+    /// Adds a TXT record with `text` at `sub` ("@" for the zone itself). Sent once.
+    ///
+    /// A `success` does not prove that the record exists: the API answers `success` and stores
+    /// nothing for a text the name already holds and for one that differs from a held text only
+    /// in the case of letters (observed, see `txt.rs`). The callers read the zone after the add.
     pub(super) async fn add_txt(
         &self,
         zone: &DomainName,
@@ -366,8 +547,8 @@ impl Api {
     }
 
     /// Adds an A record (`zone/add_alias`) or an AAAA record (`zone/add_aaaa`) with the address
-    /// `ipaddr` at `sub` ("@" for the zone itself). Sent once: the documentation does not say what
-    /// a repeated add does.
+    /// `ipaddr` at `sub` ("@" for the zone itself). Sent once: neither the documentation nor an
+    /// observation says what a repeated add of an address does.
     pub(super) async fn add_address(
         &self,
         zone: &DomainName,
@@ -392,23 +573,157 @@ impl Api {
         self.zone_call(function, zone, &input).await.map(drop)
     }
 
-    /// Removes the records of type `record_type` at `sub` whose content is `content`. Sent once.
-    /// No `priority` is sent: the client removes only types to which it does not apply
-    /// (documentation 9.18).
+    /// Adds a CNAME record with the target `canonical_name` at `sub`. Sent once.
+    // Observed against the live API of reg.ru on 2026-12-06 (probe): `zone/add_cname` with
+    // `subdomain` and `canonical_name` `target.example.net.` was accepted and listed with the
+    // `content` `target.example.net.`; the same target sent without the trailing dot was stored
+    // with it, so a name is absolute either way. The client sends the trailing dot.
+    pub(super) async fn add_cname(
+        &self,
+        zone: &DomainName,
+        sub: &str,
+        canonical_name: &str,
+    ) -> Result<(), Error> {
+        let mut input = Input::new(zone);
+        input.subdomain = Some(sub);
+        input.canonical_name = Some(canonical_name);
+        self.zone_call(Function::AddCname, zone, &input)
+            .await
+            .map(drop)
+    }
+
+    /// Adds an MX record with the exchange `mail_server` and the preference `priority` at `sub`.
+    /// Sent once.
+    // Observed against the live API of reg.ru on 2026-12-06 (probe): `zone/add_mx` with
+    // `subdomain`, `mail_server` `mx.example.net.` and `priority` 10 (a JSON number) was accepted
+    // and listed with the `content` `mx.example.net.` and `prio` 10; both name servers served
+    // `10 mx.example.net.`.
+    pub(super) async fn add_mx(
+        &self,
+        zone: &DomainName,
+        sub: &str,
+        mail_server: &str,
+        priority: u16,
+    ) -> Result<(), Error> {
+        let mut input = Input::new(zone);
+        input.subdomain = Some(sub);
+        input.mail_server = Some(mail_server);
+        input.priority = Some(u32::from(priority));
+        self.zone_call(Function::AddMx, zone, &input)
+            .await
+            .map(drop)
+    }
+
+    /// Adds an NS record with the name server `dns_server` at `sub`, as the record number
+    /// `record_number`. Sent once.
+    // Observed against the live API of reg.ru on 2026-12-06 (probe): `zone/add_ns` with
+    // `subdomain`, `dns_server` `ns.example.net.` and `record_number` 1 was accepted and listed
+    // with the `content` `ns.example.net.` and `prio` 1: the record number is what the listing
+    // calls `prio`. Not observed: a record number of 0, and two records with one number at a name.
+    pub(super) async fn add_ns(
+        &self,
+        zone: &DomainName,
+        sub: &str,
+        dns_server: &str,
+        record_number: u32,
+    ) -> Result<(), Error> {
+        let mut input = Input::new(zone);
+        input.subdomain = Some(sub);
+        input.dns_server = Some(dns_server);
+        input.record_number = Some(record_number);
+        self.zone_call(Function::AddNs, zone, &input)
+            .await
+            .map(drop)
+    }
+
+    /// Adds an SRV record at `service`, the whole owner name relative to the zone. Sent once.
+    // Observed against the live API of reg.ru on 2026-12-06 (probe): `zone/add_srv` with
+    // `service` `_sip._tcp.<label>` (every label of the owner name below the zone; the function
+    // has no `subdomain`), `priority` 10, `weight` 20, `target` `sip.example.net.` and `port`
+    // 5060 was accepted and listed at the `subname` `_sip._tcp.<label>` with the `content`
+    // `20 5060 sip.example.net.` and `prio` 10; both name servers served
+    // `10 20 5060 sip.example.net.`. Not observed: an owner name that does not start with a
+    // service and a protocol label.
+    pub(super) async fn add_srv(
+        &self,
+        zone: &DomainName,
+        service: &str,
+        priority: u16,
+        weight: u16,
+        port: u16,
+        target: &str,
+    ) -> Result<(), Error> {
+        let mut input = Input::new(zone);
+        input.service = Some(service);
+        input.priority = Some(u32::from(priority));
+        input.weight = Some(weight);
+        input.target = Some(target);
+        input.port = Some(port);
+        self.zone_call(Function::AddSrv, zone, &input)
+            .await
+            .map(drop)
+    }
+
+    /// Adds a CAA record with `flags`, `tag` and `value` at `sub`. Sent once.
+    // Observed against the live API of reg.ru on 2026-12-06 (probe): `zone/add_caa` with
+    // `subdomain`, `flags` 0 (a JSON number), `tag` `issue` and `value` `letsencrypt.org` was
+    // accepted and listed with the `content` `0 issue "letsencrypt.org"`, which both name servers
+    // served. Not observed: another tag, a flag other than 0, and a value with a space, a
+    // semicolon or a quote.
+    pub(super) async fn add_caa(
+        &self,
+        zone: &DomainName,
+        sub: &str,
+        flags: u8,
+        tag: &str,
+        value: &str,
+    ) -> Result<(), Error> {
+        let mut input = Input::new(zone);
+        input.subdomain = Some(sub);
+        input.flags = Some(flags);
+        input.tag = Some(tag);
+        input.value = Some(value);
+        self.zone_call(Function::AddCaa, zone, &input)
+            .await
+            .map(drop)
+    }
+
+    /// Removes the records of type `record_type` at `sub` whose content is `content` and, when
+    /// `priority` is given, whose listed `prio` is that number. Sent once. `Removal::NotFound`
+    /// when the API found nothing to remove; the callers read the zone after either answer.
     ///
-    /// A `content` that is empty or only white space is refused before any request: with no
-    /// content the function removes every record of the type at the name (documentation 9.18),
-    /// which is never what this client means, and whether the API trims white space before it
-    /// looks at the field is not documented. The layers above only ever pass the content of a
-    /// record as the listing returned it; the check guards the request itself.
+    /// A `content` that is blank ([`blank_content`]: nothing but white space and double quotes) is
+    /// refused before any request: with no content the function removes every record of the type
+    /// at the name (documentation 9.18), which is never what this client means. The layers above
+    /// only ever pass the content of a record as the listing returned it; the check guards the
+    /// request itself.
+    // Source: the documentation, 9.18 (`priority`: "default 0; not applicable to the removal of
+    // an A record and similar records").
+    // Observed against the live API of reg.ru on 2026-12-06 (probe and its cleanup run):
+    // - with `record_type` `TXT` and the `content` `zwprobeab`, the record with that content was
+    //   removed and the record `zwprobeabcd` at the same name stayed: a content that is the
+    //   beginning of another's does not match it. Whether the comparison ignores the case of
+    //   letters could not be observed, because the API never stored two texts that differ only
+    //   in case at one name (`txt.rs`);
+    // - A, AAAA and TXT records were removed by `subdomain`, `record_type` and `content`, without
+    //   `priority` (live tests). With `subdomain` and `record_type` alone, TXT, A, CNAME and CAA
+    //   records were removed (the client never sends that form). A CNAME and a CAA record were
+    //   removed by their listed `content` as well (`live_regru_assumptions`, through the client,
+    //   which reads the zone afterwards);
+    // - for an MX, an NS and an SRV record the removal was answered `RR_NOT_FOUND` with
+    //   `subdomain` and `record_type` alone and with the listed `content` added, and removed the
+    //   record once `priority` carried the listed `prio` as well (10, 1 and 10). That agrees with
+    //   the documented default of 0: every record removed without `priority` was listed with
+    //   `prio` 0.
     pub(super) async fn remove_record(
         &self,
         zone: &DomainName,
         sub: &str,
         record_type: &str,
         content: &str,
-    ) -> Result<(), Error> {
-        if content.trim().is_empty() {
+        priority: Option<u32>,
+    ) -> Result<Removal, Error> {
+        if blank_content(content) {
             return Err(Error::InvalidInput {
                 detail: Detail::constant("a record is removed only by a non-empty content"),
                 code: None,
@@ -419,9 +734,21 @@ impl Api {
         input.subdomain = Some(sub);
         input.content = Some(content);
         input.record_type = Some(record_type);
-        self.zone_call(Function::RemoveRecord, zone, &input)
-            .await
-            .map(drop)
+        input.priority = priority;
+        let (entry, status) = self.zone_entry(Function::RemoveRecord, &input).await?;
+        // Only an entry that is about the zone asked for and names this code is "nothing to
+        // remove"; everything else goes the way of every call.
+        let about_zone = matches!(
+            entry.dname.as_deref().map(DomainName::parse),
+            Some(Ok(stated)) if stated == *zone
+        );
+        if about_zone
+            && entry.result.as_deref().is_some_and(|r| r != "success")
+            && entry.error_code.as_deref() == Some(RR_NOT_FOUND)
+        {
+            return Ok(Removal::NotFound);
+        }
+        self.accept(zone, entry, status).map(|_| Removal::Removed)
     }
 
     /// A call that works on one domain: returns that domain's entry of the answer when its
@@ -432,6 +759,17 @@ impl Api {
         zone: &DomainName,
         input: &Input<'_>,
     ) -> Result<DomainEntry, Error> {
+        let (entry, status) = self.zone_entry(function, input).await?;
+        self.accept(zone, entry, status)
+    }
+
+    /// The one entry of `answer.domains` of a call that works on one domain, whatever its
+    /// `result`, and the HTTP status.
+    async fn zone_entry(
+        &self,
+        function: Function,
+        input: &Input<'_>,
+    ) -> Result<(DomainEntry, u16), Error> {
         let (envelope, status) = self.send(function, Some(input)).await?;
         let domains = envelope
             .answer
@@ -444,6 +782,17 @@ impl Api {
                 "the provider's answer does not hold exactly the domain asked for",
             ));
         };
+        Ok((entry, status))
+    }
+
+    /// The entry of a domain when its `result` is `success` and it is about `zone`, else the
+    /// error.
+    fn accept(
+        &self,
+        zone: &DomainName,
+        entry: DomainEntry,
+        status: u16,
+    ) -> Result<DomainEntry, Error> {
         match entry.result.as_deref() {
             Some("success") => {}
             Some(_) => {
@@ -557,8 +906,12 @@ impl Api {
                 detail: detail(),
                 maybe_applied: false,
             },
+            // The code says which of the two limits was reached: the IP address's or the
+            // account's (`IP_EXCEEDED_ALLOWED_CONNECTION_RATE`,
+            // `ACCOUNT_EXCEEDED_ALLOWED_CONNECTION_RATE`).
             Class::RateLimited => Error::RateLimited {
                 retry_after: None,
+                code: provider_code(),
                 maybe_applied: false,
             },
             // Whether a change is among what failed is known where the operation returns: the
@@ -671,14 +1024,54 @@ mod tests {
             SecretString::from("p".to_owned()),
         );
         let zone = DomainName::parse("example.org").unwrap();
-        for content in ["", " ", "\t", "\n", " \r\n "] {
-            for rtype in [super::TXT, super::A, super::AAAA] {
+        for content in [
+            "",
+            " ",
+            "\t",
+            "\n",
+            " \r\n ",
+            "\"\"",
+            "\"",
+            "\" \"",
+            " \"\" \"\" ",
+        ] {
+            for rtype in [
+                super::TXT,
+                super::A,
+                super::AAAA,
+                super::CNAME,
+                super::MX,
+                super::NS,
+                super::SRV,
+                super::CAA,
+            ] {
                 let e = api
-                    .remove_record(&zone, "x", rtype, content)
+                    .remove_record(&zone, "x", rtype, content, None)
                     .await
                     .unwrap_err();
                 assert_eq!(e.kind(), ErrorKind::InvalidInput, "{content:?}: {e:?}");
             }
+        }
+    }
+
+    /// `prio` as the API was observed to send it, a number, and the spellings the reader
+    /// tolerates.
+    #[test]
+    fn prio_is_read_as_a_number() {
+        for (json, expected) in [
+            (r#"{"prio":10}"#, Some(10)),
+            (r#"{"prio":0}"#, Some(0)),
+            (r#"{"prio":"7"}"#, Some(7)),
+            (r#"{"prio":null}"#, None),
+            (r#"{}"#, None),
+            (r#"{"prio":"x"}"#, None),
+            (r#"{"prio":-1}"#, None),
+            (r#"{"prio":1.5}"#, None),
+            (r#"{"prio":[1]}"#, None),
+            (r#"{"prio":99999999999}"#, None),
+        ] {
+            let rr: super::Rr = serde_json::from_str(json).unwrap();
+            assert_eq!(rr.prio, expected, "{json}");
         }
     }
 
@@ -712,7 +1105,12 @@ mod tests {
             ),
             ("SERVICE_UNAVAILABLE", Class::Transient),
             ("TEXT_TOOLONG", Class::InvalidInput),
+            ("TEXT_CONTAINS_INVALID_CHARACTERS", Class::InvalidInput),
+            ("IP_INVALID", Class::InvalidInput),
             ("DOMAIN_NOT_FOUND", Class::NotFound),
+            ("INVALID_DOMAIN_NAME_FORMAT", Class::NotFound),
+            // Read by `remove_record` itself; from another call it is a refusal.
+            ("RR_NOT_FOUND", Class::Rejected),
             ("DOMAIN_IS_NOT_USE_REGRU_NSS", Class::Rejected),
             ("SOMETHING_NEW", Class::Rejected),
         ] {

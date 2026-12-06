@@ -22,6 +22,50 @@
 //! The schema documents the answers of a failed call as the failure envelope under the
 //! status class `4XX` and names no status for any particular refusal. Every answer carries the
 //! envelope `{success, errors[{code, message}], messages, result}`; listings add `result_info`.
+//!
+//! # Zone identifiers
+//!
+//! Observed against the live API of Cloudflare on 2026-12-06 (plain requests with a token
+//! granted on one zone): `GET /zones/{32 random hex digits}/dns_records` was answered `403`
+//! with `errors: [{"code": 10000, "message": "Authentication error"}]`, and
+//! `GET /zones?name=<a name the account does not hold>` `200` with an empty `result` and
+//! `result_info` `{"page":1,"per_page":20,"total_pages":0,"count":0,"total_count":0}`. So a
+//! records call under an identifier the API does not know is refused like a call the token
+//! may not make, and a missing zone shows only in the lookup by name. The identifier of a zone
+//! that was deleted could not be observed (the token could not create a zone); that it is
+//! answered like an unknown one is inferred. A `404` for a zone path was never seen; the client
+//! still reads it as "no such zone".
+//!
+//! The read phase (`records.rs`, `fetch`) therefore treats a refusal of a read made with a
+//! cached identifier as a possibly stale identifier: the cache entry is dropped and the zone
+//! looked up by name once. No zone of the name is `Error::ZoneNotFound`; otherwise the read is
+//! repeated once under the identifier found, and a refusal of that read, the same identifier
+//! or another, is the error it is (`Error::Forbidden` for a `403`). A write is never repeated
+//! under another identifier; a `403` to a write is followed by one lookup by name, and when the
+//! zone no longer has the identifier the write was made under it ends as `Error::Conflict`
+//! (`txt.rs`, `Cloudflare::settle`).
+//!
+//! # Paging
+//!
+//! Observed against the live API of Cloudflare on 2026-12-06 (plain requests, 110 TXT records
+//! in the zone, `per_page=100`): page 1 came with `result_info`
+//! `{"page":1,"per_page":100,"count":100,"total_count":110,"total_pages":2}`, page 2 with
+//! `count` 10 and the same totals, and a page past the end (3) with no items and
+//! `{"page":3,"per_page":100,"count":0,"total_count":0,"total_pages":1}`. The client's
+//! `list_rrsets` then returned the 110 sets with two requests. The listing of an empty zone
+//! and a zone lookup without a match state `total_pages: 0`. The pager stops at the stated
+//! page count and so never asks for a page past the end, whose `total_pages` says nothing
+//! about the listing.
+//!
+//! # Rate limit
+//!
+//! Observed against the live API of Cloudflare on 2026-12-06 (plain requests): 1375 record
+//! listings within 42 s were answered `200`, the next `429` with the headers
+//! `retry-after: 300`, `ratelimit: "default";r=0;t=300` and
+//! `ratelimit-policy: "default";q=1200;w=300` and an empty body. The transport reads
+//! `Retry-After` and never the body of a `429`; a wait of 300 s is longer than it sleeps
+//! inside a call, so the call ends at once with `Error::RateLimited` and
+//! `retry_after: Some(300 s)`, for the application to schedule the repeat.
 
 use std::fmt;
 
@@ -213,7 +257,9 @@ pub(super) struct RecordPatch<'a> {
 pub(super) enum Written {
     /// The provider accepted the write.
     Done,
-    /// `404`: the zone or the record does not exist (any more).
+    /// `404`: the record does not exist (any more), as observed for a delete (`txt.rs`), or,
+    /// which was never observed, the zone does not; also a `403` under an identifier the zone
+    /// no longer has (`Cloudflare::settle`).
     NotFound,
     /// Another refusal, as the error it maps to.
     Refused(Error),
@@ -284,10 +330,9 @@ impl Api {
     // name. This is a convenience alias for `name.exact`") is in the published OpenAPI file,
     // <https://github.com/cloudflare/api-schemas/blob/main/openapi.json> (read 2026-11-14),
     // not on the rendered API reference page.
-    // Assumption (not documented): a missing zone is answered `404`; the schema names the
-    // failure class `4XX` only. If the API answers otherwise, the read phase in `txt.rs` and
-    // `records.rs` still looks the zone up again after any refusal under a cached identifier;
-    // nothing is written.
+    // An identifier the API does not know was observed to be answered `403`, not `404` (module
+    // documentation, "Zone identifiers"); the read phase in `txt.rs` and `records.rs` looks
+    // the zone up again after any refusal under a cached identifier, and nothing is written.
     pub(super) async fn records(
         &self,
         zone: &DomainName,
@@ -431,7 +476,8 @@ impl Api {
         let (items, total_pages) = self.listing::<T>(&response)?;
         // A page that brings nothing before the last is a listing that ended early, and a page
         // with items beyond a stated total of zero pages contradicts itself: neither is
-        // returned as a shorter list.
+        // returned as a shorter list. An empty listing states zero pages (module
+        // documentation, "Paging"), which ends the read here.
         let ended_early = items.is_empty() && u64::from(page) < total_pages;
         let contradiction = !items.is_empty() && total_pages == 0;
         if ended_early || contradiction {

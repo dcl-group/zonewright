@@ -28,9 +28,16 @@ pub(super) const DEFAULT_AUTH_URL: &str = "https://cloud.api.selcloud.ru/identit
 /// default (`SELECTELV2_TTL`, providers/dns/selectelv2/selectelv2.go).
 pub(super) const DEFAULT_TTL: u32 = 60;
 
-/// TTL range the API accepts, in seconds.
+/// TTL range the client accepts, in seconds: the documented one.
 // Source: https://docs.selectel.ru/api/docs/cloud-services/dns_api/dns_api_actual/ (rrset
 // `ttl`: 60 to 604800).
+// Observed against the live API of Selectel on 2026-12-06 (creates with TTL 60 and 604800,
+// updates with TTL 59 and 604801): 60 and 604800 are accepted and read back; 604801 is refused
+// with 400, "Input should be less than or equal to 604800", `"location": "body.ttl"`; 59 was
+// accepted by an update, listed and served by the name servers with TTL 59. So the API does
+// not hold an update to the documented minimum, and its real lower bound is not known. The
+// client keeps to the documented range for what it is asked to write, and reads and writes
+// back a lower TTL another writer gave an rrset as it is stated.
 pub(super) const TTL_MIN: u32 = 60;
 pub(super) const TTL_MAX: u32 = 604_800;
 
@@ -51,7 +58,10 @@ pub struct SelectelV2Config {
     /// The ID of the project that holds the zones.
     #[serde(default)]
     pub project_id: Option<String>,
-    /// The name of the project that holds the zones, within the account's domain.
+    /// The name of the project that holds the zones, within the account's domain. With a name
+    /// the client takes the project's ID from the identity service's answer to the token
+    /// request (`token.project.id`): a test server that stands in for the provider has to
+    /// state it, as the provider does.
     #[serde(default)]
     pub project_name: Option<String>,
     /// The service user's name.

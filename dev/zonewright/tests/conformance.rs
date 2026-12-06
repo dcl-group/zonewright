@@ -14,9 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use zonewright::{
-    AnyProvider, CheckReport, Detail, DomainName, Error, ErrorKind, Expect, FieldKind, Operation,
-    Preconditions, Provider, ProviderDefaultTtl, ProviderId, RecordData, RecordType, RrSet,
-    RrsetTtl, Ttl, TtlSupport, Txt, TypeSet, ValueGuarantee, ZoneCheck,
+    AnyProvider, CheckReport, Detail, DomainName, Error, ErrorKind, Expect, FieldConstraint,
+    FieldKind, JsonShape, Operation, Preconditions, Provider, ProviderDefaultTtl, ProviderId,
+    RecordData, RecordType, RrSet, RrsetTtl, Ttl, TtlSupport, Txt, TypeSet, ValueGuarantee,
+    ZoneCheck,
 };
 
 use common::{context, dn, sample_client};
@@ -317,10 +318,140 @@ fn metadata_is_sane() {
                         None => {}
                     }
                 }
+                FieldKind::Json { shape } => {
+                    assert!(
+                        matches!(shape, JsonShape::Object | JsonShape::ObjectOrArray),
+                        "{id}.{key}: unknown shape"
+                    );
+                    assert_eq!(field.default, None, "{id}.{key}: a document has no default");
+                }
                 FieldKind::Text | FieldKind::Multiline => {}
                 _ => panic!("{id}.{key}: unknown field kind"),
             }
         }
+    }
+}
+
+/// The bounds of every integer field are integers an IEEE 754 double holds exactly, so that a
+/// form generated in a browser reads them as stated (`FieldKind::Integer`). The bounds of a TTL
+/// field are `u32` and keep to it by their type.
+#[test]
+fn integer_fields_keep_to_the_bounds_a_double_holds() {
+    const SAFE: i64 = 9_007_199_254_740_991;
+    assert_eq!(FieldKind::MAX_SAFE_INTEGER, SAFE);
+    let mut integer_fields = 0;
+    for &id in ProviderId::ALL {
+        for field in id.meta().fields {
+            let key = field.key;
+            if let FieldKind::Integer { min, max } = field.kind {
+                integer_fields += 1;
+                for bound in [min, max] {
+                    assert!(
+                        (-SAFE..=SAFE).contains(&bound),
+                        "{id}.{key}: the bound {bound} is outside what a double holds exactly"
+                    );
+                    // The bound as a consumer that reads numbers as doubles sees it.
+                    let text = bound.to_string();
+                    let seen: f64 = text.parse().unwrap();
+                    assert_eq!(format!("{seen}"), text, "{id}.{key}");
+                }
+            }
+        }
+    }
+    // The loop saw the fields it is about.
+    assert!(integer_fields >= 10, "{integer_fields}");
+}
+
+/// The cross-field constraints of every provider are well formed: each names at least two
+/// distinct keys, every key is an optional field of the provider, and the help text of each of
+/// those fields names the other keys, so that a form without support for constraints still
+/// tells its user.
+#[test]
+fn constraints_name_optional_fields() {
+    for &id in ProviderId::ALL {
+        let meta = id.meta();
+        for constraint in meta.constraints {
+            assert!(
+                matches!(
+                    constraint,
+                    FieldConstraint::ExactlyOne(_)
+                        | FieldConstraint::AtLeastOne(_)
+                        | FieldConstraint::AllOrNone(_)
+                ),
+                "{id}: unknown constraint {constraint:?}"
+            );
+            let keys = constraint.keys();
+            assert!(keys.len() >= 2, "{id}: {constraint:?}");
+            let distinct: BTreeSet<&str> = keys.iter().copied().collect();
+            assert_eq!(distinct.len(), keys.len(), "{id}: {constraint:?}");
+            for key in keys {
+                let field = meta
+                    .field(key)
+                    .unwrap_or_else(|| panic!("{id}: {constraint:?} names no field {key}"));
+                assert!(!field.required, "{id}.{key}: required and in a constraint");
+                assert_eq!(
+                    field.default, None,
+                    "{id}.{key}: a default and a constraint"
+                );
+            }
+            // The words of the rule are in the help of at least one of its fields, with every
+            // key of the rule or the word that stands for them ("together").
+            assert!(
+                keys.iter().any(|key| {
+                    let help = meta.field(key).unwrap().help;
+                    keys.iter().all(|other| help.contains(other)) || help.contains("together")
+                }),
+                "{id}: no help text states {constraint:?}"
+            );
+        }
+        // Every given set of keys is judged the same by the list and by its members.
+        let all: Vec<&str> = meta.fields.iter().map(|f| f.key).collect();
+        for given in [&[][..], &all[..]] {
+            let violated: Vec<&FieldConstraint> = meta.violated_constraints(given).collect();
+            let expected: Vec<&FieldConstraint> = meta
+                .constraints
+                .iter()
+                .filter(|c| !c.holds(given))
+                .collect();
+            assert_eq!(violated, expected, "{id}");
+        }
+    }
+    // The providers that have a constraint, written out: a constraint added or removed is a
+    // change of what a generated form requires.
+    let with: Vec<(ProviderId, &[FieldConstraint])> = ProviderId::ALL
+        .iter()
+        .map(|&id| (id, id.meta().constraints))
+        .filter(|(_, constraints)| !constraints.is_empty())
+        .collect();
+    assert_eq!(
+        with,
+        [
+            (
+                ProviderId::Regru,
+                &[FieldConstraint::AllOrNone(&["tls_cert_pem", "tls_key_pem"])][..]
+            ),
+            (
+                ProviderId::SelectelV2,
+                &[FieldConstraint::ExactlyOne(&["project_id", "project_name"])][..]
+            ),
+            (
+                ProviderId::YandexCloud,
+                &[FieldConstraint::AtLeastOne(&["folder_id", "zone_ids"])][..]
+            ),
+        ]
+    );
+}
+
+/// The two capability flags that warn an application, written out: `list_is_transfer` is the
+/// RFC 2136 client's alone and goes with a record listing, and `cancel_safe` is false for
+/// nic.ru alone.
+#[test]
+fn warning_capabilities_are_the_documented_ones() {
+    for &id in ProviderId::ALL {
+        let caps = &id.meta().capabilities;
+        assert_eq!(caps.list_is_transfer, id == ProviderId::Rfc2136, "{id}");
+        assert!(!caps.list_is_transfer || caps.list_rrsets, "{id}");
+        assert_eq!(caps.cancel_safe, id != ProviderId::Nicru, "{id}");
     }
 }
 
@@ -476,9 +607,9 @@ const PROVIDER_DEFAULT_TTL: &[(ProviderId, ProviderDefaultTtl)] = &[
     // A plain rrset carries a TTL.
     (ProviderId::Route53, ProviderDefaultTtl::Absent),
     (ProviderId::SelectelV2, ProviderDefaultTtl::Absent),
-    // A record may have no `ttl` and a create may leave it out, but whether an update without
-    // one clears an explicit TTL is not documented.
-    (ProviderId::TimewebCloud, ProviderDefaultTtl::ForNewRecords),
+    // A record written without `ttl` gets 600, which a read shows as a number (observed against
+    // the live API on 2026-12-06): no read reports a TTL of the provider's own.
+    (ProviderId::TimewebCloud, ProviderDefaultTtl::Absent),
     (ProviderId::VkCloud, ProviderDefaultTtl::Absent),
     (ProviderId::Yandex360, ProviderDefaultTtl::Absent),
     (ProviderId::YandexCloud, ProviderDefaultTtl::Absent),
@@ -821,6 +952,198 @@ fn metadata_fields_equal_the_configuration_types() {
         }
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// A valid value for an optional key that the sample configuration leaves out, for the tests of
+/// the cross-field constraints and of the JSON fields. Synthetic values only. A key without an
+/// entry fails the test that asks for it: a new constraint or JSON field needs a value here.
+fn optional_sample(id: ProviderId, key: &str) -> serde_json::Value {
+    /// A client certificate and its key, generated once per test process.
+    fn certificate() -> &'static (String, String) {
+        static PAIR: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+        PAIR.get_or_init(|| {
+            let certified =
+                rcgen::generate_simple_self_signed(vec!["client.example".to_owned()]).unwrap();
+            (certified.cert.pem(), certified.signing_key.serialize_pem())
+        })
+    }
+    match (id, key) {
+        (ProviderId::SelectelV2, "project_id") => "project-a".into(),
+        (ProviderId::SelectelV2, "project_name") => "zw-test-project".into(),
+        (ProviderId::YandexCloud, "folder_id") => "b1gtestfolder000001".into(),
+        (ProviderId::YandexCloud, "zone_ids") => r#"{"example.org":"dns0testzone00000001"}"#.into(),
+        (ProviderId::GoogleCloud, "managed_zones") => r#"{"example.org":"zw-test-zone"}"#.into(),
+        (ProviderId::Regru, "tls_cert_pem") => certificate().0.clone().into(),
+        (ProviderId::Regru, "tls_key_pem") => certificate().1.clone().into(),
+        _ => panic!("{id}.{key}: no sample value; add one to optional_sample"),
+    }
+}
+
+/// The keys an object of stored configuration gives: those with a value other than `null`.
+fn given_keys(text: &str) -> Vec<String> {
+    let object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).unwrap();
+    object
+        .into_iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// The constraints the metadata declares are the ones the clients enforce. For every
+/// constraint of every provider and every subset of its keys, the client is built through
+/// `AnyProvider::from_json` from the sample configuration with exactly that subset given
+/// (valid values, the other keys of the constraint removed, and once more with them `null`):
+/// a configuration the metadata says violates a constraint is `Error::Config`, and one that
+/// keeps every constraint builds, so it is not refused for that reason or any other.
+#[test]
+fn declared_constraints_are_what_the_clients_enforce() {
+    let ctx = zonewright::Context::new(zonewright::ContextOptions::default()).unwrap();
+    let mut misses: Vec<String> = Vec::new();
+    let mut refused = 0;
+    for &id in ProviderId::ALL.iter().filter(|id| id.available()) {
+        let meta = id.meta();
+        let (sample_settings, sample_credentials) = common::sample_config(id);
+        for constraint in meta.constraints {
+            let keys = constraint.keys();
+            for subset in 0..(1_usize << keys.len()) {
+                for absent_as_null in [false, true] {
+                    let mut settings = sample_settings.to_owned();
+                    let mut credentials = sample_credentials.to_owned();
+                    for (index, key) in keys.iter().enumerate() {
+                        let given = subset & (1 << index) != 0;
+                        let value = if given {
+                            Some(optional_sample(id, key))
+                        } else if absent_as_null {
+                            Some(serde_json::Value::Null)
+                        } else {
+                            None
+                        };
+                        if meta.field(key).unwrap().secret {
+                            credentials = edit_object(&credentials, key, value);
+                        } else {
+                            settings = edit_object(&settings, key, value);
+                        }
+                    }
+                    let mut given = given_keys(&settings);
+                    given.extend(given_keys(&credentials));
+                    let given: Vec<&str> = given.iter().map(String::as_str).collect();
+                    let violated: Vec<&FieldConstraint> =
+                        meta.violated_constraints(&given).collect();
+                    // The subset decides this constraint, whatever else the sample gives.
+                    let chosen: Vec<&str> = keys
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| subset & (1 << index) != 0)
+                        .map(|(_, key)| *key)
+                        .collect();
+                    assert_eq!(
+                        violated.contains(&constraint),
+                        !constraint.holds(&chosen),
+                        "{id}: {constraint:?} with {chosen:?}"
+                    );
+                    let built = AnyProvider::from_json(id, &settings, &credentials.into(), &ctx);
+                    match (violated.is_empty(), built) {
+                        (true, Ok(_)) => {}
+                        (false, Err(e)) if e.kind() == ErrorKind::Config => {
+                            refused += 1;
+                            // The refusal names a key of the constraint.
+                            let text = e.to_string();
+                            if !keys.iter().any(|key| text.contains(key)) {
+                                misses.push(format!(
+                                    "{id}: {chosen:?} is refused without naming a key of \
+                                     {constraint:?}: {text}"
+                                ));
+                            }
+                        }
+                        (true, Err(e)) => misses.push(format!(
+                            "{id}: {chosen:?} keeps every constraint and is refused: {e}"
+                        )),
+                        (false, Err(e)) => misses.push(format!(
+                            "{id}: {chosen:?} violates {violated:?} and fails otherwise: {e:?}"
+                        )),
+                        (false, Ok(_)) => misses.push(format!(
+                            "{id}: {chosen:?} violates {violated:?} and is accepted"
+                        )),
+                    }
+                }
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    // With every provider compiled in, the test refused something.
+    if cfg!(feature = "all-providers") {
+        assert!(refused >= 6, "{refused}");
+    }
+}
+
+/// A `FieldKind::Json` field takes its document as a string holding the JSON text, and the
+/// document has the shape the metadata states: the client is built through
+/// `AnyProvider::from_json` with the field's value from the sample configuration (or from
+/// `optional_sample`) given as such a string.
+#[test]
+fn json_fields_take_the_document_as_a_string() {
+    let ctx = zonewright::Context::new(zonewright::ContextOptions::default()).unwrap();
+    let mut json_fields = 0;
+    for &id in ProviderId::ALL.iter().filter(|id| id.available()) {
+        let meta = id.meta();
+        let (settings, credentials) = common::sample_config(id);
+        for field in meta.fields {
+            let FieldKind::Json { shape } = field.kind else {
+                continue;
+            };
+            json_fields += 1;
+            let key = field.key;
+            let object = if field.secret { credentials } else { settings };
+            let sample: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(object).unwrap();
+            // The document: the sample's value, which is its text or the document itself.
+            let document = match sample.get(key) {
+                Some(serde_json::Value::String(text)) => {
+                    serde_json::from_str::<serde_json::Value>(text).unwrap()
+                }
+                Some(value) => value.clone(),
+                None => match optional_sample(id, key) {
+                    serde_json::Value::String(text) => serde_json::from_str(&text).unwrap(),
+                    other => other,
+                },
+            };
+            match shape {
+                JsonShape::Object => assert!(document.is_object(), "{id}.{key}"),
+                JsonShape::ObjectOrArray => {
+                    assert!(document.is_object() || document.is_array(), "{id}.{key}");
+                }
+                _ => panic!("{id}.{key}: unknown shape"),
+            }
+            let as_text = edit_object(
+                object,
+                key,
+                Some(serde_json::Value::String(document.to_string())),
+            );
+            let built = if field.secret {
+                AnyProvider::from_json(id, settings, &as_text.into(), &ctx)
+            } else {
+                AnyProvider::from_json(id, &as_text, &credentials.to_owned().into(), &ctx)
+            };
+            if let Err(e) = built {
+                panic!("{id}.{key}: the document as a string is refused: {e}");
+            }
+            // Text that is not JSON is refused.
+            let broken = edit_object(object, key, Some(serde_json::Value::from("{not json")));
+            let built = if field.secret {
+                AnyProvider::from_json(id, settings, &broken.into(), &ctx)
+            } else {
+                AnyProvider::from_json(id, &broken, &credentials.to_owned().into(), &ctx)
+            };
+            assert_eq!(
+                built.map(drop).unwrap_err().kind(),
+                ErrorKind::Config,
+                "{id}.{key}"
+            );
+        }
+    }
+    if cfg!(feature = "all-providers") {
+        assert_eq!(json_fields, 5);
+    }
 }
 
 /// The defaults the metadata states are the defaults of the `…Config` type: a settings object

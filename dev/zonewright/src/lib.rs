@@ -134,8 +134,8 @@ pub use context::{Context, ContextOptions, HttpProxy, TrustRoots};
 pub use error::{Error, ErrorKind, Operation, ProviderCode};
 pub use id::{ProviderId, UnknownProviderId};
 pub use meta::{
-    Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
-    TtlSupport, TypeSet, ValueGuarantee,
+    Capabilities, ConfigField, FieldConstraint, FieldKind, JsonShape, Preconditions,
+    ProviderDefaultTtl, ProviderMeta, TtlSupport, TypeSet, ValueGuarantee,
 };
 pub use name::{DomainName, NameError, TargetName};
 pub use provider::{

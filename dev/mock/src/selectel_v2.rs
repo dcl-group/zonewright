@@ -15,27 +15,103 @@
 //!   API: `POST /identity/v3/auth/tokens` answers `201` with the token in `X-Subject-Token`
 //!   and `token.expires_at` and `token.project` in the body; wrong credentials answer `401`.
 //!
-//! Answers this mock invents because the documentation is silent, each chosen so that a client
-//! cannot rely on a lenient reading. A test that depends on one of them proves only how the
-//! client handles that answer, not that the provider gives it:
+//! # Observed answers
 //!
-//! - a create of a name and type that exists answers `409` (the documented codes of the create
-//!   are 200, 400, 401, 404, 422, 500; `409` is documented for zone calls only);
+//! Observed against the live API of Selectel on 2026-12-06 (two probes of plain requests:
+//! creates, updates, deletes and listings of rrsets under a label of the probe's own, with the
+//! listing read afterwards). The mock gives these answers, status and body, by default:
+//!
+//! - Errors are `{"error": <code>, "description": <text>}`; a value outside the range of its
+//!   field is `400` with `"location"` as well.
+//! - TXT content that does not start with a quote is refused with `422` `bad_request`: one bare
+//!   word with `Not in expected format (parsed as '"<word>"')`, text with a space or outside
+//!   ASCII with `Data field in DNS should start with quote (") at position 0 of '<content>'`.
+//!   Quoted content is stored and listed back byte for byte: `""`, one string, several strings
+//!   separated by a space, the escapes `\"`, `\\` and `\DDD`, raw UTF-8, and one string longer
+//!   than 255 octets (300 were sent). Strings with nothing between them (`"a""b"`) are refused
+//!   with `Not in expected format (parsed as '"a" "b"')`.
+//! - Two records with equal content in one `records` list are refused with `422` `bad_request`,
+//!   `Duplicate record in RRset <name> IN <type> with content "<content>"`, by a create and by
+//!   an update (seen for TXT and A), and nothing is written. The contents are compared as text:
+//!   `"ab"` next to `"a" "b"` is accepted.
+//! - A name without the trailing dot inside a CNAME, MX, NS, SRV or DNAME value is refused with
+//!   `422` `bad_request`, `Not in expected format (parsed as '<the same with the dot>')`.
+//! - DNAME and ALIAS take an absolute name, SSHFP its three fields, CAA a quoted value that may
+//!   hold `;` and `\"`.
+//! - SVCB and HTTPS take `<priority> <target>` and parameters in the API's own spelling:
+//!   ascending key order, `mandatory`, `alpn`, `port`, `ipv4hint` and `ipv6hint` with unquoted
+//!   values (lists separated by commas). Content that reads but is spelled otherwise is refused
+//!   with `422` `bad_request`, `Not in expected format (parsed as '<the API's spelling>')`: a
+//!   quoted `alpn` value, parameters out of key order, and unquoted `ech` and `keyNNNNN`
+//!   values, for which the API states the quoted spelling.
+//! - An A value that is not an address is refused with `422` `bad_request`, `while parsing IP
+//!   address, expected digits at position 0 in '<content>'`.
+//! - A type outside the API's list (TLSA was sent) is refused with `400` `bad_request`, `Input
+//!   should be 'A', 'AAAA', 'ALIAS', 'CAA', 'CNAME', 'DNAME', 'HTTPS', 'MX', 'NS', 'SOA', 'SRV',
+//!   'SVCB', 'SSHFP' or 'TXT'`, and `"location": "body.type"`.
+//! - A `ttl` above 604800 is `400`, `Input should be less than or equal to 604800`,
+//!   `"location": "body.ttl"`; 59 (by an update), 60 and 604800 are accepted. An empty `records`
+//!   list is `400`, `List should have at least 1 item after validation, not 0`, `"location":
+//!   "body.records"`. An update with a `disabled` record answers `204`.
+//! - An owner name sent with upper-case letters is stored and listed in lower case.
+//! - A create of a name and type that exists answers `409` `this_rrset_is_already_exists`,
+//!   `this rrset is already exists`.
+//! - An update or delete of an rrset ID that does not exist answers `404` `rrset_not_found`,
+//!   `rrset not found`; a listing of a zone ID that does not exist answers `404`
+//!   `zone_not_found`, `zone not found`.
+//! - A request with an invalid `X-Auth-Token` answers `401` with the HTML page of the front
+//!   server ([`UNAUTHORIZED_PAGE`]).
+//! - Listings: `limit` 0 and `limit` 1001 are `400` (`Input should be greater than or equal to
+//!   1`, `Input should be less than or equal to 1000`, `"location": "query.limit"`); every page
+//!   states the `count` of all items; `next_offset` is `0` on the last page; an offset past the
+//!   end is `200` with an empty `result` and `next_offset` `0`. A request with the `name` of an
+//!   rrset and its type in `rrset_types` returned that rrset, with another type nothing, and
+//!   with a name no rrset has nothing.
+//! - Pages are not stable: with a zone of 12 rrsets listed in pages of 2, the last rrset of the
+//!   first page came again as the first of the second, and another rrset of the same name came
+//!   on no page, while every page stated `count` 12. The mock lists in a stable order by
+//!   default, which was not observed to hold at page boundaries;
+//!   [`Control::repeat_at_page_boundaries`] reproduces the repeat and the gap.
+//!
+//! # Invented answers
+//!
+//! Answers this mock invents because neither the documentation nor an observation gives them,
+//! each chosen so that a client cannot rely on a lenient reading. A test that depends on one of
+//! them proves only how the client handles that answer, not that the provider gives it:
+//!
 //! - the zone `filter` and the rrset `name` filter match substrings, so a listing returns
-//!   "noisy" neighbors the client must skip;
+//!   "noisy" neighbors the client must skip (the requests observed do not tell a substring
+//!   match from an exact one);
 //! - a zone of another project is either hidden from `GET /zones` or listed
 //!   ([`Seed::list_foreign_zones`]); requests into it answer `403` on every path (documented
 //!   for `PATCH` and `DELETE` only);
-//! - a TXT record whose content is not quoted is refused with `422`; content that does not have
-//!   the form of its type (below) is refused with `422` as well (the documented validation
-//!   status; the per-type check itself is the mock's reading of the sources), except in an
-//!   update for a record whose content the rrset already holds: the provider's own data written
-//!   back unchanged are accepted as they are;
-//! - the content of DNAME, HTTPS and SVCB records is not checked beyond being non-empty: no source
-//!   gives its form;
+//! - the refusals of the observed kinds are extended to what was not sent: the duplicate check
+//!   to every type; the missing trailing dot to ALIAS, SVCB and HTTPS targets; the "parsed as"
+//!   refusal to TXT strings separated by more than one space; the `401` page to a request
+//!   without the token header and to a revoked token; the `404` `zone_not_found` and
+//!   `rrset_not_found` to every path with a zone or rrset ID; the listing rules to the zone
+//!   listing;
+//! - HTTPS and SVCB content in the spelling the API stated in a refusal but was not seen to
+//!   accept is accepted: `no-default-alpn` after `alpn`, `ech="<base64>"` and
+//!   `keyNNNNN="<letters and digits>"`;
+//! - content the observations do not cover is refused with `422` `bad_request` and a text of the
+//!   mock's own: TXT content that starts with a quote but is not quoted strings (an
+//!   unterminated quote, text between the strings, a `\DDD` above 255); an HTTPS or SVCB
+//!   parameter with an unknown key, a parameter twice, parameters in alias mode, an `alpn`
+//!   identifier with a character other than a letter, a digit, `/` and `.`, a `keyNNNNN` value
+//!   of anything else than letters and digits; AAAA, SSHFP and CAA content outside the
+//!   documented form (below); A content that is not an address gets the observed text whatever
+//!   it is;
+//! - a record in an update whose content the rrset already holds is not checked against the
+//!   content rules: the provider's own data written back unchanged are accepted as they are
+//!   (the duplicate check still applies);
 //! - a create of an SOA rrset, and an update or delete of the SOA rrset or of the NS rrset at the
 //!   apex, is refused with `422` (the documentation says these "cannot be edited or deleted",
 //!   not with which status);
+//! - a `ttl` below 59 (the lowest value seen accepted; what the API does with a lower one is not
+//!   known), a `records` list of more than 100 items, a name outside the zone, a comment that
+//!   is too long and a malformed body are refused with `422` or `400` and a text of the mock's
+//!   own;
 //! - an update replaces the comment with the one it carries (none when absent) and the
 //!   managing resource with its `X-Managed-By` header (none when absent);
 //! - a delete removes an rrset whether or not it is managed, with or without an `X-Managed-By`
@@ -43,20 +119,15 @@
 //!   header must match, or what it changes);
 //! - an `X-Managed-By` header that is not a UUID (`PATCH` and `DELETE`; the documented schema
 //!   is a UUID or null) and a `DELETE` with a request body (the documented call has none) are
-//!   refused with `422`, the documented validation status;
-//! - the next offset of the last page is `0`.
+//!   refused with `422`, the documented validation status.
 //!
-//! Content per type, as the provider's Terraform documentation for `selectel_domains_rrset_v2`
-//! describes it (`docs/resources/domains_rrset_v2.md` in
-//! `github.com/selectel/terraform-provider-selectel`): A an IPv4 address; AAAA an IPv6 address;
-//! TXT text wrapped in quotes; CNAME, ALIAS and NS a name "with a dot at the end"; MX
-//! `<priority> <host>`; SRV `<priority> <weight> <port> <target>`; SSHFP
+//! Content per type where no observation was made, as the provider's Terraform documentation for
+//! `selectel_domains_rrset_v2` describes it (`docs/resources/domains_rrset_v2.md` in
+//! `github.com/selectel/terraform-provider-selectel`): AAAA an IPv6 address; SSHFP
 //! `<algorithm> <fingerprint_type> <fingerprint>` with algorithm 1 to 4, type 1 or 2 and a hex
 //! fingerprint; CAA `<flag> <tag> <value>` with flag 0 to 128, tag one of `issue`, `issuewild`,
 //! `iodef`, `auth`, `path`, `policy`, and the value wrapped in quotes. The mock accepts nothing
 //! looser; a name's labels are checked only for being non-empty.
-//!
-//! Error texts are invented.
 //!
 //! A test holds a [`SelectelV2Mock`]. It dereferences to the [`MockServer`], so the request log
 //! and the fault queue of the shared harness work as usual:
@@ -240,6 +311,8 @@ struct Inner {
     tokens: HashMap<String, IssuedToken>,
     issued: Vec<String>,
     next_id: u64,
+    /// Page requests left that repeat an item ([`Control::repeat_at_page_boundaries`]).
+    unstable_pages: u32,
     changes: Changes,
 }
 
@@ -254,6 +327,7 @@ impl Inner {
             tokens: HashMap::new(),
             issued: Vec::new(),
             next_id: 0,
+            unstable_pages: 0,
             changes,
         };
         for zone in &seed.zones {
@@ -658,6 +732,16 @@ impl Control {
             .unwrap_or_default()
     }
 
+    /// Makes the next `pages` answers to a listing request at an offset above 0 (zones or
+    /// rrsets) begin with the last item of the page before in place of their own first item, as
+    /// the live API was observed to do at a page boundary on 2026-12-06: over the pages of one
+    /// listing an item then comes twice and another not at all, while `count` states the true
+    /// number. `u32::MAX` keeps it up. Without this the mock lists in a stable order, which the
+    /// live API was not observed to keep at page boundaries.
+    pub fn repeat_at_page_boundaries(&self, pages: u32) {
+        lock(&self.state).unstable_pages = pages;
+    }
+
     /// Revokes every token issued so far: requests with them answer `401`.
     pub fn revoke_tokens(&self) {
         for token in lock(&self.state).tokens.values_mut() {
@@ -697,6 +781,11 @@ fn unquoted(content: &str) -> &str {
     content.trim_matches('"')
 }
 
+/// The body of the `401` the front server gives a request whose `X-Auth-Token` it does not
+/// accept.
+// Observed against the live API of Selectel on 2026-12-06 (`GET /zones` with an invalid token).
+pub const UNAUTHORIZED_PAGE: &str = "<html>\r\n<head><title>401 Authorization Required</title></head>\r\n<body>\r\n<center><h1>401 Authorization Required</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
+
 /// An error answer in the documented shape.
 fn error(status: StatusCode, error: &str, description: Option<&str>) -> Response {
     let mut body = json!({ "error": error });
@@ -706,12 +795,62 @@ fn error(status: StatusCode, error: &str, description: Option<&str>) -> Response
     (status, axum::Json(body)).into_response()
 }
 
+/// `422` `bad_request`: the answer observed for content in the wrong format and for equal
+/// contents, and the mock's answer to every other request it does not accept.
 fn validation(description: &str) -> Response {
     error(
         StatusCode::UNPROCESSABLE_ENTITY,
-        "validation error",
+        "bad_request",
         Some(description),
     )
+}
+
+/// `400` `bad_request` with a `location`, the answer observed for a value outside the range
+/// of its field (`query.limit`, `body.ttl`, `body.records`, `body.type`).
+fn out_of_range(description: &str, location: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        axum::Json(json!({
+            "error": "bad_request",
+            "description": description,
+            "location": location,
+        })),
+    )
+        .into_response()
+}
+
+/// `404` `zone_not_found`, as observed for a listing of a zone ID that does not exist.
+fn zone_not_found() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "zone_not_found",
+        Some("zone not found"),
+    )
+}
+
+/// `404` `rrset_not_found`, as observed for an update and a delete of an rrset ID that does not
+/// exist.
+fn rrset_not_found() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "rrset_not_found",
+        Some("rrset not found"),
+    )
+}
+
+/// `400` `bad_request` with `location` `body.type`, as observed for a create of a TLSA rrset.
+fn unknown_type() -> Response {
+    let list = match TYPES.split_last() {
+        Some((last, rest)) => format!(
+            "{} or '{last}'",
+            rest.iter()
+                .map(|t| format!("'{t}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => String::new(),
+    };
+    out_of_range(&format!("Input should be {list}"), "body.type")
 }
 
 /// `seconds` since the Unix epoch as an RFC 3339 timestamp in UTC.
@@ -806,7 +945,14 @@ async fn keystone(State(state): State<Shared>, body: Bytes) -> Response {
 
 /// The project of the request's `X-Auth-Token`, or the `401` answer.
 fn authorize(state: &Shared, headers: &HeaderMap) -> Result<String, Response> {
-    let refused = || error(StatusCode::UNAUTHORIZED, "authorization required", None);
+    let refused = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            [("content-type", "text/html")],
+            UNAUTHORIZED_PAGE,
+        )
+            .into_response()
+    };
     let token = headers
         .get("x-auth-token")
         .and_then(|v| v.to_str().ok())
@@ -821,7 +967,7 @@ fn authorize(state: &Shared, headers: &HeaderMap) -> Result<String, Response> {
 /// to another project.
 fn own_zone(state: &Shared, zone_id: &str, project: &str) -> Result<Zone, Response> {
     match lock(state).zone(zone_id) {
-        None => Err(error(StatusCode::NOT_FOUND, "zone not found", None)),
+        None => Err(zone_not_found()),
         Some(zone) if zone.project_id != project => Err(error(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -839,12 +985,28 @@ fn query<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
 }
 
 /// One page of `items` by `limit` and `offset`: `next_offset` is the offset of the next page,
-/// `0` on the last page.
-fn paginate<T: Serialize>(items: Vec<T>, pairs: &[(String, String)]) -> Response {
+/// `0` on the last page and past the end.
+// Observed against the live API of Selectel on 2026-12-06 (listings of a zone's rrsets with
+// `limit` 0, 2, 1000 and 1001 and offsets up to 100000): `limit` outside 1 to 1000 is 400 with
+// the texts below and `"location": "query.limit"`; every page states the `count` of all items;
+// `next_offset` is the offset of the next page and 0 on the last; an offset past the end is 200
+// with an empty `result` and `next_offset` 0. The repeat at a page boundary
+// (`Control::repeat_at_page_boundaries`) was observed there too.
+fn paginate<T: Serialize + Clone>(
+    state: &Shared,
+    items: Vec<T>,
+    pairs: &[(String, String)],
+) -> Response {
     let limit = match query(pairs, "limit").map(str::parse::<usize>) {
         None => DEFAULT_LIMIT,
-        Some(Ok(limit)) if limit >= 1 => limit,
-        Some(_) => return validation("limit must be at least 1"),
+        Some(Ok(0)) => {
+            return out_of_range("Input should be greater than or equal to 1", "query.limit");
+        }
+        Some(Ok(limit)) if limit <= DEFAULT_LIMIT => limit,
+        Some(Ok(_)) => {
+            return out_of_range("Input should be less than or equal to 1000", "query.limit");
+        }
+        Some(Err(_)) => return validation("limit must be an integer"),
     };
     let offset = match query(pairs, "offset").map(str::parse::<usize>) {
         None => 0,
@@ -852,7 +1014,17 @@ fn paginate<T: Serialize>(items: Vec<T>, pairs: &[(String, String)]) -> Response
         Some(Err(_)) => return validation("offset must be a non-negative integer"),
     };
     let count = items.len();
-    let page: Vec<T> = items.into_iter().skip(offset).take(limit).collect();
+    let mut page: Vec<T> = items.iter().skip(offset).take(limit).cloned().collect();
+    if offset > 0
+        && let Some(first) = page.first_mut()
+        && let Some(before) = items.get(offset - 1)
+    {
+        let mut inner = lock(state);
+        if inner.unstable_pages > 0 {
+            inner.unstable_pages -= 1;
+            *first = before.clone();
+        }
+    }
     let next = if offset.saturating_add(limit) < count {
         offset + limit
     } else {
@@ -896,7 +1068,7 @@ async fn zones_list(
         .map(zone_json)
         .collect();
     drop(inner);
-    paginate(zones, &pairs)
+    paginate(&state, zones, &pairs)
 }
 
 async fn zone_get(
@@ -941,7 +1113,7 @@ async fn rrset_list(
         .filter(|r| types.is_empty() || types.contains(&r.rtype.as_str()))
         .cloned()
         .collect();
-    paginate(items, &pairs)
+    paginate(&state, items, &pairs)
 }
 
 async fn rrset_get(
@@ -963,88 +1135,382 @@ async fn rrset_get(
         .cloned();
     match found {
         Some(rrset) => axum::Json(rrset).into_response(),
-        None => error(StatusCode::NOT_FOUND, "rrset not found", None),
+        None => rrset_not_found(),
     }
 }
 
+/// The lowest TTL the mock accepts: the lowest one the live API was seen to accept.
+const TTL_MIN: u64 = 59;
+
+/// The `ttl` of a create or update.
+// Observed against the live API of Selectel on 2026-12-06 (creates with TTL 60 and 604800,
+// updates with 59 and 604801): 604801 is 400 with the text below and `"location": "body.ttl"`;
+// 59, 60 and 604800 are accepted. No lower value was sent: the refusal below 59 is the mock's
+// own, and so is the answer to a `ttl` that is missing or not a number.
 fn validate_ttl(ttl: Option<u64>) -> Result<u32, Response> {
     match ttl {
-        Some(ttl) if (60..=604_800).contains(&ttl) => {
-            u32::try_from(ttl).map_err(|_| validation("ttl must be between 60 and 604800"))
+        Some(ttl) if ttl > 604_800 => Err(out_of_range(
+            "Input should be less than or equal to 604800",
+            "body.ttl",
+        )),
+        Some(ttl) if ttl >= TTL_MIN => {
+            u32::try_from(ttl).map_err(|_| validation("ttl is out of range"))
         }
-        _ => Err(validation("ttl must be between 60 and 604800")),
+        _ => Err(validation(
+            "the mock accepts no ttl below 59, the lowest the API was seen to accept",
+        )),
     }
 }
 
-/// The records of a create or update. `held` are the contents the rrset holds now (none for a
-/// create): a record with one of them is the provider's own data written back unchanged and is
-/// not checked against the content rules (invented, see the module documentation).
+/// The records of a create or update of the rrset `name` (absolute) of type `rtype`. `held`
+/// are the contents the rrset holds now (none for a create): a record with one of them is the
+/// provider's own data written back unchanged and is not checked against the content rules
+/// (invented, see the module documentation).
+// Observed against the live API of Selectel on 2026-12-06 (creates and updates of TXT rrsets):
+// two records with equal content in one list are refused with 422 and the text below, on a
+// create and on an update, and the rrset an update addressed keeps what it held (the same for
+// two equal A records in a create); the contents are compared as text, so `"ab"` next to
+// `"a" "b"` is accepted; a single quoted string of 300 octets is accepted by both and listed
+// back as one string; an update with an empty list is 400, `"location": "body.records"`. The
+// content rules are in `content_check`.
 fn validate_records(
+    name: &str,
     rtype: &str,
     records: &Value,
     held: &[String],
 ) -> Result<Vec<Record>, Response> {
     let records: Vec<Record> =
         serde_json::from_value(records.clone()).map_err(|_| validation("records are invalid"))?;
-    if records.is_empty() || records.len() > MAX_RECORDS {
-        return Err(validation("records must hold 1 to 100 items"));
+    if records.is_empty() {
+        return Err(out_of_range(
+            "List should have at least 1 item after validation, not 0",
+            "body.records",
+        ));
     }
-    let checked = || records.iter().filter(|r| !held.contains(&r.content));
-    let quoted = |c: &str| c.len() >= 2 && c.starts_with('"') && c.ends_with('"');
-    if rtype == "TXT" && checked().any(|r| !quoted(&r.content)) {
-        return Err(validation("TXT content must be quoted"));
+    if records.len() > MAX_RECORDS {
+        return Err(validation("records must hold at most 100 items"));
     }
-    if checked().any(|r| !content_valid(rtype, &r.content)) {
-        return Err(validation("content does not match the record type"));
+    for record in records.iter().filter(|r| !held.contains(&r.content)) {
+        content_check(rtype, &record.content).map_err(|text| validation(&text))?;
+    }
+    for (index, record) in records.iter().enumerate() {
+        if records
+            .iter()
+            .take(index)
+            .any(|earlier| earlier.content == record.content)
+        {
+            return Err(validation(&format!(
+                "Duplicate record in RRset {name} IN {rtype} with content \"{}\"",
+                record.content
+            )));
+        }
     }
     Ok(records)
 }
 
-/// The content has the form the provider's documentation gives for `rtype` (module
-/// documentation).
-fn content_valid(rtype: &str, content: &str) -> bool {
+/// The refusal the API was observed to give content that is not in its own spelling: it names
+/// the spelling it parsed.
+fn parsed_as(parsed: &str) -> String {
+    format!("Not in expected format (parsed as '{parsed}')")
+}
+
+/// The mock's own text for content no observation covers.
+fn not_accepted(rtype: &str) -> String {
+    format!("the mock does not accept this {rtype} content")
+}
+
+/// `text` is an absolute name: `.`, or non-empty labels with a dot at the end.
+fn absolute(text: &str) -> bool {
+    text == "."
+        || (text.len() > 1
+            && text.ends_with('.')
+            && text
+                .trim_end_matches('.')
+                .split('.')
+                .all(|label| !label.is_empty()))
+}
+
+/// A name inside a value: accepted when absolute; without the trailing dot, the observed
+/// refusal for `content` with `fixed` as the spelling the API parsed; otherwise the mock's own.
+fn name_check(rtype: &str, target: &str, fixed: impl FnOnce() -> String) -> Result<(), String> {
+    if absolute(target) {
+        Ok(())
+    } else if !target.is_empty() && absolute(&format!("{target}.")) {
+        Err(parsed_as(&fixed()))
+    } else {
+        Err(not_accepted(rtype))
+    }
+}
+
+/// Reads quoted strings from the start of `text`: inside a string a backslash escapes the next
+/// character, or three decimal digits of at most 255; every other character, raw UTF-8
+/// included, stands for itself, and a string may be empty or of any length. Strings may follow
+/// each other with or without spaces between them. Returns the strings with their quotes, or
+/// `None` when the text is not made of such strings alone.
+fn quoted_strings(text: &str) -> Option<Vec<&str>> {
+    let mut strings = Vec::new();
+    let mut rest = text;
+    loop {
+        let mut chars = rest.char_indices();
+        if chars.next()?.1 != '"' {
+            return None;
+        }
+        let end = loop {
+            match chars.next()? {
+                (index, '"') => break index + 1,
+                (_, '\\') => {
+                    let (_, escaped) = chars.next()?;
+                    if let Some(first) = escaped.to_digit(10) {
+                        let mut value = first;
+                        for _ in 0..2 {
+                            value = value * 10 + chars.next()?.1.to_digit(10)?;
+                        }
+                        if value > 255 {
+                            return None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+        strings.push(rest.get(..end)?);
+        rest = rest.get(end..)?;
+        let next = rest.trim_start_matches(' ');
+        if next.is_empty() {
+            // Spaces after the last string are not strings.
+            return rest.is_empty().then_some(strings);
+        }
+        rest = next;
+    }
+}
+
+/// TXT content: quoted strings separated by one space.
+// Observed against the live API of Selectel on 2026-12-06: the two refusals of unquoted
+// content; `""`, one string, two strings separated by a space, escapes, raw UTF-8 and a string
+// of 300 octets accepted; `"a""b"` refused with "parsed as '"a" "b"'". More than one space
+// between strings gets the same refusal here, which was not sent to the API.
+fn txt_check(content: &str) -> Result<(), String> {
+    if !content.starts_with('"') {
+        return Err(
+            if content.is_empty() || !content.bytes().all(|b| b.is_ascii_graphic()) {
+                format!(
+                    "Data field in DNS should start with quote (\") at position 0 of '{content}'"
+                )
+            } else {
+                parsed_as(&format!("\"{content}\""))
+            },
+        );
+    }
+    let strings = quoted_strings(content).ok_or_else(|| not_accepted("TXT"))?;
+    let spelled = strings.join(" ");
+    if spelled == content {
+        Ok(())
+    } else {
+        Err(parsed_as(&spelled))
+    }
+}
+
+/// One parameter of HTTPS or SVCB content: its key number and the API's spelling of it, or
+/// `None` for a parameter the mock does not accept in any spelling.
+fn svc_param(param: &str) -> Option<(u32, String)> {
+    let (name, value) = match param.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (param, None),
+    };
+    // The value without the quotes it may have been sent in.
+    let bare = value.map(|value| {
+        value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(value)
+    });
+    let list = |valid: &dyn Fn(&str) -> bool| {
+        bare.is_some_and(|value| !value.is_empty() && value.split(',').all(valid))
+    };
+    let named = [
+        "alpn",
+        "no-default-alpn",
+        "port",
+        "ipv4hint",
+        "ech",
+        "ipv6hint",
+    ];
+    let (key, quoted, valid) = match name {
+        "mandatory" => (0, false, list(&|key| named.contains(&key))),
+        "alpn" => (
+            1,
+            false,
+            list(&|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'.')
+            }),
+        ),
+        "no-default-alpn" => (2, false, value.is_none()),
+        "port" => (
+            3,
+            false,
+            bare.is_some_and(|port| port.parse::<u16>().is_ok()),
+        ),
+        "ipv4hint" => (
+            4,
+            false,
+            list(&|address| address.parse::<std::net::Ipv4Addr>().is_ok()),
+        ),
+        "ech" => (
+            5,
+            true,
+            bare.is_some_and(|value| {
+                !value.is_empty()
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            }),
+        ),
+        "ipv6hint" => (
+            6,
+            false,
+            list(&|address| address.parse::<std::net::Ipv6Addr>().is_ok()),
+        ),
+        _ => {
+            let key = name.strip_prefix("key")?.parse::<u16>().ok()?;
+            let valid = key > 6
+                && bare.is_some_and(|value| {
+                    !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric())
+                });
+            (u32::from(key), true, valid)
+        }
+    };
+    if !valid {
+        return None;
+    }
+    Some((
+        key,
+        match bare {
+            None => name.to_owned(),
+            Some(value) if quoted => format!("{name}=\"{value}\""),
+            Some(value) => format!("{name}={value}"),
+        },
+    ))
+}
+
+/// HTTPS and SVCB content: `<priority> <target>` and, in service mode, parameters. The content
+/// must be in the API's own spelling: the parameters in ascending key order, the values of
+/// `ech` and `keyNNNNN` quoted and every other value not. Content that reads but is spelled
+/// otherwise gets the observed refusal, which names the API's spelling.
+// Observed against the live API of Selectel on 2026-12-06 (creates of HTTPS and SVCB rrsets):
+// accepted `1 svc.example.net. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1`,
+// `1 svc.example.net. port=443`, `1 svc.example.net.`, `0 alias.example.net.`, `1 . alpn=h2`,
+// `1 . ipv6hint=2001:db8::1`, `1 . ipv4hint=192.0.2.1,192.0.2.2`, `1 . mandatory=alpn alpn=h2`
+// and `1 . alpn=http/1.1,h2`; refused with "parsed as": `1 . alpn="h2"` (`1 . alpn=h2`),
+// `1 . port=443 alpn=h2` (`1 . alpn=h2 port=443`), `1 . no-default-alpn alpn=h2`
+// (`1 . alpn=h2 no-default-alpn`), `1 . ech=<base64>` (`1 . ech="<base64>"`) and
+// `1 . key65000=abc` (`1 . key65000="abc"`). That the spellings the API stated for
+// `no-default-alpn`, `ech` and `keyNNNNN` are accepted when sent was not observed; the mock
+// accepts them. The refusal of anything else is the mock's own.
+fn svcb_check(rtype: &str, content: &str) -> Result<(), String> {
+    let refused = || not_accepted(rtype);
+    let fields: Vec<&str> = content.split(' ').collect();
+    let [priority, target, params @ ..] = fields.as_slice() else {
+        return Err(refused());
+    };
+    let priority = priority.parse::<u16>().map_err(|_| refused())?;
+    let target = if absolute(target) {
+        (*target).to_owned()
+    } else if !target.is_empty() && absolute(&format!("{target}.")) {
+        format!("{target}.")
+    } else {
+        return Err(refused());
+    };
+    if priority == 0 && !params.is_empty() {
+        return Err(refused());
+    }
+    let mut parsed = params
+        .iter()
+        .map(|param| svc_param(param))
+        .collect::<Option<Vec<(u32, String)>>>()
+        .ok_or_else(refused)?;
+    parsed.sort_by_key(|(key, _)| *key);
+    if parsed
+        .windows(2)
+        .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
+    {
+        return Err(refused());
+    }
+    let mut spelled = format!("{priority} {target}");
+    for (_, param) in &parsed {
+        spelled.push(' ');
+        spelled.push_str(param);
+    }
+    if spelled == content {
+        Ok(())
+    } else {
+        Err(parsed_as(&spelled))
+    }
+}
+
+/// Checks `content` against the form of `rtype`; the error is the `description` of the `422`.
+// Observed against the live API of Selectel on 2026-12-06 (creates under a label of the test's
+// own; module documentation): the texts built by `parsed_as`, the "should start with quote"
+// text and the "while parsing IP address" text, and which content was accepted, among it CAA
+// values with `;` and with `\"` inside the quotes, and SSHFP and ALIAS values. The remaining
+// checks follow the provider's Terraform documentation, with texts of the mock's own.
+fn content_check(rtype: &str, content: &str) -> Result<(), String> {
     let fields: Vec<&str> = content.split(' ').collect();
     let number = |text: &str, max: u32| text.parse::<u32>().is_ok_and(|n| n <= max);
-    let absolute = |text: &str| {
-        text == "."
-            || (text.len() > 1
-                && text.ends_with('.')
-                && text
-                    .trim_end_matches('.')
-                    .split('.')
-                    .all(|label| !label.is_empty()))
-    };
-    let quoted = |text: &str| text.len() >= 2 && text.starts_with('"') && text.ends_with('"');
+    let refused = || not_accepted(rtype);
+    let accept = |valid: bool| if valid { Ok(()) } else { Err(refused()) };
     match (rtype, fields.as_slice()) {
-        ("A", [address]) => address.parse::<std::net::Ipv4Addr>().is_ok(),
-        ("AAAA", [address]) => address.parse::<std::net::Ipv6Addr>().is_ok(),
-        ("TXT", _) => quoted(content),
-        ("CNAME" | "ALIAS" | "NS", [target]) => absolute(target),
-        ("MX", [priority, host]) => number(priority, 65_535) && absolute(host),
-        ("SRV", [priority, weight, port, target]) => {
-            number(priority, 65_535)
-                && number(weight, 65_535)
-                && number(port, 65_535)
-                && absolute(target)
+        ("A", _) => {
+            if content.parse::<std::net::Ipv4Addr>().is_ok() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "while parsing IP address, expected digits at position 0 in '{content}'"
+                ))
+            }
         }
-        ("SSHFP", [algorithm, fp_type, fingerprint]) => {
+        ("AAAA", [address]) => accept(address.parse::<std::net::Ipv6Addr>().is_ok()),
+        ("TXT", _) => txt_check(content),
+        ("CNAME" | "ALIAS" | "NS" | "DNAME", [target]) => {
+            name_check(rtype, target, || format!("{target}."))
+        }
+        ("MX", [priority, host]) if number(priority, 65_535) => {
+            name_check(rtype, host, || format!("{priority} {host}."))
+        }
+        ("SRV", [priority, weight, port, target])
+            if number(priority, 65_535) && number(weight, 65_535) && number(port, 65_535) =>
+        {
+            name_check(rtype, target, || {
+                format!("{priority} {weight} {port} {target}.")
+            })
+        }
+        ("SSHFP", [algorithm, fp_type, fingerprint]) => accept(
             matches!(*algorithm, "1" | "2" | "3" | "4")
                 && matches!(*fp_type, "1" | "2")
                 && !fingerprint.is_empty()
                 && fingerprint.len() % 2 == 0
-                && fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
-        }
-        ("CAA", [flag, tag, value @ ..]) => {
+                && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+        ),
+        ("CAA", [flag, tag, value @ ..]) => accept(
             number(flag, 128)
                 && matches!(
                     *tag,
                     "issue" | "issuewild" | "iodef" | "auth" | "path" | "policy"
                 )
-                && quoted(&value.join(" "))
-        }
-        ("DNAME" | "HTTPS" | "SVCB" | "SOA", _) => !content.trim().is_empty(),
-        _ => false,
+                && quoted_strings(&value.join(" ")).is_some_and(|strings| strings.len() == 1),
+        ),
+        ("HTTPS" | "SVCB", _) => svcb_check(rtype, content),
+        ("SOA", _) => accept(!content.trim().is_empty()),
+        _ => Err(refused()),
     }
+}
+
+/// The content has the form the mock accepts for `rtype`.
+#[cfg(test)]
+fn content_valid(rtype: &str, content: &str) -> bool {
+    content_check(rtype, content).is_ok()
 }
 
 /// The rrset is one the documentation says cannot be edited or deleted: SOA, and NS at the apex.
@@ -1093,7 +1559,7 @@ async fn rrset_create(
     }
     let rtype = request["type"].as_str().unwrap_or("");
     if !TYPES.contains(&rtype) {
-        return validation("unsupported type");
+        return unknown_type();
     }
     if protected(&zone, &name, rtype) {
         return validation("this record set cannot be created");
@@ -1102,7 +1568,7 @@ async fn rrset_create(
         Ok(ttl) => ttl,
         Err(response) => return response,
     };
-    let records = match validate_records(rtype, &request["records"], &[]) {
+    let records = match validate_records(&name, rtype, &request["records"], &[]) {
         Ok(records) => records,
         Err(response) => return response,
     };
@@ -1116,7 +1582,11 @@ async fn rrset_create(
         .iter()
         .any(|r| r.zone_id == zone_id && r.name == name && r.rtype == rtype)
     {
-        return error(StatusCode::CONFLICT, "rrset already exists", None);
+        return error(
+            StatusCode::CONFLICT,
+            "this_rrset_is_already_exists",
+            Some("this rrset is already exists"),
+        );
     }
     let rrset = Rrset {
         id: inner.new_id(),
@@ -1175,7 +1645,7 @@ async fn rrset_update(
             (r.name.clone(), r.rtype.clone(), held)
         })
     else {
-        return error(StatusCode::NOT_FOUND, "rrset not found", None);
+        return rrset_not_found();
     };
     if protected(&zone, &name, &rtype) {
         return validation("this record set cannot be edited");
@@ -1187,7 +1657,7 @@ async fn rrset_update(
     let Some(records) = request.get("records") else {
         return validation("records are required");
     };
-    let records = match validate_records(&rtype, records, &held) {
+    let records = match validate_records(&name, &rtype, records, &held) {
         Ok(records) => records,
         Err(response) => return response,
     };
@@ -1201,7 +1671,7 @@ async fn rrset_update(
         .iter_mut()
         .find(|r| r.id == rrset_id && r.zone_id == zone_id)
     else {
-        return error(StatusCode::NOT_FOUND, "rrset not found", None);
+        return rrset_not_found();
     };
     rrset.ttl = ttl;
     rrset.records = records;
@@ -1267,7 +1737,7 @@ async fn rrset_delete(
         .rrsets
         .retain(|r| !(r.id == rrset_id && r.zone_id == zone_id));
     if inner.rrsets.len() == before {
-        return error(StatusCode::NOT_FOUND, "rrset not found", None);
+        return rrset_not_found();
     }
     inner.report(&published, Origin::Api);
     StatusCode::NO_CONTENT.into_response()
@@ -1275,7 +1745,7 @@ async fn rrset_delete(
 
 #[cfg(test)]
 mod tests {
-    use super::{content_valid, is_uuid, rfc3339};
+    use super::{content_check, content_valid, is_uuid, rfc3339};
 
     #[test]
     fn content_is_checked_per_type() {
@@ -1292,6 +1762,40 @@ mod tests {
             ("SSHFP", "1 1 7491973e5f8b39d5327cd4e08bc81b05f7710b49"),
             ("CAA", "128 issue \"ca.example.net\""),
             ("CAA", "0 iodef \"mailto:a b@example.org\""),
+            // Accepted by the live API on 2026-12-06.
+            ("TXT", "\"a\" \"b\""),
+            ("TXT", "\"in\\\"ner\""),
+            ("TXT", "\"back\\\\slash\""),
+            ("TXT", "\"caf\\195\\169\""),
+            ("TXT", "\"юникод\""),
+            ("TXT", "\"v=DKIM1; k=rsa; p=abc\""),
+            ("DNAME", "target.example.net."),
+            ("SVCB", "1 svc.example.net. port=443"),
+            ("SVCB", "0 alias.example.net."),
+            (
+                "HTTPS",
+                "1 svc.example.net. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1",
+            ),
+            ("CAA", "0 issue \"letsencrypt.org\""),
+            ("CAA", "0 issue \"ca.example.net; account=\\\"x\\\"\""),
+            ("CAA", "0 issue \"ca.example.net; policy=ev\""),
+            ("CAA", "128 issuewild \";\""),
+            ("TXT", "\"\""),
+            ("HTTPS", "1 svc.example.net."),
+            ("HTTPS", "1 . alpn=h2"),
+            ("HTTPS", "1 . ipv6hint=2001:db8::1"),
+            ("HTTPS", "1 . ipv4hint=192.0.2.1,192.0.2.2"),
+            ("HTTPS", "1 . mandatory=alpn alpn=h2"),
+            ("HTTPS", "1 . alpn=http/1.1,h2"),
+            ("HTTPS", "0 alias.example.net."),
+            (
+                "SSHFP",
+                "4 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            // The spelling the API stated in a refusal; not seen accepted.
+            ("HTTPS", "1 . alpn=h2 no-default-alpn"),
+            ("HTTPS", "1 . ech=\"AEX+DQBBtgAgACAAAQABAAEAA3d3dwAA\""),
+            ("HTTPS", "1 . key65000=\"abc\""),
         ] {
             assert!(content_valid(rtype, content), "{rtype} {content}");
         }
@@ -1312,8 +1816,116 @@ mod tests {
             ("CAA", "0 issue ca"),
             ("TLSA", "3 1 1 abcd"),
             ("DNAME", ""),
+            // Invented refusals of what was not observed.
+            ("TXT", "\"unterminated"),
+            ("TXT", "\"a\"  \"b\""),
+            ("TXT", "\"a\" b"),
+            ("TXT", "\"a\" "),
+            ("TXT", "\"\\256\""),
+            ("TXT", "\"\\12\""),
+            ("HTTPS", "1 . ech=AAAA"),
+            ("HTTPS", "1 . alpn=h-2"),
+            ("HTTPS", "1 . alpn=h2 alpn=h3"),
+            ("HTTPS", "1 . key65000=\"a b\""),
+            ("HTTPS", "1 . unknown=1"),
+            ("HTTPS", "1 . mandatory=key65000 key65000=\"abc\""),
+            ("TXT", "\"a\" \"b"),
+            ("CAA", "0 issue \"a\" \"b\""),
+            ("CAA", "0 issue \"open"),
+            ("SVCB", "0 alias.example.net. port=443"),
+            ("SVCB", "1"),
         ] {
             assert!(!content_valid(rtype, content), "{rtype} {content}");
+        }
+        assert!(content_valid("TXT", &format!("\"{}\"", "a".repeat(300))));
+    }
+
+    /// The refusals observed at the live API on 2026-12-06, with their texts.
+    #[test]
+    fn observed_refusals_carry_the_observed_text() {
+        for (rtype, content, text) in [
+            (
+                "TXT",
+                "hello",
+                "Not in expected format (parsed as '\"hello\"')",
+            ),
+            (
+                "TXT",
+                "two words",
+                "Data field in DNS should start with quote (\") at position 0 of 'two words'",
+            ),
+            (
+                "TXT",
+                "юникод",
+                "Data field in DNS should start with quote (\") at position 0 of 'юникод'",
+            ),
+            (
+                "CNAME",
+                "target.example.net",
+                "Not in expected format (parsed as 'target.example.net.')",
+            ),
+            ("CNAME", "www", "Not in expected format (parsed as 'www.')"),
+            (
+                "MX",
+                "10 mx.example.net",
+                "Not in expected format (parsed as '10 mx.example.net.')",
+            ),
+            (
+                "HTTPS",
+                "1 . alpn=\"h2\"",
+                "Not in expected format (parsed as '1 . alpn=h2')",
+            ),
+            (
+                "TXT",
+                "\"a\"\"b\"",
+                "Not in expected format (parsed as '\"a\" \"b\"')",
+            ),
+            (
+                "HTTPS",
+                "1 . no-default-alpn alpn=h2",
+                "Not in expected format (parsed as '1 . alpn=h2 no-default-alpn')",
+            ),
+            (
+                "HTTPS",
+                "1 . port=443 alpn=h2",
+                "Not in expected format (parsed as '1 . alpn=h2 port=443')",
+            ),
+            (
+                "HTTPS",
+                "1 . ech=AEX+DQBBtgAgACAAAQABAAEAA3d3dwAA",
+                "Not in expected format (parsed as '1 . ech=\"AEX+DQBBtgAgACAAAQABAAEAA3d3dwAA\"')",
+            ),
+            (
+                "HTTPS",
+                "1 . key65000=abc",
+                "Not in expected format (parsed as '1 . key65000=\"abc\"')",
+            ),
+            (
+                "NS",
+                "ns.example.net",
+                "Not in expected format (parsed as 'ns.example.net.')",
+            ),
+            (
+                "SRV",
+                "10 20 5060 sip.example.net",
+                "Not in expected format (parsed as '10 20 5060 sip.example.net.')",
+            ),
+            (
+                "DNAME",
+                "target.example.net",
+                "Not in expected format (parsed as 'target.example.net.')",
+            ),
+            (
+                "A",
+                "not-an-address",
+                "while parsing IP address, expected digits at position 0 in 'not-an-address'",
+            ),
+        ] {
+            assert_eq!(
+                content_check(rtype, content).unwrap_err(),
+                text,
+                "{rtype} {content}"
+            );
         }
     }
 

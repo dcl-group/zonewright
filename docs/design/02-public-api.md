@@ -206,15 +206,33 @@ IDs under "Verified against the live API" are exactly those whose metadata has `
 Metadata is static data, present for every provider in every build. An application can show a
 configuration form or decide what to offer for a provider whose client is not compiled in.
 
-- `ProviderMeta`, `ConfigField`, `FieldKind`, `Capabilities`, `TypeSet`, `Preconditions`,
-  `TtlSupport`, `ProviderDefaultTtl`, `ValueGuarantee` — `src/meta.rs`.
+- `ProviderMeta`, `ConfigField`, `FieldKind`, `JsonShape`, `FieldConstraint`, `Capabilities`,
+  `TypeSet`, `Preconditions`, `TtlSupport`, `ProviderDefaultTtl`, `ValueGuarantee` — `src/meta.rs`.
 - `Operation` — `src/error.rs`.
+
+What the metadata gives an application that generates its account form (section 13.3, decisions 115
+to 118 and 120):
+
+- `ConfigField::kind` says what value a key takes. `FieldKind::Json { shape }` is a JSON document,
+  given as a string holding its text; `FieldKind::Multiline` is other multi-line text (a PEM block).
+  The bounds of `FieldKind::Integer` lie within ±(2^53 − 1), `FieldKind::MAX_SAFE_INTEGER`, so a
+  consumer that reads JSON numbers as doubles gets them exactly.
+- `ProviderMeta::constraints` lists the rules over several keys as `FieldConstraint` values:
+  `ExactlyOne`, `AtLeastOne`, `AllOrNone`. Every one is a rule the client enforces when it is built;
+  `ProviderMeta::violated_constraints(given)` is the same check for a form. A key is given when it
+  has a value other than `null`.
+- `Capabilities::list_is_transfer` warns that `list_rrsets` is a zone transfer (RFC 2136), and
+  `Capabilities::cancel_safe` is false where a call must not be dropped (nic.ru; section 3.2).
+- Every `#[non_exhaustive]` enum here documents, under "Unknown variants", how an application reads
+  a variant added by a later version.
 
 Not stated in the rustdoc:
 
 - `Capabilities::can_read`: `TypeSet::AnyWithCode` excludes the pseudo-types, which have no code
   (section 2.2).
-- `ProviderDefaultTtl::ForNewRecords` is the level of Timeweb Cloud.
+- `ProviderDefaultTtl::ForNewRecords` is the level of no provider at present: Timeweb Cloud had it
+  until a live run showed that its default is a number a read reports, which is `Absent` (section
+  13.3, decision 126).
 - `ProviderDefaultTtl::Requestable` is the level of Cloudflare, Hetzner, nic.ru, and both providers
   whose `TtlSupport` is `NotSettable`, whose TTL is always the provider's.
 
@@ -362,12 +380,13 @@ Rules that hold for every provider module:
   exactly where `Capabilities::provider_default_ttl.can_request()` holds and is `Error::Config`
   naming the key elsewhere. Earlier values keep their meaning: every number means what it meant
   (Cloudflare's `1`, the API's "automatic", is the provider's default); a missing key is the
-  provider's documented default (Timeweb Cloud: the provider's default); `null` keeps its
-  per-provider meaning where one was accepted (RFC 2136: the default 60; Timeweb Cloud: the
-  provider's default) and is refused elsewhere. `null` is not the spelling of the provider's default
-  because RFC 2136 already reads it as "the default number", and in `RrSet` it means "not stated".
-  All providers share the type, so a provider that later gains a write form for its default changes
-  what validation accepts, not a public field's type.
+  provider's documented default (Timeweb Cloud: 600, the TTL the provider gives a record written
+  without one); `null` keeps its per-provider meaning where one was accepted (RFC 2136: the default
+  60; Timeweb Cloud: the same 600, which is what "the provider's default" was) and is refused
+  elsewhere. `null` is not the spelling of the provider's default because RFC 2136 already reads it
+  as "the default number", and in `RrSet` it means "not stated". All providers share the type, so a
+  provider that later gains a write form for its default changes what validation accepts, not a
+  public field's type.
 
 ### 2.9 Errors
 
@@ -392,22 +411,27 @@ Properties:
 - Request bodies and request headers never contribute to a `Detail`.
 - `ErrorKind::as_str` is what an application maps to its own error codes. The identifiers are part
   of the public API.
-- `Error::Rejected` and `Error::InvalidInput` carry `code: Option<ProviderCode>`, the provider's own
-  code for the refusal; `Error::provider_code()` returns it, and `None` for every other kind. A
-  `ProviderCode` is 1 to 64 bytes of ASCII letters, digits and `_ - . :`; a numeric code is written
-  in decimal. It has no public constructor, so an error built outside the crate has none. Inside the
-  crate it is taken only from the field the provider's documentation (or lego, or its client code)
-  names as the error code. For the HTTP clients it is built only by `Scrubber::code`, which drops
-  the code when scrubbing would change it in any way, or when it contains a registered secret
-  (fixed, or the current or previous one of a run-time slot), compared in any ASCII case, as the
-  secret itself, as the hex spelling of its UTF-8 bytes, or as standard or URL-safe base64 with or
-  without padding, and then applies the alphabet and length check. Part of a secret, or any other
-  spelling, is not detected. The RFC 2136 client builds its code from a crate constant chosen by the
-  answer's RCODE (the mnemonic of RFC 2136 section 2.2, or the number); nothing the server sent
-  enters it. A code is never cut or altered, only kept or dropped. The value belongs to the provider
-  and is only as stable as the provider keeps it, so an application matches on `(ProviderId, code)`
-  and treats `ErrorKind` as the primary classification. `None` means the provider gave no code, the
-  crate does not read one for that provider, or the client refused the request itself.
+- `Error::Rejected`, `Error::InvalidInput` and `Error::RateLimited` carry
+  `code: Option<ProviderCode>`, the provider's own code for the refusal; `Error::provider_code()`
+  returns it, and `None` for every other kind. A `ProviderCode` is 1 to 64 bytes of ASCII letters,
+  digits and `_ - . :`; a numeric code is written in decimal. It has no public constructor, so an
+  error built outside the crate has none. Inside the crate it is taken only from the field the
+  provider's documentation (or lego, or its client code) names as the error code. For the HTTP
+  clients it is built only by `Scrubber::code`, which drops the code when scrubbing would change it
+  in any way, or when it contains a registered secret (fixed, or the current or previous one of a
+  run-time slot), compared in any ASCII case, as the secret itself, as the hex spelling of its UTF-8
+  bytes, or as standard or URL-safe base64 with or without padding, and then applies the alphabet
+  and length check. Part of a secret, or any other spelling, is not detected. The RFC 2136 client
+  builds its code from a crate constant chosen by the answer's RCODE (the mnemonic of RFC 2136
+  section 2.2, or the number); nothing the server sent enters it. A code is never cut or altered,
+  only kept or dropped. The value belongs to the provider and is only as stable as the provider
+  keeps it, so an application matches on `(ProviderId, code)` and treats `ErrorKind` as the primary
+  classification. `None` means the provider gave no code, the crate does not read one for that
+  provider, or the client refused the request itself.
+- `Error::detail()` returns the `Detail` of the nine kinds that carry one and `None` for the rest
+  (section 13.3, decision 119). It is the text `Display` prints after the kind's prefix. A unit test
+  names every field of every variant, so a variant or a field added later is not left out by
+  accident.
 - Retryability is a property of the kind. Every operation is safe to repeat (section 3.2).
   `PreconditionFailed` is not retryable and `Conflict` is: the first is the caller's expectation
   being wrong, the second a race the next attempt resolves by reading again.

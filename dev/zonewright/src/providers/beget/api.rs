@@ -329,6 +329,7 @@ impl Api {
         } else if has("LIMIT_ERROR") {
             Error::RateLimited {
                 retry_after: None,
+                code: None,
                 maybe_applied: false,
             }
         } else if has("METHOD_FAILED") {

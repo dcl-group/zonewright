@@ -27,6 +27,7 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     // env.GetOrDefaultSecond(EnvPropagationTimeout, 2*time.Minute)`).
     default_propagation_timeout: Some(Duration::from_secs(120)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -175,4 +176,6 @@ const CAPABILITIES: Capabilities = Capabilities {
     // a number, and a set read without one reads with no TTL stated.
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: false,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

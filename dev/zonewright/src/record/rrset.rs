@@ -26,6 +26,14 @@ impl RrSet {
     /// their text, so two sets with the same members are equal. Every canonical member is
     /// parsed again for `rtype` and must give the same text. CNAME, SOA, DNAME, ALIAS and ANAME
     /// sets hold exactly one record.
+    ///
+    /// A non-canonical member ([`RecordData::is_canonical`] false) is taken as it is, without
+    /// any check: such members come from a provider's listing, directly or through a stored
+    /// set, and a set that holds them can be built and compared. Whether it can be written is
+    /// decided by the write, against what the provider holds at that moment:
+    /// [`Provider::set_rrset`](crate::Provider::set_rrset) accepts a non-canonical member only
+    /// when the rrset at the provider has a record with exactly that text, and then leaves that
+    /// record as the provider has it.
     pub fn new(
         name: DomainName,
         rtype: RecordType,

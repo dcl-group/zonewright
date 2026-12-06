@@ -52,6 +52,49 @@ use super::config::{self, DigitalOceanConfig, DigitalOceanCredentials};
 ///
 /// `check` reads the account (`GET /v2/account`), for which a custom-scoped token needs the
 /// `account:read` scope. No other operation reads the account.
+///
+/// # When a change is served
+///
+/// Observed against the live API on 2026-12-06: the provider's name servers served an rrset at
+/// a name that held none of that type within a fraction of a second, and went on answering an
+/// rrset that was then changed or deleted from a cache, for up to the TTL that rrset had (a set
+/// with a TTL of 300 was still served unchanged 120 seconds after its replacement). The API's
+/// own reads show every change at once. A value added to a new name is therefore visible at
+/// once, and a value added to an rrset that exists, or removed from one, only once the TTL the
+/// rrset had before has passed: an application that waits for a DNS-01 value at a name that
+/// already holds TXT values waits at least that TTL, which can be longer than the provider's
+/// default propagation timeout. Records this client creates get the `ttl` setting, 30 seconds
+/// by default, unless the caller asks for another TTL or the rrset already has one.
+///
+/// A negative answer is kept as well. Observed the same day: a name the three servers had
+/// answered NXDOMAIN for, then created with a TTL of 30, was not served by all of them at the
+/// same moment within 300 seconds; each first served it after 68 to 98 seconds, and two of them
+/// answered NXDOMAIN again at the end, which fits several nodes behind one address, each with a
+/// cache of its own. A wildcard created next to it, which nobody had asked for, was served by
+/// all three within 0.06 seconds. The zone's SOA states a negative TTL of 1800 seconds. So an
+/// application never asks the provider's name servers for a name before writing it: a wait
+/// that starts after the write meets none of this at a new name. If something did ask while
+/// the name did not exist (an ACME client's own check, a monitor), allow for the negative TTL
+/// of the zone's SOA, 1800 seconds in the zone observed, and not for the propagation timeout.
+///
+/// # TXT
+///
+/// The API takes the `data` of a TXT record as the value itself, with no quoting of its own,
+/// and serves its octets (observed against the live API on 2026-12-06). The client writes a
+/// value as its text and reads `data` as the value, double quotes included, at record level and
+/// in the TXT value operations. Refused with [`Error::InvalidInput`] before any request: a
+/// value with a backslash, which the API refuses; a value that is not UTF-8; and, because they
+/// were not observed, an empty value, a value with a control character and a value with a
+/// space at either end.
+///
+/// # CAA
+///
+/// For the tags `issue` and `issuewild` the API takes the CA's domain name with a final dot;
+/// the client adds it on a write and removes it on a read, so the value in an rrset is the one
+/// RFC 8659 defines (`letsencrypt.org`). Refused with [`Error::InvalidInput`] before any
+/// request, because the provider documents them as unsupported or no source shows their form:
+/// an empty value or `;`, a value with parameters (`ca.example.net; account=1`), and an `issue`
+/// or `issuewild` value that is not a domain name or ends with a dot.
 pub struct DigitalOcean {
     config: DigitalOceanConfig,
     /// The API.

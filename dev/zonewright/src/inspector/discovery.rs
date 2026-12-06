@@ -1,6 +1,7 @@
 //! Name-server discovery (design section 8.3).
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -10,9 +11,11 @@ use futures_util::stream;
 use tokio::time::Instant;
 
 use super::answer::Mode;
-use super::exchange::{Ask, Transport};
+use super::exchange::{Ask, Reply, Transport};
+use super::iterative::{Descent, is_within};
 use super::{
-    AddressRefusal, Answer, Engine, InspectorError, NameServer, NotAsked, NsDiscovery, TARGET,
+    AddressRefusal, Answer, Engine, InspectorError, NameServer, NotAsked, NsDiscovery, NsSource,
+    TARGET, Until,
 };
 use crate::name::{DomainName, TargetName};
 use crate::record::RecordType;
@@ -26,21 +29,133 @@ pub(crate) const ADDRESS_LOOKUPS_AT_ONCE: usize = 8;
 /// Most zones in the cache.
 pub(crate) const MAX_CACHED_ZONES: usize = 256;
 
+/// How many times the search for the zone of a name moves one label up. It moves up only from
+/// a name that is a CNAME, or whose negative answer names no zone; one step is the usual case.
+pub(crate) const MAX_ZONE_CLIMB: usize = 8;
+
+/// The type code of SOA.
+const TYPE_SOA: u16 = 6;
+
+/// The detail of a discovery that the deadline of its call ended.
+const CUT_BY_DEADLINE: &str = "discovery did not finish before the deadline of the call";
+
 /// The port discovered servers are queried on.
 const DNS_PORT: u16 = 53;
 
-/// Discovered server lists by zone, with the time they were stored. Failures are not cached.
+/// The name servers of one zone and where the list came from: the result of
+/// [`Inspector::discover`](super::Inspector::discover) and of
+/// [`Inspector::discover_zone_of`](super::Inspector::discover_zone_of).
+///
+/// The value pins a source. [`Inspector::observe_at`](super::Inspector::observe_at) and
+/// [`Inspector::wait_at`](super::Inspector::wait_at) ask exactly these servers, so every row
+/// of a check made with one `Discovery` comes from the same servers, found the same way,
+/// whatever happens to the cache or to the delegation in between. It has no public
+/// constructor: a list of the application's own choosing is a static list
+/// ([`NsDiscovery::Static`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Discovery {
+    zone: DomainName,
+    servers: Vec<NameServer>,
+    source: NsSource,
+    from_delegation: bool,
+}
+
+impl Discovery {
+    /// The zone the servers were found for: the name given to
+    /// [`Inspector::discover`](super::Inspector::discover), or the apex of the zone that
+    /// [`Inspector::discover_zone_of`](super::Inspector::discover_zone_of) found for a name.
+    #[must_use]
+    pub fn zone(&self) -> &DomainName {
+        &self.zone
+    }
+
+    /// The servers, those that are not asked included ([`NameServer::not_asked`]), in the
+    /// order discovery returned them.
+    #[must_use]
+    pub fn servers(&self) -> &[NameServer] {
+        &self.servers
+    }
+
+    /// Where the list came from.
+    #[must_use]
+    pub fn source(&self) -> NsSource {
+        self.source
+    }
+
+    /// True when the list is not the zone's own NS set but the delegation its parent holds:
+    /// discovery from the root ([`NsDiscovery::Iterative`]) found the zone delegated and got
+    /// the NS set with authority from none of the delegated servers (all of them silent, lame
+    /// or refusing), so it returned the name servers the parent names, with the parent's glue
+    /// for those inside the zone. False for every other list.
+    ///
+    /// Such a list is complete as the parent gave it (a delegation with an NS value that
+    /// cannot be read, with more than 16 NS names or with more than 8 glue addresses for a
+    /// name and family is an error, as for the zone's own NS set), but the zone itself has
+    /// not confirmed it, and it can differ from the NS set the zone would give. It is never
+    /// cached. An application that requires the zone's own answer treats a list with this
+    /// flag as not established; [`Report::from_delegation`](super::Report::from_delegation)
+    /// repeats it for a wait.
+    #[must_use]
+    pub fn from_delegation(&self) -> bool {
+        self.from_delegation
+    }
+
+    /// The servers, by value.
+    #[must_use]
+    pub fn into_servers(self) -> Vec<NameServer> {
+        self.servers
+    }
+}
+
+/// Why discovery did not establish the name servers of a zone: the `cause` of
+/// [`InspectorError::NoNameServers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DiscoveryFailure {
+    /// The discovery timeout passed, or the deadline of a call made through
+    /// [`Inspector::within`](super::Inspector::within).
+    TimedOut,
+    /// Discovery from the root ([`NsDiscovery::Iterative`]): no root server gave a referral or
+    /// an authoritative answer. None of them answered, or what answered at their addresses
+    /// was not a root server, as in a network that redirects DNS to a resolver of its own.
+    /// The application decides what to ask instead; nothing falls back to the resolvers on
+    /// its own.
+    RootUnreachable,
+    /// Discovery from the root ([`NsDiscovery::Iterative`]): a server answered with authority
+    /// that the name does not exist, has no NS set, or is a CNAME. The name is not a delegated
+    /// zone, and repeating the call does not help while that is so
+    /// ([`InspectorError::is_retryable`] is false).
+    NotDelegated,
+    /// Anything else: no resolver returned an NS set, an address lookup failed, a value could
+    /// not be read. The detail of the error says which.
+    Other,
+}
+
+/// Discovered server lists by zone, with the time they were stored. Failures are not cached,
+/// with one exception the application turns on: that the root was found unreachable
+/// ([`InspectorConfig::root_unreachable_ttl`](super::InspectorConfig::root_unreachable_ttl)).
 #[derive(Debug, Default)]
 pub(crate) struct NsCache {
     entries: Mutex<HashMap<DomainName, (Instant, Vec<NameServer>)>>,
+    /// The zone found for a name, with the time it was stored: what
+    /// [`Engine::discovery_of`] learned, so that a second look at the same name within the
+    /// lifetime of the cache asks nothing.
+    zones: Mutex<HashMap<DomainName, (Instant, DomainName)>>,
+    /// When a discovery from the root last found the root unreachable, and what it said.
+    root_unreachable: Mutex<Option<(Instant, String)>>,
 }
 
 impl NsCache {
     /// The list stored for `zone` if it is younger than `ttl`.
     fn get(&self, zone: &DomainName, ttl: Duration) -> Option<Vec<NameServer>> {
+        Some(self.get_stamped(zone, ttl)?.1)
+    }
+
+    /// [`NsCache::get`], with the time the list was discovered.
+    fn get_stamped(&self, zone: &DomainName, ttl: Duration) -> Option<(Instant, Vec<NameServer>)> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         match entries.get(zone) {
-            Some((stored, servers)) if stored.elapsed() < ttl => Some(servers.clone()),
+            Some((stored, servers)) if stored.elapsed() < ttl => Some((*stored, servers.clone())),
             Some(_) => {
                 entries.remove(zone);
                 None
@@ -49,8 +164,10 @@ impl NsCache {
         }
     }
 
-    /// Stores the list for `zone`, evicting the oldest entry when the cache is full.
-    fn put(&self, zone: &DomainName, servers: Vec<NameServer>) {
+    /// Stores the list for `zone`, discovered just now, evicting the oldest entry when the
+    /// cache is full. Only for a list that was discovered by this call: a list taken from the
+    /// cache keeps its age. Returns the time it is stamped with.
+    fn put(&self, zone: &DomainName, servers: Vec<NameServer>) -> Instant {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if !entries.contains_key(zone) && entries.len() >= MAX_CACHED_ZONES {
             let oldest = entries
@@ -61,7 +178,65 @@ impl NsCache {
                 entries.remove(&oldest);
             }
         }
-        entries.insert(zone.clone(), (Instant::now(), servers));
+        let now = Instant::now();
+        entries.insert(zone.clone(), (now, servers));
+        now
+    }
+
+    /// The zone stored for `name` if the entry is younger than `ttl`.
+    fn zone_of(&self, name: &DomainName, ttl: Duration) -> Option<DomainName> {
+        let mut zones = self.zones.lock().unwrap_or_else(PoisonError::into_inner);
+        match zones.get(name) {
+            Some((stored, zone)) if stored.elapsed() < ttl => Some(zone.clone()),
+            Some(_) => {
+                zones.remove(name);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Stores the zone of `name`, evicting the oldest entry when the cache is full. The entry
+    /// is as old as the list of the zone it points to, `listed`, so it never outlives that
+    /// list: a name first seen late in the life of a list expires with the list.
+    fn put_zone_of(&self, name: &DomainName, zone: &DomainName, listed: Instant) {
+        let mut zones = self.zones.lock().unwrap_or_else(PoisonError::into_inner);
+        if !zones.contains_key(name) && zones.len() >= MAX_CACHED_ZONES {
+            let oldest = zones
+                .iter()
+                .min_by_key(|(_, (stored, _))| *stored)
+                .map(|(name, _)| name.clone());
+            if let Some(oldest) = oldest {
+                zones.remove(&oldest);
+            }
+        }
+        zones.insert(name.clone(), (listed, zone.clone()));
+    }
+
+    /// Notes that a discovery from the root found the root unreachable just now.
+    pub(crate) fn note_root_unreachable(&self, detail: &str) {
+        let mut noted = self
+            .root_unreachable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *noted = Some((Instant::now(), detail.to_owned()));
+    }
+
+    /// How long ago the root was found unreachable and what was said then, while that is
+    /// younger than `ttl`.
+    fn root_unreachable(&self, ttl: Duration) -> Option<(Duration, String)> {
+        let mut noted = self
+            .root_unreachable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match noted.as_ref() {
+            Some((at, detail)) if at.elapsed() < ttl => Some((at.elapsed(), detail.clone())),
+            Some(_) => {
+                *noted = None;
+                None
+            }
+            None => None,
+        }
     }
 
     #[cfg(test)]
@@ -250,42 +425,401 @@ fn refusal_2001(s: &[u16; 8], allow_private: bool) -> Option<AddressRefusal> {
     }
 }
 
+/// Where a list of [`Engine::locate`] came from.
+#[derive(Clone, Copy)]
+enum Origin {
+    /// The cache, where it was stored at this time.
+    Cache(Instant),
+    /// This call discovered it. Not cacheable when it is the delegation's list.
+    Discovered {
+        /// The flag of [`Engine::discover`].
+        cacheable: bool,
+    },
+}
+
+/// What the answer to the question `name SOA` says about the zone `name` belongs to.
+pub(crate) enum ZoneHint {
+    /// The name has a SOA record: it is the apex of its zone.
+    Apex,
+    /// A negative answer whose authority section holds the SOA of this zone, in wire form;
+    /// the name is at or below it.
+    Zone(Vec<u8>),
+    /// The answer tells that the name is not an apex and does not name the zone: the name is
+    /// a CNAME (a CNAME cannot stand at an apex, and the authority section of such an answer
+    /// may describe the zone of the target), or the negative answer carries no usable SOA.
+    /// The zone of the name is the zone of the name one label up.
+    Above,
+    /// No statement about the name; the kind of the answer, for the error.
+    Nothing(&'static str),
+}
+
+/// Reads the answer to `name SOA`.
+///
+/// The SOA of a negative answer is owned by the apex of the zone the answer comes from
+/// (RFC 2308 section 3). It is taken when the authority section holds SOA records of exactly
+/// one owner and the asked name is below that owner; a negative answer that names the asked
+/// name itself as the zone contradicts itself and says nothing.
+pub(crate) fn zone_hint(answer: &Answer, reply: Option<&Reply>, name: &[u8]) -> ZoneHint {
+    match answer {
+        Answer::Records { .. } => ZoneHint::Apex,
+        Answer::Cname(_) => ZoneHint::Above,
+        Answer::NoData | Answer::NxDomain => soa_zone(
+            reply.map(|reply| reply.soa.as_slice()).unwrap_or_default(),
+            name,
+        ),
+        other => ZoneHint::Nothing(other.kind()),
+    }
+}
+
+/// What a negative answer to `name SOA` says whose authority section holds SOA records of
+/// these owners.
+pub(crate) fn soa_zone(owners: &[Vec<u8>], name: &[u8]) -> ZoneHint {
+    match owners.split_first() {
+        Some((owner, rest)) if rest.iter().all(|other| other == owner) => {
+            if owner.as_slice() == name {
+                ZoneHint::Nothing("an answer that contradicts itself")
+            } else if is_within(name, owner) {
+                ZoneHint::Zone(owner.clone())
+            } else {
+                ZoneHint::Above
+            }
+        }
+        _ => ZoneHint::Above,
+    }
+}
+
+/// The owner name a wire name stands for; `None` when it is not one a zone can have.
+pub(crate) fn owner_name(wire: &[u8]) -> Option<DomainName> {
+    TargetName::from_wire(wire).ok()?.to_domain_name()
+}
+
 impl<T: Transport> Engine<T> {
     /// The authoritative servers of `zone`, by the configured discovery.
     pub(crate) async fn name_servers(
         &self,
         zone: &DomainName,
     ) -> Result<Vec<NameServer>, InspectorError> {
-        let NsDiscovery::Static(servers) = &self.config.discovery else {
-            return self.discover_cached(zone).await;
-        };
-        Ok(servers.clone())
+        Ok(self.discovery(zone, None).await?.into_servers())
     }
 
-    async fn discover_cached(&self, zone: &DomainName) -> Result<Vec<NameServer>, InspectorError> {
+    /// The authoritative servers of `zone` with their source, found no later than `until`.
+    pub(crate) async fn discovery(
+        &self,
+        zone: &DomainName,
+        until: Until,
+    ) -> Result<Discovery, InspectorError> {
+        let (servers, from_delegation) = match &self.config.discovery {
+            NsDiscovery::Static(servers) => (servers.clone(), false),
+            NsDiscovery::Recursive | NsDiscovery::Iterative(_) => {
+                self.discover_cached(zone, until).await?
+            }
+        };
+        Ok(Discovery {
+            zone: zone.clone(),
+            servers,
+            from_delegation,
+            source: self.config.source(),
+        })
+    }
+
+    /// The zone `name` belongs to and its authoritative servers with their source, found no
+    /// later than `until` (design section 8.13).
+    ///
+    /// With a static list the given servers say which zone it is and are its servers; nothing
+    /// is cached, as for every use of a static list. Otherwise the zone found for the name and
+    /// the list of that zone are cached like the lists of [`Engine::discovery`], and a call
+    /// that finds both in the cache asks nothing.
+    pub(crate) async fn discovery_of(
+        &self,
+        name: &DomainName,
+        until: Until,
+    ) -> Result<Discovery, InspectorError> {
+        let source = self.config.source();
+        if let NsDiscovery::Static(servers) = &self.config.discovery {
+            let addresses: Vec<SocketAddr> =
+                servers.iter().filter_map(NameServer::query_addr).collect();
+            let mode = Mode::Server {
+                require_aa: !self.config.reads_without_aa(source),
+            };
+            let zone = self
+                .within_bounds(
+                    name,
+                    until,
+                    self.zone_through(&addresses, mode, false, "static name server", name, until),
+                )
+                .await?;
+            return Ok(Discovery {
+                zone,
+                servers: servers.clone(),
+                source,
+                from_delegation: false,
+            });
+        }
+        let ttl = self.config.ns_cache_ttl;
+        if !ttl.is_zero()
+            && let Some(zone) = self.cache.zone_of(name, ttl)
+            && let Some(servers) = self.cache.get(&zone, ttl)
+        {
+            return Ok(Discovery {
+                zone,
+                servers,
+                source,
+                from_delegation: false,
+            });
+        }
+        self.remembered_root_failure(name)?;
+        let (zone, servers, origin) = self
+            .within_bounds(name, until, self.locate(name, until))
+            .await?;
+        // A list that came from the cache keeps the age it has there, and the zone of the
+        // name is remembered no longer than that list: stamping either anew would let a flow
+        // of new names keep one list alive past `ns_cache_ttl`.
+        let listed = match origin {
+            Origin::Cache(listed) => Some(listed),
+            Origin::Discovered { cacheable: true } if !ttl.is_zero() => {
+                Some(self.cache.put(&zone, servers.clone()))
+            }
+            Origin::Discovered { .. } => None,
+        };
+        if let Some(listed) = listed
+            && !ttl.is_zero()
+        {
+            self.cache.put_zone_of(name, &zone, listed);
+        }
+        Ok(Discovery {
+            zone,
+            servers,
+            source,
+            from_delegation: matches!(origin, Origin::Discovered { cacheable: false }),
+        })
+    }
+
+    /// The zone of `name` and its servers, by the configured discovery other than a static
+    /// list, with the flag of [`Engine::discover`]. Once the zone is known, a list of its
+    /// servers that is in the cache is taken from there.
+    async fn locate(
+        &self,
+        name: &DomainName,
+        until: Until,
+    ) -> Result<(DomainName, Vec<NameServer>, Origin), InspectorError> {
+        let ttl = self.config.ns_cache_ttl;
+        let cached = |zone: &DomainName| {
+            if ttl.is_zero() {
+                None
+            } else {
+                self.cache.get_stamped(zone, ttl)
+            }
+        };
+        match &self.config.discovery {
+            NsDiscovery::Iterative(roots) => {
+                let mut descent = Descent::new(self, roots, until);
+                let (zone, unanswered) = descent.enclosing(name).await?;
+                if unanswered.is_none()
+                    && let Some((listed, servers)) = cached(&zone)
+                {
+                    return Ok((zone, servers, Origin::Cache(listed)));
+                }
+                let (found, cacheable) = descent.servers_of_zone(&zone, unanswered).await?;
+                let servers = self.servers_of(&zone, found)?;
+                Ok((zone, servers, Origin::Discovered { cacheable }))
+            }
+            NsDiscovery::Recursive | NsDiscovery::Static(_) => {
+                let mode = Mode::Resolver { follow: false };
+                let zone = self
+                    .zone_through(&self.config.resolvers, mode, true, "resolver", name, until)
+                    .await?;
+                if let Some((listed, servers)) = cached(&zone) {
+                    return Ok((zone, servers, Origin::Cache(listed)));
+                }
+                let found = self.through_resolvers(&zone, until).await?;
+                let servers = self.servers_of(&zone, found)?;
+                Ok((zone, servers, Origin::Discovered { cacheable: true }))
+            }
+        }
+    }
+
+    /// The zone `name` belongs to, as `servers` name it: resolvers asked with recursion
+    /// desired, or the servers of a static list asked as name servers.
+    ///
+    /// One question, `name SOA`, to the servers one at a time until one gives an answer that
+    /// says something about the name ([`zone_hint`]). The name is the apex when it has a SOA
+    /// record; otherwise the zone is the owner of the SOA in the authority section of the
+    /// negative answer. Where the answer does not name the zone (the name is a CNAME, or the
+    /// negative answer has no SOA), the same question is asked for the name one label up, at
+    /// most [`MAX_ZONE_CLIMB`] times.
+    async fn zone_through(
+        &self,
+        servers: &[SocketAddr],
+        mode: Mode,
+        recursion: bool,
+        what: &str,
+        name: &DomainName,
+        until: Until,
+    ) -> Result<DomainName, InspectorError> {
+        let mut current = name.clone();
+        for _ in 0..=MAX_ZONE_CLIMB {
+            let ask = Ask {
+                name: TargetName::from(&current).wire().to_vec(),
+                rtype: TYPE_SOA,
+                recursion,
+            };
+            let mut hint = None;
+            let mut outcomes: Vec<String> = Vec::new();
+            for server in servers {
+                let (classified, reply) = self.ask_reply(*server, &ask, mode, until, false).await;
+                match zone_hint(&classified.answer, reply.as_ref(), &ask.name) {
+                    ZoneHint::Nothing(kind) => outcomes.push(format!("{server}: {kind}")),
+                    said => {
+                        hint = Some(said);
+                        break;
+                    }
+                }
+            }
+            match hint {
+                None => {
+                    return Err(InspectorError::no_servers(
+                        name,
+                        &format!(
+                            "no {what} answered the SOA question for {current}, which is how \
+                             the zone of the name is found ({})",
+                            outcomes.join(", ")
+                        ),
+                    ));
+                }
+                Some(ZoneHint::Apex) => return Ok(current),
+                Some(ZoneHint::Zone(wire)) => {
+                    return owner_name(&wire).ok_or_else(|| {
+                        InspectorError::no_servers(
+                            name,
+                            "the SOA record of the answer is owned by a name that cannot be a \
+                             zone",
+                        )
+                    });
+                }
+                Some(ZoneHint::Above | ZoneHint::Nothing(_)) => match current.parent() {
+                    Some(parent) => current = parent,
+                    None => break,
+                },
+            }
+        }
+        Err(InspectorError::no_servers(
+            name,
+            &format!(
+                "no SOA record was found for the name or for the {MAX_ZONE_CLIMB} names above it"
+            ),
+        ))
+    }
+
+    /// Fails when the root was found unreachable less than
+    /// [`root_unreachable_ttl`](super::InspectorConfig::root_unreachable_ttl) ago: the
+    /// discovery from the root that is about to start would ask the same servers again.
+    fn remembered_root_failure(&self, name: &DomainName) -> Result<(), InspectorError> {
+        let ttl = self.config.root_unreachable_ttl;
+        if ttl.is_zero() || !matches!(self.config.discovery, NsDiscovery::Iterative(_)) {
+            return Ok(());
+        }
+        match self.cache.root_unreachable(ttl) {
+            Some((age, detail)) => Err(InspectorError::remembered_root_unreachable(
+                name, age, &detail,
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs `discover`, the discovery for `name`, within the discovery timeout and `until`,
+    /// and names the bound that ended it.
+    async fn within_bounds<R>(
+        &self,
+        name: &DomainName,
+        until: Until,
+        discover: impl Future<Output = Result<R, InspectorError>>,
+    ) -> Result<R, InspectorError> {
+        // The discovery timeout, or the deadline of the call when that comes first. An instant
+        // that cannot be represented is one the other bound ends first.
+        let own = Instant::now().checked_add(self.config.discovery_timeout);
+        let by_deadline = matches!((own, until), (Some(own), Some(at)) if at < own);
+        let limit = if by_deadline { until } else { own.or(until) };
+        let found = match limit {
+            Some(at) => tokio::time::timeout_at(at, discover).await,
+            None => tokio::time::timeout(self.config.discovery_timeout, discover).await,
+        }
+        .unwrap_or_else(|_| {
+            Err(InspectorError::no_servers_because(
+                name,
+                DiscoveryFailure::TimedOut,
+                if by_deadline {
+                    CUT_BY_DEADLINE
+                } else {
+                    "discovery did not finish within the discovery timeout"
+                },
+            ))
+        });
+        // At the deadline the question under way ends first, as one without an answer, and
+        // discovery then fails for want of that answer in the same instant. What ended the
+        // discovery is the deadline all the same, and the error says so.
+        match found {
+            Err(InspectorError::NoNameServers { .. })
+                if until.is_some_and(|at| at <= Instant::now()) =>
+            {
+                Err(InspectorError::no_servers_because(
+                    name,
+                    DiscoveryFailure::TimedOut,
+                    CUT_BY_DEADLINE,
+                ))
+            }
+            other => other,
+        }
+    }
+
+    /// The servers of `zone`, from the cache or discovered now, and whether the list is the
+    /// delegation's instead of the zone's own NS set.
+    async fn discover_cached(
+        &self,
+        zone: &DomainName,
+        until: Until,
+    ) -> Result<(Vec<NameServer>, bool), InspectorError> {
         let ttl = self.config.ns_cache_ttl;
         if !ttl.is_zero()
             && let Some(servers) = self.cache.get(zone, ttl)
         {
-            return Ok(servers);
+            return Ok((servers, false));
         }
-        let servers = tokio::time::timeout(self.config.discovery_timeout, self.discover(zone))
-            .await
-            .unwrap_or_else(|_| {
-                Err(InspectorError::no_servers(
-                    zone,
-                    "discovery did not finish within the discovery timeout",
-                ))
-            })?;
-        if !ttl.is_zero() {
+        self.remembered_root_failure(zone)?;
+        let (servers, cacheable) = self
+            .within_bounds(zone, until, self.discover(zone, until))
+            .await?;
+        if !ttl.is_zero() && cacheable {
             self.cache.put(zone, servers.clone());
         }
-        Ok(servers)
+        // The one list that is not cached is the delegation's (design section 8.12, step 1).
+        Ok((servers, !cacheable))
     }
 
-    /// Steps 1 to 5 of design section 8.3.
-    async fn discover(&self, zone: &DomainName) -> Result<Vec<NameServer>, InspectorError> {
-        let names = self.ns_names(zone).await?;
+    /// Steps 1 to 5 of design section 8.3: the NS names and their addresses, through the
+    /// resolvers or from the root (design section 8.12), then the address policy. The flag
+    /// says whether the list may be cached: not the list of a discovery from the root that
+    /// had to take the delegation's NS names because no server of the zone answered for it.
+    async fn discover(
+        &self,
+        zone: &DomainName,
+        until: Until,
+    ) -> Result<(Vec<NameServer>, bool), InspectorError> {
+        let (found, cacheable) = match &self.config.discovery {
+            NsDiscovery::Iterative(roots) => Descent::new(self, roots, until).run(zone).await?,
+            NsDiscovery::Recursive | NsDiscovery::Static(_) => {
+                (self.through_resolvers(zone, until).await?, true)
+            }
+        };
+        Ok((self.servers_of(zone, found)?, cacheable))
+    }
+
+    /// Steps 1 to 3 through the resolvers: the NS names of the zone and the addresses of each.
+    async fn through_resolvers(
+        &self,
+        zone: &DomainName,
+        until: Until,
+    ) -> Result<Vec<(TargetName, Vec<IpAddr>)>, InspectorError> {
+        let names = self.ns_names(zone, until).await?;
         if names.len() > MAX_NS_NAMES {
             return Err(InspectorError::TooManyNameServers {
                 zone: zone.clone(),
@@ -293,16 +827,28 @@ impl<T: Transport> Engine<T> {
             });
         }
         let mut lookups = stream::iter(names.into_iter().map(|name| async move {
-            let addresses = self.addresses_of(zone, &name).await;
+            let addresses = self.addresses_of(zone, &name, until).await;
             (name, addresses)
         }))
         .buffered(ADDRESS_LOOKUPS_AT_ONCE);
+        let mut found = Vec::new();
+        while let Some((name, addresses)) = lookups.next().await {
+            found.push((name, addresses?));
+        }
+        Ok(found)
+    }
 
+    /// Steps 4 and 5: every address of every NS name as a server, the ones that cannot be
+    /// asked included.
+    fn servers_of(
+        &self,
+        zone: &DomainName,
+        found: Vec<(TargetName, Vec<IpAddr>)>,
+    ) -> Result<Vec<NameServer>, InspectorError> {
         let allow_private = self.config.allow_private_addresses;
         let mut servers: Vec<NameServer> = Vec::new();
         let mut seen: HashSet<IpAddr> = HashSet::new();
-        while let Some((name, addresses)) = lookups.next().await {
-            let addresses = addresses?;
+        for (name, addresses) in found {
             // A server that cannot be asked is reported, never left out: leaving it out would
             // make success mean "some servers" (design section 8.3, step 5). Delegation data
             // is public and not secret (design section 8.10).
@@ -353,7 +899,11 @@ impl<T: Transport> Engine<T> {
 
     /// Step 1: the NS names of the first resolver whose answer holds an NS rrset owned by the
     /// zone itself. Resolvers are asked one at a time.
-    async fn ns_names(&self, zone: &DomainName) -> Result<Vec<TargetName>, InspectorError> {
+    async fn ns_names(
+        &self,
+        zone: &DomainName,
+        until: Until,
+    ) -> Result<Vec<TargetName>, InspectorError> {
         let ask = Ask {
             name: TargetName::from(zone).wire().to_vec(),
             rtype: RecordType::NS.code().unwrap_or(2),
@@ -363,7 +913,7 @@ impl<T: Transport> Engine<T> {
         for resolver in &self.config.resolvers {
             // Not following CNAMEs: only NS records owned by the zone itself count.
             let answer = self
-                .ask(*resolver, &ask, Mode::Resolver { follow: false })
+                .ask(*resolver, &ask, Mode::Resolver { follow: false }, until)
                 .await;
             if let Answer::Records { records, .. } = &answer {
                 // Every NS value must be readable: dropping one would shorten the list. An
@@ -400,6 +950,7 @@ impl<T: Transport> Engine<T> {
         &self,
         zone: &DomainName,
         name: &TargetName,
+        until: Until,
     ) -> Result<Vec<IpAddr>, InspectorError> {
         let families = self.config.ip_families;
         let mut types: Vec<RecordType> = Vec::with_capacity(2);
@@ -420,7 +971,7 @@ impl<T: Transport> Engine<T> {
             let mut outcomes: Vec<String> = Vec::new();
             for resolver in &self.config.resolvers {
                 match self
-                    .ask(*resolver, &ask, Mode::Resolver { follow: true })
+                    .ask(*resolver, &ask, Mode::Resolver { follow: true }, until)
                     .await
                 {
                     Answer::Records { records, .. } => {
@@ -473,7 +1024,7 @@ mod tests {
     use crate::inspector::IpFamilies;
     use crate::inspector::exchange::Failure;
     use crate::inspector::testing::{
-        Behavior, Fake, addr, config_with, nodata, nxdomain, ok, rec, reply,
+        Behavior, Fake, addr, config_with, negative, nodata, nxdomain, ok, rec, reply, soa,
     };
 
     fn zone() -> DomainName {
@@ -1233,5 +1784,339 @@ mod tests {
         assert_eq!(e.name_servers(&zone()).await.unwrap(), vec![server]);
         assert_eq!(e.transport.total_calls(), 0);
         let _ = reply(0, true, Vec::new());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The zone of a name (design section 8.13)
+
+    fn name(text: &str) -> DomainName {
+        DomainName::parse(text).unwrap()
+    }
+
+    /// `example.org` with one name server, as the resolver gives it.
+    fn delegated(e: &Engine<Fake>, resolver: SocketAddr) {
+        ns_set(&e.transport, resolver, &["ns1.example.net."]);
+        a(&e.transport, resolver, "ns1.example.net", &["192.0.2.53"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn through_resolvers_the_zone_of_a_name_is_read_from_the_soa_of_the_answer() {
+        let r1 = addr(1);
+        for (asked, answer) in [
+            ("example.org", Ok(reply(0, false, vec![soa("example.org")]))),
+            ("www.example.org", negative("example.org", true, false)),
+            ("nope.example.org", negative("example.org", false, false)),
+            ("a.b.example.org", negative("example.org", false, false)),
+        ] {
+            let e = engine(config_with(vec![r1]));
+            delegated(&e, r1);
+            e.transport.reply(r1, asked, RecordType::SOA, answer);
+            let found = e.discovery_of(&name(asked), None).await.unwrap();
+            assert_eq!(found.zone(), &zone(), "{asked}");
+            assert_eq!(found.source(), NsSource::Recursive);
+            assert_eq!(
+                found.servers(),
+                [NameServer::new(
+                    ns("ns1.example.net."),
+                    sock("192.0.2.53:53")
+                )],
+                "{asked}"
+            );
+            // One question for the zone, whatever the depth of the name, then the discovery.
+            assert_eq!(e.transport.calls_of(RecordType::SOA), 1, "{asked}");
+            assert_eq!(e.transport.total_calls(), 3, "{asked}");
+            let calls = e.transport.calls.lock().unwrap().clone();
+            assert!(calls.iter().all(|(_, ask)| ask.recursion), "{calls:?}");
+            // Cached: the name and the zone ask nothing more.
+            e.discovery_of(&name(asked), None).await.unwrap();
+            e.discovery(&zone(), None).await.unwrap();
+            assert_eq!(e.transport.total_calls(), 3, "{asked}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn through_resolvers_a_name_under_a_child_zone_belongs_to_the_child() {
+        let r1 = addr(1);
+        let e = engine(config_with(vec![r1]));
+        e.transport.reply(
+            r1,
+            "www.sub.example.org",
+            RecordType::SOA,
+            negative("sub.example.org", true, false),
+        );
+        e.transport.reply(
+            r1,
+            "sub.example.org",
+            RecordType::NS,
+            ok(vec![rec(
+                "sub.example.org",
+                RecordType::NS,
+                300,
+                "ns.sub.example.org.",
+            )]),
+        );
+        a(&e.transport, r1, "ns.sub.example.org", &["192.0.2.54"]);
+        let found = e
+            .discovery_of(&name("www.sub.example.org"), None)
+            .await
+            .unwrap();
+        assert_eq!(found.zone(), &name("sub.example.org"));
+        assert_eq!(
+            found.servers(),
+            [NameServer::new(
+                ns("ns.sub.example.org."),
+                sock("192.0.2.54:53")
+            )]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_names_no_zone_moves_the_question_one_label_up() {
+        let r1 = addr(1);
+        // A CNAME: the resolver followed it, and the SOA in its answer is the target's zone.
+        let e = engine(config_with(vec![r1]));
+        delegated(&e, r1);
+        let mut alias = reply(
+            0,
+            false,
+            vec![rec(
+                "alias.example.org",
+                RecordType::CNAME,
+                60,
+                "x.example.net.",
+            )],
+        );
+        alias
+            .soa
+            .push(crate::inspector::testing::wire("example.net"));
+        e.transport
+            .reply(r1, "alias.example.org", RecordType::SOA, Ok(alias));
+        e.transport.reply(
+            r1,
+            "example.org",
+            RecordType::SOA,
+            Ok(reply(0, false, vec![soa("example.org")])),
+        );
+        let found = e
+            .discovery_of(&name("alias.example.org"), None)
+            .await
+            .unwrap();
+        assert_eq!(found.zone(), &zone());
+        assert_eq!(e.transport.calls_of(RecordType::SOA), 2);
+
+        // A resolver that leaves the SOA out of its negative answers: one question per label
+        // up to the apex, and no further than eight labels up.
+        let e = engine(config_with(vec![r1]));
+        delegated(&e, r1);
+        for asked in ["a.b.example.org", "b.example.org"] {
+            e.transport
+                .reply(r1, asked, RecordType::SOA, Ok(reply(3, false, Vec::new())));
+        }
+        e.transport.reply(
+            r1,
+            "example.org",
+            RecordType::SOA,
+            Ok(reply(0, false, vec![soa("example.org")])),
+        );
+        let found = e
+            .discovery_of(&name("a.b.example.org"), None)
+            .await
+            .unwrap();
+        assert_eq!(found.zone(), &zone());
+        assert_eq!(e.transport.calls_of(RecordType::SOA), 3);
+
+        let e = engine(config_with(vec![r1]));
+        let deep = "l1.l2.l3.l4.l5.l6.l7.l8.l9.l10.example.org";
+        let mut current = name(deep);
+        for _ in 0..=MAX_ZONE_CLIMB {
+            e.transport.reply(
+                r1,
+                current.as_str(),
+                RecordType::SOA,
+                Ok(reply(3, false, Vec::new())),
+            );
+            current = current.parent().unwrap();
+        }
+        let err = e.discovery_of(&name(deep), None).await.unwrap_err();
+        assert!(
+            matches!(&err, InspectorError::NoNameServers { cause: DiscoveryFailure::Other, detail, .. }
+                if detail.contains("no SOA record was found")),
+            "{err:?}"
+        );
+        assert_eq!(e.transport.total_calls(), MAX_ZONE_CLIMB + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_search_for_a_zone_moves_on_to_the_next_resolver_and_fails_when_none_answers() {
+        let (r1, r2) = (addr(1), addr(2));
+        let e = engine(config_with(vec![r1, r2]));
+        delegated(&e, r1);
+        e.transport.reply(
+            r1,
+            "www.example.org",
+            RecordType::SOA,
+            Ok(reply(2, false, Vec::new())),
+        );
+        e.transport.reply(
+            r2,
+            "www.example.org",
+            RecordType::SOA,
+            negative("example.org", true, false),
+        );
+        let found = e
+            .discovery_of(&name("www.example.org"), None)
+            .await
+            .unwrap();
+        assert_eq!(found.zone(), &zone());
+
+        let e = engine(config_with(vec![r1, r2]));
+        e.transport.reply(
+            r1,
+            "www.example.org",
+            RecordType::SOA,
+            Ok(reply(2, false, Vec::new())),
+        );
+        e.transport
+            .on(r2, "www.example.org", RecordType::SOA, Behavior::Hang);
+        let err = e
+            .discovery_of(&name("www.example.org"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, InspectorError::NoNameServers { zone, detail, .. }
+                if *zone == name("www.example.org")
+                    && detail.contains("servfail")
+                    && detail.contains("timeout")),
+            "{err:?}"
+        );
+        assert!(err.is_retryable());
+        assert_eq!(e.cache.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_a_static_list_its_servers_name_the_zone_and_are_its_servers() {
+        let (s1, s2, r1) = (addr(1), addr(2), addr(9));
+        let list = vec![NameServer::new(None, s1), NameServer::new(None, s2)];
+        let static_engine = |without_aa: bool| {
+            let mut config = config_with(vec![r1]);
+            config.discovery = NsDiscovery::Static(list.clone());
+            config.accept_static_without_aa = without_aa;
+            engine(config)
+        };
+        let e = static_engine(false);
+        // The first server does not answer for the name; the second names the zone.
+        e.transport.reply(
+            s1,
+            "www.example.org",
+            RecordType::SOA,
+            Ok(reply(5, false, Vec::new())),
+        );
+        e.transport.reply(
+            s2,
+            "www.example.org",
+            RecordType::SOA,
+            negative("example.org", true, true),
+        );
+        let found = e
+            .discovery_of(&name("www.example.org"), None)
+            .await
+            .unwrap();
+        assert_eq!(found.zone(), &zone());
+        assert_eq!(found.source(), NsSource::Static);
+        assert_eq!(found.servers(), list.as_slice());
+        let calls = e.transport.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|(to, ask)| [s1, s2].contains(to) && !ask.recursion),
+            "{calls:?}"
+        );
+        // Nothing of a static list is cached: the next call asks again.
+        e.discovery_of(&name("www.example.org"), None)
+            .await
+            .unwrap();
+        assert_eq!(e.transport.total_calls(), 4);
+
+        // Without the AA flag the answer names nothing, unless the option reads it.
+        let unflagged = |e: &Engine<Fake>| {
+            e.transport.reply(
+                s1,
+                "www.example.org",
+                RecordType::SOA,
+                negative("example.org", true, false),
+            );
+            e.transport.reply(
+                s2,
+                "www.example.org",
+                RecordType::SOA,
+                negative("example.org", true, false),
+            );
+        };
+        let e = static_engine(false);
+        unflagged(&e);
+        let err = e
+            .discovery_of(&name("www.example.org"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, InspectorError::NoNameServers { detail, .. }
+                if detail.contains("static name server") && detail.contains("not_authoritative")),
+            "{err:?}"
+        );
+        let e = static_engine(true);
+        unflagged(&e);
+        let found = e
+            .discovery_of(&name("www.example.org"), None)
+            .await
+            .unwrap();
+        assert_eq!(found.zone(), &zone());
+        assert_eq!(e.transport.total_calls(), 1);
+    }
+
+    /// A list taken from the cache for a new name keeps its age: a steady flow of new names
+    /// in one zone does not keep the list alive past `ns_cache_ttl`, and the zone remembered
+    /// for a name does not outlive the list.
+    #[tokio::test(start_paused = true)]
+    async fn new_names_in_a_cached_zone_do_not_renew_its_list() {
+        let r1 = addr(1);
+        let e = engine(config_with(vec![r1]));
+        delegated(&e, r1);
+        let hosts: Vec<String> = (0..8).map(|i| format!("host{i}.example.org")).collect();
+        for host in &hosts {
+            e.transport.reply(
+                r1,
+                host,
+                RecordType::SOA,
+                negative("example.org", true, false),
+            );
+        }
+        // t = 0: the zone is discovered. Then a new name every 60 s, up to t = 240 s: each
+        // asks for its zone only and takes the list from the cache.
+        e.discovery(&zone(), None).await.unwrap();
+        for host in &hosts[..4] {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            let found = e.discovery_of(&name(host), None).await.unwrap();
+            assert_eq!(found.servers()[0].query_addr(), Some(sock("192.0.2.53:53")));
+        }
+        assert_eq!(e.transport.calls_of(RecordType::NS), 1);
+
+        // The delegation changes. At t = 300 s the list has expired, whatever was looked up
+        // meanwhile, and the next new name sees the new servers.
+        ns_set(&e.transport, r1, &["ns2.example.net."]);
+        a(&e.transport, r1, "ns2.example.net", &["192.0.2.54"]);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let found = e.discovery_of(&name(&hosts[4]), None).await.unwrap();
+        assert_eq!(found.servers()[0].query_addr(), Some(sock("192.0.2.54:53")));
+        assert_eq!(e.transport.calls_of(RecordType::NS), 2);
+        // So does the zone itself, and a name that was looked up 60 s ago: its entry was as
+        // old as the list it pointed to, and is asked for again.
+        let found = e.discovery(&zone(), None).await.unwrap();
+        assert_eq!(found.servers()[0].query_addr(), Some(sock("192.0.2.54:53")));
+        let soa_calls = e.transport.calls_of(RecordType::SOA);
+        let found = e.discovery_of(&name(&hosts[3]), None).await.unwrap();
+        assert_eq!(found.servers()[0].query_addr(), Some(sock("192.0.2.54:53")));
+        assert_eq!(e.transport.calls_of(RecordType::SOA), soa_calls + 1);
+        assert_eq!(e.transport.calls_of(RecordType::NS), 2);
     }
 }

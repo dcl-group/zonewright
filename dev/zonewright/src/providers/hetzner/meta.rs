@@ -24,6 +24,7 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     verified: false,
     default_propagation_timeout: Some(Duration::from_secs(120)),
     fields: FIELDS,
+    constraints: &[],
     capabilities: CAPABILITIES,
 };
 
@@ -129,4 +130,6 @@ const CAPABILITIES: Capabilities = Capabilities {
     // request it, also in place of an explicit TTL (see the client's `records.rs`).
     provider_default_ttl: ProviderDefaultTtl::Requestable,
     asynchronous: true,
+    list_is_transfer: false,
+    cancel_safe: true,
 };

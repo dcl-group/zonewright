@@ -724,9 +724,9 @@ async fn selectel_v2_stale_zone_id() {
 }
 
 /// Every operation is offered now; what the client does not offer is record types. A type
-/// outside the record-level list (TLSA, which the API does not accept; DNAME, HTTPS and SVCB,
-/// whose content form no source gives; any other) is `UnsupportedRecordType` for a read and a
-/// write, SOA is not writable, a query type is `InvalidInput`, and nothing is sent.
+/// outside the record-level list (TLSA and PTR, which the API does not accept; any other) is
+/// `UnsupportedRecordType` for a read and a write, SOA is not writable, a query type is
+/// `InvalidInput`, and nothing is sent.
 #[tokio::test]
 async fn selectel_v2_unsupported_operations_send_nothing() {
     let (mock, client) = setup().await;
@@ -742,12 +742,6 @@ async fn selectel_v2_unsupported_operations_send_nothing() {
     let unknown = RecordData::parse(RecordType::from_code(65_280), "\\# 1 00").unwrap();
     for (rtype, data) in [
         (RecordType::TLSA, rd(RecordType::TLSA, "3 1 1 0a1b")),
-        (
-            RecordType::DNAME,
-            rd(RecordType::DNAME, "target.example.net."),
-        ),
-        (RecordType::HTTPS, rd(RecordType::HTTPS, "1 . alpn=h2")),
-        (RecordType::SVCB, rd(RecordType::SVCB, "1 svc.example.net.")),
         (RecordType::PTR, rd(RecordType::PTR, "host.example.net.")),
         (RecordType::from_code(65_280), unknown),
     ] {
@@ -1144,9 +1138,10 @@ async fn selectel_v2_exact_name_match_ignores_noisy_filter() {
 }
 
 /// The TXT dialect: quoted character-strings are joined, and content the rule cannot decode is
-/// a foreign value written back unchanged; unquoted content, whose meaning no source gives, is
-/// never taken for a value, so the value is added next to it
-/// (`selectel_v2_txt_levels_agree` has every spelling).
+/// a foreign value written back unchanged; unquoted content, which the API refuses to store
+/// (observed 2026-12-06) and whose meaning in a listing is therefore not known, is never taken
+/// for a value, so the value is added next to it (`selectel_v2_txt_levels_agree` has every
+/// spelling). Such content reaches the listing here through the mock's control interface.
 #[tokio::test]
 async fn selectel_v2_txt_dialect() {
     let (mock, client) = setup().await;
@@ -1345,8 +1340,9 @@ async fn selectel_v2_txt_round_trips_through_both_levels() {
 }
 
 /// An rrset created by someone else between the read and the create is a retryable `Conflict`;
-/// nothing is overwritten, and the repeat appends. What the API answers to such a create is not
-/// documented (the mock's 409 is invented): whatever the refusal, the client reads again and
+/// nothing is overwritten, and the repeat appends. The API answers such a create with `409`
+/// `this_rrset_is_already_exists` (observed 2026-12-06; the mock's own answer, `None` below),
+/// which its documentation does not list; whatever the refusal, the client reads again and
 /// decides by what it finds. A refusal with no rrset there is the refusal.
 #[tokio::test]
 async fn selectel_v2_create_conflict_is_conflict() {
@@ -2108,7 +2104,8 @@ async fn selectel_v2_server_errors_are_retried_then_transient() {
     assert_eq!(mock.log().count(Some("GET"), RRSETS), 5);
 }
 
-/// The API's documented refusals are `Rejected` with the status and the provider's message.
+/// The API's documented refusals are `Rejected` with the status and the provider's message
+/// (`selectel_v2_observed_refusals_are_classified` has the bodies the live API gave).
 #[tokio::test]
 async fn selectel_v2_refusals_are_rejected() {
     let (mock, client) = setup().await;
@@ -2501,11 +2498,13 @@ async fn selectel_v2_reads_provider_spellings() {
     }
 }
 
-/// The documented content has names "with a dot at the end" and TXT "wrapped in `\"`"; what
-/// other text means is not documented. A name without the dot (relative or absolute?) and
-/// unquoted TXT (one string or several?) are read as non-canonical data: never equal to the
-/// absolute name or the quoted value, so a `set_rrset` of those replaces them (one write)
-/// instead of answering `Unchanged`; get and list read alike.
+/// The documented content has names "with a dot at the end" and TXT "wrapped in `\"`", and
+/// the API refuses to store anything else (observed 2026-12-06:
+/// `selectel_v2_mock_answers_as_the_api_was_observed_to`), so what other text would mean in a
+/// listing is not known. Seeded through the mock's control interface, a name without the dot
+/// (relative or absolute?) and unquoted TXT (one string or several?) are read as non-canonical
+/// data: never equal to the absolute name or the quoted value, so a `set_rrset` of those
+/// replaces them (one write) instead of answering `Unchanged`; get and list read alike.
 #[tokio::test]
 async fn selectel_v2_values_outside_the_documented_form_are_non_canonical() {
     let (mock, client) = setup().await;
@@ -3138,17 +3137,27 @@ async fn selectel_v2_record_level_record_limit() {
     assert_eq!(control.contents(REC, "A").len(), 100);
 }
 
-/// A value whose canonical text needs an escape is not sent (the API's escape handling is not
-/// established); one the rrset already holds is written back exactly as the API returned it.
-/// Non-canonical data can be written back, never introduced.
+/// A value whose spelling at the API is not known is not sent: a name with a label that needs
+/// an escape, and an HTTPS or SVCB value outside the forms the client writes. One the rrset
+/// already holds is written back exactly as the API returned it. Non-canonical data can be
+/// written back, never introduced.
 #[tokio::test]
 async fn selectel_v2_escapes_and_non_canonical_data() {
     let (mock, client) = setup().await;
     let control = mock.control();
     for (rtype, text) in [
-        (RecordType::TXT, "\"say \\\"hi\\\"\""),
-        (RecordType::TXT, "\"caf\\195\\169\""),
-        (RecordType::CAA, "0 issue \"a\\\\b\""),
+        (RecordType::CNAME, "a\\.b.example.net."),
+        (RecordType::MX, "10 a\\.b.example.net."),
+        (RecordType::HTTPS, "1 a\\.b.example.net. alpn=\"h2\""),
+        (RecordType::HTTPS, "1 . alpn=\"h-2\""),
+        (RecordType::HTTPS, "1 . alpn=\"a\\\\,b\""),
+        (RecordType::SVCB, "1 svc.example.net. key667=\"x y\""),
+        (RecordType::SVCB, "1 svc.example.net. key667=\"\\000\""),
+        (
+            RecordType::SVCB,
+            "1 svc.example.net. mandatory=key667 key667=\"x\"",
+        ),
+        (RecordType::SVCB, "0 alias.example.net. port=443"),
     ] {
         let set = rrset(REC, rtype, None, &[text]);
         let e = client
@@ -3159,17 +3168,26 @@ async fn selectel_v2_escapes_and_non_canonical_data() {
     }
     assert_eq!(writes(&mock), 0);
 
-    // Held by the provider: kept verbatim while a plain value joins it.
-    let held = "\"say \\\"hi\\\"\"";
-    control.insert_rrset("example.org", REC, "TXT", 600, &[held]);
-    let both = rrset(REC, RecordType::TXT, None, &[held, "\"plain\""]);
+    // Held by the provider (seeded: the API was not seen to list this spelling): kept verbatim
+    // while a value the client writes joins it.
+    let held = "1 . alpn=h-2";
+    control.insert_rrset("example.org", REC, "HTTPS", 600, &[held]);
+    let both = rrset(
+        REC,
+        RecordType::HTTPS,
+        None,
+        &["1 . alpn=\"h-2\"", "2 svc.example.net. port=8443"],
+    );
     assert_eq!(
         client.set_rrset(&zone(), &both, Expect::Any).await.unwrap(),
         SetOutcome::Replaced
     );
     assert_eq!(
-        control.contents(REC, "TXT"),
-        [(held.to_owned(), false), ("\"plain\"".to_owned(), false)]
+        control.contents(REC, "HTTPS"),
+        [
+            (held.to_owned(), false),
+            ("2 svc.example.net. port=8443".to_owned(), false)
+        ]
     );
 
     // Provider text the parser refuses (a label of 64 octets, which the mock lets through):
@@ -3214,8 +3232,8 @@ async fn selectel_v2_escapes_and_non_canonical_data() {
     assert_eq!(writes(&mock), before);
 }
 
-/// The listing holds every rrset of every type, also outside the record-level list (DNAME),
-/// SOA and the apex NS set included; content the parser refuses is non-canonical data; what the
+/// The listing holds every rrset of every type the API has (DNAME among them), SOA and the
+/// apex NS set included; content the parser refuses is non-canonical data; what the
 /// model cannot hold (an unknown type name, an owner name that is not a valid name, two records
 /// of a singleton type) is in `skipped`; an rrset whose records are all disabled is absent.
 #[tokio::test(flavor = "current_thread")]
@@ -3463,7 +3481,8 @@ async fn selectel_v2_concurrent_sets_are_serialized() {
 }
 
 /// A create refused because the rrset appeared after the read is a retryable `Conflict`, and
-/// nothing is overwritten (the mock's 409 is invented; the client decides by a new read).
+/// nothing is overwritten (the mock's 409 is the answer observed at the live API on 2026-12-06;
+/// the client decides by a new read).
 #[tokio::test]
 async fn selectel_v2_record_create_race_is_conflict() {
     let (mock, client) = setup().await;
@@ -3498,7 +3517,1536 @@ async fn selectel_v2_record_create_race_is_conflict() {
     assert_eq!(e.kind(), ErrorKind::PreconditionFailed, "{e:?}");
 }
 
+// ---- What the live API was observed to do (2026-12-06) -----------------------------------------
+
+/// TXT values whose canonical text needs an escape or is longer than one string: a quote, a
+/// backslash, a space, text outside ASCII, bytes that are not text, 300 octets.
+fn escaped_values() -> Vec<(Txt, String)> {
+    let long = "z".repeat(300);
+    vec![
+        (txt("say \"hi\""), r#""say \"hi\"""#.to_owned()),
+        (txt("back\\slash"), r#""back\\slash""#.to_owned()),
+        (txt("two words"), r#""two words""#.to_owned()),
+        (txt("café"), r#""caf\195\169""#.to_owned()),
+        (
+            txt("юникод"),
+            r#""\209\142\208\189\208\184\208\186\208\190\208\180""#.to_owned(),
+        ),
+        (
+            Txt::new(vec![0x00, 0x7f, 0xff]).unwrap(),
+            r#""\000\127\255""#.to_owned(),
+        ),
+        (
+            txt(&long),
+            format!("\"{}\" \"{}\"", "z".repeat(255), "z".repeat(45)),
+        ),
+    ]
+}
+
+/// The regression test of the finding "OPER-1": a TXT value whose canonical text needs a
+/// backslash escape (a `"`, a `\`, a byte outside printable ASCII) could not be written at
+/// either level. The live API accepts canonical text with `\"`, `\\` and `\DDD` and serves the
+/// bytes it denotes (observed 2026-12-06), so both levels write such a value as its canonical
+/// text, read it back equal, and agree with each other about it.
+#[tokio::test]
+async fn selectel_v2_txt_values_that_need_an_escape_round_trip() {
+    let (_, client) = setup().await;
+    assert!(!client.capabilities().txt_plain_only);
+    for (value, content) in escaped_values() {
+        let data = value.to_data().unwrap();
+        assert_eq!(data.as_str(), content);
+        let set = RrSet::new(name(), RecordType::TXT, None, [data.clone()]).unwrap();
+
+        // Value operation, then record level.
+        let (mock, client) = setup().await;
+        assert_eq!(
+            client
+                .add_txt_value(&zone(), &name(), &value, None)
+                .await
+                .unwrap(),
+            AddOutcome::Created,
+            "{content}"
+        );
+        assert_eq!(
+            mock.control().contents(NAME, "TXT"),
+            [(content.clone(), false)]
+        );
+        let read = client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.records(), std::slice::from_ref(&data), "{content}");
+        assert_eq!(
+            client.set_rrset(&zone(), &set, Expect::Any).await.unwrap(),
+            SetOutcome::Unchanged,
+            "{content}"
+        );
+        assert_eq!(
+            client
+                .add_txt_value(&zone(), &name(), &value, None)
+                .await
+                .unwrap(),
+            AddOutcome::AlreadyPresent,
+            "{content}"
+        );
+        assert_eq!(writes(&mock), 1, "{content}");
+        // A second value joins it; the first is written back as it was listed.
+        assert_eq!(add(&client, "plain").await.unwrap(), AddOutcome::Appended);
+        assert_eq!(
+            mock.control().contents(NAME, "TXT"),
+            [(content.clone(), false), ("\"plain\"".to_owned(), false)]
+        );
+        assert_eq!(
+            client
+                .remove_txt_value(&zone(), &name(), &value)
+                .await
+                .unwrap(),
+            RemoveOutcome::Removed,
+            "{content}"
+        );
+        assert_eq!(mock.control().txt_values(NAME), ["plain"]);
+
+        // Record level, then value operation.
+        let (mock, client) = setup().await;
+        assert_eq!(
+            client
+                .set_rrset(&zone(), &set, Expect::Absent)
+                .await
+                .unwrap(),
+            SetOutcome::Created,
+            "{content}"
+        );
+        assert_eq!(
+            mock.control().contents(NAME, "TXT"),
+            [(content.clone(), false)]
+        );
+        let listing = client.list_rrsets(&zone()).await.unwrap();
+        assert!(listing.rrsets.iter().any(|r| r.same_records(&set)));
+        assert_eq!(
+            client
+                .set_rrset(&zone(), &set, Expect::Matches(&set))
+                .await
+                .unwrap(),
+            SetOutcome::Unchanged,
+            "{content}"
+        );
+        assert_eq!(
+            client
+                .add_txt_value(&zone(), &name(), &value, None)
+                .await
+                .unwrap(),
+            AddOutcome::AlreadyPresent,
+            "{content}"
+        );
+        assert_eq!(writes(&mock), 1, "{content}");
+        assert_eq!(
+            client
+                .remove_txt_value(&zone(), &name(), &value)
+                .await
+                .unwrap(),
+            RemoveOutcome::RrsetDeleted,
+            "{content}"
+        );
+        assert!(mock.control().rrset(NAME, "TXT").is_none(), "{content}");
+    }
+}
+
+/// Several escaped values in one rrset, replaced under an expectation and deleted.
+#[tokio::test]
+async fn selectel_v2_escaped_txt_values_share_an_rrset() {
+    let (mock, client) = setup().await;
+    let values = escaped_values();
+    let all = RrSet::new(
+        dn(REC),
+        RecordType::TXT,
+        None,
+        values.iter().map(|(value, _)| value.to_data().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &all, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let mut stored: Vec<String> = mock
+        .control()
+        .contents(REC, "TXT")
+        .into_iter()
+        .map(|(content, _)| content)
+        .collect();
+    stored.sort_unstable();
+    let mut expected: Vec<String> = values.iter().map(|(_, content)| content.clone()).collect();
+    expected.sort_unstable();
+    assert_eq!(stored, expected);
+    let read = client
+        .get_rrset(&zone(), &dn(REC), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.same_records(&all), "{read:?}");
+    let fewer = RrSet::new(
+        dn(REC),
+        RecordType::TXT,
+        None,
+        values
+            .iter()
+            .skip(2)
+            .map(|(value, _)| value.to_data().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &fewer, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &dn(REC), RecordType::TXT, Expect::Matches(&fewer))
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+}
+
+/// Content another writer stored in a spelling the API accepts and lists back as written
+/// (observed 2026-12-06) but the client does not write: raw UTF-8 inside the quotes, and one
+/// quoted string of 300 octets. Both read as the value the client would write with `\DDD`
+/// escapes and split into strings of 255 and 45 octets: `set_rrset` of that value is
+/// `Unchanged` without a write, the TXT value operations find it, and a value added next to it
+/// leaves its text as it was.
+#[tokio::test]
+async fn selectel_v2_foreign_txt_spellings_equal_the_canonical_value() {
+    let long = "a".repeat(300);
+    let cases = [
+        ("\"юникод\"".to_owned(), txt("юникод")),
+        (format!("\"{long}\""), txt(&long)),
+        ("\"caf\\195\\169\"".to_owned(), txt("café")),
+        ("\"in\\\"ner\"".to_owned(), txt("in\"ner")),
+    ];
+    for (foreign, value) in cases {
+        let (mock, client) = setup().await;
+        let control = mock.control();
+        control.insert_rrset("example.org", NAME, "TXT", 60, &[foreign.as_str()]);
+        let data = value.to_data().unwrap();
+        let read = client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.records(), std::slice::from_ref(&data), "{foreign}");
+        let listing = client.list_rrsets(&zone()).await.unwrap();
+        assert!(listing.rrsets.contains(&read), "{foreign}");
+        let set = RrSet::new(name(), RecordType::TXT, None, [data.clone()]).unwrap();
+        assert_eq!(
+            client.set_rrset(&zone(), &set, Expect::Any).await.unwrap(),
+            SetOutcome::Unchanged,
+            "{foreign}"
+        );
+        assert_eq!(
+            client
+                .add_txt_value(&zone(), &name(), &value, None)
+                .await
+                .unwrap(),
+            AddOutcome::AlreadyPresent,
+            "{foreign}"
+        );
+        assert_eq!(writes(&mock), 0, "{foreign}");
+        assert_eq!(add(&client, "plain").await.unwrap(), AddOutcome::Appended);
+        assert_eq!(
+            control.contents(NAME, "TXT"),
+            [(foreign.clone(), false), ("\"plain\"".to_owned(), false)]
+        );
+        assert_eq!(
+            client
+                .remove_txt_value(&zone(), &name(), &value)
+                .await
+                .unwrap(),
+            RemoveOutcome::Removed,
+            "{foreign}"
+        );
+        assert_eq!(control.txt_values(NAME), ["plain"]);
+    }
+}
+
+/// DNAME, HTTPS and SVCB are written in the spelling the live API accepted (observed
+/// 2026-12-06): names with the trailing dot, parameters in key order, the `alpn` value
+/// unquoted where canonical text quotes it, the `ech` value quoted where canonical text does
+/// not. They read back as the canonical data that was set, a repeat is
+/// `Unchanged` without a write, and they are listed and deleted like any other type.
+#[tokio::test]
+async fn selectel_v2_dname_https_and_svcb_round_trip() {
+    let (mock, client) = setup().await;
+    // Name, type, the canonical texts set, the contents the API must receive.
+    let cases: &[(&str, RecordType, &[&str], &[&str])] = &[
+        (
+            "d.example.org",
+            RecordType::DNAME,
+            &["target.example.net."],
+            &["target.example.net."],
+        ),
+        (
+            "h.example.org",
+            RecordType::HTTPS,
+            &[
+                "1 svc.example.net. alpn=\"h2,h3\" port=8443 ipv4hint=192.0.2.1",
+                "2 . alpn=\"h2\"",
+            ],
+            &[
+                "1 svc.example.net. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1",
+                "2 . alpn=h2",
+            ],
+        ),
+        (
+            "ha.example.org",
+            RecordType::HTTPS,
+            &["0 alias.example.net."],
+            &["0 alias.example.net."],
+        ),
+        (
+            "_dns.example.org",
+            RecordType::SVCB,
+            &["1 svc.example.net. port=443", "3 svc2.example.net."],
+            &["1 svc.example.net. port=443", "3 svc2.example.net."],
+        ),
+        (
+            "va.example.org",
+            RecordType::SVCB,
+            &["0 alias.example.net."],
+            &["0 alias.example.net."],
+        ),
+        // The forms of the second probe: accepted by the live API as written here.
+        (
+            "h2.example.org",
+            RecordType::HTTPS,
+            &[
+                "1 svc.example.net.",
+                "2 . ipv6hint=2001:db8::1",
+                "3 . ipv4hint=192.0.2.1,192.0.2.2",
+                "4 . mandatory=alpn alpn=\"h2\"",
+                "5 . alpn=\"http/1.1,h2\"",
+                "6 . mandatory=alpn,port alpn=\"h2\" port=443 ipv6hint=2001:db8::1,2001:db8::2",
+            ],
+            &[
+                "1 svc.example.net.",
+                "2 . ipv6hint=2001:db8::1",
+                "3 . ipv4hint=192.0.2.1,192.0.2.2",
+                "4 . mandatory=alpn alpn=h2",
+                "5 . alpn=http/1.1,h2",
+                "6 . mandatory=alpn,port alpn=h2 port=443 ipv6hint=2001:db8::1,2001:db8::2",
+            ],
+        ),
+        // The spelling the API stated in a refusal (`parsed as ...`), not seen accepted: the
+        // mock accepts it, the live test `live_selectel_v2_assumptions` asks the API.
+        (
+            "h3.example.org",
+            RecordType::HTTPS,
+            &[
+                "1 . alpn=\"h2\" no-default-alpn",
+                "2 . ech=AEX+DQBBtgAgACAAAQABAAEAA3d3dwAA",
+                "3 . key65000=\"abc\"",
+                "4 . alpn=\"h3\" port=8443 ech=AEX+DQBBtgAgACAAAQABAAEAA3d3dwAA key65000=\"abc\"",
+            ],
+            &[
+                "1 . alpn=h2 no-default-alpn",
+                "2 . ech=\"AEX+DQBBtgAgACAAAQABAAEAA3d3dwAA\"",
+                "3 . key65000=\"abc\"",
+                "4 . alpn=h3 port=8443 ech=\"AEX+DQBBtgAgACAAAQABAAEAA3d3dwAA\" key65000=\"abc\"",
+            ],
+        ),
+    ];
+    for &(name, rtype, texts, contents) in cases {
+        let wanted = rrset(name, rtype, Some(300), texts);
+        assert_eq!(
+            client
+                .set_rrset(&zone(), &wanted, Expect::Absent)
+                .await
+                .unwrap(),
+            SetOutcome::Created,
+            "{rtype} {name}"
+        );
+        let mut stored: Vec<String> = mock
+            .control()
+            .contents(name, &rtype.to_string())
+            .into_iter()
+            .map(|(content, _)| content)
+            .collect();
+        stored.sort_unstable();
+        let mut expected = contents.to_vec();
+        expected.sort_unstable();
+        assert_eq!(stored, expected, "{rtype} {name}");
+        let read = client
+            .get_rrset(&zone(), &dn(name), rtype)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read, wanted, "{rtype} {name}");
+        assert!(read.records().iter().all(RecordData::is_canonical));
+        let before = writes(&mock);
+        assert_eq!(
+            client
+                .set_rrset(&zone(), &wanted, Expect::Matches(&read))
+                .await
+                .unwrap(),
+            SetOutcome::Unchanged,
+            "{rtype} {name}"
+        );
+        assert_eq!(writes(&mock), before, "{rtype} {name}");
+    }
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert!(listing.skipped.is_empty(), "{:?}", listing.skipped);
+    for &(name, rtype, texts, _) in cases {
+        let wanted = rrset(name, rtype, Some(300), texts);
+        assert!(listing.rrsets.contains(&wanted), "{rtype} {name}");
+        assert_eq!(
+            client
+                .delete_rrset(&zone(), &dn(name), rtype, Expect::Matches(&wanted))
+                .await
+                .unwrap(),
+            DeleteOutcome::Deleted,
+            "{rtype} {name}"
+        );
+    }
+    assert!(mock.control().rrsets().is_empty());
+    let caps = client.capabilities();
+    for rtype in [RecordType::DNAME, RecordType::HTTPS, RecordType::SVCB] {
+        assert!(caps.can_read(rtype) && caps.can_write(rtype), "{rtype}");
+    }
+}
+
+/// One answer of the mock to a request sent as plain HTTP.
+struct Raw {
+    status: u16,
+    content_type: String,
+    token: Option<String>,
+    body: String,
+}
+
+impl Raw {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
+    }
+}
+
+/// Sends one HTTP/1.1 request to the mock, outside the client: for requests the client never
+/// sends. `url` is absolute (`http://127.0.0.1:<port>/...`).
+async fn raw(method: &str, url: &str, token: Option<&str>, body: Option<&str>) -> Raw {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let rest = url.strip_prefix("http://").unwrap();
+    let (host, path) = rest.split_once('/').unwrap();
+    let mut request = format!("{method} /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    if let Some(token) = token {
+        request.push_str(&format!("X-Auth-Token: {token}\r\n"));
+    }
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    request.push_str("\r\n");
+    request.push_str(body.unwrap_or(""));
+    let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    let answer = String::from_utf8(answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    let header = |name: &str| {
+        head.lines().skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    };
+    assert!(
+        header("transfer-encoding").is_none(),
+        "the helper reads no chunked body"
+    );
+    Raw {
+        status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+        content_type: header("content-type").unwrap_or_default(),
+        token: header("x-subject-token"),
+        body: body.to_owned(),
+    }
+}
+
+/// A token of the standard seed's user, obtained from the mock's identity service.
+async fn raw_token(mock: &SelectelV2Mock) -> String {
+    let body = serde_json::json!({"auth": {
+        "identity": {"methods": ["password"], "password": {"user": {
+            "name": "zw-test-user",
+            "domain": {"name": "123456"},
+            "password": PASSWORD
+        }}},
+        "scope": {"project": {"id": "project-a"}}
+    }})
+    .to_string();
+    let url = format!("{}/auth/tokens", mock.auth_url());
+    let answer = raw("POST", &url, None, Some(&body)).await;
+    assert_eq!(answer.status, 201, "{}", answer.body);
+    answer.token.unwrap()
+}
+
+/// The mock answers by default as the live API was observed to on 2026-12-06: the same
+/// requests as the probe of that day (with `example.org` for the zone), the same statuses,
+/// error codes and descriptions, and the same contents in the listing afterwards.
+#[tokio::test]
+async fn selectel_v2_mock_answers_as_the_api_was_observed_to() {
+    let mock = SelectelV2Mock::start(Seed::standard()).await;
+    let control = mock.control();
+    let token = raw_token(&mock).await;
+    let zone_id = control.zone_id("example.org");
+    let rrsets = format!("{}/zones/{zone_id}/rrset", mock.base_url());
+    let create = |name: &str, rtype: &str, contents: &[&str]| {
+        let records: Vec<serde_json::Value> = contents
+            .iter()
+            .map(|content| serde_json::json!({"content": content, "disabled": false}))
+            .collect();
+        let body = serde_json::json!({
+            "name": format!("{name}.p.example.org."),
+            "type": rtype,
+            "ttl": 60,
+            "records": records
+        })
+        .to_string();
+        let (rrsets, token) = (rrsets.clone(), token.clone());
+        async move { raw("POST", &rrsets, Some(&token), Some(&body)).await }
+    };
+    let long = "a".repeat(300);
+    let long_one = format!("\"{long}\"");
+    let long_split = format!("\"{}\" \"{}\"", "a".repeat(255), "a".repeat(45));
+
+    // Accepted: 200 with the rrset, the content as sent.
+    let accepted: &[(&str, &str, &[&str])] = &[
+        ("t-quoted", "TXT", &["\"hello\""]),
+        ("t-two", "TXT", &["\"a\" \"b\""]),
+        ("t-inner-quote", "TXT", &["\"in\\\"ner\""]),
+        ("t-backslash", "TXT", &["\"back\\\\slash\""]),
+        ("t-decimal", "TXT", &["\"caf\\195\\169\""]),
+        ("t-utf8", "TXT", &["\"юникод\""]),
+        ("t-semicolon", "TXT", &["\"v=DKIM1; k=rsa; p=abc\""]),
+        ("t-long-one", "TXT", &[long_one.as_str()]),
+        ("t-long-split", "TXT", &[long_split.as_str()]),
+        ("t-values", "TXT", &["\"one\"", "\"two\""]),
+        ("c-dot", "CNAME", &["target.example.net."]),
+        ("m-dot", "MX", &["10 mx.example.net."]),
+        ("s-dot", "SRV", &["10 20 5060 sip.example.net."]),
+        ("d", "DNAME", &["target.example.net."]),
+        (
+            "h2",
+            "HTTPS",
+            &["1 svc.example.net. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1"],
+        ),
+        ("v", "SVCB", &["1 svc.example.net. port=443"]),
+        ("v0", "SVCB", &["0 alias.example.net."]),
+        ("caa", "CAA", &["0 issue \"letsencrypt.org\""]),
+    ];
+    for &(name, rtype, contents) in accepted {
+        let answer = create(name, rtype, contents).await;
+        assert_eq!(answer.status, 200, "{name}: {}", answer.body);
+        let json = answer.json();
+        assert_eq!(json["type"], rtype, "{name}");
+        assert_eq!(json["ttl"], 60, "{name}");
+        let listed: Vec<&str> = json["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| record["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, contents, "{name}");
+        let fqdn = format!("{name}.p.example.org");
+        let stored: Vec<String> = control
+            .contents(&fqdn, rtype)
+            .into_iter()
+            .map(|(content, _)| content)
+            .collect();
+        assert_eq!(stored, contents, "{name}: listed as written");
+    }
+
+    // Refused: the status, the code and the description observed; nothing written.
+    let refused: &[(&str, &str, &[&str], u16, &str)] = &[
+        (
+            "t-bare",
+            "TXT",
+            &["hello"],
+            422,
+            "Not in expected format (parsed as '\"hello\"')",
+        ),
+        (
+            "t-bare-space",
+            "TXT",
+            &["two words"],
+            422,
+            "Data field in DNS should start with quote (\") at position 0 of 'two words'",
+        ),
+        (
+            "t-utf8-bare",
+            "TXT",
+            &["юникод"],
+            422,
+            "Data field in DNS should start with quote (\") at position 0 of 'юникод'",
+        ),
+        (
+            "t-dup",
+            "TXT",
+            &["\"same\"", "\"same\""],
+            422,
+            "Duplicate record in RRset t-dup.p.example.org. IN TXT with content \"\"same\"\"",
+        ),
+        (
+            "c-nodot",
+            "CNAME",
+            &["target.example.net"],
+            422,
+            "Not in expected format (parsed as 'target.example.net.')",
+        ),
+        (
+            "c-rel",
+            "CNAME",
+            &["www"],
+            422,
+            "Not in expected format (parsed as 'www.')",
+        ),
+        (
+            "m-nodot",
+            "MX",
+            &["10 mx.example.net"],
+            422,
+            "Not in expected format (parsed as '10 mx.example.net.')",
+        ),
+        (
+            "h",
+            "HTTPS",
+            &["1 . alpn=\"h2\""],
+            422,
+            "Not in expected format (parsed as '1 . alpn=h2')",
+        ),
+        (
+            "e-a",
+            "A",
+            &["not-an-address"],
+            422,
+            "while parsing IP address, expected digits at position 0 in 'not-an-address'",
+        ),
+        (
+            "tl",
+            "TLSA",
+            &["3 1 1 0000000000000000000000000000000000000000000000000000000000000000"],
+            400,
+            "Input should be 'A', 'AAAA', 'ALIAS', 'CAA', 'CNAME', 'DNAME', 'HTTPS', 'MX', 'NS', \
+             'SOA', 'SRV', 'SVCB', 'SSHFP' or 'TXT'",
+        ),
+    ];
+    for &(name, rtype, contents, status, description) in refused {
+        let answer = create(name, rtype, contents).await;
+        assert_eq!(answer.status, status, "{name}: {}", answer.body);
+        let json = answer.json();
+        assert_eq!(json["error"], "bad_request", "{name}");
+        assert_eq!(json["description"], description, "{name}");
+        assert_eq!(
+            json.get("location").and_then(|l| l.as_str()),
+            (status == 400).then_some("body.type"),
+            "{name}"
+        );
+        assert!(
+            control
+                .rrset(&format!("{name}.p.example.org"), rtype)
+                .is_none(),
+            "{name}"
+        );
+    }
+
+    // A create of an rrset that exists.
+    let answer = create("t-quoted", "TXT", &["\"again\""]).await;
+    assert_eq!(answer.status, 409, "{}", answer.body);
+    assert_eq!(
+        answer.json(),
+        serde_json::json!({
+            "error": "this_rrset_is_already_exists",
+            "description": "this rrset is already exists"
+        })
+    );
+    assert_eq!(
+        control.txt_values("t-quoted.p.example.org"),
+        ["hello"],
+        "the rrset that existed is untouched"
+    );
+
+    // An update and a delete of an rrset that does not exist; a listing of a zone that does not.
+    let missing = "00000000-0000-4000-8000-00000000ffff";
+    let not_found = serde_json::json!({
+        "error": "rrset_not_found",
+        "description": "rrset not found"
+    });
+    let update = r#"{"ttl":60,"records":[{"content":"\"x\"","disabled":false}]}"#;
+    let url = format!("{rrsets}/{missing}");
+    let answer = raw("PATCH", &url, Some(&token), Some(update)).await;
+    assert_eq!((answer.status, answer.json()), (404, not_found.clone()));
+    let answer = raw("DELETE", &url, Some(&token), None).await;
+    assert_eq!((answer.status, answer.json()), (404, not_found));
+    let url = format!("{}/zones/{missing}/rrset?limit=1&offset=0", mock.base_url());
+    let answer = raw("GET", &url, Some(&token), None).await;
+    assert_eq!(answer.status, 404);
+    assert_eq!(
+        answer.json(),
+        serde_json::json!({"error": "zone_not_found", "description": "zone not found"})
+    );
+
+    // An invalid token: the HTML page of the front server.
+    let url = format!("{}/zones?limit=1&offset=0", mock.base_url());
+    let answer = raw("GET", &url, Some("not-a-token"), None).await;
+    assert_eq!(answer.status, 401);
+    assert!(
+        answer.content_type.starts_with("text/html"),
+        "{}",
+        answer.content_type
+    );
+    assert_eq!(answer.body, zonewright_mock::selectel_v2::UNAUTHORIZED_PAGE);
+
+    // An update with one long string, and one with equal contents (item 44).
+    let values = control.rrset("t-values.p.example.org", "TXT").unwrap();
+    let url = format!("{rrsets}/{}", values.id);
+    let body = serde_json::json!({
+        "ttl": 60,
+        "records": [{"content": long_one, "disabled": false}]
+    })
+    .to_string();
+    let answer = raw("PATCH", &url, Some(&token), Some(&body)).await;
+    assert_eq!((answer.status, answer.body.as_str()), (204, ""));
+    let body = r#"{"ttl":60,"records":[{"content":"\"same\"","disabled":false},{"content":"\"same\"","disabled":false}]}"#;
+    let answer = raw("PATCH", &url, Some(&token), Some(body)).await;
+    assert_eq!(answer.status, 422, "{}", answer.body);
+    assert_eq!(
+        answer.json(),
+        serde_json::json!({
+            "error": "bad_request",
+            "description":
+                "Duplicate record in RRset t-values.p.example.org. IN TXT with content \"\"same\"\""
+        })
+    );
+    assert_eq!(
+        control.contents("t-values.p.example.org", "TXT"),
+        [(long_one.clone(), false)],
+        "the refused update wrote nothing"
+    );
+}
+
+/// Each refusal the live API gave on 2026-12-06, as the client classifies it: the error kind,
+/// the HTTP status, and the text made of the API's code and description.
+#[tokio::test]
+async fn selectel_v2_observed_refusals_are_classified() {
+    // Method and path of the fault, the status and body observed, the kind and the text.
+    let unknown_type = "Input should be 'A', 'AAAA', 'ALIAS', 'CAA', 'CNAME', 'DNAME', 'HTTPS', \
+                        'MX', 'NS', 'SOA', 'SRV', 'SVCB', 'SSHFP' or 'TXT'";
+    let unknown_type_body = serde_json::json!({
+        "error": "bad_request",
+        "description": unknown_type,
+        "location": "body.type"
+    })
+    .to_string();
+    let cases: Vec<(&str, &str, u16, String, ErrorKind, String)> = vec![
+        (
+            "POST",
+            RRSETS,
+            422,
+            r#"{"error":"bad_request","description":"Not in expected format (parsed as 'www.')"}"#
+                .to_owned(),
+            ErrorKind::Rejected,
+            "bad_request: Not in expected format (parsed as 'www.')".to_owned(),
+        ),
+        (
+            "POST",
+            RRSETS,
+            422,
+            r#"{"error":"bad_request","description":"Duplicate record in RRset rec.example.org. IN A with content \"192.0.2.1\""}"#
+                .to_owned(),
+            ErrorKind::Rejected,
+            "bad_request: Duplicate record in RRset rec.example.org. IN A with content \
+             \"192.0.2.1\""
+                .to_owned(),
+        ),
+        (
+            "POST",
+            RRSETS,
+            400,
+            unknown_type_body,
+            ErrorKind::Rejected,
+            format!("bad_request: {unknown_type}"),
+        ),
+        (
+            "POST",
+            RRSETS,
+            409,
+            r#"{"error":"this_rrset_is_already_exists","description":"this rrset is already exists"}"#
+                .to_owned(),
+            ErrorKind::Rejected,
+            "this_rrset_is_already_exists: this rrset is already exists".to_owned(),
+        ),
+    ];
+    let set = rrset(REC, RecordType::A, None, &["192.0.2.1"]);
+    for (method, path, status, body, kind, text) in cases {
+        let (mock, client) = setup().await;
+        mock.faults()
+            .push(Fault::on(method, path).respond(status, body.clone()));
+        let e = client
+            .set_rrset(&zone(), &set, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), kind, "{body}: {e:?}");
+        assert!(!e.maybe_applied(), "{body}");
+        match &e {
+            Error::Rejected {
+                status: stated,
+                detail,
+                ..
+            } => {
+                assert_eq!(*stated, Some(status), "{body}");
+                assert_eq!(detail.as_str(), text, "{body}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The refused create is followed by a read (no rrset there: the refusal stands).
+        assert_eq!(mock.log().count(Some("POST"), RRSETS), 1, "{body}");
+        assert!(mock.control().rrsets().is_empty(), "{body}");
+    }
+
+    // An update and a delete answered `404` `rrset_not_found`: the rrset changed after the
+    // read, nothing was written, and the repeat starts with a new read.
+    let not_found = r#"{"error":"rrset_not_found","description":"rrset not found"}"#;
+    let (mock, client) = setup().await;
+    mock.control()
+        .insert_rrset("example.org", REC, "A", 600, &["192.0.2.9"]);
+    mock.faults()
+        .push(Fault::on("PATCH", RRSET).respond(404, not_found));
+    let e = client
+        .set_rrset(&zone(), &set, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict, "{e:?}");
+    assert!(e.is_retryable());
+    assert_eq!(
+        client.set_rrset(&zone(), &set, Expect::Any).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    mock.faults()
+        .push(Fault::on("DELETE", RRSET).respond(404, not_found));
+    let e = client
+        .delete_rrset(&zone(), &dn(REC), RecordType::A, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.kind(),
+        ErrorKind::Conflict,
+        "the rrset is still there: {e:?}"
+    );
+
+    // A listing answered `404` `zone_not_found` for a zone ID the client had cached: the zone
+    // is looked up again; when it is gone, the answer is `ZoneNotFound`.
+    let (mock, client) = setup().await;
+    client.set_rrset(&zone(), &set, Expect::Any).await.unwrap();
+    mock.faults()
+        .push(Fault::on("GET", RRSETS).times(2).respond(
+            404,
+            r#"{"error":"zone_not_found","description":"zone not found"}"#,
+        ));
+    let e = client
+        .get_rrset(&zone(), &dn(REC), RecordType::A)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+}
+
+/// A `401` of the DNS API is the HTML page of its front server (observed 2026-12-06). The
+/// cached token is discarded and the request repeated once with a new one; a `401` for the new
+/// token is `Auth`, whose text is the page's title and none of its markup. The next operation
+/// obtains a token again.
+#[tokio::test]
+async fn selectel_v2_html_401_renews_the_token_then_is_auth() {
+    let page = zonewright_mock::selectel_v2::UNAUTHORIZED_PAGE;
+    let (mock, client) = setup().await;
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    assert_eq!(mock.control().tokens_issued(), 1);
+
+    // Once: the token is renewed and the operation succeeds.
+    mock.faults().push(
+        Fault::on("GET", RRSETS)
+            .header("content-type", "text/html")
+            .respond(401, page),
+    );
+    assert_eq!(add(&client, "BBB").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(mock.control().tokens_issued(), 2);
+
+    // For the cached token and for the new one: `Auth`.
+    mock.faults().push(
+        Fault::on("GET", RRSETS)
+            .times(2)
+            .header("content-type", "text/html")
+            .respond(401, page),
+    );
+    let before = writes(&mock);
+    let e = add(&client, "CCC").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Auth, "{e:?}");
+    match &e {
+        Error::Auth { detail, .. } => assert_eq!(detail.as_str(), "401 Authorization Required"),
+        other => panic!("{other:?}"),
+    }
+    let shown = format!("{e} {e:?}");
+    assert!(!shown.contains('<') && !shown.contains("nginx"), "{shown}");
+    assert_eq!(mock.control().tokens_issued(), 3);
+    assert_eq!(writes(&mock), before);
+    // The rejected token is not kept: the next operation asks for another.
+    assert_eq!(add(&client, "CCC").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(mock.control().tokens_issued(), 4);
+
+    // The mock's own 401 for a revoked token is the same page.
+    mock.control().revoke_tokens();
+    assert_eq!(add(&client, "DDD").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(mock.control().tokens_issued(), 5);
+}
+
+/// The API refuses two equal contents in one write (observed 2026-12-06). The client never
+/// asks for one: a set it is given holds each value once, and a value another writer stored in
+/// a different spelling is kept, not added again. Should a listing ever hold one content twice
+/// (seeded here through the mock's control interface; the API was not seen to store that), a
+/// write that keeps both is refused by the API and is `Rejected`, with nothing written.
+#[tokio::test]
+async fn selectel_v2_equal_contents_are_never_sent() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    // The same value in two spellings is one value: nothing is written, nothing is added.
+    let long = "a".repeat(300);
+    let single = format!("\"{long}\"");
+    control.insert_rrset("example.org", NAME, "TXT", 60, &[single.as_str()]);
+    assert_eq!(
+        add(&client, &long).await.unwrap(),
+        AddOutcome::AlreadyPresent
+    );
+    let both = RrSet::new(
+        name(),
+        RecordType::TXT,
+        None,
+        [
+            txt(&long).to_data().unwrap(),
+            txt("other").to_data().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        client.set_rrset(&zone(), &both, Expect::Any).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(
+        control.contents(NAME, "TXT"),
+        [(single.clone(), false), ("\"other\"".to_owned(), false)],
+        "the foreign spelling is kept and the value is not written a second time"
+    );
+
+    let twice = "_twice.example.org";
+    control.insert_rrset("example.org", twice, "TXT", 60, &["\"same\"", "\"same\""]);
+    let before = writes(&mock);
+    let e = client
+        .add_txt_value(&zone(), &dn(twice), &txt("new"), None)
+        .await
+        .unwrap_err();
+    match &e {
+        Error::Rejected { status, detail, .. } => {
+            assert_eq!(*status, Some(422));
+            assert_eq!(
+                detail.as_str(),
+                "bad_request: Duplicate record in RRset _twice.example.org. IN TXT with content \
+                 \"\"same\"\""
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(writes(&mock), before + 1);
+    assert_eq!(
+        control.contents(twice, "TXT"),
+        [
+            ("\"same\"".to_owned(), false),
+            ("\"same\"".to_owned(), false)
+        ]
+    );
+}
+
+/// A listing in several pages whose pages do not agree is not returned. The live API was seen
+/// to repeat an rrset at a page boundary and to leave another out, with the true `count` on
+/// every page (observed 2026-12-06 with pages of 2; the mock reproduces it on request). The
+/// client reads the whole listing again, three times in all, and then answers `Protocol`: it
+/// never returns a listing with an rrset missing.
+#[tokio::test]
+async fn selectel_v2_pages_that_disagree_are_read_again_then_protocol() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    for i in 0..1001 {
+        control.insert_rrset(
+            "example.org",
+            &format!("h{i}.example.org"),
+            "A",
+            60,
+            &["192.0.2.1"],
+        );
+    }
+    // One listing with the defect: the second attempt is sound and complete.
+    control.repeat_at_page_boundaries(1);
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert_eq!(listing.rrsets.len(), 1001);
+    assert!(
+        listing
+            .rrsets
+            .iter()
+            .any(|set| set.name() == &dn("h1000.example.org")),
+        "the rrset the first attempt left out"
+    );
+    assert_eq!(mock.log().count(Some("GET"), RRSETS), 4);
+
+    // Two attempts with the defect, the third sound.
+    mock.log().clear();
+    control.repeat_at_page_boundaries(2);
+    assert_eq!(
+        client.list_rrsets(&zone()).await.unwrap().rrsets.len(),
+        1001
+    );
+    assert_eq!(mock.log().count(Some("GET"), RRSETS), 6);
+
+    // Every attempt with the defect: an error after three attempts, not a short listing.
+    mock.log().clear();
+    control.repeat_at_page_boundaries(u32::MAX);
+    let e = client.list_rrsets(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(!e.maybe_applied());
+    assert!(e.to_string().contains("repeated or missed"), "{e}");
+    assert_eq!(mock.log().count(Some("GET"), RRSETS), 6);
+
+    // A listing of one page is taken as it is: no second request, whatever the switch says.
+    let (mock, client) = setup().await;
+    mock.control().repeat_at_page_boundaries(u32::MAX);
+    mock.control()
+        .insert_rrset("example.org", REC, "A", 60, &["192.0.2.1"]);
+    assert_eq!(client.list_rrsets(&zone()).await.unwrap().rrsets.len(), 1);
+    assert_eq!(mock.log().count(Some("GET"), RRSETS), 1);
+}
+
+/// The same check guards the two other listings the client pages: the rrsets under a name
+/// filter, which the read before every write uses, and the zones. A read that cannot be
+/// trusted is an error, and the write it was for sends nothing.
+#[tokio::test]
+async fn selectel_v2_filtered_listings_and_zones_get_the_page_check() {
+    // The name filter matches substrings in the mock, so 1001 names that end in the name
+    // asked for make the filtered listing two pages long.
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    for i in 0..1001 {
+        control.insert_rrset(
+            "example.org",
+            &format!("n{i}.{REC}"),
+            "A",
+            60,
+            &["192.0.2.1"],
+        );
+    }
+    control.insert_rrset("example.org", REC, "A", 60, &["192.0.2.7"]);
+    control.repeat_at_page_boundaries(1);
+    let read = client
+        .get_rrset(&zone(), &dn(REC), RecordType::A)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.records(), [rd(RecordType::A, "192.0.2.7")]);
+    assert_eq!(mock.log().count(Some("GET"), RRSETS), 4);
+    control.repeat_at_page_boundaries(u32::MAX);
+    let set = rrset(REC, RecordType::A, None, &["192.0.2.8"]);
+    let e = client
+        .set_rrset(&zone(), &set, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert!(!e.maybe_applied());
+    assert_eq!(writes(&mock), 0);
+    assert_eq!(
+        control.contents(REC, "A"),
+        [("192.0.2.7".to_owned(), false)]
+    );
+
+    // Zones: the listing of all zones, and the lookup of one zone by name.
+    let mut seed = Seed::standard();
+    seed.zones.extend((0..1100).map(|i| SeedZone {
+        name: format!("z{i}.example.org."),
+        project_id: "project-a".into(),
+    }));
+    let (mock, client) = setup_with(seed).await;
+    mock.control().repeat_at_page_boundaries(1);
+    assert_eq!(client.list_zones().await.unwrap().len(), 1101);
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 4);
+    mock.control().repeat_at_page_boundaries(u32::MAX);
+    let e = client.list_zones().await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    // A fresh client has no zone identifier cached and must look the zone up.
+    let client = client_with(&mock, PASSWORD, &context());
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+    mock.control().repeat_at_page_boundaries(0);
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+}
+
+/// CAA values are written as their canonical text, also with an escape inside the quotes: the
+/// live API accepted `0 issue "ca.example.net; account=\"x\""`, listed it as sent and served it
+/// (observed 2026-12-06).
+#[tokio::test]
+async fn selectel_v2_caa_values_that_need_an_escape_round_trip() {
+    let (mock, client) = setup().await;
+    let texts = [
+        "0 issue \"ca.example.net; account=\\\"x\\\"\"",
+        "0 issue \"ca.example.net; policy=ev\"",
+        "128 issuewild \";\"",
+        "0 iodef \"mailto:back\\\\slash@example.org\"",
+    ];
+    let wanted = rrset(REC, RecordType::CAA, None, &texts);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let mut stored: Vec<String> = mock
+        .control()
+        .contents(REC, "CAA")
+        .into_iter()
+        .map(|(content, _)| content)
+        .collect();
+    stored.sort_unstable();
+    let mut expected = texts.to_vec();
+    expected.sort_unstable();
+    assert_eq!(stored, expected);
+    let read = client
+        .get_rrset(&zone(), &dn(REC), RecordType::CAA)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.same_records(&wanted), "{read:?}");
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(writes(&mock), 1);
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &dn(REC), RecordType::CAA, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+}
+
+/// The API compares the text of contents, not their value: it accepted one rrset with the two
+/// records `"ab"` and `"a" "b"` and serves both (observed 2026-12-06). Such an rrset reads as
+/// the value once, at both levels and in the listing of the zone; a write that keeps the value
+/// writes both records back as they were, and a removal or a replacement takes both.
+#[tokio::test]
+async fn selectel_v2_one_value_stored_in_two_spellings() {
+    let spellings = ["\"ab\"", "\"a\" \"b\""];
+    let value = rd(RecordType::TXT, "\"ab\"");
+    let seeded = || async {
+        let (mock, client) = setup().await;
+        mock.control()
+            .insert_rrset("example.org", NAME, "TXT", 60, &spellings);
+        (mock, client)
+    };
+
+    let (mock, client) = seeded().await;
+    let control = mock.control();
+    let read = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.records(), std::slice::from_ref(&value));
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert!(listing.skipped.is_empty(), "{:?}", listing.skipped);
+    assert_eq!(listing.rrsets, std::slice::from_ref(&read));
+    // The value is there: nothing to write, for either level.
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &read, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(
+        add(&client, "ab").await.unwrap(),
+        AddOutcome::AlreadyPresent
+    );
+    assert_eq!(writes(&mock), 0);
+    // Another value joins: both records of the first are written back as read.
+    assert_eq!(add(&client, "other").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(
+        control.contents(NAME, "TXT"),
+        [
+            (spellings[0].to_owned(), false),
+            (spellings[1].to_owned(), false),
+            ("\"other\"".to_owned(), false)
+        ]
+    );
+    // The removal of the value takes both records and leaves the other value.
+    assert_eq!(remove(&client, "ab").await.unwrap(), RemoveOutcome::Removed);
+    assert_eq!(control.txt_values(NAME), ["other"]);
+
+    // Removed as the only value: the rrset goes.
+    let (mock, client) = seeded().await;
+    assert_eq!(
+        remove(&client, "ab").await.unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
+    assert!(mock.control().rrset(NAME, "TXT").is_none());
+
+    // Replaced at record level: both records go, under an expectation that names the value.
+    let (mock, client) = seeded().await;
+    let held = RrSet::new(name(), RecordType::TXT, None, [value.clone()]).unwrap();
+    let other = RrSet::new(
+        name(),
+        RecordType::TXT,
+        None,
+        [rd(RecordType::TXT, "\"c\"")],
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &other, Expect::Matches(&held))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(
+        mock.control().contents(NAME, "TXT"),
+        [("\"c\"".to_owned(), false)]
+    );
+
+    // Deleted at record level.
+    let (mock, client) = seeded().await;
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &name(), RecordType::TXT, Expect::Matches(&held))
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert!(mock.control().rrset(NAME, "TXT").is_none());
+}
+
+/// The client writes TTLs in the documented range, 60 to 604800. The live API accepted an
+/// update with TTL 59 (observed 2026-12-06), so an rrset can state less: it is read as stated,
+/// and a write that asks for no TTL keeps it.
+#[tokio::test]
+async fn selectel_v2_a_ttl_below_the_documented_minimum_is_read_and_kept() {
+    let (mock, client) = setup().await;
+    mock.control()
+        .insert_rrset("example.org", REC, "A", 59, &["192.0.2.1"]);
+    let read = client
+        .get_rrset(&zone(), &dn(REC), RecordType::A)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.ttl(), Some(RrsetTtl::from_secs(59).unwrap()));
+    let wider = rrset(REC, RecordType::A, None, &["192.0.2.1", "192.0.2.2"]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wider, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(mock.control().rrset(REC, "A").unwrap().ttl, 59);
+    // What the client is asked to write stays within the documented range.
+    let low = rrset(REC, RecordType::A, Some(59), &["192.0.2.1"]);
+    let e = client
+        .set_rrset(&zone(), &low, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+}
+
+/// The mock answers the requests of the second probe of 2026-12-06 as the live API did: the
+/// bounds of `limit`, an offset past the end, the filter requests, the HTTPS forms, the TXT and
+/// CAA edge forms, equal A records, an upper-case owner name, and the bounds of an update.
+#[tokio::test]
+async fn selectel_v2_mock_answers_as_the_second_probe_observed() {
+    let mock = SelectelV2Mock::start(Seed::standard()).await;
+    let control = mock.control();
+    let token = raw_token(&mock).await;
+    let zone_id = control.zone_id("example.org");
+    let rrsets = format!("{}/zones/{zone_id}/rrset", mock.base_url());
+    let create = |name: &str, rtype: &str, contents: &[&str]| {
+        let records: Vec<serde_json::Value> = contents
+            .iter()
+            .map(|content| serde_json::json!({"content": content, "disabled": false}))
+            .collect();
+        let body = serde_json::json!({
+            "name": format!("{name}.p.example.org."),
+            "type": rtype,
+            "ttl": 60,
+            "records": records
+        })
+        .to_string();
+        let (rrsets, token) = (rrsets.clone(), token.clone());
+        async move { raw("POST", &rrsets, Some(&token), Some(&body)).await }
+    };
+    let get = |query: &str| {
+        let (url, token) = (format!("{rrsets}?{query}"), token.clone());
+        async move { raw("GET", &url, Some(&token), None).await }
+    };
+    let bad = |description: &str, location: &str| {
+        serde_json::json!({
+            "error": "bad_request", "description": description, "location": location
+        })
+    };
+
+    // Paging: five rrsets in pages of two, the bounds of `limit`, an offset past the end.
+    for i in 1..=5 {
+        let address = format!("192.0.2.{i}");
+        let answer = create(&format!("p{i}"), "A", &[address.as_str()]).await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+    }
+    let mut ids = Vec::new();
+    for (offset, next, items) in [(0, 2, 2), (2, 4, 2), (4, 0, 1)] {
+        let page = get(&format!("limit=2&offset={offset}")).await.json();
+        assert_eq!(page["count"], 5, "offset {offset}");
+        assert_eq!(page["next_offset"], next, "offset {offset}");
+        let result = page["result"].as_array().unwrap();
+        assert_eq!(result.len(), items, "offset {offset}");
+        ids.extend(result.iter().map(|r| r["id"].as_str().unwrap().to_owned()));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(
+        ids.len(),
+        5,
+        "a stable order unless the test asks otherwise"
+    );
+    // On request, the repeat and the gap the live API showed at a page boundary.
+    control.repeat_at_page_boundaries(1);
+    let first = get("limit=2&offset=0").await.json();
+    let second = get("limit=2&offset=2").await.json();
+    assert_eq!(first["result"][1]["id"], second["result"][0]["id"]);
+    assert_eq!(
+        (&first["count"], &second["count"]),
+        (&serde_json::json!(5), &serde_json::json!(5))
+    );
+    let past = get("limit=2&offset=100000").await;
+    assert_eq!(past.status, 200);
+    assert_eq!(
+        past.json(),
+        serde_json::json!({"count": 5, "next_offset": 0, "result": []})
+    );
+    let answer = get("limit=1001&offset=0").await;
+    assert_eq!(answer.status, 400);
+    assert_eq!(
+        answer.json(),
+        bad("Input should be less than or equal to 1000", "query.limit")
+    );
+    let answer = get("limit=0&offset=0").await;
+    assert_eq!(answer.status, 400);
+    assert_eq!(
+        answer.json(),
+        bad("Input should be greater than or equal to 1", "query.limit")
+    );
+
+    // The filter requests.
+    let page = get("name=p1.p.example.org.&rrset_types=A&limit=1000&offset=0")
+        .await
+        .json();
+    assert_eq!(page["count"], 1);
+    assert_eq!(page["result"][0]["name"], "p1.p.example.org.");
+    let page = get("name=p1.p.example.org.&rrset_types=TXT&limit=1000&offset=0")
+        .await
+        .json();
+    assert_eq!(
+        page,
+        serde_json::json!({"count": 0, "next_offset": 0, "result": []})
+    );
+    let page = get("name=p.p.example.org.&limit=1000&offset=0")
+        .await
+        .json();
+    assert_eq!(page["count"], 0);
+
+    // Accepted, listed as sent.
+    let ech = "AEX+DQBBtgAgACAAAQABAAEAA3d3dwAA";
+    let accepted: &[(&str, &str, &[&str])] = &[
+        ("h-none", "HTTPS", &["1 svc.example.net."]),
+        ("h-dot", "HTTPS", &["1 . alpn=h2"]),
+        ("h-v6", "HTTPS", &["1 . ipv6hint=2001:db8::1"]),
+        ("h-v4two", "HTTPS", &["1 . ipv4hint=192.0.2.1,192.0.2.2"]),
+        ("h-mand", "HTTPS", &["1 . mandatory=alpn alpn=h2"]),
+        ("h-http11", "HTTPS", &["1 . alpn=http/1.1,h2"]),
+        ("h-alias", "HTTPS", &["0 alias.example.net."]),
+        (
+            "caa-esc",
+            "CAA",
+            &["0 issue \"ca.example.net; account=\\\"x\\\"\""],
+        ),
+        (
+            "caa-semi",
+            "CAA",
+            &["0 issue \"ca.example.net; policy=ev\""],
+        ),
+        ("caa-wild", "CAA", &["128 issuewild \";\""]),
+        ("t-empty", "TXT", &["\"\""]),
+        ("t-sameval", "TXT", &["\"ab\"", "\"a\" \"b\""]),
+        (
+            "sshfp",
+            "SSHFP",
+            &["4 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],
+        ),
+        ("alias", "ALIAS", &["target.example.net."]),
+    ];
+    for &(name, rtype, contents) in accepted {
+        let answer = create(name, rtype, contents).await;
+        assert_eq!(answer.status, 200, "{name}: {}", answer.body);
+        let stored: Vec<String> = control
+            .contents(&format!("{name}.p.example.org"), rtype)
+            .into_iter()
+            .map(|(content, _)| content)
+            .collect();
+        assert_eq!(stored, contents, "{name}");
+    }
+    let answer = create("UP-Case", "A", &["192.0.2.10"]).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(answer.json()["name"], "up-case.p.example.org.");
+
+    // Refused with 422 and the API's own spelling, or the duplicate text.
+    let refused: &[(&str, &str, &[&str], String)] = &[
+        (
+            "h-nodef",
+            "HTTPS",
+            &["1 . no-default-alpn alpn=h2"],
+            "Not in expected format (parsed as '1 . alpn=h2 no-default-alpn')".to_owned(),
+        ),
+        (
+            "h-ech",
+            "HTTPS",
+            &["1 . ech=AEX+DQBBtgAgACAAAQABAAEAA3d3dwAA"],
+            format!("Not in expected format (parsed as '1 . ech=\"{ech}\"')"),
+        ),
+        (
+            "h-key",
+            "HTTPS",
+            &["1 . key65000=abc"],
+            "Not in expected format (parsed as '1 . key65000=\"abc\"')".to_owned(),
+        ),
+        (
+            "h-order",
+            "HTTPS",
+            &["1 . port=443 alpn=h2"],
+            "Not in expected format (parsed as '1 . alpn=h2 port=443')".to_owned(),
+        ),
+        (
+            "t-glued",
+            "TXT",
+            &["\"a\"\"b\""],
+            "Not in expected format (parsed as '\"a\" \"b\"')".to_owned(),
+        ),
+        (
+            "a-dup",
+            "A",
+            &["192.0.2.9", "192.0.2.9"],
+            "Duplicate record in RRset a-dup.p.example.org. IN A with content \"192.0.2.9\""
+                .to_owned(),
+        ),
+        (
+            "ns-nodot",
+            "NS",
+            &["ns.example.net"],
+            "Not in expected format (parsed as 'ns.example.net.')".to_owned(),
+        ),
+        (
+            "srv-nodot",
+            "SRV",
+            &["10 20 5060 sip.example.net"],
+            "Not in expected format (parsed as '10 20 5060 sip.example.net.')".to_owned(),
+        ),
+        (
+            "dn-nodot",
+            "DNAME",
+            &["target.example.net"],
+            "Not in expected format (parsed as 'target.example.net.')".to_owned(),
+        ),
+    ];
+    for (name, rtype, contents, description) in refused {
+        let answer = create(name, rtype, contents).await;
+        assert_eq!(answer.status, 422, "{name}: {}", answer.body);
+        assert_eq!(
+            answer.json(),
+            serde_json::json!({"error": "bad_request", "description": description}),
+            "{name}"
+        );
+        assert!(
+            control
+                .rrset(&format!("{name}.p.example.org"), rtype)
+                .is_none(),
+            "{name}"
+        );
+    }
+
+    // Updates: a write-back, a disabled record, TTL 59, TTL 604801, no records.
+    let p1 = control.rrset("p1.p.example.org", "A").unwrap();
+    let url = format!("{rrsets}/{}", p1.id);
+    let patch = |body: &'static str| {
+        let (url, token) = (url.clone(), token.clone());
+        async move { raw("PATCH", &url, Some(&token), Some(body)).await }
+    };
+    for body in [
+        r#"{"ttl":120,"records":[{"content":"192.0.2.1","disabled":false}]}"#,
+        r#"{"ttl":120,"records":[{"content":"192.0.2.1","disabled":true}]}"#,
+        r#"{"ttl":59,"records":[{"content":"192.0.2.1","disabled":false}]}"#,
+    ] {
+        let answer = patch(body).await;
+        assert_eq!((answer.status, answer.body.as_str()), (204, ""), "{body}");
+    }
+    assert_eq!(control.rrset("p1.p.example.org", "A").unwrap().ttl, 59);
+    let answer =
+        patch(r#"{"ttl":604801,"records":[{"content":"192.0.2.1","disabled":false}]}"#).await;
+    assert_eq!(answer.status, 400);
+    assert_eq!(
+        answer.json(),
+        bad("Input should be less than or equal to 604800", "body.ttl")
+    );
+    let answer = patch(r#"{"ttl":120,"records":[]}"#).await;
+    assert_eq!(answer.status, 400);
+    assert_eq!(
+        answer.json(),
+        bad(
+            "List should have at least 1 item after validation, not 0",
+            "body.records"
+        )
+    );
+    assert_eq!(control.rrset("p1.p.example.org", "A").unwrap().ttl, 59);
+}
+
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
+
+/// The connection check and the listings; writes nothing (`common::live::read_only`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_selectel_v2_read_only() {
+    common::live::read_only(ProviderId::SelectelV2).await;
+}
+
+/// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
+/// (`common::live::probes`).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_selectel_v2_probes() {
+    common::live::probes(ProviderId::SelectelV2).await;
+}
 
 fn live_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("set {key} to run the live test"))
@@ -3524,6 +5072,7 @@ fn random_u64() -> u64 {
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_selectel_v2_add_and_remove() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_SELECTEL_V2_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_SELECTEL_V2_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_SELECTEL_V2_ZONE"));
@@ -3539,6 +5088,7 @@ async fn live_selectel_v2_add_and_remove() {
     );
     let tag = random_u64();
     let name = zone.prepend(&format!("_zw-live-{tag:016x}")).unwrap();
+    common::live::announce("add_and_remove", &[&name]);
     let values = [
         txt(&format!("zw-live-{tag:016x}-a")),
         txt(&format!("zw-live-{tag:016x}-b")),
@@ -3664,6 +5214,7 @@ async fn live_selectel_v2_add_and_remove() {
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_selectel_v2_record_round_trip() {
+    common::live::log();
     let settings = live_env("ZONEWRIGHT_LIVE_SELECTEL_V2_SETTINGS");
     let credentials = live_env("ZONEWRIGHT_LIVE_SELECTEL_V2_CREDENTIALS");
     let zone = dn(&live_env("ZONEWRIGHT_LIVE_SELECTEL_V2_ZONE"));
@@ -3695,6 +5246,7 @@ async fn live_selectel_v2_record_round_trip() {
     // cleanup deletes exactly these rrsets, under an expectation that they hold only what the
     // test wrote, so nothing written by anyone else is removed.
     let records = zone.prepend(&format!("_zw-live-{tag:016x}-rr")).unwrap();
+    common::live::announce("record_round_trip", &[&records, &cname_name]);
     let a_set = RrSet::new(
         records.clone(),
         RecordType::A,
@@ -3862,6 +5414,286 @@ async fn live_selectel_v2_record_round_trip() {
     if !cleanup.is_empty() {
         eprintln!("cleanup failed: {cleanup:?}");
     }
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+    assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
+}
+
+/// What the client took from the live API on 2026-12-06, exercised through the client itself,
+/// on names the test generates (`_zw-live-<random>-<what>` below the zone the maintainer
+/// names):
+///
+/// - TXT values with a quote, a backslash, a space and text outside ASCII, and one of 300
+///   octets, as one rrset through `set_rrset`, and one by one through `add_txt_value` and
+///   `remove_txt_value`;
+/// - DNAME, HTTPS and SVCB sets in the forms the client writes, each form in an rrset of its
+///   own so that a refusal names it, and a CAA set with an escaped quote inside a value.
+///
+/// The run of 2026-12-06 passed with the sets up to `svcb-bare`. The sets after it were added
+/// since: `https-more` and `caa` hold forms the API accepted in a plain request of that day,
+/// and `https-nodef`, `https-ech` and `https-key` hold the three forms that are written on the
+/// strength of the spelling the API stated in a refusal (`parsed as '1 . alpn=h2
+/// no-default-alpn'`, `ech="..."`, `key65000="abc"`) and that no request has shown accepted.
+///
+/// Each set is read back equal, `Unchanged` when written again, and served by every
+/// authoritative name server (`common::live::dns`). Everything is removed afterwards, also when
+/// the body failed: the rrsets only while they hold exactly what the test wrote, the TXT values
+/// one by one.
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_selectel_v2_assumptions() {
+    use common::live::Dns;
+
+    let id = ProviderId::SelectelV2;
+    let (client, zone) = common::live::client(id);
+    let tag = random_u64();
+    let label = |what: &str| {
+        zone.prepend(&format!("_zw-live-{tag:016x}-{what}"))
+            .unwrap()
+    };
+    let values = [
+        txt(&format!("zw-live {tag:016x} say \"hi\"")),
+        txt(&format!("zw-live-{tag:016x}-back\\slash")),
+        txt(&format!("zw-live-{tag:016x}-юникод-café")),
+        txt(&"z".repeat(300)),
+    ];
+    let data: Vec<RecordData> = values.iter().map(|v| v.to_data().unwrap()).collect();
+    let value_name = label("val");
+    let sets = [
+        RrSet::new(label("txt"), RecordType::TXT, None, data.clone()).unwrap(),
+        RrSet::new(
+            label("dname"),
+            RecordType::DNAME,
+            None,
+            [rd(RecordType::DNAME, "target.example.net.")],
+        )
+        .unwrap(),
+        RrSet::new(
+            label("https"),
+            RecordType::HTTPS,
+            None,
+            [rd(
+                RecordType::HTTPS,
+                "1 svc.example.net. alpn=\"h2,h3\" port=8443 ipv4hint=192.0.2.1",
+            )],
+        )
+        .unwrap(),
+        RrSet::new(
+            label("https-dot"),
+            RecordType::HTTPS,
+            None,
+            [rd(RecordType::HTTPS, "1 . alpn=\"h2\"")],
+        )
+        .unwrap(),
+        RrSet::new(
+            label("svcb"),
+            RecordType::SVCB,
+            None,
+            [rd(RecordType::SVCB, "1 svc.example.net. port=443")],
+        )
+        .unwrap(),
+        RrSet::new(
+            label("svcb-alias"),
+            RecordType::SVCB,
+            None,
+            [rd(RecordType::SVCB, "0 alias.example.net.")],
+        )
+        .unwrap(),
+        RrSet::new(
+            label("svcb-bare"),
+            RecordType::SVCB,
+            None,
+            [rd(RecordType::SVCB, "2 svc.example.net.")],
+        )
+        .unwrap(),
+        RrSet::new(
+            label("https-more"),
+            RecordType::HTTPS,
+            None,
+            [
+                rd(
+                    RecordType::HTTPS,
+                    "1 . mandatory=alpn alpn=\"http/1.1,h2\" ipv4hint=192.0.2.1,192.0.2.2",
+                ),
+                rd(RecordType::HTTPS, "2 . ipv6hint=2001:db8::1,2001:db8::2"),
+            ],
+        )
+        .unwrap(),
+        RrSet::new(
+            label("caa"),
+            RecordType::CAA,
+            None,
+            [
+                rd(
+                    RecordType::CAA,
+                    "0 issue \"ca.example.net; account=\\\"x\\\"\"",
+                ),
+                rd(RecordType::CAA, "128 issuewild \";\""),
+            ],
+        )
+        .unwrap(),
+        RrSet::new(
+            label("https-nodef"),
+            RecordType::HTTPS,
+            None,
+            [rd(RecordType::HTTPS, "1 . alpn=\"h2\" no-default-alpn")],
+        )
+        .unwrap(),
+        RrSet::new(
+            label("https-ech"),
+            RecordType::HTTPS,
+            None,
+            [rd(
+                RecordType::HTTPS,
+                "1 . ech=AEX+DQBBtgAgACAAAQABAAEAA3d3dwAA",
+            )],
+        )
+        .unwrap(),
+        RrSet::new(
+            label("https-key"),
+            RecordType::HTTPS,
+            None,
+            [rd(RecordType::HTTPS, "1 . key65000=\"abc\"")],
+        )
+        .unwrap(),
+    ];
+    let mut names: Vec<&DomainName> = sets.iter().map(RrSet::name).collect();
+    names.push(&value_name);
+    common::live::announce("assumptions", &names);
+
+    let body = tokio::spawn({
+        let (client, zone, sets, values, data, value_name) = (
+            client.clone(),
+            zone.clone(),
+            sets.clone(),
+            values.clone(),
+            data.clone(),
+            value_name.clone(),
+        );
+        async move {
+            // Record level: each set created, read back equal, unchanged on a repeat, served.
+            for set in &sets {
+                let (name, rtype) = (set.name(), set.rtype());
+                let created = client.set_rrset(&zone, set, Expect::Absent).await;
+                eprintln!("live: assumptions: set {name} {rtype}: {created:?}");
+                assert_eq!(created.unwrap(), SetOutcome::Created, "{name} {rtype}");
+                let read = client.get_rrset(&zone, name, rtype).await.unwrap().unwrap();
+                eprintln!("live: assumptions: read {name} {rtype}: {read:?}");
+                assert!(read.same_records(set), "{name} {rtype}: {read:?}");
+                assert_eq!(
+                    client.set_rrset(&zone, set, Expect::Any).await.unwrap(),
+                    SetOutcome::Unchanged,
+                    "{name} {rtype}"
+                );
+                common::live::dns(id, &zone, name, rtype, Dns::Exact(set.records().to_vec())).await;
+            }
+            let listing = client.list_rrsets(&zone).await.unwrap();
+            for set in &sets {
+                assert!(
+                    listing
+                        .rrsets
+                        .iter()
+                        .any(|listed| listed.name() == set.name()
+                            && listed.rtype() == set.rtype()
+                            && listed.same_records(set)),
+                    "{} {} is not in the listing",
+                    set.name(),
+                    set.rtype()
+                );
+            }
+            for set in &sets {
+                assert_eq!(
+                    client
+                        .delete_rrset(&zone, set.name(), set.rtype(), Expect::Matches(set))
+                        .await
+                        .unwrap(),
+                    DeleteOutcome::Deleted,
+                    "{} {}",
+                    set.name(),
+                    set.rtype()
+                );
+            }
+
+            // TXT value operations with the same values.
+            for (index, value) in values.iter().enumerate() {
+                let added = client.add_txt_value(&zone, &value_name, value, None).await;
+                eprintln!("live: assumptions: add value {index}: {added:?}");
+                let expected = if index == 0 {
+                    AddOutcome::Created
+                } else {
+                    AddOutcome::Appended
+                };
+                assert_eq!(added.unwrap(), expected, "value {index}");
+                assert_eq!(
+                    client
+                        .add_txt_value(&zone, &value_name, value, None)
+                        .await
+                        .unwrap(),
+                    AddOutcome::AlreadyPresent,
+                    "value {index}"
+                );
+            }
+            let read = client
+                .get_rrset(&zone, &value_name, RecordType::TXT)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(read.records().len(), data.len(), "{read:?}");
+            assert!(data.iter().all(|d| read.records().contains(d)), "{read:?}");
+            common::live::dns(
+                id,
+                &zone,
+                &value_name,
+                RecordType::TXT,
+                Dns::Exact(data.clone()),
+            )
+            .await;
+            for (index, value) in values.iter().enumerate() {
+                let expected = if index + 1 == values.len() {
+                    RemoveOutcome::RrsetDeleted
+                } else {
+                    RemoveOutcome::Removed
+                };
+                assert_eq!(
+                    client
+                        .remove_txt_value(&zone, &value_name, value)
+                        .await
+                        .unwrap(),
+                    expected,
+                    "value {index}"
+                );
+            }
+            common::live::dns(id, &zone, &value_name, RecordType::TXT, Dns::Exact(vec![])).await;
+        }
+    });
+    let outcome = body.await;
+
+    // Cleanup: the rrsets only while they hold exactly what the test wrote; the values of the
+    // value operations one by one.
+    let mut cleanup = Vec::new();
+    for set in &sets {
+        let (name, rtype) = (set.name(), set.rtype());
+        match client.get_rrset(&zone, name, rtype).await {
+            Ok(Some(current)) if current.same_records(set) => {
+                if let Err(e) = client
+                    .delete_rrset(&zone, name, rtype, Expect::Matches(&current))
+                    .await
+                {
+                    cleanup.push(format!("{name} {rtype}: {e}"));
+                }
+            }
+            Ok(Some(_)) => cleanup.push(format!("{name} {rtype} holds foreign records")),
+            Ok(None) => {}
+            Err(e) => cleanup.push(format!("{name} {rtype}: {e}")),
+        }
+    }
+    for value in &values {
+        if let Err(e) = client.remove_txt_value(&zone, &value_name, value).await {
+            cleanup.push(format!("{value_name} TXT: {e}"));
+        }
+    }
+    common::live::report_cleanup("assumptions", &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
