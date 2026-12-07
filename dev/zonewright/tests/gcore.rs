@@ -180,6 +180,11 @@ async fn gcore_txt_dialect() {
 }
 
 #[tokio::test]
+async fn gcore_unknown_write_outcome_is_settled_by_a_read() {
+    gcore_shared::unknown_write_outcome_is_settled_by_a_read::<Family>().await;
+}
+
+#[tokio::test]
 async fn gcore_create_race_is_conflict() {
     gcore_shared::create_race_is_conflict::<Family>().await;
 }

@@ -962,7 +962,10 @@ Behavior that the design fixes because the generic sections cannot:
   with a bare `"`, a `\` at its end or before digits that are not an octet) is non-canonical; at
   EdgeCenter the raw value, plain only. At EdgeCenter SOA is read only; Gcore's API holds no SOA (a
   read of it was answered `404` and the listing held none, observed on 2026-12-07), so SOA is not a
-  type of the Gcore client.
+  type of the Gcore client. A TXT value operation whose write or delete ends in an error that may
+  have been applied is settled by a new read (the value there, the records as written, or the rrset
+  gone), at both providers: at Gcore one of two simultaneous creates of one rrset was answered `500`
+  while the rrset held the value (observed on 2026-12-07).
 - `google_cloud`. API `https://dns.googleapis.com/dns/v1/projects/{project}`; settings `project_id`
   (required), `managed_zones` (zone name to managed zone name or ID, an object or its JSON text),
   `ttl`, `change_poll_ms`, `dns_url`, `token_url`; credentials `service_account_key`, the key file

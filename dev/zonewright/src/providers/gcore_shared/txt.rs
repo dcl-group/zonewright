@@ -27,6 +27,15 @@
 //! a quote, a backslash or a non-ASCII byte inside the string, and the observations of Gcore's
 //! API are not assumed to hold for it.
 //!
+//! A write or a delete whose outcome is unknown (an error with `maybe_applied`, such as a `5xx`;
+//! no write is repeated) is settled by a new read: an add is done when the value is published
+//! now, a replacement when the rrset holds exactly the records written, a delete when the rrset is
+//! gone; otherwise the error stands. Observed against the live API of Gcore on 2026-12-07
+//! (`live_gcore_assumptions`): two clients created one TXT rrset with the same value at once, one
+//! `POST` was answered `200` and the other `500` ("internal server error"), and the rrset held the
+//! value once afterwards. This is the client's own logic, not a form of one API, so EdgeCenter's
+//! client, which shares it, settles such an error in the same way.
+//!
 //! Disabled records (design section 3.4): a disabled record is not published, so it never counts
 //! as holding a value and is written back as it was; a value being added that a disabled record
 //! already holds is enabled rather than duplicated.
@@ -94,7 +103,7 @@ impl WholeSet for Core {
         ttl: WriteTtl,
     ) -> Result<(), Error> {
         let records = records(self.flavor.txt, members)?;
-        match prior {
+        let written = match prior {
             None => {
                 let ttl = self.new_ttl(ttl);
                 self.create_rrset(zone, name, TXT, &records, ttl).await
@@ -105,6 +114,23 @@ impl WholeSet for Core {
                 let ttl = prior.ttl.unwrap_or(self.ttl);
                 self.replace_rrset(zone, name, TXT, &records, ttl).await
             }
+        };
+        match written {
+            Err(e) if e.maybe_applied() => {
+                let added = members.iter().find_map(|member| match member {
+                    Member::Added(value) => Some(*value),
+                    Member::Kept(_) => None,
+                });
+                let settled = match self.read_rrset(zone, name, TXT).await {
+                    Ok(Some(now)) if !now.dynamic => match added {
+                        Some(value) => holds(self.flavor.txt, &now, value),
+                        None => same_records(&now.records, &records),
+                    },
+                    _ => false,
+                };
+                if settled { Ok(()) } else { Err(e) }
+            }
+            other => other,
         }
     }
 
@@ -115,7 +141,14 @@ impl WholeSet for Core {
         _: &(),
         _: &Rrset,
     ) -> Result<(), Error> {
-        self.delete_rrset(zone, name, TXT).await
+        match self.delete_rrset(zone, name, TXT).await {
+            // A delete whose outcome is unknown is done when the rrset is gone.
+            Err(e) if e.maybe_applied() => match self.read_rrset(zone, name, TXT).await {
+                Ok(None) => Ok(()),
+                _ => Err(e),
+            },
+            other => other,
+        }
     }
 }
 
@@ -187,6 +220,27 @@ fn records(form: TxtForm, members: &[Member<'_, Record>]) -> Result<Vec<Record>,
         }
     }
     Ok(records)
+}
+
+/// The rrset holds `value` in an enabled record.
+fn holds(form: TxtForm, rrset: &Rrset, value: &Txt) -> bool {
+    rrset
+        .records
+        .iter()
+        .any(|record| decode(form, record).as_ref() == Some(value))
+}
+
+/// The two record lists hold the same records, by content and `enabled`, in any order.
+fn same_records(now: &[Record], written: &[Record]) -> bool {
+    let key = |records: &[Record]| {
+        let mut keys: Vec<String> = records
+            .iter()
+            .map(|r| format!("{}{}", r.enabled, Value::Array(r.content.clone())))
+            .collect();
+        keys.sort();
+        keys
+    };
+    key(now) == key(written)
 }
 
 /// A value the provider's form does not write.

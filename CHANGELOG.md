@@ -694,6 +694,13 @@ existing metadata is listed under "Changed".
 
 ### Fixed
 
+- Gcore, EdgeCenter: a TXT value operation whose write ends in an error that may have been applied
+  (a `5xx`, a lost answer) is settled by a new read: an add is reported done when the value is
+  published, a removal when the value or the rrset is gone; otherwise the error stands as before. At
+  Gcore on 2026-12-07 one of two simultaneous creates of one TXT rrset was answered `500` while the
+  rrset held the value, and the client reported a failure for a value that was present. The rule is
+  the client's own, so EdgeCenter, which shares the code, follows it too.
+
 - Porkbun: two writers adding the same TXT value at once both succeed. The live API refuses a create
   of a record that exists with `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`, not with the
   documented `DUPLICATE_RECORD` (observed on 2026-12-07), and the client returned that refusal as

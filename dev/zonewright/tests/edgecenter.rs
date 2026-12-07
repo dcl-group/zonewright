@@ -173,6 +173,11 @@ async fn edgecenter_txt_dialect() {
 }
 
 #[tokio::test]
+async fn edgecenter_unknown_write_outcome_is_settled_by_a_read() {
+    gcore_shared::unknown_write_outcome_is_settled_by_a_read::<Family>().await;
+}
+
+#[tokio::test]
 async fn edgecenter_create_race_is_conflict() {
     gcore_shared::create_race_is_conflict::<Family>().await;
 }

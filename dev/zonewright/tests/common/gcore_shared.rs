@@ -1434,6 +1434,94 @@ pub async fn create_race_is_conflict<F: Family>() {
     }
 }
 
+/// A value operation whose write ends in an error with `maybe_applied` (a `500`) is settled by a
+/// new read: an add is done when the value is there, a removal when the value is gone, and
+/// otherwise the error stands. Observed against the live API of Gcore on 2026-12-07
+/// (`live_gcore_assumptions`): one of two simultaneous creates of one TXT rrset was answered
+/// `500`, and the rrset held the value. The mock answers `500` here, after applying the write in
+/// the first case of each pair (the hook) and without applying it in the second.
+pub async fn unknown_write_outcome_is_settled_by_a_read<F: Family>() {
+    let (mock, client) = setup::<F>().await;
+    let control = F::control(&mock).clone();
+    // A create answered 500 that was applied, then one that was not.
+    let hook = control.clone();
+    mock.faults()
+        .push(Fault::on("POST", TXT_RRSET).status(500).run(move || {
+            hook.insert_rrset("example.org", NAME, "TXT", 300, &[txt_content("AAA")]);
+        }));
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    control.delete_rrset(NAME, "TXT");
+    mock.faults().push(Fault::on("POST", TXT_RRSET).status(500));
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert!(control.rrset(NAME, "TXT").is_none());
+
+    // A replacement that adds a value, answered 500, applied and not.
+    control.insert_rrset("example.org", NAME, "TXT", 300, &[txt_content("AAA")]);
+    let hook = control.clone();
+    mock.faults()
+        .push(Fault::on("PUT", TXT_RRSET).status(500).run(move || {
+            hook.edit_rrset(NAME, "TXT", |rrset| {
+                rrset.records.push(Record {
+                    id: 999,
+                    content: vec![json!("BBB")],
+                    enabled: true,
+                    meta: None,
+                });
+            });
+        }));
+    assert_eq!(add(&client, "BBB").await.unwrap(), AddOutcome::Appended);
+    mock.faults().push(Fault::on("PUT", TXT_RRSET).status(500));
+    let e = add(&client, "CCC").await.unwrap_err();
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(control.txt_values(NAME), ["AAA", "BBB"]);
+
+    // A removal by replacement, answered 500, applied and not.
+    let hook = control.clone();
+    mock.faults()
+        .push(Fault::on("PUT", TXT_RRSET).status(500).run(move || {
+            hook.edit_rrset(NAME, "TXT", |rrset| {
+                rrset.records.retain(|r| r.content != [json!("AAA")]);
+            });
+        }));
+    assert_eq!(
+        remove(&client, "AAA").await.unwrap(),
+        RemoveOutcome::Removed
+    );
+    assert_eq!(control.txt_values(NAME), ["BBB"]);
+    control.delete_rrset(NAME, "TXT");
+    control.insert_rrset(
+        "example.org",
+        NAME,
+        "TXT",
+        300,
+        &[txt_content("AAA"), txt_content("BBB")],
+    );
+    mock.faults().push(Fault::on("PUT", TXT_RRSET).status(500));
+    let e = remove(&client, "AAA").await.unwrap_err();
+    assert!(e.maybe_applied(), "{e:?}");
+
+    // The removal of the last value deletes the rrset: answered 500, applied and not.
+    control.delete_rrset(NAME, "TXT");
+    control.insert_rrset("example.org", NAME, "TXT", 300, &[txt_content("BBB")]);
+    let hook = control.clone();
+    mock.faults()
+        .push(Fault::on("DELETE", TXT_RRSET).status(500).run(move || {
+            hook.delete_rrset(NAME, "TXT");
+        }));
+    assert_eq!(
+        remove(&client, "BBB").await.unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
+    control.insert_rrset("example.org", NAME, "TXT", 300, &[txt_content("BBB")]);
+    mock.faults()
+        .push(Fault::on("DELETE", TXT_RRSET).status(500));
+    let e = remove(&client, "BBB").await.unwrap_err();
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(control.txt_values(NAME), ["BBB"]);
+}
+
 /// A replacement answered 404 means the rrset went away after the read: `Conflict`, nothing
 /// written, and the repeat creates it.
 pub async fn replacement_of_a_vanished_rrset_is_conflict<F: Family>() {
