@@ -15,18 +15,24 @@
 //! `Authorization: APIKey <token>`; zones and rrsets listed in `{…, "total_amount"}` pages with
 //! `offset` and `limit`; an rrset addressed by zone name, owner name and type, each a fully
 //! qualified name without the trailing dot; `content` as an array with one element per field of
-//! the record; `enabled` defaulting to true; `ttl` defaulting to 300; `PUT` replacing the whole
+//! the record; `enabled` defaulting to true; `ttl` defaulting to the provider's default
+//! ([`Flavor::default_ttl`]); `PUT` replacing the whole
 //! rrset, its selection (`pickers` at Gcore, `filters` at EdgeCenter) and its `meta` included;
 //! error bodies `{"error": "…"}` (lego and the SDK read that shape).
+//!
+//! Answers the documentation leaves open, as the live API of Gcore was observed to give them
+//! (`crate::gcore` gives the dates) and as EdgeCenter's spec lists them:
+//!
+//! - a missing zone and a missing rrset are both `404` (documented by EdgeCenter; observed at
+//!   Gcore on 2026-12-05 and 2026-12-07);
+//! - a create of an rrset that exists is the flavor's `create_exists`: `409` at Gcore (observed on
+//!   2026-12-06) and at EdgeCenter (listed by its spec for a create without a meaning);
+//! - a request without the right authorization is `401` (documented by EdgeCenter; observed at
+//!   Gcore on 2026-12-06 for `Bearer` in place of `APIKey`).
 //!
 //! Answers the mock invents because the documentation is silent, each chosen so that a client
 //! cannot rely on a lenient reading:
 //!
-//! - a missing zone and a missing rrset are both `404` (documented by EdgeCenter, inferred for
-//!   Gcore from lego's "Support DELETE idempotence");
-//! - a request without the right token is `401` (documented by EdgeCenter only);
-//! - at Gcore a create of an rrset that exists is `400` (only `400` is documented); at
-//!   EdgeCenter it is `409`, which its spec lists for a create without a meaning;
 //! - a `PUT` of an rrset that does not exist is `404`: the specs call `PUT` "Update" (Gcore's
 //!   prose says "Create/update"), and neither client uses it to create;
 //! - an owner name in the path with a trailing dot, outside the zone, or in upper case is `400`;
@@ -45,8 +51,10 @@
 //! Content per type, as dns-update and the EdgeCenter SDK write it: A and AAAA one address;
 //! CNAME and NS one name (DNAME and PTR alike, where a provider accepts the type); MX a priority (a number, 0 to 65535) and a name; SRV priority,
 //! weight and port (numbers) and a name; CAA flags (0 to 255), a tag and a value (strings); TXT
-//! one string. A name has non-empty labels and may end with a dot. Any other type is checked only
-//! for being a non-empty array.
+//! one string (two strings in one array are refused with `400`, observed against the live API of
+//! Gcore on 2026-12-07). How a TXT string is stored and published differs per provider
+//! ([`Flavor::txt_escapes`]). A name has non-empty labels and may end with a dot. Any other type
+//! is checked only for being a non-empty array.
 //!
 //! Error texts are invented.
 
@@ -84,6 +92,17 @@ pub(crate) struct Flavor {
     pub(crate) zone_wrapped: bool,
     /// The record types the API accepts.
     pub(crate) types: &'static [&'static str],
+    /// TXT strings carry backslash escapes and lose a surrounding pair of double quotes when
+    /// written, as observed at Gcore (module documentation); otherwise a string is served as its
+    /// bytes.
+    pub(crate) txt_escapes: bool,
+    /// The TTL of an rrset written without one.
+    pub(crate) default_ttl: u32,
+    /// A `ttl` of 0 is taken as no `ttl` (observed at Gcore) rather than refused as below the
+    /// plan's minimum.
+    pub(crate) zero_ttl_is_default: bool,
+    /// The largest `ttl` the API takes.
+    pub(crate) max_ttl: u32,
 }
 
 /// The state the mock starts from.
@@ -164,10 +183,11 @@ struct Inner {
     paging: Paging,
     next_id: u64,
     changes: Changes,
+    txt_escapes: bool,
 }
 
 impl Inner {
-    fn new(seed: Seed, changes: Changes) -> Inner {
+    fn new(seed: Seed, changes: Changes, txt_escapes: bool) -> Inner {
         Inner {
             original: seed.clone(),
             zones: seed
@@ -184,6 +204,7 @@ impl Inner {
             paging: Paging::Total,
             next_id: 0,
             changes,
+            txt_escapes,
         }
     }
 
@@ -203,7 +224,7 @@ impl Inner {
                 .records
                 .iter()
                 .filter(|r| r.enabled)
-                .filter_map(|r| zone_file_text(&rrset.rtype, &r.content))
+                .filter_map(|r| zone_file_text(&rrset.rtype, &r.content, self.txt_escapes))
                 .collect();
             out.rrset(
                 &rrset.zone,
@@ -261,7 +282,11 @@ pub(crate) async fn start(
     flavor: &'static Flavor,
 ) -> (MockServer, Control) {
     let changes = Changes::new();
-    let state = Arc::new(Mutex::new(Inner::new(seed, changes.clone())));
+    let state = Arc::new(Mutex::new(Inner::new(
+        seed,
+        changes.clone(),
+        flavor.txt_escapes,
+    )));
     let app = App {
         state: state.clone(),
         flavor,
@@ -310,7 +335,7 @@ impl Control {
         self.faults.clear();
         self.change(|inner| {
             let seed = inner.original.clone();
-            *inner = Inner::new(seed, inner.changes.clone());
+            *inner = Inner::new(seed, inner.changes.clone(), inner.txt_escapes);
         });
         self.log.clear();
     }
@@ -756,6 +781,30 @@ struct Body {
     selection: Vec<Value>,
 }
 
+/// The TTL of a write body's `ttl` member, or the error text of its refusal.
+fn ttl_of(flavor: &Flavor, value: Option<&Value>, min_ttl: u32) -> Result<u32, &'static str> {
+    let ttl = match value {
+        None => return Ok(flavor.default_ttl),
+        Some(value) => value
+            .as_u64()
+            .and_then(|ttl| u32::try_from(ttl).ok())
+            .ok_or("ttl must be an unsigned 32-bit integer")?,
+    };
+    if ttl == 0 && flavor.zero_ttl_is_default {
+        return Ok(flavor.default_ttl);
+    }
+    if ttl > flavor.max_ttl {
+        return Err(
+            "TTL value must be a number, with a minimum value of 1, and a maximum value of \
+             2147483647",
+        );
+    }
+    if ttl < min_ttl {
+        return Err("ttl is below the minimum of the plan");
+    }
+    Ok(ttl)
+}
+
 /// Parses and checks a create or replacement body. `held` are the contents the rrset holds now
 /// (none for a create): a record with one of them is the provider's own data written back and is
 /// not checked against the content rules.
@@ -773,16 +822,7 @@ fn body(
     if request.keys().any(|k| !allowed.contains(&k.as_str())) {
         return Err(bad_request("unexpected field in the rrset"));
     }
-    let ttl = match request.get("ttl") {
-        None => 300,
-        Some(value) => value
-            .as_u64()
-            .and_then(|ttl| u32::try_from(ttl).ok())
-            .ok_or_else(|| bad_request("ttl must be an unsigned 32-bit integer"))?,
-    };
-    if ttl < min_ttl {
-        return Err(bad_request("ttl is below the minimum of the plan"));
-    }
+    let ttl = ttl_of(app.flavor, request.get("ttl"), min_ttl).map_err(bad_request)?;
     let Some(Value::Array(items)) = request.get("resource_records") else {
         return Err(bad_request("resource_records is required"));
     };
@@ -806,6 +846,14 @@ fn body(
         if !held.contains(content) && !content_valid(rtype, content) {
             return Err(bad_request("content does not match the record type"));
         }
+        let content = match content.as_slice() {
+            [Value::String(text)]
+                if app.flavor.txt_escapes && rtype == "TXT" && !held.contains(content) =>
+            {
+                vec![Value::String(unquoted(text))]
+            }
+            _ => content.clone(),
+        };
         let enabled = match item.get("enabled") {
             None => true,
             Some(Value::Bool(flag)) => *flag,
@@ -816,7 +864,7 @@ fn body(
             Some(Value::Object(meta)) => Some(meta.clone()),
             Some(_) => return Err(bad_request("meta must be an object")),
         };
-        records.push((content.clone(), enabled, meta));
+        records.push((content, enabled, meta));
     }
     let meta = match request.get("meta") {
         None | Some(Value::Null) => Map::new(),
@@ -860,7 +908,7 @@ async fn rrset_create(
         Err(response) => return response,
     };
     if inner.rrset_mut(&zone, &name, &rtype).is_some() {
-        return error(app.flavor.create_exists, "rrset already exists");
+        return error(app.flavor.create_exists, "rrset is already exists");
     }
     let before = inner.published();
     let records = body
@@ -1019,9 +1067,9 @@ fn content_valid(rtype: &str, content: &[Value]) -> bool {
 }
 
 /// A TXT or CAA string as a quoted character-string of zone-file text.
-fn quoted(text: &str) -> String {
+fn quoted(text: &[u8]) -> String {
     let mut out = String::from("\"");
-    for byte in text.bytes() {
+    for &byte in text {
         match byte {
             b'"' | b'\\' => {
                 out.push('\\');
@@ -1045,26 +1093,84 @@ fn fqdn(value: &Value) -> Option<String> {
     })
 }
 
+/// A TXT string as Gcore stores it: a content that begins and ends with a double quote loses that
+/// pair (a lone `"` becomes the empty string). Observed against the live API of Gcore on
+/// 2026-12-07 for a create (`"quoted words"` listed as `quoted words`, `"part one" "part two"` as
+/// `part one" "part two`); the mock does the same to new content on a replacement, which was not
+/// observed, and keeps content the rrset holds as it is.
+fn unquoted(text: &str) -> String {
+    if text == "\"" {
+        return String::new();
+    }
+    text.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(text)
+        .to_owned()
+}
+
+/// The octets Gcore serves for a stored TXT string. Observed against the live API of Gcore on
+/// 2026-12-07: `\DDD` is that octet (`\065BC` served as `ABC`, `tab\009end` with a tab),
+/// `\` before any other character is that character (`a\b` served as `ab`, `a\\b` as `a\b`,
+/// `x\;y` as `x;y`), and everything else is served as it is, raw UTF-8 as its octets. Invented,
+/// as nothing was observed: a `\` at the end is served as itself, and `\` before digits that are
+/// not an octet in three digits stands for the first digit.
+fn served(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        i += 1;
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        let Some(&next) = bytes.get(i) else {
+            out.push(byte);
+            break;
+        };
+        let octet = bytes
+            .get(i..i + 3)
+            .filter(|digits| digits.iter().all(u8::is_ascii_digit))
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| digits.parse::<u8>().ok());
+        match octet {
+            Some(octet) => {
+                out.push(octet);
+                i += 3;
+            }
+            None => {
+                out.push(next);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// A record's content as zone-file text (RFC 1035 section 5.1), names fully qualified; `None`
-/// for content the mock cannot render.
-fn zone_file_text(rtype: &str, content: &[Value]) -> Option<String> {
+/// for content the mock cannot render. `txt_escapes`: a TXT string is served as Gcore serves it
+/// ([`served`]) rather than as its bytes.
+fn zone_file_text(rtype: &str, content: &[Value], txt_escapes: bool) -> Option<String> {
     let number = |value: &Value| value.as_u64().map(|n| n.to_string());
     match (rtype, content) {
         ("TXT", [Value::String(text)]) => {
-            let chunks: Vec<String> = text
-                .as_bytes()
-                .chunks(255)
-                .map(|chunk| quoted(&String::from_utf8_lossy(chunk)))
-                .collect();
+            let octets = if txt_escapes {
+                served(text)
+            } else {
+                text.as_bytes().to_vec()
+            };
+            let chunks: Vec<String> = octets.chunks(255).map(quoted).collect();
             Some(if chunks.is_empty() {
                 "\"\"".to_owned()
             } else {
                 chunks.join(" ")
             })
         }
-        ("CAA", [flags, Value::String(tag), Value::String(value)]) => {
-            Some(format!("{} {tag} {}", number(flags)?, quoted(value)))
-        }
+        ("CAA", [flags, Value::String(tag), Value::String(value)]) => Some(format!(
+            "{} {tag} {}",
+            number(flags)?,
+            quoted(value.as_bytes())
+        )),
         ("CNAME" | "NS" | "DNAME" | "PTR", [target]) => fqdn(target),
         ("MX", [priority, host]) => Some(format!("{} {}", number(priority)?, fqdn(host)?)),
         ("SRV", [priority, weight, port, target]) => Some(format!(
@@ -1083,7 +1189,7 @@ fn zone_file_text(rtype: &str, content: &[Value]) -> Option<String> {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{content_valid, zone_file_text};
+    use super::{content_valid, served, unquoted, zone_file_text};
 
     fn items(value: Value) -> Vec<Value> {
         match value {
@@ -1144,12 +1250,75 @@ mod tests {
             ),
             ("A", json!(["192.0.2.1"]), "192.0.2.1"),
         ] {
-            assert_eq!(
-                zone_file_text(rtype, &items(content)).as_deref(),
-                Some(text),
-                "{rtype}"
-            );
+            for escapes in [false, true] {
+                assert_eq!(
+                    zone_file_text(rtype, &items(content.clone()), escapes).as_deref(),
+                    Some(text),
+                    "{rtype}"
+                );
+            }
         }
-        assert_eq!(zone_file_text("MX", &items(json!(["x"]))), None);
+        assert_eq!(zone_file_text("MX", &items(json!(["x"])), false), None);
+    }
+
+    /// The TTL rules: Gcore's as observed on 2026-12-07 (no `ttl` and 0 are 600, above
+    /// 2147483647 refused, below the plan's minimum refused), EdgeCenter's as its spec says.
+    #[cfg(all(feature = "gcore", feature = "edgecenter"))]
+    #[test]
+    fn ttl_rules_per_provider() {
+        use super::ttl_of;
+        let gcore = &crate::gcore::FLAVOR;
+        let edgecenter = &crate::edgecenter::FLAVOR;
+        assert_eq!(ttl_of(gcore, None, 120), Ok(600));
+        assert_eq!(ttl_of(gcore, Some(&json!(0)), 120), Ok(600));
+        assert!(ttl_of(gcore, Some(&json!(119)), 120).is_err());
+        assert_eq!(ttl_of(gcore, Some(&json!(120)), 120), Ok(120));
+        assert_eq!(
+            ttl_of(gcore, Some(&json!(2_147_483_647_u32)), 120),
+            Ok(2_147_483_647)
+        );
+        assert!(ttl_of(gcore, Some(&json!(2_147_483_648_u32)), 120).is_err());
+        assert!(ttl_of(gcore, Some(&json!(4_294_967_296_u64)), 120).is_err());
+        assert_eq!(ttl_of(edgecenter, None, 1), Ok(300));
+        assert!(ttl_of(edgecenter, Some(&json!(0)), 1).is_err());
+        assert_eq!(
+            ttl_of(edgecenter, Some(&json!(4_294_967_295_u32)), 1),
+            Ok(4_294_967_295)
+        );
+    }
+
+    /// The forms observed at Gcore on 2026-12-07.
+    #[test]
+    fn gcore_txt_strings_are_stored_and_served_as_observed() {
+        assert_eq!(unquoted("\"quoted words\""), "quoted words");
+        assert_eq!(
+            unquoted("\"part one\" \"part two\""),
+            "part one\" \"part two"
+        );
+        assert_eq!(unquoted("\""), "");
+        assert_eq!(unquoted("\\\"quoted words\\\""), "\\\"quoted words\\\"");
+        assert_eq!(unquoted("a\"b"), "a\"b");
+        for (stored, octets) in [
+            ("a\\b", &b"ab"[..]),
+            ("a\\\\b", b"a\\b"),
+            ("a\\\"b", b"a\"b"),
+            ("x\\;y", b"x;y"),
+            ("\\065BC", b"ABC"),
+            ("caf\\195\\169", "caf\u{e9}".as_bytes()),
+            ("caf\u{e9}", "caf\u{e9}".as_bytes()),
+            ("tab\\009end", b"tab\tend"),
+            ("a\"b", b"a\"b"),
+        ] {
+            assert_eq!(served(stored), octets, "{stored:?}");
+        }
+        let long = "x".repeat(300);
+        assert_eq!(
+            zone_file_text("TXT", &items(json!([long])), true),
+            Some(format!("\"{}\" \"{}\"", "x".repeat(255), "x".repeat(45)))
+        );
+        assert_eq!(
+            zone_file_text("TXT", &items(json!(["a\\b"])), false).as_deref(),
+            Some("\"a\\\\b\"")
+        );
     }
 }

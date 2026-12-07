@@ -68,6 +68,16 @@
 //! and CAA with `issue`, `issuewild`, `iodef`, the flags 128, the value `;` and a value with a
 //! `;` and a space. The name servers served the CAA sets as written, with no record added.
 //!
+//! Observed against the live API of Cloudflare on 2026-12-07 (plain requests: A, AAAA, CNAME,
+//! MX, NS, PTR, SRV, CAA and TLSA at a name below a label and at a wildcard below it, names and
+//! values sent in upper case, `proxied` never sent): every record was created; names and host
+//! names are stated in lower case without the final dot, whether sent with it or without;
+//! AAAA addresses in lower case; a CAA `value` and a TLSA `certificate` keep the case they were
+//! sent in; an NS record at a wildcard name is accepted; `proxied` is false. The records of one
+//! name and type are listed newest first. The client sends names and host names in lower case,
+//! reads values into their canonical form and compares them so, so none of this changes what
+//! it reads.
+//!
 //! # TXT content
 //!
 //! Observed against the live API of Cloudflare on 2026-12-06 (plain requests: each content
@@ -90,6 +100,18 @@
 //!   octets (two quoted strings) and one with a space, `;` and `=`; both read back equal and
 //!   were served.
 //!
+//! Observed against the live API of Cloudflare on 2026-12-07 (plain requests, each content at
+//! a name of its own, the answer, a read by identifier and what both of the zone's name
+//! servers served):
+//!
+//! - A space at the start or at the end inside the quotes (`" lead"`, `"trail "`) was stored
+//!   and served as sent; without the quotes it was dropped (` lead` stored and served as
+//!   `lead`). Two spaces in a row were kept, quoted and unquoted.
+//! - One quoted string of 300 octets was stored as two quoted strings, of 255 and 45 octets,
+//!   and served as two character-strings.
+//! - Empty content, bare and `""`, was refused: `400`, code 9007, "Content for TXT record is
+//!   invalid.". The client refuses an empty value before any write, as before.
+//!
 //! So the client writes every TXT value in one form, its canonical text: quoted
 //! character-strings of at most 255 octets with `\"`, `\\` and `\DDD`, at both levels
 //! (`txt_plain_only` is false). It reads quoted content with the parser and unquoted content
@@ -97,8 +119,9 @@
 //! (and holds no value a TXT value operation can match), because one observation does not
 //! establish what the API makes of other backslash sequences there.
 //!
-//! What was not observed is still refused with `Error::InvalidInput` before any write
-//! ([`sendable_txt`]): an empty value, a value with a control octet (below 0x20, or 0x7F), a
+//! What the API refuses or was not observed is still refused with `Error::InvalidInput`
+//! before any write ([`sendable_txt`]): an empty value (refused by the API, observed on
+//! 2026-12-07), a value with a control octet (below 0x20, or 0x7F), a
 //! value with octets above 0x7E that is not UTF-8 text, and such a value longer than 255
 //! octets, where a multi-octet character could be divided between two character-strings.
 //!
@@ -824,8 +847,8 @@ impl Cloudflare {
             // Observed against the live API of Cloudflare on 2026-12-06 (plain requests,
             // `api.rs`, "Zone identifiers"): a record listing under an identifier the API does
             // not know is answered `403` with code 10000, which the transport maps to
-            // `Forbidden`. That a deleted zone's identifier is answered the same way is
-            // inferred. Any refusal of a read made with a cached identifier is therefore
+            // `Forbidden`, and so was one under the identifier of a zone created and deleted
+            // for the probe. Any refusal of a read made with a cached identifier is therefore
             // treated as possibly stale: the entry is dropped, the zone is looked up by name
             // (no zone: `ZoneNotFound`) and the read repeated once. Reads change nothing, so
             // being wrong costs one lookup and one read; a refusal under a fresh identifier,

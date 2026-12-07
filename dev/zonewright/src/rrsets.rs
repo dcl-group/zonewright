@@ -5,7 +5,7 @@
 //! what a provider reported into a [`ZoneListing`]:
 //!
 //! - [`WholeSet`]: an rrset written whole in one request. Without a condition the provider checks
-//!   (`Preconditions::ReadThenWrite`: Selectel v2, Cloud.ru), or with one (`Preconditions::Atomic`:
+//!   (`Preconditions::ReadThenWrite`, for example Selectel v2 and Cloud.ru), or with one (`Preconditions::Atomic`:
 //!   the Yandex Cloud strict update, a Route 53 change batch, RFC 2136 prerequisites). The layer
 //!   tells them apart by the capabilities: after an [`Error::Conflict`] from an atomic provider it
 //!   runs the operation once more from the read, and a second conflict is the result.
@@ -1620,6 +1620,7 @@ mod tests {
             asynchronous: false,
             list_is_transfer: false,
             cancel_safe: true,
+            provider_added_records: &[],
         }
     }
 

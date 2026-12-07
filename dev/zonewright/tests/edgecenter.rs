@@ -30,6 +30,7 @@ impl gcore_shared::Family for Family {
     const DEFAULT_URL: &'static str = "https://api.edgecenter.ru/dns";
     const SELECTION: &'static str = "filters";
     const ZONE_WRAPPED: bool = true;
+    const TXT_ESCAPED: bool = false;
 
     async fn start(seed: Seed) -> EdgeCenterMock {
         EdgeCenterMock::start(seed).await

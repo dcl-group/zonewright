@@ -6,7 +6,7 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations for the types whose content form a source establishes, and the TXT
-//! value operations on plain values.
+//! value operations on any value the client sends (`records.rs`, "TXT content").
 
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     id: ProviderId::Porkbun,
     name: "Porkbun",
     verified: true,
-    // Source: lego providers/dns/porkbun/porkbun.go line 50 (`PropagationTimeout`, default 10
+    // Source: lego providers/dns/porkbun/porkbun.go line 51 (`PropagationTimeout`, default 10
     // minutes), at commit `436c8b7`.
     default_propagation_timeout: Some(Duration::from_secs(600)),
     fields: FIELDS,
@@ -67,6 +67,16 @@ const FIELDS: &[ConfigField] = &[
         advanced: true,
     },
     ConfigField {
+        key: "min_request_interval_ms",
+        secret: false,
+        required: false,
+        kind: FieldKind::Integer { min: 0, max: 60000 },
+        default: Some("1000"),
+        label: "Minimum request interval, ms",
+        help: "Minimum time between two requests to the provider, in milliseconds; 0 turns the spacing off.",
+        advanced: true,
+    },
+    ConfigField {
         key: "base_url",
         secret: false,
         required: false,
@@ -101,9 +111,9 @@ const CAPABILITIES: Capabilities = Capabilities {
     // The API lists no SOA record ("SOA records and Porkbun default NS records are excluded",
     // `/dns/retrieve`), so SOA is not among the types at all.
     read_only_types: &[],
-    // How the API treats TXT values with spaces, quotes, backslashes or more than 255 octets is
-    // not documented (design section 4.4).
-    txt_plain_only: true,
+    // Quoted character-strings with escapes, observed against the live API of Porkbun on
+    // 2026-12-07 (`records.rs`, "TXT content"); the values still refused are listed there.
+    txt_plain_only: false,
     // Every value is a record of its own, created and deleted by identifier (design section
     // 3.5).
     txt_values: ValueGuarantee::PerValue,
@@ -122,4 +132,5 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    provider_added_records: &[],
 };

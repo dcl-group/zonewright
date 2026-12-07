@@ -53,7 +53,8 @@ source file under `dev/zonewright/src/inspector/`:
     `Expectation` are `#[non_exhaustive]` structs with public fields: an application builds them
     with `new` and reads the fields. `Answer::Records` is a `#[non_exhaustive]` variant;
     `Answer::records` builds one, sorted and without duplicates, for an application's tests of its
-    own code.
+    own code. Its field `served_txt` holds `TxtStrings` (`value`, `lengths`), the character-strings
+    of each TXT record as served (section 8.5); `Answer`'s `PartialEq` does not compare it.
   - `InspectorError` (variants `Config`, `InvalidInput`, `NoNameServers`, `TooManyNameServers`,
     `Timeout`, each `#[non_exhaustive]`) with `is_retryable`. The errors are produced by the
     inspector only, so they have no public constructors.
@@ -61,10 +62,12 @@ source file under `dev/zonewright/src/inspector/`:
   - `InspectorConfig` and its `Default`. Every field carries its default and its range in its
     rustdoc; the limits of the section 8.8 table are the fields `resolvers`, `query_timeout`,
     `ns_cache_ttl`, `max_servers`, `discovery_timeout`, `max_questions`, `max_questions_per_round`
-    and `max_cname_links`; `root_unreachable_ttl` is the setting of section 8.12.
+    and `max_cname_links`; `root_unreachable_ttl` is the setting of section 8.12; `servfail_retries`
+    is the repeat after SERVFAIL of section 8.6; `report_no_route` is the report of a question that
+    cannot be sent, `NotAsked::NoRoute` (section 8.4).
   - The constants `InspectorConfig::QUESTIONS_CEILING`,
-    `InspectorConfig::QUESTIONS_PER_ROUND_CEILING`, `InspectorConfig::QUESTIONS_IN_FLIGHT` and
-    `InspectorConfig::CNAME_LINKS_CEILING`.
+    `InspectorConfig::QUESTIONS_PER_ROUND_CEILING`, `InspectorConfig::QUESTIONS_IN_FLIGHT`,
+    `InspectorConfig::CNAME_LINKS_CEILING` and `InspectorConfig::SERVFAIL_RETRIES_CEILING`.
   - `PUBLIC_RESOLVERS`, `ROOT_SERVERS`, `NsDiscovery` (variants `Recursive`, `Static`, `Iterative`,
     and the constructor `from_root`), `NsSource`, `IpFamilies`.
   - `NameServer` (`new`, `query_addr`), `NotAsked`, `AddressRefusal`. `NotAsked`, `AddressRefusal`
@@ -76,7 +79,8 @@ source file under `dev/zonewright/src/inspector/`:
   - `WaitOptions` (`new`, and the constant `WaitOptions::MIN_INTERVAL`), `ServerReport`, `Report`.
     The default and the range of `interval` and `jitter_percent` are in their rustdoc. `Report` has
     the fields `source`, an `NsSource`, `deadline_reached` (section 8.11) and `from_delegation`
-    (section 8.12).
+    (section 8.12), and `no_route_ignored` (section 8.6); `ServerReport` has `servfail_retries`, the
+    repeats after SERVFAIL sent to the server in the last round (section 8.6).
 - `src/inspector/within.rs`:
   - `Within` with `remaining`, `name_servers`, `discover`, `discover_zone_of`, `resolve`,
     `query_server`, `query_recursive`, `observe`, `observe_at`, `wait` and `wait_at`, and
@@ -97,19 +101,21 @@ most 512 bytes without control characters.
 `InspectorError::is_retryable` answers whether repeating the same call later can succeed without a
 change of the configuration, the request or the zone's delegation:
 
-| Variant              | Retryable                                                                  |
-| -------------------- | -------------------------------------------------------------------------- |
-| `Config`             | no: the configuration has to change                                        |
-| `InvalidInput`       | no: the request has to change                                              |
-| `NoNameServers`      | yes, unless the cause is `NotDelegated`; a failed discovery is not cached  |
-| `TooManyNameServers` | no: the delegation or the limits have to change                            |
-| `Timeout`            | yes, unless the report holds a server that was waited for and is not asked |
+| Variant              | Retryable                                                                       |
+| -------------------- | ------------------------------------------------------------------------------- |
+| `Config`             | no: the configuration has to change                                             |
+| `InvalidInput`       | no: the request has to change                                                   |
+| `NoNameServers`      | yes, unless the cause is `NotDelegated`; failures are not cached (but see 8.12) |
+| `TooManyNameServers` | no: the delegation or the limits have to change                                 |
+| `Timeout`            | yes, unless the report holds a server that was waited for and is not asked      |
 
 `NoNameServers` carries, beside the detail for a person, a `cause` for code, a `DiscoveryFailure`,
-and `remembered`, which is `Some(age)` when the call asked nothing because the inspector remembered
-that the root was found unreachable that long ago (section 8.12, off by default) and `None` for a
-failure the call established itself. Its `zone` is the zone asked for, or the name given to
-`discover_zone_of` while the zone of that name is not known:
+`remembered`, which is `Some(age)` when the call asked nothing because the inspector remembered that
+the root was found unreachable that long ago (section 8.12, off by default) and `None` for a failure
+the call established itself, and `answered_unlike_a_root`, which with `RootUnreachable` says that a
+root address answered with a message a root server does not send, as opposed to silence (section
+8.12). Its `zone` is the zone asked for, or the name given to `discover_zone_of` while the zone of
+that name is not known:
 
 | Cause             | Produced by             | Meaning                                                                                            |
 | ----------------- | ----------------------- | -------------------------------------------------------------------------------------------------- |
@@ -190,7 +196,8 @@ returns with the list and a `Report` repeats (section 8.11).
      address and the de-obfuscated client address), and an ISATAP interface identifier
      (`0:5efe:a.b.c.d`; the universal/local and group bits of its first octet are free, so
      `100:5efe:`, `200:5efe:` and `300:5efe:` count too; RFC 5214 section 6.1) under any global
-     prefix.
+     prefix other than Teredo's, whose last 64 bits are flags, a port and the client address rather
+     than an interface identifier.
    - Accepted on purpose, although the registries mark them not globally reachable: the
      documentation blocks (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`,
      `3fff::/20`). They are routed nowhere, so a query to them times out and satisfies nothing; they
@@ -218,8 +225,10 @@ returns with the list and a `Report` repeats (section 8.11).
    is `V4`, which halves the address lookups).
 7. The result is cached per zone for `ns_cache_ttl`, at most 256 zones (the oldest entry is
    evicted). Only a complete list is cached, entries that are not asked included; failures, and
-   whatever a failed discovery found before it failed, are not. Concurrent discoveries of one zone
-   are not merged; each is bounded on its own.
+   whatever a failed discovery found before it failed, are not. The one exception is turned on by
+   the application and holds no list: discovery from the root can remember that the root was
+   unreachable (`root_unreachable_ttl`, section 8.12). Concurrent discoveries of one zone are not
+   merged; each is bounded on its own.
 
 `NsDiscovery::Static` uses the given list as is, without the address filter and without the cache:
 the application chose those addresses. For `discover` it asks nobody; `discover_zone_of` asks the
@@ -300,6 +309,27 @@ address that cannot be asked is an `Answer::Failed` or an `Answer::Timeout` ther
   resolvers are asked in turn (discovery, section 8.3) the next one is asked; in the CNAME lookup
   (section 8.7) it is a missing vote. A referral with AA is read by its content, as from a name
   server.
+- A question that cannot be sent at all is told apart from one that is not answered. It cannot be
+  sent when opening the UDP socket for the address family fails with `EAFNOSUPPORT` (the host does
+  not support the family), or when connecting that socket or sending the first datagram fails with
+  `ENETUNREACH`, `EHOSTUNREACH` or `ENETDOWN` (`ErrorKind::NetworkUnreachable`, `HostUnreachable`,
+  `NetworkDown`): the host has no route to the network or the host of the address, or its network is
+  down. These are errors of the host, returned before anything leaves it; an IPv6 address on a host
+  without an IPv6 default route gives `ENETUNREACH` at the connect. The standard library has no
+  `ErrorKind` for `EAFNOSUPPORT`, so it is recognized by its number on the targets where the number
+  is known (the values of the `libc` crate for Linux, Android, the BSDs and Apple, `WSAEAFNOSUPPORT`
+  for Windows); elsewhere it stays an ordinary network failure. An error after the first datagram
+  left (sending the second one, receiving, the TCP retry) is never read this way, because the server
+  may have received the question: an ICMP error that a connected UDP socket reports on a later call
+  says that something on the path refused it, not that the host could not send. A host with a route
+  whose packets are lost further on cannot be told from a silent server and gets `Timeout`. The
+  transport reports the case as `Failure::Unsendable` with the text a network failure has; by
+  default the answer is `Failed` with that text, exactly as before. With
+  `InspectorConfig::report_no_route` (off by default) a question of a round (`observe`,
+  `observe_at`, `wait`, `wait_at`, the links of `resolve`) that cannot be sent is
+  `NotAsked(NotAsked::NoRoute)` instead; discovery, `query_server` and the resolvers keep `Failed`.
+  The server keeps its `NameServer` value (`not_asked` stays `None`): whether a question can be sent
+  is known only when one is, and it can change between rounds.
 - The inspector does not validate DNSSEC and does not use DoT or DoH.
 
 ### 8.5 Values
@@ -317,6 +347,16 @@ form, so an unusual target does not fail. Only RDATA that is malformed for its t
 
 The result compares directly with what a provider client returns for the same record, which is the
 point of section 4.
+
+How a TXT record was cut into character-strings is not part of its value (section 4.4), but an
+application that diagnoses a zone may want to see it. `Answer::Records` therefore carries
+`served_txt`: for an answer of type TXT, one `TxtStrings` per record of the answer in the order the
+server sent them, a value sent twice included, each with the value (the same `RecordData` as in
+`records`) and the length of each of its character-strings as served. It is empty for every other
+type and for an answer built with `Answer::records`. It takes no part in comparing answers: the
+`PartialEq` of `Answer` compares `ttl` and `records` of `Records` and ignores `served_txt`, and no
+condition reads it, so a value served as `"ab" "cd"` and one served as `"abcd"` are the same value
+in every answer, wait and comparison with a provider's value, as before the field existed.
 
 "Any type" includes the ones a zone check reads. `tests/inspector.rs` reads TXT, A, AAAA, MX, CNAME,
 SRV, CAA, NS and TLSA through `observe` and compares each value with what `RecordData::parse` gives
@@ -349,7 +389,8 @@ non-canonical value is `InvalidInput`. `Present` and `Absent` need at least one 
    request sends nothing. Discover the servers.
 2. A round asks every server that is asked every question, at most 128 questions at a time (each
    bounded by `query_timeout`, each holding one socket), evaluates the expectations and builds the
-   report, with a row for every server that is not asked (section 8.2).
+   report, with a row for every server that is not asked (section 8.2). With `servfail_retries` set,
+   a question answered SERVFAIL is asked again within the round (below).
 3. If every server satisfies every expectation in this round: `Ok(report)`. With
    `ignore_unaskable_name_servers`, "every server" is every server that is asked, and at least one
    server must be asked: a zone none of whose servers can be asked never succeeds and runs to the
@@ -357,7 +398,15 @@ non-canonical value is `InvalidInput`. `Present` and `Absent` need at least one 
    out; a server that was asked and timed out, refused, failed or disagreed always counts. A success
    with servers left out is logged at `WARN` with their number. The option exists for zones such as
    one with an IPv6-only name server observed over IPv4; it is off by default because a resolver
-   elsewhere may ask exactly the server that was left out.
+   elsewhere may ask exactly the server that was left out. With `report_no_route` on as well
+   (section 8.4), the option also leaves out, round by round, a server none of whose questions in
+   that round could be sent (every answer `NotAsked(NoRoute)`), and `Report::no_route_ignored`
+   counts them in the last round. A server with an address in each family and a route for one of
+   them is waited for at that address, so a wait over `IpFamilies::Both` on a host without IPv6 is
+   decided by the IPv4 addresses. A server some of whose questions could be sent is not left out. It
+   is a second opt-in rather than a wider `ignore_unaskable_name_servers` because an application
+   that already turned that option on was told that only servers known before any query to be
+   impossible to ask are left out; widening it would let its waits succeed where they failed before.
 4. If the time since the start is at least `timeout`: `Err(Timeout { report })`.
 5. Sleep `interval`, varied uniformly by ±`jitter_percent`, but not past the deadline; go to 2. If
    less time is left than the shortest pause the jitter allows (`interval` less `jitter_percent`),
@@ -371,6 +420,53 @@ round (at most `ceil(servers × questions / 128) × query_timeout`) plus discove
 every server again, so a server that had the value and lost it is seen (the earlier implementation
 stopped asking a server once it was satisfied, which is acceptable only for a value that is about to
 be consumed). A wait for several zones is several calls, which the application may run concurrently.
+
+#### Repeating a question after SERVFAIL
+
+`InspectorConfig::servfail_retries`, default 0, at most 3 (`SERVFAIL_RETRIES_CEILING`). Decided by
+the maintainer on 2026-12-07 as a setting that is off by default (decision 130 of section 13.3):
+during the live verification one provider's authoritative servers answered SERVFAIL to 10 to 25
+percent of the questions while answering the others correctly, and a wait that needs every server to
+agree in one round kept missing although each server was right most of the time. With servers that
+fail independently, the chance that a round of `n` questions is free of SERVFAIL falls as
+`(1 - p)^n`; one repeat makes the failure of a question `p²`.
+
+Within one round, a question a server answers with SERVFAIL is asked again at that server, at once,
+up to `servfail_retries` times, until the answer is something else. The rules:
+
+- The rounds of `observe`, `observe_at`, `wait`, `wait_at` and the links of `resolve` (which runs
+  `observe_at` per link), also through `Within`. Not discovery, `query_server`, `query_recursive` or
+  the CNAME lookup. Discovery already moves on to the next resolver, root or server of a cut when
+  one fails, has its own bounds (160 questions from the root, `discovery_timeout`) that repeats
+  would spend, and does not need every server to agree. A resolver's SERVFAIL is usually its own
+  failure to reach the zone, which it may cache (RFC 9520), so an immediate repeat seldom helps.
+  `query_server` is one question to an address of the caller's choice, which the caller repeats as
+  it likes.
+- Only SERVFAIL. A timeout already has the half-time datagram of section 8.4; REFUSED,
+  `NotAuthoritative` and the other answers are statements a repeat in the same moment would not
+  change.
+- At once, without a pause. The failures observed were independent from one question to the next; a
+  pause would spend the question's time (next item) with nothing to show that it helps, and a server
+  that keeps failing is asked again in the next round, after `interval`.
+- To the same address and no other. A server that is not asked is not asked by a repeat either, so
+  the address policy holds as before. Each repeat is a question of its own (a new socket, a new ID,
+  its own `DEBUG` event), and it holds the place of its question among the 128 in flight.
+- The question and its repeats share one `query_timeout`, counted from the first question, and the
+  deadline of `Within`: no repeat is sent once either has passed, and a repeat is cut when either
+  passes. The bound of a round, `ceil(asked servers × questions / 128) × query_timeout`, and with it
+  the bound of a wait and every budget of `Within`, are therefore the same as without the setting.
+  The cost is that a repeat after a slow SERVFAIL has less time than a question of its own.
+- The answer of the row is that of the last repeat. A repeat that has no answer in the time left
+  (`Timeout`) leaves the SERVFAIL as the answer: that is what the server said, and a timeout would
+  hide it.
+- `ServerReport::servfail_retries` counts the repeats sent to a server in the last round of a wait,
+  so an application sees that a satisfied server needed them. `observe` returns its rows as pairs
+  and has no place for a count; the setting applies to it all the same.
+
+The load: a server that answers SERVFAIL to everything is asked each question up to
+`1 + servfail_retries` times per round, so a round sends up to four times `max_questions_per_round`
+questions at the ceiling, all the repeats to servers that answered SERVFAIL. With the setting at 0
+the round asks each question once, as before; a unit test counts the questions.
 
 ### 8.7 CNAME lookup by quorum
 
@@ -470,7 +566,8 @@ it is reported as a lookup error.
 | Concurrent address lookups during discovery | 8                                                                                      |
 | Expectations or questions per call          | `max_questions`, default 32, at most 256                                               |
 | Questions per round                         | asked servers × questions ≤ `max_questions_per_round`, default 1024, at most 8192      |
-| Network exchanges per round                 | at most 3 × `max_questions_per_round`                                                  |
+| Repeats of a question after SERVFAIL        | `servfail_retries`, default 0, at most 3, within the question's `query_timeout`        |
+| Network exchanges per round                 | at most 3 × (1 + `servfail_retries`) × `max_questions_per_round`                       |
 | Time for one round                          | at most `ceil(max_questions_per_round / 128) × query_timeout`; 24 s with the defaults  |
 | Questions of a round in flight at once      | 128                                                                                    |
 | Pause between rounds                        | `interval` ≥ 1 s, ± up to 50 % jitter                                                  |
@@ -504,11 +601,12 @@ Points this section left open, as implemented:
 
 - An NXDOMAIN answer that carries a CNAME for the asked name is reported as a CNAME answer, not as
   absence (RFC 6604): the name exists. `Absent` and an empty exact set therefore never hold for it.
-  This holds for answers that are not followed: from a name server, and in the CNAME lookup. Where a
-  chain inside a resolver's answer is followed (`query_recursive` and the address lookups of
-  discovery, section 8.4), the response code describes the last name of the chain (RFC 6604), so a
-  chain that ends at a name that does not exist is `NxDomain`, and one that ends at a name without
-  the asked type `NoData`, both about that last name. The waits never follow a chain.
+  This holds for answers from a name server. In the CNAME lookup, which asks for the CNAME itself,
+  such an answer contradicts itself and is `Failed`, a missing vote (section 8.7). Where a chain
+  inside a resolver's answer is followed (`query_recursive` and the address lookups of discovery,
+  section 8.4), the response code describes the last name of the chain (RFC 6604), so a chain that
+  ends at a name that does not exist is `NxDomain`, and one that ends at a name without the asked
+  type `NoData`, both about that last name. The waits never follow a chain.
 - An error answer without a question section is accepted when its ID matches the query; otherwise a
   FORMERR answer to an EDNS query could never trigger the retry without EDNS. The same holds for a
   NOERROR answer with the TC flag, which otherwise would end in a timeout instead of the TCP retry.
@@ -523,12 +621,12 @@ Points this section left open, as implemented:
   have no wire form for the question's type, pseudo-types and meta-types, more than `max_questions`
   questions in a call or more than `max_questions_per_round` in one round. Refused as configuration
   errors: zero timeouts, `max_servers` of zero, `max_questions` outside 1 to 256,
-  `max_questions_per_round` below `max_questions` or above 8192, more than 16 resolvers, a resolver
-  listed twice, recursive discovery without resolvers, an empty static list, a static list longer
-  than `max_servers` or with an entry that is not asked, discovery from the root without a root
-  hint, with more than 32 of them or with none in the configured address families, and a resolver,
-  static name-server or root-hint address with port 0, the unspecified address or a multicast
-  address (section 8.3).
+  `max_questions_per_round` below `max_questions` or above 8192, `max_cname_links` above 16,
+  `servfail_retries` above 3, more than 16 resolvers, a resolver listed twice, recursive discovery
+  without resolvers, an empty static list, a static list longer than `max_servers` or with an entry
+  that is not asked, discovery from the root without a root hint, with more than 32 of them or with
+  none in the configured address families, and a resolver, static name-server or root-hint address
+  with port 0, the unspecified address or a multicast address (section 8.3).
 - The values of an answer are deduplicated and sorted; a TTL with the high bit set is read as zero
   (RFC 2181 section 8); in `wait`, identical questions are asked once per round (`observe` asks each
   question it is given).
@@ -552,7 +650,9 @@ Events, target `zonewright::inspector`:
 - `WARN`, one per discovered name server that is not asked: the zone, the NS name, the address when
   there is one, and the reason.
 - `WARN`, one per wait that succeeds with servers that are not asked left out (section 8.6): the
-  zone, the number left out, the rounds and the elapsed time in milliseconds.
+  zone, the numbers left out (`unaskable_ignored`, and `no_route_ignored` for servers no question
+  could be sent to, section 8.4), the rounds and the elapsed time in milliseconds. A question that
+  could not be sent has the kind `failed` in its query event, whatever `report_no_route` says.
 
 NS names and their addresses are public delegation data, not secrets (hard rule 1 concerns secrets).
 No event carries a value of a record the application asks about, and none carries a question name
@@ -693,7 +793,10 @@ that were answered, and has to share the remaining time between its calls by han
 
 `NsDiscovery::Iterative(roots)` finds the name servers of a zone by following the delegations from
 the root servers, asking no resolver. `NsDiscovery::from_root()` is that discovery with the
-compiled-in root hints; an application that runs its own root, or a test, gives its own list.
+compiled-in root hints; an application that runs its own root, or a test, gives its own list. What
+answers there is held to what a root server answers with authority (below, "What a root server
+answers with authority"): a stub that answers every zone with authority itself is a static list, not
+a root.
 
 Root hints. `ROOT_SERVERS` holds the IPv4 and IPv6 addresses of the thirteen root servers on port
 53, from the root hints file IANA publishes (<https://www.internic.net/domain/named.root>, last
@@ -712,14 +815,16 @@ For a zone, in place of steps 1 and 3 of section 8.3:
    answer is read as from a name server (section 8.4), and one of three things follows:
    - An answer with the AA flag ends the walk: the NS records owned by the zone are its NS names. An
      authoritative NXDOMAIN, an authoritative answer without NS records, or a CNAME, means that the
-     name is not a delegated zone: `NoNameServers` with the cause `NotDelegated`.
+     name is not a delegated zone: `NoNameServers` with the cause `NotDelegated`. From a server of
+     the root only an answer a root server gives counts as authoritative (below, "What a root server
+     answers with authority"); any other is read as an answer that is not a referral.
    - A referral moves the walk one zone cut down: an answer without AA whose answer section is empty
-     and whose authority section holds NS records and no SOA. A server that answers the question for
-     a delegation's NS records with those records in the answer section, without AA, is read the
-     same way. The NS records must have one owner, and that owner must be strictly below the cut
-     whose server answered and at or above the asked name. A referral upward, sideways or to the
-     same cut is not followed, so a walk has at most as many steps as the name has labels and cannot
-     loop.
+     and whose authority section holds NS records and no SOA. An answer without AA that holds the NS
+     records in the answer section is not a referral and is not followed: a resolver that intercepts
+     the root's addresses answers in that shape. The walk moves on to the next server of the cut.
+     The NS records must have one owner, and that owner must be strictly below the cut whose server
+     answered and at or above the asked name. A referral upward, sideways or to the same cut is not
+     followed, so a walk has at most as many steps as the name has labels and cannot loop.
    - Anything else (no answer, a refusal, a failure, an answer without AA that is not such a
      referral) moves on to the next server of the same cut. When no server of a cut is left, the
      walk has failed; at the root the cause is `RootUnreachable`. At the root the walk also stops
@@ -828,6 +933,64 @@ resolvers" for the list of servers itself keeps a second `Inspector` with `NsDis
 which costs nothing until it is used (no socket is opened at construction), and calls it when the
 first one fails with `RootUnreachable`.
 
+What a root server answers with authority. A network that redirects port 53 to a resolver of its own
+answers at the addresses of the root servers. When that resolver also serves local data (unbound
+`local-data`, a split-horizon zone), it answers questions about those names with the AA flag. The
+walk took any authoritative answer as the end of the walk at any cut, the root included, so
+`discover`, `discover_zone_of` and `resolve` returned the local data with `NsSource::Iterative` and
+no `RootUnreachable`: the opposite of what this section promises. Found by an application's review
+of the release on 2026-12-07; the interception test covered only answers without AA.
+
+A root server is authoritative for the root zone and for the zones it serves beside it. The root
+zone holds the root's own records and, per top-level domain, its delegation: the NS set, which a
+root server gives as a referral without AA, and the DS set, which it gives with authority. So from a
+server of the root an authoritative answer (records, a CNAME, NODATA, NXDOMAIN) is taken only when
+
+- the asked name is the root or a top-level name (one label), whatever the answer: the root zone's
+  own data, or the data of a top-level zone the root servers serve themselves (`arpa` has been one);
+- the asked name is at or below `root-servers.net`, whatever the answer: the zone that holds the
+  names of the root servers, `a.root-servers.net` to `m.root-servers.net` as the root hints file
+  names them, is served by the root servers, and the walk needs the addresses in it to discover the
+  root zone itself (`discover` of `.`, and `discover_zone_of` for a name under a top-level domain
+  that does not exist);
+- or the answer is NXDOMAIN whose authority section holds the SOA of the root and no other: the root
+  zone says that the name's top-level domain does not exist, which holds for every name below it
+  (RFC 2308 section 3: the negative answer of an authoritative server carries the SOA of its zone).
+
+Any other authoritative answer from a server of the root (records, a CNAME or NODATA about a name
+below a top-level domain, an NXDOMAIN with the SOA of another zone or without one) is not a root
+server's. It is read like an answer without AA that is not a referral: nothing to go on, the next
+root hint is asked, and when no root hint gives a usable answer the walk fails with
+`RootUnreachable`, which is noted for `root_unreachable_ttl` like any other failure at the root. The
+detail names the kind `authoritative_below_a_top_level_domain` and says that something other than a
+root server answers at the root's addresses; it quotes no record. Like the other answers that cost
+no time it does not count toward the two silent root servers below: a network that intercepts DNS
+answers every hint at once, and a hint it does not intercept may still be reached.
+
+The cost of the rule, and what is not covered. Taken on purpose: a one-label name is answered with
+authority by an intercepting resolver too, and is taken (`discover` of a local top-level zone such
+as `lan` can read that zone's NS set from it; the addresses of its name servers, below the top-level
+name, are then not taken, so the discovery still fails at the root, unless those names are
+themselves of one label). Not established offline: whether the root servers still serve `arpa` (RFC
+9120 sets out to separate its service from the root's; whether that is complete was not checked).
+Where they do, a name of more than one label directly in the `arpa` zone is answered with authority
+and passed over, so discovering the `arpa` zone itself can fail at the root; names below its
+delegations (`in-addr.arpa`, `ip6.arpa`, and every reverse zone under them) get referrals and are
+not affected. The rule is not widened for `arpa`: a resolver that serves the reverse zones of
+private ranges as local zones, which unbound does by default, would be taken for the root. A stub
+configured as the root hint that answers every zone with authority itself, as the repository's own
+tests used before, now fails the same way: such a stub is a `NsDiscovery::Static` list (section
+8.3), and a stub root serves what a root serves (the tests of the repository do that).
+
+Below the root there is no such rule, and none is needed for the walk to hold together. A server is
+asked only about names at or below the cut whose servers it was named among: a walk starts at the
+deepest cut known that holds the name, and a referral is followed only to a cut strictly below the
+last one and at or above the name. That is the general form of "a server of zone Z does not speak
+for names outside Z", and it holds by construction. Within its cut a server may answer with
+authority for any name: a server that serves a parent and a child answers for the child without a
+referral (section 8.13), and which other zones a provider's servers hold is not known in advance.
+Only the root's content is fixed and public.
+
 A root that cannot be reached. Two things were added for an application that falls back to resolvers
 when the root gives nothing (asked for on 2026-12-06, with sections 8.13 and 8.14).
 
@@ -852,7 +1015,34 @@ same cause and sends nothing. The error says so: `remembered` of `NoNameServers`
 the detail gives the age and what the original failure said. A list that is still in the name-server
 cache is returned as before, since no discovery runs for it. Nothing else is remembered: not a
 discovery that the discovery timeout or the deadline of a call ended (the cause is then `TimedOut`,
-and a deadline says nothing about the root), and no failure about a single zone.
+and a deadline says nothing about the root), and no failure about a single zone. A root server that
+gives a referral or an answer the walk takes clears what was remembered: that can only be a
+discovery that was already under way when another one failed, and its answer is newer than the
+failure (added 2026-12-07, after the application's review; before, the failure stayed for the whole
+period). `Inspector::root_unreachable()` returns the age of what is remembered, or `None`, and asks
+nothing, so an application can choose the source of a check before it starts.
+
+Third, the error tells an intercepted root from a silent one (asked for on 2026-12-07 by the same
+application, which reports the state of a network). `NoNameServers` has a field
+`answered_unlike_a_root: bool`: with the cause `RootUnreachable`, true when at least one root
+address answered the walk's question with a DNS message, and false when every root address that was
+asked stayed silent or gave a network error. Any message that arrives from a root address in a walk
+that then fails at the root is one a root server does not send: every question of a walk is about a
+name at or below a top-level domain, a root server answers it with a referral toward the name or,
+for the names above, with authority, and the walk takes both. So the messages that set the flag are
+an answer without AA that is no usable referral (a resolver answering in the root's place), an
+authoritative answer the rule above does not take, `REFUSED`, `SERVFAIL` and any other error code. A
+timeout, a network error and a question that could not be sent (section 8.4) do not. The flag claims
+only what the inspector sees, an answer a root server would not give, and not who gave it; some root
+addresses may have been silent besides. It is the walk's own record of what came back, the same
+knowledge that puts the kind `authoritative_below_a_top_level_domain` into the detail, now in a form
+code can read. The remembered failure keeps the flag with its time and detail, so an error with
+`remembered` set says the same as the one that was remembered. With any other cause the flag is
+false. A field and not a new `DiscoveryFailure` variant: an application that matches
+`RootUnreachable` today would stop seeing the intercepted case, which is a change of behavior; and
+`DiscoveryFailure::RootUnreachable` is a unit variant of a `Copy` enum, which cannot gain a field
+without breaking every pattern that names it. `NoNameServers` is `#[non_exhaustive]`, so a field is
+additive.
 
 Why it is in the crate and not in the application: the place where the failure is known is inside
 every call that discovers, so an application could only do the same by wrapping each call and
@@ -861,6 +1051,12 @@ a failed discovery is not cached, and an application that repeats a call after `
 expects the root to be asked. An application that falls back to resolvers sets 60 s, which is what
 the implementation it replaces used. What is remembered is the cause of the walk that failed, as
 above: a walk for the address of one name server that got nothing from the root sets it too.
+
+A known limit, kept on purpose (decided by the maintainer on 2026-12-07): discoveries that run at
+the same moment are not coalesced, so each of them pays the detection itself (two root servers, each
+up to its timeout) until the first one has finished; with `root_unreachable_ttl` set, every
+discovery that starts after that is answered from the memory at once. Shared waiting state for a
+rare failure mode was rejected as not worth its cost.
 
 Not done, and why: no priming query and no cache of delegations across discoveries (the finished
 list is cached for `ns_cache_ttl`, and a discovery is short); no parallel questions (above); no
@@ -937,7 +1133,10 @@ The search is part of the discovery: it runs within `discovery_timeout` and the 
 call, counts against the 160 questions of a descent, asks one question at a time, and its questions
 go through the address policy like the others. Errors are those of `discover`, with the name in the
 `zone` field while the zone is not known. `NotDelegated` does not arise: every name belongs to some
-zone.
+zone. Once the zone is found, its NS set is asked of the servers that named it; servers that then
+answer with authority that it has no NS set, or that it is a CNAME, contradict their own answer, and
+that failure is `Other` (retryable), with the zone in the `zone` field. Before 2026-12-07 it came
+out as `NotDelegated`, which an application reads as a statement about the name and does not retry.
 
 The cache. The zone found for a name is kept beside the list of the zone (at most 256 names, the
 oldest evicted; not for a static list; only when the list itself is cacheable), so a second look at

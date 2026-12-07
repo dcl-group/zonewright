@@ -34,11 +34,18 @@
 //!   unless the name's leftmost label begins with an underscore. The client adds the subdomain
 //!   when a create asks for it and never deletes one (`subdomains.rs`).
 //! - The provider puts a TXT record `v=spf1 include:_spf.timeweb.ru ~all` at every new
-//!   subdomain. The client deletes the one made for a subdomain it added, right away, and
-//!   leaves every other TXT record alone (`subdomains.rs`, with the window this leaves).
-//! - For a name without TXT records of its own the provider's name servers serve that SPF text
-//!   although the API lists no such record, so a TXT query for such a name is not empty
-//!   (`subdomains.rs`).
+//!   subdomain, and the client leaves it there: it deletes no record it did not write. An
+//!   application that wants only its own values in that TXT rrset removes the provider's value
+//!   with `remove_txt_value`. A DNS-01 challenge name needs no subdomain and gets no such record.
+//! - A CNAME at a name that needs a new subdomain is created as asked and leaves the provider's
+//!   TXT record next to it. The API accepts the pair; the client refuses a later write of that
+//!   CNAME set before any request until the TXT record is gone, which the application removes
+//!   with `delete_rrset` of the TXT rrset at that name (or `remove_txt_value`). A name that begins
+//!   with an underscore or already is a subdomain gets no such record (`subdomains.rs`).
+//! - At the zone's own name the name servers were seen to serve that SPF text although the API
+//!   listed no TXT record there; after a TXT record at the zone was created and deleted, they
+//!   served none. At a name below the zone whose TXT values were removed they answered
+//!   NXDOMAIN (live run of 2026-12-06; `subdomains.rs`).
 //! - `list_rrsets` cannot find a record of a type other than TXT at a name that is neither the
 //!   zone nor one of the domain's subdomains, such as a CNAME at `_acme-challenge.www`;
 //!   `get_rrset` and every write do find it (`records.rs`).
@@ -54,8 +61,8 @@
 //! - Every record has a TTL of its own: the provider gives 600 to one written without a TTL, so
 //!   there is no "provider's default" to ask for, and the `ttl` setting defaults to 600
 //!   (`records.rs`).
-//! - A change took up to fifteen minutes to reach the slowest of the zone's name servers (869 s
-//!   in the longest wait observed), hence the default propagation timeout of 1200 s
+//! - A change took up to fifteen minutes to reach the slowest of the zone's name servers (871 s
+//!   in the longest wait observed), hence the default propagation timeout of 1800 s, twice that
 //!   (`meta.rs`).
 
 pub(crate) mod meta;

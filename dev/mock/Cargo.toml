@@ -65,7 +65,7 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "ne
 
 # http
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query", "form"], optional = true }
-serde_json = { version = "1.0.154", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 
 # acme_dns, selectel_v2, vk_cloud
 serde = { version = "1.0.229", features = ["derive"], optional = true }

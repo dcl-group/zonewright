@@ -31,10 +31,11 @@
 //! `GET /zones?name=<a name the account does not hold>` `200` with an empty `result` and
 //! `result_info` `{"page":1,"per_page":20,"total_pages":0,"count":0,"total_count":0}`. So a
 //! records call under an identifier the API does not know is refused like a call the token
-//! may not make, and a missing zone shows only in the lookup by name. The identifier of a zone
-//! that was deleted could not be observed (the token could not create a zone); that it is
-//! answered like an unknown one is inferred. A `404` for a zone path was never seen; the client
-//! still reads it as "no such zone".
+//! may not make, and a missing zone shows only in the lookup by name. A later probe of plain
+//! requests the same day, with a token that could create zones, created a zone, deleted it and
+//! asked under its identifier: the record listing and a create were both answered `403` with
+//! code 10000, as for an unknown identifier, and the lookup by name found nothing. A `404` for
+//! a zone path was never seen; the client still reads it as "no such zone".
 //!
 //! The read phase (`records.rs`, `fetch`) therefore treats a refusal of a read made with a
 //! cached identifier as a possibly stale identifier: the cache entry is dropped and the zone
@@ -378,7 +379,7 @@ impl Api {
             .http
             .send(&Request::new(Method::POST, url).json(record)?)
             .await?;
-        Ok(self.written(&response))
+        self.written(&response)
     }
 
     /// Changes the fields of one record that `patch` names. Sent once, like every write that is
@@ -403,7 +404,7 @@ impl Api {
             .http
             .send(&Request::new(Method::PATCH, url).json(patch)?)
             .await?;
-        Ok(self.written(&response))
+        self.written(&response)
     }
 
     /// Deletes one record by its identifier. Repeating it is safe, so the transport may.
@@ -426,25 +427,36 @@ impl Api {
             .http
             .send(&Request::new(Method::DELETE, url).idempotent())
             .await?;
-        Ok(self.written(&response))
+        self.written(&response)
     }
 
-    /// The outcome of a write. An answer in the 2xx class whose envelope says `success: false`
-    /// is a refusal.
-    fn written(&self, response: &Response) -> Written {
+    /// The outcome of a write. An answer in the 2xx class is the write done only when its body
+    /// is the envelope with `success: true`; with `success: false` it is a refusal. Any other
+    /// 2xx answer (no envelope, no `success` flag, not JSON) is `Error::Protocol` with
+    /// `maybe_applied`: the provider took the request, and what it did is not known.
+    // Source: the schema, every success answer is the envelope with the required `success`
+    // (`api-response-common`). A 2xx answer without it was never observed.
+    fn written(&self, response: &Response) -> Result<Written, Error> {
         if response.is_success() {
-            let failed = serde_json::from_slice::<Envelope<serde_json::Value>>(response.body())
-                .is_ok_and(|e| e.success == Some(false));
-            return if failed {
-                Written::Refused(self.http.reject(response))
-            } else {
-                Written::Done
+            let success = serde_json::from_slice::<Envelope<serde_json::Value>>(response.body())
+                .ok()
+                .and_then(|e| e.success);
+            return match success {
+                Some(true) => Ok(Written::Done),
+                Some(false) => Ok(Written::Refused(self.http.reject(response))),
+                None => Err(Error::Protocol {
+                    detail: self.http.detail(&format!(
+                        "status {}: the provider's answer to a write lacks the success flag",
+                        response.status()
+                    )),
+                    maybe_applied: true,
+                }),
             };
         }
         if response.status() == 404 {
-            return Written::NotFound;
+            return Ok(Written::NotFound);
         }
-        Written::Refused(self.refusal(response))
+        Ok(Written::Refused(self.refusal(response)))
     }
 
     /// Reads every page of a listing. `url` builds the URL of a page. A `404` is

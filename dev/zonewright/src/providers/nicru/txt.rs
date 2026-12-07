@@ -40,8 +40,14 @@
 //!   the zone again: no staged changes clears the mark, staged changes are this edit and are
 //!   committed (`Nicru::settle_failed_edit`).
 //!
-//! TXT dialect (design sections 4.4 and 11.2): read `Raw`, write `Raw`. The API carries each
-//! character string as the text of a `string` element; only plain values are written.
+//! TXT dialect (design sections 4.4 and 11.2): read `Raw`, write `Raw`. The API takes the text of
+//! each `string` element literally as one character-string (observed against the live API of
+//! nic.ru on 2026-12-07; `records.rs`, note 3, has the list). A value is written as the record
+//! level writes it (`records::txt_strings`): its text, XML-escaped, in strings of at most 255
+//! octets, so what one level writes reads back as the same value at both. A value that cannot be
+//! written so (empty, a space at either end, octets that are not valid UTF-8, control
+//! characters) is refused before any request ([`TxtBase::check_value`]), which is why
+//! `Capabilities::txt_plain_only` is false.
 //!
 //! TTL: the API stores a TTL on every record; one without `<ttl>` has the zone's default and
 //! reads as the provider's default. A record added to an existing set gets the smallest
@@ -59,15 +65,12 @@ use crate::record::{Txt, TxtDialect};
 use crate::redact::Detail;
 use crate::values::{PerRecord, PerRecordRead, TxtBase, TxtRecord, WriteTtl};
 
-use super::api::TXT;
+use super::api::{Content, TXT};
 use super::client::{Commit, Nicru, rejected};
-use super::records::{api_ttl, read_ttl};
+use super::records::{api_ttl, read_ttl, txt_strings, unwritable_txt};
 
 /// How TXT text is read.
 const READ: TxtDialect = TxtDialect::Raw;
-
-/// How a value being added is written.
-const WRITE: TxtDialect = TxtDialect::Raw;
 
 /// Why a zone with foreign staged changes is refused.
 pub(super) const FOREIGN_CHANGES: &str = "the zone has staged changes that this client did not \
@@ -136,6 +139,10 @@ impl TxtBase for Op<'_> {
     fn locks(&self) -> &NameLocks {
         &self.client.locks
     }
+
+    fn check_value(&self, value: &Txt) -> Result<(), Error> {
+        txt_strings(value).map(|_| ()).ok_or_else(unwritable_txt)
+    }
 }
 
 impl PerRecord for Op<'_> {
@@ -180,11 +187,7 @@ impl PerRecord for Op<'_> {
         value: &Txt,
         ttl: WriteTtl,
     ) -> Result<(), Error> {
-        let text = WRITE.write(value).ok_or(Error::InvalidInput {
-            detail: Detail::constant("the TXT value cannot be written in this dialect"),
-            code: None,
-            maybe_applied: false,
-        })?;
+        let strings = txt_strings(value).ok_or_else(unwritable_txt)?;
         let owner = match name.relative_to(zone) {
             Some("") => "@",
             Some(relative) => relative,
@@ -198,7 +201,7 @@ impl PerRecord for Op<'_> {
         match self
             .client
             .api
-            .add_txt(&service, zone, owner, &text, ttl)
+            .add_record(&service, zone, owner, ttl, TXT, Content::Strings(&strings))
             .await
         {
             Ok(()) => self.client.commit_own(zone, &service, Commit::Write).await,

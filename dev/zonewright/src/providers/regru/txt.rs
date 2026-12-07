@@ -50,24 +50,37 @@
 //! - `back\slash` was accepted and listed as `back\slash`, and both name servers served
 //!   `backslash`: the backslash is lost between the listing and the name servers;
 //! - `"quoted"`, a text that begins and ends with a double quote, was accepted and then listed
-//!   and served as `quoted`: the quotes around a text are stripped when it is stored. A text with
-//!   a quote at one end only was not tried.
+//!   and served as `quoted`: the quotes around a text are stripped when it is stored.
+//!
+//! A third probe, on 2026-12-07 (`zone/add_txt`, the listing, both name servers five minutes
+//! later):
+//!
+//! - `"open quote` and `close quote"`, a quote at one end only, were listed and served as
+//!   written; `"part one" "part two"` was listed and served as `part one" "part two`: only a pair
+//!   of quotes around the whole text is stripped;
+//! - ` lead space` and `trail space ` were listed and served as `lead space` and `trail space`:
+//!   a space at either end is dropped; `two  spaces` kept both spaces;
+//! - `tab<TAB>here` was listed and served as `tabhere`: a tab is dropped; `ctrl<0x01>char` was
+//!   listed and served with the 0x01;
+//! - an empty `text` was refused with `NO_PARAM`; texts of 255, 256, 512 and 1024 characters
+//!   were accepted and served (in strings of 255), texts of 2048 and 4096 were refused with
+//!   `TEXT_TOOLONG`. Where between 1025 and 2048 the limit lies was not tried.
 //!
 //! So a DNS-01 value, which has `-` and `_`, is added as it is. The client sends a value of at
-//! least one octet whose octets are all printable ASCII (0x20 to 0x7E) other than `\`, with
-//! neither a space nor a `"` at either end, of any length (`records::sendable_txt`); a `"` inside
-//! the value is sent, and the capabilities do not say `txt_plain_only`. It refuses before any
-//! request:
+//! least one octet whose octets are all printable ASCII (0x20 to 0x7E) other than `\`, with no
+//! space at either end and not a `"` at both ends, of any length (`records::sendable_txt`); a `"`
+//! inside the value or at one end is sent, and the capabilities do not say `txt_plain_only`. It
+//! refuses before any request:
 //!
 //! - a value with `\`: the name servers would serve another text than the one asked for;
-//! - a value that begins or ends with `"`: the API changes a text with a quote at both ends, the
-//!   only case observed, and the two cases with a quote at one end are refused out of caution;
-//! - a value with an octet outside printable ASCII (refused by the API for Cyrillic letters;
-//!   control characters were not tried), an empty value, and a value with a space at either end
-//!   (neither was tried).
+//! - a value that begins and ends with `"`, and a value with a space at either end: the API
+//!   stores another text;
+//! - a value with an octet outside printable ASCII: refused by the API for Cyrillic letters, a
+//!   tab is dropped, and of the other control characters only 0x01 was tried;
+//! - an empty value, which the API refuses.
 //!
-//! Where the API's limit on the length lies was not observed (`TEXT_TOOLONG` is documented
-//! without a number); a longer text is sent and the API's refusal is `Error::InvalidInput`.
+//! A text longer than the API takes is sent, and the API's refusal (`TEXT_TOOLONG`) is
+//! `Error::InvalidInput`.
 //!
 //! Reading follows from the same observation: listed content with a `\` is not decoded into a
 //! value, because the name servers serve another text than the listing states and the rule
@@ -116,10 +129,8 @@ use super::api::TXT;
 use super::client::Regru;
 use super::records::{
     Kind, case_twin, check_removable, is_at, not_stored, removed_more, sendable_txt, shadows,
+    txt_read,
 };
-
-/// How TXT content is read.
-const READ: TxtDialect = TxtDialect::Auto;
 
 /// How a value being added is written.
 const WRITE: TxtDialect = TxtDialect::Raw;
@@ -210,7 +221,7 @@ impl PerRecord for Regru {
                     // Content with a backslash is not the text the name servers serve (module
                     // documentation): it is not decoded, so it never equals a value of ours.
                     value: (!content.contains('\\'))
-                        .then(|| READ.read(&content))
+                        .then(|| txt_read(&content).read(&content))
                         .flatten(),
                     // No TTL is stated or settable: the provider's.
                     ttl: Some(RrsetTtl::ProviderDefault),
@@ -235,7 +246,21 @@ impl PerRecord for Regru {
             code: None,
             maybe_applied: false,
         })?;
-        self.api.add_txt(zone, sub, &text).await?;
+        if let Err(e) = self.api.add_txt(zone, sub, &text).await {
+            // An add whose answer was lost (a timeout, a dropped connection) may have been
+            // applied: the zone is read, and a value listed now is the add done. Observed against
+            // the live API of reg.ru on 2026-12-07 (`live_regru_assumptions`): a `zone/add_cname`
+            // got no answer within the 30 s request timeout and its record was listed afterwards.
+            if e.maybe_applied()
+                && let Ok(PerRecordRead::Records(now)) = self.read(zone, name).await
+                && now
+                    .iter()
+                    .any(|record| record.handle == text || record.value.as_ref() == Some(value))
+            {
+                return Ok(());
+            }
+            return Err(e);
+        }
         // The API answers `success` for a text it does not store (module documentation), so the
         // zone is read again: the value has to be listed, or the add is not reported as done.
         let PerRecordRead::Records(now) = self.read(zone, name).await? else {
@@ -279,6 +304,18 @@ impl PerRecord for Regru {
         let PerRecordRead::Records(now) = self.read(zone, name).await? else {
             return Ok(());
         };
+        // The other records that were listed at the name before the removal have to be listed
+        // after it: how the API matches a content was observed for one case only
+        // (`records::removed_more`, which also says what the check cannot tell). The loss is
+        // looked for first, so that a removal that took another record and left the named one
+        // is reported as the loss it is.
+        let lost = before
+            .iter()
+            .filter(|content| **content != record.handle)
+            .any(|content| !now.iter().any(|r| r.handle == *content));
+        if lost {
+            return Err(removed_more());
+        }
         if now.iter().any(|r| r.handle == record.handle) {
             return Err(Error::Protocol {
                 detail: Detail::constant(
@@ -286,16 +323,6 @@ impl PerRecord for Regru {
                 ),
                 maybe_applied: false,
             });
-        }
-        // The other records that were listed at the name before the removal have to be listed
-        // after it: how the API matches a content was observed for one case only
-        // (`records::removed_more`, which also says what the check cannot tell).
-        let lost = before
-            .iter()
-            .filter(|content| **content != record.handle)
-            .any(|content| !now.iter().any(|r| r.handle == *content));
-        if lost {
-            return Err(removed_more());
         }
         Ok(())
     }

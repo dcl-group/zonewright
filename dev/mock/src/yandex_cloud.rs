@@ -100,7 +100,16 @@
 //!   seconds behind it, and with `exp - iat` up to 3600; `exp - iat` of 3660 is `401` with code
 //!   16 and "JWT should not be valid for longer than PT1H". The mock therefore sets no bound on
 //!   `iat`.
-//! - TTL: 0 and 2147483647 are accepted and read back.
+//! - TTL: 0 and 2147483647 are accepted and read back. The standard probe of 2026-12-07
+//!   (`ttl`): 1, 59 and 604801 are stored, listed and served as sent; 2147483648 and -1 are
+//!   `400` with code 3, `Validation failed:\n  - additions[0].ttl: Value must be in the range
+//!   of 0 to 2147483647` and a `google.rpc.BadRequest` detail; a record set sent without a TTL
+//!   is stored with the TTL 0, and an answer omits the `ttl` of a set whose TTL is 0 (proto3
+//!   JSON leaves out a zero), in `getRecordSet`, in the listing and in the operation's diff.
+//! - Zones: the standard probe of 2026-12-07 (`zone`) asked for an identifier that never
+//!   existed and for the identifier of a zone it had created and deleted: `DnsZone.get`,
+//!   `getRecordSet`, `listRecordSets` and `updateRecordSets` answer both with `404`, code 5 and
+//!   `Zone not found: <id>`.
 //!
 //! # Invented
 //!
@@ -117,8 +126,7 @@
 //! - a deletion matches when name, type, TTL and description are equal and the data are the same
 //!   values in any order; deletions are checked before additions;
 //! - `getRecordSet` answers a name outside the zone with `404`;
-//! - `DnsZone.get` answers an unknown zone identifier like `listRecordSets` and
-//!   `updateRecordSets` (observed for those two); an unknown custom method is `404`;
+//! - an unknown custom method is `404`;
 //! - a JWT refused for a reason other than its lifetime (signature, `kid`, `iss`, `aud`, an
 //!   `exp` in the past) is `401` with code 16 and an invented text;
 //! - zone and operation identifiers are lowercase letters and digits; request identifiers are
@@ -382,9 +390,12 @@ impl RecordSet {
         let mut set = json!({
             "name": self.name,
             "type": self.rtype,
-            "ttl": self.ttl,
             "data": self.data,
         });
+        // Observed on 2026-12-07: proto3 JSON leaves out a TTL of 0.
+        if self.ttl != "0" {
+            set["ttl"] = json!(self.ttl);
+        }
         if let Some(description) = &self.description {
             set["description"] = json!(description);
         }
@@ -1460,7 +1471,14 @@ fn parse_set(value: &Value, zone: &Zone, field: &str) -> Result<RecordSet, Respo
     };
     let ttl = match ttl {
         Some(ttl) if (0..=2_147_483_647).contains(&ttl) => ttl.to_string(),
-        _ => return Err(invalid("ttl must be 0 to 2147483647")),
+        // Observed on 2026-12-07 for 2147483648 and -1.
+        Some(_) => {
+            return Err(validation(
+                &format!("{field}.ttl"),
+                "Value must be in the range of 0 to 2147483647",
+            ));
+        }
+        None => return Err(invalid("ttl must be an integer")),
     };
     let Some(data) = value["data"].as_array() else {
         return Err(invalid("data is required"));

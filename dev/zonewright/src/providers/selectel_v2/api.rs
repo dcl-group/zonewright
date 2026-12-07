@@ -44,11 +44,13 @@
 //! `"location"` as well (`body.type`, `body.ttl`, `body.records`, `query.limit`). The kinds
 //! they become (design section 11.3): a `400`, `409` or `422` is `Error::Rejected` with the
 //! status and `<code>: <text>` (`Api::refusal`), except that a refused create is followed by a
-//! read and is `Error::Conflict` when the rrset is there (`rrset.rs`); a `404` to a write is `Written::NotFound`, which the callers turn into
-//! `Error::Conflict` or, for a delete, check with a new read; a `404` to a listing in a zone is
-//! `Error::ZoneNotFound`, which drops a cached zone ID; a `401` makes the transport discard the
-//! cached token and repeat the request once with a new one, and a `401` for a token just
-//! obtained is `Error::Auth` with the title of the HTML page as its text (`error_message`).
+//! read and is `Error::Conflict` when the rrset is there (`rrset.rs`); a `404` to a write is
+//! `Written::NotFound`, which the callers turn into `Error::Conflict` or, for a delete, check
+//! with a new read; a `404` to a listing in a zone is `Error::ZoneNotFound`, which drops a
+//! cached zone ID; a `401` makes the transport discard the cached token; a read is then sent
+//! once more with a new token, while a write, which is sent once, ends with `Error::Transient`,
+//! and the repeat of the operation obtains a new token; a `401` for a token just obtained is
+//! `Error::Auth` with the title of the HTML page as its text (`error_message`).
 //!
 //! [DNS v2]: https://docs.selectel.ru/api/docs/cloud-services/dns_api/dns_api_actual/
 //! [Authorization]: https://docs.selectel.ru/api/authorization/
@@ -73,10 +75,11 @@ use crate::redact::Detail;
 
 /// Page size of every listing: the documented default of `limit`, which is also the largest
 /// value the API takes.
-// Source: the OpenAPI, query parameter `limit` (integer, minimum 1, default 1000; no maximum is
-// stated).
+// Source: the OpenAPI (`https://docs.selectel.ru/api/dns-actual.json`), query parameter `limit`
+// of `GET /zones` and `GET /zones/{zone_id}/rrset` (integer, minimum 1, maximum 1000, default
+// 1000; read 2026-12-07).
 // Observed against the live API of Selectel on 2026-12-06 (listings of a zone's rrsets with
-// `limit` 0, 2, 1000 and 1001): `limit=1001` is answered 400, "Input should be less than or
+// `limit` 0, 2, 1000 and 1001), as the OpenAPI states: `limit=1001` is answered 400, "Input should be less than or
 // equal to 1000", and `limit=0` 400, "Input should be greater than or equal to 1", both with
 // `"location": "query.limit"`; an offset past the end is answered 200 with an empty `result`
 // and `next_offset` 0.

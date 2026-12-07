@@ -59,8 +59,12 @@ fn normalized(set: &Value) -> Value {
 }
 
 /// The record set `getRecordSet` returned is the one asked for: its `name` denotes `name` and its
-/// `type` is `rtype`. A name without the trailing dot that ends with the zone's name could be
-/// spelled either way and is accepted when either reading gives `name`.
+/// `type` is `rtype`. The name is read as the listing reads it ([`owner_name`]): a name without
+/// the trailing dot that ends with the zone's name, which could be spelled either way, is not
+/// interpreted, so the read fails with `Error::Protocol` instead of returning a set whose name a
+/// later write would send back in a spelling the API takes as relative to the zone.
+///
+/// [`owner_name`]: super::records::owner_name
 // Source: https://yandex.cloud/en/docs/dns/api-ref/DnsZone/getRecordSet (the answer is a
 // `RecordSet` with `name` and `type`).
 fn answers(zone: &DomainName, name: &DomainName, rtype: &str, set: &Value) -> bool {
@@ -71,15 +75,7 @@ fn answers(zone: &DomainName, name: &DomainName, rtype: &str, set: &Value) -> bo
         .get("type")
         .and_then(Value::as_str)
         .is_some_and(|stated| stated.eq_ignore_ascii_case(rtype));
-    let same_name = match super::records::owner_name(zone, text) {
-        Some(owner) => owner == *name,
-        None => {
-            !text.ends_with('.')
-                && (DomainName::parse(text).ok().as_ref() == Some(name)
-                    || DomainName::from_relative(text, zone).ok().as_ref() == Some(name))
-        }
-    };
-    same_type && same_name
+    same_type && super::records::owner_name(zone, text).as_ref() == Some(name)
 }
 
 impl YandexCloud {
@@ -229,4 +225,28 @@ pub(super) fn data_of(set: &Value) -> Result<Vec<&str>, Error> {
         .iter()
         .map(|element| element.as_str().ok_or_else(shape))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::answers;
+    use crate::name::DomainName;
+
+    fn dn(name: &str) -> DomainName {
+        DomainName::parse(name).unwrap()
+    }
+
+    #[test]
+    fn an_answer_names_the_set_as_the_listing_reads_it() {
+        let zone = dn("example.org.");
+        let www = dn("www.example.org.");
+        let set = |name: &str| json!({"name": name, "type": "A", "data": ["192.0.2.1"]});
+        assert!(answers(&zone, &www, "A", &set("www.example.org.")));
+        assert!(answers(&zone, &www, "A", &set("www")));
+        assert!(!answers(&zone, &www, "AAAA", &set("www.example.org.")));
+        // Either reading could be meant; the listing skips it, and so does a read.
+        assert!(!answers(&zone, &www, "A", &set("www.example.org")));
+    }
 }

@@ -16,7 +16,8 @@
 //!   fields.
 //! - Edit: <https://yandex.ru/dev/api360/doc/ru/ref/DomainDNSService/DomainDNSService_Edit.md>:
 //!   `POST …/dns/{recordId}` with `type`, `name` and `ttl` required and the fields above except
-//!   the CAA fields, which the request does not have; `200` with the record.
+//!   the CAA fields, which the request does not have (the live API takes them, below); `200`
+//!   with the record.
 //! - Delete: <https://yandex.ru/dev/api360/doc/ru/ref/DomainDNSService/DomainDNSService_Delete>:
 //!   `DELETE …/dns/{recordId}`, `200` with `{}`.
 //! - Domains: <https://yandex.ru/dev/api360/doc/ru/ref/DomainService/DomainService_List>:
@@ -40,11 +41,24 @@
 //!   quote is listed without that last quote character (`"quoted"` as `\"quoted\`). The
 //!   published value is the stored one, octet for octet. A text of 300 characters is refused.
 //! - Names in values. A CNAME or NS `target` and an MX `exchange` sent without a trailing dot
-//!   are stored with one appended; with the dot they are stored as sent.
+//!   are stored with one appended; with the dot they are stored as sent; either way in lower
+//!   case. `@` there is stored as `.`, the root, not as the domain. An AAAA `address` is stored
+//!   in its compressed form in lower case (`2001:DB8::A` as `2001:db8::a`). (Observed on
+//!   2026-12-07 as well: a target equal to the domain, and one inside it, are stored as sent.)
 //! - Types. NS takes its name server in `target`; without it the answer is "target missing".
 //!   CAA takes `flag`, `tag` and `value`, the value without quotes around it, and is published
 //!   as `<flag> <tag> "<value>"`. A type outside the enum is "invalid type".
-//! - TTL. Required: a create without `ttl` is "invalid ttl". 0 to 2147483647 are accepted.
+//! - CAA (2026-12-07). The tags `issue`, `issuewild` and `iodef` are accepted, any other (also
+//!   `ISSUE`) is "tag invalid"; a value with a space is "value invalid"; `;` and `=` are taken.
+//!   A value with double quotes is taken with the quotes as part of it: listed in the escaped
+//!   form of a TXT text (a last quote dropped) and published with them. An edit takes `flag`,
+//!   `tag` and `value` like a create; an edit without `flag` is "flag invalid".
+//! - TTL. Required: a create without `ttl` is "invalid ttl". 0 to 2147483647 are accepted, also
+//!   as a string of digits (`"300"`); -1 is "invalid ttl"; a fraction is refused with
+//!   ``Ошибка проверки поля "ttl": Значение должно быть целым числом.``; a number above
+//!   2147483647 is answered `500` with code 13 and "http error 500", and nothing is created.
+//! - The domain in a path. With a trailing dot, `400` "domain is not valid"; in upper case,
+//!   `404` like a domain the organization does not hold.
 //! - Duplicates. A create of a record with the type, name and value of an existing one is
 //!   refused with the generic message; another value at the same name is accepted.
 //! - Paging. Without `perPage` the record listing gives 10 a page; any `perPage` from 1 is
@@ -85,17 +99,15 @@
 //!   noted: A `address` an IPv4 address (observed for a text that is no address), AAAA `address`
 //!   an IPv6 address, CNAME and SRV a `target` ("target missing" without one, as for NS), MX an
 //!   `exchange` and a `preference` 0 to 65535, TXT a `text`, SRV `priority`, `weight`, `port`
-//!   0 to 65535 each, CAA `flag` 0 to 255, a non-empty `tag` and a non-empty `value` without a
-//!   quote or a backslash (how the API takes those is unknown, so the mock does not accept
-//!   them); a field of another type than the record's;
-//! - a `ttl` that is not an integer from 0 to 2147483647 is "invalid ttl";
+//!   0 to 65535 each, CAA `flag` 0 to 255 ("flag invalid" otherwise) and a non-empty `value`
+//!   without a backslash ("value invalid"; how the API takes a backslash is unknown); a field of
+//!   another type than the record's;
+//! - a `ttl` that is a string other than digits is "invalid ttl";
 //! - a duplicate is a record of the same type and name whose fields are all equal after the
 //!   changes above, whatever its TTL; an edit that would make a record equal to another one is
 //!   refused like a duplicate create;
 //! - an edit replaces the record's type, name, TTL and fields with those of the body, under the
-//!   same checks as a create, and keeps its identifier; an unknown identifier is `404`; an edit
-//!   of a CAA record, or one that carries a CAA field, is refused (the Edit page has no CAA
-//!   fields, and no such edit was sent to the live API);
+//!   same checks as a create, and keeps its identifier; an unknown identifier is `404`;
 //! - the listing has no filter, so `type` and `name` in the query are ignored;
 //! - the domain listing without `perPage` gives 10 a page;
 //! - `pages` is at least 1, also for an empty listing;
@@ -125,8 +137,7 @@
 //! `address`; CNAME and NS the `target`, MX `<preference> <exchange>`, SRV
 //! `<priority> <weight> <port> <target>`, each host name published with a trailing dot whether
 //! or not it is stored with one; TXT the `text` as one value, in 255-octet character-strings;
-//! CAA `<flag> <tag> "<value>"`, a value stored between quotes (possible only through the
-//! control handle) as it is. Left out: a record that lacks a field of its type (possible only
+//! CAA `<flag> <tag> "<value>"`, the value escaped as a TXT text is, quotes included. Left out: a record that lacks a field of its type (possible only
 //! through the control handle). [`Control::reset`] returns the mock to its seed.
 
 #![allow(clippy::result_large_err)]
@@ -246,8 +257,11 @@ const ALL_FIELDS: &[&str] = &[
     "value",
 ];
 
-/// The CAA fields, which an edit does not have.
-const CAA_FIELDS: &[&str] = &["flag", "tag", "value"];
+/// The CAA tags the API takes.
+const CAA_TAGS: &[&str] = &["issue", "issuewild", "iodef"];
+
+/// The refusal of a TTL that is not an integer, in the observed wording.
+const TTL_NOT_INTEGER: &str = "Ошибка проверки поля \"ttl\": Значение должно быть целым числом.";
 
 #[derive(Debug)]
 struct Inner {
@@ -341,15 +355,12 @@ fn published_value(record: &Record) -> Option<String> {
             number("port")?,
             host("target")?
         ),
-        "CAA" => {
-            let value = record.field("value")?;
-            let value = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-                value.to_owned()
-            } else {
-                character_strings(value)
-            };
-            format!("{} {} {value}", number("flag")?, record.field("tag")?)
-        }
+        "CAA" => format!(
+            "{} {} {}",
+            number("flag")?,
+            record.field("tag")?,
+            character_strings(record.field("value")?)
+        ),
         "TXT" => character_strings(&record.text),
         _ => return None,
     })
@@ -698,6 +709,7 @@ fn error(inner: &Inner, status: StatusCode, message: &str) -> Response {
         StatusCode::NOT_FOUND => 5,
         StatusCode::FORBIDDEN => 7,
         StatusCode::UNAUTHORIZED => 16,
+        StatusCode::INTERNAL_SERVER_ERROR => 13,
         other => u64::from(other.as_u16()),
     };
     let number = inner
@@ -817,6 +829,9 @@ async fn domains_list(
 /// Authorizes and finds the domain; `Err` is the answer to give.
 fn domain_of(inner: &Inner, headers: &HeaderMap, org: &str, domain: &str) -> Result<(), Response> {
     authorize(inner, headers, org)?;
+    if domain.ends_with('.') {
+        return Err(bad_request(inner, "domain is not valid"));
+    }
     match inner.domains.iter().find(|(name, _)| name == domain) {
         None => Err(not_found(inner)),
         Some((_, false)) => Err(bad_request(inner, GENERIC)),
@@ -833,7 +848,13 @@ fn record_json(record: &Record) -> Value {
             object.insert("text".to_owned(), Value::String(listed_text(&record.text)));
         }
         for (key, value) in &record.fields {
-            object.insert(key.clone(), value.clone());
+            let value = match value.as_str() {
+                Some(text) if record.rtype == "CAA" && key == "value" => {
+                    Value::String(listed_text(text))
+                }
+                _ => value.clone(),
+            };
+            object.insert(key.clone(), value);
         }
     }
     body
@@ -877,9 +898,10 @@ fn field_ok(rtype: &str, key: &str, value: &Value) -> bool {
             .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok()),
         (_, "preference" | "priority" | "weight" | "port") => is_u16(value),
         ("CAA", "flag") => value.as_u64().is_some_and(|n| n <= 255),
+        ("CAA", "tag") => value.as_str().is_some_and(|s| CAA_TAGS.contains(&s)),
         ("CAA", "value") => value
             .as_str()
-            .is_some_and(|s| !s.is_empty() && !s.contains(['"', '\\'])),
+            .is_some_and(|s| !s.is_empty() && !s.contains([' ', '\\'])),
         // Checked after the spaces at its ends are removed.
         ("TXT", "text") => value.is_string(),
         _ => non_empty(value),
@@ -889,8 +911,8 @@ fn field_ok(rtype: &str, key: &str, value: &Value) -> bool {
 /// The fields that hold a host name, which is stored with a trailing dot.
 const HOST_FIELDS: &[&str] = &["target", "exchange"];
 
-/// Checks a create (`edit` false) or an edit body; `Err` is the answer to give.
-fn check_body(inner: &Inner, body: &[u8], edit: bool) -> Result<Written, Response> {
+/// Checks a create or an edit body, which have the same fields; `Err` is the answer to give.
+fn check_body(inner: &Inner, body: &[u8]) -> Result<Written, Response> {
     let generic = || bad_request(inner, GENERIC);
     let Ok(body) = serde_json::from_slice::<Value>(body) else {
         return Err(generic());
@@ -902,44 +924,70 @@ fn check_body(inner: &Inner, body: &[u8], edit: bool) -> Result<Written, Respons
     let Some(&(_, own)) = TYPE_FIELDS.iter().find(|(t, _)| *t == rtype) else {
         return Err(bad_request(inner, "invalid type"));
     };
-    if edit && rtype == "CAA" {
-        return Err(generic());
-    }
     let Some(name) = object.get("name").and_then(Value::as_str) else {
         return Err(generic());
     };
     if name.is_empty() || name.ends_with('.') {
         return Err(generic());
     }
-    let Some(ttl) = object
-        .get("ttl")
-        .and_then(Value::as_u64)
-        .filter(|&t| t <= MAX_TTL)
-    else {
+    let ttl = match object.get("ttl") {
+        Some(Value::Number(n)) if n.is_u64() => n.as_u64(),
+        Some(Value::Number(n)) if n.is_i64() => None,
+        Some(Value::Number(_)) => return Err(bad_request(inner, TTL_NOT_INTEGER)),
+        Some(Value::String(digits)) => digits.parse::<u64>().ok(),
+        _ => None,
+    };
+    let Some(ttl) = ttl else {
         return Err(bad_request(inner, "invalid ttl"));
     };
+    if ttl > MAX_TTL {
+        return Err(error(
+            inner,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "http error 500",
+        ));
+    }
     let mut fields = Map::new();
     for &key in ALL_FIELDS {
         let Some(value) = object.get(key) else {
             continue;
         };
-        if !own.contains(&key) || (edit && CAA_FIELDS.contains(&key)) {
+        if !own.contains(&key) {
             return Err(generic());
         }
         if !field_ok(rtype, key, value) {
-            return Err(generic());
+            return Err(match rtype {
+                "CAA" => bad_request(inner, &format!("{key} invalid")),
+                _ => generic(),
+            });
         }
         let value = match value.as_str() {
-            // A host name without its trailing dot is stored with one.
-            Some(host) if HOST_FIELDS.contains(&key) && !host.ends_with('.') => {
-                Value::String(format!("{host}."))
+            // `@` is the root; a host name without its trailing dot is stored with one; in
+            // lower case.
+            Some("@") if HOST_FIELDS.contains(&key) => Value::String(".".to_owned()),
+            Some(host) if HOST_FIELDS.contains(&key) => {
+                let host = host.to_lowercase();
+                Value::String(if host.ends_with('.') {
+                    host
+                } else {
+                    format!("{host}.")
+                })
             }
+            Some(address) if rtype == "AAAA" => address
+                .parse::<std::net::Ipv6Addr>()
+                .map_or_else(|_| value.clone(), |a| Value::String(a.to_string())),
             _ => value.clone(),
         };
         fields.insert(key.to_owned(), value);
     }
     if own.contains(&"target") && !fields.contains_key("target") {
         return Err(bad_request(inner, "target missing"));
+    }
+    // The CAA fields in the order the API was seen to name the first one missing.
+    if rtype == "CAA"
+        && let Some(missing) = own.iter().find(|key| !fields.contains_key(**key))
+    {
+        return Err(bad_request(inner, &format!("{missing} invalid")));
     }
     if own.iter().any(|key| !fields.contains_key(*key)) {
         return Err(generic());
@@ -1002,7 +1050,7 @@ async fn record_create(
     if let Err(response) = domain_of(&inner, &headers, &org, &domain) {
         return response;
     }
-    let written = match check_body(&inner, &body, false) {
+    let written = match check_body(&inner, &body) {
         Ok(written) => written,
         Err(response) => return response,
     };
@@ -1044,7 +1092,7 @@ async fn record_edit(
     let Ok(id) = id.parse::<u64>() else {
         return bad_request(&inner, GENERIC);
     };
-    let written = match check_body(&inner, &body, true) {
+    let written = match check_body(&inner, &body) {
         Ok(written) => written,
         Err(response) => return response,
     };

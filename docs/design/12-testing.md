@@ -227,12 +227,17 @@ Section 12.4, on carrying over the tests of the earlier implementations, is in
 
 ### 12.5 Live tests
 
-Live tests are `#[ignore]` and are run only by the maintainer. Most live in the provider's test file
-under `tests/`; two live inside the crate (below). Their names come in two forms, `live_<id>_<what>`
-(`live_hetzner_add_and_remove`) and `<id>_live_<what>` (`ovh_live_assumptions`); both exist, and
-nothing, neither the conformance scan of section 12.3 nor a filter in any script, depends on the
-form. The tests of Gcore and EdgeCenter are written once in `tests/common/gcore_shared.rs` and take
-their environment prefix from the provider.
+Live tests are `#[ignore]` and are run only by the maintainer. The procedure by which a client is
+tested and judged verified is in [`TESTING_PROVIDERS.md`](../../TESTING_PROVIDERS.md). Most live in
+the provider's test file under `tests/`; two live inside the crate (below). Their names come in two
+forms, `live_<id>_<what>` (`live_hetzner_add_and_remove`) and `<id>_live_<what>`
+(`ovh_live_assumptions`); both exist, and nothing, neither the conformance scan of section 12.3 nor
+a filter in any script, depends on the form. The tests of Gcore and EdgeCenter are written once in
+`tests/common/gcore_shared.rs` and take their environment prefix from the provider, except four of
+Gcore's live tests: since 2026-12-07 `live_gcore_read_only`, `live_gcore_record_round_trip`,
+`live_gcore_probes` and `live_gcore_assumptions` are in `tests/gcore.rs`, in the form
+`TESTING_PROVIDERS.md` sets (the name servers asked after every write and removal, every writable
+type in the assumptions test), while EdgeCenter keeps the shared ones until its own run.
 
 Every live test reads:
 
@@ -248,7 +253,8 @@ the credentials JSON of a second token whose policies restrict writes, and
 `ZONEWRIGHT_LIVE_DESEC_SCOPED_NAME`, the name that token's policy allows. A missing required
 variable fails the test with a message naming it. The inspector has no live test.
 
-Four kinds of live test exist:
+Four kinds of live test come first; the read-only test, the probes, the paging test and the rate
+probe are described after the table below:
 
 - **Add and remove**, `live_<id>_add_and_remove` (`live_acme_dns_add` for acme-dns): adds values
   under a generated label with the value operations and removes exactly those.
@@ -271,9 +277,13 @@ Four kinds of live test exist:
   carries, including a stale ETag, which no public operation can produce since each reads first.
 
 The tests of Gcore and EdgeCenter were extended on 2026-12-05, before their first live run, and
-those of Timeweb Cloud, Yandex Cloud, Yandex 360, nic.ru, reg.ru and Beget on 2026-12-06; the other
-providers' tests take the same changes when their turn comes. The helpers are in
-`tests/common/live.rs`, where the read-only test and the probes are written once for any provider:
+those of Timeweb Cloud, Yandex Cloud, Yandex 360, nic.ru, reg.ru and Beget on 2026-12-06. Each of
+the ten verified providers (Selectel v2, Gcore, Yandex Cloud, Yandex 360, nic.ru, reg.ru, Timeweb
+Cloud, Porkbun, Cloudflare, DigitalOcean) has the five tests of the standard procedure,
+`live_<id>_read_only`, `live_<id>_add_and_remove`, `live_<id>_record_round_trip`, `live_<id>_probes`
+and `live_<id>_assumptions`; Gcore also has `live_gcore_paging` and `live_gcore_rate_probe`. The
+tests of the other providers are not yet brought to it. The helpers are in `tests/common/live.rs`,
+where the read-only test and the probes are written once for any provider:
 
 - A live test prints the names it is about to write before it writes, and after its cleanup either
   that everything was removed or each entry that was not: the lines by which a person finds what a
@@ -319,7 +329,7 @@ Which client has which of the four kinds above:
 | `hetzner`       |      yes       |    yes     |      -      |           -           |
 | `nicru`         |      yes       |    yes     |     yes     |           -           |
 | `ovh`           |      yes       |     -      |     yes     |           -           |
-| `porkbun`       |      yes       |     -      |     yes     |           -           |
+| `porkbun`       |      yes       |    yes     |     yes     |           -           |
 | `regru`         |      yes       |    yes     |     yes     |           -           |
 | `rfc2136`       |      yes       |    yes     |      -      |           -           |
 | `route53`       |      yes       |    yes     |      -      |           -           |
@@ -378,16 +388,21 @@ true, only by the maintainer's commit after these tests passed.
 (section 9.2), plus the no-feature build; `cargo doc` with warnings denied; a build with the MSRV
 toolchain. The lints run with every feature alone as well as with all of them because a build with
 one feature is where shared code goes unused or an import is missing, which the build with all
-features cannot show; that run is made before every release. Run from `dev/`, the `cargo hack`
-commands go through both crates of the workspace, so every feature of `zonewright-mock` (section
-12.1) is built and tested by itself as well, and so is the mock crate with no feature, which then
-holds the change reports alone. Workspace lints: `unsafe_code = "deny"`, `missing_docs = "deny"`,
-and, for the `zonewright` crate, the clippy lints `unwrap_used`, `expect_used`, `panic`,
-`unreachable`, `todo`, `unimplemented`, `indexing_slicing`, `dbg_macro`, `print_stdout` and
-`print_stderr` denied in library code (`zonewright-mock` does not inherit the workspace lints; it
-sets `unsafe_code` and `missing_docs` itself); `clippy.toml` allows unwrap, expect, panic, indexing,
-`dbg!` and printing in test code. The gates are run by hand from `dev/`; no CI configuration is part
-of the repository.
+features cannot show; that run is part of the gates before every commit (`AGENTS.md`); `cargo doc`
+and the MSRV build are run before every release. Run from `dev/`, the `cargo hack` commands go
+through both crates of the workspace, so every feature of `zonewright-mock` (section 12.1) is built
+and tested by itself as well, and so is the mock crate with no feature, which then holds the change
+reports alone. Workspace lints: `unsafe_code = "deny"`, `missing_docs = "deny"`, and, for the
+`zonewright` crate, the clippy lints `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`,
+`unimplemented`, `indexing_slicing`, `dbg_macro`, `print_stdout` and `print_stderr` denied in
+library code (`zonewright-mock` does not inherit the workspace lints; it sets `unsafe_code` and
+`missing_docs` itself); `clippy.toml` allows unwrap, expect, panic, indexing, `dbg!` and printing in
+test code. The gates are run by hand from `dev/`; no CI configuration is part of the repository.
+
+Release order, when the maintainer publishes: `zonewright-mock` first
+(`cargo publish -p zonewright-mock`), then, once the index serves that version, `zonewright`, whose
+dev-dependency on `zonewright-mock` does not resolve before; a `--dry-run` of `zonewright` before
+the mock is published fails for that reason.
 
 One test file checks promises about the build rather than behavior: `tests/feature_isolation.rs`
 asks `cargo tree --offline` what a build with the feature `inspector` alone depends on and reads the

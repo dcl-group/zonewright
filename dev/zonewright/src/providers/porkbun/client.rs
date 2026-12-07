@@ -55,6 +55,12 @@ use super::config::{self, PorkbunConfig, PorkbunCredentials};
 /// A zone is read whole, in one answer, by every read of a name and by the record listing; a
 /// zone whose records do not fit the transport's 4 MiB limit cannot be used and fails with
 /// `Error::Protocol`.
+///
+/// Requests are spaced by `min_request_interval_ms`, 1000 by default: the provider refuses a
+/// faster rate with an answer that states no wait (`api.rs`, "Rate limit"), and a create or an
+/// edit refused so ends as `Error::RateLimited`. An operation takes about a second per request:
+/// an add of a TXT value two (a read and a create), a replacement of an rrset one more per
+/// record created, changed or deleted.
 pub struct Porkbun {
     config: PorkbunConfig,
     /// The API.
@@ -102,6 +108,7 @@ impl Porkbun {
             .message(api::error_message)
             .code(api::error_code)
             .rate_limit(api::throttled)
+            .pacing(settings.interval)
             .build()?;
         let api = Api::new(http, settings.api, key, secret).ok_or_else(|| {
             config::config("api_key contains a character that cannot be sent in an HTTP header")

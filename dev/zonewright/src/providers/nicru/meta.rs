@@ -5,7 +5,7 @@
 //! references to the provider's documentation (hard rule 3).
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
-//! TXT value operations for plain values, and the record-level operations for the types whose
+//! TXT value operations, and the record-level operations for the types whose
 //! record element the provider's documentation shows and the record model can hold.
 
 use std::time::Duration;
@@ -165,7 +165,11 @@ const CAPABILITIES: Capabilities = Capabilities {
     remove_txt_value: true,
     record_types: TypeSet::Listed(RECORD_TYPES),
     read_only_types: &[RecordType::SOA],
-    txt_plain_only: true,
+    // Each `string` element is taken literally (observed on 2026-12-07; the client's `records.rs`,
+    // note 3): values with spaces, quotes, backslashes and text outside ASCII are written at both
+    // levels. Values the client still refuses (empty, a space at either end, octets that are not
+    // valid UTF-8, control characters) are refused before any request.
+    txt_plain_only: false,
     txt_values: ValueGuarantee::PerValue,
     preconditions: Preconditions::ReadThenWrite,
     atomic_rrset_write: false,
@@ -185,4 +189,5 @@ const CAPABILITIES: Capabilities = Capabilities {
     // refuses the zone until the staged changes are committed or rolled back by hand (the
     // client's documentation; design sections 3.2 and 11.3).
     cancel_safe: false,
+    provider_added_records: &[],
 };

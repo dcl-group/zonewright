@@ -112,7 +112,16 @@
 //!   no `value`), and the listing of `_sip._tcp.label.<zone>` held the same identifier with
 //!   `"fqdn": "_sip._tcp.label.<zone>"`. The name servers served `_sip._tcp.label.<zone>. 600
 //!   IN SRV 10 0 5060 sip.example.net.`: the weight is 0. The record was deleted through the
-//!   path of `label.<zone>`. An update of an SRV record was not observed.
+//!   path of `label.<zone>`. An update of an SRV record was observed later that day (`records.rs`, "SRV").
+//! - Rate limit (observed on 2026-12-07, a probe of plain reads of the zone's listing, eight at a
+//!   time): 175 reads were accepted within 4 s, then `429` with the body
+//!   `{"status_code":429,"message":"Too many requests","error_code":"too_many_requests"}` and no
+//!   `Retry-After` or `RateLimit-*` header. The transport maps it to `Error::RateLimited` without
+//!   a stated wait, after repeating a read with its own back-off. The client keeps no pace of its
+//!   own: one operation sends one request at a time, which took 19 to a few hundred
+//!   milliseconds (median 37 ms) in the live tests of that night, whose busiest second held 36
+//!   requests (two clients at once) and busiest four seconds 103; none was refused. How long
+//!   the refusal lasts was not observed.
 //! - TTL. A record created without `ttl` had `"ttl": 600` in the create's answer and in the
 //!   listings. A `PATCH` whose body had no `ttl` set the TTL of a record to 600, from 3600 and
 //!   again from 120: an update does not keep a TTL it does not state.
@@ -448,12 +457,13 @@ impl Api {
 
     /// Whether the domain exists in the account: `GET /v1/domains/{zone}/dns-records` with
     /// `limit=1&offset=0`, where `404` is "no".
-    // Assumption (not documented): that `404` on a domain's listing means that the account has
-    // no such domain (the status is documented, its meaning is not). Being wrong reports a zone
-    // as missing, or a write as refused; nothing is written either way.
+    // The status is documented, its meaning is not.
     // Observed against the live API of Timeweb Cloud on 2026-12-06 (a plain `GET`): the listing
     // of a name below an existing domain that holds nothing was `404` `not_found` "Domain not
-    // found". The listing of a domain the account does not have was not asked for.
+    // found". Observed on 2026-12-07 (probe of plain requests, a `.invalid` name): the listing of
+    // a domain the account does not have was `404` `not_found` "Domain not found" as well, the
+    // domain's own `GET /v1/domains/{fqdn}` `404` `not_found` "Not found", and a create in it
+    // `404` `domain_not_found`. So `404` here means that the account has no such domain.
     pub(super) async fn zone_exists(&self, zone: &DomainName) -> Result<bool, Error> {
         let url = paging(self.records_path(zone.without_dot()), 1, 0).build()?;
         let response = self.http.send(&Request::get(url)).await?;

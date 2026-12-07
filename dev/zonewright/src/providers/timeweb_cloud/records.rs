@@ -57,7 +57,11 @@
 //! servers): an MX record created with the value `mx.example.net` and a CNAME record created
 //! with `target.example.net` were listed with exactly these values, and the name servers served
 //! the CNAME target as `target.example.net.` and the SRV target `sip.example.net` as
-//! `sip.example.net.`; a name relative to the domain was not seen. (3) TXT dialect `Raw` on
+//! `sip.example.net.`; a name relative to the domain was not seen. Observed on 2026-12-07 (a
+//! probe of plain requests): CNAME, MX and SRV targets inside the zone and equal to the zone
+//! were stored, listed and served as absolute names; a target with a trailing dot or of one
+//! label was refused with `400` `validation_error`, so a target of one label is refused before
+//! any request; a target in upper case was stored in lower case, the form the client sends. (3) TXT dialect `Raw` on
 //! write, `Auto` on read (design section 11.2). Written is a value the API was observed to
 //! store as it is sent: printable ASCII without `"` and `\`, with no space at either end and
 //! no two spaces in a row, of any length (`txt.rs` has the rule and the observations). A value
@@ -434,13 +438,19 @@ fn write_txt(data: &RecordData) -> Option<Encoded> {
 }
 
 /// A host name as `value`: without its trailing dot, as the description's examples spell it;
-/// `None` for the root and for a name whose canonical text needs a backslash escape.
+/// `None` for the root, for a name of one label and for a name whose canonical text needs a
+/// backslash escape.
+// Observed against the live API of Timeweb Cloud on 2026-12-07 (probe of plain requests): a
+// CNAME, MX or SRV host name with a trailing dot (`target.example.net.`) and one of a single
+// label (`relative-zwprobe`) were refused with `400` `validation_error`, so a name of one label
+// cannot be written in any form; a name in upper case was stored and served in lower case.
 fn host(name: &TargetName) -> Option<String> {
     let text = name.as_str();
-    if name.is_root() || text.contains('\\') {
+    let bare = text.strip_suffix('.').unwrap_or(text);
+    if name.is_root() || text.contains('\\') || !bare.contains('.') {
         return None;
     }
-    Some(text.strip_suffix('.').unwrap_or(text).to_owned())
+    Some(bare.to_owned())
 }
 
 // ---- The record layer ----------------------------------------------------------------------------

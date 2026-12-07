@@ -26,8 +26,9 @@
 //! The SOA rrset and the NS rrset at the apex are the provider's: "The response also includes
 //! system records such as NS"
 //! (<https://docs.gcore.com/dns/dns-records/manage-dns-records-non-advanced-interface-mode>).
-//! SOA is read-only in the capabilities, and the record layer refuses writes to the apex NS set
-//! before any request.
+//! At EdgeCenter SOA is read-only in the capabilities; Gcore's API lists no SOA and answers a
+//! read of it with `404` (observed against the live API of Gcore on 2026-12-07), so SOA is not
+//! among Gcore's types. The record layer refuses writes to the apex NS set before any request.
 
 use crate::error::Error;
 use crate::id::ProviderId;
@@ -40,7 +41,7 @@ use crate::redact::Detail;
 use crate::rrsets::{self, Current, Found, Listing, Member, RrsetBase, SetTtl, Stored, WholeSet};
 
 use super::api::{Record, Rrset};
-use super::{Core, content, not_plain};
+use super::{Core, TxtForm, content, not_plain};
 
 impl RrsetBase for Core {
     fn provider(&self) -> ProviderId {
@@ -56,17 +57,17 @@ impl RrsetBase for Core {
     }
 
     fn can_send(&self, rtype: RecordType, data: &RecordData) -> bool {
-        content::write(rtype, data).is_some()
+        content::write(self.flavor.txt, rtype, data).is_some()
     }
 }
 
 /// The record layer's view of an rrset the API returned.
-fn found(rtype: RecordType, rrset: Rrset) -> Found<Record, Rrset> {
+fn found(form: TxtForm, rtype: RecordType, rrset: Rrset) -> Found<Record, Rrset> {
     let records = rrset
         .records
         .iter()
         .map(|record| Stored {
-            data: content::read(rtype, &record.content),
+            data: content::read(form, rtype, &record.content),
             enabled: record.enabled,
             ttl: None,
             handle: record.clone(),
@@ -97,7 +98,7 @@ impl WholeSet for Core {
         }
         Ok(Current {
             context: (),
-            found: rrset.map(|rrset| found(rtype, rrset)),
+            found: rrset.map(|rrset| found(self.flavor.txt, rtype, rrset)),
         })
     }
 
@@ -111,26 +112,25 @@ impl WholeSet for Core {
         members: &[Member<'_, Record>],
         ttl: SetTtl,
     ) -> Result<(), Error> {
-        let records =
-            members
-                .iter()
-                .map(|member| match member {
-                    Member::Kept(record) => Ok(record.handle.clone()),
-                    Member::Enabled(record) => Ok(Record {
-                        enabled: true,
-                        ..record.handle.clone()
+        let records = members
+            .iter()
+            .map(|member| match member {
+                Member::Kept(record) => Ok(record.handle.clone()),
+                Member::Enabled(record) => Ok(Record {
+                    enabled: true,
+                    ..record.handle.clone()
+                }),
+                Member::Added(data) => content::write(self.flavor.txt, rtype, data)
+                    .map(Record::new)
+                    .ok_or(Error::InvalidInput {
+                        detail: Detail::constant(
+                            "the provider's encoding of this record data is not established",
+                        ),
+                        code: None,
+                        maybe_applied: false,
                     }),
-                    Member::Added(data) => content::write(rtype, data).map(Record::new).ok_or(
-                        Error::InvalidInput {
-                            detail: Detail::constant(
-                                "the provider's encoding of this record data is not established",
-                            ),
-                            code: None,
-                            maybe_applied: false,
-                        },
-                    ),
-                })
-                .collect::<Result<Vec<Record>, Error>>()?;
+            })
+            .collect::<Result<Vec<Record>, Error>>()?;
         let ttl = match ttl {
             SetTtl::Requested(RrsetTtl::Explicit(ttl))
             | SetTtl::Existing(Some(RrsetTtl::Explicit(ttl))) => ttl.as_secs(),
@@ -184,7 +184,7 @@ impl Core {
             // records hold; the content is then never parsed.
             let records: Vec<RecordData> = match rrset.rtype.parse::<RecordType>() {
                 Ok(rtype) => enabled
-                    .map(|record| content::read(rtype, &record.content))
+                    .map(|record| content::read(self.flavor.txt, rtype, &record.content))
                     .collect(),
                 Err(_) => enabled
                     .map(|record| content::opaque(&record.content))

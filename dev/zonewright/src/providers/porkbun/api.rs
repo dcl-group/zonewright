@@ -62,6 +62,24 @@
 //! restrictions and 429 for rate limits are mapped by the transport. The `code` is carried as
 //! the provider code of `Error::Rejected` and `Error::InvalidInput`, and decides the kind for
 //! the codes whose meaning the spec states (see [`classify`]).
+//!
+//! # Rate limit
+//!
+//! Observed against the live API of Porkbun on 2026-12-07 (a probe of plain requests: `POST
+//! /ping`, five at a time without a pause): 8 requests were accepted within about 2 seconds,
+//! and the next was answered 503 with the HTML error page of the provider's proxy (`server:
+//! openresty`, "503 Service Temporarily Unavailable"), no `Retry-After`, no `X-RateLimit-*`
+//! header and no JSON body; not the 429 with `RATE_LIMIT_EXCEEDED` the spec describes. The
+//! live tests of 2026-12-06 and 2026-12-07 met the same answer about once every three
+//! minutes, at the client's ordinary pace of one request at a time (a read of the whole domain
+//! before every write): to reads, creates and deletes, each answered within 180 ms, where an
+//! answer of the API took 400 ms or more. A create answered so was not applied: the read that
+//! followed it did not find the record (`live_porkbun_probes`, 2026-12-07). Such an answer is
+//! therefore a rate-limit answer ([`throttled`]): a read or a delete is repeated after the
+//! back-off, and a create or an edit, sent once, ends as `Error::RateLimited` without a wait
+//! (it was `Error::Transient`). Like every write the transport sent that was not answered with
+//! a 4xx status, its error says `maybe_applied`; a repeat reads first and finds what is
+//! there.
 
 use std::fmt;
 use std::sync::Mutex;
@@ -274,8 +292,9 @@ pub(super) enum Created {
     /// The provider created the record.
     Done,
     /// `DUPLICATE_RECORD`: "A record with this exact name, type and content already exists, so
-    /// nothing was created" (the spec's "Error codes"). Carries the refusal as an error, for
-    /// the caller to return when a new read does not confirm it.
+    /// nothing was created" (the spec's "Error codes"), or [`CREATE_ERROR`], which the provider
+    /// was observed to answer for such a record. Carries the refusal as an error, for the
+    /// caller to return when a new read does not find the record.
     Duplicate(Error),
 }
 
@@ -585,6 +604,14 @@ impl Api {
                 class: Class::Duplicate,
                 error,
             }) => Ok(Created::Duplicate(error)),
+            // The answer to a record that exists already (see [`CREATE_ERROR`]), and to other
+            // refused creates: the caller's new read tells.
+            Err(Refusal {
+                class: Class::Rejected,
+                error,
+            }) if error.provider_code().map(|c| c.as_str()) == Some(CREATE_ERROR) => {
+                Ok(Created::Duplicate(error))
+            }
             Err(refusal) => Err(refusal.error),
         }
     }
@@ -766,12 +793,30 @@ pub(super) fn error_code(body: &str) -> Option<String> {
         .filter(|code| !code.is_empty())
 }
 
-/// An answer that refuses the request rate, whatever its status: treated like a `429`.
+/// An answer that refuses the request rate, whatever its status: treated like a `429`. A body
+/// with the code `RATE_LIMIT_EXCEEDED`, and a 503 whose body is an HTML page (the proxy's own
+/// error page; module documentation, "Rate limit"). A 503 with any other body is a server
+/// error like any other 5xx.
 // Source: the spec, "Rate limiting": "the API returns HTTP 429 with a `RATE_LIMIT_EXCEEDED`
 // body and a `Retry-After` header"; the code is listed under "Rate limiting" in "Error codes".
+// Observed against the live API of Porkbun on 2026-12-07: the limit was signaled by a 503
+// with an HTML body instead (module documentation).
 pub(super) fn throttled(response: &Response) -> bool {
-    !response.is_success() && error_code(&response.text()).as_deref() == Some("RATE_LIMIT_EXCEEDED")
+    if response.is_success() {
+        return false;
+    }
+    let text = response.text();
+    error_code(&text).as_deref() == Some("RATE_LIMIT_EXCEEDED")
+        || (response.status() == 503 && text.trim_start().starts_with('<'))
 }
+
+/// The code of a create the provider refused without saying why. Observed against the live API
+/// of Porkbun on 2026-12-07 (`live_porkbun_assumptions`, two clients adding the same TXT value
+/// at once): the second create of a record with the same name, type and content was answered
+/// 400 with this code and the message "Create error: We were unable to create the DNS record.",
+/// not with `DUPLICATE_RECORD` as the spec's "Error codes" describe. On 2026-12-06 the same code
+/// answered a create with a TTL above 86400 (`config.rs`).
+pub(super) const CREATE_ERROR: &str = "CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD";
 
 #[cfg(test)]
 mod tests {

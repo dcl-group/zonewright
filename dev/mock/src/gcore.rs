@@ -8,9 +8,24 @@
 //!   `{"name": …}`), not wrapped;
 //! - an rrset's per-query selection is `pickers` (`InputRRSet.pickers`, the Gcore spec);
 //! - a delete answers `200` with `{}` (`DeleteRRSetResponse`);
-//! - a create of an rrset that exists answers `400` (only `400` is documented for the create);
+//! - a create of an rrset that exists answers `409` with `{"error":"rrset is already exists"}`:
+//!   observed against the live API of Gcore on 2026-12-06 (plain requests), where the spec
+//!   documents only `400` for the create;
+//! - an rrset written without `ttl`, or with `ttl` 0, gets 600; a `ttl` above 2147483647 is `400`
+//!   ("TTL value must be a number, with a minimum value of 1, and a maximum value of
+//!   2147483647"). Observed against the live API of Gcore on 2026-12-07 (probe of plain
+//!   requests: no `ttl` and 0 stored and served as 600, 2147483647 stored and served,
+//!   2147483648 refused with that text); the spec says the default is 300;
+//! - the API lists no SOA rrset and answers a read of the apex SOA with `404` (observed on
+//!   2026-12-07): the mock holds none unless a test inserts one;
+//! - a zone the account does not hold is `404` for the zone, its rrsets and its listing (observed
+//!   on 2026-12-07, `{"error":"get zone by name: zone is not found"}`; the mock's texts differ);
 //! - the record types are those of `OutputRRSet.type`: A, AAAA, NS, CNAME, MX, TXT, SRV, SOA, PTR,
-//!   SVCB, HTTPS, CAA, DS.
+//!   SVCB, HTTPS, CAA, DS;
+//! - a TXT string carries backslash escapes and loses a surrounding pair of double quotes when
+//!   written, as observed against the live API of Gcore on 2026-12-07: the listing states the
+//!   string as stored, and what is published is the string with `\DDD` read as an octet and `\`
+//!   before any other character as that character (the shared core's `served`).
 //!
 //! Sources: <https://docs.gcore.com/api-reference/dns>, <https://api.gcore.com/dns/docs/swagger.yaml>,
 //! lego `providers/dns/internal/gcore` and dns-update `src/providers/gcore.rs`.
@@ -55,14 +70,18 @@ use crate::gcore_shared::{self, Flavor};
 pub use crate::gcore_shared::{API_PATH, Control, Paging, Record, Rrset, Seed, Zone};
 
 /// Gcore's answers where the two forks of the API differ.
-static FLAVOR: Flavor = Flavor {
+pub(crate) static FLAVOR: Flavor = Flavor {
     selection: "pickers",
-    create_exists: StatusCode::BAD_REQUEST,
+    create_exists: StatusCode::CONFLICT,
     delete_status: StatusCode::OK,
     zone_wrapped: false,
     types: &[
         "A", "AAAA", "NS", "CNAME", "MX", "TXT", "SRV", "SOA", "PTR", "SVCB", "HTTPS", "CAA", "DS",
     ],
+    txt_escapes: true,
+    default_ttl: 600,
+    zero_ttl_is_default: true,
+    max_ttl: 2_147_483_647,
 };
 
 /// A running Gcore mock. Dereferences to its [`MockServer`] for the request log and the fault

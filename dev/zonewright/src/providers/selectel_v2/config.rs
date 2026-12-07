@@ -35,9 +35,14 @@ pub(super) const DEFAULT_TTL: u32 = 60;
 // updates with TTL 59 and 604801): 60 and 604800 are accepted and read back; 604801 is refused
 // with 400, "Input should be less than or equal to 604800", `"location": "body.ttl"`; 59 was
 // accepted by an update, listed and served by the name servers with TTL 59. So the API does
-// not hold an update to the documented minimum, and its real lower bound is not known. The
-// client keeps to the documented range for what it is asked to write, and reads and writes
-// back a lower TTL another writer gave an rrset as it is stated.
+// not hold an update to the documented minimum.
+// Observed against the live API of Selectel on 2026-12-07 (a probe of plain requests: creates
+// with no `ttl`, 0, 1, 59, 60, 604800 and 604801): a create without `ttl` is refused with 400,
+// "Field required"; 0 and 1 with 400, "Input should be greater than or equal to 5"; 59 is
+// accepted by a create too, listed and served with TTL 59. So the API's own lower bound is the
+// 5 it states, below the documented 60; 5 to 58 were not sent. The client keeps to the
+// documented range for what it is asked to write, and reads and writes back a lower TTL
+// another writer gave an rrset as it is stated.
 pub(super) const TTL_MIN: u32 = 60;
 pub(super) const TTL_MAX: u32 = 604_800;
 

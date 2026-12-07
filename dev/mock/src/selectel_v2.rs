@@ -49,8 +49,11 @@
 //! - A type outside the API's list (TLSA was sent) is refused with `400` `bad_request`, `Input
 //!   should be 'A', 'AAAA', 'ALIAS', 'CAA', 'CNAME', 'DNAME', 'HTTPS', 'MX', 'NS', 'SOA', 'SRV',
 //!   'SVCB', 'SSHFP' or 'TXT'`, and `"location": "body.type"`.
-//! - A `ttl` above 604800 is `400`, `Input should be less than or equal to 604800`,
-//!   `"location": "body.ttl"`; 59 (by an update), 60 and 604800 are accepted. An empty `records`
+//! - A `ttl` above 604800 is `400`, `Input should be less than or equal to 604800`, one below 5
+//!   is `400`, `Input should be greater than or equal to 5`, and a create without `ttl` is
+//!   `400`, `Field required`, each with `"location": "body.ttl"`; 59, 60 and 604800 are
+//!   accepted by a create and by an update (5 to 58 are taken on the strength of the stated
+//!   bound and were not sent). An empty `records`
 //!   list is `400`, `List should have at least 1 item after validation, not 0`, `"location":
 //!   "body.records"`. An update with a `disabled` record answers `204`.
 //! - An owner name sent with upper-case letters is stored and listed in lower case.
@@ -91,8 +94,8 @@
 //!   without the token header and to a revoked token; the `404` `zone_not_found` and
 //!   `rrset_not_found` to every path with a zone or rrset ID; the listing rules to the zone
 //!   listing;
-//! - HTTPS and SVCB content in the spelling the API stated in a refusal but was not seen to
-//!   accept is accepted: `no-default-alpn` after `alpn`, `ech="<base64>"` and
+//! - HTTPS and SVCB content in the spelling the API stated in a refusal is accepted, as the API
+//!   accepted it when the client sent it: `no-default-alpn` after `alpn`, `ech="<base64>"` and
 //!   `keyNNNNN="<letters and digits>"`;
 //! - content the observations do not cover is refused with `422` `bad_request` and a text of the
 //!   mock's own: TXT content that starts with a quote but is not quoted strings (an
@@ -108,8 +111,8 @@
 //! - a create of an SOA rrset, and an update or delete of the SOA rrset or of the NS rrset at the
 //!   apex, is refused with `422` (the documentation says these "cannot be edited or deleted",
 //!   not with which status);
-//! - a `ttl` below 59 (the lowest value seen accepted; what the API does with a lower one is not
-//!   known), a `records` list of more than 100 items, a name outside the zone, a comment that
+//! - a `ttl` from 5 to 58, taken on the strength of the bound the API stated and not sent, is
+//!   accepted; a `ttl` that is not a whole number, a `records` list of more than 100 items, a name outside the zone, a comment that
 //!   is too long and a malformed body are refused with `422` or `400` and a text of the mock's
 //!   own;
 //! - an update replaces the comment with the one it carries (none when absent) and the
@@ -1139,16 +1142,23 @@ async fn rrset_get(
     }
 }
 
-/// The lowest TTL the mock accepts: the lowest one the live API was seen to accept.
-const TTL_MIN: u64 = 59;
+/// The lowest TTL the mock accepts: the lowest one the live API states it takes.
+const TTL_MIN: u64 = 5;
 
 /// The `ttl` of a create or update.
 // Observed against the live API of Selectel on 2026-12-06 (creates with TTL 60 and 604800,
-// updates with 59 and 604801): 604801 is 400 with the text below and `"location": "body.ttl"`;
-// 59, 60 and 604800 are accepted. No lower value was sent: the refusal below 59 is the mock's
-// own, and so is the answer to a `ttl` that is missing or not a number.
-fn validate_ttl(ttl: Option<u64>) -> Result<u32, Response> {
-    match ttl {
+// updates with 59 and 604801) and on 2026-12-07 (a probe of plain requests: creates with no
+// `ttl`, 0, 1, 59, 60, 604800 and 604801): a create without `ttl` is 400, `Field required`; 0
+// and 1 are 400, `Input should be greater than or equal to 5`; 604801 is 400, `Input should be
+// less than or equal to 604800`, each with `"location": "body.ttl"`; 59, 60 and 604800 are
+// accepted, stored and served as sent. Values from 5 to 58 were not sent: the mock takes them
+// on the strength of the bound the API stated. The answer to a `ttl` that is not a number is
+// the mock's own, and so is the same `Field required` for an update without `ttl`.
+fn validate_ttl(ttl: Option<&Value>) -> Result<u32, Response> {
+    let Some(ttl) = ttl else {
+        return Err(out_of_range("Field required", "body.ttl"));
+    };
+    match ttl.as_u64() {
         Some(ttl) if ttl > 604_800 => Err(out_of_range(
             "Input should be less than or equal to 604800",
             "body.ttl",
@@ -1156,9 +1166,11 @@ fn validate_ttl(ttl: Option<u64>) -> Result<u32, Response> {
         Some(ttl) if ttl >= TTL_MIN => {
             u32::try_from(ttl).map_err(|_| validation("ttl is out of range"))
         }
-        _ => Err(validation(
-            "the mock accepts no ttl below 59, the lowest the API was seen to accept",
+        Some(_) => Err(out_of_range(
+            "Input should be greater than or equal to 5",
+            "body.ttl",
         )),
+        None => Err(validation("ttl is not a whole number")),
     }
 }
 
@@ -1406,9 +1418,9 @@ fn svc_param(param: &str) -> Option<(u32, String)> {
 // and `1 . alpn=http/1.1,h2`; refused with "parsed as": `1 . alpn="h2"` (`1 . alpn=h2`),
 // `1 . port=443 alpn=h2` (`1 . alpn=h2 port=443`), `1 . no-default-alpn alpn=h2`
 // (`1 . alpn=h2 no-default-alpn`), `1 . ech=<base64>` (`1 . ech="<base64>"`) and
-// `1 . key65000=abc` (`1 . key65000="abc"`). That the spellings the API stated for
-// `no-default-alpn`, `ech` and `keyNNNNN` are accepted when sent was not observed; the mock
-// accepts them. The refusal of anything else is the mock's own.
+// `1 . key65000=abc` (`1 . key65000="abc"`). The spellings the API stated for
+// `no-default-alpn`, `ech` and `keyNNNNN` were accepted when the client sent them
+// (`live_selectel_v2_assumptions`, 2026-12-06). The refusal of anything else is the mock's own.
 fn svcb_check(rtype: &str, content: &str) -> Result<(), String> {
     let refused = || not_accepted(rtype);
     let fields: Vec<&str> = content.split(' ').collect();
@@ -1564,7 +1576,7 @@ async fn rrset_create(
     if protected(&zone, &name, rtype) {
         return validation("this record set cannot be created");
     }
-    let ttl = match validate_ttl(request["ttl"].as_u64()) {
+    let ttl = match validate_ttl(request.get("ttl")) {
         Ok(ttl) => ttl,
         Err(response) => return response,
     };
@@ -1650,7 +1662,7 @@ async fn rrset_update(
     if protected(&zone, &name, &rtype) {
         return validation("this record set cannot be edited");
     }
-    let ttl = match validate_ttl(request.get("ttl").and_then(Value::as_u64)) {
+    let ttl = match validate_ttl(request.get("ttl")) {
         Ok(ttl) => ttl,
         Err(response) => return response,
     };
@@ -1792,7 +1804,7 @@ mod tests {
                 "SSHFP",
                 "4 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             ),
-            // The spelling the API stated in a refusal; not seen accepted.
+            // The spelling the API stated in a refusal, then accepted from the client.
             ("HTTPS", "1 . alpn=h2 no-default-alpn"),
             ("HTTPS", "1 . ech=\"AEX+DQBBtgAgACAAAQABAAEAA3d3dwAA\""),
             ("HTTPS", "1 . key65000=\"abc\""),

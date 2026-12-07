@@ -75,7 +75,10 @@ pub struct ChainLink {
     /// [`Discovery::servers`]. A server that is not asked has an [`Answer::NotAsked`] with
     /// the reason.
     pub answers: Vec<(NameServer, Answer)>,
-    /// The CNAME target the walk went on to from this name; `None` for the name it ended at.
+    /// The CNAME target of this name, when its servers name one that is a valid owner name. On
+    /// the last link it is `None` when the walk ended with `ChainEnd::Answered`, `Conflict` or
+    /// `InvalidTarget`; with `Loop`, `TooLong` or `Failed` the last link still names the target
+    /// that was not asked, or whose zone was not found.
     pub target: Option<DomainName>,
 }
 

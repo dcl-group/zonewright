@@ -79,6 +79,15 @@
 //! by `set_rrset` and by the value operations, were read back as written and served by both
 //! name servers as the same values.
 //!
+//! The standard probe `forms` of 2026-12-07 (plain requests, the listing, both name servers)
+//! added the spaces: `" lead and trail "`, `"two  spaces"` and `"  "` are listed as sent and
+//! served as one string with every space kept; unquoted ` lead` is served as `"lead"` and
+//! unquoted `two  spaces` as `"two" "spaces"`, so unquoted spaces, a leading one included, only
+//! separate strings, as in a master file and as [`read_txt`] reads them. `"\"wrapped\""` is
+//! served as one string that holds the two quotes. The client's writes (quoted strings) keep
+//! every space: `live_yandex_cloud_assumptions` of the same day wrote a value with a space at
+//! each end and one with two spaces in a row, and both name servers served them as written.
+//!
 //! Not observed: a quoted string directly followed or preceded by an unquoted one (`"a"b`,
 //! `a"b"`), and an unterminated quote; such data stay non-canonical.
 

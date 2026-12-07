@@ -49,6 +49,17 @@
 //! - `limit` up to 500 is accepted; above it the answer is `400` `bad_request` with the message
 //!   `["limit must not be greater than 500"]`. `offset` skips that many records, and
 //!   `meta.total` counts all the records of the listing on every page.
+//! - `ttl` 0 is `400` `bad_request` `["ttl must be a positive number"]`; 1 to 2147483647 is
+//!   stored as sent, a larger number as 2147483647 (observed on 2026-12-07).
+//! - A host name (CNAME, MX, SRV) with a trailing dot or of one label is `400`
+//!   `validation_error`; one in upper case is stored in lower case (observed on 2026-12-07).
+//! - A TXT value with a control character, or of 4096 octets, is `400` `validation_error`; 2048
+//!   octets are taken (observed on 2026-12-07). Runs of spaces inside a value are stored and
+//!   listed as sent; the name servers were seen to serve them as one space, which the mock
+//!   does not model (the client never writes such a value).
+//! - A create of a TXT record whose value is already at the name is `409` `dns_record_exists`
+//!   "Record already exists" (observed on 2026-12-07, when two clients added one value at once;
+//!   for other types not observed, and not refused by the mock).
 //! - A TXT value with `"`, with `\` or outside ASCII is `400` `validation_error` "Validation
 //!   error"; values with spaces, with `;` and of 300 characters are accepted. Spaces at the ends
 //!   of a TXT value are trimmed: the answer, the listing and what is published state the value
@@ -118,8 +129,9 @@
 //!   domain's answer (the create's `domain_not_found` and the subdomain calls'
 //!   `entity_not_found` were observed); the texts of the errors that were not observed;
 //! - what the name servers serve for a name without TXT records: nothing. The live name servers
-//!   were observed to serve the SPF text there although the API lists no such record; the mock
-//!   publishes exactly the records it holds.
+//!   were observed to serve the SPF text at the zone's own name although the API lists no such
+//!   record, and to answer NXDOMAIN below the zone (live run of 2026-12-06); the mock serves
+//!   nothing it does not hold.
 //!
 //! # Not observed: kept to test that the client does not guess
 //!
@@ -236,6 +248,7 @@ impl Seed {
 
 /// Which records a listing holds and how it states their names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SubdomainForm {
     /// What the live API was observed to give on 2026-12-06 (the default; module
     /// documentation): the listing of a domain holds its TXT records of every name, with
@@ -259,6 +272,7 @@ pub enum SubdomainForm {
 /// Which records the listing of a domain holds, for the forms of [`SubdomainForm`] other than
 /// [`SubdomainForm::Observed`]. Not observed in either reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ListingScope {
     /// Every record of the domain, those of its subdomains included (the default).
     Everything,
@@ -268,6 +282,7 @@ pub enum ListingScope {
 
 /// What a create at a name below the domain needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SubdomainRule {
     /// What the live API was observed to do on 2026-12-06 (the default): a name whose leftmost
     /// label does not begin with an underscore must be a subdomain, or the create is `404`
@@ -284,6 +299,7 @@ pub enum SubdomainRule {
 
 /// How a delete or an update finds the record its path names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Addressing {
     /// By identifier within the domain, whatever subdomain the path names (the default).
     RecordId,
@@ -1262,10 +1278,27 @@ fn create_fields(body: &[u8]) -> Result<Fields, Response> {
     if !valid {
         return Err(bad_request("value is not valid for the record type"));
     }
-    // Observed: a TXT value with `"`, with `\` or outside ASCII is refused.
-    if rtype == "TXT" && (value.contains(['"', '\\']) || !value.is_ascii()) {
+    // Observed: a TXT value with `"`, with `\`, outside ASCII or with a control character (a
+    // tab, 0x01, 0x7f) is refused, and so is one of 4096 octets (2048 were taken; what lies
+    // between was not tried, and the mock takes it).
+    if rtype == "TXT"
+        && (value.contains(['"', '\\'])
+            || !value.is_ascii()
+            || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || value.len() >= 4096)
+    {
         return Err(validation_error());
     }
+    // Observed on 2026-12-07: a host name of a CNAME, MX or SRV record with a trailing dot, or
+    // of one label, is refused; one in upper case is stored and listed in lower case.
+    let value = if matches!(rtype, "CNAME" | "MX" | "SRV") {
+        if value.ends_with('.') || !value.contains('.') {
+            return Err(validation_error());
+        }
+        value.to_lowercase()
+    } else {
+        value
+    };
     // Observed: spaces at the ends of a TXT value are trimmed.
     let value = if rtype == "TXT" {
         value.trim_matches(' ').to_owned()
@@ -1285,11 +1318,13 @@ fn create_fields(body: &[u8]) -> Result<Fields, Response> {
     };
     let priority = small("priority")?;
     let port = small("port")?;
+    // Observed on 2026-12-07: `ttl` 0 is refused with this message; above 2147483647 it is
+    // stored as 2147483647.
     let ttl = match body.get("ttl") {
         None | Some(Value::Null) => None,
         Some(v) => match v.as_u64() {
-            Some(ttl) => Some(ttl),
-            None => return Err(bad_request("ttl must be a non-negative integer")),
+            Some(0) | None => return Err(bad_request("ttl must be a positive number")),
+            Some(ttl) => Some(ttl.min(2_147_483_647)),
         },
     };
     let (service, protocol) = if rtype == "SRV" {
@@ -1331,6 +1366,19 @@ async fn record_create(
     };
     if !rel.is_empty() && !inner.admit(&domain, &rel) {
         return no_subdomain();
+    }
+    // Observed on 2026-12-07: a TXT record whose value is already at the name is refused. Not
+    // observed for the other types, so the mock refuses only TXT.
+    let exists = fields.rtype == "TXT"
+        && inner.records.iter().any(|r| {
+            r.domain == domain && r.subdomain == rel && r.rtype == "TXT" && r.value == fields.value
+        });
+    if exists {
+        return error(
+            StatusCode::CONFLICT,
+            "dns_record_exists",
+            json!("Record already exists"),
+        );
     }
     let record = Record {
         id: inner.new_id(),

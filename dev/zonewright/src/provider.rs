@@ -91,8 +91,12 @@ pub trait Provider: Send + Sync {
         async move { Err(Error::unsupported(provider, Operation::ListRrsets)) }
     }
 
-    /// The rrset of `name` and `rtype`, or `None`. The same data `list_rrsets` would return for
-    /// that name and type.
+    /// The rrset of `name` and `rtype`, or `None`. For a type the client reads
+    /// ([`Capabilities::can_read`]), the same data `list_rrsets` would return for that name and
+    /// type. A type outside [`Capabilities::record_types`] is
+    /// [`Error::UnsupportedRecordType`] before any request (design section 3.1), although
+    /// `list_rrsets` lists such a set; a set the record model cannot hold (two records of a
+    /// singleton type), which `list_rrsets` reports in `skipped`, is [`Error::Protocol`].
     fn get_rrset(
         &self,
         zone: &DomainName,

@@ -35,9 +35,20 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     //   299 s, the other had shown it at 289 s and answered "no such name" at the last look.
     // Each name stands for several machines that are not updated together, and both servers
     // answered `SERVFAIL` for single questions during the minutes after a change. The general
-    // default of 300 s was too short in one run of three. 600 s is twice the longest wait that
-    // was seen to end and twice the wait that did not; a longer one was not measured.
-    default_propagation_timeout: Some(Duration::from_secs(600)),
+    // default of 300 s was too short in one run of three. 600 s was twice the longest wait that
+    // was seen to end and twice the wait that did not.
+    // Observed against the live API of Yandex 360 on 2026-12-07 (two series of the live tests,
+    // the name servers asked every five seconds): in the first, every wait ended within 242 s.
+    // In the second, the waits of `live_yandex_360_assumptions` took 434 s (14 sets as
+    // written) and 562 s (8 sets as changed), and the wait for 15 deleted sets did not end
+    // within 600 s: both servers still served the deleted records (TTL 0 and 60, so not from a
+    // cache for their TTL) for about 9 minutes after the deletes, and then answered `SERVFAIL`
+    // to between one question in ten and one in four, so that no look found every set gone at
+    // both. 1200 s is twice the wait that did not end, and more than twice the longest that did.
+    // A third run that day waited 585 s (as written) and 828 s (as changed), and the deleted
+    // records were served until about 13 minutes after their deletes; the wait of 1200 s then
+    // failed on SERVFAIL answers alone, which the live test now repeats within a round.
+    default_propagation_timeout: Some(Duration::from_secs(1200)),
     fields: FIELDS,
     constraints: &[],
     capabilities: CAPABILITIES,
@@ -137,4 +148,5 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    provider_added_records: &[],
 };

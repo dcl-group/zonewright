@@ -124,6 +124,9 @@ impl SelectelV2 {
         let http = Http::builder(ctx, ProviderId::SelectelV2)
             .endpoint(&settings.api)
             .endpoint(&settings.identity)
+            // The user name goes out next to the password, and an identity service may quote
+            // it back.
+            .secret(&config.username)
             .secret(password.expose_secret())
             .message(api::error_message)
             .build()?;

@@ -58,8 +58,8 @@ impl TxtBase for DigitalOcean {
             Err(Error::InvalidInput {
                 detail: Detail::constant(
                     "the provider takes a TXT value as text and refuses a backslash: the value \
-                     must be UTF-8 text without a backslash or a control character, not empty \
-                     and without a space at either end",
+                     must be UTF-8 text without a backslash or a control character, and not \
+                     empty",
                 ),
                 code: None,
                 maybe_applied: false,

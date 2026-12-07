@@ -309,21 +309,31 @@ pub fn client(id: ProviderId) -> (Arc<AnyProvider>, DomainName) {
 
 /// The live test that writes nothing, the first to run against a new account: the connection
 /// check with the zone, and the zone listing and the record listing where the client offers
-/// them. It prints the counts, the record types met and what the record listing skipped.
+/// them. It prints the counts, the record types met, what the record listing skipped, and the
+/// number of requests each step sent (for a listing of several pages, one per page).
 pub async fn read_only(id: ProviderId) {
     let (client, zone) = client(id);
     let capabilities = id.meta().capabilities;
+    let log = log();
+    let start = log.mark();
+    let requests = |mark: usize| log.since(mark).len();
     let report = client.check([&zone]).await.unwrap();
+    eprintln!(
+        "live: read_only: the check sent {} requests",
+        requests(start)
+    );
     eprintln!(
         "live: read_only: check: credentials_verified={} zone found={} detail={:?}",
         report.credentials_verified, report.zones[0].found, report.zones[0].detail
     );
     assert!(report.zones[0].found, "{report:?}");
     if capabilities.supports(Operation::ListZones) {
+        let mark = log.mark();
         let zones = client.list_zones().await.unwrap();
         eprintln!(
-            "live: read_only: the zone listing holds {} zones",
-            zones.len()
+            "live: read_only: the zone listing holds {} zones, {} requests",
+            zones.len(),
+            requests(mark)
         );
         assert!(
             zones.iter().any(|z| z.name == zone),
@@ -333,11 +343,19 @@ pub async fn read_only(id: ProviderId) {
         eprintln!("live: read_only: the client offers no zone listing");
     }
     if capabilities.supports(Operation::ListRrsets) {
+        let mark = log.mark();
         let listing = client.list_rrsets(&zone).await.unwrap();
         eprintln!(
-            "live: read_only: the record listing holds {} rrsets, {} skipped",
+            "live: read_only: the record listing holds {} rrsets ({} records), {} skipped, {} \
+             requests",
             listing.rrsets.len(),
-            listing.skipped.len()
+            listing
+                .rrsets
+                .iter()
+                .map(|set| set.records().len())
+                .sum::<usize>(),
+            listing.skipped.len(),
+            requests(mark)
         );
         let mut types = std::collections::BTreeMap::new();
         for set in &listing.rrsets {
@@ -352,6 +370,38 @@ pub async fn read_only(id: ProviderId) {
         }
     } else {
         eprintln!("live: read_only: the client offers no record listing");
+    }
+    eprintln!("live: read_only: {} requests in all", requests(start));
+}
+
+/// `set_rrset` of a new set (`Expect::Absent`), repeated up to twice after `Error::RateLimited`
+/// once the wait it states has passed (five seconds when it states none), with a printed line:
+/// a probe is about what the provider does with the set, and a refused request rate says
+/// nothing about that. Observed against the live API of Porkbun on 2026-12-07
+/// (`live_porkbun_probes`): a create was answered with the rate limit of the provider's proxy,
+/// which states no wait, and the probe ended there.
+async fn create_paced(
+    client: &AnyProvider,
+    zone: &DomainName,
+    set: &RrSet,
+) -> Result<SetOutcome, zonewright::Error> {
+    let mut left = 2;
+    loop {
+        let outcome = client.set_rrset(zone, set, Expect::Absent).await;
+        match &outcome {
+            Err(e) if e.kind() == ErrorKind::RateLimited && left > 0 => {
+                left -= 1;
+                let wait = e.retry_after().unwrap_or(Duration::from_secs(5));
+                eprintln!(
+                    "live: probes: a create of {} {} was refused for the request rate; again in \
+                     {wait:?}",
+                    set.name(),
+                    set.rtype()
+                );
+                tokio::time::sleep(wait).await;
+            }
+            _ => return outcome,
+        }
     }
 }
 
@@ -458,7 +508,7 @@ pub async fn probes(id: ProviderId) {
             for set in &typed {
                 let rtype = set.rtype();
                 let mark = log.mark();
-                let outcome = client.set_rrset(&zone, set, Expect::Absent).await;
+                let outcome = create_paced(&client, &zone, set).await;
                 eprintln!("live: probes: a create of {rtype} gave {outcome:?}");
                 for sent in log.since(mark) {
                     eprintln!("live: probes: {rtype} sent {sent:?}");
@@ -479,7 +529,7 @@ pub async fn probes(id: ProviderId) {
                 )
                 .unwrap();
                 let mark = log.mark();
-                let outcome = client.set_rrset(&zone, &set, Expect::Absent).await;
+                let outcome = create_paced(&client, &zone, &set).await;
                 eprintln!("live: probes: a create with TTL {secs} gave {outcome:?}");
                 for sent in log.since(mark) {
                     eprintln!("live: probes: TTL {secs} sent {sent:?}");

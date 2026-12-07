@@ -176,7 +176,11 @@ const CAPABILITIES: Capabilities = Capabilities {
     // range of the `ttl` setting (config.rs) concerns the configured default only.
     // Observed against the live API of Yandex Cloud on 2026-12-06 (`live_yandex_cloud_probes`:
     // `set_rrset` with each bound, then `get_rrset`): a record set with the TTL 0 and one with
-    // the TTL 2147483647 were accepted and read back with that TTL.
+    // the TTL 2147483647 were accepted and read back with that TTL. The standard probe `ttl` of
+    // 2026-12-07 (plain requests): 1, 59 and 604801 are stored and served as sent, 0 and
+    // 2147483647 are served as sent too, a set sent without a TTL is stored with 0 (and every
+    // answer leaves out a TTL of 0), and 2147483648 and -1 are refused with `400`, code 3,
+    // "Value must be in the range of 0 to 2147483647": the range is the API's own.
     ttl: TtlSupport::PerRrset {
         min: 0,
         max: 2_147_483_647,
@@ -187,4 +191,5 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: true,
     list_is_transfer: false,
     cancel_safe: true,
+    provider_added_records: &[],
 };

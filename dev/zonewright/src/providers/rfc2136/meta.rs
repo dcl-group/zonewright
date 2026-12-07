@@ -133,4 +133,5 @@ const CAPABILITIES: Capabilities = Capabilities {
     // `list_rrsets` is an AXFR (RFC 5936), signed with the same key (the client's `axfr.rs`).
     list_is_transfer: true,
     cancel_safe: true,
+    provider_added_records: &[],
 };

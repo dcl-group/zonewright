@@ -24,13 +24,15 @@ use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
 
-use super::super::gcore_shared::{Core, Flavor, error_message};
+use super::super::gcore_shared::{Core, Flavor, TxtForm, error_message};
 use super::config::{self, GcoreConfig, GcoreCredentials};
 
 /// Gcore's identity for the shared code.
 static FLAVOR: Flavor = Flavor {
     provider: ProviderId::Gcore,
     capabilities: &super::meta::META.capabilities,
+    // Escapes as observed against the live API on 2026-12-07 (the shared `content.rs`).
+    txt: TxtForm::Escaped,
 };
 
 /// The Gcore Managed DNS client (DNS API v2).
@@ -127,7 +129,8 @@ impl Provider for Gcore {
             .await
     }
 
-    /// Every rrset of the zone, all pages, the provider's NS and SOA included. Rrsets of types
+    /// Every rrset of the zone, all pages, the provider's NS included (Gcore's API lists no SOA,
+    /// observed on 2026-12-07). Rrsets of types
     /// outside the record-level type list are listed too; dynamic rrsets and what the model
     /// cannot hold are in `skipped`.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {

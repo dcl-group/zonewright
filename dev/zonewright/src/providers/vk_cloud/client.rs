@@ -101,6 +101,9 @@ impl VkCloud {
         let http = Http::builder(ctx, ProviderId::VkCloud)
             .endpoint(&settings.dns)
             .endpoint(&settings.identity)
+            // The user name goes out next to the password, and an identity service may quote
+            // it back; at VK Cloud it is an e-mail address.
+            .secret(&config.username)
             .secret(password.expose_secret())
             .build()?;
         // Source: the provider's token documentation and lego vkcloud.go:102-108 (gophercloud

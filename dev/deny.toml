@@ -6,6 +6,8 @@ all-features = true
 
 [advisories]
 version = 2
+# A yanked crate in `Cargo.lock` fails the gate instead of warning.
+yanked = "deny"
 
 [licenses]
 allow = [

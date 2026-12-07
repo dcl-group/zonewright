@@ -16,13 +16,16 @@
 //! lego's cleanup deletes the whole TXT rrset at the name, values of other writers included
 //! (`DeleteRRSet`); this client does not (hard rule 2).
 //!
-//! TXT dialect (design sections 4.4 and 11.2): a record's `content` is one string, the value
-//! itself (`content::read_txt`, the rule the record level reads TXT by too), and a value is
-//! written as one string. Content in any other form is never a value of ours: an add puts the
-//! value next to it, a remove leaves it. Only plain values are accepted
-//! (`Capabilities::txt_plain_only`), the form of an ACME value: no source says how the API treats
-//! a quote, a backslash or a non-ASCII byte inside the string. (A space inside is carried as is;
-//! `content.rs` gives the rule and its source for the record level.)
+//! TXT dialect (design sections 4.4 and 11.2): a record's `content` is one string, read and
+//! written by the rules of the provider's [`TxtForm`] (`content::read_txt` and
+//! `content::write_txt`, the rules the record level uses too; `content.rs` gives them and their
+//! sources). Content in any other form, or a string those rules do not settle, is never a value
+//! of ours: an add puts the value next to it, a remove leaves it. Gcore's form (`Escaped`) writes
+//! any value but the empty one, one with a NUL octet and one that is not UTF-8, which are refused
+//! before any request ([`TxtBase::check_value`]); EdgeCenter's (`Plain`) takes only plain values
+//! (`Capabilities::txt_plain_only`), the form of an ACME value: no source says how its API treats
+//! a quote, a backslash or a non-ASCII byte inside the string, and the observations of Gcore's
+//! API are not assumed to hold for it.
 //!
 //! Disabled records (design section 3.4): a disabled record is not published, so it never counts
 //! as holding a value and is written back as it was; a value being added that a disabled record
@@ -40,7 +43,7 @@ use crate::redact::Detail;
 use crate::values::{Member, SetRead, SetState, TxtBase, TxtRecord, TxtSet, WholeSet, WriteTtl};
 
 use super::api::{Record, Rrset, TXT};
-use super::{Core, content, not_plain};
+use super::{Core, TxtForm, content, not_plain};
 
 impl TxtBase for Core {
     fn provider(&self) -> ProviderId {
@@ -53,6 +56,14 @@ impl TxtBase for Core {
 
     fn locks(&self) -> &NameLocks {
         &self.locks
+    }
+
+    /// A value the provider's form does not write is refused before any request.
+    fn check_value(&self, value: &Txt) -> Result<(), Error> {
+        match content::write_txt(self.flavor.txt, value) {
+            Some(_) => Ok(()),
+            None => Err(unwritable()),
+        }
     }
 }
 
@@ -69,7 +80,7 @@ impl WholeSet for Core {
         }
         Ok(SetState {
             context: (),
-            set: rrset.map(txt_set),
+            set: rrset.map(|rrset| txt_set(self.flavor.txt, rrset)),
         })
     }
 
@@ -82,7 +93,7 @@ impl WholeSet for Core {
         members: &[Member<'_, Record>],
         ttl: WriteTtl,
     ) -> Result<(), Error> {
-        let records = records(members)?;
+        let records = records(self.flavor.txt, members)?;
         match prior {
             None => {
                 let ttl = self.new_ttl(ttl);
@@ -122,13 +133,13 @@ impl Core {
 }
 
 /// The value layer's view of an rrset.
-fn txt_set(rrset: Rrset) -> TxtSet<Record, Rrset> {
+fn txt_set(form: TxtForm, rrset: Rrset) -> TxtSet<Record, Rrset> {
     let ttl = rrset.ttl.and_then(|ttl| RrsetTtl::from_secs(ttl).ok());
     let records = rrset
         .records
         .iter()
         .map(|record| TxtRecord {
-            value: decode(record),
+            value: decode(form, record),
             ttl,
             handle: record.clone(),
         })
@@ -142,9 +153,9 @@ fn txt_set(rrset: Rrset) -> TxtSet<Record, Rrset> {
 
 /// The published value of a record: `None` for a disabled record and for content in another
 /// form, which are kept as they are and never equal a value.
-fn decode(record: &Record) -> Option<Txt> {
+fn decode(form: TxtForm, record: &Record) -> Option<Txt> {
     if record.enabled {
-        content::read_txt(&record.content)
+        content::read_txt(form, &record.content)
     } else {
         None
     }
@@ -152,7 +163,7 @@ fn decode(record: &Record) -> Option<Txt> {
 
 /// The records to write: those kept, unchanged, then the value added, unless a disabled record
 /// holds it already, which is enabled instead.
-fn records(members: &[Member<'_, Record>]) -> Result<Vec<Record>, Error> {
+fn records(form: TxtForm, members: &[Member<'_, Record>]) -> Result<Vec<Record>, Error> {
     let mut records: Vec<Record> = members
         .iter()
         .filter_map(|member| match member {
@@ -166,18 +177,26 @@ fn records(members: &[Member<'_, Record>]) -> Result<Vec<Record>, Error> {
         };
         let disabled_copy = records
             .iter_mut()
-            .find(|r| !r.enabled && content::read_txt(&r.content).as_ref() == Some(*value));
+            .find(|r| !r.enabled && content::read_txt(form, &r.content).as_ref() == Some(*value));
         match disabled_copy {
             Some(record) => record.enabled = true,
             None => {
-                let text = value.as_str().ok_or(Error::InvalidInput {
-                    detail: Detail::constant("the TXT value cannot be written in this dialect"),
-                    code: None,
-                    maybe_applied: false,
-                })?;
-                records.push(Record::new(vec![Value::String(text.to_owned())]));
+                let text = content::write_txt(form, value).ok_or_else(unwritable)?;
+                records.push(Record::new(vec![Value::String(text)]));
             }
         }
     }
     Ok(records)
+}
+
+/// A value the provider's form does not write.
+fn unwritable() -> Error {
+    Error::InvalidInput {
+        detail: Detail::constant(
+            "the provider's encoding of this TXT value is not established (at Gcore: an empty \
+             value, a NUL octet or data that is not UTF-8)",
+        ),
+        code: None,
+        maybe_applied: false,
+    }
 }

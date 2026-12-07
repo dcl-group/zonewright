@@ -5,8 +5,8 @@
 //! `NicruConfig` and credentials `NicruCredentials`, is compiled with the cargo feature
 //! `nicru`.
 //!
-//! This version offers `check`, `list_zones`, the TXT value operations for plain values, and the
-//! record-level operations for A, AAAA, CNAME, DNAME, MX, NS, PTR, SRV and TXT (SOA read only).
+//! This version offers `check`, `list_zones`, the TXT value operations, and the record-level
+//! operations for A, AAAA, CNAME, DNAME, MX, NS, PTR, SRV and TXT (SOA read only).
 //! Every value is a record of its own, so a request never names a foreign value. Changes are
 //! staged and published by a commit that covers the whole zone: the client refuses a zone that
 //! has staged changes it did not make, publishes all edits of one operation with one commit,

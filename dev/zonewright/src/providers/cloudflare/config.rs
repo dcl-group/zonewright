@@ -33,6 +33,11 @@ pub(super) const TTL_AUTOMATIC: u32 = 1;
 
 /// Range of an explicit TTL, in seconds. The Enterprise minimum of 30 is not offered: the
 /// client cannot tell the plan of a zone.
+// Observed against the live API of Cloudflare on 2026-12-07 (a probe of plain requests on a
+// Free-plan zone, an A record per step, asked at both of the zone's name servers): 60 and 86400
+// were stored and served as sent; 59 and 86401 were refused (`400`, code 9021, "TTL must be
+// between 60 and 86400 seconds, or 1 for Automatic."); 1, 0 and a create without `ttl` were
+// stored as 1 and served with 300, the automatic TTL.
 pub(super) const TTL_MIN: u32 = 60;
 pub(super) const TTL_MAX: u32 = 86_400;
 

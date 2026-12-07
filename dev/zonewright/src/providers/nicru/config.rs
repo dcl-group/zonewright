@@ -39,11 +39,21 @@ pub(super) const DEFAULT_TTL: u32 = 30;
 /// Range of the `ttl` setting, in seconds. The documentation states no limit (section 4.6:
 /// "ttl setting - optional setting"); the bounds are the client's own, with lego's default as
 /// the minimum, and match the capabilities.
+// Observed against the live API of nic.ru on 2026-12-07 (a probe of plain requests): records
+// with the TTLs 0, 1, 29, 30, 86400, 86401 and 2147483647 were each staged, committed and listed
+// with the TTL as sent, and those the name servers had published by the time they were asked
+// (0, 1, 29, 30, 86400, 86401) were served with it; a record without `<ttl>` was listed without
+// one and served with the zone's default (3600 in that zone). The API therefore accepts a wider
+// range than the client; the client keeps its own bounds.
 pub(super) const TTL_MIN: u32 = 30;
 pub(super) const TTL_MAX: u32 = 86_400;
 
 /// Default spacing of requests. The documentation states no rate limit; the spacing is the
 /// client's own precaution (design section 5.7).
+// Observed against the live API of nic.ru on 2026-12-07 (a probe of plain requests): 1000
+// `GET /zones` sent one after another without a pause, 157 s in all, were each answered 200
+// `success`; no refusal was seen. The spacing is kept as a precaution for writes, which were
+// not tried at that rate.
 pub(super) const DEFAULT_MIN_REQUEST_INTERVAL_MS: u64 = 500;
 
 /// Largest `min_request_interval_ms`.

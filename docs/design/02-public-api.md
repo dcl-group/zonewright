@@ -207,7 +207,8 @@ Metadata is static data, present for every provider in every build. An applicati
 configuration form or decide what to offer for a provider whose client is not compiled in.
 
 - `ProviderMeta`, `ConfigField`, `FieldKind`, `JsonShape`, `FieldConstraint`, `Capabilities`,
-  `TypeSet`, `Preconditions`, `TtlSupport`, `ProviderDefaultTtl`, `ValueGuarantee` — `src/meta.rs`.
+  `TypeSet`, `Preconditions`, `TtlSupport`, `ProviderDefaultTtl`, `ValueGuarantee`,
+  `ProviderAddedRecord`, `AddedWhen` — `src/meta.rs`.
 - `Operation` — `src/error.rs`.
 
 What the metadata gives an application that generates its account form (section 13.3, decisions 115
@@ -223,6 +224,13 @@ to 118 and 120):
   has a value other than `null`.
 - `Capabilities::list_is_transfer` warns that `list_rrsets` is a zone transfer (RFC 2136), and
   `Capabilities::cancel_safe` is false where a call must not be dropped (nic.ru; section 3.2).
+- `Capabilities::provider_added_records` lists the records a provider puts at a name of its own
+  accord when the client creates a record there, as `ProviderAddedRecord { rtype, data, when }`: the
+  type, the data in canonical text where it is fixed (`None`: any record of the type may be the
+  provider's) and when it appears (`AddedWhen::NewSubdomain`). The client never removes them; an
+  application reads the name after a create and removes what it does not want. Empty for every
+  provider but Timeweb Cloud, whose new subdomains get the TXT record
+  `v=spf1 include:_spf.timeweb.ru ~all` (section 13.3, decisions 129 and 131).
 - Every `#[non_exhaustive]` enum here documents, under "Unknown variants", how an application reads
   a variant added by a later version.
 

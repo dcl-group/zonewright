@@ -9,8 +9,18 @@ certificate chains to it would otherwise have to ship the certificate itself. Th
 file with `include_bytes!` (`src/http/roots.rs`) and trusts it only when
 `ContextOptions::russian_trusted_root` is set; by default it is not trusted.
 
+The crate's `MIT OR Apache-2.0` license covers the crate's code. The certificate is the public trust
+anchor of its issuer, included unmodified so that the crate can verify the servers that chain to it,
+and is not relicensed by its inclusion.
+
 Only the root certificate is here. No intermediate certificate is added: `rustls` makes every
 certificate in a root store a trust anchor of its own, and a server sends its intermediates itself.
+
+`openssl x509 -in russian_trusted_root_ca.pem -noout -subject -issuer -dates -fingerprint -sha256`
+prints: subject and issuer
+`C=RU, O=The Ministry of Digital Development and Communications, CN=Russian Trusted Root CA`;
+`notBefore=Mar  1 21:04:15 2022 GMT`; `notAfter=Feb 27 21:04:15 2032 GMT`; SHA-256 fingerprint as in
+the table below.
 
 | Field                     | Value                                                                                             |
 | ------------------------- | ------------------------------------------------------------------------------------------------- |

@@ -64,10 +64,14 @@
 //! had removed them by name and type alone, which this client never sends). The read after a
 //! removal reports a record that stayed.
 //!
-//! Names inside values. A `canonical_name` sent without the trailing dot was stored with it, so
-//! the API takes a name as absolute. The client sends every name absolute, with the dot, as the
-//! probe did for MX, NS and SRV. The root name (a null MX, an SRV target `.`) was not observed and
-//! is not sent.
+//! Names inside values. A `canonical_name` sent without the trailing dot was stored with it
+//! (`target.example.net`, 2026-12-06) or relative to the zone (`host.<label>` became
+//! `host.<label>.<zone>.`, 2026-12-07), and `@` became the zone's name; the rule is not known, so
+//! the client sends every name absolute, with the dot. A target inside the zone and the zone
+//! itself were stored, listed and served as sent (2026-12-07, probe `forms`). The root name is
+//! refused by the API (`zone/add_mx` with `mail_server` `.`: `MAILHOST_INVALID`; `zone/add_srv`
+//! with `target` `.`: `TARGET_INVALID`; probe `forms`, 2026-12-07), and the client refuses it
+//! before any request.
 //!
 //! NS. The record number of `zone/add_ns` is what the listing calls `prio`. The client gives a
 //! new record the smallest number from 1 up that no NS record at the name was listed with. The
@@ -76,7 +80,9 @@
 //! numbers 0 and 1) and the record layer refuses to write it.
 //!
 //! SRV. `service` is the whole owner name relative to the zone (`_sip._tcp.label`); the function
-//! has no `subdomain`. A removal names the same relative name as `subdomain`.
+//! has no `subdomain`. A removal names the same relative name as `subdomain`. An owner name that
+//! does not begin with a service and a protocol label is refused by the API (`SERVICE_INVALID`)
+//! and by the client before any write ([`srv_owner`]).
 //!
 //! CAA. Only `0 issue "letsencrypt.org"` was observed. The client sends any flags and tag, and a
 //! value of printable ASCII without `"` and `\` (how the listing would spell either inside its
@@ -87,8 +93,9 @@
 //!
 //! Dialect `Auto` on read and `Raw` on write, the rule of the TXT value operations (`txt.rs`,
 //! which records the observations): the listing returns the text as it was written, and the
-//! client writes values of printable ASCII, spaces and `"` inside them included, without `\` and
-//! without a `"` or a space at either end ([`sendable_txt`]). Listed content with a `\` is not
+//! client writes values of printable ASCII, spaces and `"` inside them included, without `\`,
+//! without a space at either end and not with a `"` at both ends ([`sendable_txt`]). Content
+//! with a `"` at its start and none at its end is the text itself ([`txt_read`]). Listed content with a `\` is not
 //! read as a value: the name servers serve another text than the listing states (`back\slash`
 //! was served as `backslash`), so it is carried as non-canonical data ([`read_content`]).
 //!
@@ -161,6 +168,21 @@ use super::txt::subdomain;
 /// How TXT content is read: quoted text as presentation format, anything else as the value (the
 /// TXT value operations' rule, design section 11.2).
 const TXT_READ: TxtDialect = TxtDialect::Auto;
+
+/// How the TXT content `content` is read: [`TXT_READ`], except for content with a double quote
+/// at one end only, which is the text itself.
+// Observed against the live API of reg.ru on 2026-12-07 (probe `txt`): `zone/add_txt` of
+// `"open quote` and of `close quote"` was listed with exactly that content and served by both
+// name servers as that text, quote included. Read as presentation format, the first would be an
+// unterminated string.
+pub(super) fn txt_read(content: &str) -> TxtDialect {
+    let quoted_at_both_ends = content.len() >= 2 && content.ends_with('"');
+    if content.starts_with('"') && !quoted_at_both_ends {
+        TxtDialect::Raw
+    } else {
+        TXT_READ
+    }
+}
 
 /// How TXT content is written: the value itself (lego regru.go lines 147 and 170 pass the value
 /// unquoted).
@@ -296,10 +318,12 @@ pub(super) fn read_content(kind: Kind, content: &str, prio: Option<u32>) -> Reco
         Kind::Aaaa => RecordData::from_provider(RecordType::AAAA, content, None, TXT_READ),
         // The text as written (observed, `txt.rs`). Content with a backslash is not the text the
         // name servers serve (`back\slash` was served as `backslash`; the rule behind that was
-        // seen once), so it is not read as a value. Content that begins with a quote, which was
-        // not observed, is read as presentation format (design section 4.4).
+        // seen once), so it is not read as a value. Content with a quote at its start and none at
+        // its end is the text itself (observed, [`txt_read`]); content with a quote at both
+        // ends, which the API was not seen to list (it strips such quotes), is read as
+        // presentation format (design section 4.4).
         Kind::Txt if content.contains('\\') => RecordData::non_canonical(content),
-        Kind::Txt => RecordData::from_provider(RecordType::TXT, content, None, TXT_READ),
+        Kind::Txt => RecordData::from_provider(RecordType::TXT, content, None, txt_read(content)),
         // An absolute name with its trailing dot (observed).
         Kind::Cname => RecordData::from_provider(RecordType::CNAME, content, None, TXT_READ),
         Kind::Ns => RecordData::from_provider(RecordType::NS, content, None, TXT_READ),
@@ -496,7 +520,7 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
 }
 
 /// A host name as the add functions take it: absolute with its trailing dot (observed, module
-/// documentation). `None` for the root, which was not observed, and for a name whose canonical
+/// documentation). `None` for the root, which the API refuses, and for a name whose canonical
 /// text needs a backslash escape.
 fn host(name: &TargetName) -> Option<String> {
     let text = name.as_str();
@@ -504,18 +528,19 @@ fn host(name: &TargetName) -> Option<String> {
 }
 
 /// Whether the client sends `value` as the `text` of `zone/add_txt`: at least one octet, every
-/// octet printable ASCII (0x20 to 0x7E) other than `\`, and neither a space nor a `"` at either
-/// end. A `"` inside the text is sent. The rule of both levels; `txt.rs` records the observations
-/// it rests on.
+/// octet printable ASCII (0x20 to 0x7E) other than `\`, no space at either end, and not a `"`
+/// at both ends. A `"` inside the text or at one end is sent. The rule of both levels; `txt.rs`
+/// records the observations it rests on.
 pub(super) fn sendable_txt(value: &Txt) -> bool {
     let bytes = value.as_bytes();
     let at_an_end = |b: u8| bytes.first() == Some(&b) || bytes.last() == Some(&b);
+    let at_both_ends = |b: u8| bytes.first() == Some(&b) && bytes.last() == Some(&b);
     !bytes.is_empty()
         && bytes
             .iter()
             .all(|&b| (0x20..=0x7e).contains(&b) && b != b'\\')
         && !at_an_end(b' ')
-        && !at_an_end(b'"')
+        && !at_both_ends(b'"')
 }
 
 /// TXT: a value the client sends, itself, as `text`.
@@ -600,6 +625,23 @@ pub(super) fn check_removable(handle: &str) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+/// Whether `name` can own an SRV record the API takes: its first two labels are a service and a
+/// protocol label, each `_` and at least one more character.
+// Observed against the live API of reg.ru on 2026-12-07 (`live_regru_assumptions`): `zone/add_srv`
+// with the `service` `srv-plain.<label>` was answered `SERVICE_INVALID` ("Service not found or
+// have incorrect data", in the domain's entry, status 200) and stored nothing, while
+// `_svc._tcp.<label>` and `_apex._tcp.<label>` were stored, and `_sip._tcp.<label>` on
+// 2026-12-06. Which service and protocol names the API takes beyond these was not tried.
+pub(super) fn srv_owner(name: &DomainName) -> bool {
+    let mut labels = name.as_str().split('.');
+    let mut underscored = || {
+        labels
+            .next()
+            .is_some_and(|l| l.len() > 1 && l.starts_with('_'))
+    };
+    underscored() && underscored()
 }
 
 /// Refuses, before any write, the removal of an MX, NS or SRV record that was listed without a
@@ -728,37 +770,18 @@ impl PerRecord for Regru {
     ) -> Result<(), Error> {
         let encoded = encode(rtype, data).ok_or_else(not_sendable)?;
         let sub = subdomain(zone, name)?;
-        match &encoded {
-            Encoded::Address(kind, ipaddr) => {
-                self.api
-                    .add_address(zone, sub, kind.api_name(), ipaddr)
-                    .await?;
+        let added = self.add(zone, sub, &encoded, context).await;
+        // An add whose answer was lost (a timeout, a dropped connection) may have been applied:
+        // the zone is read, and the record listed now with the value asked for is the add done
+        // (observed: `txt.rs`, the create of the TXT value operations).
+        if let Err(e) = added {
+            if e.maybe_applied()
+                && let Ok(now) = PerRecord::read(self, zone, name, rtype).await
+                && now.records.iter().any(|r| r.data == *data)
+            {
+                return Ok(());
             }
-            Encoded::Txt(text) => self.api.add_txt(zone, sub, text).await?,
-            Encoded::Cname(target) => self.api.add_cname(zone, sub, target).await?,
-            Encoded::Mx {
-                priority,
-                mail_server,
-            } => {
-                self.api.add_mx(zone, sub, mail_server, *priority).await?;
-            }
-            Encoded::Ns(server) => {
-                let number = context.next_ns_number();
-                self.api.add_ns(zone, sub, server, number).await?;
-            }
-            Encoded::Srv {
-                priority,
-                weight,
-                port,
-                target,
-            } => {
-                self.api
-                    .add_srv(zone, sub, *priority, *weight, *port, target)
-                    .await?;
-            }
-            Encoded::Caa { flags, tag, value } => {
-                self.api.add_caa(zone, sub, *flags, tag, value).await?;
-            }
+            return Err(e);
         }
         // A `success` does not prove that the record is stored (module documentation): the zone
         // is read again, and the record has to be listed with the value asked for.
@@ -823,11 +846,29 @@ impl PerRecord for Regru {
                 record.handle.prio,
             )
             .await?;
+        let now = PerRecord::read(self, zone, name, rtype).await?;
+        // The other records of the name and type that were listed before the removal have to be
+        // listed after it ([`removed_more`]). The loss is looked for first, so that a removal
+        // that took another record and left the named one is reported as the loss it is.
+        let lost = {
+            let mut listed = context
+                .listed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            listed.retain(|handle| *handle != record.handle);
+            let lost = listed
+                .iter()
+                .any(|handle| !now.records.iter().any(|r| r.handle == *handle));
+            listed.retain(|handle| now.records.iter().any(|r| r.handle == *handle));
+            lost
+        };
+        if lost {
+            return Err(removed_more());
+        }
         // A record with the handle just named that is still listed was not removed, whether the
         // API said `success` or found nothing to remove; one that is gone is removed, by this
         // call or by another writer's. The comparison is by handle: a record with the same value
         // in another spelling is a record of its own, removed by its own call.
-        let now = PerRecord::read(self, zone, name, rtype).await?;
         if now.records.iter().any(|r| r.handle == record.handle) {
             return Err(Error::Protocol {
                 detail: Detail::constant(
@@ -836,20 +877,6 @@ impl PerRecord for Regru {
                 maybe_applied: false,
             });
         }
-        // The other records of the name and type that were listed before the removal have to be
-        // listed after it ([`removed_more`]).
-        let mut listed = context
-            .listed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        listed.retain(|handle| *handle != record.handle);
-        let lost = listed
-            .iter()
-            .any(|handle| !now.records.iter().any(|r| r.handle == *handle));
-        listed.retain(|handle| now.records.iter().any(|r| r.handle == *handle));
-        if lost {
-            return Err(removed_more());
-        }
         Ok(())
     }
 
@@ -857,7 +884,8 @@ impl PerRecord for Regru {
         false
     }
 
-    /// Refused before any write: a plan that would remove a record without a content
+    /// Refused before any write: an SRV record created at a name without a service and a
+    /// protocol label ([`srv_owner`]), a plan that would remove a record without a content
     /// ([`check_removable`]) or an MX, NS or SRV record without its priority, and a plan that
     /// would create a TXT text the API does not store, because it differs only in the case of
     /// letters from a text the name holds or from another text of the plan (module
@@ -865,12 +893,25 @@ impl PerRecord for Regru {
     fn check_plan(
         &self,
         _zone: &DomainName,
-        _name: &DomainName,
+        name: &DomainName,
         rtype: RecordType,
         context: &AtName,
         steps: &[Step<'_, Handle>],
     ) -> Result<(), Error> {
         let kind = kind_of(rtype)?;
+        if kind == Kind::Srv
+            && !srv_owner(name)
+            && steps.iter().any(|step| matches!(step, Step::Create { .. }))
+        {
+            return Err(Error::InvalidInput {
+                detail: Detail::constant(
+                    "the provider takes an SRV record only at a name that begins with a service \
+                     and a protocol label, such as _sip._tcp",
+                ),
+                code: None,
+                maybe_applied: false,
+            });
+        }
         let mut texts: Vec<String> = Vec::new();
         for step in steps {
             match step {
@@ -899,6 +940,51 @@ impl PerRecord for Regru {
 
     fn holds_other_data(&self, _rtype: RecordType, context: &AtName) -> Option<bool> {
         context.neighbors.holds_other_data()
+    }
+}
+
+impl Regru {
+    /// The add function of `encoded`, sent once.
+    async fn add(
+        &self,
+        zone: &DomainName,
+        sub: &str,
+        encoded: &Encoded,
+        context: &AtName,
+    ) -> Result<(), Error> {
+        match encoded {
+            Encoded::Address(kind, ipaddr) => {
+                self.api
+                    .add_address(zone, sub, kind.api_name(), ipaddr)
+                    .await?;
+            }
+            Encoded::Txt(text) => self.api.add_txt(zone, sub, text).await?,
+            Encoded::Cname(target) => self.api.add_cname(zone, sub, target).await?,
+            Encoded::Mx {
+                priority,
+                mail_server,
+            } => {
+                self.api.add_mx(zone, sub, mail_server, *priority).await?;
+            }
+            Encoded::Ns(server) => {
+                let number = context.next_ns_number();
+                self.api.add_ns(zone, sub, server, number).await?;
+            }
+            Encoded::Srv {
+                priority,
+                weight,
+                port,
+                target,
+            } => {
+                self.api
+                    .add_srv(zone, sub, *priority, *weight, *port, target)
+                    .await?;
+            }
+            Encoded::Caa { flags, tag, value } => {
+                self.api.add_caa(zone, sub, *flags, tag, value).await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -981,6 +1067,9 @@ mod tests {
             (Kind::Txt, "\"abc\"", Some(0), "\"abc\""),
             (Kind::Txt, "two words", Some(0), "\"two words\""),
             (Kind::Txt, "quo\"te", Some(0), "\"quo\\\"te\""),
+            // A quote at one end only is the text itself (observed 2026-12-07).
+            (Kind::Txt, "\"open", Some(0), "\"\\\"open\""),
+            (Kind::Txt, "close\"", Some(0), "\"close\\\"\""),
             (Kind::Https, ". \"alpn=h2\"", Some(1), "1 . alpn=\"h2\""),
             (
                 Kind::Cname,
@@ -1023,7 +1112,6 @@ mod tests {
             (Kind::A, "not an address", Some(0)),
             (Kind::A, "192.0.2.01", Some(0)),
             (Kind::Aaaa, "192.0.2.1", Some(0)),
-            (Kind::Txt, "\"open", Some(0)),
             // Without a readable `prio` the content of an MX or an SRV record is not the value.
             (Kind::Mx, "mx.example.net.", None),
             (Kind::Srv, "20 5060 sip.example.net.", None),
@@ -1140,14 +1228,12 @@ mod tests {
             // The name servers drop a backslash, and the API strips quotes around a text.
             (RecordType::TXT, "\"back\\\\slash\""),
             (RecordType::TXT, "\"\\\"quoted\\\"\""),
-            (RecordType::TXT, "\"\\\"open\""),
-            (RecordType::TXT, "\"close\\\"\""),
             (RecordType::TXT, "\"\""),
             (RecordType::TXT, "\" leading\""),
             (RecordType::TXT, "\"trailing \""),
             (RecordType::TXT, "\"tab\\009\""),
             (RecordType::TXT, "\"\\209\\142\""),
-            // The root as a target was not observed.
+            // The root as a target, which the API refuses.
             (RecordType::MX, "0 ."),
             (RecordType::SRV, "0 0 0 ."),
             (RecordType::CAA, "0 issue \"\""),
@@ -1176,6 +1262,9 @@ mod tests {
             "v=spf1 include:_spf.example.net ~all",
             "semi;colon",
             "quo\"te",
+            "\"open",
+            "close\"",
+            "two  spaces",
             &"a".repeat(300),
         ] {
             assert!(sendable_txt(&txt(text)), "{text}");
@@ -1183,9 +1272,8 @@ mod tests {
         for text in [
             "back\\slash",
             "\"quoted\"",
-            "\"open",
-            "close\"",
             "\"",
+            "\"\"",
             " a",
             "a ",
             "a\tb",

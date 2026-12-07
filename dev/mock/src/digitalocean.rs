@@ -58,6 +58,11 @@
 //!   "Data does not support newlines". The mock gives that answer for the TXT `data` of a
 //!   create or an update that holds a backslash, and for one that holds a line feed or a
 //!   carriage return, which the message names and no request showed;
+//! - observed on 2026-12-07 (a probe of plain requests): a TXT `data` with a space at the start
+//!   or at the end is stated back and served as sent; an empty `data` is answered `422`
+//!   `unprocessable_entity`, "Data can't be blank", which the mock gives for any record type;
+//!   a `data` with a tab is stated back as sent but served without it (`a<TAB>b` as `atb`),
+//!   which the mock does not imitate: it publishes the octets as stored;
 //! - leniency where the documentation is stricter than observed use: the OpenAPI lists `flags`
 //!   and `tag` as required (nullable) for NS, SRV and TXT too, but lego creates TXT records
 //!   without them; the mock does not require them for any type but CAA, and a test that relies
@@ -95,12 +100,14 @@
 //!   with issue or issuewild"; a create with the tag `iodef` and a `mailto:` value was accepted.
 //!   The mock refuses, with that answer, a create or an update that leaves a CAA record with the
 //!   tag `issue` or `issuewild` and a `data` that does not end with a dot. A create with
-//!   the dot was accepted the same day, and the value was served without it. Not observed: how
-//!   the API states the `data` of such a record afterwards. The mock
-//!   keeps and answers it as sent, with the dot; with [`Control::set_caa_domain_without_dot`]
-//!   it keeps it without the final dot, as it does for MX (the form DigitalOcean's Terraform
-//!   provider implies, which appends a dot to the CAA `data` it reads), and an update without
-//!   `data` is then refused. What is published over DNS is the value without that dot.
+//!   the dot was accepted the same day, and the value was served without it. A probe of plain
+//!   requests the same day saw such a record stated without the dot (the client's `records.rs`).
+//!   The mock keeps and answers it without the final dot, that observed form (and the form
+//!   DigitalOcean's Terraform provider implies, which appends a dot to the CAA `data` it reads);
+//!   [`Control::set_caa_domain_without_dot`] with `false` keeps it as sent, with the dot, which
+//!   was not observed, so that a test can exercise a client's reading of both forms. An update
+//!   without `data` is not refused for such a record in either form: that refusal was observed
+//!   for MX only. What is published over DNS is the value without that dot.
 //!
 //! A test holds a [`DigitalOceanMock`]. It dereferences to the [`MockServer`], so the request log
 //! and the fault queue of the shared harness work as usual:
@@ -243,7 +250,7 @@ impl Inner {
             name_form: NameForm::Relative,
             loose_filter: false,
             apex_target_as_at: false,
-            caa_domain_without_dot: false,
+            caa_domain_without_dot: true,
         }
     }
 
@@ -574,8 +581,11 @@ impl Control {
         lock(&self.state).apex_target_as_at = at;
     }
 
-    /// Keeps the `data` of a CAA record with the tag `issue` or `issuewild` without its final
-    /// dot, as the mock does for MX (module documentation, the observations of 2026-12-06).
+    /// Whether the `data` of a CAA record with the tag `issue` or `issuewild` is kept and
+    /// answered without its final dot, the form a probe of 2026-12-06 observed (the default), or
+    /// as sent, with the dot, which was not observed and lets a test exercise a client's reading
+    /// of both forms (module documentation). An update that carries no `data` is not refused
+    /// for such a record in either form: that refusal was observed for MX only.
     pub fn set_caa_domain_without_dot(&self, without: bool) {
         lock(&self.state).caa_domain_without_dot = without;
     }
@@ -699,11 +709,12 @@ fn paginate(
     let total = items.len();
     let shown: Vec<Value> = items
         .into_iter()
-        .skip((page - 1) * per_page)
+        .skip((page - 1).saturating_mul(per_page))
         .take(per_page)
         .collect();
     let mut pages = json!({});
-    if page * per_page < total {
+    // Saturating: the page number comes from the request and may be any `usize`.
+    if page.saturating_mul(per_page) < total {
         // A link to a foreign host: a client must take the next page number, never this URL.
         pages["next"] = json!(format!("https://evil.example.test{link}?page={}", page + 1));
     }
@@ -837,7 +848,7 @@ fn caa_names_a_domain(record: &Record) -> bool {
 }
 
 /// The record as the mock keeps it once it passed [`validate`]: the `data` of an MX record, and
-/// with the switch that of a CAA record naming a domain, without the final dot (module
+/// unless switched off, that of a CAA record naming a domain, without the final dot (module
 /// documentation, the observations of 2026-12-06).
 fn kept(mut record: Record, inner: &Inner) -> Record {
     let strip =
@@ -852,8 +863,9 @@ fn kept(mut record: Record, inner: &Inner) -> Record {
 /// on 2026-12-06, for a record as a request leaves it.
 fn validate(record: &Record) -> Result<(), Response> {
     let f = &record.fields;
+    // Observed against the live API on 2026-12-07: an empty TXT `data`, "Data can't be blank".
     if record.data.is_empty() {
-        return Err(unprocessable("data is required"));
+        return Err(unprocessable("Data can't be blank"));
     }
     match record.rtype.as_str() {
         "A" if record.data.parse::<std::net::Ipv4Addr>().is_err() => {
@@ -964,7 +976,7 @@ async fn record_create(
         None => "@",
     };
     let Some(data) = body["data"].as_str().filter(|d| !d.is_empty()) else {
-        return unprocessable("data is required");
+        return unprocessable("Data can't be blank");
     };
     let ttl = match ttl_field(&body) {
         Ok(ttl) => ttl.unwrap_or(1800),
@@ -1057,9 +1069,14 @@ async fn record_update(
         Some(name) => relative(&absolute(name, &domain), &domain),
         None => current.name.clone(),
     };
-    let data = body["data"]
-        .as_str()
-        .map_or(current.data.clone(), str::to_owned);
+    // A CAA record naming a domain is kept without the final dot the API asks for; an update
+    // without `data` keeps that value, and is not refused for it (observed for MX only).
+    let restored = if caa_names_a_domain(&current) && !current.data.ends_with('.') {
+        format!("{}.", current.data)
+    } else {
+        current.data.clone()
+    };
+    let data = body["data"].as_str().map_or(restored, str::to_owned);
     let updated = Record {
         name,
         data,
@@ -1119,8 +1136,68 @@ mod tests {
     use axum::extract::{Path, State};
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
 
-    use super::{Fields, Inner, Record, Seed, record_delete};
+    use super::{Fields, Inner, Record, Seed, paginate, record_delete, record_update};
     use crate::changes::Changes;
+
+    /// A CAA `issue` record is kept without its final dot, as observed; an update that changes
+    /// only its TTL is not refused for that (the refusal of an update without `data` was
+    /// observed for MX only), and the value stays as it was.
+    #[tokio::test]
+    async fn a_caa_ttl_update_without_data_is_not_refused() {
+        let seed = Seed::standard();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {}", seed.token)).unwrap(),
+        );
+        let mut inner = Inner::new(seed, Changes::new());
+        inner.records.push(Record {
+            id: 1,
+            domain: "example.org".into(),
+            name: "@".into(),
+            rtype: "CAA".into(),
+            data: "letsencrypt.org".into(),
+            ttl: 1800,
+            fields: Fields {
+                flags: Some(0),
+                tag: Some("issue".into()),
+                ..Fields::default()
+            },
+        });
+        let state = Arc::new(Mutex::new(inner));
+        let response = record_update(
+            State(state.clone()),
+            headers,
+            Path(("example.org".to_owned(), "1".to_owned())),
+            axum::body::Bytes::from_static(br#"{"type":"CAA","ttl":600}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let inner = state.lock().unwrap();
+        assert_eq!(inner.records[0].ttl, 600);
+        assert_eq!(inner.records[0].data, "letsencrypt.org");
+    }
+
+    /// A page number far past the end, as large as the query can carry, is an empty page and
+    /// not an overflow.
+    #[test]
+    fn a_page_number_past_the_end_is_an_empty_page() {
+        let state = Arc::new(Mutex::new(Inner::new(Seed::standard(), Changes::new())));
+        for page in [usize::MAX, usize::MAX / 2 + 1, 2] {
+            let pairs = vec![
+                ("page".to_owned(), page.to_string()),
+                ("per_page".to_owned(), "200".to_owned()),
+            ];
+            let response = paginate(
+                &state,
+                "records",
+                vec![serde_json::json!({"id": 1})],
+                &pairs,
+                "/v2/domains/example.org/records",
+            );
+            assert_eq!(response.status(), StatusCode::OK, "page {page}");
+        }
+    }
 
     /// An SOA record cannot be deleted; any other record of the domain can.
     #[tokio::test]

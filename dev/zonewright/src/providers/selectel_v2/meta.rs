@@ -167,9 +167,9 @@ const CAPABILITIES: Capabilities = Capabilities {
     preconditions: Preconditions::ReadThenWrite,
     // One create or update request carries the whole rrset.
     atomic_rrset_write: true,
-    // The documented range. The live API was observed to accept an update with TTL 59
-    // (2026-12-06, the client's `config.rs`), so its own lower bound is below the documented
-    // one and not known; the client does not write below what is documented.
+    // The documented range. The live API was observed to accept TTL 59 (an update on
+    // 2026-12-06, a create on 2026-12-07) and states 5 as its lower bound (the client's
+    // `config.rs`); the client does not write below what is documented.
     ttl: TtlSupport::PerRrset {
         min: 60,
         max: 604_800,
@@ -178,4 +178,5 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    provider_added_records: &[],
 };

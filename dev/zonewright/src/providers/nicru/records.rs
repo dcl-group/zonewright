@@ -105,9 +105,34 @@
 //! convention the listing follows for owner names gives a dotless name no other meaning, and
 //! a provider that turns an absolute name inside the zone into a relative one in three
 //! elements would have to treat the others differently for the inference to be wrong; read
-//! as non-canonical data instead, such a set could not be written back unchanged. Not
-//! observed, and still carried as non-canonical data: `@` or an empty name inside a value
-//! (how the API states the zone itself as a target is unknown).
+//! as non-canonical data instead, such a set could not be written back unchanged. Observed
+//! against the live API of nic.ru on 2026-12-07 (a probe of plain requests, and
+//! `live_nicru_assumptions`): a PTR and a DNAME target inside the zone were listed relative as
+//! well, so the rule is observed for PTR and DNAME too (SRV was not written, see below); the
+//! letter case of a name is kept as sent (`HOST.label` listed so; the client compares names
+//! without regard to case); and a CNAME, MX, PTR and DNAME target that is the zone itself,
+//! sent as the zone's absolute name, was listed as `@`, and a CNAME, MX and PTR so listed were
+//! served as the zone's name. `@` inside a value is therefore read as the zone itself, and the
+//! client writes the zone's absolute name for it. An empty name inside a value was not
+//! observed and is carried as non-canonical data.
+//!
+//! What the provider checks at the commit, observed on the same day: a DNAME target inside the
+//! zone needs an address record there as an NS target does (a DNAME to the zone itself, which
+//! had no address record at its apex, was refused with `409`, code 4019, "Address record for
+//! host '@' not found in current zone"; a DNAME to a name with an A record was committed); an
+//! AAAA record at the target's name satisfies the check of an NS target; a wildcard that covers
+//! the name and a CNAME at it do not (both refused with code 4019); an MX target inside the zone
+//! at which nothing exists was committed. The client makes none of these checks itself (see
+//! below); the refusal at the commit is answered by a rollback.
+//!
+//! SRV owner names: the API refuses an SRV record whose name, relative to the zone, is
+//! `_svc._tcp.label` (observed on 2026-12-07: `409`, code 4315, "Invalid label for service name
+//! and protocol '_svc._tcp.label' for SRV record. Use format 'Descriptive name'._service.
+//! _protocol or _service._protocol RFC 2782, 6763"). The client follows the two forms the
+//! message names: the relative name is `_service._protocol` or `name._service._protocol`, the
+//! last two labels each beginning with `_`. Another SRV name is refused before any write
+//! (`Error::InvalidInput`). Which service and protocol labels the API takes in those forms was
+//! not observed.
 //!
 //! The same runs showed what the provider checks at the commit and not at the edit: an NS
 //! record whose target `ns.<label>` had no address record in the zone was accepted by `PUT
@@ -131,11 +156,50 @@
 //! (3) TXT dialect `Raw` on read and write, as for the TXT value operations: the example of 4.6.9
 //! carries `Location this machine: City` in a `string` element for the record
 //! `IN TXT "Location this machine: City"`, so a string is the text itself, spaces included, and a
-//! record holds one or more strings of "up to 255 bytes". A value is written as strings of at
-//! most 255 bytes, cut where neither side of a cut is a space (whether the API keeps a space at
-//! the edge of a string is not established), and only when it is printable ASCII without `"` and
-//! `\` and does not start or end with a space: how the API treats quotes, backslashes and other
-//! bytes is not established.
+//! record holds one or more strings of "up to 255 bytes".
+//!
+//! Observed against the live API of nic.ru on 2026-12-07 (a probe of plain requests: one TXT
+//! record per value staged with `PUT …/records`, one commit, the listing, and the answers of the
+//! zone's name server): the text of each `string` element is taken literally as one
+//! character-string, with no escape processing. `plain`, `two words`, `semi;colon k=v`, `a"b`
+//! (sent XML-escaped as `a&quot;b`), `a\b`, `café` (raw UTF-8), `"quoted words"` (the quotes
+//! part of the string), `a\\b` (two backslashes) and `caf\195\169` were each accepted (200),
+//! listed after the commit exactly as sent, and served exactly so: `"a\"b"`, `"a\\b"`,
+//! `"\"quoted words\""`, `"a\\\\b"`, `"caf\\195\\169"` (the literal text, not two octets) and
+//! `"caf\195\169"` for the raw `café`. A record of two `string` elements was listed and served
+//! as those two strings; one `string` of 300 `x` was accepted, listed whole and served as
+//! strings of 255 and 45 octets.
+//!
+//! So a value is written as its text, XML-escaped (`api::add_request`), and read as the text of
+//! its strings joined. A value longer than 255 octets is written as several strings of at most
+//! 255 octets, as the documentation states the limit and as the observed two-string record
+//! shows, rather than as one long string: the API accepted one of 300 octets, but no source
+//! states how long one may be. The record model compares TXT data as the octets of all its
+//! strings together, wherever the strings are cut (design section 4.4), so the value read and
+//! the value served equal the value written either way. A cut falls between two characters
+//! (an element's text is characters, not octets) and where neither side of the cut is a space.
+//!
+//! A second probe of plain requests on 2026-12-07 showed what the API does with white space and
+//! other edges, each listed after the commit: a space at the end of a string is removed
+//! (`trailing space ` listed as `trailing space`, and served so); two spaces in a row become one
+//! (`two  spaces` listed and served as `two spaces`); a tab, a line feed and a carriage return
+//! each become a space; a space at the start is kept in the listing (how it is served was not
+//! seen: the name servers had not yet published the record when they were asked); U+007F is
+//! kept and served as `\127`; an empty `string` is refused (`409`, code 4305, "One of text
+//! blocks in TXT record is empty or longer than 65535 characters"); `&#1;` is refused as XML
+//! that is not well formed (`400`, code 4008, "Invalid structure XML."); a `txt` element without
+//! a `string` is stored as `_`; strings of 255 and 256 octets are taken.
+//!
+//! Refused before any request, as not established, not expressible, or changed by the API: an
+//! empty value (refused by the API); a value that ends with a space or holds two spaces in a row
+//! (the API changes it, so it would not read back as written); a value that starts with a space,
+//! or that cannot be cut without a space at the edge of a string (not observed served); octets
+//! that are not valid UTF-8 (XML text carries characters, and the API takes `\DDD` literally,
+//! so no form for them is known); control characters (U+0000 to U+001F, U+007F to U+009F: tab,
+//! line feed and carriage return become a space, U+0001 is refused as XML, U+007F was kept but
+//! the others were not tried) and U+FFFE and U+FFFF, which are not XML characters. `&`, `<`,
+//! `>` and `'` go through the same XML escaping as `"` (`&amp;`, `&lt;`, `&gt;`, `&apos;`);
+//! only `&quot;` was observed.
 //! (4) The crate has no canonical text for these types (design section 4.7); a listing carries
 //! them as non-canonical data and they are not among `record_types`.
 //!
@@ -207,14 +271,16 @@ fn composed(fields: &[Option<String>]) -> String {
 }
 
 /// A domain name in a listed value, as an absolute name: one with the trailing dot as it is,
-/// one without it as a name relative to `zone` (module documentation, note 1). `None` for `@`,
-/// which no listing has shown inside a value, for an empty name and for one that does not form
-/// a name below the zone.
+/// `@` as the zone itself, one without it as a name relative to `zone` (module documentation,
+/// note 1). `None` for an empty name and for one that does not form a name below the zone.
 fn listed_name(name: &str, zone: &DomainName) -> Option<String> {
     if name.ends_with('.') {
         return Some(name.to_owned());
     }
-    if name.is_empty() || name == "@" {
+    if name == "@" {
+        return Some(zone.as_str().to_owned());
+    }
+    if name.is_empty() {
         return None;
     }
     let absolute = TargetName::from_relative(name, zone).ok()?;
@@ -394,25 +460,34 @@ fn write_txt(data: &RecordData) -> Option<Encoded> {
     Some(Encoded::Strings(txt_strings(&txt)?))
 }
 
-/// The strings of a TXT value: at most [`STRING_MAX`] bytes each, cut where neither side of the
-/// cut is a space. `None` for a value outside what is established (module documentation, note
-/// 3), or one that cannot be cut so.
-fn txt_strings(txt: &Txt) -> Option<Vec<String>> {
-    let bytes = txt.as_bytes();
-    let printable = bytes
-        .iter()
-        .all(|&b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\');
-    let edges = bytes.first() != Some(&b' ') && bytes.last() != Some(&b' ');
-    if bytes.is_empty() || !printable || !edges {
+/// Whether `c` can be written in a `string` element (module documentation, note 3): not a
+/// control character, and an XML 1.0 character.
+fn writable_char(c: char) -> bool {
+    !c.is_control() && !matches!(c, '\u{FFFE}' | '\u{FFFF}')
+}
+
+/// The strings of a TXT value, each the literal text of one character-string: at most
+/// [`STRING_MAX`] bytes each, cut between characters where neither side of the cut is a space.
+/// `None` for a value outside what is established (module documentation, note 3), or one that
+/// cannot be cut so.
+pub(super) fn txt_strings(txt: &Txt) -> Option<Vec<String>> {
+    // The value itself, in the `Raw` dialect: `None` for octets that are not valid UTF-8.
+    let text = TXT_WRITE.write(txt)?;
+    if text.is_empty()
+        || text.starts_with(' ')
+        || text.ends_with(' ')
+        || text.contains("  ")
+        || !text.chars().all(writable_char)
+    {
         return None;
     }
-    // The value itself, in the `Raw` dialect; the cuts below fall between ASCII bytes.
-    let text = TXT_WRITE.write(txt)?;
     let mut out = Vec::new();
     let mut rest = text.as_str();
     while rest.len() > STRING_MAX {
         let cut = (1..=STRING_MAX).rev().find(|&at| {
-            rest.as_bytes().get(at - 1) != Some(&b' ') && rest.as_bytes().get(at) != Some(&b' ')
+            rest.is_char_boundary(at)
+                && rest.as_bytes().get(at - 1) != Some(&b' ')
+                && rest.as_bytes().get(at) != Some(&b' ')
         })?;
         out.push(rest.get(..cut)?.to_owned());
         rest = rest.get(cut..)?;
@@ -426,6 +501,23 @@ fn txt_strings(txt: &Txt) -> Option<Vec<String>> {
 fn host(name: &TargetName) -> Option<String> {
     let text = name.as_str();
     (!text.contains('\\')).then(|| text.to_owned())
+}
+
+/// Whether `owner`, an owner name relative to the zone, is one the API takes for an SRV record:
+/// `_service._protocol` or `name._service._protocol` (module documentation, "SRV owner names").
+// Observed against the live API of nic.ru on 2026-12-07 (`live_nicru_assumptions` and a probe
+// of plain requests): `_svc._tcp.label` refused with code 4315, whose message names these two
+// forms.
+fn srv_owner(owner: &str) -> bool {
+    let labels: Vec<&str> = owner.split('.').collect();
+    let underscored = |label: &&str| label.len() > 1 && label.starts_with('_');
+    match labels.as_slice() {
+        [service, protocol] => underscored(service) && underscored(protocol),
+        [name, service, protocol] => {
+            !name.is_empty() && underscored(service) && underscored(protocol)
+        }
+        _ => false,
+    }
 }
 
 /// The owner name as written: relative to the zone, `@` for the apex.
@@ -451,6 +543,19 @@ pub(super) fn read_ttl(secs: Option<u32>) -> Option<RrsetTtl> {
 /// TTL the read could not state, which a record added to such a set has always been given).
 pub(super) fn api_ttl(ttl: Option<RrsetTtl>) -> Option<u32> {
     ttl.and_then(RrsetTtl::explicit).map(Ttl::as_secs)
+}
+
+/// The refusal of a TXT value [`txt_strings`] cannot write, by the TXT value operations.
+pub(super) fn unwritable_txt() -> Error {
+    Error::InvalidInput {
+        detail: Detail::constant(
+            "the provider's encoding of this TXT value is not established: it must be valid \
+             UTF-8 text without control characters, not empty, with no space at either end and \
+             no two spaces in a row",
+        ),
+        code: None,
+        maybe_applied: false,
+    }
 }
 
 fn not_sendable() -> Error {
@@ -700,6 +805,16 @@ impl PerRecord for RecordOp<'_> {
     ) -> Result<(), Error> {
         let encoded = encode(rtype, data).ok_or_else(not_sendable)?;
         let owner = owner(name, zone)?;
+        if rtype == RecordType::SRV && !srv_owner(owner) {
+            return Err(Error::InvalidInput {
+                detail: Detail::constant(
+                    "the provider takes an SRV record only at `_service._protocol` or \
+                     `name._service._protocol` below the zone",
+                ),
+                code: None,
+                maybe_applied: false,
+            });
+        }
         // The provider's default, requested, configured or as read, is sent as no TTL: the
         // zone's default applies (Docs 4.6). So is a TTL the read could not state, as before.
         let ttl = api_ttl(ttl.resolve(self.client.ttl));
@@ -905,8 +1020,9 @@ mod tests {
     }
 
     /// A name listed without the trailing dot is a name below the zone: the provider lists
-    /// every target inside the zone so (observed on 2026-12-06 for NS, CNAME and MX). `@` and
-    /// an empty name inside a value were not observed and stay non-canonical data.
+    /// every target inside the zone so (observed on 2026-12-06 for NS, CNAME and MX, on
+    /// 2026-12-07 for PTR and DNAME). An empty name inside a value was not observed and stays
+    /// non-canonical data.
     #[test]
     fn names_listed_relative_are_names_below_the_zone() {
         for (rtype, fields, canonical) in [
@@ -944,9 +1060,8 @@ mod tests {
             assert_eq!(got, data(rtype, canonical), "{rtype}");
         }
         for (rtype, fields, kept) in [
-            (RecordType::CNAME, vec![Some("@")], "@"),
             (RecordType::NS, vec![Some("")], ""),
-            (RecordType::MX, vec![Some("10"), Some("@")], "10 @"),
+            (RecordType::MX, vec![Some("10"), Some("")], "10"),
             (RecordType::CNAME, vec![Some("bad name")], "bad name"),
         ] {
             let got = read_record(rtype, &rr(&rtype.to_string(), &fields, None), &zone());
@@ -1072,7 +1187,7 @@ mod tests {
                 "not an address",
             ),
             (RecordType::A, vec![None], ""),
-            (RecordType::CNAME, vec![Some("@")], "@"),
+            (RecordType::CNAME, vec![Some("")], ""),
             (
                 RecordType::MX,
                 vec![Some("70000"), Some("mail.example.org.")],
@@ -1166,16 +1281,105 @@ mod tests {
         assert!(txt_strings(&Txt::new(blank.as_bytes()).unwrap()).is_none());
     }
 
+    /// Each form observed on 2026-12-07 is written as its literal text, one string, and reads
+    /// back as the same value through the same string.
+    #[test]
+    fn observed_txt_values_are_written_literally() {
+        for (text, string) in [
+            ("\"plain\"", "plain"),
+            ("\"two words\"", "two words"),
+            ("\"semi;colon k=v\"", "semi;colon k=v"),
+            ("\"a\\\"b\"", "a\"b"),
+            ("\"a\\\\b\"", "a\\b"),
+            ("\"caf\\195\\169\"", "café"),
+            ("\"\\\"quoted words\\\"\"", "\"quoted words\""),
+            ("\"a\\\\\\\\b\"", "a\\\\b"),
+            ("\"caf\\\\195\\\\169\"", "caf\\195\\169"),
+            ("\"<a & 'b'>\"", "<a & 'b'>"),
+        ] {
+            let value = data(RecordType::TXT, text);
+            let Some(Encoded::Strings(strings)) = encode(RecordType::TXT, &value) else {
+                panic!("{text}");
+            };
+            assert_eq!(strings, [string], "{text}");
+            let back = read_record(RecordType::TXT, &rr("TXT", &[], Some(string)), &zone());
+            assert_eq!(back, value, "{text}");
+        }
+    }
+
+    /// A long value is cut between characters: never inside a multi-byte character.
+    #[test]
+    fn long_txt_values_are_cut_between_characters() {
+        let text = format!("{}{}", "a".repeat(254), "é".repeat(10));
+        let strings = txt_strings(&Txt::new(text.as_bytes()).unwrap()).unwrap();
+        assert_eq!(
+            strings.iter().map(String::len).collect::<Vec<_>>(),
+            [254, 20]
+        );
+        assert_eq!(strings.concat(), text);
+    }
+
+    /// `@` inside a value is the zone itself (observed on 2026-12-07 for CNAME, MX, PTR and
+    /// DNAME), and the zone itself is written as its absolute name.
+    #[test]
+    fn the_zone_itself_as_a_target_reads_back_equal() {
+        for (rtype, fields, canonical) in [
+            (RecordType::CNAME, vec![Some("@")], "example.org."),
+            (RecordType::PTR, vec![Some("@")], "example.org."),
+            (RecordType::DNAME, vec![Some("@")], "example.org."),
+            (
+                RecordType::MX,
+                vec![Some("10"), Some("@")],
+                "10 example.org.",
+            ),
+            (
+                RecordType::SRV,
+                vec![Some("0"), Some("5"), Some("5060"), Some("@")],
+                "0 5 5060 example.org.",
+            ),
+        ] {
+            let got = read_record(rtype, &rr(&rtype.to_string(), &fields, None), &zone());
+            assert_eq!(got, data(rtype, canonical), "{rtype}");
+        }
+    }
+
+    #[test]
+    fn srv_owner_names_follow_the_providers_two_forms() {
+        for ok in ["_sip._tcp", "zw-live-1._sip._tcp", "_svc._udp"] {
+            assert!(super::srv_owner(ok), "{ok}");
+        }
+        for refused in [
+            "_svc._tcp.label",
+            "@",
+            "sip.tcp",
+            "a.b._sip._tcp",
+            "_._tcp",
+            "label",
+        ] {
+            assert!(!super::srv_owner(refused), "{refused}");
+        }
+    }
+
     #[test]
     fn values_without_an_established_encoding_are_not_sent() {
         for (rtype, text) in [
             (RecordType::CNAME, "a\\.b.example.net."),
-            (RecordType::TXT, "\"quo\\\"te\""),
-            (RecordType::TXT, "\"back\\\\slash\""),
             (RecordType::TXT, "\" leading\""),
             (RecordType::TXT, "\"trailing \""),
             (RecordType::TXT, "\"\""),
-            (RecordType::TXT, "\"caf\\195\\169\""),
+            // Changed by the API: two spaces become one.
+            (RecordType::TXT, "\"two  spaces\""),
+            // Not valid UTF-8.
+            (RecordType::TXT, "\"caf\\233\""),
+            // Control characters.
+            (RecordType::TXT, "\"tab\\009here\""),
+            (RecordType::TXT, "\"line\\010break\""),
+            (RecordType::TXT, "\"nul\\000\""),
+            (RecordType::TXT, "\"del\\127\""),
+            // U+0085, a C1 control character, in UTF-8.
+            (RecordType::TXT, "\"c1\\194\\133\""),
+            // U+FFFE, not an XML character.
+            (RecordType::TXT, "\"x\\239\\191\\190\""),
             (RecordType::SOA, "a.example. b.example. 1 2 3 4 5"),
             (RecordType::CAA, "0 issue \"ca.example.net\""),
             (RecordType::TLSA, "3 1 1 0a1b"),

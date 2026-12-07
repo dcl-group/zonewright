@@ -82,10 +82,10 @@ use super::config::{self, DigitalOceanConfig, DigitalOceanCredentials};
 /// The API takes the `data` of a TXT record as the value itself, with no quoting of its own,
 /// and serves its octets (observed against the live API on 2026-12-06). The client writes a
 /// value as its text and reads `data` as the value, double quotes included, at record level and
-/// in the TXT value operations. Refused with [`Error::InvalidInput`] before any request: a
-/// value with a backslash, which the API refuses; a value that is not UTF-8; and, because they
-/// were not observed, an empty value, a value with a control character and a value with a
-/// space at either end.
+/// in the TXT value operations, a space at either end included (observed on 2026-12-07).
+/// Refused with [`Error::InvalidInput`] before any request: a value with a backslash and an
+/// empty value, which the API refuses; a value that is not UTF-8; and a value with a control
+/// character, which the API does not serve as stored (a tab, observed on 2026-12-07).
 ///
 /// # CAA
 ///

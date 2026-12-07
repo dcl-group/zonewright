@@ -65,7 +65,15 @@
 //! domain; the NS records of the domain itself are stated `ns1.digitalocean.com`; a CAA record
 //! with the tag `issue` created with `letsencrypt.org.` is stated `letsencrypt.org`. In the live
 //! tests of that day every target inside the zone, outside it and the zone itself read back
-//! equal to what was written. A host name stated as exactly `@` is the domain itself (see
+//! equal to what was written. Observed against the live API of DigitalOcean on 2026-12-07 (a
+//! probe of plain requests, the create answer, a read by identifier and the listing filtered by
+//! name and type): names and host names sent in upper case are stated in lower case (`name`
+//! `UP.<label>` as `up.<label>`, `_SIP._TCP.<label>` as `_sip._tcp.<label>`, an NS and an SRV
+//! target `NS1.EXAMPLE.NET.` as `ns1.example.net`, without the final dot); an AAAA address
+//! `2001:DB8::AB` is stated `2001:db8::ab`; a wildcard name is stated `*.<label>`; two A records
+//! of one name are listed in the order they were created. The client sends names in lower case
+//! and compares values in canonical form, so none of this changes what it reads. A host name
+//! stated as exactly `@` is the domain itself (see
 //! `stated_host`); that form comes from the provider's Terraform provider and was not seen in
 //! an answer. Text the parser refuses — a missing `priority`, a
 //! field out of range — is kept as non-canonical data (design section 4.9): listed, compared by
@@ -112,9 +120,19 @@
 //!
 //! - a value with a backslash: the API refuses it;
 //! - a value that is not valid UTF-8: JSON text cannot carry it and the API has no escape;
-//! - not observed, and so not sent: an empty value, a value with a control character (the
-//!   refusal above names newlines), and a value that begins or ends with a space (whether the
-//!   API keeps such a space was not asked).
+//! - an empty value: the API refuses it;
+//! - a value with a control character: a tab is stored but not served as sent, and the refusal
+//!   above names newlines.
+//!
+//! Observed against the live API of DigitalOcean on 2026-12-07 (a probe of plain requests, a
+//! create with each `data`, the `data` of the answer and of a read by identifier, and what each
+//! of the zone's three name servers served): ` zw-probe-lead` and `zw-probe-trail `, a space at
+//! the start or at the end, were stated back as sent and served so by every server, so the
+//! client writes such a value; an empty `data` was answered `422` `unprocessable_entity`, "Data
+//! can't be blank"; `zw-probe<TAB>tab` was stated back as sent and served as `zw-probettab` by
+//! every server. `zw-probe  two`, two spaces in a row, was stated back as sent and served so by
+//! every server (a second run of the probe the same day); the client writes it, as it writes
+//! every value with spaces inside.
 //!
 //! The longest value observed is 300 octets; the client sets no bound of its own below the
 //! record model's, and a longer value the API refuses comes back as `Error::Rejected`.
@@ -214,15 +232,12 @@ pub(super) const TXT_READ: TxtDialect = TxtDialect::Raw;
 pub(super) const TXT_WRITE: TxtDialect = TxtDialect::Raw;
 
 /// The client sends this TXT value: valid UTF-8 of at least one character, without a backslash
-/// and without a control character, that neither begins nor ends with a space (module
-/// documentation, "TXT": the backslash is what the API refuses, the rest was not observed).
+/// and without a control character (module documentation, "TXT": the API refuses a backslash
+/// and an empty value, and does not serve a tab as stored). A space at either end is sent.
 pub(super) fn sendable_txt(value: &Txt) -> bool {
-    value.as_str().is_some_and(|text| {
-        !text.is_empty()
-            && !text.starts_with(' ')
-            && !text.ends_with(' ')
-            && !text.chars().any(|c| c == '\\' || c.is_control())
-    })
+    value
+        .as_str()
+        .is_some_and(|text| !text.is_empty() && !text.chars().any(|c| c == '\\' || c.is_control()))
 }
 
 /// The CAA tags the API accepts.
@@ -1069,6 +1084,20 @@ mod tests {
         }
     }
 
+    /// A space at either end is sent as it is (observed on 2026-12-07: stated back and served
+    /// as sent).
+    #[test]
+    fn a_txt_value_with_a_space_at_either_end_is_sent_as_its_text() {
+        for (text, sent) in [
+            ("\" leading\"", " leading"),
+            ("\"trailing \"", "trailing "),
+            ("\" both \"", " both "),
+        ] {
+            let encoded = encode(RecordType::TXT, &data(RecordType::TXT, text));
+            assert_eq!(encoded.map(|e| e.data), Some(sent.to_owned()), "{text}");
+        }
+    }
+
     #[test]
     fn values_without_an_established_encoding_are_not_sent() {
         for (rtype, text) in [
@@ -1077,9 +1106,8 @@ mod tests {
             (RecordType::CNAME, "a\\.b.example.net."),
             (RecordType::TXT, "\"back\\\\slash\""),
             (RecordType::TXT, "\"\""),
-            (RecordType::TXT, "\" leading\""),
-            (RecordType::TXT, "\"trailing \""),
             (RecordType::TXT, "\"line\\010feed\""),
+            (RecordType::TXT, "\"tab\\009bed\""),
             (RecordType::TXT, "\"not\\255utf8\""),
             (RecordType::CAA, "0 issue \";\""),
             (RecordType::CAA, "0 issue \"ca.example.net; account=1\""),

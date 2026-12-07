@@ -24,13 +24,16 @@ use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
 
-use super::super::gcore_shared::{Core, Flavor, error_message};
+use super::super::gcore_shared::{Core, Flavor, TxtForm, error_message};
 use super::config::{self, EdgeCenterConfig, EdgeCenterCredentials};
 
 /// EdgeCenter's identity for the shared code.
 static FLAVOR: Flavor = Flavor {
     provider: ProviderId::EdgeCenter,
     capabilities: &super::meta::META.capabilities,
+    // Gcore's escapes (observed on 2026-12-07) are not assumed to hold here: EdgeCenter's API was
+    // not observed, and only plain strings are written (the shared `content.rs`).
+    txt: TxtForm::Plain,
 };
 
 /// The EdgeCenter DNS client (DNS API v2).

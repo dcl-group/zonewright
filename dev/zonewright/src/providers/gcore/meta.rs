@@ -6,7 +6,8 @@
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations for the types whose content form a source establishes (the shared
 //! `content.rs` gives the sources; PTR, HTTPS, SVCB and DS are in the API's type list without
-//! one), and the TXT value operations on plain values.
+//! one; SOA is in it too, but the API serves none), and the TXT value operations on any value
+//! the client can escape (the shared `content.rs`).
 
 use std::time::Duration;
 
@@ -84,37 +85,46 @@ const CAPABILITIES: Capabilities = Capabilities {
         RecordType::CNAME,
         RecordType::MX,
         RecordType::NS,
-        RecordType::SOA,
         RecordType::SRV,
         RecordType::TXT,
     ]),
-    // The provider's own (see the shared `records.rs`); its content form is not documented
-    // either, which is harmless for a type that is only read.
-    read_only_types: &[RecordType::SOA],
-    // Only plain values (`Txt::is_plain`) in the TXT value operations: an ACME value is one, and
-    // no source says how the API treats a quote, a backslash or a non-ASCII byte inside the
-    // string. A space inside is carried as is at the record level (the shared `content.rs`
-    // gives its source); the value operations do not need one (design section 4.4).
-    txt_plain_only: true,
+    // SOA is not among the types: the API's type list names it, but the API holds none.
+    // Observed against the live API of Gcore on 2026-12-07 (`live_gcore_assumptions` and
+    // `live_gcore_read_only`): a read of the apex SOA rrset was answered `404`, and the record
+    // listing of the zone held its NS rrset alone. The zone's name servers serve an SOA of their
+    // own making.
+    read_only_types: &[],
+    // Any value at both levels, written with backslash escapes as observed against the live API
+    // of Gcore on 2026-12-07 (the shared `content.rs` gives the observations). Refused before
+    // any request, because nothing establishes how they are treated: an empty value, a value
+    // with a NUL octet and a value that is not UTF-8 (`PROVIDERS.md`).
+    txt_plain_only: false,
     // The rrset is replaced whole by PUT, which carries no condition (design section 3.5).
     txt_values: ValueGuarantee::ReadThenWrite,
     preconditions: Preconditions::ReadThenWrite,
     // One POST or PUT carries the whole rrset with its TTL.
     atomic_rrset_write: true,
-    // One TTL per rrset (`InputRRSet.ttl`, `uint32`). No range is documented: the client takes
-    // RFC 2181's and leaves a plan's minimum (`min_ttl` of the client's limits in the Gcore spec)
-    // to the API. Observed against the live API on 2026-12-05 (`live_gcore_probes`, a zone on
-    // the Free plan): a create with TTL 1 is refused with `400` ("You can not use ttl values
-    // less than 120s on the Free plan."), which the client reports as `Rejected`; one with TTL
-    // 2147483647 is stored and read back as written.
+    // One TTL per rrset (`InputRRSet.ttl`, `uint32`). The spec documents no range; the API
+    // states one when it refuses a TTL above it. Observed against the live API of Gcore on
+    // 2026-12-05 (`live_gcore_probes`, a zone on the Free plan) and on 2026-12-07 (probe of plain
+    // requests on the same plan): TTL 1 and 119 are refused with `400` ("You can not use ttl
+    // values less than 120s on the Free plan."), which the client reports as `Rejected`; 120,
+    // 121 and 2147483647 are stored and served as written; 2147483648 is refused with `400`
+    // ("TTL value must be a number, with a minimum value of 1, and a maximum value of
+    // 2147483647"), and 4294967296 too; TTL 0 is taken as no TTL and stored as 600. So the
+    // client's range is the one the API states, 1 to 2147483647, and the plan's minimum above 1
+    // is left to the API (the client cannot know the plan).
     ttl: TtlSupport::PerRrset {
         min: 1,
         max: 2_147_483_647,
     },
-    // An rrset written without `ttl` gets 300 (`InputRRSet.ttl`, `default: 300`, the Gcore spec),
-    // which a read shows as a number: there is no TTL of the provider's own to read or ask for.
+    // The client always sends a TTL. An rrset written without `ttl` gets 600, which a read shows
+    // as a number: there is no TTL of the provider's own to read or ask for. Observed against the
+    // live API of Gcore on 2026-12-07 (probe of plain requests: a create without `ttl` and one
+    // with `ttl` 0 were stored and served with 600); the spec says `default: 300`.
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    provider_added_records: &[],
 };

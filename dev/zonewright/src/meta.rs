@@ -161,7 +161,8 @@ pub enum FieldKind {
     /// Long or multi-line text that is not a JSON document (a PEM block). The value is a
     /// string; line breaks are part of it.
     Multiline,
-    /// A URL.
+    /// A URL. A client sends its credentials to such a URL: let only someone trusted with the
+    /// credentials set it.
     Url,
     /// An integer within the bounds, inclusive.
     ///
@@ -313,12 +314,15 @@ pub struct Capabilities {
     /// and converges on the requested state. An application may put its own timeout around a
     /// call and drop it.
     ///
-    /// False: a write that is dropped after its first request was sent can leave the zone in a
-    /// state in which the client refuses every later operation in it, reads included, until a
-    /// person repairs the zone at the provider. An application must not drop such a call: it
-    /// lets the call run to its end, for example in a task of its own that nothing cancels, and
-    /// puts a timeout around waiting for the task rather than around the call. The one such
-    /// provider is nic.ru. Its edits are staged and published by a commit that covers the whole
+    /// False: a write that is dropped after its first request was sent can leave something
+    /// behind that a repeat of the call does not settle: at nic.ru the zone is left in a state
+    /// in which the client refuses every later operation in it, reads included, until a person
+    /// repairs the zone at the provider. An application must not drop such a call: it lets the
+    /// call run to its end, for example in a task of its own that nothing cancels, and puts a
+    /// timeout around waiting for the task rather than around the call. The one such provider is
+    /// nic.ru.
+    ///
+    /// At nic.ru the edits are staged and published by a commit that covers the whole
     /// zone; a dropped write can leave its edits staged, the client cannot show afterwards that
     /// the staged changes are its own, and it does not commit or roll back changes that may be
     /// another writer's: every operation in the zone is `Error::Rejected` until the staged
@@ -330,6 +334,71 @@ pub struct Capabilities {
     /// nic.ru first commits or rolls back what an unfinished write of this process left staged,
     /// so it can be the call that is dropped part-way.
     pub cancel_safe: bool,
+    /// Records the provider itself puts at a name when the client creates a record there.
+    /// Empty: the provider adds nothing, so after a write the name holds what was written and
+    /// what other writers put there.
+    ///
+    /// Not empty: a create can leave, beside the record asked for, the records listed here,
+    /// each when its [`ProviderAddedRecord::when`] holds. The client never removes them: it
+    /// deletes no record it did not write. An application that wants the name to hold only its
+    /// own records reads the rrsets of the name after the create
+    /// ([`Provider::get_rrset`](crate::Provider::get_rrset) of the listed type), and removes
+    /// what it does not want with
+    /// [`Provider::remove_txt_value`](crate::Provider::remove_txt_value) (a TXT value) or
+    /// [`Provider::delete_rrset`](crate::Provider::delete_rrset) (the whole rrset), or tells
+    /// its operator. A record of the listed type and data at that name can also be another
+    /// writer's: what the read shows is all the client knows.
+    ///
+    /// The one such provider is Timeweb Cloud: a create at a name that needs a new subdomain
+    /// leaves the TXT record `v=spf1 include:_spf.timeweb.ru ~all` there, whatever type was
+    /// created. A receiver that checks SPF for a mail host created so evaluates that record, and
+    /// a CNAME created so has that record beside it, so the client refuses later writes of the
+    /// CNAME set until the TXT rrset is gone.
+    pub provider_added_records: &'static [ProviderAddedRecord],
+}
+
+/// A record the provider puts at a name of its own accord, when the client creates a record
+/// there ([`Capabilities::provider_added_records`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProviderAddedRecord {
+    /// The type of the record.
+    pub rtype: RecordType,
+    /// The record's data in canonical zone-file text form, as
+    /// [`RecordData::as_str`](crate::RecordData::as_str) of a read gives it, so that it compares
+    /// directly with a member of the rrset read at the name; for TXT, the value of
+    /// [`Txt::from_data`](crate::Txt::from_data) of that member is what
+    /// [`Provider::remove_txt_value`](crate::Provider::remove_txt_value) takes. `None` where the
+    /// provider's data is not fixed or not known: then every record of the type at the name may
+    /// be the provider's.
+    pub data: Option<&'static str>,
+    /// When the provider adds it.
+    pub when: AddedWhen,
+}
+
+/// When a provider adds a [`ProviderAddedRecord`].
+///
+/// # Unknown variants
+///
+/// The enum is `#[non_exhaustive]`. The safe reading of a variant an application does not know
+/// is "the provider's records may appear at any name the client creates a record at": read the
+/// name after creating it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AddedWhen {
+    /// At a name that needed a new subdomain of the provider: the client added the subdomain
+    /// before its create, and the provider put the record there with it. It arrives before the
+    /// record asked for, and with the first record of any type the client creates at the name
+    /// ([`Provider::set_rrset`](crate::Provider::set_rrset) or
+    /// [`Provider::add_txt_value`](crate::Provider::add_txt_value)).
+    ///
+    /// At Timeweb Cloud, a name needs a new subdomain when it is below the zone, its leftmost
+    /// label does not begin with an underscore, and it is not a subdomain yet; a wildcard name
+    /// needs one of its own. The zone's own name, a name that already is a subdomain (a subdomain
+    /// stays when its last record is deleted), and a name whose leftmost label begins
+    /// with an underscore, a DNS-01 challenge name among them, get no such record. The client
+    /// emits a `tracing` event at level `INFO` when it has added a subdomain.
+    NewSubdomain,
 }
 
 impl Capabilities {
@@ -590,6 +659,7 @@ mod tests {
         asynchronous: false,
         list_is_transfer: false,
         cancel_safe: true,
+        provider_added_records: &[],
     };
 
     #[test]

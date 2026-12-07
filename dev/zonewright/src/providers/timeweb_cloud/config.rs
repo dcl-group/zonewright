@@ -20,13 +20,16 @@ use crate::redact::Detail;
 // with the `/api` part) and line 44 (`v2/domains/{fqdn}/dns-records` below it).
 pub(super) const DEFAULT_BASE_URL: &str = "https://api.timeweb.cloud/api";
 
-/// TTL range the client accepts for a setting or a request, in seconds.
-// Assumption (not documented): the public API description types `ttl` as a number without a
-// range. The range is the one the settings form has always offered. Being wrong only refuses a
-// TTL the API would accept, or passes one it refuses, which comes back as `Error::Rejected` and
-// writes nothing.
-pub(super) const TTL_MIN: u32 = 60;
-pub(super) const TTL_MAX: u32 = 86_400;
+/// TTL range the client accepts for a setting or a request, in seconds: what the API takes.
+// The public API description types `ttl` as a number without a range.
+// Observed against the live API of Timeweb Cloud on 2026-12-07 (probe of plain requests, one A
+// record each): `ttl` 0 was `400` `bad_request` "ttl must be a positive number"; 1, 59, 60,
+// 86400, 86401 and 604800 were stored, listed and served by every name server as sent; 2147483648
+// was stored and served as 2147483647; a `PATCH` to 30 and to 100000 was stored as sent. So the
+// range is 1 to 2147483647, the largest TTL of RFC 2181 (`Ttl::MAX`). The range of the earlier
+// settings form, 60 to 86400, was the client's own.
+pub(super) const TTL_MIN: u32 = 1;
+pub(super) const TTL_MAX: u32 = 2_147_483_647;
 
 /// The `ttl` setting's default, in seconds: the TTL the provider gives a record written without
 /// one.
@@ -41,12 +44,12 @@ pub(super) const DEFAULT_TTL: u32 = 600;
 pub struct TimewebCloudConfig {
     /// API endpoint; default `https://api.timeweb.cloud/api`.
     pub base_url: String,
-    /// TTL of a new record: 60 to 86400 seconds, default 600, the TTL the provider itself gives
+    /// TTL of a new record: 1 to 2147483647 seconds, default 600, the TTL the provider itself gives
     /// a record written without one. A missing key and `null` mean 600: they used to mean "the
     /// provider's default", which is that number. `"provider_default"` is refused
     /// (`Error::Config`): every record at the provider has a TTL of its own, and a read never
-    /// reports another state. The range is the client's own, and the one a requested TTL is
-    /// checked against: the documentation states none.
+    /// reports another state. The range is what the API was observed to take, and the one a
+    /// requested TTL is checked against: the documentation states none.
     #[serde(deserialize_with = "ttl_or_default")]
     pub ttl: RrsetTtl,
 }
@@ -76,7 +79,7 @@ impl TimewebCloudConfig {
     pub(super) fn validate(&self, ctx: &Context) -> Result<Settings, Error> {
         match self.ttl {
             RrsetTtl::Explicit(ttl) if (TTL_MIN..=TTL_MAX).contains(&ttl.as_secs()) => {}
-            RrsetTtl::Explicit(_) => return Err(config("ttl must be between 60 and 86400")),
+            RrsetTtl::Explicit(_) => return Err(config("ttl must be between 1 and 2147483647")),
             RrsetTtl::ProviderDefault => {
                 return Err(config(
                     "ttl cannot be provider_default: every record at the provider has a TTL of \

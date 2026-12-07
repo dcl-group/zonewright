@@ -41,7 +41,8 @@ use super::config::{self, TimewebCloudConfig, TimewebCloudCredentials};
 /// being added and delete only the records that hold the value being removed, under the
 /// per-name lock of the [`Context`]. Values of other writers are never part of a request
 /// (`ValueGuarantee::PerValue`); a writer outside this process can at worst cause a duplicate
-/// of our own value.
+/// of our own value. The client deletes no record it did not write, the TXT record the provider
+/// puts at a new subdomain included (below).
 ///
 /// Records are created and deleted with the `v2` calls, addressed to the record's owner name.
 /// Every operation first reads the zone's listing, which holds the TXT records of every name
@@ -72,22 +73,32 @@ use super::config::{self, TimewebCloudConfig, TimewebCloudCredentials};
 /// needs the name to be a subdomain of the domain. When a create is refused for that reason the
 /// client adds the subdomain and creates the record; it never deletes a subdomain, so one stays
 /// after its last record is gone. The provider puts a TXT record `v=spf1
-/// include:_spf.timeweb.ru ~all` at every new subdomain. The client deletes the one made for a
-/// subdomain it has just added: the TXT records at that name that were not there before the
-/// subdomain was added and whose value begins with `v=spf1 `. A writer outside the operation
-/// that adds its own TXT record beginning with `v=spf1 ` at that name in the same moment loses
-/// it. If that cleanup fails, or the call that adds the subdomain ends without a usable answer,
-/// the operation ends with the error, the record asked for is not created and
-/// `Error::maybe_applied` is true: the subdomain exists by then (or may), and the provider's
-/// record may be left at the name. A `tracing` warning (target `zonewright::timeweb_cloud`)
-/// says so. A repeat of the operation creates the record and does not look for the provider's
-/// record again, because it did not see the subdomain being added and deletes nothing on a
-/// guess: an application that minds removes the SPF text with `remove_txt_value`, or the TXT
-/// rrset with `delete_rrset` when nothing else is in it.
+/// include:_spf.timeweb.ru ~all` at every new subdomain, and the client leaves it there: a
+/// create at a name that needs a new subdomain leaves that record at the name, beside the record
+/// asked for, and an event at level `INFO` (target `zonewright::timeweb_cloud`) says that a
+/// subdomain was added. An application that wants the TXT rrset of that name to hold only its
+/// own values removes the provider's value with `remove_txt_value`. A `set_rrset` of the TXT
+/// rrset at a name that holds the record replaces the whole rrset, so it removes the record as
+/// part of the caller's own replacement; a `set_rrset` that itself adds the subdomain does not,
+/// because the record arrives after its read, and a repeat of it then replaces the rrset. A DNS-01
+/// challenge name begins with an underscore, needs no subdomain and gets no such record. A CNAME at a name that needs a new subdomain is created as asked
+/// (decided by the maintainer on 2026-12-07): the create leaves the provider's TXT record next to
+/// the CNAME. The API accepts that pair (observed on 2026-12-06: a CNAME created, and changed, at
+/// a subdomain that held the provider's record), but the client refuses a later write of that
+/// CNAME set before any request (a CNAME next to other data, RFC 1034 section 3.6.2) until the
+/// TXT record is gone; the application removes it with `delete_rrset` of the TXT rrset at that
+/// name, or `remove_txt_value`. A name that begins with an underscore, or that already is a
+/// subdomain, gets no such record.
 ///
-/// Independently of any record, the provider's name servers answer a TXT query for a name that
-/// has no TXT record with that same SPF text, which the API does not list. An application that
-/// waits for a name to have no TXT data, or exactly the values it wrote, has to allow for it.
+/// When the call that adds the subdomain ends without a usable answer, the operation ends with
+/// that error, the record asked for is not created and `Error::maybe_applied` is true; a repeat
+/// finds the subdomain in place and creates the record.
+///
+/// At the zone's own name the provider's name servers were seen to serve that SPF text
+/// although the API listed no TXT record there; after a TXT record at the zone was created and
+/// deleted, they served none. At a name below the zone whose TXT values were removed they
+/// answered NXDOMAIN (live run of 2026-12-06). An application that waits for exact TXT data at
+/// the zone's own name has to allow for the SPF text.
 ///
 /// # Records
 ///

@@ -56,6 +56,9 @@ pub trait Family: 'static {
     const SELECTION: &'static str;
     /// The zone's answer is wrapped in `{"zone": …}`.
     const ZONE_WRAPPED: bool;
+    /// The client writes TXT strings with backslash escapes (Gcore, observed on 2026-12-07)
+    /// rather than plain strings only (EdgeCenter).
+    const TXT_ESCAPED: bool;
     /// Starts the mock.
     fn start(seed: Seed) -> impl Future<Output = Self::Mock> + Send;
     /// The mock's control.
@@ -511,15 +514,34 @@ pub async fn name_outside_zone_sends_nothing<F: Family>() {
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 }
 
-/// A value the capabilities do not accept and a TTL outside the range are refused before any
-/// request.
+/// A value the client does not write and a TTL outside the range are refused before any
+/// request. At EdgeCenter that is any value that is not plain; at Gcore an empty value, one with
+/// a NUL octet and one that is not UTF-8.
 pub async fn invalid_input_sends_nothing<F: Family>() {
     let (mock, client) = setup::<F>().await;
-    for value in ["two words", "quo\"te", "back\\slash"] {
-        let e = add(&client, value).await.unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value}: {e:?}");
-        let e = remove(&client, value).await.unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value}: {e:?}");
+    let refused: Vec<Txt> = if F::TXT_ESCAPED {
+        vec![
+            Txt::new(Vec::new()).unwrap(),
+            Txt::new(&b"nul\0octet"[..]).unwrap(),
+            Txt::new(vec![b'x', 0xff]).unwrap(),
+        ]
+    } else {
+        ["two words", "quo\"te", "back\\slash", "caf\u{e9}"]
+            .into_iter()
+            .map(txt)
+            .collect()
+    };
+    for value in &refused {
+        let e = client
+            .add_txt_value(&zone(), &name(), value, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value:?}: {e:?}");
+        let e = client
+            .remove_txt_value(&zone(), &name(), value)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value:?}: {e:?}");
     }
     for ttl in [Some(RrsetTtl::ProviderDefault), RrsetTtl::from_secs(0).ok()] {
         let e = client
@@ -1360,7 +1382,8 @@ pub async fn txt_dialect<F: Family>() {
 
 /// A create that meets an rrset another writer created after the read is a retryable
 /// `Conflict`: neither provider documents what such a create is answered with (the mock answers
-/// `400` as Gcore, `409` as EdgeCenter), so after any refused create the client reads again, and
+/// `409` for both: observed at Gcore on 2026-12-06, listed by EdgeCenter's spec without a
+/// meaning), so after any refused create the client reads again, and
 /// only an rrset found there makes the refusal a `Conflict`. A refusal with nothing there
 /// afterwards, `409` included, is the provider's refusal with its message.
 pub async fn create_race_is_conflict<F: Family>() {
@@ -1373,6 +1396,14 @@ pub async fn create_race_is_conflict<F: Family>() {
     let e = add(&client, "AAA").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Conflict, "{e:?}");
     assert!(e.is_retryable());
+    let refused: Vec<Option<u16>> = mock
+        .log()
+        .entries()
+        .iter()
+        .filter(|entry| entry.method == Method::POST)
+        .map(|entry| entry.status)
+        .collect();
+    assert_eq!(refused, [Some(409)]);
     assert_eq!(F::control(&mock).txt_values(NAME), ["foreign"]);
     // The read of the operation, and the read after the refused create.
     assert_eq!(mock.log().count(Some("GET"), TXT_RRSET), 2);
@@ -1959,12 +1990,19 @@ pub async fn reads_provider_spellings<F: Family>() {
 /// read; non-canonical members are replaced, never matched.
 pub async fn escapes_and_non_canonical_data<F: Family>() {
     let (mock, client) = setup::<F>().await;
-    for (rtype, text) in [
-        (RecordType::TXT, "\"quo\\\"te\""),
-        (RecordType::TXT, "\" padded\""),
-        (RecordType::CAA, "0 issue \"a\\\\b\""),
-        (RecordType::MX, "0 ."),
-    ] {
+    let txt_refused: &[&str] = if F::TXT_ESCAPED {
+        &["\"\"", "\"nul\\000\"", "\"\\255\""]
+    } else {
+        &["\"quo\\\"te\"", "\" padded\""]
+    };
+    let refused = txt_refused
+        .iter()
+        .map(|text| (RecordType::TXT, *text))
+        .chain([
+            (RecordType::CAA, "0 issue \"a\\\\b\""),
+            (RecordType::MX, "0 ."),
+        ]);
+    for (rtype, text) in refused {
         let set = rrset(REC, rtype, None, &[text]);
         let e = client
             .set_rrset(&zone(), &set, Expect::Any)
@@ -2096,6 +2134,155 @@ pub async fn concurrent_sets_are_serialized<F: Family>() {
     outcomes.sort();
     assert_eq!(outcomes, ["Created", "Replaced"]);
     assert_eq!(stored::<F>(&mock, REC, "A"), [json!(["192.0.2.2"])]);
+}
+
+// ---- Gcore's TXT strings -----------------------------------------------------------------------
+
+/// The values of the probes of 2026-12-07, with the string Gcore's client writes for each.
+const GCORE_TXT_FORMS: &[(&str, &str)] = &[
+    ("two words", "two words"),
+    ("semi;colon k=v", "semi;colon k=v"),
+    ("two  spaces", "two  spaces"),
+    (" lead and trail ", " lead and trail "),
+    ("a\"b", "a\\\"b"),
+    ("back\\slash", "back\\\\slash"),
+    ("caf\u{e9}", "caf\u{e9}"),
+    ("tab\tend", "tab\\009end"),
+    ("\"quoted words\"", "\\\"quoted words\\\""),
+    (
+        "\"part one\" \"part two\"",
+        "\\\"part one\\\" \\\"part two\\\"",
+    ),
+    ("\"", "\\\""),
+];
+
+/// Gcore (`TxtForm::Escaped`): each observed form is written by the value operations and by
+/// `set_rrset` as the escaped string, stored by the mock as Gcore stores it, read back as the
+/// value, and removed again; a value of 300 octets is written as one string.
+pub async fn gcore_txt_forms<F: Family>() {
+    assert!(F::TXT_ESCAPED);
+    let (mock, client) = setup::<F>().await;
+    let long = "x".repeat(300);
+    let forms: Vec<(&str, &str)> = GCORE_TXT_FORMS
+        .iter()
+        .copied()
+        .chain([(long.as_str(), long.as_str())])
+        .collect();
+    for (value, string) in &forms {
+        assert_eq!(add(&client, value).await.unwrap(), AddOutcome::Created);
+        assert_eq!(
+            stored::<F>(&mock, NAME, "TXT"),
+            [json!([string])],
+            "{value:?}"
+        );
+        assert_eq!(
+            add(&client, value).await.unwrap(),
+            AddOutcome::AlreadyPresent
+        );
+        let read = client
+            .get_rrset(&zone(), &name(), RecordType::TXT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.records(), [txt(value).to_data().unwrap()], "{value:?}");
+        assert_eq!(
+            remove(&client, value).await.unwrap(),
+            RemoveOutcome::RrsetDeleted,
+            "{value:?}"
+        );
+    }
+    // All of them in one rrset at the record level, and the same set again is `Unchanged`.
+    let data: Vec<RecordData> = forms
+        .iter()
+        .map(|(value, _)| txt(value).to_data().unwrap())
+        .collect();
+    let set = RrSet::new(
+        dn(REC),
+        RecordType::TXT,
+        Some(RrsetTtl::from_secs(300).unwrap()),
+        data,
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let mut strings: Vec<Value> = stored::<F>(&mock, REC, "TXT");
+    let mut wanted: Vec<Value> = forms.iter().map(|(_, string)| json!([string])).collect();
+    strings.sort_by_key(Value::to_string);
+    wanted.sort_by_key(Value::to_string);
+    assert_eq!(strings, wanted);
+    let read = client
+        .get_rrset(&zone(), &dn(REC), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, set);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+}
+
+/// Gcore: strings another writer stored read as what Gcore's name servers serve for them
+/// (observed on 2026-12-07); strings the observations do not settle are non-canonical data that
+/// a value operation keeps and never matches.
+pub async fn gcore_listed_strings_read_as_served<F: Family>() {
+    assert!(F::TXT_ESCAPED);
+    let (mock, client) = setup::<F>().await;
+    let read_as = [
+        ("a\\b", "ab"),
+        ("\\065BC", "ABC"),
+        ("caf\\195\\169", "caf\u{e9}"),
+        ("x\\;y", "x;y"),
+        ("a\"b", "a\"b"),
+    ];
+    let unsettled = ["\"still wrapped\"", "trail\\", "\\12x"];
+    let contents: Vec<Value> = read_as
+        .iter()
+        .map(|(listed, _)| json!([listed]))
+        .chain(unsettled.iter().map(|listed| json!([listed])))
+        .collect();
+    F::control(&mock).insert_rrset("example.org", NAME, "TXT", 300, &contents);
+    let read = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    for (_, value) in &read_as {
+        assert!(
+            read.records().contains(&txt(value).to_data().unwrap()),
+            "{value:?}: {read:?}"
+        );
+    }
+    assert_eq!(
+        read.records().iter().filter(|r| !r.is_canonical()).count(),
+        unsettled.len()
+    );
+    // The value served is the value: an add finds it, nothing is written.
+    assert_eq!(
+        add(&client, "ABC").await.unwrap(),
+        AddOutcome::AlreadyPresent
+    );
+    assert_eq!(writes::<F>(&mock), 0);
+    // A remove takes exactly the record that serves it and keeps the unsettled ones.
+    assert_eq!(remove(&client, "ab").await.unwrap(), RemoveOutcome::Removed);
+    let left = stored::<F>(&mock, NAME, "TXT");
+    assert_eq!(left.len(), contents.len() - 1);
+    assert!(!left.contains(&json!(["a\\b"])));
+    for listed in unsettled {
+        assert!(left.contains(&json!([listed])), "{listed:?}");
+        assert_eq!(
+            remove(&client, listed).await.unwrap(),
+            RemoveOutcome::NotPresent
+        );
+    }
 }
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
@@ -2852,6 +3039,31 @@ pub mod dns_link {
             );
         }
         assert!(mock.published().zones.contains(&"example.org".to_owned()));
+    }
+
+    /// Gcore: the values of the observed forms, written escaped, are served over DNS as the values
+    /// themselves, a value of 300 octets as two strings that join to it.
+    pub async fn gcore_escaped_values_are_served_as_values<F: Family>() {
+        assert!(F::TXT_ESCAPED);
+        let (mock, client) = setup::<F>().await;
+        let dns = DnsMock::start(Role::Authoritative).await;
+        let link = link(&mock, &dns, LinkOptions::new());
+        let long = "x".repeat(300);
+        let mut wanted = Vec::new();
+        for value in super::GCORE_TXT_FORMS
+            .iter()
+            .map(|(value, _)| *value)
+            .chain([long.as_str()])
+        {
+            add(&client, value).await.unwrap();
+            wanted.push(super::txt(value).to_data().unwrap());
+        }
+        link.settled().await;
+        assert_eq!(link.skipped(), 0);
+        let mut served = values(ask(dns.addr(), NAME, RecordType::TXT).await);
+        served.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        wanted.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(served, wanted);
     }
 
     /// `reset` returns the mock to its seed: the record is gone from the mock and from DNS, the

@@ -419,24 +419,16 @@ impl Api {
             let response = match sent {
                 Ok(response) => response,
                 Err(e) => {
-                    // A request sent once and answered with one of these was refused by that
-                    // answer (design sections 5.3 and 5.4: 401 for a fresh token, 403, 429) or
-                    // never sent (a request that could not be built), unless the transport
-                    // says it may have been applied all the same: a 3xx in answer to a write
-                    // is `Rejected` too, and can be the redirect to the result of a request
-                    // that was carried out (`http/retry.rs`, `may_have_been_applied`). The
-                    // transport's `Transient` covers both a 5xx and a rejected cached token,
-                    // so it counts as an unknown outcome.
-                    let refused = !idempotent
-                        && !applied
-                        && matches!(
-                            e.kind(),
-                            ErrorKind::Auth
-                                | ErrorKind::Forbidden
-                                | ErrorKind::RateLimited
-                                | ErrorKind::Rejected
-                                | ErrorKind::InvalidInput
-                        );
+                    // The transport's record of this request is the whole rule (design section
+                    // 11.3; `http/retry.rs`, `may_have_been_applied`): a request sent once that
+                    // the transport did not report as possibly applied was certainly not
+                    // applied, whatever the error's kind. That covers a request refused by a
+                    // 4xx answer (a 401 on a cached token, 403, 429) and one that never left
+                    // the client (a connection that could not be made, a refused certificate, a
+                    // request that could not be built). Everything else is an unknown outcome:
+                    // no answer after the request was sent, a 5xx, and a 3xx, which can be the
+                    // redirect to the result of a request that was carried out.
+                    let refused = !idempotent && !applied;
                     return Err(EditError::new(e, refused));
                 }
             };
@@ -643,6 +635,7 @@ impl Api {
         let mut has_changes = None;
         for node in &zones {
             match node.attribute("has-changes") {
+                // A zone element without it; the listing as a whole must state it below.
                 None => {}
                 Some("true") => has_changes = Some(true),
                 Some("false") => has_changes = has_changes.or(Some(false)),
@@ -653,6 +646,13 @@ impl Api {
                     ));
                 }
             }
+        }
+        if has_changes.is_none() {
+            // Fail closed, as the zone listing does: whether the listing shows staged changes
+            // decides whether it may be read and written at all.
+            return Err(protocol(
+                "the record listing does not say whether the zone has staged changes",
+            ));
         }
         let mut records = Vec::new();
         for node in zones.iter().flat_map(|z| children(*z, "rr")) {
@@ -695,28 +695,13 @@ impl Api {
         })
     }
 
-    /// Stages one TXT record. `ttl` `None` sends none, so the zone's default applies. Sent once.
-    // Source: Docs 4.5.1 (`PUT …/records`, `<request><rr-list>(<rr>…</rr>)+</rr-list></request>`)
-    // and 4.6 (`ttl` is optional; "If ttl setting has not been set in the request, TTL default
-    // value will be applied"), 4.6.9 (the TXT record); lego nicru.go:144-151 and
-    // internal/fixtures/records_PUT_real-request.xml (the relative name `_acme-challenge`).
-    pub(super) async fn add_txt(
-        &self,
-        service: &str,
-        zone: &DomainName,
-        owner: &str,
-        value: &str,
-        ttl: Option<u32>,
-    ) -> Result<(), EditError> {
-        let strings = [value.to_owned()];
-        self.add_record(service, zone, owner, ttl, TXT, Content::Strings(&strings))
-            .await
-    }
-
     /// Stages one record of type `rtype` with `content`. `ttl` `None` sends none, so the zone's
     /// default applies. Sent once.
-    // Source: Docs 4.5.1 and 4.6 (the request body, `ttl` optional), 4.6.2 to 4.6.9 (the type's
-    // element).
+    // Source: Docs 4.5.1 (`PUT …/records`, `<request><rr-list>(<rr>…</rr>)+</rr-list></request>`)
+    // and 4.6 (`ttl` is optional; "If ttl setting has not been set in the request, TTL default
+    // value will be applied"), 4.6.2 to 4.6.9 (the type's element); for TXT lego
+    // nicru.go:144-151 and internal/fixtures/records_PUT_real-request.xml (the relative name
+    // `_acme-challenge`).
     pub(super) async fn add_record(
         &self,
         service: &str,

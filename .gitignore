@@ -21,6 +21,15 @@ node_modules/
 .env.*
 !.env.example
 *.local.*
+/audit_prompt.md
+# Key and certificate-key files (the tracked trust anchors under dev/zonewright/roots stay)
+*.key
+*.p12
+*.pfx
+*.pem
+!dev/zonewright/roots/*.pem
+*_key.json
+yc_key.json
 live-logs/
 .ssh/
 

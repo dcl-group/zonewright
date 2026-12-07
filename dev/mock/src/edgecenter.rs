@@ -60,12 +60,19 @@ use crate::gcore_shared::{self, Flavor};
 pub use crate::gcore_shared::{API_PATH, Control, Paging, Record, Rrset, Seed, Zone};
 
 /// EdgeCenter's answers where the two forks of the API differ.
-static FLAVOR: Flavor = Flavor {
+pub(crate) static FLAVOR: Flavor = Flavor {
     selection: "filters",
     create_exists: StatusCode::CONFLICT,
     delete_status: StatusCode::NO_CONTENT,
     zone_wrapped: true,
     types: &["A", "AAAA", "NS", "CNAME", "MX", "TXT", "SRV", "CAA", "SOA"],
+    // Gcore's treatment of TXT strings was not observed at EdgeCenter: a string is stored and
+    // published as its bytes.
+    txt_escapes: false,
+    // `InputRRSet.ttl`, `default: 300` (the EdgeCenter spec); not observed.
+    default_ttl: 300,
+    zero_ttl_is_default: false,
+    max_ttl: u32::MAX,
 };
 
 /// A running EdgeCenter mock. Dereferences to its [`MockServer`] for the request log and the

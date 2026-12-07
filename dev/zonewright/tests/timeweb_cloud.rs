@@ -18,9 +18,9 @@ use zonewright::providers::timeweb_cloud::{
     TimewebCloud, TimewebCloudConfig, TimewebCloudCredentials,
 };
 use zonewright::{
-    AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
-    Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome,
-    SkipReason, Txt,
+    AddOutcome, AddedWhen, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind,
+    Expect, Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl,
+    SetOutcome, SkipReason, Txt,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum;
@@ -418,7 +418,8 @@ async fn timeweb_cloud_invalid_input_sends_nothing() {
         let e = remove(&client, value).await.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value}: {e:?}");
     }
-    for ttl in [10, 59, 86_401] {
+    // The API refuses 0 (observed on 2026-12-07); 1 to 2147483647 it takes.
+    for ttl in [0] {
         let e = client
             .add_txt_value(
                 &zone(),
@@ -457,6 +458,49 @@ async fn timeweb_cloud_add_is_idempotent() {
 /// Removing an absent value next to foreign ones writes nothing; adding and removing our value
 /// leaves the foreign records and their TTLs as they were. A single foreign value is never a
 /// reason to delete anything.
+/// Two writers add one value at once (observed against the live API on 2026-12-07: of two
+/// clients of different contexts, one create was `201` and the other `409` `dns_record_exists`
+/// "Record already exists"). The mock refuses a TXT record whose value is at the name already;
+/// the client that is refused reads again, finds the value and reports the add as done. A `409`
+/// after which the value is not there is the refusal it is.
+#[tokio::test]
+async fn timeweb_cloud_a_value_another_writer_added_meanwhile_counts_as_added() {
+    const CREATE_AT_NAME: &str = "/api/v2/domains/_acme-challenge.example.org/dns-records";
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    // The other writer's create lands between this client's read and its create.
+    let hook = control.clone();
+    mock.faults()
+        .push(Fault::on("POST", CREATE_AT_NAME).run(move || {
+            hook.insert_record("example.org", "_acme-challenge", "TXT", "AAA", Some(600));
+        }));
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    let create = mock
+        .log()
+        .matching(Some("POST"), CREATE_AT_NAME)
+        .pop()
+        .unwrap();
+    assert_eq!(create.status, Some(409));
+    assert_eq!(control.txt_values(NAME), ["AAA"]);
+
+    // Two clients of different contexts at once: both succeed, the value is there once.
+    let other = client_with(&mock, TOKEN, &context());
+    let (a, b) = tokio::join!(add(&client, "BBB"), add(&other, "BBB"));
+    assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+    assert_eq!(control.txt_values(NAME), ["AAA", "BBB"]);
+
+    // A `409` after which the value is not at the name stays the refusal.
+    mock.faults()
+        .push(Fault::on("POST", CREATE_AT_NAME).respond(
+        409,
+        r#"{"status_code":409,"error_code":"dns_record_exists","message":"Record already exists"}"#,
+    ));
+    let e = add(&client, "CCC").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(!e.maybe_applied());
+    assert_eq!(control.txt_values(NAME), ["AAA", "BBB"]);
+}
+
 #[tokio::test]
 async fn timeweb_cloud_never_removes_foreign_value() {
     let (mock, client) = setup().await;
@@ -867,7 +911,8 @@ async fn timeweb_cloud_a_create_answered_not_found_is_told_apart() {
     assert_eq!(mock.log().count(Some("POST"), CREATE), 3);
     assert_eq!(mock.log().count(Some("POST"), ADD_SUBDOMAIN), 2);
     assert_eq!(mock.control().subdomains(), [WWW]);
-    assert_eq!(mock.control().txt_values(WWW), ["AAA"]);
+    // The provider's TXT record of the new subdomain stays beside the value.
+    assert_eq!(mock.control().txt_values(WWW), [SUBDOMAIN_SPF, "AAA"]);
     // The subdomain exists now: the next create goes through at once.
     assert_eq!(add("BBB").await.unwrap(), AddOutcome::Appended);
     assert_eq!(mock.log().count(Some("POST"), CREATE), 4);
@@ -1311,7 +1356,15 @@ async fn timeweb_cloud_ttl_policy() {
     let mut config = settings(mock.base_url());
     config.ttl = RrsetTtl::from_secs(120).unwrap();
     let configured = TimewebCloud::new(config, credentials(TOKEN), &context()).unwrap();
-    let ttl = |name: &str| mock.control().txt_records(name)[0].ttl;
+    // The TTL of the value `v` (a new subdomain also holds the provider's TXT record).
+    let ttl = |name: &str| {
+        mock.control()
+            .txt_records(name)
+            .into_iter()
+            .find(|r| r.value == "v")
+            .unwrap()
+            .ttl
+    };
     let on = |label: &str| dn(&format!("{label}.example.org"));
 
     plain
@@ -1650,6 +1703,44 @@ async fn timeweb_cloud_rate_limit() {
 }
 
 /// A 5xx on a read is retried; three in a row are `Transient`, which is retryable.
+/// The provider's rate-limit answer as observed against the live API on 2026-12-07 (probe of
+/// plain reads, 8 at a time: 175 accepted in 4 s, then this): `429` with a JSON body
+/// `{"status_code":429,"message":"Too many requests","error_code":"too_many_requests"}` and no
+/// `Retry-After` or `RateLimit-*` header. A read is repeated after the transport's own back-off;
+/// a read refused every time, and a create (sent once), end in `Error::RateLimited` without a
+/// stated wait.
+#[tokio::test]
+async fn timeweb_cloud_the_observed_rate_limit_answer_is_rate_limited() {
+    const BODY: &str =
+        r#"{"status_code":429,"message":"Too many requests","error_code":"too_many_requests"}"#;
+    let observed = |fault: Fault| {
+        fault
+            .respond(429, BODY)
+            .header("content-type", "application/json; charset=utf-8")
+            .header("cache-control", "no-cache, no-store, must-revalidate")
+    };
+    let (mock, client) = setup().await;
+    // Once: the read is repeated and the add goes through.
+    mock.faults().push(observed(Fault::on("GET", RECORDS)));
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    assert_eq!(mock.log().count(Some("GET"), ZONE_LISTING), 2);
+    // Every time: `RateLimited`, with no wait stated.
+    mock.faults()
+        .push(observed(Fault::on("GET", RECORDS)).always());
+    let e = add(&client, "BBB").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert_eq!(e.retry_after(), None);
+    assert!(!e.maybe_applied());
+    mock.faults().clear();
+    // A create is sent once: its refusal is the error, and nothing was written.
+    mock.log().clear();
+    mock.faults().push(observed(Fault::on("POST", CREATE)));
+    let e = add(&client, "CCC").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RateLimited, "{e:?}");
+    assert_eq!(mock.log().count(Some("POST"), CREATE), 1);
+    assert_eq!(mock.control().txt_values(NAME), ["AAA"]);
+}
+
 #[tokio::test]
 async fn timeweb_cloud_server_errors_are_retried_then_transient() {
     let (mock, client) = setup().await;
@@ -1797,8 +1888,6 @@ fn timeweb_cloud_config_errors_name_no_value() {
     };
     let token = serde_json::json!({"token": "tk"}).to_string();
     let cases = [
-        (with("ttl", serde_json::json!(10)), token.clone(), "ttl"),
-        (with("ttl", serde_json::json!(86_401)), token.clone(), "ttl"),
         (with("ttl", serde_json::json!(0)), token.clone(), "ttl"),
         (
             with(canary, serde_json::json!(canary)),
@@ -1998,6 +2087,63 @@ async fn timeweb_cloud_cname_next_to_other_data_is_refused() {
     );
 }
 
+/// What `Capabilities::provider_added_records` says is what a create does at the mock, which
+/// adds the provider's TXT record to a new subdomain as observed: an A record at a name that
+/// needs a new subdomain (a mail host) leaves that record there, a read of the name finds it
+/// with the stated data, and the application removes it with `remove_txt_value`. A second
+/// create at the name, which is a subdomain now, and a create at an underscore name add none.
+#[tokio::test]
+async fn timeweb_cloud_provider_added_records_are_what_a_create_leaves() {
+    let (mock, client) = setup().await;
+    let added = client.capabilities().provider_added_records;
+    assert_eq!(added.len(), 1);
+    let record = added[0];
+    assert_eq!(record.when, AddedWhen::NewSubdomain);
+    let data = rdata(record.rtype, record.data.unwrap());
+    let host = dn("mail.example.org");
+
+    let a = rr("mail.example.org", RecordType::A, None, &["192.0.2.1"]);
+    assert_eq!(
+        client.set_rrset(&zone(), &a, Expect::Any).await.unwrap(),
+        SetOutcome::Created
+    );
+    assert_eq!(mock.control().subdomains(), ["mail.example.org"]);
+    let found = client
+        .get_rrset(&zone(), &host, record.rtype)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.records(), std::slice::from_ref(&data));
+
+    // The client left it; the application removes it.
+    assert_eq!(
+        client
+            .remove_txt_value(&zone(), &host, &Txt::from_data(&data).unwrap())
+            .await
+            .unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
+    let read = |owner: DomainName, rtype: RecordType| {
+        let client = &client;
+        async move { client.get_rrset(&zone(), &owner, rtype).await.unwrap() }
+    };
+    assert_eq!(read(host.clone(), RecordType::TXT).await, None);
+    assert!(read(host.clone(), RecordType::A).await.is_some());
+
+    // The name is a subdomain now: another create adds nothing.
+    let aaaa = rr("mail.example.org", RecordType::AAAA, None, &["2001:db8::1"]);
+    assert_eq!(
+        client.set_rrset(&zone(), &aaaa, Expect::Any).await.unwrap(),
+        SetOutcome::Created
+    );
+    assert_eq!(read(host, RecordType::TXT).await, None);
+    // An underscore name needs no subdomain and gets nothing.
+    assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+    let at_challenge = read(name(), RecordType::TXT).await.unwrap();
+    assert_eq!(at_challenge.records(), [txt("AAA").to_data().unwrap()]);
+    assert_eq!(mock.control().subdomains(), ["mail.example.org"]);
+}
+
 /// The values of the records of `rtype` at `owner`, sorted.
 fn stored(mock: &TimewebCloudMock, owner: &str, rtype: &str) -> Vec<String> {
     let mut values: Vec<String> = mock
@@ -2052,6 +2198,9 @@ async fn timeweb_cloud_record_round_trips() {
             &["\"token\""],
         ),
     ];
+    // New subdomains without the provider's TXT record (`timeweb_cloud_the_spf_record_of_a_new_
+    // subdomain_is_left` covers it), so that the listing holds exactly these sets.
+    mock.control().set_subdomain_spf(false);
     // A set without a TTL is created without one (the `ttl` setting is the provider's default)
     // and reads with the 600 the provider gives it (observed against the live API on
     // 2026-12-06).
@@ -2367,7 +2516,8 @@ async fn timeweb_cloud_set_any_replaces_and_delete_converges() {
 
 /// Refusals before any request: SOA, NS (the apex set included) and every type outside the
 /// list are `UnsupportedRecordType` for every operation; an SRV value with a weight other than
-/// 0, an SRV set at a name without the service and protocol labels, a TTL outside 60 to 86400
+/// 0, an SRV set at a name without the service and protocol labels, a TTL of 0 (outside 1 to
+/// 2147483647, the range the API was observed to take on 2026-12-07)
 /// and an expectation about another name or type are `InvalidInput`; a name outside the zone is
 /// `NameOutsideZone`.
 #[tokio::test]
@@ -2437,7 +2587,7 @@ async fn timeweb_cloud_record_refusals_send_nothing() {
         assert_eq!(e.kind(), ErrorKind::UnsupportedRecordType, "{rtype}: {e:?}");
     }
 
-    for ttl in [59, 86_401] {
+    for ttl in [0] {
         let set = rr("www.example.org", RecordType::A, Some(ttl), &["192.0.2.1"]);
         let e = client
             .set_rrset(&zone(), &set, Expect::Any)
@@ -2491,7 +2641,7 @@ async fn timeweb_cloud_record_refusals_send_nothing() {
 
     // The bounds themselves are accepted.
     mock.control().insert_subdomain("example.org", "www");
-    for ttl in [60, 86_400] {
+    for ttl in [1, 2_147_483_647] {
         let set = rr("www.example.org", RecordType::A, Some(ttl), &["192.0.2.1"]);
         client.set_rrset(&zone(), &set, Expect::Any).await.unwrap();
         assert_eq!(
@@ -2764,7 +2914,7 @@ async fn timeweb_cloud_listing_reads_every_subdomain() {
 /// two listings is listed once.
 #[tokio::test]
 async fn timeweb_cloud_listing_agrees_with_reads_on_ambiguous_names() {
-    let (_mock, client) = setup().await;
+    let (mock, client) = setup().await;
     let odd = rr(
         "a.example.org.example.org",
         RecordType::A,
@@ -2772,6 +2922,8 @@ async fn timeweb_cloud_listing_agrees_with_reads_on_ambiguous_names() {
         &["192.0.2.1"],
     );
     let plain = rr("a.example.org", RecordType::A, Some(300), &["192.0.2.2"]);
+    // New subdomains without the provider's TXT record, so that the listing holds these two sets.
+    mock.control().set_subdomain_spf(false);
     for set in [&odd, &plain] {
         client
             .set_rrset(&zone(), set, Expect::Absent)
@@ -3385,12 +3537,12 @@ async fn timeweb_cloud_record_ttls() {
     );
 
     // An update writes back what the listing stated: an MX priority, a TXT value with spaces
-    // and a host name spelled with a trailing dot, none of them re-encoded.
+    // and a host name spelled in upper case, none of them re-encoded.
     control.insert_record_with(
         "example.org",
         www,
         "MX",
-        "Mail.Example.org.",
+        "Mail.Example.org",
         Some(600),
         Some(10),
     );
@@ -3410,7 +3562,7 @@ async fn timeweb_cloud_record_ttls() {
         bodies,
         [
             serde_json::json!({
-                "type": "MX", "value": "Mail.Example.org.", "priority": 10, "ttl": 900
+                "type": "MX", "value": "Mail.Example.org", "priority": 10, "ttl": 900
             }),
             serde_json::json!({"type": "TXT", "value": "v=spf1 mx -all", "ttl": 900}),
         ]
@@ -3845,12 +3997,10 @@ fn random_u64() -> u64 {
 /// Adds and removes two values at a challenge name, `_acme-challenge` under a generated label,
 /// in the zone the maintainer names, and removes exactly the values it added afterwards, also
 /// when the body failed. The first add is what shows that the `v2` create accepts a name with an
-/// underscore label that is not a subdomain yet.
-///
-/// The provider may keep the subdomain the create made after its last record is gone (the
-/// `v2` create is documented to need one); this test does not delete subdomains, so look for
-/// `_acme-challenge.zw-live-…` and `zw-live-…` in the zone's subdomains afterwards and report
-/// what is there.
+/// underscore label that is not a subdomain yet: no subdomain is added, so the test leaves
+/// none. The name servers are asked twice, after the adds and after the removals: two waits of
+/// up to 1800 s each; the run of 2026-12-07 took 1281 s (21 minutes), expected 15 to 30. About
+/// 30 requests. After a rate refusal nothing more is sent and the name is printed.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_timeweb_cloud_add_and_remove() {
@@ -3934,6 +4084,10 @@ async fn live_timeweb_cloud_add_and_remove() {
     };
     let outcome = body.await;
 
+    if Requests::Live.rate_refused() {
+        live_rate_refused("add_and_remove", &[&name]);
+        panic!("the provider refused a request for its rate");
+    }
     // Cleanup: exactly the values this test added, with the value operations.
     let mut cleanup = Vec::new();
     for value in &values {
@@ -3949,10 +4103,16 @@ async fn live_timeweb_cloud_add_and_remove() {
 }
 
 /// A record-level round trip on a name it creates under a generated label in the zone the
-/// maintainer names: create, read, list, replace, change the TTL, delete. Afterwards it deletes
-/// the A rrset at that name, which only this test wrote, also when the body failed. Like the
-/// test above, it leaves the subdomain the create may have made; look for `zw-live-…` in the
-/// zone's subdomains afterwards and report whether the listing found the records there.
+/// maintainer names: create, read, list, replace, change the TTL, delete. The name servers are
+/// asked after the create, after the replacement and the change of the TTL (one wait for both:
+/// the change reaches them for the whole zone at once), and after the delete: three waits of up
+/// to 1800 s each; the run of 2026-12-07 took 1507 s (25 minutes), expected 20 to 40. About 250
+/// requests. The set is written with TTL 60, since a changed or deleted set can be served for
+/// the TTL it had. Afterwards it deletes the A rrset at that name, which only this test wrote,
+/// also when the body failed, and the TXT record the provider puts at the subdomain the create
+/// adds (the client leaves it); after a rate refusal nothing more is sent and the name is
+/// printed. The subdomain the client added for the name stays (the client never deletes one)
+/// and is printed.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_timeweb_cloud_record_round_trip() {
@@ -3981,9 +4141,9 @@ async fn live_timeweb_cloud_record_round_trip() {
         )
         .unwrap()
     };
-    let first = set(Some(300), &["192.0.2.1", "192.0.2.2"]);
+    let first = set(Some(60), &["192.0.2.1", "192.0.2.2"]);
     let second = set(None, &["192.0.2.2", "192.0.2.3"]);
-    let third = set(Some(600), &["192.0.2.2", "192.0.2.3"]);
+    let third = set(Some(120), &["192.0.2.2", "192.0.2.3"]);
 
     common::live::announce("record_round_trip", &[&name]);
     let body = {
@@ -3995,6 +4155,16 @@ async fn live_timeweb_cloud_record_round_trip() {
                     .await
                     .unwrap(),
                 SetOutcome::Created
+            );
+            // The name needed a new subdomain: the provider's TXT record is there, and stays.
+            let spf = client
+                .get_rrset(&zone, &name, RecordType::TXT)
+                .await
+                .unwrap();
+            assert_eq!(
+                spf.as_ref().map(|set| set.records().to_vec()),
+                Some(vec![txt(SUBDOMAIN_SPF).to_data().unwrap()]),
+                "{spf:?}"
             );
             // What the API accepted is what the name servers serve.
             common::live::dns(
@@ -4016,10 +4186,13 @@ async fn live_timeweb_cloud_record_round_trip() {
                     .unwrap(),
                 SetOutcome::Replaced
             );
+            // An unchanged repeat sends no write.
+            let mark = Requests::Live.mark();
             assert_eq!(
                 client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
                 SetOutcome::Unchanged
             );
+            assert!(!Requests::Live.wrote(mark), "{}", Requests::Live.sent(mark));
             assert_eq!(
                 client.set_rrset(&zone, &third, Expect::Any).await.unwrap(),
                 SetOutcome::Replaced
@@ -4028,6 +4201,15 @@ async fn live_timeweb_cloud_record_round_trip() {
                 client.get_rrset(&zone, &name, RecordType::A).await.unwrap(),
                 Some(third.clone())
             );
+            // The replacement and the change of the TTL, as the name servers serve them.
+            common::live::dns(
+                ProviderId::TimewebCloud,
+                &zone,
+                &name,
+                RecordType::A,
+                Dns::Exact(third.records().to_vec()),
+            )
+            .await;
             assert_eq!(
                 client
                     .delete_rrset(&zone, &name, RecordType::A, Expect::Matches(&third))
@@ -4051,420 +4233,1789 @@ async fn live_timeweb_cloud_record_round_trip() {
     };
     let outcome = body.await;
 
-    // Cleanup: the A rrset at the generated name, which nothing but this test wrote.
+    if Requests::Live.rate_refused() {
+        live_rate_refused("record_round_trip", &[&name]);
+        panic!("the provider refused a request for its rate");
+    }
+    // Cleanup: the A rrset at the generated name, which nothing but this test wrote, and the
+    // TXT record the provider put at the subdomain the test caused there.
     let cleanup = client
         .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
         .await;
-    let left: Vec<String> = cleanup
-        .as_ref()
-        .err()
-        .map(|e| format!("{name} A: {e}"))
-        .into_iter()
-        .collect();
+    let provider = client
+        .delete_rrset(&zone, &name, RecordType::TXT, Expect::Any)
+        .await;
+    let left: Vec<String> = [
+        cleanup.as_ref().err().map(|e| format!("{name} A: {e}")),
+        provider.as_ref().err().map(|e| format!("{name} TXT: {e}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     common::live::report_cleanup("record_round_trip", &left);
-    if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
-    }
-    assert!(cleanup.is_ok(), "cleanup failed: {cleanup:?}");
-}
-
-/// What the client assumes since the observations of 2026-12-06, against the live API, at one
-/// generated name: after an A write at a fresh name no TXT record is left there (the provider's
-/// SPF record of the new subdomain is deleted); a TXT value and the A record at that name are
-/// both read, each by its type, and both are in the zone's listing; a CNAME at a name below it
-/// that begins with an underscore is created without a subdomain and read back by `get_rrset`;
-/// an SRV rrset is created, read back with the weight 0, served, given another TTL (an update
-/// of an SRV record, which no earlier run sent) and deleted. Since the second probe of that
-/// day: TXT values with a space inside and of more than 255 octets are written, read back and
-/// served as the values they are; a wildcard A record below the name gets its own subdomain
-/// (the `*` percent-encoded in the path) and answers for a name it covers; an A and an AAAA
-/// record at a name that begins with an underscore, and an SRV record whose service belongs to
-/// such a name, are refused before any request; and a CNAME, an MX and a TXT rrset are updated
-/// in place.
-///
-/// Everything it creates is at the generated name or below it. The subdomain the client adds
-/// for that name stays: the client never deletes one.
-#[tokio::test]
-#[ignore = "live API: run only by the maintainer"]
-async fn live_timeweb_cloud_assumptions() {
-    common::live::log();
-    let settings = live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_SETTINGS");
-    let credentials = live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_CREDENTIALS");
-    let zone = dn(&live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_ZONE"));
-    let ctx = Context::new(zonewright::ContextOptions::default()).unwrap();
-    let client = Arc::new(
-        AnyProvider::from_json(
-            ProviderId::TimewebCloud,
-            &settings,
-            &SecretString::from(credentials),
-            &ctx,
-        )
-        .unwrap(),
-    );
-    let tag = random_u64();
-    let name = zone.prepend(&format!("zw-live-{tag:016x}")).unwrap();
-    let alias = name.prepend("_acme-challenge").unwrap();
-    let service = name.prepend("_tcp").unwrap().prepend("_sip").unwrap();
-    let secs = |secs: u32| Some(RrsetTtl::from_secs(secs).unwrap());
-    let set = |owner: &DomainName, rtype: RecordType, ttl: u32, texts: &[&str]| {
-        RrSet::new(
-            owner.clone(),
-            rtype,
-            secs(ttl),
-            texts.iter().map(|t| rdata(rtype, t)),
-        )
-        .unwrap()
-    };
-    let a = set(&name, RecordType::A, 300, &["192.0.2.1"]);
-    let value = txt(&format!("zw-live-{tag:016x}"));
-    let cname = set(&alias, RecordType::CNAME, 300, &["zw-live.example.net."]);
-    let srv = set(
-        &service,
-        RecordType::SRV,
-        300,
-        &["10 0 5060 zw-live.example.net."],
-    );
-    let srv_retuned = srv.clone().with_ttl(secs(900));
-    let spaced = txt(&format!("zw-live {tag:016x} with spaces"));
-    let long = txt(&format!("zw-live-{tag:016x}-{}", "a".repeat(280)));
-    let wildcard_name = name.prepend("*").unwrap();
-    let covered = name.prepend("zw-covered").unwrap();
-    let wildcard = set(&wildcard_name, RecordType::A, 300, &["192.0.2.2"]);
-    let unpublished = set(
-        &name.prepend("_zw-live").unwrap(),
-        RecordType::A,
-        300,
-        &["192.0.2.3"],
-    );
-
-    common::live::announce("assumptions", &[&name, &alias, &service, &wildcard_name]);
-    let body = {
-        let (client, zone, name, alias, service) = (
-            client.clone(),
-            zone.clone(),
-            name.clone(),
-            alias.clone(),
-            service.clone(),
-        );
-        let (a, value, cname, srv, srv_retuned) = (
-            a.clone(),
-            value.clone(),
-            cname.clone(),
-            srv.clone(),
-            srv_retuned.clone(),
-        );
-        let (spaced, long, wildcard, wildcard_name, covered, unpublished) = (
-            spaced.clone(),
-            long.clone(),
-            wildcard.clone(),
-            wildcard_name.clone(),
-            covered.clone(),
-            unpublished.clone(),
-        );
-        tokio::spawn(async move {
-            // An A or AAAA record at a name that begins with an underscore would be accepted
-            // and never served, and an SRV record whose service belongs to such a name would
-            // stop the publication of the zone: each refused before any request.
-            let hidden = unpublished.name().clone();
-            let refused = [
-                unpublished.clone(),
-                RrSet::new(
-                    hidden.clone(),
-                    RecordType::AAAA,
-                    None,
-                    [rdata(RecordType::AAAA, "2001:db8::3")],
-                )
-                .unwrap(),
-                RrSet::new(
-                    hidden.prepend("_tcp").unwrap().prepend("_sip").unwrap(),
-                    RecordType::SRV,
-                    None,
-                    [rdata(RecordType::SRV, "10 0 5060 zw-live.example.net.")],
-                )
-                .unwrap(),
-            ];
-            let mark = common::live::log().mark();
-            for set in &refused {
-                let e = client.set_rrset(&zone, set, Expect::Any).await.unwrap_err();
-                assert_eq!(e.kind(), ErrorKind::InvalidInput, "{set:?}: {e:?}");
-            }
-            assert!(common::live::log().since(mark).is_empty());
-
-            // An A record at a fresh name: the subdomain is added on the way, and the TXT
-            // record the provider puts there is deleted again.
-            assert_eq!(
-                client.set_rrset(&zone, &a, Expect::Absent).await.unwrap(),
-                SetOutcome::Created
-            );
-            assert_eq!(
-                client
-                    .get_rrset(&zone, &name, RecordType::TXT)
-                    .await
-                    .unwrap(),
-                None,
-                "a TXT record was left at the new name"
-            );
-
-            // TXT and A at one name, read from two listings.
-            assert_eq!(
-                client
-                    .add_txt_value(&zone, &name, &value, secs(300))
-                    .await
-                    .unwrap(),
-                AddOutcome::Created
-            );
-            let txt_set = RrSet::new(
-                name.clone(),
-                RecordType::TXT,
-                secs(300),
-                [value.to_data().unwrap()],
-            )
-            .unwrap();
-            assert_eq!(
-                client.get_rrset(&zone, &name, RecordType::A).await.unwrap(),
-                Some(a.clone())
-            );
-            assert_eq!(
-                client
-                    .get_rrset(&zone, &name, RecordType::TXT)
-                    .await
-                    .unwrap(),
-                Some(txt_set.clone())
-            );
-            // A value with spaces inside and one of more than 255 octets join it and read
-            // back as the values they are.
-            for extra in [&spaced, &long] {
-                assert_eq!(
-                    client
-                        .add_txt_value(&zone, &name, extra, None)
-                        .await
-                        .unwrap(),
-                    AddOutcome::Appended
-                );
-            }
-            let txt_set = RrSet::new(
-                name.clone(),
-                RecordType::TXT,
-                secs(300),
-                [&value, &spaced, &long].map(|v| v.to_data().unwrap()),
-            )
-            .unwrap();
-            assert_eq!(
-                client
-                    .get_rrset(&zone, &name, RecordType::TXT)
-                    .await
-                    .unwrap(),
-                Some(txt_set.clone())
-            );
-            // Exactly the values written are served: not the provider's SPF text beside
-            // them, and the long one as the same octets.
-            common::live::dns(
-                ProviderId::TimewebCloud,
-                &zone,
-                &name,
-                RecordType::TXT,
-                Dns::Exact(txt_set.records().to_vec()),
-            )
-            .await;
-
-            // A wildcard below the name: its own subdomain, read back by its own name, and
-            // the answer for a name it covers.
-            assert_eq!(
-                client
-                    .set_rrset(&zone, &wildcard, Expect::Absent)
-                    .await
-                    .unwrap(),
-                SetOutcome::Created
-            );
-            assert_eq!(
-                client
-                    .get_rrset(&zone, &wildcard_name, RecordType::A)
-                    .await
-                    .unwrap(),
-                Some(wildcard.clone())
-            );
-            assert_eq!(
-                client
-                    .get_rrset(&zone, &wildcard_name, RecordType::TXT)
-                    .await
-                    .unwrap(),
-                None,
-                "a TXT record was left at the wildcard"
-            );
-            common::live::dns(
-                ProviderId::TimewebCloud,
-                &zone,
-                &covered,
-                RecordType::A,
-                Dns::Exact(wildcard.records().to_vec()),
-            )
-            .await;
-
-            // A CNAME at a name that begins with an underscore: no subdomain, and `get_rrset`
-            // finds it.
-            assert_eq!(
-                client
-                    .set_rrset(&zone, &cname, Expect::Absent)
-                    .await
-                    .unwrap(),
-                SetOutcome::Created
-            );
-            assert_eq!(
-                client
-                    .get_rrset(&zone, &alias, RecordType::CNAME)
-                    .await
-                    .unwrap(),
-                Some(cname.clone())
-            );
-
-            // Updates through the client: a CNAME target replaced in place, an MX rrset and
-            // the TXT rrset given another TTL (an update of each record), each read back.
-            let cname_after = RrSet::new(
-                alias.clone(),
-                RecordType::CNAME,
-                None,
-                [rdata(RecordType::CNAME, "zw-live-after.example.net.")],
-            )
-            .unwrap();
-            assert_eq!(
-                client
-                    .set_rrset(&zone, &cname_after, Expect::Matches(&cname))
-                    .await
-                    .unwrap(),
-                SetOutcome::Replaced
-            );
-            assert_eq!(
-                client
-                    .get_rrset(&zone, &alias, RecordType::CNAME)
-                    .await
-                    .unwrap(),
-                Some(cname_after.with_ttl(secs(300)))
-            );
-            let mx = RrSet::new(
-                name.clone(),
-                RecordType::MX,
-                secs(300),
-                [rdata(RecordType::MX, "10 zw-live.example.net.")],
-            )
-            .unwrap();
-            assert_eq!(
-                client.set_rrset(&zone, &mx, Expect::Absent).await.unwrap(),
-                SetOutcome::Created
-            );
-            let txt_set = txt_set.with_ttl(secs(900));
-            for retuned in [mx.clone().with_ttl(secs(900)), txt_set.clone()] {
-                assert_eq!(
-                    client
-                        .set_rrset(&zone, &retuned, Expect::Any)
-                        .await
-                        .unwrap(),
-                    SetOutcome::Replaced
-                );
-                assert_eq!(
-                    client
-                        .get_rrset(&zone, retuned.name(), retuned.rtype())
-                        .await
-                        .unwrap(),
-                    Some(retuned)
-                );
-            }
-
-            // An SRV rrset: created, read back, served, retuned, read back.
-            assert_eq!(
-                client.set_rrset(&zone, &srv, Expect::Absent).await.unwrap(),
-                SetOutcome::Created
-            );
-            assert_eq!(
-                client
-                    .get_rrset(&zone, &service, RecordType::SRV)
-                    .await
-                    .unwrap(),
-                Some(srv.clone())
-            );
-            common::live::dns(
-                ProviderId::TimewebCloud,
-                &zone,
-                &service,
-                RecordType::SRV,
-                Dns::Exact(srv.records().to_vec()),
-            )
-            .await;
-            assert_eq!(
-                client
-                    .set_rrset(&zone, &srv_retuned, Expect::Matches(&srv))
-                    .await
-                    .unwrap(),
-                SetOutcome::Replaced
-            );
-            assert_eq!(
-                client
-                    .get_rrset(&zone, &service, RecordType::SRV)
-                    .await
-                    .unwrap(),
-                Some(srv_retuned.clone())
-            );
-
-            // The zone's listing shows the A, TXT and SRV rrsets as the reads do. Whether it
-            // shows the CNAME is printed, not asserted: its name is no subdomain, so the
-            // client expects not to find it there.
-            let listing = client.list_rrsets(&zone).await.unwrap();
-            for expected in [&a, &txt_set, &srv_retuned] {
-                assert!(listing.rrsets.contains(expected), "{expected:?}");
-            }
-            eprintln!(
-                "live: assumptions: the zone listing {} the CNAME at {alias}",
-                if listing.rrsets.contains(&cname) {
-                    "shows"
-                } else {
-                    "does not show"
-                }
-            );
-
-            assert_eq!(
-                client
-                    .delete_rrset(
-                        &zone,
-                        &service,
-                        RecordType::SRV,
-                        Expect::Matches(&srv_retuned)
-                    )
-                    .await
-                    .unwrap(),
-                DeleteOutcome::Deleted
-            );
-            assert_eq!(
-                client
-                    .get_rrset(&zone, &service, RecordType::SRV)
-                    .await
-                    .unwrap(),
-                None
-            );
-        })
-    };
-    let outcome = body.await;
-
-    // Cleanup: the rrsets at the generated names, which nothing but this test wrote. Each step
-    // is tried whatever became of the others, and everything that stayed is reported. A fault
-    // in the client's reading of the zone fails every step alike, since each begins with that
-    // read: the report then lists all of them, and the records are removed by hand.
-    let mut left = Vec::new();
-    for (owner, rtype) in [
-        (&service, RecordType::SRV),
-        (&alias, RecordType::CNAME),
-        (&wildcard_name, RecordType::A),
-        (&name, RecordType::MX),
-        (&name, RecordType::TXT),
-        (&name, RecordType::A),
-    ] {
-        if let Err(e) = client.delete_rrset(&zone, owner, rtype, Expect::Any).await {
-            left.push(format!("{owner} {rtype}: {e}"));
-        }
-    }
-    common::live::report_cleanup("assumptions", &left);
+    live_report_subdomains("record_round_trip", &[&name]);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
+}
+
+/// Where the requests of a run of the assumptions are recorded: the live request record
+/// (`common::live::log`), or the request log of the mock the twin runs against.
+#[derive(Clone)]
+enum Requests {
+    Live,
+    Mock(zonewright_mock::RequestLog),
+}
+
+impl Requests {
+    /// A position in the record, to read from later.
+    fn mark(&self) -> usize {
+        match self {
+            Requests::Live => common::live::log().mark(),
+            Requests::Mock(log) => log.len(),
+        }
+    }
+
+    /// Method and status of every request since `mark`.
+    fn since(&self, mark: usize) -> Vec<(String, Option<u16>)> {
+        match self {
+            Requests::Live => common::live::log()
+                .since(mark)
+                .into_iter()
+                .map(|s| (s.method, s.status))
+                .collect(),
+            Requests::Mock(log) => log
+                .entries()
+                .into_iter()
+                .skip(mark)
+                .map(|r| (r.method.to_string(), r.status))
+                .collect(),
+        }
+    }
+
+    /// Method and status of every request since `mark`, as one line of the run's record.
+    fn sent(&self, mark: usize) -> String {
+        let sent: Vec<String> = self
+            .since(mark)
+            .into_iter()
+            .map(|(method, status)| match status {
+                Some(status) => format!("{method} {status}"),
+                None => format!("{method} no answer"),
+            })
+            .collect();
+        format!("[{}]", sent.join(", "))
+    }
+
+    /// True when a request since `mark` was a write (anything but a `GET`).
+    fn wrote(&self, mark: usize) -> bool {
+        self.since(mark).iter().any(|(method, _)| method != "GET")
+    }
+
+    /// True when the provider refused a request of the run for its rate (`429`): from then on the
+    /// run sends nothing more, not even its cleanup (`TESTING_PROVIDERS.md`, section 4, rule 5).
+    fn rate_refused(&self) -> bool {
+        self.since(0).iter().any(|(_, status)| *status == Some(429))
+    }
+}
+
+/// After a rate refusal: prints the names a test announced, for removal once the refusal has
+/// ended, and sends nothing.
+#[allow(clippy::print_stderr)]
+fn live_rate_refused(test: &str, names: &[&DomainName]) {
+    eprintln!(
+        "live: {test}: RATE REFUSED: no further request is sent, the cleanup included; remove \
+         these names by hand once the refusal has ended:"
+    );
+    for name in names {
+        eprintln!("live: {test}:   {name}");
+    }
+}
+
+/// Prints a NOT APPLICABLE line of a live test (`TESTING_PROVIDERS.md`, section 1).
+#[allow(clippy::print_stderr)]
+fn not_applicable(test: &str, what: &str, reason: &str) {
+    eprintln!("live: {test}: NOT APPLICABLE: {what}: {reason}");
+}
+
+/// What a run of the assumptions writes, built once for the run and for its cleanup: the sets,
+/// the name and values of the value operations, and the experiment under a second label.
+#[derive(Clone)]
+struct Plan {
+    zone: DomainName,
+    base: DomainName,
+    tag: String,
+    wildcard: DomainName,
+    alias: DomainName,
+    sets: Vec<RrSet>,
+    values_name: DomainName,
+    values: Vec<Txt>,
+    experiment: Vec<RrSet>,
+    /// A CNAME at a name that needs a new subdomain (item 2, the CNAME step).
+    new_cname: DomainName,
+}
+
+/// The TTL every set of the assumptions is written with: a small one, since a changed or deleted
+/// set can be served for the TTL it had. Not the smallest the client accepts (1): the name servers
+/// are asked for every set many times over minutes, and 60 is what the earlier runs used.
+const PLAN_TTL: u32 = 60;
+/// The TTL the changes of the TTL alone ask for.
+const PLAN_RAISED_TTL: u32 = 120;
+
+impl Plan {
+    fn new(zone: &DomainName, prefix: &str) -> Plan {
+        let tag = format!("{:016x}", random_u64());
+        let base = zone.prepend(&format!("{prefix}-{tag}")).unwrap();
+        assert_ne!(&base, zone);
+        let owner = |labels: &str| {
+            labels
+                .rsplit('.')
+                .fold(base.clone(), |name, label| name.prepend(label).unwrap())
+        };
+        let set = |name: &DomainName, rtype: RecordType, ttl: Option<u32>, texts: &[String]| {
+            RrSet::new(
+                name.clone(),
+                rtype,
+                ttl.map(|t| RrsetTtl::from_secs(t).unwrap()),
+                texts.iter().map(|t| rdata(rtype, t)),
+            )
+            .unwrap()
+        };
+        let s = |text: &str| text.to_owned();
+        let ttl = Some(PLAN_TTL);
+        let wildcard = owner("*");
+        // A CNAME at a name that needs a new subdomain would sit next to the provider's TXT
+        // record there (`timeweb_cloud_a_cname_at_a_new_subdomain_meets_the_providers_txt_record`):
+        // the CNAME below the label is at a name that needs no subdomain.
+        let alias = owner("_alias");
+        // The TXT classes the client writes (P1 of 2026-12-06 and 2026-12-07).
+        let txt_values = [
+            txt(&format!("zw-live-{tag}-a")),
+            txt(&format!("v=DKIM1; k=rsa; p={tag}")),
+            txt(&"z".repeat(255)),
+            txt(&format!("zw-live {tag} two words")),
+            txt(&format!("zw-live-{tag}-{}", "y".repeat(300))),
+        ];
+        // The label first: the targets inside the zone point at it.
+        let sets = vec![
+            set(&base, RecordType::A, ttl, &[s("192.0.2.1"), s("192.0.2.2")]),
+            set(
+                &base,
+                RecordType::AAAA,
+                ttl,
+                &[s("2001:db8::10"), s("2001:db8::11")],
+            ),
+            set(
+                &base,
+                RecordType::MX,
+                ttl,
+                &[format!("10 {base}"), s("20 mx.example.net.")],
+            ),
+            RrSet::new(
+                base.clone(),
+                RecordType::TXT,
+                Some(RrsetTtl::from_secs(PLAN_TTL).unwrap()),
+                txt_values.iter().map(|v| v.to_data().unwrap()),
+            )
+            .unwrap(),
+            set(&wildcard, RecordType::A, ttl, &[s("192.0.2.20")]),
+            set(&alias, RecordType::CNAME, ttl, &[s("target.example.net.")]),
+            set(
+                &owner("_cname-in"),
+                RecordType::CNAME,
+                ttl,
+                &[base.to_string()],
+            ),
+            set(
+                &owner("_cname-apex"),
+                RecordType::CNAME,
+                ttl,
+                &[zone.to_string()],
+            ),
+            // The one set without a TTL: it gets the `ttl` setting.
+            set(
+                &owner("_mx-apex"),
+                RecordType::MX,
+                None,
+                &[format!("10 {zone}")],
+            ),
+            set(
+                &owner("_sip._tcp"),
+                RecordType::SRV,
+                ttl,
+                &[format!("10 0 5060 {base}"), s("20 0 5061 sip.example.net.")],
+            ),
+            set(
+                &owner("_sips._tcp"),
+                RecordType::SRV,
+                ttl,
+                &[format!("10 0 5061 {zone}")],
+            ),
+        ];
+        let values_name = owner("_zw-values");
+        let new_cname = owner("alias");
+        let values = vec![
+            txt(&format!("zw-live-{tag}-value-a")),
+            txt(&format!("zw-live {tag} value with spaces")),
+            txt(&format!("zw-live-{tag}-{}", "v".repeat(300))),
+        ];
+        let experiment_base = zone
+            .prepend(&format!("{prefix}-{:016x}", random_u64()))
+            .unwrap();
+        assert_ne!(experiment_base, base);
+        let experiment = vec![
+            set(
+                &experiment_base.prepend("asked-first").unwrap(),
+                RecordType::A,
+                ttl,
+                &[s("192.0.2.30")],
+            ),
+            set(
+                &experiment_base.prepend("*").unwrap(),
+                RecordType::A,
+                ttl,
+                &[s("192.0.2.31")],
+            ),
+        ];
+        Plan {
+            zone: zone.clone(),
+            base,
+            tag,
+            wildcard,
+            alias,
+            sets,
+            values_name,
+            values,
+            experiment,
+            new_cname,
+        }
+    }
+
+    /// Every (name, type) the run may write, and nothing it refuses to write: the cleanup list.
+    /// It includes the TXT rrset of every name whose subdomain the run causes: there the
+    /// provider puts its own TXT record, which the run removes as an application would.
+    fn created(&self) -> Vec<(DomainName, RecordType)> {
+        let mut created: Vec<(DomainName, RecordType)> = self
+            .sets
+            .iter()
+            .chain(&self.experiment)
+            .map(|s| (s.name().clone(), s.rtype()))
+            .collect();
+        created.push((self.values_name.clone(), RecordType::TXT));
+        created.push((self.new_cname.clone(), RecordType::CNAME));
+        for name in self.subdomains() {
+            if !created.contains(&(name.clone(), RecordType::TXT)) {
+                created.push((name, RecordType::TXT));
+            }
+        }
+        created
+    }
+
+    /// The names whose subdomain the client adds on the way: they stay after the run, and the
+    /// provider puts its TXT record at each.
+    fn subdomains(&self) -> Vec<DomainName> {
+        let mut names = vec![
+            self.base.clone(),
+            self.wildcard.clone(),
+            self.new_cname.clone(),
+        ];
+        names.extend(self.experiment.iter().map(|s| s.name().clone()));
+        names
+    }
+}
+
+/// The three clients of a run: two of different contexts (so with name locks of their own), and
+/// one whose token is not a token, for the refusal whose write would stop the publication of the
+/// whole zone (if the client ever sent it, the API would refuse it).
+struct Clients {
+    client: Arc<AnyProvider>,
+    other: Arc<AnyProvider>,
+    refusing: Arc<AnyProvider>,
+}
+
+/// The items of the assumptions (`TESTING_PROVIDERS.md`, section 6), run by
+/// `live_timeweb_cloud_assumptions` against the live API and by
+/// `timeweb_cloud_assumptions_steps_hold_against_the_mock` against the mock. Returns what did
+/// not hold. `dns` asks the zone's name servers; without it every question is printed as not
+/// asked. The documentation of the live test says what each item does.
+// The output of a run is its record.
+#[allow(clippy::print_stderr, clippy::too_many_lines)]
+async fn assumptions_steps(
+    plan: Plan,
+    clients: Clients,
+    requests: Requests,
+    dns: bool,
+) -> Vec<String> {
+    const TEST: &str = "assumptions";
+    /// Name-server waits that may fail before the rest are skipped: each failed one waits for
+    /// the whole propagation timeout.
+    const DNS_FAILURES: usize = 2;
+
+    let Clients {
+        client,
+        other,
+        refusing,
+    } = clients;
+    let Plan {
+        zone,
+        base,
+        tag,
+        wildcard,
+        alias,
+        sets,
+        values_name,
+        values,
+        experiment,
+        new_cname,
+    } = plan;
+    let capabilities = ProviderId::TimewebCloud.meta().capabilities;
+    let zonewright::TypeSet::Listed(types) = capabilities.record_types else {
+        panic!("the client's record types are not a list");
+    };
+    // Every type the capabilities say the client writes has a set, and none is at the zone.
+    for rtype in types.iter().filter(|t| capabilities.can_write(**t)) {
+        assert!(
+            sets.iter().any(|s| s.rtype() == *rtype),
+            "no set of type {rtype}"
+        );
+    }
+    for s in &sets {
+        assert!(capabilities.can_write(s.rtype()), "{}", s.rtype());
+        assert!(s.name() != &zone, "a set at the zone itself");
+    }
+
+    // What did not hold; the run goes on.
+    let mut failed: Vec<String> = Vec::new();
+    let mut note = |ok: bool, what: String| {
+        if !ok {
+            eprintln!("live: {TEST}: FAILED: {what}");
+            failed.push(what);
+        }
+        ok
+    };
+    let mut dns_failures = 0_usize;
+    let secs = |n: u32| Some(RrsetTtl::from_secs(n).unwrap());
+    let set = |name: &DomainName, rtype: RecordType, texts: &[String]| {
+        RrSet::new(
+            name.clone(),
+            rtype,
+            None,
+            texts.iter().map(|t| rdata(rtype, t)),
+        )
+        .unwrap()
+    };
+    let s = |text: &str| text.to_owned();
+    let below = |labels: &str| {
+        labels
+            .rsplit('.')
+            .fold(base.clone(), |name, label| name.prepend(label).unwrap())
+    };
+    let served = |sets: &[RrSet]| -> Vec<(DomainName, RecordType, Vec<RecordData>)> {
+        sets.iter()
+            .map(|s| (s.name().clone(), s.rtype(), s.records().to_vec()))
+            .collect()
+    };
+    // One wait for the sets of a phase, or a printed line that they were not asked.
+    let ask = |expected: Vec<(DomainName, RecordType, Vec<RecordData>)>, failures: usize| {
+        let zone = zone.clone();
+        async move {
+            if !dns || failures >= DNS_FAILURES {
+                for (name, rtype, _) in &expected {
+                    eprintln!(
+                        "live: dns: NOT ASKED: {name} {rtype} ({})",
+                        if dns {
+                            "two waits failed before"
+                        } else {
+                            "a run without the name servers"
+                        }
+                    );
+                }
+                return !dns || failures < DNS_FAILURES;
+            }
+            live_served_all(&zone, &expected).await
+        }
+    };
+
+    // 1. The zone itself, read only.
+    let report = client.check([&zone]).await.unwrap();
+    assert!(
+        report.credentials_verified && report.zones[0].found,
+        "{report:?}"
+    );
+    for rtype in [RecordType::SOA, RecordType::NS] {
+        let read = client.get_rrset(&zone, &zone, rtype).await;
+        eprintln!(
+            "live: {TEST}: the zone's {rtype} rrset reads as {:?}",
+            read.as_ref().map_err(Error::kind)
+        );
+        note(
+            matches!(&read, Err(e) if e.kind() == ErrorKind::UnsupportedRecordType),
+            format!("the zone's {rtype} rrset: {read:?}"),
+        );
+    }
+    not_applicable(
+        TEST,
+        "the zone's SOA and NS rrsets through the API",
+        "the API lists neither and the client offers no such type",
+    );
+    if dns {
+        eprintln!("live: {TEST}: the zone's NS and SOA rrsets at the name servers:");
+        live_ask(
+            &zone,
+            &[
+                (zone.clone(), RecordType::NS),
+                (zone.clone(), RecordType::SOA),
+            ],
+        )
+        .await;
+    }
+
+    // 7. Refusals before any write (before the creates, so that a refusal that failed writes at a
+    // name the cleanup covers or at none).
+    let refused_txt = |text: &str| {
+        RrSet::new(
+            base.clone(),
+            RecordType::TXT,
+            None,
+            [txt(text).to_data().unwrap()],
+        )
+        .unwrap()
+    };
+    let hidden = below("_zw-refused");
+    let outside = DomainName::parse(&format!("zw-live-{tag}.example.net")).unwrap();
+    let mut refusals: Vec<(String, RrSet)> = vec![
+        (
+            s("an A set at a name that begins with an underscore"),
+            set(&hidden, RecordType::A, &[s("192.0.2.3")]),
+        ),
+        (
+            s("an AAAA set at a name that begins with an underscore"),
+            set(&hidden, RecordType::AAAA, &[s("2001:db8::3")]),
+        ),
+        (
+            s("an SRV set at a name without the service labels"),
+            set(
+                &below("refused"),
+                RecordType::SRV,
+                &[s("10 0 5060 sip.example.net.")],
+            ),
+        ),
+        (
+            s("an SRV set with the weight 5"),
+            set(
+                &below("_sip._tcp"),
+                RecordType::SRV,
+                &[s("10 5 5060 sip.example.net.")],
+            ),
+        ),
+        (
+            s("a CNAME target of one label"),
+            set(&below("refused"), RecordType::CNAME, &[s("localhost.")]),
+        ),
+        (
+            s("a CAA set (a type the client does not write)"),
+            set(&base, RecordType::CAA, &[s("0 issue \"ca.example.net\"")]),
+        ),
+        (
+            s("a name outside the zone"),
+            set(&outside, RecordType::A, &[s("192.0.2.1")]),
+        ),
+        (
+            s("a TTL of 0"),
+            set(&base, RecordType::A, &[s("192.0.2.1")]).with_ttl(secs(0)),
+        ),
+        (
+            s("the provider's default TTL"),
+            set(&base, RecordType::A, &[s("192.0.2.1")]).with_ttl(Some(RrsetTtl::ProviderDefault)),
+        ),
+    ];
+    not_applicable(
+        TEST,
+        "a TTL above the bounds",
+        "the client's largest TTL, 2147483647, is the largest a record can carry",
+    );
+    let refused_values = [
+        ("a double quote", format!("zw-live-{tag}-say-\"hi\"")),
+        ("a backslash", format!("zw-live-{tag}-back\\slash")),
+        ("text outside ASCII", format!("zw-live-{tag}-café")),
+        ("a space at the start", format!(" zw-live-{tag}")),
+        ("a space at the end", format!("zw-live-{tag} ")),
+        ("two spaces in a row", format!("zw-live-{tag}  two")),
+        ("a tab", format!("zw-live-{tag}\tx")),
+    ];
+    for (what, value) in &refused_values {
+        refusals.push((format!("a TXT value with {what}"), refused_txt(value)));
+    }
+    for (what, rrset) in &refusals {
+        let mark = requests.mark();
+        let outcome = client.set_rrset(&zone, rrset, Expect::Any).await;
+        eprintln!(
+            "live: {TEST}: refusal of {what}: {:?}, sent {}",
+            outcome.as_ref().map_err(Error::kind),
+            requests.sent(mark)
+        );
+        note(
+            matches!(&outcome, Err(e) if matches!(e.kind(),
+                ErrorKind::InvalidInput | ErrorKind::UnsupportedRecordType
+                    | ErrorKind::NameOutsideZone))
+                && !requests.wrote(mark),
+            format!("{what} was not refused before a write: {outcome:?}"),
+        );
+    }
+    for (what, value) in &refused_values {
+        let mark = requests.mark();
+        let outcome = client.add_txt_value(&zone, &base, &txt(value), None).await;
+        eprintln!(
+            "live: {TEST}: add_txt_value with {what}: {:?}, sent {}",
+            outcome.as_ref().map_err(Error::kind),
+            requests.sent(mark)
+        );
+        note(
+            matches!(&outcome, Err(e) if e.kind() == ErrorKind::InvalidInput)
+                && !requests.wrote(mark),
+            format!("add_txt_value with {what} was not refused before a write"),
+        );
+    }
+    {
+        let srv = set(
+            &hidden.prepend("_tcp").unwrap().prepend("_sip").unwrap(),
+            RecordType::SRV,
+            &[s("10 0 5060 sip.example.net.")],
+        );
+        let mark = requests.mark();
+        let outcome = refusing.set_rrset(&zone, &srv, Expect::Any).await;
+        eprintln!(
+            "live: {TEST}: refusal of an SRV set whose service belongs to a name that begins \
+             with an underscore: {:?}, sent {}",
+            outcome.as_ref().map_err(Error::kind),
+            requests.sent(mark)
+        );
+        note(
+            matches!(&outcome, Err(e) if e.kind() == ErrorKind::InvalidInput)
+                && requests.since(mark).is_empty(),
+            format!(
+                "an SRV set whose service belongs to an underscore name was not refused before \
+                 any request: {outcome:?}"
+            ),
+        );
+    }
+
+    // 2. Every set: created, read back equal and canonical, unchanged on a repeat.
+    // The provider's TXT record at each new subdomain, as read; the client leaves it.
+    let provider_spf = |name: &DomainName| {
+        RrSet::new(
+            name.clone(),
+            RecordType::TXT,
+            None,
+            [txt(SUBDOMAIN_SPF).to_data().unwrap()],
+        )
+        .unwrap()
+    };
+    let mut provider: Vec<RrSet> = Vec::new();
+    let mut written: Vec<RrSet> = Vec::new();
+    for set in &sets {
+        let (name, rtype) = (set.name(), set.rtype());
+        // A TXT rrset at a name that holds the provider's record: `set_rrset` writes the whole
+        // rrset as asked, so the caller's own replacement removes the provider's record.
+        let replaces = provider
+            .iter()
+            .position(|p| p.name() == name && rtype == RecordType::TXT);
+        let expected_provider = replaces.map(|_| provider_spf(name));
+        let mark = requests.mark();
+        let outcome = match &expected_provider {
+            Some(spf) => client.set_rrset(&zone, set, Expect::Matches(spf)).await,
+            None => client.set_rrset(&zone, set, Expect::Absent).await,
+        };
+        eprintln!(
+            "live: {TEST}: {} {name} {rtype} {:?}: {outcome:?}, sent {}",
+            if replaces.is_some() {
+                "replace the provider's TXT record with"
+            } else {
+                "create"
+            },
+            set.records(),
+            requests.sent(mark)
+        );
+        let wanted = if replaces.is_some() {
+            SetOutcome::Replaced
+        } else {
+            SetOutcome::Created
+        };
+        if !note(
+            matches!(&outcome, Ok(o) if *o == wanted),
+            format!("create {name} {rtype}: {outcome:?}"),
+        ) {
+            continue;
+        }
+        if let Some(index) = replaces {
+            provider.remove(index);
+        }
+        written.push(set.clone());
+        // The first record at a new subdomain: the provider's TXT record is there, and stays.
+        let first_at_name = written.iter().filter(|w| w.name() == name).count() == 1;
+        if first_at_name && rtype != RecordType::TXT && !name.as_str().starts_with('_') {
+            let spf = client.get_rrset(&zone, name, RecordType::TXT).await;
+            eprintln!(
+                "live: {TEST}: after the first create at {name} TXT reads {spf:?} (the provider's \
+                 record of the new subdomain)"
+            );
+            if note(
+                matches!(&spf, Ok(Some(read)) if read.same_records(&provider_spf(name))),
+                format!("the provider's TXT record is not at {name} after the create: {spf:?}"),
+            ) && let Ok(Some(read)) = spf
+            {
+                provider.push(read);
+            }
+        }
+        let mark = requests.mark();
+        let read = client.get_rrset(&zone, name, rtype).await;
+        eprintln!(
+            "live: {TEST}: read {name} {rtype}: {read:?}, sent {}",
+            requests.sent(mark)
+        );
+        let equal = matches!(&read, Ok(Some(read)) if read.same_records(set)
+            && read.records().iter().all(RecordData::is_canonical));
+        note(
+            equal,
+            format!("{name} {rtype} does not read back as written: {read:?}"),
+        );
+        if let Ok(Some(read)) = &read {
+            match set.ttl() {
+                Some(asked) => {
+                    note(
+                        read.ttl() == Some(asked),
+                        format!(
+                            "{name} {rtype} written with TTL {asked:?} reads {:?}",
+                            read.ttl()
+                        ),
+                    );
+                }
+                None => eprintln!(
+                    "live: {TEST}: {name} {rtype}, written without a TTL, reads TTL {:?} (the \
+                     `ttl` setting)",
+                    read.ttl()
+                ),
+            }
+        }
+        if !equal {
+            continue;
+        }
+        let mark = requests.mark();
+        let repeat = client.set_rrset(&zone, set, Expect::Any).await;
+        eprintln!(
+            "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
+            requests.sent(mark)
+        );
+        note(
+            matches!(repeat, Ok(SetOutcome::Unchanged)) && !requests.wrote(mark),
+            format!("a repeat of {name} {rtype} is not unchanged: {repeat:?}"),
+        );
+    }
+    not_applicable(
+        TEST,
+        "NS, CAA and every other type",
+        "the API documents A, AAAA, CNAME, MX, SRV and TXT only",
+    );
+    not_applicable(
+        TEST,
+        "a set with the provider's default TTL",
+        "every record has a TTL of its own (`ProviderDefaultTtl::Absent`)",
+    );
+    // The values of the value operations, at a name of their own.
+    let mut values_added = true;
+    for (index, value) in values.iter().enumerate() {
+        let added = client
+            .add_txt_value(&zone, &values_name, value, secs(PLAN_TTL))
+            .await;
+        eprintln!("live: {TEST}: add value {index} at {values_name}: {added:?}");
+        let expected = if index == 0 {
+            AddOutcome::Created
+        } else {
+            AddOutcome::Appended
+        };
+        values_added &= note(
+            matches!(&added, Ok(outcome) if *outcome == expected),
+            format!("add value {index} at {values_name}: {added:?}"),
+        );
+    }
+    let values_set = RrSet::new(
+        values_name.clone(),
+        RecordType::TXT,
+        secs(PLAN_TTL),
+        values.iter().map(|v| v.to_data().unwrap()),
+    )
+    .unwrap();
+    let read = client.get_rrset(&zone, &values_name, RecordType::TXT).await;
+    eprintln!("live: {TEST}: the values at {values_name} read {read:?}");
+    note(
+        matches!(&read, Ok(Some(read)) if read.same_records(&values_set)),
+        format!("the values at {values_name} do not read back as added: {read:?}"),
+    );
+    if values_added {
+        written.push(values_set.clone());
+    }
+    if requests.rate_refused() {
+        note(
+            false,
+            "the provider refused a request for its rate".to_owned(),
+        );
+        return failed;
+    }
+
+    // 3. The listing of the zone. The provider's listing shows no record other than TXT at a
+    // name that is no subdomain, and a name that begins with an underscore cannot be one.
+    let listable = |set: &RrSet| {
+        let at = if set.rtype() == RecordType::SRV {
+            set.name().parent().and_then(|p| p.parent())
+        } else {
+            Some(set.name().clone())
+        };
+        set.rtype() == RecordType::TXT || at.is_some_and(|at| !at.as_str().starts_with('_'))
+    };
+    let mark = requests.mark();
+    let listing = client.list_rrsets(&zone).await;
+    eprintln!(
+        "live: {TEST}: the listing: {:?}, {} requests: {}",
+        listing
+            .as_ref()
+            .map(|l| (l.rrsets.len(), l.skipped.len()))
+            .map_err(ToString::to_string),
+        requests.since(mark).len(),
+        requests.sent(mark)
+    );
+    match &listing {
+        Ok(listing) => {
+            for skipped in &listing.skipped {
+                eprintln!(
+                    "live: {TEST}: the listing skipped {} {}: {:?}",
+                    skipped.name, skipped.type_name, skipped.reason
+                );
+            }
+            let under: Vec<&RrSet> = listing
+                .rrsets
+                .iter()
+                .filter(|l| {
+                    l.name() == &base || l.name().as_str().ends_with(&format!(".{}", base.as_str()))
+                })
+                .collect();
+            for listed in &under {
+                eprintln!(
+                    "live: {TEST}: listed {} {} TTL {:?}: {:?}",
+                    listed.name(),
+                    listed.rtype(),
+                    listed.ttl(),
+                    listed.records()
+                );
+            }
+            let mut expected = 0_usize;
+            for set in &written {
+                let shown = under.iter().any(|listed| {
+                    listed.same_records(set) && (set.ttl().is_none() || listed.ttl() == set.ttl())
+                });
+                if listable(set) {
+                    expected += 1;
+                    note(
+                        shown,
+                        format!(
+                            "{} {} is not in the listing as written",
+                            set.name(),
+                            set.rtype()
+                        ),
+                    );
+                } else {
+                    if shown {
+                        expected += 1;
+                    }
+                    not_applicable(
+                        TEST,
+                        &format!(
+                            "{} {} in the listing ({})",
+                            set.name(),
+                            set.rtype(),
+                            if shown { "shown" } else { "not shown" }
+                        ),
+                        "the provider's listing holds no record other than TXT at a name that \
+                         is no subdomain",
+                    );
+                }
+            }
+            for set in &provider {
+                expected += 1;
+                note(
+                    under.iter().any(|listed| listed.same_records(set)),
+                    format!("the provider's TXT record at {} is not listed", set.name()),
+                );
+            }
+            note(
+                under.len() == expected,
+                format!(
+                    "the listing holds {} rrsets under the label, {expected} were expected",
+                    under.len()
+                ),
+            );
+        }
+        Err(e) => {
+            note(false, format!("the listing failed: {e:?}"));
+        }
+    }
+
+    // 4. The name servers, in one wait: the sets written, and the provider's records.
+    let mut all_written = written.clone();
+    all_written.extend(provider.iter().cloned());
+    if !ask(served(&all_written), dns_failures).await {
+        dns_failures += 1;
+        note(
+            false,
+            "the name servers do not serve every set as written".to_owned(),
+        );
+    }
+
+    // 5. Replacements that keep the TTL, each read back.
+    let mut changed: Vec<RrSet> = Vec::new();
+    let replacements = [
+        set(&base, RecordType::A, &[s("192.0.2.2"), s("192.0.2.3")]),
+        set(&alias, RecordType::CNAME, &[base.to_string()]),
+        set(
+            &base,
+            RecordType::MX,
+            &[format!("30 {base}"), s("20 mx.example.net.")],
+        ),
+        set(
+            &below("_sip._tcp"),
+            RecordType::SRV,
+            &[format!("10 0 5070 {base}"), s("20 0 5061 sip.example.net.")],
+        ),
+        set(
+            &below("_sips._tcp"),
+            RecordType::SRV,
+            &[s("10 0 5061 sips.example.net.")],
+        ),
+        {
+            let mut texts: Vec<RecordData> = sets
+                .iter()
+                .find(|s| s.name() == &base && s.rtype() == RecordType::TXT)
+                .map(|s| s.records().to_vec())
+                .unwrap_or_default();
+            if let Some(first) = texts.first_mut() {
+                *first = txt(&format!("zw-live-{tag}-changed")).to_data().unwrap();
+            }
+            RrSet::new(base.clone(), RecordType::TXT, None, texts).unwrap()
+        },
+    ];
+    for after in &replacements {
+        let (name, rtype) = (after.name(), after.rtype());
+        let Some(position) = written
+            .iter()
+            .position(|w| w.name() == name && w.rtype() == rtype)
+        else {
+            continue;
+        };
+        let mark = requests.mark();
+        let outcome = client.set_rrset(&zone, after, Expect::Any).await;
+        eprintln!(
+            "live: {TEST}: replace {name} {rtype} with {:?}: {outcome:?}, sent {}",
+            after.records(),
+            requests.sent(mark)
+        );
+        let read = client.get_rrset(&zone, name, rtype).await;
+        eprintln!("live: {TEST}: after the replacement {name} {rtype} reads {read:?}");
+        let ok = matches!(outcome, Ok(SetOutcome::Replaced))
+            && matches!(&read, Ok(Some(read)) if read.same_records(after));
+        note(
+            ok,
+            format!("the replacement of {name} {rtype} did not hold"),
+        );
+        if let Ok(Some(read)) = &read {
+            note(
+                read.ttl() == secs(PLAN_TTL),
+                format!(
+                    "{name} {rtype} replaced without a TTL reads {:?}, the set had {PLAN_TTL}",
+                    read.ttl()
+                ),
+            );
+        }
+        if let (true, Some(slot)) = (ok, written.get_mut(position)) {
+            *slot = after.clone().with_ttl(secs(PLAN_TTL));
+            changed.push(slot.clone());
+        }
+    }
+
+    // 6. A change of the TTL alone, on one set of every type.
+    let mut retuned_types = Vec::new();
+    for (name, rtype) in [
+        (wildcard.clone(), RecordType::A),
+        (base.clone(), RecordType::AAAA),
+        (below("_cname-apex"), RecordType::CNAME),
+        (below("_mx-apex"), RecordType::MX),
+        (below("_sip._tcp"), RecordType::SRV),
+        (base.clone(), RecordType::TXT),
+    ] {
+        let Some(position) = written
+            .iter()
+            .position(|w| w.name() == &name && w.rtype() == rtype)
+        else {
+            continue;
+        };
+        let Some(retuned) = written
+            .get(position)
+            .map(|w| w.clone().with_ttl(secs(PLAN_RAISED_TTL)))
+        else {
+            continue;
+        };
+        let mark = requests.mark();
+        let outcome = client.set_rrset(&zone, &retuned, Expect::Any).await;
+        eprintln!(
+            "live: {TEST}: TTL alone on {name} {rtype}: {outcome:?}, sent {}",
+            requests.sent(mark)
+        );
+        let read = client.get_rrset(&zone, &name, rtype).await;
+        eprintln!("live: {TEST}: after the TTL change {name} {rtype} reads {read:?}");
+        let ok = matches!(outcome, Ok(SetOutcome::Replaced))
+            && matches!(&read, Ok(Some(read))
+                if read.same_records(&retuned) && read.ttl() == retuned.ttl());
+        note(
+            ok,
+            format!(
+                "a TTL change of {name} {rtype} did not leave the set with the new TTL and \
+                 nothing else changed"
+            ),
+        );
+        if ok {
+            retuned_types.push(rtype);
+            if let Some(slot) = written.get_mut(position) {
+                *slot = retuned.clone();
+            }
+            changed.retain(|c| !(c.name() == &name && c.rtype() == rtype));
+            changed.push(retuned);
+        }
+    }
+    for rtype in types.iter().filter(|t| capabilities.can_write(**t)) {
+        note(
+            retuned_types.contains(rtype),
+            format!("no TTL change of a set of type {rtype} held"),
+        );
+    }
+    // 2, continued. A CNAME at a name that needs a new subdomain (decided by the maintainer on
+    // 2026-12-07: allowed, and documented). The provider's TXT record arrives with the subdomain
+    // and stays next to the CNAME; the client refuses a later write of the CNAME set until it is
+    // gone; the application deletes it, and the change goes through.
+    {
+        let first = set(&new_cname, RecordType::CNAME, &[s("target.example.net.")])
+            .with_ttl(secs(PLAN_TTL));
+        let outcome = client.set_rrset(&zone, &first, Expect::Absent).await;
+        eprintln!("live: {TEST}: CNAME at a new subdomain {new_cname}: {outcome:?}");
+        if note(
+            matches!(outcome, Ok(SetOutcome::Created)),
+            format!("create {new_cname} CNAME: {outcome:?}"),
+        ) {
+            let spf = client.get_rrset(&zone, &new_cname, RecordType::TXT).await;
+            eprintln!("live: {TEST}: next to the CNAME, {new_cname} TXT reads {spf:?}");
+            note(
+                matches!(&spf, Ok(Some(read)) if read.same_records(&provider_spf(&new_cname))),
+                format!("the provider's TXT record is not next to the CNAME: {spf:?}"),
+            );
+            let after = set(&new_cname, RecordType::CNAME, &[base.to_string()]);
+            let mark = requests.mark();
+            let refused = client.set_rrset(&zone, &after, Expect::Any).await;
+            // An observation: the client's refusal (RFC 1034 section 3.6.2), with no write.
+            eprintln!(
+                "live: {TEST}: OBSERVATION: a change of the CNAME next to the provider's TXT \
+                 record: {:?}, sent {}",
+                refused.as_ref().map_err(|e| (e.kind(), e.to_string())),
+                requests.sent(mark)
+            );
+            let deleted = client
+                .delete_rrset(
+                    &zone,
+                    &new_cname,
+                    RecordType::TXT,
+                    Expect::Matches(&provider_spf(&new_cname)),
+                )
+                .await;
+            eprintln!(
+                "live: {TEST}: the provider's TXT record at {new_cname} deleted: {deleted:?}"
+            );
+            note(
+                matches!(deleted, Ok(DeleteOutcome::Deleted)),
+                format!("delete {new_cname} TXT: {deleted:?}"),
+            );
+            let changed_cname = client.set_rrset(&zone, &after, Expect::Any).await;
+            eprintln!("live: {TEST}: then the change of the CNAME: {changed_cname:?}");
+            if note(
+                matches!(changed_cname, Ok(SetOutcome::Replaced)),
+                format!("change {new_cname} CNAME after the TXT record is gone: {changed_cname:?}"),
+            ) {
+                // Asked at the name servers with the other changes, deleted with the other sets.
+                let now = after.clone().with_ttl(secs(PLAN_TTL));
+                written.push(now.clone());
+                changed.push(now);
+            }
+        }
+    }
+
+    // 7, continued. A CNAME next to other data is refused after the read, before a write.
+    {
+        let cname = set(&base, RecordType::CNAME, &[s("target.example.net.")]);
+        let mark = requests.mark();
+        let outcome = client.set_rrset(&zone, &cname, Expect::Any).await;
+        eprintln!(
+            "live: {TEST}: a CNAME next to other data: {:?}, sent {}",
+            outcome.as_ref().map_err(Error::kind),
+            requests.sent(mark)
+        );
+        note(
+            matches!(&outcome, Err(e) if e.kind() == ErrorKind::InvalidInput)
+                && !requests.wrote(mark),
+            format!("a CNAME next to other data was not refused: {outcome:?}"),
+        );
+    }
+
+    // 8. Value operations on the set the record level wrote, and two clients at once.
+    if let Some(txt_set) = written
+        .iter()
+        .find(|w| w.name() == &base && w.rtype() == RecordType::TXT)
+        .cloned()
+    {
+        let joined = txt(&format!("zw-live-{tag}-joined"));
+        let mark = requests.mark();
+        let added = client.add_txt_value(&zone, &base, &joined, None).await;
+        eprintln!(
+            "live: {TEST}: a value added to {base} TXT: {added:?}, sent {}",
+            requests.sent(mark)
+        );
+        note(
+            matches!(added, Ok(AddOutcome::Appended)),
+            format!("a value added to the TXT set: {added:?}"),
+        );
+        let read = client.get_rrset(&zone, &base, RecordType::TXT).await;
+        eprintln!("live: {TEST}: with the value {base} TXT reads {read:?}");
+        note(
+            matches!(&read, Ok(Some(read))
+                if read.records().len() == txt_set.records().len() + 1
+                && read.contains(&joined.to_data().unwrap())
+                && txt_set.records().iter().all(|r| read.contains(r))
+                && read.ttl() == txt_set.ttl()),
+            "the TXT set does not hold its values and the added one".to_owned(),
+        );
+        let mark = requests.mark();
+        let removed = client.remove_txt_value(&zone, &base, &joined).await;
+        eprintln!(
+            "live: {TEST}: the value removed from {base} TXT: {removed:?}, sent {}",
+            requests.sent(mark)
+        );
+        note(
+            matches!(removed, Ok(RemoveOutcome::Removed)),
+            format!("the value removed from the TXT set: {removed:?}"),
+        );
+        let read = client.get_rrset(&zone, &base, RecordType::TXT).await;
+        note(
+            matches!(&read, Ok(Some(read))
+                if read.same_records(&txt_set) && read.ttl() == txt_set.ttl()),
+            format!("after the removal the TXT set reads {read:?}"),
+        );
+    }
+    if values_added {
+        let both = txt(&format!("zw-live-{tag}-both"));
+        let mark = requests.mark();
+        let (a, b) = tokio::join!(
+            client.add_txt_value(&zone, &values_name, &both, None),
+            other.add_txt_value(&zone, &values_name, &both, None),
+        );
+        eprintln!(
+            "live: {TEST}: two clients add one value at once: {a:?} and {b:?}, sent {}",
+            requests.sent(mark)
+        );
+        note(
+            a.is_ok() && b.is_ok(),
+            format!("two clients adding one value at once: {a:?} and {b:?}"),
+        );
+        let read = client.get_rrset(&zone, &values_name, RecordType::TXT).await;
+        eprintln!(
+            "live: {TEST}: after both adds {values_name} TXT reads {read:?} (an rrset holds a \
+             value once, whatever number of records hold it)"
+        );
+        note(
+            matches!(&read, Ok(Some(read)) if read.contains(&both.to_data().unwrap())),
+            format!("the value both clients added is not there: {read:?}"),
+        );
+        let removed = client.remove_txt_value(&zone, &values_name, &both).await;
+        eprintln!("live: {TEST}: the value both clients added, removed: {removed:?}");
+        note(
+            matches!(removed, Ok(RemoveOutcome::Removed)),
+            format!("the value both clients added, removed: {removed:?}"),
+        );
+        let read = client.get_rrset(&zone, &values_name, RecordType::TXT).await;
+        note(
+            matches!(&read, Ok(Some(read)) if read.same_records(&values_set)),
+            format!("after the removal {values_name} TXT reads {read:?}"),
+        );
+    }
+    if requests.rate_refused() {
+        note(
+            false,
+            "the provider refused a request for its rate".to_owned(),
+        );
+        return failed;
+    }
+
+    // 5 and 6, at the name servers: one wait for every set the replacements and the changes of
+    // the TTL left.
+    if !ask(served(&changed), dns_failures).await {
+        dns_failures += 1;
+        note(
+            false,
+            "the name servers do not serve every set as changed".to_owned(),
+        );
+    }
+
+    // 11. The experiment starts: its name asked for before it exists, then it and a wildcard
+    // next to it created.
+    let mut experiment_written = Vec::new();
+    if dns {
+        eprintln!(
+            "live: {TEST}: experiment: {} A asked for before it exists",
+            experiment[0].name()
+        );
+        live_ask(&zone, &[(experiment[0].name().clone(), RecordType::A)]).await;
+    }
+    let experiment_created = std::time::Instant::now();
+    for set in &experiment {
+        let outcome = client.set_rrset(&zone, set, Expect::Absent).await;
+        eprintln!(
+            "live: {TEST}: experiment: create {} A: {outcome:?}",
+            set.name()
+        );
+        if note(
+            matches!(outcome, Ok(SetOutcome::Created)),
+            format!("experiment: create {} A: {outcome:?}", set.name()),
+        ) {
+            experiment_written.push(set.clone());
+        }
+    }
+
+    // 9. Deletes, and a read at once after each.
+    let mut deleted: Vec<RrSet> = Vec::new();
+    for set in &written {
+        let (name, rtype) = (set.name(), set.rtype());
+        let mark = requests.mark();
+        let ok = if name == &values_name {
+            let mut all = true;
+            for (index, value) in values.iter().enumerate() {
+                let removed = client.remove_txt_value(&zone, name, value).await;
+                let expected = if index + 1 == values.len() {
+                    RemoveOutcome::RrsetDeleted
+                } else {
+                    RemoveOutcome::Removed
+                };
+                all &= note(
+                    matches!(&removed, Ok(outcome) if *outcome == expected),
+                    format!("remove value {index} at {name}: {removed:?}"),
+                );
+            }
+            eprintln!(
+                "live: {TEST}: the values at {name} removed one by one, sent {}",
+                requests.sent(mark)
+            );
+            all
+        } else if rtype == RecordType::TXT {
+            // Two clients that do not share a lock: both read the records, both delete them,
+            // and the slower one may be answered that a record is not there.
+            let (a, b) = tokio::join!(
+                client.delete_rrset(&zone, name, rtype, Expect::Any),
+                other.delete_rrset(&zone, name, rtype, Expect::Any),
+            );
+            eprintln!(
+                "live: {TEST}: two deletes of {name} {rtype} at once: {a:?} and {b:?}, sent {}",
+                requests.sent(mark)
+            );
+            let done = |o: &Result<DeleteOutcome, Error>| {
+                matches!(o, Ok(DeleteOutcome::Deleted | DeleteOutcome::NotPresent))
+            };
+            note(
+                done(&a) && done(&b),
+                format!("two deletes of {name} {rtype} at once: {a:?} and {b:?}"),
+            )
+        } else {
+            // Whatever TTL the steps above left: an expectation without one.
+            let expected = set.clone().with_ttl(None);
+            let outcome = client
+                .delete_rrset(&zone, name, rtype, Expect::Matches(&expected))
+                .await;
+            eprintln!(
+                "live: {TEST}: delete {name} {rtype}: {outcome:?}, sent {}",
+                requests.sent(mark)
+            );
+            note(
+                matches!(outcome, Ok(DeleteOutcome::Deleted)),
+                format!("delete {name} {rtype}: {outcome:?}"),
+            )
+        };
+        let read = client.get_rrset(&zone, name, rtype).await;
+        let gone = note(
+            matches!(read, Ok(None)),
+            format!("a read at once after the delete of {name} {rtype}: {read:?}"),
+        );
+        if ok && gone {
+            deleted.push(set.clone());
+        } else {
+            eprintln!("live: dns: NOT ASKED: the absence of {name} {rtype} (its delete failed)");
+        }
+    }
+    // The provider's TXT records the run caused: removed as an application would, by value.
+    for set in &provider {
+        let name = set.name();
+        let removed = client
+            .remove_txt_value(&zone, name, &txt(SUBDOMAIN_SPF))
+            .await;
+        eprintln!("live: {TEST}: the provider's TXT record at {name} removed: {removed:?}");
+        let ok = note(
+            matches!(removed, Ok(RemoveOutcome::RrsetDeleted)),
+            format!("the provider's TXT record at {name} removed: {removed:?}"),
+        );
+        let read = client.get_rrset(&zone, name, RecordType::TXT).await;
+        if note(
+            matches!(read, Ok(None)),
+            format!("a read at once after the removal at {name}: {read:?}"),
+        ) && ok
+        {
+            deleted.push(set.clone());
+        }
+    }
+    eprintln!("live: {TEST}: a read at once after each delete found nothing, unless noted above");
+    if requests.rate_refused() {
+        note(
+            false,
+            "the provider refused a request for its rate".to_owned(),
+        );
+        return failed;
+    }
+
+    // 9, at the name servers: one wait for the absence of every deleted set, and the experiment
+    // observed during it (11), so that it adds no wait of its own.
+    let gone: Vec<(DomainName, RecordType, Vec<RecordData>)> = deleted
+        .iter()
+        .map(|s| (s.name().clone(), s.rtype(), Vec::new()))
+        .collect();
+    let observed = async {
+        if !dns {
+            return;
+        }
+        for set in &experiment_written {
+            eprintln!(
+                "live: {TEST}: experiment: {} A observed from {:?} after the creates",
+                set.name(),
+                experiment_created.elapsed()
+            );
+        }
+        // One after the other: once the first is served, the second, written with it, is
+        // normally served too.
+        for set in &experiment_written {
+            live_observe(
+                &zone,
+                set.name(),
+                RecordType::A,
+                set.records().to_vec(),
+                live_dns_timeout(),
+            )
+            .await;
+        }
+        eprintln!(
+            "live: {TEST}: experiment: observed until {:?} after the creates",
+            experiment_created.elapsed()
+        );
+    };
+    let (absent, ()) = tokio::join!(ask(gone, dns_failures), observed);
+    if !absent {
+        note(
+            false,
+            "the name servers still serve a set after its delete".to_owned(),
+        );
+    }
+    // The experiment's sets are deleted, and the provider's TXT records of their subdomains
+    // removed; their removal is not waited for.
+    for set in &experiment_written {
+        let outcome = client
+            .delete_rrset(&zone, set.name(), RecordType::A, Expect::Matches(set))
+            .await;
+        note(
+            matches!(outcome, Ok(DeleteOutcome::Deleted)),
+            format!("experiment: delete {} A: {outcome:?}", set.name()),
+        );
+        let removed = client
+            .remove_txt_value(&zone, set.name(), &txt(SUBDOMAIN_SPF))
+            .await;
+        note(
+            matches!(removed, Ok(RemoveOutcome::RrsetDeleted)),
+            format!(
+                "experiment: the provider's TXT record at {} removed: {removed:?}",
+                set.name()
+            ),
+        );
+    }
+    failed
+}
+
+/// Exercises every assumption of the client at once, by the standard procedure
+/// (`TESTING_PROVIDERS.md`, section 6), in the zone `ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_ZONE` under
+/// one generated label `<ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_PREFIX>-<16 hex digits>` (the experiment
+/// under a second one); it writes nothing at the zone itself, whose SPF TXT record must stay.
+/// Its items are [`assumptions_steps`], which `timeweb_cloud_assumptions_steps_hold_against_the_mock`
+/// runs against the mock. Every item prints what it met (`live: assumptions: ...`); a check that
+/// does not hold is printed as `FAILED`, the run goes on, and the test fails at its end with
+/// the list.
+///
+/// A change reaches the zone's name servers for the whole zone at once and took up to 871 s.
+/// So the name servers are asked once per phase, for every set the phase wrote, changed or
+/// removed: after the creates, after the replacements and changes of the TTL, after the
+/// deletes; the experiment is observed during the third wait. Sets are written with TTL 60 and
+/// changed to 120.
+///
+/// 1. The zone itself: its SOA and NS through `get_rrset` (`UnsupportedRecordType`: the API
+///    lists neither), and the NS and SOA rrsets at the name servers, an observation.
+/// 2. One set or more of every type the client writes (A, AAAA, CNAME, MX, SRV, TXT), created
+///    with `Expect::Absent`, read back equal, canonical and with its TTL, and `Unchanged` with
+///    no write when set again: at the label (A, AAAA, MX and TXT) and a wildcard below it, each a
+///    new subdomain, where the provider's TXT record `v=spf1 include:_spf.timeweb.ru ~all` must
+///    be found after the first create (the client leaves it); the TXT set at the label is written
+///    with `Expect::Matches` of that record and `Replaced`: `set_rrset` writes the whole rrset,
+///    so the caller's own replacement removes the provider's record. `_sip._tcp` and
+///    `_sips._tcp` below the label, and names that begin with an underscore (three CNAME sets and
+///    an MX set, no subdomain), and a CNAME at `alias` below the label, a name that needs a new
+///    subdomain: the provider's TXT record must be next to it, a change of the CNAME is refused by
+///    the client (printed as an observation), the TXT rrset is deleted with `delete_rrset`, and
+///    the change then goes through and is asked at the name servers with the other changes; two
+///    members for A, AAAA, MX and SRV, five
+///    TXT values (plain; `;` and `=`; 255 octets; spaces inside; 300 octets); CNAME, MX and SRV
+///    targets outside the zone, inside it and the zone itself; one set without a TTL (the `ttl`
+///    setting). Then three values added with `add_txt_value` at a name of their own.
+/// 3. `list_rrsets` holds every set as written and the provider's TXT record at the wildcard,
+///    and nothing else under the label; records other than TXT at names that are no subdomain
+///    are NOT APPLICABLE (the listing rule).
+/// 4. One wait: every name server serves exactly each set, the wildcard asked by its own name,
+///    and the provider's record at the wildcard.
+/// 5. Replacements that keep the TTL: an A set that keeps one member and loses one, a CNAME
+///    target, an MX priority, an SRV port, an SRV target, one TXT value.
+/// 6. The TTL alone on one set of every type. Then one wait for every set 5 and 6 left.
+/// 7. Refusals before any write: A and AAAA at an underscore name; an SRV set whose service
+///    belongs to one (through a client whose token is not a token: that record would stop the
+///    publication of the whole zone); an SRV set without service labels, one with a weight; a
+///    CNAME target of one label; CAA; a name outside the zone; a TTL of 0 and the provider's
+///    default; TXT values with `"`, `\`, non-ASCII text, a space at either end, two spaces in a
+///    row and a tab, through `set_rrset` and `add_txt_value`; a CNAME next to other data.
+/// 8. A value joins and leaves the TXT set the record level wrote; two clients of different
+///    contexts add one value at once (the API refuses the second create with `409`
+///    `dns_record_exists`, and that client reads again and finds the value).
+/// 9. Deletes: the TXT set by two clients at once, the values one by one, every other set with
+///    `Expect::Matches`, the provider's record at the wildcard with `remove_txt_value` (as an
+///    application that does not want it would), a read at once after each; one wait for the
+///    absence of every set whose delete succeeded.
+/// 10. The unobserved assumptions of `src/providers/timeweb_cloud/` are NOT COVERED, below.
+/// 11. The experiment: `asked-first` A under the second label is asked for before it exists;
+///     it and a wildcard next to it are created and observed during the wait of 9, each server's
+///     time printed; both are deleted, with the provider's TXT records of their subdomains, and
+///     their removal is not waited for.
+///
+/// NOT APPLICABLE: the zone's SOA and NS through the API (the API lists neither); NS, CAA and
+/// every other type (the API documents A, AAAA, CNAME, MX, SRV and TXT only); a set with the
+/// provider's default TTL (every record has its own); a TTL above the bounds (the client's
+/// largest is the largest a record can carry); records other than TXT at names that are no
+/// subdomain in the listing (the provider's listing does not hold them).
+///
+/// NOT COVERED: a listing that states names relative to a subdomain, a record without an
+/// identifier or a TTL, a `data.subdomain` beside an `fqdn` other than the zone (the API was not
+/// seen to give any of these); `404` for the listing of a subdomain deleted after the domain's
+/// answer named it (the client never deletes a subdomain); records at the zone itself (by the
+/// maintainer's decision nothing is written there); an SRV service that repeats itself (the
+/// client cannot write one); a listing of more than one page (the zone holds fewer than 100 TXT
+/// records); a rate-limit answer, a refused or expired token (not reached on an ordinary run);
+/// what the name servers serve for a name that holds a CNAME next to a TXT record (the run
+/// removes the TXT record before it asks them).
+///
+/// About 3700 requests (every read lists the zone and each of its subdomains). Three waits at the
+/// name servers of up to 1800 s each; on 2026-12-07 they took 775, 740 and 818 s, and the run
+/// 2564 s (43 minutes): expected 40 to 50 minutes, at most about 95 when every wait runs out.
+/// Everything it created is deleted afterwards by name and type, also when an item failed; after
+/// a rate refusal nothing more is sent and the announced names are printed. The subdomains the
+/// client added (the label, the wildcard and the experiment's two names) stay, by design, and
+/// are printed (`SUBDOMAIN LEFT`); the provider's TXT records in them are removed.
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_timeweb_cloud_assumptions() {
+    const TEST: &str = "assumptions";
+    let id = ProviderId::TimewebCloud;
+    let (client, zone) = common::live::client(id);
+    let (other, _) = common::live::client(id);
+    let refusing = Arc::new(
+        AnyProvider::from_json(
+            id,
+            &common::live::env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_SETTINGS"),
+            &SecretString::from(r#"{"token":"zw-live-not-a-token"}"#.to_owned()),
+            &Context::new(zonewright::ContextOptions::default()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let plan = Plan::new(
+        &zone,
+        &common::live::env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_PREFIX"),
+    );
+    let created = plan.created();
+    let mut announced: Vec<&DomainName> = created.iter().map(|(name, _)| name).collect();
+    announced.dedup();
+    common::live::announce(TEST, &announced);
+
+    let body = tokio::spawn(assumptions_steps(
+        plan.clone(),
+        Clients {
+            client: client.clone(),
+            other,
+            refusing,
+        },
+        Requests::Live,
+        true,
+    ));
+    let outcome = body.await;
+
+    if Requests::Live.rate_refused() {
+        live_rate_refused(TEST, &announced);
+        panic!("the provider refused a request for its rate");
+    }
+    // Cleanup: every name and type the test may have written at, by name, since a listing does
+    // not show every name that begins with an underscore.
+    let mut left = Vec::new();
+    for (name, rtype) in &created {
+        if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            left.push(format!("{name} {rtype}: {e}"));
+        }
+    }
+    common::live::report_cleanup(TEST, &left);
+    let subdomains = plan.subdomains();
+    live_report_subdomains(TEST, &subdomains.iter().collect::<Vec<_>>());
+    let failed = match outcome {
+        Ok(failed) => failed,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    };
+    assert!(left.is_empty(), "cleanup failed: {left:?}");
+    assert!(
+        failed.is_empty(),
+        "{} assumptions did not hold:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// The twin of `live_timeweb_cloud_assumptions` (`TESTING_PROVIDERS.md`, section 2.1, item 2):
+/// the same items against the mock, without the name servers. Every item holds, and after the
+/// cleanup no record is left under the labels.
+#[tokio::test]
+async fn timeweb_cloud_assumptions_steps_hold_against_the_mock() {
+    let (mock, _client) = setup().await;
+    let ctx = context();
+    let build = |token: &str| {
+        Arc::new(
+            AnyProvider::from_json(
+                ProviderId::TimewebCloud,
+                &settings_json(&mock),
+                &SecretString::from(serde_json::json!({ "token": token }).to_string()),
+                &ctx,
+            )
+            .unwrap(),
+        )
+    };
+    let client = build(TOKEN);
+    let plan = Plan::new(&zone(), "zwlive");
+    let failed = assumptions_steps(
+        plan.clone(),
+        Clients {
+            client: client.clone(),
+            other: build(TOKEN),
+            refusing: build("zw-live-not-a-token"),
+        },
+        Requests::Mock(mock.log().clone()),
+        false,
+    )
+    .await;
+    assert!(failed.is_empty(), "{failed:#?}");
+    for (name, rtype) in plan.created() {
+        client
+            .delete_rrset(&zone(), &name, rtype, Expect::Any)
+            .await
+            .unwrap();
+    }
+    let labels = [
+        plan.base.clone(),
+        plan.experiment[0].name().parent().unwrap(),
+    ];
+    let left: Vec<_> = mock
+        .control()
+        .records()
+        .into_iter()
+        .filter(|r| {
+            let owner = if r.subdomain.is_empty() {
+                r.domain.clone()
+            } else {
+                format!("{}.{}", r.subdomain, r.domain)
+            };
+            labels.iter().any(|label| dn(&owner).is_within(label))
+        })
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The wait for the name servers: `ZONEWRIGHT_LIVE_DNS_TIMEOUT_SECS`, else the provider's
+/// default propagation timeout, as `common::live::dns` takes it.
+fn live_dns_timeout() -> Duration {
+    std::env::var("ZONEWRIGHT_LIVE_DNS_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_secs)
+        .or(ProviderId::TimewebCloud.meta().default_propagation_timeout)
+        .unwrap_or(Duration::from_secs(300))
+}
+
+/// `common::live::dns` with `Dns::Exact` for many rrsets in one wait, as a result instead of a
+/// panic: every authoritative name server of `zone` is asked every question in every round,
+/// until each answers each exactly as expected (an empty list: the rrset is gone) or the wait of
+/// `live_dns_timeout` has passed. A change at this provider reaches the name servers for the
+/// whole zone at once and takes minutes (`src/providers/timeweb_cloud/meta.rs`), so the sets a
+/// step wrote are asked for together: one wait, not one per set. Prints the time each server
+/// took and, on a timeout, each server's last answers. `ZONEWRIGHT_LIVE_DNS=off` skips it.
+#[cfg(feature = "inspector")]
+// The output of a live run is its record.
+#[allow(clippy::print_stderr)]
+async fn live_served_all(
+    zone: &DomainName,
+    expected: &[(DomainName, RecordType, Vec<RecordData>)],
+) -> bool {
+    use zonewright::inspector::{
+        Condition, Expectation, Inspector, InspectorConfig, InspectorError, Question, Report,
+        WaitOptions,
+    };
+
+    if std::env::var("ZONEWRIGHT_LIVE_DNS").is_ok_and(|v| v == "off") {
+        for (name, rtype, _) in expected {
+            eprintln!("live: dns: SKIPPED for {name} {rtype} (ZONEWRIGHT_LIVE_DNS=off)");
+        }
+        return true;
+    }
+    let timeout = live_dns_timeout();
+    let rows = |report: &Report| {
+        for row in &report.servers {
+            eprintln!(
+                "live: dns:   {:?} {:?}: satisfied={} after={:?} not_asked={:?} answers={:?}",
+                row.server.name,
+                row.server.addr,
+                row.satisfied,
+                row.first_satisfied_after,
+                row.server.not_asked,
+                row.answers
+            );
+        }
+    };
+    let inspector = match Inspector::new(InspectorConfig::default()) {
+        Ok(inspector) => inspector,
+        Err(e) => {
+            eprintln!("live: dns: no inspector: {e:?}");
+            return false;
+        }
+    };
+    let mut all = true;
+    // The inspector takes at most 32 expectations in one wait (its default limit).
+    for chunk in expected.chunks(32) {
+        let expectations: Vec<Expectation> = chunk
+            .iter()
+            .map(|(name, rtype, records)| {
+                Expectation::new(
+                    Question::new(name.clone(), *rtype),
+                    Condition::Exact(records.clone()),
+                )
+            })
+            .collect();
+        for (name, rtype, records) in chunk {
+            eprintln!("live: dns: asking for {name} {rtype}, expecting exactly {records:?}");
+        }
+        match inspector
+            .wait(zone, &expectations, &WaitOptions::new(timeout))
+            .await
+        {
+            Ok(report) => {
+                eprintln!(
+                    "live: dns: the {} sets above are as expected at every name server after \
+                     {:?} ({} rounds)",
+                    chunk.len(),
+                    report.elapsed,
+                    report.rounds
+                );
+                rows(&report);
+            }
+            Err(InspectorError::Timeout { report, .. }) => {
+                eprintln!(
+                    "live: dns: the {} sets above are NOT as expected at every name server \
+                     within {timeout:?}",
+                    chunk.len()
+                );
+                rows(&report);
+                all = false;
+            }
+            Err(e) => {
+                eprintln!("live: dns: the name servers could not be asked: {e:?}");
+                all = false;
+            }
+        }
+    }
+    all
+}
+
+/// Without the `inspector` feature the name servers are not asked; the skip is printed.
+#[cfg(not(feature = "inspector"))]
+#[allow(clippy::print_stderr)]
+async fn live_served_all(
+    _zone: &DomainName,
+    expected: &[(DomainName, RecordType, Vec<RecordData>)],
+) -> bool {
+    for (name, rtype, _) in expected {
+        eprintln!("live: dns: SKIPPED for {name} {rtype} (built without the inspector feature)");
+    }
+    true
+}
+
+/// One round of questions at every authoritative name server of `zone`, each answer printed:
+/// an observation that judges nothing. `ZONEWRIGHT_LIVE_DNS=off` skips it.
+#[cfg(feature = "inspector")]
+#[allow(clippy::print_stderr)]
+async fn live_ask(zone: &DomainName, questions: &[(DomainName, RecordType)]) {
+    use zonewright::inspector::{Inspector, InspectorConfig, Question};
+
+    if std::env::var("ZONEWRIGHT_LIVE_DNS").is_ok_and(|v| v == "off") {
+        eprintln!("live: dns: SKIPPED a look at the name servers (ZONEWRIGHT_LIVE_DNS=off)");
+        return;
+    }
+    let questions: Vec<Question> = questions
+        .iter()
+        .map(|(name, rtype)| Question::new(name.clone(), *rtype))
+        .collect();
+    let inspector = match Inspector::new(InspectorConfig::default()) {
+        Ok(inspector) => inspector,
+        Err(e) => {
+            eprintln!("live: dns: no inspector: {e:?}");
+            return;
+        }
+    };
+    match inspector.observe(zone, &questions).await {
+        Ok(rows) => {
+            for (server, answers) in rows {
+                eprintln!(
+                    "live: dns:   {:?} {:?} not_asked={:?}: {questions:?} answered {answers:?}",
+                    server.name, server.addr, server.not_asked
+                );
+            }
+        }
+        Err(e) => eprintln!("live: dns: the name servers could not be asked: {e:?}"),
+    }
+}
+
+#[cfg(not(feature = "inspector"))]
+#[allow(clippy::print_stderr)]
+async fn live_ask(_zone: &DomainName, _questions: &[(DomainName, RecordType)]) {
+    eprintln!(
+        "live: dns: SKIPPED a look at the name servers (built without the inspector feature)"
+    );
+}
+
+/// Prints the names at which the client added a subdomain for a live test: the client never
+/// deletes one (`src/providers/timeweb_cloud/subdomains.rs`), so after a run they stay, empty,
+/// until somebody removes them (the provider's panel, or a script of plain requests that
+/// deletes the empty subdomains of these exact names).
+#[allow(clippy::print_stderr)]
+fn live_report_subdomains(test: &str, names: &[&DomainName]) {
+    for name in names {
+        eprintln!(
+            "live: {test}: SUBDOMAIN LEFT: {name} (the client never deletes a subdomain; delete \
+             it, empty, by hand)"
+        );
+    }
+}
+
+/// Asks every authoritative name server of `zone` for `name` and `rtype` until each answers
+/// exactly `expected` or `timeout` has passed, and prints what each server answered last and when
+/// it first answered as expected. An observation: it fails nothing, whatever the servers say.
+#[cfg(feature = "inspector")]
+#[allow(clippy::print_stderr)]
+async fn live_observe(
+    zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    expected: Vec<RecordData>,
+    timeout: Duration,
+) {
+    use zonewright::inspector::{
+        Condition, Expectation, Inspector, InspectorConfig, InspectorError, Question, Report,
+        WaitOptions,
+    };
+
+    if std::env::var("ZONEWRIGHT_LIVE_DNS").is_ok_and(|v| v == "off") {
+        eprintln!("live: observe: SKIPPED for {name} {rtype} (ZONEWRIGHT_LIVE_DNS=off)");
+        return;
+    }
+    let rows = |report: &Report| {
+        for row in &report.servers {
+            eprintln!(
+                "live: observe:   {:?} {:?}: satisfied={} first_satisfied_after={:?} last={:?}",
+                row.server.name,
+                row.server.addr,
+                row.satisfied,
+                row.first_satisfied_after,
+                row.answers
+            );
+        }
+    };
+    let inspector = match Inspector::new(InspectorConfig::default()) {
+        Ok(inspector) => inspector,
+        Err(e) => {
+            eprintln!("live: observe: {name} {rtype}: no inspector: {e:?}");
+            return;
+        }
+    };
+    let what = format!("{expected:?}");
+    let expectation = Expectation::new(
+        Question::new(name.clone(), rtype),
+        Condition::Exact(expected),
+    );
+    match inspector
+        .wait(zone, &[expectation], &WaitOptions::new(timeout))
+        .await
+    {
+        Ok(report) => {
+            eprintln!(
+                "live: observe: {name} {rtype} is {what} at every name server after {:?} ({} \
+                 rounds)",
+                report.elapsed, report.rounds
+            );
+            rows(&report);
+        }
+        Err(InspectorError::Timeout { report, .. }) => {
+            eprintln!(
+                "live: observe: {name} {rtype} is NOT {what} at every name server within \
+                 {timeout:?}"
+            );
+            rows(&report);
+        }
+        Err(e) => {
+            eprintln!("live: observe: {name} {rtype}: the name servers were not asked: {e:?}")
+        }
+    }
+}
+
+/// Without the `inspector` feature the name servers are not asked; the skip is printed.
+#[cfg(not(feature = "inspector"))]
+#[allow(clippy::print_stderr)]
+async fn live_observe(
+    _zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    _expected: Vec<RecordData>,
+    _timeout: Duration,
+) {
+    eprintln!("live: observe: SKIPPED for {name} {rtype} (built without the inspector feature)");
 }
 
 /// Every record at the provider has a TTL of its own (`ProviderDefaultTtl::Absent`; observed
@@ -4692,6 +6243,8 @@ fn listed_paths(mock: &TimewebCloudMock) -> Vec<String> {
 async fn timeweb_cloud_txt_and_a_at_one_name_come_from_two_listings() {
     let (mock, client) = setup().await;
     let www = "www.example.org";
+    // A subdomain without the provider's TXT record.
+    mock.control().insert_subdomain("example.org", www);
     let a = rr(www, RecordType::A, Some(300), &["192.0.2.1"]);
     client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap();
     assert_eq!(
@@ -4889,7 +6442,13 @@ async fn timeweb_cloud_srv_round_trip() {
             "priority": 10, "port": 5060, "host": "sip.example.net", "ttl": 600
         })
     );
-    let records = control.records();
+    // The SRV record, and the provider's TXT record of the new subdomain.
+    assert_eq!(control.txt_values("voice.example.org"), [SUBDOMAIN_SPF]);
+    let records: Vec<_> = control
+        .records()
+        .into_iter()
+        .filter(|r| r.rtype == "SRV")
+        .collect();
     assert_eq!(records.len(), 1, "{records:?}");
     let stored = &records[0];
     assert_eq!(
@@ -4919,8 +6478,15 @@ async fn timeweb_cloud_srv_round_trip() {
             format!("/api/v1/domains/{owner}/dns-records"),
         ]
     );
+    // The SRV set, and the provider's TXT record of the new subdomain `voice`.
     let listing = client.list_rrsets(&zone()).await.unwrap();
-    assert_eq!(listing.rrsets, std::slice::from_ref(&read_as));
+    let provider_txt = rr(
+        "voice.example.org",
+        RecordType::TXT,
+        Some(600),
+        &[&format!("\"{SUBDOMAIN_SPF}\"")],
+    );
+    assert_eq!(listing.rrsets, [read_as.clone(), provider_txt]);
     assert!(listing.skipped.is_empty(), "{:?}", listing.skipped);
     // Nothing is at the name the service belongs to.
     assert_eq!(
@@ -4988,7 +6554,9 @@ async fn timeweb_cloud_srv_round_trip() {
             .all(|delete| delete.path.starts_with(&format!("{path}/"))),
         "{deletes:?}"
     );
-    assert!(control.records().is_empty());
+    // The provider's TXT record of the subdomain `voice` is all that is left.
+    assert_eq!(control.records().len(), 1);
+    assert_eq!(control.txt_values("voice.example.org"), [SUBDOMAIN_SPF]);
 
     // At the zone itself the path is the zone's.
     let apex = rr(
@@ -5010,7 +6578,11 @@ async fn timeweb_cloud_srv_round_trip() {
             .unwrap(),
         Some(apex.clone())
     );
-    assert_eq!(client.list_rrsets(&zone()).await.unwrap().rrsets, [apex]);
+    let rrsets = client.list_rrsets(&zone()).await.unwrap().rrsets;
+    assert_eq!(rrsets.len(), 2, "{rrsets:?}");
+    assert_eq!(rrsets[0], apex);
+    // The other is the provider's TXT record of the subdomain `voice`.
+    assert_eq!(rrsets[1].rtype(), RecordType::TXT);
 }
 
 /// An SRV record another writer made is read with the weight 0 at the name of its service and
@@ -5110,7 +6682,7 @@ async fn timeweb_cloud_srv_is_placed_from_either_listing() {
         client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap(),
         SetOutcome::Created
     );
-    assert!(control.txt_values("new.example.org").is_empty());
+    assert_eq!(control.txt_values("new.example.org"), [SUBDOMAIN_SPF]);
     assert_eq!(
         remove(&client, "AAA").await.unwrap(),
         RemoveOutcome::RrsetDeleted
@@ -5145,7 +6717,7 @@ async fn timeweb_cloud_srv_is_placed_from_either_listing() {
             .unwrap(),
         DeleteOutcome::Deleted
     );
-    assert_eq!(control.records().len(), 2);
+    assert_eq!(control.records().len(), 3);
     // A delete of the other one goes through the path of its owner name: the name its service
     // belongs to begins with an underscore, and a delete through that path is "not found"
     // (observed against the live API on 2026-12-06).
@@ -5164,13 +6736,18 @@ async fn timeweb_cloud_srv_is_placed_from_either_listing() {
         "{}",
         delete.path
     );
-    assert_eq!(control.records().len(), 1);
+    assert_eq!(control.records().len(), 2);
 }
 
-/// The provider puts a TXT record at a subdomain it has just added; the client deletes exactly
-/// that record. The requests of a first write at a new name, in order.
+/// The provider puts a TXT record at a subdomain it has just added, and the client leaves it
+/// there (decided by the maintainer on 2026-12-07; design section 13.3, decision 129): a create
+/// at a new name is the create, the subdomain and the create again, with no other write, and an
+/// `INFO` event says that a subdomain was added. Another writer's TXT records at the name, from
+/// before or added in that moment, are never touched. The application removes the provider's
+/// value with `remove_txt_value` when it wants the TXT rrset to hold its own values only.
 #[tokio::test]
-async fn timeweb_cloud_the_spf_record_of_a_new_subdomain_is_deleted() {
+async fn timeweb_cloud_the_spf_record_of_a_new_subdomain_is_left() {
+    let (capture, _guard) = LogCapture::install();
     let (mock, client) = setup().await;
     let control = mock.control();
     let www = "www.example.org";
@@ -5185,44 +6762,60 @@ async fn timeweb_cloud_the_spf_record_of_a_new_subdomain_is_deleted() {
         .into_iter()
         .map(|r| format!("{} {} {}", r.method, r.path, r.status.unwrap_or(0)))
         .collect();
-    let spf_id = control.records()[0].id - 1;
     assert_eq!(
         requests,
         [
             // The read: the domain, the zone's listing, the listing of the name.
-            "GET /api/v1/domains/example.org 200".to_owned(),
-            "GET /api/v1/domains/example.org/dns-records 200".to_owned(),
-            "GET /api/v1/domains/www.example.org/dns-records 404".to_owned(),
+            "GET /api/v1/domains/example.org 200",
+            "GET /api/v1/domains/example.org/dns-records 200",
+            "GET /api/v1/domains/www.example.org/dns-records 404",
             // The create, refused: the name is no subdomain. The zone exists.
-            "POST /api/v2/domains/www.example.org/dns-records 404".to_owned(),
-            "GET /api/v1/domains/example.org/dns-records 200".to_owned(),
-            // The TXT records at the name before, the subdomain, the TXT records after, the
-            // delete of the one the provider made, and the create again.
-            "GET /api/v1/domains/example.org/dns-records 200".to_owned(),
-            "POST /api/v1/domains/example.org/subdomains/www 201".to_owned(),
-            "GET /api/v1/domains/example.org/dns-records 200".to_owned(),
-            format!("DELETE /api/v2/domains/www.example.org/dns-records/{spf_id} 204"),
-            "POST /api/v2/domains/www.example.org/dns-records 201".to_owned(),
+            "POST /api/v2/domains/www.example.org/dns-records 404",
+            "GET /api/v1/domains/example.org/dns-records 200",
+            // The subdomain, and the create again.
+            "POST /api/v1/domains/example.org/subdomains/www 201",
+            "POST /api/v2/domains/www.example.org/dns-records 201",
         ]
     );
-    // Only the record that was asked for is at the name.
-    let records = control.records();
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(
-        (records[0].rtype.as_str(), records[0].value.as_str()),
-        ("A", "192.0.2.1")
+    assert!(
+        capture.text().contains("INFO")
+            && capture
+                .text()
+                .contains("a subdomain was added for a create"),
+        "{}",
+        capture.text()
     );
+    // The record asked for, and the provider's.
+    assert_eq!(control.records_at(www, "A").len(), 1);
+    assert_eq!(control.txt_values(www), [SUBDOMAIN_SPF]);
     assert_eq!(
         client
             .get_rrset(&zone(), &dn(www), RecordType::TXT)
             .await
-            .unwrap(),
-        None
+            .unwrap()
+            .map(|set| set.records().to_vec()),
+        Some(vec![txt(SUBDOMAIN_SPF).to_data().unwrap()])
     );
     assert_eq!(control.subdomains(), [www]);
+    // A value added there joins the provider's; the application removes the provider's value.
+    assert_eq!(
+        client
+            .add_txt_value(&zone(), &dn(www), &txt("mine"), None)
+            .await
+            .unwrap(),
+        AddOutcome::Appended
+    );
+    assert_eq!(
+        client
+            .remove_txt_value(&zone(), &dn(www), &txt(SUBDOMAIN_SPF))
+            .await
+            .unwrap(),
+        RemoveOutcome::Removed
+    );
+    assert_eq!(control.txt_values(www), ["mine"]);
 
     // Each name needs its own subdomain, also below one that exists; and the TXT value
-    // operations do the same.
+    // operations do the same: the provider's record arrives beside the value.
     let deep = "a.www.example.org";
     assert_eq!(
         client
@@ -5232,44 +6825,75 @@ async fn timeweb_cloud_the_spf_record_of_a_new_subdomain_is_deleted() {
         AddOutcome::Created
     );
     assert_eq!(control.subdomains(), [deep, www]);
-    assert_eq!(control.txt_values(deep), ["deep"]);
-    assert_eq!(control.records().len(), 2);
+    let mut values = control.txt_values(deep);
+    values.sort();
+    assert_eq!(values, ["deep", SUBDOMAIN_SPF]);
+
+    // Another writer's TXT records, from before and added while the subdomain is added: no
+    // delete is sent.
+    let other = "other.example.org";
+    control.insert_record("example.org", other, "TXT", "kept", Some(300));
+    control.remove_subdomain("example.org", other);
+    let hook = control.clone();
+    mock.faults().push(
+        Fault::on("POST", "/api/v1/domains/example.org/subdomains/other").run(move || {
+            hook.insert_record("example.org", "other", "TXT", "v=spf1 -all", Some(300));
+            hook.insert_record("example.org", "other", "TXT", SUBDOMAIN_SPF, Some(300));
+            hook.remove_subdomain("example.org", "other");
+        }),
+    );
+    mock.log().clear();
+    let b = rr(other, RecordType::A, Some(300), &["192.0.2.2"]);
+    assert_eq!(
+        client.set_rrset(&zone(), &b, Expect::Absent).await.unwrap(),
+        SetOutcome::Created
+    );
+    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 0);
+    let mut left = control.txt_values(other);
+    left.sort();
+    assert_eq!(left, ["kept", "v=spf1 -all", SUBDOMAIN_SPF, SUBDOMAIN_SPF]);
 }
 
-/// Only the record the provider has just made is deleted: a TXT record that was at the name
-/// before the subdomain was added stays, whatever its value, and so does a record that appears
-/// in the same moment and does not begin with `v=spf1 `.
+/// A CNAME at a name that needs a new subdomain: the provider's TXT record arrives with the
+/// subdomain, before the CNAME is created, so the name holds a CNAME next to other data. The
+/// live API was seen to accept that pair (a probe of 2026-12-06: a CNAME created, `201`, and
+/// changed, `200`, at a subdomain that held the provider's record), and the mock does the same;
+/// allowed and documented by the maintainer's decision of 2026-12-07. The client creates the CNAME as asked and deletes nothing;
+/// a later write of a CNAME set at that name is refused before any write (RFC 1034 section
+/// 3.6.2) until the TXT record is removed, which only the caller can decide.
 #[tokio::test]
-async fn timeweb_cloud_only_the_new_spf_record_is_deleted() {
-    const ADD_SUBDOMAIN: &str = "/api/v1/domains/example.org/subdomains/www";
+async fn timeweb_cloud_a_cname_at_a_new_subdomain_meets_the_providers_txt_record() {
     let (mock, client) = setup().await;
     let control = mock.control();
     let www = "www.example.org";
-    // TXT records at the name from before, one of them the same SPF text; the name is no
-    // subdomain (it was deleted, say).
-    control.insert_record("example.org", www, "TXT", SUBDOMAIN_SPF, Some(300));
-    control.insert_record("example.org", www, "TXT", "v=spf1 mx -all", Some(300));
-    control.insert_record("example.org", www, "TXT", "kept", Some(300));
-    control.remove_subdomain("example.org", www);
-    // Another writer adds a TXT record while the subdomain is being added.
-    let hook = control.clone();
-    mock.faults()
-        .push(Fault::on("POST", ADD_SUBDOMAIN).run(move || {
-            hook.insert_record("example.org", "www", "TXT", "foreign", Some(300));
-            // The record alone: the name is still no subdomain when the client asks for it.
-            hook.remove_subdomain("example.org", "www");
-        }));
-    let a = rr(www, RecordType::A, Some(300), &["192.0.2.1"]);
+    let first = rr(www, RecordType::CNAME, Some(3600), &["one.example.net."]);
     assert_eq!(
-        client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap(),
+        client
+            .set_rrset(&zone(), &first, Expect::Absent)
+            .await
+            .unwrap(),
         SetOutcome::Created
     );
-    // One delete: the provider's new record.
-    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 1);
-    let mut left = control.txt_values(www);
-    left.sort();
-    assert_eq!(left, ["foreign", "kept", SUBDOMAIN_SPF, "v=spf1 mx -all"]);
-    assert_eq!(control.records_at(www, "A").len(), 1);
+    assert_eq!(control.txt_values(www), [SUBDOMAIN_SPF]);
+    assert_eq!(control.records_at(www, "CNAME").len(), 1);
+    let second = rr(www, RecordType::CNAME, None, &["two.example.net."]);
+    let e = client
+        .set_rrset(&zone(), &second, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    // Once the caller removes the provider's value, the CNAME can be written again.
+    client
+        .remove_txt_value(&zone(), &dn(www), &txt(SUBDOMAIN_SPF))
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &second, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
 }
 
 /// A subdomain that exists by the time the client asks for it (`409`, observed against the live
@@ -5302,52 +6926,6 @@ async fn timeweb_cloud_a_subdomain_added_by_someone_else_is_left_as_it_is() {
     assert_eq!(mock.log().count(Some("DELETE"), RECORD), 0);
     assert_eq!(control.txt_values(www), [SUBDOMAIN_SPF]);
     assert_eq!(control.records_at(www, "A").len(), 1);
-}
-
-/// The cleanup after a new subdomain fails: the operation ends with that error, the record that
-/// was asked for is not created, and the error says that something was changed (the subdomain
-/// exists). A repeat creates the record and leaves the provider's record where it is.
-#[tokio::test]
-async fn timeweb_cloud_a_failed_spf_cleanup_is_reported() {
-    let (mock, client) = setup().await;
-    let control = mock.control();
-    let www = "www.example.org";
-    let a = rr(www, RecordType::A, Some(300), &["192.0.2.1"]);
-    for (fault, kind) in [
-        // The delete of the provider's record is refused.
-        (Fault::on("DELETE", RECORD).status(400), ErrorKind::Rejected),
-        // The listing after the subdomain was added cannot be read.
-        (
-            Fault::on("GET", ZONE_LISTING)
-                .skip(3)
-                .respond(200, "<html>oops</html>".to_owned()),
-            ErrorKind::Protocol,
-        ),
-    ] {
-        control.reset();
-        mock.faults().push(fault);
-        let e = client
-            .set_rrset(&zone(), &a, Expect::Absent)
-            .await
-            .unwrap_err();
-        assert_eq!(e.kind(), kind, "{e:?}");
-        assert!(e.maybe_applied(), "{e:?}");
-        assert_eq!(control.subdomains(), [www]);
-        assert!(control.records_at(www, "A").is_empty());
-        assert_eq!(control.txt_values(www), [SUBDOMAIN_SPF]);
-        assert_eq!(mock.log().count(Some("POST"), CREATE), 1);
-
-        // The repeat: the subdomain is there, the record is created, nothing is deleted.
-        mock.faults().clear();
-        mock.log().clear();
-        assert_eq!(
-            client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap(),
-            SetOutcome::Created
-        );
-        assert_eq!(mock.log().count(Some("DELETE"), RECORD), 0);
-        assert_eq!(control.txt_values(www), [SUBDOMAIN_SPF]);
-        assert_eq!(control.records_at(www, "A").len(), 1);
-    }
 }
 
 /// TXT values with spaces inside and of more than 255 octets (observed against the live API on
@@ -5517,8 +7095,9 @@ async fn timeweb_cloud_a_wildcard_needs_its_own_subdomain() {
         SetOutcome::Created
     );
     assert_eq!(control.subdomains(), ["*.w.example.org", "w.example.org"]);
-    // Only the record asked for is at the name: the provider's TXT record is deleted again.
-    assert_eq!(control.records().len(), 1);
+    // The record asked for, and the provider's TXT record of the new subdomain, which stays.
+    assert_eq!(control.records().len(), 2);
+    assert_eq!(control.txt_values("*.w.example.org"), [SUBDOMAIN_SPF]);
     let creates: Vec<(String, Option<u16>)> = mock
         .log()
         .matching(Some("POST"), "/api/**")
@@ -5558,21 +7137,26 @@ async fn timeweb_cloud_a_wildcard_needs_its_own_subdomain() {
             "/api/v1/domains/w.example.org/dns-records",
         ]
     );
+    let provider_txt = rr(
+        "*.w.example.org",
+        RecordType::TXT,
+        Some(600),
+        &[&format!("\"{SUBDOMAIN_SPF}\"")],
+    );
     assert_eq!(
         client.list_rrsets(&zone()).await.unwrap().rrsets,
-        [wildcard]
+        [wildcard, provider_txt]
     );
 }
 
-/// The call that adds a subdomain ends without a usable answer: the subdomain, and with it the
-/// provider's TXT record, may or may not exist. The operation ends with that error and a
-/// warning; a repeat that finds the subdomain in place creates the record and deletes nothing,
-/// since the client did not see the subdomain being added. A refusal of the call changes
-/// nothing and warns of nothing.
+/// The call that adds a subdomain ends without a usable answer (a `502`, or a redirect, which
+/// the transport does not follow): the subdomain, and with it the provider's TXT record, may or
+/// may not exist, and the operation ends with an error that says it may have been applied. A
+/// repeat that finds the subdomain in place creates the record, and nothing is deleted. A
+/// refusal of the call is not applied.
 #[tokio::test]
-async fn timeweb_cloud_an_unknown_outcome_of_the_subdomain_call_is_reported() {
+async fn timeweb_cloud_an_unknown_outcome_of_the_subdomain_call_is_settled_by_a_repeat() {
     const ADD_SUBDOMAIN: &str = "/api/v1/domains/example.org/subdomains/www";
-    let (capture, _guard) = LogCapture::install();
     let (mock, client) = setup().await;
     let control = mock.control();
     let www = "www.example.org";
@@ -5585,11 +7169,18 @@ async fn timeweb_cloud_an_unknown_outcome_of_the_subdomain_call_is_reported() {
         .await
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
-    assert!(
-        !capture.text().contains("the TXT record the provider puts"),
-        "{}",
-        capture.text()
-    );
+    assert!(!e.maybe_applied(), "{e:?}");
+
+    // A redirect: not followed, may have been applied.
+    for status in [301, 302, 303, 307, 308] {
+        mock.faults()
+            .push(Fault::on("POST", ADD_SUBDOMAIN).redirect(status, "/api/v1/domains/example.org"));
+        let e = client
+            .set_rrset(&zone(), &a, Expect::Absent)
+            .await
+            .unwrap_err();
+        assert!(e.maybe_applied(), "{status}: {e:?}");
+    }
 
     // The subdomain is added, with the provider's record, and the answer is lost.
     let hook = control.clone();
@@ -5603,18 +7194,9 @@ async fn timeweb_cloud_an_unknown_outcome_of_the_subdomain_call_is_reported() {
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
     assert!(e.maybe_applied(), "{e:?}");
-    assert_eq!(mock.log().count(Some("POST"), ADD_SUBDOMAIN), 2);
     assert!(control.records_at(www, "A").is_empty());
-    assert!(
-        capture
-            .text()
-            .contains("the call that adds a subdomain ended without a usable answer"),
-        "{}",
-        capture.text()
-    );
 
-    // The repeat: the record is created, the provider's record stays, and the application
-    // removes it by its value.
+    // The repeat: the record is created, the provider's record stays, nothing is deleted.
     mock.log().clear();
     assert_eq!(
         client.set_rrset(&zone(), &a, Expect::Absent).await.unwrap(),
@@ -5622,14 +7204,7 @@ async fn timeweb_cloud_an_unknown_outcome_of_the_subdomain_call_is_reported() {
     );
     assert_eq!(mock.log().count(Some("DELETE"), RECORD), 0);
     assert_eq!(control.txt_values(www), [SUBDOMAIN_SPF]);
-    assert_eq!(
-        client
-            .remove_txt_value(&zone(), &dn(www), &txt(SUBDOMAIN_SPF))
-            .await
-            .unwrap(),
-        RemoveOutcome::RrsetDeleted
-    );
-    assert!(control.txt_values(www).is_empty());
+    assert_eq!(control.records_at(www, "A").len(), 1);
 }
 
 /// An update does not keep a TTL it does not state (observed against the live API on
@@ -5640,6 +7215,9 @@ async fn timeweb_cloud_a_value_change_keeps_the_ttl() {
     let (mock, client) = setup().await;
     let control = mock.control();
     let www = "www.example.org";
+    // A subdomain without the provider's TXT record (`timeweb_cloud_a_cname_at_a_new_subdomain_
+    // meets_the_providers_txt_record` covers a new one).
+    control.insert_subdomain("example.org", www);
     let first = rr(www, RecordType::CNAME, Some(3600), &["one.example.net."]);
     client
         .set_rrset(&zone(), &first, Expect::Absent)
@@ -5685,6 +7263,88 @@ async fn timeweb_cloud_a_value_change_keeps_the_ttl() {
     assert_eq!(answer.0, 200);
     assert_eq!(answer.1["dns_record"]["ttl"], 600);
     assert_eq!(control.records_at(www, "CNAME")[0].ttl, Some(600));
+}
+
+/// The answers of the mock that follow the probes of plain requests against the live API on
+/// 2026-12-07, asked without the client: `ttl` 0 refused, a TTL above 2147483647 stored as that,
+/// host names with a trailing dot or of one label refused and upper case stored in lower case,
+/// TXT values with a control character or of 4096 octets refused, 2048 octets taken, and a TXT
+/// value already at the name refused with `409` `dns_record_exists`. And what the client does
+/// with the host rule: a target of one label is refused before any request.
+#[tokio::test]
+async fn timeweb_cloud_mock_answers_as_probed() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    control.insert_subdomain("example.org", "www");
+    let base = mock.base_url();
+    let post = |body: serde_json::Value| {
+        raw(
+            Method::POST,
+            format!("{base}/v2/domains/www.example.org/dns-records"),
+            Some(body),
+        )
+    };
+    let code = |answer: &(u16, serde_json::Value)| {
+        (
+            answer.0,
+            answer.1["error_code"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    };
+    use serde_json::json;
+
+    let answer = post(json!({"type": "A", "value": "192.0.2.1", "ttl": 0})).await;
+    assert_eq!(code(&answer), (400, "bad_request".to_owned()));
+    assert_eq!(
+        answer.1["message"],
+        json!(["ttl must be a positive number"])
+    );
+    let answer = post(json!({"type": "A", "value": "192.0.2.1", "ttl": 2_147_483_648_u64})).await;
+    assert_eq!(answer.0, 201);
+    assert_eq!(answer.1["dns_record"]["ttl"], 2_147_483_647);
+
+    for value in ["target.example.net.", "relative"] {
+        let answer = post(json!({"type": "CNAME", "value": value})).await;
+        assert_eq!(
+            code(&answer),
+            (400, "validation_error".to_owned()),
+            "{value}"
+        );
+    }
+    let answer = post(json!({"type": "MX", "value": "Mx.Example.NET", "priority": 10})).await;
+    assert_eq!(answer.0, 201);
+    assert_eq!(answer.1["dns_record"]["data"]["value"], "mx.example.net");
+
+    for value in [
+        "tab\there",
+        "bell\u{1}here",
+        "del\u{7f}here",
+        &"x".repeat(4096),
+    ] {
+        let answer = post(json!({"type": "TXT", "value": value})).await;
+        assert_eq!(
+            code(&answer),
+            (400, "validation_error".to_owned()),
+            "{value}"
+        );
+    }
+    let long = "y".repeat(2048);
+    assert_eq!(post(json!({"type": "TXT", "value": long})).await.0, 201);
+    let answer = post(json!({"type": "TXT", "value": long})).await;
+    assert_eq!(code(&answer), (409, "dns_record_exists".to_owned()));
+    assert_eq!(answer.1["message"], "Record already exists");
+
+    // A target of one label cannot be written in any form: refused before any request.
+    mock.log().clear();
+    let cname = rr("c.example.org", RecordType::CNAME, None, &["localhost."]);
+    let e = client
+        .set_rrset(&zone(), &cname, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(record_writes(&mock), 0);
 }
 
 /// The answers of the mock that follow what the live API was observed to give on 2026-12-06,
@@ -5938,7 +7598,7 @@ mod over_dns {
     use zonewright_mock::link::{LinkOptions, link};
 
     use super::common::link::{ask, is_absent, rd, txt, txt_round_trip, values};
-    use super::{NAME, add, rr, setup, zone};
+    use super::{NAME, SUBDOMAIN_SPF, add, rr, setup, zone};
 
     #[tokio::test]
     async fn timeweb_cloud_txt_value_is_served_over_dns() {
@@ -5978,9 +7638,11 @@ mod over_dns {
             values(ask(dns.addr(), "mail.example.org", RecordType::MX).await),
             [rd(RecordType::MX, "10 mx1.example.net.")]
         );
+        // The provider's TXT record arrived with the new subdomain, after the read of the
+        // `set_rrset`, and is served beside the value.
         assert_eq!(
             values(ask(dns.addr(), "a.b.example.org", RecordType::TXT).await),
-            [txt("deep")]
+            [txt("deep"), txt(SUBDOMAIN_SPF)]
         );
         assert_eq!(link.skipped(), 0);
     }

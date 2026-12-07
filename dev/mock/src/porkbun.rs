@@ -14,8 +14,9 @@
 //!   headers it carries. [`WriteAuth::BodyOrHeaders`] takes the general reading for the writes as
 //!   well;
 //! - every refusal is HTTP 400 with `{"status":"ERROR","code":…,"message":…}` ("Every refusal
-//!   now returns HTTP 400 with a proper code", changelog v3.20); `INVALID_DOMAIN` and
-//!   `API_ACCESS_DISABLED` name the account in `account`;
+//!   now returns HTTP 400 with a proper code", changelog v3.20); `INVALID_DOMAIN` names the
+//!   account in `account`, `API_ACCESS_DISABLED` only in its message (observed on 2026-12-07,
+//!   see "Observed" below);
 //! - `GET|POST /ping`: without keys the caller's IP only; with valid keys also
 //!   `credentialsValid: true`, `account` and `scopes`;
 //! - `GET|POST /domain/listAll`: `start` (zero-based offset), pages of up to 1000 domains with
@@ -30,8 +31,8 @@
 //!   `*` for a wildcard), `ttl` ("Defaults to the account minimum if omitted or 0"; the account
 //!   minimum here is 600), `prio` ("Defaults to 0 if omitted", for MX and SRV), `notes`,
 //!   `dryRun`; answers `{"status":"SUCCESS","id":<number>}`, with `warnings` for a domain whose
-//!   name servers are not the provider's (`notLocal`); refuses an exact duplicate with
-//!   `DUPLICATE_RECORD` and `existingId` (a string), a CNAME next to other data with
+//!   name servers are not the provider's (`notLocal`); refuses an exact duplicate (see
+//!   "Observed" below), a CNAME next to other data with
 //!   `RECORD_CONFLICT` and `conflictingRecords`, a record past 2,500 in a zone with
 //!   `ZONE_RECORD_LIMIT`;
 //! - `POST /dns/edit/{domain}/{id}`: only the fields sent change ("any field left out keeps its
@@ -78,11 +79,48 @@
 //! into one rrset (the TTL of the set the smallest of its records), and a
 //! [`link`](crate::link::link) serves them over DNS. Published are the records of the account's
 //! domains, the default NS records of [`Control::insert_zone_defaults`] included, each at its
-//! absolute name. The form of a value: A and AAAA `content`; TXT `content`, the value itself, as
-//! one quoted character-string (split every 255 bytes); CNAME, ALIAS and NS `content` with the
-//! trailing dot added; MX as `<prio> <host>.`; SRV as `<prio> <weight> <port> <target>.` from a
+//! absolute name. The form of a value: A and AAAA `content`; TXT `content` by the rules
+//! described under "TXT content" below; CNAME, ALIAS and NS `content` with the trailing dot
+//! added; MX as `<prio> <host>.`; SRV as `<prio> <weight> <port> <target>.` from a
 //! `content` of `weight port target`; every other type `content` as it is. [`Control::reset`]
 //! returns the mock to its seed.
+//!
+//! # Observed
+//!
+//! Observed against the live API of Porkbun on 2026-12-07 (the live tests and a probe of plain
+//! requests), where it differs from the documentation or the documentation is silent:
+//!
+//! - a create of a record with the same name, type and `content` as one that exists is answered
+//!   400 with the code `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD` and the message
+//!   "Create error: We were unable to create the DNS record.", not `DUPLICATE_RECORD` with
+//!   `existingId` as the spec describes; the mock answers the observed form;
+//! - `content` of AAAA, CNAME, MX and TLSA is stored in lower case (an address is not
+//!   shortened); a trailing dot on a host name is kept;
+//! - `API_ACCESS_DISABLED` carries no `account` member; `INVALID_DOMAIN` does.
+//!
+//! The rate limit the live API showed (a 503 with the HTML page of its proxy after about 8
+//! requests in 2 seconds) is not modeled; tests reproduce it with a fault.
+//!
+//! # TXT content
+//!
+//! Observed against the live API of Porkbun on 2026-12-07 (plain requests: each content
+//! created, the `content` `/dns/retrieve` stated, and what the zone's name server served):
+//!
+//! - content that starts with a double quote is stored as sent and served by the rules of a
+//!   zone file: each quoted string one character-string, `\"`, `\\` and `\DDD` escapes, spaces
+//!   inside kept (`"quoted words"`, `"part one" "part two"`, `"a\"b"`, `"a\\b"`,
+//!   `"caf\195\169"`, `"café"`, `"  lead and trail  "`, `"two  spaces"`);
+//! - other content is stored without the spaces at its ends (` lead and trail `) and served as
+//!   one character-string of its text, split every 255 octets (300 `x`), a `"` as it is
+//!   (`a"b`), a backslash an escape: `\DDD` an octet (`caf\195\169`), before any other
+//!   character that character (`a\b` served `ab`, `a\\b` served `a\b`).
+//!
+//! Not observed, and chosen by the mock: a backslash before another character than those tried
+//! is handled like `\b`; a backslash at the end of unquoted content, or a `\D` that is not
+//! three digits up to 255, is dropped; quoted content the zone-file rules do not read (an open
+//! quote, text between the strings) is served by the rule for unquoted content; a quoted string
+//! longer than 255 octets is split every 255 octets; only TXT content is trimmed. The control's
+//! [`Control::txt_values`] gives each record's value as served, not its `content`.
 
 #![allow(clippy::result_large_err)]
 
@@ -251,7 +289,7 @@ impl Inner {
             }
             let prio = record.prio.unwrap_or(0);
             let value = match record.rtype.as_str() {
-                "TXT" => quoted(&record.content),
+                "TXT" => served_txt(&record.content),
                 "CNAME" | "ALIAS" | "NS" => host(&record.content),
                 "MX" => format!("{prio} {}", host(&record.content)),
                 "SRV" => match record.content.split_whitespace().collect::<Vec<_>>()[..] {
@@ -283,31 +321,134 @@ fn host(content: &str) -> String {
     format!("{}.", content.trim().trim_end_matches('.').to_lowercase())
 }
 
-/// `text` as quoted character-strings of at most 255 bytes, `"` and `\` escaped.
-fn quoted(text: &str) -> String {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return "\"\"".to_owned();
+/// `bytes` as one quoted character-string, `"` and `\` escaped, other octets outside
+/// printable ASCII as `\DDD`.
+fn quoted(bytes: &[u8]) -> String {
+    let mut out = String::from("\"");
+    for &byte in bytes {
+        match byte {
+            b'"' | b'\\' => {
+                out.push('\\');
+                out.push(char::from(byte));
+            }
+            0x20..=0x7e => out.push(char::from(byte)),
+            _ => out.push_str(&format!("\\{byte:03}")),
+        }
     }
-    bytes
-        .chunks(255)
-        .map(|chunk| {
-            let mut out = String::from("\"");
-            for &byte in chunk {
-                match byte {
-                    b'"' | b'\\' => {
-                        out.push('\\');
-                        out.push(char::from(byte));
+    out.push('"');
+    out
+}
+
+/// The character-strings the name servers serve for TXT `content` (module documentation, "TXT
+/// content").
+fn txt_strings(content: &str) -> Vec<Vec<u8>> {
+    let strings = if content.trim_start().starts_with('"') {
+        quoted_strings(content)
+    } else {
+        None
+    };
+    let strings = strings.unwrap_or_else(|| {
+        let (data, _) = unescape(content.trim_matches(' ').as_bytes(), None);
+        vec![data]
+    });
+    let mut out = Vec::new();
+    for string in strings {
+        if string.len() <= 255 {
+            out.push(string);
+        } else {
+            out.extend(string.chunks(255).map(<[u8]>::to_vec));
+        }
+    }
+    out
+}
+
+/// Quoted character-strings separated by spaces, by the rules of a zone file; `None` when
+/// `content` is not only that.
+fn quoted_strings(content: &str) -> Option<Vec<Vec<u8>>> {
+    let mut rest = content.as_bytes();
+    let mut out = Vec::new();
+    loop {
+        let start = rest.iter().position(|b| !b.is_ascii_whitespace());
+        let Some(start) = start else {
+            return (!out.is_empty()).then_some(out);
+        };
+        let (&first, tail) = rest.get(start..)?.split_first()?;
+        if first != b'"' {
+            return None;
+        }
+        let (string, used) = unescape(tail, Some(b'"'));
+        // The closing quote must be there and followed by a space or the end.
+        let after = tail.get(used..)?;
+        let (&close, after) = after.split_first()?;
+        if close != b'"' || after.first().is_some_and(|b| !b.is_ascii_whitespace()) {
+            return None;
+        }
+        out.push(string);
+        rest = after;
+    }
+}
+
+/// Decodes `\DDD` and `\X` in `bytes` up to an unescaped `end` (or the end of `bytes`); returns
+/// the data and the number of octets read. A backslash at the end, or a `\D` that is not three
+/// digits up to 255, is dropped.
+fn unescape(bytes: &[u8], end: Option<u8>) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut pos = 0usize;
+    while let Some(&b) = bytes.get(pos) {
+        if Some(b) == end {
+            break;
+        }
+        if b != b'\\' {
+            out.push(b);
+            pos += 1;
+            continue;
+        }
+        match bytes.get(pos + 1) {
+            None => pos += 1,
+            Some(d) if d.is_ascii_digit() => {
+                let digits = bytes
+                    .get(pos + 1..pos + 4)
+                    .filter(|digits| digits.iter().all(u8::is_ascii_digit));
+                let value = digits.map(|digits| {
+                    digits
+                        .iter()
+                        .fold(0u16, |acc, d| acc * 10 + u16::from(d - b'0'))
+                });
+                match value.and_then(|v| u8::try_from(v).ok()) {
+                    Some(octet) => {
+                        out.push(octet);
+                        pos += 4;
                     }
-                    0x20..=0x7e => out.push(char::from(byte)),
-                    _ => out.push_str(&format!("\\{byte:03}")),
+                    None => pos += 1,
                 }
             }
-            out.push('"');
-            out
-        })
+            Some(&other) => {
+                out.push(other);
+                pos += 2;
+            }
+        }
+    }
+    (out, pos)
+}
+
+/// TXT `content` as zone-file text of what the name servers serve.
+fn served_txt(content: &str) -> String {
+    txt_strings(content)
+        .iter()
+        .map(|string| quoted(string))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// `content` as the API stores it: TXT content that does not start with a double quote loses
+/// the spaces at its ends (module documentation, "TXT content"); AAAA, CNAME, MX and TLSA
+/// content is in lower case ("Observed").
+fn stored_content(rtype: &str, content: &str) -> String {
+    match rtype {
+        "TXT" if !content.trim_start().starts_with('"') => content.trim_matches(' ').to_owned(),
+        "AAAA" | "CNAME" | "MX" | "TLSA" => content.to_lowercase(),
+        _ => content.to_owned(),
+    }
 }
 
 /// The absolute name, with a trailing dot, of `name` (relative, empty for the apex) in
@@ -459,12 +600,14 @@ impl Control {
         lock(&self.state).records.clone()
     }
 
-    /// The `content` of the TXT records at `name` (absolute or relative to the first domain), in
-    /// creation order.
+    /// The values of the TXT records at `name` (absolute or relative to the first domain), in
+    /// creation order: each record's character-strings as the name servers serve them (module
+    /// documentation, "TXT content"), joined, as text (octets that are not UTF-8 replaced). The
+    /// `content` as stored is in [`Control::records_at`].
     pub fn txt_values(&self, name: &str) -> Vec<String> {
         self.records_at(name, "TXT")
             .into_iter()
-            .map(|r| r.content)
+            .map(|r| String::from_utf8_lossy(&txt_strings(&r.content).concat()).into_owned())
             .collect()
     }
 
@@ -744,8 +887,8 @@ fn dns_domain(inner: &Inner, domain: &str) -> Result<Domain, Response> {
         )),
         Some(d) if !d.api_access => Err(refusal(
             "API_ACCESS_DISABLED",
-            "The domain is not opted in to API access.",
-            account,
+            "Domain is not opted in to API access.",
+            Value::Null,
         )),
         Some(d) => Ok(d.clone()),
     }
@@ -1082,8 +1225,8 @@ async fn create(
         domain: domain.name.clone(),
         name,
         prio: prio.or_else(|| matches!(rtype.as_str(), "MX" | "SRV").then_some(0)),
+        content: stored_content(&rtype, &content),
         rtype,
-        content,
         ttl,
         notes,
     };
@@ -1095,14 +1238,14 @@ async fn create(
         .iter()
         .filter(|r| r.domain == record.domain && r.name == record.name)
         .collect();
-    if let Some(existing) = at_name
+    if at_name
         .iter()
-        .find(|r| r.rtype == record.rtype && r.content == record.content)
+        .any(|r| r.rtype == record.rtype && r.content == record.content)
     {
         return refusal(
-            "DUPLICATE_RECORD",
-            "A record with this name, type and content already exists.",
-            json!({"existingId": existing.id.to_string()}),
+            "CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD",
+            "Create error: We were unable to create the DNS record.",
+            Value::Null,
         );
     }
     // A CNAME is exclusive of every other type at its name (`RECORD_CONFLICT`).
@@ -1193,7 +1336,7 @@ async fn edit(
             rtype.clone_into(&mut record.rtype);
         }
         if let Some(content) = string(&body, "content")? {
-            content.clone_into(&mut record.content);
+            record.content = stored_content(&record.rtype, content);
         }
         if body.contains_key("ttl") {
             record.ttl = ttl_member(&body)?.unwrap_or(MIN_TTL);
@@ -1275,7 +1418,10 @@ mod tests {
     use axum::extract::{Path, Query, State};
     use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 
-    use super::{Inner, Record, Seed, WriteAuth, create, given, list_all, lock, quoted};
+    use super::{
+        Inner, Record, Seed, WriteAuth, create, given, list_all, lock, quoted, served_txt,
+        stored_content,
+    };
     use crate::changes::Changes;
 
     /// A write that carries the keys only as headers is refused by default and taken under
@@ -1416,7 +1562,49 @@ mod tests {
         ] {
             assert!(published.contains(text), "{text} in {published}");
         }
-        assert_eq!(quoted("a"), "\"a\"");
+        assert_eq!(quoted(b"a"), "\"a\"");
+    }
+
+    /// TXT `content` in each form observed at the provider, served as observed (module
+    /// documentation, "TXT content").
+    #[test]
+    fn porkbun_txt_content_is_served_as_observed() {
+        let x300 = "x".repeat(300);
+        let long = format!("\"{}\" \"{}\"", "x".repeat(255), "x".repeat(45));
+        for (content, served) in [
+            ("plain", "\"plain\""),
+            ("two words", "\"two words\""),
+            ("semi;colon k=v", "\"semi;colon k=v\""),
+            ("a\"b", "\"a\\\"b\""),
+            ("a\\b", "\"ab\""),
+            ("a\\\\b", "\"a\\\\b\""),
+            ("caf\\195\\169", "\"caf\\195\\169\""),
+            ("café", "\"caf\\195\\169\""),
+            (x300.as_str(), long.as_str()),
+            ("lead and trail", "\"lead and trail\""),
+            ("\"quoted words\"", "\"quoted words\""),
+            ("\"part one\" \"part two\"", "\"part one\" \"part two\""),
+            ("\"a\\\"b\"", "\"a\\\"b\""),
+            ("\"a\\\\b\"", "\"a\\\\b\""),
+            ("\"caf\\195\\169\"", "\"caf\\195\\169\""),
+            ("\"café\"", "\"caf\\195\\169\""),
+            ("\"  lead and trail  \"", "\"  lead and trail  \""),
+            ("\"two  spaces\"", "\"two  spaces\""),
+        ] {
+            assert_eq!(served_txt(content), served, "{content}");
+        }
+        assert_eq!(stored_content("TXT", " lead and trail "), "lead and trail");
+        assert_eq!(
+            stored_content("TXT", "\"  lead and trail  \""),
+            "\"  lead and trail  \""
+        );
+        assert_eq!(stored_content("CAA", " 0 issue \"x\" "), " 0 issue \"x\" ");
+        assert_eq!(stored_content("AAAA", "2001:DB8:0::1"), "2001:db8:0::1");
+        assert_eq!(
+            stored_content("CNAME", "Target.Example.NET."),
+            "target.example.net."
+        );
+        assert_eq!(stored_content("TLSA", "3 1 1 0A1B"), "3 1 1 0a1b");
     }
 
     #[test]

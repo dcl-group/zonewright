@@ -1258,6 +1258,72 @@ async fn cloudflare_success_false_is_rejected() {
     assert!(mock.control().records().is_empty());
 }
 
+/// A 2xx answer to a write that is not the envelope with `success: true` (an empty object, the
+/// envelope without `success`, a page that is not JSON) is not taken as done: the create, the
+/// update and the delete each end with `Error::Protocol` that may have been applied, after
+/// their one request, and the create is not followed by the new read of a refusal. Such an
+/// answer was never observed; the schema makes `success` required.
+#[tokio::test]
+async fn cloudflare_write_answered_without_the_success_flag_is_an_unknown_outcome() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let new = rrset(REC, RecordType::A, None, &["192.0.2.1"]);
+    let retuned = rrset(REC, RecordType::A, Some(600), &["192.0.2.1"]);
+    let unknown = |e: &Error, what: &str| {
+        assert_eq!(e.kind(), ErrorKind::Protocol, "{what}: {e:?}");
+        assert!(e.maybe_applied(), "{what}: {e:?}");
+    };
+    for body in [
+        "{}",
+        r#"{"errors":[],"messages":[],"result":{"id":"x"}}"#,
+        "<html><body>OK</body></html>",
+    ] {
+        let gets = mock.log().count(Some("GET"), RECORDS);
+        mock.faults()
+            .push(Fault::on("POST", RECORDS).respond(200, body));
+        let e = client
+            .set_rrset(&zone(), &new, Expect::Any)
+            .await
+            .unwrap_err();
+        unknown(&e, body);
+        assert_eq!(mock.log().count(Some("POST"), RECORDS), 1, "{body}");
+        assert_eq!(
+            mock.log().count(Some("GET"), RECORDS),
+            gets + 1,
+            "{body}: no new read after the create"
+        );
+        assert!(control.records().is_empty(), "{body}");
+        client.set_rrset(&zone(), &new, Expect::Any).await.unwrap();
+
+        mock.faults()
+            .push(Fault::on("PATCH", RECORD).respond(200, body));
+        let e = client
+            .set_rrset(&zone(), &retuned, Expect::Any)
+            .await
+            .unwrap_err();
+        unknown(&e, body);
+        assert_eq!(mock.log().count(Some("PATCH"), RECORD), 1, "{body}");
+        assert_eq!(control.records()[0].ttl, 120, "{body}");
+
+        mock.faults()
+            .push(Fault::on("DELETE", RECORD).respond(200, body));
+        let e = client
+            .delete_rrset(&zone(), &dn(REC), RecordType::A, Expect::Any)
+            .await
+            .unwrap_err();
+        unknown(&e, body);
+        assert_eq!(mock.log().count(Some("DELETE"), RECORD), 1, "{body}");
+        assert_eq!(control.records().len(), 1, "{body}");
+
+        client
+            .delete_rrset(&zone(), &dn(REC), RecordType::A, Expect::Any)
+            .await
+            .unwrap();
+        assert!(control.records().is_empty(), "{body}");
+        mock.log().clear();
+    }
+}
+
 /// A refusal carries the `code` of the first entry of `errors`, in decimal, whether the status
 /// is 4xx or 2xx with `success: false`; the kind does not change.
 #[tokio::test]
@@ -3922,6 +3988,91 @@ async fn live_served(
     .is_ok()
 }
 
+/// Asks every authoritative name server of `zone` for `name` and `rtype` until each answers
+/// exactly `expected` or `timeout` has passed, and prints what each server answered last and when
+/// it first answered as expected. An observation: it fails nothing, whatever the servers say.
+/// `ZONEWRIGHT_LIVE_DNS=off` skips it, as it skips `common::live::dns`.
+#[cfg(feature = "inspector")]
+// The output of a live run is its record.
+#[allow(clippy::print_stderr)]
+async fn live_observe(
+    zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    expected: Vec<RecordData>,
+    timeout: Duration,
+) {
+    use zonewright::inspector::{
+        Condition, Expectation, Inspector, InspectorConfig, InspectorError, Question, Report,
+        WaitOptions,
+    };
+
+    if std::env::var("ZONEWRIGHT_LIVE_DNS").is_ok_and(|v| v == "off") {
+        eprintln!("live: observe: SKIPPED for {name} {rtype} (ZONEWRIGHT_LIVE_DNS=off)");
+        return;
+    }
+    let rows = |report: &Report| {
+        for row in &report.servers {
+            eprintln!(
+                "live: observe:   {:?} {:?}: satisfied={} first_satisfied_after={:?} last={:?}",
+                row.server.name,
+                row.server.addr,
+                row.satisfied,
+                row.first_satisfied_after,
+                row.answers
+            );
+        }
+    };
+    let inspector = match Inspector::new(InspectorConfig::default()) {
+        Ok(inspector) => inspector,
+        Err(e) => {
+            eprintln!("live: observe: {name} {rtype}: no inspector: {e:?}");
+            return;
+        }
+    };
+    let what = format!("{expected:?}");
+    let expectation = Expectation::new(
+        Question::new(name.clone(), rtype),
+        Condition::Exact(expected),
+    );
+    match inspector
+        .wait(zone, &[expectation], &WaitOptions::new(timeout))
+        .await
+    {
+        Ok(report) => {
+            eprintln!(
+                "live: observe: {name} {rtype} is {what} at every name server after {:?} ({} \
+                 rounds)",
+                report.elapsed, report.rounds
+            );
+            rows(&report);
+        }
+        Err(InspectorError::Timeout { report, .. }) => {
+            eprintln!(
+                "live: observe: {name} {rtype} is NOT {what} at every name server within \
+                 {timeout:?}"
+            );
+            rows(&report);
+        }
+        Err(e) => {
+            eprintln!("live: observe: {name} {rtype}: the name servers were not asked: {e:?}")
+        }
+    }
+}
+
+/// Without the `inspector` feature the name servers are not asked; the skip is printed.
+#[cfg(not(feature = "inspector"))]
+#[allow(clippy::print_stderr)]
+async fn live_observe(
+    _zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    _expected: Vec<RecordData>,
+    _timeout: Duration,
+) {
+    eprintln!("live: observe: SKIPPED for {name} {rtype} (built without the inspector feature)");
+}
+
 /// What the name servers are asked about a set the API holds (`present`) or no longer holds.
 ///
 /// Every type but CAA: exactly the set, or no such rrset. CAA: the records are in the answer, or
@@ -3968,7 +4119,8 @@ fn live_setting_ttl() -> RrsetTtl {
 ///
 /// 1. The zone itself, read only: the connection check, and the NS rrset at the zone as the
 ///    client reads it (the client's sources say the zone's own NS set is not a record of the
-///    API; what the read returns is printed, not judged).
+///    API). A set it reads is asked for at the name servers; when the read finds none, a line
+///    says so and the zone's NS set is not covered.
 /// 2. One rrset or more of every type the capabilities say the client writes (A, AAAA, CAA,
 ///    CNAME, MX, NS, PTR, SRV, TLSA, TXT), each created with `Expect::Absent` by one `POST` per
 ///    record, read back equal and canonical with `get_rrset`, with the TTL asked for, and
@@ -3979,8 +4131,8 @@ fn live_setting_ttl() -> RrsetTtl {
 ///      `result_info.total_pages`;
 ///    - sets of two members (A, AAAA, MX, NS, PTR, SRV, TLSA), of three (CAA) and of seven
 ///      (TXT);
-///    - CNAME, MX, NS, PTR and SRV targets outside the zone and inside it, and a CNAME to the
-///      zone itself, all sent without the trailing dot;
+///    - CNAME, MX, NS, PTR and SRV targets outside the zone and inside it, and a CNAME, an MX,
+///      an NS and an SRV whose target is the zone itself, all sent without the trailing dot;
 ///    - CAA with the tags `issue`, `issuewild` and `iodef`, the flags 0 and 128, and a value
 ///      with a `;` and a space (`data.flags`, `data.tag`, `data.value`);
 ///    - SRV from `data.priority`, `data.weight`, `data.port`, `data.target` with the whole
@@ -4002,12 +4154,13 @@ fn live_setting_ttl() -> RrsetTtl {
 ///    answered with the provider's own addresses. CAA sets are asked for as "these records are
 ///    in the answer" (`live_question`). The NS set is a delegation, which a name server answers
 ///    with a referral and not with the set, so it is read through the API only.
-/// 5. A change of the TTL alone, 60 to 120 and back, on an A, MX, SRV, CAA, TLSA, TXT and CNAME
-///    set: one `PATCH` per record with the type and the TTL, which must leave the value and the
-///    type's other fields (`priority`, `data`) as they were; then the set created with the
-///    provider's default is given an explicit TTL and turned back into the provider's default
-///    by `PATCH` with `ttl: 1`, where a repeat is `Unchanged`. Afterwards the name servers still
-///    serve the MX, SRV, CAA and TLSA sets.
+/// 5. A change of the TTL alone, 60 to 120 and back, on an A, AAAA, MX, NS, PTR, SRV, CAA, TLSA,
+///    TXT and CNAME set: one `PATCH` per record with the type and the TTL, which must leave the
+///    value and the type's other fields (`priority`, `data`) as they were; then the set created
+///    with the provider's default is given an explicit TTL and turned back into the provider's
+///    default by `PATCH` with `ttl: 1`, where a repeat is `Unchanged`. Afterwards the name
+///    servers still serve the AAAA, MX, PTR, SRV, CAA and TLSA sets (the NS set is read through
+///    the API only, as in step 4).
 /// 6. Replacements without a TTL, which must keep the TTL of the set: an A set that keeps one
 ///    member (the `POST` before the `DELETE`), a CNAME target (one `PATCH` in place), an MX set
 ///    in which one exchange changes only its priority, an SRV set in which one target changes
@@ -4034,19 +4187,32 @@ fn live_setting_ttl() -> RrsetTtl {
 /// remaining questions are skipped and noted as not asked: each failed one waits for the whole
 /// propagation timeout.
 ///
+/// 10. Last, an experiment that only prints and cannot fail the test, under a second generated
+///     label of its own (`<prefix>-<16 hex digits>` again): the name servers are asked for an A
+///     set at `asked-first` before it exists; then it and a wildcard next to it are created,
+///     and each is waited for at the name servers for up to 300 s, with the time every server
+///     took printed (`live: assumptions: experiment: ...`). It shows how long the servers keep
+///     a negative answer. Only a refused create or delete fails the test there.
+///
+/// At its end the test prints the number of requests it sent.
+///
 /// Not covered, because a single ordinary account cannot show it or the client never sends it:
 /// the TXT values of step 7, a name with an escape and the root name as a target (the client
 /// refuses to send them), the raw text of an answer (never printed; the test sees it as the
 /// client reads it, and the forms of TXT content were observed with plain requests, see the
 /// client's `records.rs`), a zone identifier gone stale (observed with plain requests, see the
-/// client's `api.rs`), a zone that is not active, two active zones of one name, records that
-/// are proxied or differ in `proxied`, `private_routing` or `settings`, comments and tags (the
-/// client sends none and cannot read them), a rate-limit answer and a listing of more than one
-/// page (both observed with plain requests, see the client's `api.rs`), a refused or expired
-/// token, and an Enterprise zone's TTL of 30.
+/// client's `api.rs`), a `404` for a zone path (never seen: an unknown identifier and the
+/// identifier of a deleted zone were answered `403` with code 10000 in plain requests, see the
+/// client's `api.rs`), the zone's own NS set when the API lists none (step 1), a zone that is
+/// not active, two active zones of one name, records that are proxied or differ in `proxied`,
+/// `private_routing` or `settings`, comments and tags (the client sends none and cannot read
+/// them), a rate-limit answer and a listing of more than one page (both observed with plain
+/// requests, see the client's `api.rs`), a refused or expired token, and an Enterprise zone's
+/// TTL of 30.
 ///
-/// About 300 requests and 45 questions to the name servers. Everything it created is deleted
-/// afterwards by name and type, also when a step failed; it touches nothing else.
+/// About 330 requests and 55 questions to the name servers; the experiment can add up to 600 s.
+/// Everything it created is deleted afterwards by name and type, also when a step failed; it
+/// touches nothing else.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_cloudflare_assumptions() {
@@ -4153,6 +4319,7 @@ async fn live_cloudflare_assumptions() {
             short,
             &[format!("10 {host}"), "20 mx.example.net.".to_owned()],
         ),
+        set("mx-apex", RecordType::MX, short, &[format!("10 {zone}")]),
         // A name server outside the zone and one inside it that has an address record.
         set(
             "sub",
@@ -4160,6 +4327,7 @@ async fn live_cloudflare_assumptions() {
             short,
             &[host.to_string(), "ns.zw-live.example.net.".to_owned()],
         ),
+        set("sub-apex", RecordType::NS, short, &[zone.to_string()]),
         set(
             "ptr",
             RecordType::PTR,
@@ -4174,6 +4342,12 @@ async fn live_cloudflare_assumptions() {
                 format!("10 20 5060 {host}"),
                 "20 0 5061 sip.example.net.".to_owned(),
             ],
+        ),
+        set(
+            "_apex._tcp",
+            RecordType::SRV,
+            short,
+            &[format!("10 20 5060 {zone}")],
         ),
         set(
             "_443._tcp.tls",
@@ -4213,23 +4387,51 @@ async fn live_cloudflare_assumptions() {
         assert!(capabilities.can_write(s.rtype()), "{}", s.rtype());
         assert!(s.name() != &zone, "a set at the zone itself");
     }
-    // Names of the steps that expect a refusal or add values; cleaned up like the sets.
+    // The experiment of step 10, under a label of its own.
+    let experiment_base = zone
+        .prepend(&format!("{prefix}-{:016x}", random_u64()))
+        .unwrap();
+    assert_ne!(experiment_base, base);
+    let experiment = [
+        RrSet::new(
+            experiment_base.prepend("asked-first").unwrap(),
+            RecordType::A,
+            short,
+            [rd(RecordType::A, "192.0.2.40")],
+        )
+        .unwrap(),
+        RrSet::new(
+            experiment_base.prepend("*").unwrap(),
+            RecordType::A,
+            short,
+            [rd(RecordType::A, "192.0.2.41")],
+        )
+        .unwrap(),
+    ];
+    // Names of the steps that expect a refusal or add values; cleaned up like the sets. The
+    // refused writes are cleaned up too, in case the client sends one after all.
+    let unsupported = owner("unsupported");
     let extra = [
         (owner("txt-refused"), RecordType::TXT),
         (owner("mx-refused"), RecordType::MX),
         (owner("_refused._tcp"), RecordType::SRV),
         (owner("race"), RecordType::TXT),
+        (unsupported.clone(), RecordType::HTTPS),
+        (unsupported.clone(), RecordType::SVCB),
+        (unsupported.clone(), RecordType::SSHFP),
+        (unsupported, "DS".parse().unwrap()),
     ];
     let mut created: Vec<(DomainName, RecordType)> =
         sets.iter().map(|s| (s.name().clone(), s.rtype())).collect();
     created.extend(extra.iter().cloned());
+    created.extend(experiment.iter().map(|s| (s.name().clone(), s.rtype())));
     common::live::announce(
         TEST,
         &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
     );
 
     let body = tokio::spawn({
-        let (client, zone, base, sets, owner, tag, txt_kept) = (
+        let (client, zone, base, sets, owner, tag, txt_kept, experiment) = (
             client.clone(),
             zone.clone(),
             base.clone(),
@@ -4237,9 +4439,11 @@ async fn live_cloudflare_assumptions() {
             owner.clone(),
             tag.clone(),
             txt_kept.clone(),
+            experiment.clone(),
         );
         async move {
             let log = common::live::log();
+            let start = log.mark();
             // What did not meet the client's assumption; the run goes on.
             let mut failed: Vec<String> = Vec::new();
             let mut note = |ok: bool, what: String| {
@@ -4291,6 +4495,22 @@ async fn live_cloudflare_assumptions() {
                 apex_ns.is_ok(),
                 "the read of the zone's NS rrset failed".to_owned(),
             );
+            match &apex_ns {
+                // A set the API lists is what the name servers must serve.
+                Ok(Some(apex_ns)) => {
+                    note(
+                        apex_ns.records().iter().all(RecordData::is_canonical),
+                        "the zone's NS rrset holds non-canonical data".to_owned(),
+                    );
+                    served!(apex_ns, true, "at the zone, as the API lists it");
+                }
+                Ok(None) => eprintln!(
+                    "live: {TEST}: the API lists no NS record at the zone (the name servers the \
+                     provider assigned to it are not records), so there is no set to ask the \
+                     name servers for; not covered"
+                ),
+                Err(_) => {}
+            }
 
             // 2. Every set: created, read back equal and canonical, unchanged on a repeat.
             // `written` holds each set as the API is expected to hold it from here on.
@@ -4431,7 +4651,10 @@ async fn live_cloudflare_assumptions() {
             let mut ttl_steps: Vec<(&str, RecordType, Option<RrsetTtl>)> = Vec::new();
             for (labels, rtype) in [
                 ("host", RecordType::A),
+                ("v6", RecordType::AAAA),
                 ("mx", RecordType::MX),
+                ("sub", RecordType::NS),
+                ("ptr", RecordType::PTR),
                 ("_svc._tcp", RecordType::SRV),
                 ("", RecordType::CAA),
                 ("_443._tcp.tls", RecordType::TLSA),
@@ -4503,13 +4726,25 @@ async fn live_cloudflare_assumptions() {
                     );
                 }
             }
+            // Every type whose change of the TTL alone is a `PATCH` that must leave the record's
+            // other fields as they were.
             for (labels, rtype) in [
+                ("v6", RecordType::AAAA),
                 ("mx", RecordType::MX),
+                ("sub", RecordType::NS),
+                ("ptr", RecordType::PTR),
                 ("_svc._tcp", RecordType::SRV),
                 ("", RecordType::CAA),
                 ("_443._tcp.tls", RecordType::TLSA),
             ] {
                 let name = owner(labels);
+                if rtype == RecordType::NS {
+                    eprintln!(
+                        "live: dns: SKIPPED for {name} NS after the TTL changes (a delegation is \
+                         answered with a referral)"
+                    );
+                    continue;
+                }
                 if let Some(set) = written
                     .iter()
                     .find(|w| w.name() == &name && w.rtype() == rtype)
@@ -4887,16 +5122,79 @@ async fn live_cloudflare_assumptions() {
             for set in quick.into_iter().chain(slow) {
                 served!(set, false, "after its delete");
             }
+
+            // 10. The experiment: only what the API answers can fail the test here.
+            {
+                let [asked_first, wildcard] = &experiment;
+                let name = asked_first.name();
+                eprintln!("live: {TEST}: experiment: {name} A asked for before it exists");
+                live_observe(
+                    &zone,
+                    name,
+                    RecordType::A,
+                    Vec::new(),
+                    Duration::from_secs(10),
+                )
+                .await;
+                for set in &experiment {
+                    let outcome = client.set_rrset(&zone, set, Expect::Absent).await;
+                    eprintln!(
+                        "live: {TEST}: experiment: create {} A: {outcome:?}",
+                        set.name()
+                    );
+                    note(
+                        matches!(outcome, Ok(SetOutcome::Created)),
+                        format!("experiment: create {} A: {outcome:?}", set.name()),
+                    );
+                }
+                let wait = Duration::from_secs(300);
+                eprintln!("live: {TEST}: experiment: {name} A, asked for before it existed");
+                live_observe(
+                    &zone,
+                    name,
+                    RecordType::A,
+                    asked_first.records().to_vec(),
+                    wait,
+                )
+                .await;
+                let name = wildcard.name();
+                eprintln!(
+                    "live: {TEST}: experiment: {name} A, never asked for, next to the name that was"
+                );
+                live_observe(
+                    &zone,
+                    name,
+                    RecordType::A,
+                    wildcard.records().to_vec(),
+                    wait,
+                )
+                .await;
+                for set in &experiment {
+                    let outcome = client
+                        .delete_rrset(&zone, set.name(), set.rtype(), Expect::Any)
+                        .await;
+                    note(
+                        matches!(outcome, Ok(DeleteOutcome::Deleted)),
+                        format!("experiment: delete {} A: {outcome:?}", set.name()),
+                    );
+                }
+            }
+            eprintln!("live: {TEST}: {} requests in all", log.since(start).len());
             failed
         }
     });
     let outcome = body.await;
 
-    // Cleanup: every name and type the test wrote at, all below its own random label.
+    // Cleanup: every name and type the test wrote at, all below its own random label. A type
+    // the client does not support cannot be deleted through it, and was not written through it
+    // either: the same check refuses the write of step 7 before any request. Should a later
+    // version write such a type, it supports it, and the delete here removes the set.
     let mut left = Vec::new();
     for (name, rtype) in &created {
-        if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
-            left.push(format!("{name} {rtype}: {e}"));
+        match client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::UnsupportedRecordType => {}
+            Err(e) => left.push(format!("{name} {rtype}: {e}")),
         }
     }
     common::live::report_cleanup(TEST, &left);

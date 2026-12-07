@@ -103,7 +103,9 @@ const CAPABILITIES: Capabilities = Capabilities {
     // Only plain values (`Txt::is_plain`) in the TXT value operations: an ACME value is one, and
     // no source says how the API treats a quote, a backslash or a non-ASCII byte inside the
     // string. A space inside is carried as is at the record level (the shared `content.rs`
-    // gives its source); the value operations do not need one (design section 4.4).
+    // gives its source); the value operations do not need one (design section 4.4). Gcore's API
+    // was observed to take escapes in the string (2026-12-07), and the Gcore client writes any
+    // value; EdgeCenter's API was not observed, and none of that is assumed to hold for it.
     txt_plain_only: true,
     // The rrset is replaced whole by PUT, which carries no condition (design section 3.5).
     txt_values: ValueGuarantee::ReadThenWrite,
@@ -125,4 +127,5 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    provider_added_records: &[],
 };

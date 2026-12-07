@@ -32,8 +32,11 @@ pub(super) const DEFAULT_TTL: u32 = 300;
 // Source: the create page says only "TTL in seconds" and states no range.
 // Observed against the live API of Yandex 360 on 2026-12-06 (creates of A records with the
 // `ttl` 0, 1, 59, 60, 299, 86400, 604800 and 2147483647): each was answered `200` and listed
-// with the TTL that was sent. A larger number was not tried; the record model has none (RFC
-// 2181 section 8). A TTL between two observed ones is taken to be accepted as they were.
+// with the TTL that was sent. A TTL between two observed ones is taken to be accepted as they
+// were. Observed against the live API of Yandex 360 on 2026-12-07 (the `ttl` probe of plain
+// requests): 2147483648 and 4294967295 were answered `500`, code 13, "http error 500", with
+// nothing created; -1 was `400` "invalid ttl"; the record model holds none of them (RFC 2181
+// section 8). The name servers served A records with the TTL 0, 1, 59 and 60 as stored.
 pub(super) const TTL_MIN: u32 = 0;
 pub(super) const TTL_MAX: u32 = 2_147_483_647;
 

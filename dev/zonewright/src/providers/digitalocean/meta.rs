@@ -37,9 +37,9 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     //
     // What this means for a wait: a value at a new name is visible at once; a value added to,
     // or removed from, an rrset that exists can stay unseen for as long as the TTL the rrset
-    // had before, whatever the timeout says. 120 s is kept: it covers every rrset this client
-    // wrote with its default `ttl` of 30 four times over, and no fixed number covers an rrset
-    // someone wrote with a longer TTL (the API takes any up to 2147483647). An application that adds a DNS-01 value
+    // had before, whatever the timeout says. No fixed number covers an rrset someone wrote with
+    // a longer TTL (the API takes any up to 2147483647); the default follows the waits of the
+    // live tests (below). An application that adds a DNS-01 value
     // to a name that already holds TXT values reads the rrset first and waits at least its TTL
     // (`add_txt_value` gives the new record the TTL of the set).
     //
@@ -70,10 +70,13 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     // that starts after the write (the inspector's) meets none of this at a new name. If
     // something did ask while the name did not exist (an ACME client's own check, a monitor),
     // allow for the negative TTL of the zone's SOA, 1800 s here, and not for the timeout.
-    // 120 s stays for the same reason as
-    // above: the case it is a default for, a write to a name nobody asked for, took 0.2 s, and
-    // no fixed number covers a cached answer.
-    default_propagation_timeout: Some(Duration::from_secs(120)),
+    //
+    // Observed against the live API of DigitalOcean on 2026-12-07 (the five live tests on a
+    // zone delegated to the provider): the longest wait for the name servers was 63.9 s, for the
+    // absence of an A rrset deleted after it had been served with a TTL of 60; every other wait
+    // ended within 34 s, a write to a new name within 0.2 s. The default is at least twice the
+    // longest wait, in whole minutes (it was 120 s, less than twice 63.9 s).
+    default_propagation_timeout: Some(Duration::from_secs(180)),
     fields: FIELDS,
     constraints: &[],
     capabilities: CAPABILITIES,
@@ -140,10 +143,10 @@ const CAPABILITIES: Capabilities = Capabilities {
     // "Can only have ttl changed, cannot be deleted" (the API's record type table; design
     // section 3.4: SOA is never writable).
     read_only_types: &[RecordType::SOA],
-    // Observed against the live API on 2026-12-06 (`records.rs`, "TXT"): `data` is the value
-    // itself, with spaces, double quotes, text outside ASCII and more than 255 octets. The
-    // client's own check refuses a backslash, which the API refuses, and the forms that were
-    // not observed.
+    // Observed against the live API on 2026-12-06 and 2026-12-07 (`records.rs`, "TXT"): `data`
+    // is the value itself, with spaces (also at either end), double quotes, text outside ASCII
+    // and more than 255 octets. The client's own check refuses a backslash and an empty value,
+    // which the API refuses, and control characters, which it does not serve as stored.
     txt_plain_only: false,
     // Every value is a record of its own, created and deleted by identifier (design section
     // 3.5).
@@ -162,4 +165,5 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    provider_added_records: &[],
 };

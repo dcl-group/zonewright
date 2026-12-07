@@ -54,7 +54,9 @@ helper used by three clients and nine hand-written variants of it.)
   - The Russian Trusted Root CA is compiled in (`dev/zonewright/roots/`, read by the private module
     `http/roots.rs`); only the root, no intermediate certificate, because `rustls` makes every
     certificate in a root store a trust anchor of its own, and a server sends its intermediates
-    itself. `roots/README.md` records the file's origin, fingerprints and how to replace it.
+    itself. `roots/README.md` records the file's origin, fingerprints and how to replace it, and
+    states that the file is the issuer's public trust anchor, included unmodified and not relicensed
+    by the crate's license.
   - An invalid extra certificate is `Error::Config`, named by its position, whatever the set.
   - In a build without an HTTP provider the trust settings are not used and not checked, like the
     proxy setting.
@@ -655,11 +657,12 @@ holds. It is the only way to make a `Detail` from dynamic text.
   cases is that request bodies and headers never enter error text at all; the scrubber covers what
   the provider sends back.
 - No minimum length: a registered value is searched for whatever its length. Besides the
-  credentials, four clients register the login they send next to the secret, which comes from the
-  settings: Beget (`login`), reg.ru and nic.ru (`username`), Cloud.ru (`key_id`). A very short value
-  therefore also matches fragments of unrelated text: they are replaced by `[redacted]`, the decoded
-  check can withhold the whole `Detail`, and a provider code that contains the value is dropped.
-  This over-redacts and never leaks; a minimum length would exempt a short secret.
+  credentials, six clients register the login they send next to the secret, which comes from the
+  settings: Beget (`login`), reg.ru, nic.ru, VK Cloud and Selectel v2 (`username`), Cloud.ru
+  (`key_id`). A very short value therefore also matches fragments of unrelated text: they are
+  replaced by `[redacted]`, the decoded check can withhold the whole `Detail`, and a provider code
+  that contains the value is dropped. This over-redacts and never leaks; a minimum length would
+  exempt a short secret.
 
 The same rules apply to `ZoneCheck::detail`.
 
@@ -754,7 +757,9 @@ canary credentials, and asserts that the log is not empty and contains none of t
   undocumented limits (Beget 1000 ms, nic.ru 500 ms), for EdgeCenter's documented 4 requests per
   second (250 ms) and for reg.ru (3000 ms: the average its documented 1200 requests an hour allow;
   on 2026-12-06 a dozen requests within half a minute were answered with a rate refusal that then
-  lasted for many minutes); the interval is `min_request_interval_ms`.
+  lasted for many minutes) and Porkbun (1000 ms: on 2026-12-07 about one request a second held for a
+  minute three times, while about two a second were refused within minutes); the interval is
+  `min_request_interval_ms`.
 - `Poller`: the bounded polling of section 3.7. A look that fails with `RateLimited` or `Transient`
   is followed by another while looks remain; a client's look therefore reports a status it cannot
   read as the end of the polling (`PollStep::Failed`), not as a failed look.

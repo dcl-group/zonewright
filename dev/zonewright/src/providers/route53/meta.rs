@@ -167,4 +167,5 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: true,
     list_is_transfer: false,
     cancel_safe: true,
+    provider_added_records: &[],
 };

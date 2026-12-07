@@ -417,6 +417,11 @@ impl Api {
     /// Sends `request` with the IAM token as a bearer token.
     // Source: IamToken.create ("Pass it in the Authorization header"); lego and the provider's
     // examples send `Authorization: Bearer <token>`.
+    //
+    // A rate-limit answer is mapped by the shared transport (`crate::http`). Observed against the live API of Yandex Cloud on
+    // 2026-12-07 (standard probe `rate`, plain requests): 1600 `listRecordSets` reads with
+    // `pageSize=1`, 16 at a time, in 22 seconds, were all answered `200`; no rate refusal was
+    // seen, so its status, headers and wait are not known.
     async fn send(&self, request: &Request) -> Result<Response, Error> {
         self.http
             .send_with_token(request, &self.tokens, &TokenAuth::BEARER, || self.fetch())
@@ -459,6 +464,11 @@ impl Api {
 
     /// The zone with identifier `id`, or `None` for a `404`.
     // Source: DnsZone.get; Errors (`NOT_FOUND` is 404).
+    // Observed against the live API of Yandex Cloud on 2026-12-07 (standard probe `zone`, plain
+    // requests): an identifier that never existed and the identifier of a zone the probe had
+    // created and deleted are both `404` with code 5, "Zone not found: <id>", from
+    // `DnsZone.get`, `getRecordSet`, `listRecordSets` and `updateRecordSets` alike; the deleted
+    // zone is gone from the folder's listing at once.
     pub(super) async fn zone(&self, id: &str) -> Result<Option<Zone>, Error> {
         let url = self.dns.url().path("/zones").id(id).build()?;
         let response = self.send(&Request::get(url)).await?;
@@ -482,7 +492,8 @@ impl Api {
     // requests with the absolute name): an existing set is `200` with the `RecordSet`, its name
     // absolute with the trailing dot; a missing one is `404` with code 5 and "RecordSet not
     // found: RecordSet.Id(dnsZoneId=..., name=..., rrType=...)". An unknown zone identifier is
-    // `404` with code 5 too ("Zone not found: <id>", seen on `listRecordSets`), so the status
+    // `404` with code 5 too ("Zone not found: <id>", seen on `getRecordSet` itself on
+    // 2026-12-07, for a deleted zone and an invented identifier), so the status
     // alone does not say which is missing: a cached zone ID is confirmed with `DnsZone.get`
     // first (`rrset.rs`), and a write after a wrong "no set" carries no deletion and is refused
     // by the strict call when a set exists, so no foreign value is overwritten.

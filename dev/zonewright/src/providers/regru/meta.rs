@@ -134,8 +134,9 @@ const CAPABILITIES: Capabilities = Capabilities {
     // enforce that; it stored and served texts with `-`, `_`, spaces, `=`, `:`, `~` and `;`, and
     // a text of 300 characters. A second probe: a `"` inside a text is stored and served as
     // written, a `\` is dropped by the name servers, and quotes around a text are stripped. The
-    // client sends printable ASCII, spaces and `"` inside the text included, without `\` and
-    // without a `"` or a space at either end (`txt.rs`), which is more than plain values.
+    // client sends printable ASCII, spaces and `"` inside the text or at one end included,
+    // without `\`, without a space at either end and not with a `"` at both ends (`txt.rs`,
+    // which also has the probe of 2026-12-07), which is more than plain values.
     txt_plain_only: false,
     // Every value is a record of its own, identified by its content and removed by it (design
     // section 3.5).
@@ -149,10 +150,13 @@ const CAPABILITIES: Capabilities = Capabilities {
     // and probe): the add functions of the other types were called without one, a set written
     // without a TTL read back with `RrsetTtl::ProviderDefault`, and both name servers served
     // every record of the probe with a TTL of 86400.
+    // Observed on 2026-12-07 (probe `ttl`): `zone/add_alias` with an undocumented `ttl` field of
+    // 1, 60 or 2147483647 was accepted, the field ignored, and the record served with 86400.
     ttl: TtlSupport::NotSettable,
     // The provider's TTL is the only one: records read with it, and a write may ask for it.
     provider_default_ttl: ProviderDefaultTtl::Requestable,
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    provider_added_records: &[],
 };

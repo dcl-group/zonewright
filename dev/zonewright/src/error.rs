@@ -694,8 +694,8 @@ impl Error {
 /// Longest [`ProviderCode`] in bytes.
 const PROVIDER_CODE_MAX_BYTES: usize = 64;
 
-/// A provider's own machine-readable code for a refusal, carried by [`Error::Rejected`] and
-/// [`Error::InvalidInput`] and returned by [`Error::provider_code`].
+/// A provider's own machine-readable code for a refusal, carried by [`Error::Rejected`],
+/// [`Error::InvalidInput`] and [`Error::RateLimited`], and returned by [`Error::provider_code`].
 ///
 /// The value is the provider's, as its API sent it: for example reg.ru's
 /// `TEXT_CONTAINS_INVALID_CHARACTERS` or a Route 53 `InvalidChangeBatch`; a numeric code, such as

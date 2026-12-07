@@ -46,7 +46,7 @@
 //! | NS    | `target`                                             | yes  | (2)  |
 //! | MX    | `<preference> <exchange>`                            | yes  | (1)  |
 //! | SRV   | `<priority> <weight> <port> <target>`                | yes  | (1)  |
-//! | CAA   | `<flag> <tag> "<value>"`                             | no   | (3)  |
+//! | CAA   | `<flag> <tag> "<value>"`                             | yes  | (3)  |
 //! | TXT   | `text`                                               | yes  | (4)  |
 //!
 //! (1) Host names. Written absolute with the trailing dot, and read as absolute names with or
@@ -55,7 +55,13 @@
 //! `www`) they were stored and listed with a dot appended (`target.example.net.`, `www.`), and
 //! the name servers served `www.` as the target. So the API takes a name without a dot as
 //! absolute, never as relative to the domain, and never lists one without the dot. An SRV
-//! `target` was sent with the dot only, and was listed and served as sent.
+//! `target` was sent with the dot only, and was listed and served as sent. Observed against the
+//! live API of Yandex 360 on 2026-12-07 (the `forms` probe of plain requests): `@` sent as a
+//! CNAME `target` or an MX `exchange` was stored, listed and served as `.`, the root, not as the
+//! domain, so the client never sends `@` in a value; a target inside the domain and the domain
+//! itself, sent absolute with the dot, were stored, listed and served as sent, for CNAME, MX,
+//! NS and SRV; a target in upper case and an AAAA address in upper case were listed in lower
+//! case; three A records of one name were listed in the order of their creates.
 //!
 //! (2) NS. Observed: `{"type":"NS","name":...,"target":"ns.example.net.","ttl":300}` was
 //! answered `200` and listed with `target`; the same record with `nsdname` in place of
@@ -67,9 +73,22 @@
 //! answered `200`, listed with the same three fields, the value without quotes, and served as
 //! `0 issue "letsencrypt.org"`. The pages disagree with this twice, and the code follows the
 //! observation: they describe `value` as "enclosed in double quotes", and they say the edit
-//! request has no CAA fields. The value is therefore sent as it is, without quotes; a value
-//! with quotes around it was not sent, and one found in a listing is read as the quoted text it
-//! is. An edit of a CAA record was not tried, so none is sent (below).
+//! request has no CAA fields. Observed against the live API of Yandex 360 on 2026-12-07 (the
+//! `caa` probe of plain requests, and `live_yandex_360_assumptions`):
+//! - a value sent between double quotes (`"ca.example.net"`) was accepted with the quotes as
+//!   part of the value: listed escaped and without its last quote (`\"ca.example.net\`), as a
+//!   TXT text is, and served as `0 issue "\"ca.example.net\""`. So the value is sent as it
+//!   is, without quotes, and a listed value with a quote or a backslash is not read as a value;
+//! - an edit with `flag`, `tag` and `value` restated and another `ttl` was `200`, listed and
+//!   served with the new TTL and the same value; an edit with another value was `200` as well;
+//!   an edit without the CAA fields was refused, `400` "flag invalid". So an edit of a CAA
+//!   record states its three fields, as for every other type;
+//! - the tags `issue`, `issuewild` and `iodef` and the flags 0, 1 and 128 were accepted; the
+//!   tag `tbs` and the tag `ISSUE` were refused, `400` "tag invalid";
+//! - values with `;` alone, `=` alone, `;` and `=` (`ca.example.net;account=zwlive`) were
+//!   accepted and served as sent; every value with a space was refused, `400` "value invalid"
+//!   (`ca.example.net; account=zwlive`, `ca.example.net zwlive`, and on 2026-12-06
+//!   `ca.example.net; account=zw-live` with the flag 128 and the tag `issuewild`).
 //!
 //! (4) TXT. See [`read_text`] and [`unsendable_text`]: the value is sent as it is and listed
 //! in an escaped form without quotes around it.
@@ -82,22 +101,11 @@
 //!
 //! - host names: never the root (`.`, a null MX or an SRV "no service": not observed) and never
 //!   with a backslash escape;
-//! - CAA: flag 0 to 255, any tag the record model accepts, and a value of printable ASCII
-//!   without `"` and `\`, not empty, with no space at either end (the API removes those from a
-//!   TXT text). How the API treats a quote or a backslash inside is not established. Accepted
-//!   by the live API were values of letters and dots with flag 0 and the tag `issue`
-//!   (`letsencrypt.org`, `pki.example.net`). Observed against the live API of Yandex 360 on
-//!   2026-12-06 (`live_yandex_360_assumptions`): a create of
-//!   `128 issuewild "ca.example.net; account=zw-live"` was refused with `400` "value invalid";
-//!   which of the flag, the tag and the value's `;`, space and `=` the API refuses was not told
-//!   apart. The client still sends such a value, since the rule is not known: where the API
-//!   does not take it, the refusal is the API's (`Error::Rejected`), and of a set with several
-//!   new values the ones created before it stay;
+//! - CAA: flag 0 to 255, one of the tags `issue`, `issuewild` and `iodef` (the API refuses
+//!   others, note 3), and a value of printable ASCII without a space (refused by the API, note
+//!   3), `"` and `\` (stored as part of the value, or not observed), not empty. A flag other than
+//!   0, 1 and 128 was not tried; it is sent, and a refusal is the API's (`Error::Rejected`);
 //! - TXT: what [`unsendable_text`] refuses.
-//!
-//! An existing CAA record is not changed in place: a TTL change of CAA records that stay is
-//! refused with `Error::InvalidInput` before any write (`PerRecord::check_plan`). Replacing CAA
-//! values works by creating and deleting records.
 //!
 //! The API documents no disabled record, no comment and no other attribute the model does not
 //! carry, and the listings observed held none; the per-record TTL is the one, and the layer
@@ -105,9 +113,10 @@
 //! record (design section 3.6). An edit that changes only the TTL states the record's value
 //! again, as a create would state it ([`kept_fields`]): the fields as they were read, except
 //! the `text` of a TXT record, which the listing states escaped and a write takes as it is, so
-//! the edit sends the decoded text. A TXT record whose listed text the client cannot decode
-//! cannot be given another TTL: the write is refused with `Error::InvalidInput` before any
-//! request, and the set has to be deleted and created again.
+//! the edit sends the decoded text. A TXT record whose listed text the client cannot decode,
+//! and a CAA record whose listed value holds a quote or a backslash, cannot be given another
+//! TTL: the write is refused with `Error::InvalidInput` before any request, and the set has to
+//! be deleted and created again.
 
 use std::collections::BTreeMap;
 
@@ -140,6 +149,12 @@ const NOT_TXT: TxtDialect = TxtDialect::Raw;
 // is not known either; 255 octets is the length of one character-string, which is as far as
 // the client goes.
 const MAX_TEXT: usize = 255;
+
+/// The CAA tags the client sends: those the API was seen to accept.
+// Observed against the live API of Yandex 360 on 2026-12-07 (the `caa` probe of plain requests):
+// `issue`, `issuewild` and `iodef` were accepted; `tbs` and `ISSUE` were refused, `400`, code 3,
+// "tag invalid" (module documentation, note 3).
+const CAA_TAGS: &[&str] = &["issue", "issuewild", "iodef"];
 
 /// Whether the client maps the fields of `rtype` (see the module documentation).
 fn mapped(rtype: RecordType) -> bool {
@@ -250,7 +265,8 @@ fn read_srv(fields: &Fields) -> RecordData {
 /// The value is the property value itself, without quotes, as the API was seen to list it. A
 /// value with quotes around it, the form the pages describe, is read as quoted text. A value
 /// without quotes around it that holds a quote or a backslash is kept as non-canonical data:
-/// whether the API escapes them there, as it does in a TXT text, is not established.
+/// the API lists a quote of the value escaped and drops a last one (module documentation, note
+/// 3), so such a listing does not state the value whole.
 // Source: Create, List: `flag` ("flag for a CAA record", an integer), `tag` ("tag for a CAA
 // record"), `value` ("a CAA record enclosed in double quotes, for example `"ca.example.net"`").
 // Observed against the live API of Yandex 360 on 2026-12-06 (module documentation, note 3): a
@@ -492,22 +508,22 @@ fn write_srv(data: &RecordData) -> Option<Fields> {
     })
 }
 
-/// CAA: `flag`, `tag`, and the value itself, without quotes, as `value`.
+/// CAA: `flag`, `tag`, and the value itself, without quotes, as `value`; `None` for a tag
+/// other than [`CAA_TAGS`] and for a value with a space, `"` or `\`.
 // Source: Create: `flag`, `tag`, `value` ("a CAA record enclosed in double quotes, for example
 // `"ca.example.net"`").
-// Observed against the live API of Yandex 360 on 2026-12-06 (module documentation, note 3): the
-// value sent without quotes was stored, listed without quotes and served as the property
-// value. The pages' quotes are not sent: what the API does with them was not observed.
+// Observed against the live API of Yandex 360 on 2026-12-06 and 2026-12-07 (module
+// documentation, note 3): the value sent without quotes was stored, listed without quotes and
+// served as the property value; quotes sent around it became part of the value; a value with a
+// space was refused, "value invalid", and a tag other than these three, "tag invalid".
 fn write_caa(data: &RecordData) -> Option<Fields> {
     let caa = Caa::from_data(data).ok()?;
     let plain = !caa.value.is_empty()
         && caa
             .value
             .iter()
-            .all(|&b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
-        && caa.value.first() != Some(&b' ')
-        && caa.value.last() != Some(&b' ');
-    if !plain {
+            .all(|&b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\');
+    if !plain || !CAA_TAGS.contains(&caa.tag.as_str()) {
         return None;
     }
     let value = String::from_utf8(caa.value).ok()?;
@@ -562,31 +578,36 @@ impl RrsetBase for Yandex360 {
 /// The fields of an edit that keeps the value of `record` and changes its TTL: what a create
 /// of the same record would send.
 ///
-/// For every type but TXT and CAA these are the fields as the listing stated them. The `text`
-/// of a TXT record is listed escaped and taken as it is by a write, so the edit sends the
-/// decoded text; sending the listed form would store its backslashes as part of the value. A
-/// text the client cannot decode ([`read_text`]) has no form it could send, and a CAA record
-/// is not edited at all: both are `Error::InvalidInput`.
-// Source: Edit, request body: `text` among its fields, no `flag`, `tag` or `value`.
+/// For every type but TXT these are the fields as the listing stated them. The `text` of a TXT
+/// record is listed escaped and taken as it is by a write, so the edit sends the decoded text;
+/// sending the listed form would store its backslashes as part of the value. A text the client
+/// cannot decode ([`read_text`]) has no form it could send, and neither has a CAA value listed
+/// with a quote or a backslash, which the API states escaped (module documentation, note 3):
+/// both are `Error::InvalidInput`.
+// Source: Edit, request body: `text` among its fields, no `flag`, `tag` or `value`; the live API
+// takes and requires them (module documentation, note 3).
 // Observed against the live API of Yandex 360 on 2026-12-06 (creates of TXT records and the
 // listing afterwards, see [`read_text`]): a create takes `text` as the value itself and the
 // listing states it escaped. An edit takes `text` the same way: the run of
 // `live_yandex_360_assumptions` of that day changed the TTL of a TXT set with a quote, a
 // backslash and text outside ASCII by edits carrying the decoded values, and the set read back
-// equal and was served so by the name servers. The create page says of its own request what the edit page says
-// about the CAA fields, and the live API accepted them in a create (module documentation, note
-// 3), so the edit may take them as well; no edit of a CAA record was tried, and until one is,
-// none is sent.
+// equal and was served so by the name servers. Observed against the live API of Yandex 360 on
+// 2026-12-07 (the `caa` probe of plain requests): an edit of a CAA record with its `flag`, `tag`
+// and `value` restated and another `ttl` was `200`, and the record kept its value; without the
+// CAA fields it was refused, `400` "flag invalid".
 fn kept_fields(rtype: RecordType, record: &Record) -> Result<Fields, Error> {
     let refused = |text: &'static str| Error::InvalidInput {
         detail: Detail::constant(text),
         code: None,
         maybe_applied: false,
     };
-    if rtype == RecordType::CAA {
+    if rtype == RecordType::CAA
+        && Fields::text_of(record.fields.value.as_ref()).is_none_or(|v| v.contains(['"', '\\']))
+    {
         return Err(refused(
-            "the provider's edit call documents no CAA fields, so the TTL of an existing CAA \
-             record is not changed; delete the rrset and create it again",
+            "the provider lists a CAA record of this rrset with a quote or a backslash in its \
+             value, a form the client cannot state back, so its TTL cannot be changed in place; \
+             delete the rrset and create it again",
         ));
     }
     if rtype != RecordType::TXT {
@@ -796,8 +817,8 @@ impl PerRecord for Yandex360 {
     }
 
     /// Refuses, before the first write, a plan with an edit the client does not send: a TTL
-    /// change of a CAA record, or of a TXT record whose listed text it cannot decode
-    /// ([`kept_fields`]).
+    /// change of a TXT record whose listed text it cannot decode, or of a CAA record whose
+    /// listed value holds a quote or a backslash ([`kept_fields`]).
     fn check_plan(
         &self,
         _zone: &DomainName,
@@ -1196,8 +1217,13 @@ mod tests {
             ),
             (
                 RecordType::CAA,
-                "128 issuewild \"ca.example.net; account=1\"",
-                json!({"flag": 128, "tag": "issuewild", "value": "ca.example.net; account=1"}),
+                "128 issuewild \"ca.example.net;account=1\"",
+                json!({"flag": 128, "tag": "issuewild", "value": "ca.example.net;account=1"}),
+            ),
+            (
+                RecordType::CAA,
+                "0 iodef \"mailto:security@example.net\"",
+                json!({"flag": 0, "tag": "iodef", "value": "mailto:security@example.net"}),
             ),
             (RecordType::TXT, "\"v1\"", json!({"text": "v1"})),
             (
@@ -1270,6 +1296,11 @@ mod tests {
             (RecordType::CAA, "0 issue \"a\\\"b\""),
             (RecordType::CAA, "0 issue \"a\\\\b\""),
             (RecordType::CAA, "0 issue \" a\""),
+            // Refused by the live API on 2026-12-07 (module documentation, note 3): a space
+            // inside the value, a tag other than `issue`, `issuewild` and `iodef`.
+            (RecordType::CAA, "0 issue \"ca.example.net; account=1\""),
+            (RecordType::CAA, "0 issue \"ca.example.net zw\""),
+            (RecordType::CAA, "0 tbs \"zw\""),
             (RecordType::TLSA, "3 1 1 0a1b"),
         ] {
             assert!(

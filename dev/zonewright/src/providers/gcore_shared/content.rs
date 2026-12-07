@@ -37,23 +37,71 @@
 //! without a trailing dot: the API spells every name that way (owner names, zone names), and
 //! dns-update strips a trailing dot when it reads one.
 //!
+//! # The TXT string at Gcore ([`TxtForm::Escaped`])
+//!
+//! Observed against the live API of Gcore on 2026-12-07 (plain requests: `POST
+//! /v2/zones/{zone}/{name}/TXT` with `{"ttl":120,"resource_records":[{"content":[<one
+//! string>]}]}`, then the `content` a `GET` of the rrset listed and what the zone's name server
+//! served):
+//!
+//! - `plain`, `two words`, `semi;colon k=v`, `two  spaces`, ` lead and trail ` (the spaces at
+//!   the ends kept) and `a"b` (a bare double quote) were listed as sent and served as that one
+//!   string;
+//! - a backslash is an escape character: `a\b` was listed as sent and served as `ab`, `a\\b` as
+//!   `a\b`, `a\"b` as `a"b`, `x\;y` as `x;y`, `\065BC` as `ABC`, `caf\195\169` as the octets of
+//!   `café`, `tab\009end` with a tab octet; the listing states the content exactly as sent, the
+//!   escapes not normalized;
+//! - raw UTF-8 (`café`) was listed as sent and served as its octets;
+//! - a content that begins and ends with a double quote loses that pair when it is written:
+//!   `"quoted words"` was listed as `quoted words` and served so, `"part one" "part two"` was
+//!   listed as `part one" "part two` and served as that one string, a lone `"` was listed and
+//!   served as the empty string; written as `\"quoted words\"` it was listed as sent and served
+//!   as `"quoted words"`, with its quotes;
+//! - 300 octets were listed whole and served as strings of at most 255 octets;
+//! - two strings in one `content` array were refused with `400`: one string per record.
+//!
+//! So a value is written as one string with every `\` written `\\`, every `"` written `\"`
+//! (which also keeps a value that begins and ends with a quote from losing them), every control
+//! octet other than NUL as `\DDD` (this relies on the one observation of `\009`), and every other
+//! character as it is (printable ASCII and UTF-8 raw). Not written, because nothing establishes
+//! it: the empty value (only a lone `"` was seen to give one), a value with a NUL octet, and a
+//! value that is not UTF-8. The length is not bounded by the client: a longer string than the
+//! 300 octets observed is left to the API. A listed string is read by the same rules: `\DDD`
+//! (at most 255) is that octet, `\` before any other printable ASCII character that is not a digit
+//! is that character, anything else as it is. A listed string that the observations do not
+//! settle is non-canonical data (design section 4.9), never a value: one that begins or ends
+//! with a bare `"` (the API removes such a pair when it is written, so how a listed one is served
+//! is not known), one with a raw control character, a `\` at its end, before a non-ASCII
+//! character, or before digits that are not an octet in three digits.
+//!
+//! # The TXT string at EdgeCenter ([`TxtForm::Plain`])
+//!
+//! None of the Gcore observations above is assumed to hold at EdgeCenter, whose API was not
+//! observed: the string is the value's bytes, and only the values below are written.
+//!
+//! # What is not sent
+//!
 //! What no source establishes is not sent ([`write`] gives `None`, the record layer answers
 //! `Error::InvalidInput`), unless the rrset already holds the value, which is then written back
 //! exactly as the API returned it:
 //!
-//! - escapes: no source says how the API treats `"` or `\` inside a string, so a TXT or CAA value
+//! - escapes: no source says how the API treats `"` or `\` inside a CAA string, so a CAA value
 //!   with either, or with a byte outside printable ASCII, and a name with an escaped octet are not
-//!   sent; neither is TXT text with leading or trailing spaces (it could be trimmed);
-//! - TXT values over 255 octets: whether the API splits or refuses a longer string is not
-//!   documented, and a record with several strings has no documented form;
+//!   sent; at EdgeCenter neither is such a TXT value, nor TXT text with leading or trailing
+//!   spaces (it could be trimmed); at Gcore the TXT values listed above;
+//! - at EdgeCenter, TXT values over 255 octets: whether the API splits or refuses a longer string
+//!   is not documented, and a record with several strings has no documented form;
 //! - the root name as a target.
 //!
 //! Content the client cannot read in this way (an element of another JSON type, a string with
 //! whitespace, a quote or a backslash where the type has no text field, the wrong number of
 //! elements) is kept as non-canonical data (design section 4.9), its text being the JSON array.
 
+use std::fmt::Write as _;
+
 use serde_json::Value;
 
+use super::TxtForm;
 use crate::name::TargetName;
 use crate::record::{Caa, Mx, RecordData, RecordType, Srv, Txt};
 
@@ -93,23 +141,99 @@ pub(super) fn opaque(content: &[Value]) -> RecordData {
     RecordData::non_canonical(&serde_json::to_string(content).unwrap_or_default())
 }
 
-/// The value of TXT content: one string, whose bytes are the value. `None` for any other form
-/// (no source gives one).
+/// The value of TXT content: one string, read by the rules of `form` (module documentation).
+/// `None` for any other form (no source gives one; Gcore refuses two strings, observed on
+/// 2026-12-07) and for a string those rules do not settle.
 // Source: lego's fixture `create_rrset-request.json` (`"content": ["ADw2sEd8…"]`) and its reading
 // of `content[0]`; dns-update `DnsRecord::TXT(content) => [String(content)]`; the EdgeCenter
 // certbot plugin `record_content()` reads `content[0]`.
-pub(super) fn read_txt(content: &[Value]) -> Option<Txt> {
+pub(super) fn read_txt(form: TxtForm, content: &[Value]) -> Option<Txt> {
     match content {
-        [Value::String(text)] => Txt::new(text.as_bytes()).ok(),
+        [Value::String(text)] => match form {
+            TxtForm::Plain => Txt::new(text.as_bytes()).ok(),
+            TxtForm::Escaped => unescape(text).and_then(|bytes| Txt::new(bytes).ok()),
+        },
         _ => None,
+    }
+}
+
+/// The octets a listed Gcore string is served as, or `None` where the observations do not settle
+/// it (module documentation).
+fn unescape(text: &str) -> Option<Vec<u8>> {
+    if text.starts_with('"') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    // Whether the last character read was a bare `"`.
+    let mut bare_quote_last = false;
+    while let Some(c) = chars.next() {
+        bare_quote_last = c == '"';
+        match c {
+            '\\' => {
+                let next = chars.next()?;
+                if next.is_ascii_digit() {
+                    let mut octet = next.to_digit(10)?;
+                    for _ in 0..2 {
+                        let digit = chars.next_if(char::is_ascii_digit)?.to_digit(10)?;
+                        octet = octet * 10 + digit;
+                    }
+                    out.push(u8::try_from(octet).ok()?);
+                } else if next.is_ascii_graphic() || next == ' ' {
+                    out.push(u8::try_from(next).ok()?);
+                } else {
+                    return None;
+                }
+            }
+            c if c.is_ascii_control() => return None,
+            c => {
+                let mut buffer = [0; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+    }
+    if bare_quote_last {
+        return None;
+    }
+    Some(out)
+}
+
+/// A value as Gcore's string (module documentation): `\` and `"` escaped, control octets other
+/// than NUL as `\DDD`, everything else as it is. `None` for an empty value, a NUL octet and data
+/// that is not UTF-8.
+fn escape(value: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(value).ok().filter(|t| !t.is_empty())?;
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '\0' => return None,
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\{:03}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// The string of a new TXT record holding `value`, or `None` when the client does not write it
+/// (module documentation).
+pub(super) fn write_txt(form: TxtForm, value: &Txt) -> Option<String> {
+    match form {
+        TxtForm::Plain => plain(value.as_bytes(), MAX_STRING),
+        TxtForm::Escaped => escape(value.as_bytes()),
     }
 }
 
 /// A record's value as `RecordData`: canonical where the content has the form of its type,
 /// non-canonical otherwise.
-pub(super) fn read(rtype: RecordType, content: &[Value]) -> RecordData {
+pub(super) fn read(form: TxtForm, rtype: RecordType, content: &[Value]) -> RecordData {
     let canonical = match rtype {
-        RecordType::TXT => read_txt(content).and_then(|value| value.to_data().ok()),
+        RecordType::TXT => read_txt(form, content).and_then(|value| value.to_data().ok()),
         RecordType::CAA => match content {
             [flags, Value::String(tag), Value::String(value)] => number(flags)
                 .and_then(|flags| u8::try_from(flags).ok())
@@ -164,7 +288,7 @@ fn name(target: &TargetName) -> Option<Value> {
 
 /// The `content` of a new record holding `data`, or `None` when the client cannot send it (see
 /// the module documentation).
-pub(super) fn write(rtype: RecordType, data: &RecordData) -> Option<Vec<Value>> {
+pub(super) fn write(form: TxtForm, rtype: RecordType, data: &RecordData) -> Option<Vec<Value>> {
     if !data.is_canonical() {
         return None;
     }
@@ -198,7 +322,7 @@ pub(super) fn write(rtype: RecordType, data: &RecordData) -> Option<Vec<Value>> 
         }
         RecordType::TXT => {
             let txt = Txt::from_data(data).ok()?;
-            Some(vec![Value::String(plain(txt.as_bytes(), MAX_STRING)?)])
+            Some(vec![Value::String(write_txt(form, &txt)?)])
         }
         _ => None,
     }
@@ -208,8 +332,8 @@ pub(super) fn write(rtype: RecordType, data: &RecordData) -> Option<Vec<Value>> 
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{read, write};
-    use crate::record::{RecordData, RecordType};
+    use super::{TxtForm, read, read_txt, write, write_txt};
+    use crate::record::{RecordData, RecordType, Txt};
 
     fn content(value: Value) -> Vec<Value> {
         match value {
@@ -251,9 +375,11 @@ mod tests {
             (RecordType::TXT, "\"v=spf1 -all\"", json!(["v=spf1 -all"])),
         ] {
             let data = RecordData::parse(rtype, text).unwrap();
-            let sent = write(rtype, &data).unwrap();
-            assert_eq!(Value::Array(sent.clone()), wire, "{rtype} {text}");
-            assert_eq!(read(rtype, &sent), data, "{rtype} {text}");
+            for form in [TxtForm::Plain, TxtForm::Escaped] {
+                let sent = write(form, rtype, &data).unwrap();
+                assert_eq!(Value::Array(sent.clone()), wire, "{rtype} {text}");
+                assert_eq!(read(form, rtype, &sent), data, "{rtype} {text}");
+            }
         }
     }
 
@@ -261,11 +387,19 @@ mod tests {
     fn names_with_a_trailing_dot_and_numbers_as_strings_are_read() {
         let mx = RecordData::parse(RecordType::MX, "10 mail.example.org.").unwrap();
         assert_eq!(
-            read(RecordType::MX, &content(json!([10, "mail.example.org."]))),
+            read(
+                TxtForm::Plain,
+                RecordType::MX,
+                &content(json!([10, "mail.example.org."]))
+            ),
             mx
         );
         assert_eq!(
-            read(RecordType::MX, &content(json!(["10", "mail.example.org"]))),
+            read(
+                TxtForm::Plain,
+                RecordType::MX,
+                &content(json!(["10", "mail.example.org"]))
+            ),
             mx
         );
     }
@@ -277,6 +411,7 @@ mod tests {
         let caa = RecordData::parse(RecordType::CAA, "0 issue \"ca.example.net\"").unwrap();
         assert_eq!(
             read(
+                TxtForm::Plain,
                 RecordType::CAA,
                 &content(json!([0, "Issue", "ca.example.net"]))
             ),
@@ -298,14 +433,118 @@ mod tests {
             (RecordType::CAA, json!([256, "issue", "ca"])),
             (RecordType::SRV, json!([-1, 0, 0, "sip.example.org"])),
         ] {
-            let data = read(rtype, &content(wire.clone()));
-            assert!(!data.is_canonical(), "{rtype} {wire}");
-            assert_eq!(data.as_str(), wire.to_string(), "{rtype} {wire}");
+            for form in [TxtForm::Plain, TxtForm::Escaped] {
+                let data = read(form, rtype, &content(wire.clone()));
+                assert!(!data.is_canonical(), "{rtype} {wire}");
+                assert_eq!(data.as_str(), wire.to_string(), "{rtype} {wire}");
+            }
         }
     }
 
     #[test]
-    fn what_no_source_establishes_is_not_sent() {
+    fn what_no_source_establishes_is_not_sent_in_either_form() {
+        for (rtype, text) in [
+            (RecordType::TXT, "\"\""),
+            (RecordType::TXT, "\"a\\000b\""),
+            (RecordType::TXT, "\"\\255\""),
+            (RecordType::CAA, "0 issue \"a\\\"b\""),
+            (RecordType::MX, "0 ."),
+            (RecordType::CNAME, "we\\.ird.example.org."),
+            (RecordType::PTR, "host.example.org."),
+        ] {
+            let data = RecordData::parse(rtype, text).unwrap();
+            for form in [TxtForm::Plain, TxtForm::Escaped] {
+                assert_eq!(write(form, rtype, &data), None, "{form:?} {rtype} {text}");
+            }
+        }
+    }
+
+    /// Each value of the observations of 2026-12-07 (module documentation) is written so that
+    /// Gcore serves it, and the listed string reads back as the value.
+    #[test]
+    fn gcore_strings_escape_as_observed() {
+        let long = "x".repeat(300);
+        for (value, string) in [
+            ("plain", "plain"),
+            ("two words", "two words"),
+            ("semi;colon k=v", "semi;colon k=v"),
+            ("two  spaces", "two  spaces"),
+            (" lead and trail ", " lead and trail "),
+            ("a\"b", "a\\\"b"),
+            ("a\\b", "a\\\\b"),
+            ("caf\u{e9}", "caf\u{e9}"),
+            ("tab\tend", "tab\\009end"),
+            ("\"quoted words\"", "\\\"quoted words\\\""),
+            (
+                "\"part one\" \"part two\"",
+                "\\\"part one\\\" \\\"part two\\\"",
+            ),
+            ("\"", "\\\""),
+            (long.as_str(), long.as_str()),
+        ] {
+            let txt = Txt::new(value.as_bytes()).unwrap();
+            let written = write_txt(TxtForm::Escaped, &txt).unwrap();
+            assert_eq!(written, string, "{value:?}");
+            let content = vec![Value::String(written)];
+            assert_eq!(read_txt(TxtForm::Escaped, &content), Some(txt.clone()));
+            let data = txt.to_data().unwrap();
+            assert_eq!(
+                write(TxtForm::Escaped, RecordType::TXT, &data),
+                Some(content.clone())
+            );
+            assert_eq!(read(TxtForm::Escaped, RecordType::TXT, &content), data);
+        }
+    }
+
+    /// A string another writer stored reads as what Gcore's name servers serve, as observed on
+    /// 2026-12-07; a string the observations do not settle is not a value.
+    #[test]
+    fn gcore_strings_read_as_served() {
+        for (listed, served) in [
+            ("a\\b", &b"ab"[..]),
+            ("a\\\\b", b"a\\b"),
+            ("a\\\"b", b"a\"b"),
+            ("x\\;y", b"x;y"),
+            ("\\065BC", b"ABC"),
+            ("caf\\195\\169", "caf\u{e9}".as_bytes()),
+            ("tab\\009end", b"tab\tend"),
+            ("a\"b", b"a\"b"),
+            ("part one\" \"part two", b"part one\" \"part two"),
+            ("", b""),
+        ] {
+            let content = vec![Value::String(listed.to_owned())];
+            assert_eq!(
+                read_txt(TxtForm::Escaped, &content),
+                Some(Txt::new(served).unwrap()),
+                "{listed:?}"
+            );
+        }
+        for listed in [
+            "\"quoted words\"",
+            "\"",
+            "\"lead",
+            "trail\"",
+            "end\\",
+            "\\12x",
+            "\\256",
+            "\\\u{e9}",
+            "raw\ttab",
+            "x\\\u{1}",
+        ] {
+            let content = vec![Value::String(listed.to_owned())];
+            assert_eq!(read_txt(TxtForm::Escaped, &content), None, "{listed:?}");
+            assert!(!read(TxtForm::Escaped, RecordType::TXT, &content).is_canonical());
+        }
+        // EdgeCenter's form reads the string as it is.
+        let content = vec![Value::String("a\\b".to_owned())];
+        assert_eq!(
+            read_txt(TxtForm::Plain, &content),
+            Some(Txt::new(&b"a\\b"[..]).unwrap())
+        );
+    }
+
+    #[test]
+    fn what_no_source_establishes_is_not_sent_at_edgecenter() {
         for (rtype, text) in [
             (RecordType::TXT, "\"quo\\\"te\""),
             (RecordType::TXT, "\"back\\\\slash\""),
@@ -319,10 +558,10 @@ mod tests {
             (RecordType::DNAME, "other.example.net."),
         ] {
             let data = RecordData::parse(rtype, text).unwrap();
-            assert_eq!(write(rtype, &data), None, "{rtype} {text}");
+            assert_eq!(write(TxtForm::Plain, rtype, &data), None, "{rtype} {text}");
         }
         let long = format!("\"{}\"", "x".repeat(256));
         let data = RecordData::parse(RecordType::TXT, &long).unwrap();
-        assert_eq!(write(RecordType::TXT, &data), None);
+        assert_eq!(write(TxtForm::Plain, RecordType::TXT, &data), None);
     }
 }

@@ -20,7 +20,10 @@
 //!   name whose leftmost label begins with an underscore, as a challenge name does, was observed
 //!   to need no subdomain. At another name that is not a subdomain yet the create is answered
 //!   `404`; the subdomain is then added, the TXT record the provider puts at a new subdomain is
-//!   deleted, and the create is sent once more (`subdomains.rs`);
+//!   deleted, and the create is sent once more (`subdomains.rs`). A refusal `409`
+//!   `dns_record_exists` (the value exists already, created by another writer after the read)
+//!   is followed by a new read: when the value is there now the add is done, otherwise the
+//!   refusal is the error;
 //! - delete: `DELETE /v2/domains/{name}/dns-records/{id}`. An answer "not found" says that the
 //!   record, or the whole domain with it, is gone; a domain deleted and created again could hold
 //!   the value under a new identifier, so it counts as done only after a new read finds no record
@@ -49,12 +52,20 @@
 //! So the client sends a value that the API was seen to store as it is, and refuses every other
 //! before any request ([`sendable`]): 1 or more printable ASCII octets (0x20 to 0x7E) without
 //! `"` and `\`, with no space at either end (the provider would store another value than the
-//! one asked for, and a later removal would not find it) and no two spaces in a row (what the
-//! API does with those was not observed). The rule is the same for the TXT value operations
-//! and for a TXT value of `set_rrset`; `Capabilities::txt_plain_only` is false. A value longer
-//! than 255 octets is sent as one `value`, as the 300 letters were, and reads back as the one
-//! value it is; a length the API refuses (300 is the longest observed) is the API's refusal,
-//! with nothing written. A value read from the listing is taken as it is stated, compared and
+//! one asked for, and a later removal would not find it) and no two spaces in a row. Observed
+//! against the live API of Timeweb Cloud on 2026-12-07 (probe of plain requests, the zone's
+//! listing, and every name server once all four had the change): `two  spaces`, `three   spaces`
+//! and `a  b  c  d` were accepted with `201` and listed as sent, and every name server served
+//! them with each run of spaces as one space (`"two spaces"`). The DNS does not carry the value
+//! that was asked for, so the client refuses it. A tab, the octet 0x01 and 0x7f were refused
+//! with `400` `validation_error`; values of 255, 256, 512, 1024 and 2048 octets were stored and
+//! served as sent, in strings of 255; one of 4096 octets was refused with `400`
+//! `validation_error`. A length between 2049 and 4095 octets was not tried: the client sends it,
+//! and a refusal is the API's, with nothing written.
+//!
+//! The rule is the same for the TXT value operations and for a TXT value of `set_rrset`;
+//! `Capabilities::txt_plain_only` is false. A value longer than 255 octets is sent as one
+//! `value` and reads back as the one value it is. A value read from the listing is taken as it is stated, compared and
 //! removed like any other.
 
 use crate::error::Error;
@@ -120,6 +131,13 @@ pub(super) fn sendable(value: &Txt) -> bool {
         && !bytes.windows(2).any(|pair| pair == b"  ")
 }
 
+/// Whether `error` is the provider's answer to a create of a record that exists already:
+/// `409` with the code `dns_record_exists` (observed on 2026-12-07, see `create` below).
+fn record_exists(error: &Error) -> bool {
+    matches!(error, Error::Rejected { status: Some(409), code: Some(code), .. }
+        if code.as_str() == "dns_record_exists")
+}
+
 impl PerRecord for TimewebCloud {
     /// The record's identifier; the listing's schema allows a record without one, which can be
     /// read but not deleted.
@@ -173,7 +191,28 @@ impl PerRecord for TimewebCloud {
             ttl,
             ..NewRecord::default()
         };
-        self.create_at(zone, name, &record).await
+        match self.create_at(zone, name, &record).await {
+            Err(refusal) if record_exists(&refusal) => {
+                // Observed against the live API of Timeweb Cloud on 2026-12-07
+                // (`live_timeweb_cloud_assumptions`): of two clients of different contexts
+                // adding one value at one name at once, one create was answered `201` and the
+                // other `409` `dns_record_exists` "Record already exists"; the value was then
+                // at the name once. The API refuses a TXT record that exists already, so the
+                // value may have been created by another writer after the read: a new read
+                // decides. When the value is there the add is done as asked (the value layer
+                // reports `Created` or `Appended`, not `AlreadyPresent`); otherwise the
+                // refusal stands.
+                let PerRecordRead::Records(now) = self.read(zone, name).await? else {
+                    return Err(refusal);
+                };
+                if now.iter().any(|r| r.value.as_ref() == Some(value)) {
+                    Ok(())
+                } else {
+                    Err(refusal)
+                }
+            }
+            outcome => outcome,
+        }
     }
 
     async fn delete(

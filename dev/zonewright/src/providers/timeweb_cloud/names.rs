@@ -29,9 +29,8 @@
 //!
 //! A record states its owner in `data.subdomain`, and the description gives that field two
 //! forms: the listing's record schema (`dns-record`) describes it as the subdomain with the
-//! example `sub.somedomain.ru`, a full name; the `v2` record schema (`dns-record-v2`) as "only
-//! the subdomain without the main domain, `sub` for `sub.example.com`", absent at the domain
-//! itself. A name without a trailing dot that ends with the zone's name reads both ways:
+//! example `sub.somedomain.ru`, a full name; the `v2` record schema (`dns-record-v2`) as a name
+//! relative to the record's `fqdn` (see "Relative to what"). A name without a trailing dot that ends with the zone's name reads both ways:
 //! `www.example.org` in `example.org` is `www.example.org.` as a full name and
 //! `www.example.org.example.org.` relative to the zone; `example.org` is the zone itself or
 //! `example.org.example.org.`. Taking either reading on trust would let a record of one name be
@@ -133,22 +132,42 @@
 //!
 //! # Relative to what
 //!
-//! A relative name is read relative to the zone in every listing, also in the listing of a
-//! subdomain. Assumption, from the wording of the `v2` record schema: "Имя поддомена (только
-//! поддомен без основного домена, например `sub` для `sub.example.com`)" ("the name of the
-//! subdomain, only the subdomain without the main domain, for example `sub` for
-//! `sub.example.com`", `dns-record-v2`, `data.subdomain`, in
-//! <https://timeweb.cloud/api-docs-data/bundle.json>): the part left out is the main domain,
-//! not the subdomain whose listing it is. The live API was not seen to state a relative name in
-//! the listing of a name below the zone at all (see above), so this stays an assumption about a
-//! form that may not occur (design section 13.4, item 28). If the listing
-//! of a subdomain stated names relative to that subdomain instead, `www` in the listing of
-//! `www.example.org` would be `www.www.example.org` and not `www.example.org`. That reading
-//! cannot place a record silently at a name of the client's reading wherever a listing shows
-//! evidence of it, since each such evidence is `Error::Protocol` above: a record at the listed
-//! subdomain itself would be stated without a name; a record below it as a name that is not at
-//! or below the subdomain in the zone's reading (`x` in the listing of `www.example.org`); and
-//! a record that the zone's listing also shows would be placed at two names.
+//! The description, as read on 2026-12-07 (<https://timeweb.cloud/api-docs-data/bundle.json>,
+//! OpenAPI `1.0.0`; an earlier wording that this file quoted, "only the subdomain without the
+//! main domain", is no longer there), makes a stated name relative to the record's own `fqdn`:
+//! `dns-record-v2` `data.subdomain`, "Имя записи относительно `fqdn`, например `sub` для
+//! `sub.example.com` или `mail._domainkey`. Для записей самого `fqdn` это поле отсутствует в
+//! ответе" ("the record's name relative to `fqdn`, for example `sub` for `sub.example.com` or
+//! `mail._domainkey`; for the records of `fqdn` itself the field is absent from the answer");
+//! `fqdn`, "Домен, относительно которого указано `data.subdomain`" ("the domain relative to
+//! which `data.subdomain` is stated"); and the operation `GET /api/v2/domains/{fqdn}/dns-records`
+//! says that the main domain's listing holds the records of the whole zone with `fqdn` the main
+//! domain and `data.subdomain` the subdomain's name, and a subdomain's listing only that
+//! subdomain's records, without nested subdomains, with `fqdn` the subdomain and no
+//! `data.subdomain`. (The client reads the `v1` listings, whose answers were observed in exactly
+//! these two shapes.)
+//!
+//! Observed against the live API of Timeweb Cloud on 2026-12-06 (the probes' raw listings and the
+//! live tests of that day), for names two and three labels below the zone: the zone's listing
+//! stated the TXT records of `v6.label`, `a.label`, `c.label` and `*.w.label` with
+//! `data.subdomain` that name relative to the zone and `fqdn` the zone, both where `label` was a
+//! subdomain of its own (`a.label`, `c.label`, `*.w.label` beside `w.label`) and where it was not
+//! (`v6.label`, `ttl-min.label` and `ttl-max.label` of `live_timeweb_cloud_probes`); the listing
+//! of each such name stated its records without `data.subdomain` and with `fqdn` that name, and
+//! not the records of the names below it. Both shapes give one owner whether a name is read
+//! relative to the zone or relative to `fqdn`, since there `fqdn` is the zone, or the name is
+//! taken from `fqdn` itself; the client places them so.
+//!
+//! The two readings differ only for a record that states `data.subdomain` beside an `fqdn` other
+//! than the zone, a shape the live API was not seen to give: by the description `x.www` beside
+//! `www.example.org` is `x.www.www.example.org`, relative to the zone it would be
+//! `x.www.example.org`. Such a record is `Error::Protocol`, so neither reading places it. A
+//! record that states a name without `fqdn` in the listing of a subdomain is read relative to the
+//! zone, and every sign that the listing means its own subdomain instead is `Error::Protocol`
+//! above: a record at the listed subdomain itself stated without a name, a record below it named
+//! as something that is not at or below the subdomain in the zone's reading (`x` in the listing
+//! of `www.example.org`), and a record that the zone's listing also shows placed at two names
+//! (design section 13.4, item 28).
 
 use std::collections::HashMap;
 
@@ -297,14 +316,24 @@ fn stated(record: &Record, of: Option<&DomainName>, zone: &DomainName) -> Result
         };
     }
     let fixed = text.ends_with('.');
+    let own = record
+        .fqdn()
+        .map(str::trim)
+        .filter(|stated| !stated.is_empty())
+        .map(DomainName::parse);
+    // A name beside an `fqdn` other than the zone's: the description reads it relative to that
+    // `fqdn`, the client's reading relative to the zone, and the live API was not seen to state
+    // it (module documentation, "Relative to what"). Neither is taken.
+    if !fixed && own.as_ref().is_some_and(|own| own.as_ref() != Ok(zone)) {
+        return Err(protocol(
+            "the provider's listing states a record's name beside a domain other than the zone, \
+             a form the client does not read",
+        ));
+    }
     // A record that states the zone in its own `fqdn` states its name relative to it (module
     // documentation, "The forms the live API was observed to state"): the full reading is not a
     // reading of such a name.
-    let beside_zone = !fixed
-        && record
-            .fqdn()
-            .and_then(|stated| DomainName::parse(stated.trim()).ok())
-            .is_some_and(|stated| stated == *zone);
+    let beside_zone = !fixed && own.is_some();
     let full = DomainName::parse(text)
         .ok()
         .filter(|name| !beside_zone && fits(name, of, zone));
@@ -997,17 +1026,28 @@ mod tests {
         );
         let www = listed(Some("www.example.org"), &[(3, json!("www.example.org"))]);
         assert_eq!(owners(&[zone, www]), Err(ErrorKind::Protocol));
-        // An `fqdn` that is not the zone decides nothing: the name reads two ways as before.
-        let zone = listing(
-            "example.org",
-            vec![beside(1, "a.example.org", "a.example.org")],
+        // A name beside an `fqdn` that is not the zone: the description (read on 2026-12-07)
+        // makes it relative to that `fqdn`, the client's reading to the zone; not observed, so
+        // neither is taken. `x.www` in the listing of `www.example.org` would otherwise be
+        // placed at `x.www.example.org`, where the description says `x.www.www.example.org`.
+        for (of, subdomain, fqdn) in [
+            ("example.org", "a.example.org", "a.example.org"),
+            ("www.example.org", "x.www", "www.example.org"),
+            ("www.example.org", "x", "www.example.org"),
+            ("example.org", "a", "not a name"),
+        ] {
+            let listed = listing(of, vec![beside(1, subdomain, fqdn)]);
+            assert_eq!(
+                owners(&[listed]),
+                Err(ErrorKind::Protocol),
+                "{subdomain} beside {fqdn}"
+            );
+        }
+        // A full name with its trailing dot is the same name in every reading.
+        let www = listing(
+            "www.example.org",
+            vec![beside(1, "x.www.example.org.", "www.example.org")],
         );
-        assert_eq!(
-            owners(&[zone]),
-            Ok(vec![Owner::Ambiguous(
-                dn("a.example.org.example.org"),
-                dn("a.example.org")
-            )])
-        );
+        assert_eq!(owners(&[www]), Ok(vec![at("x.www.example.org")]));
     }
 }

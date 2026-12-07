@@ -109,7 +109,7 @@ struct Shared {
     state: Mutex<State>,
     /// Wakes the task after [`Link::release`].
     wake: Notify,
-    /// Signalled after every step of the task and every hold or release.
+    /// Signaled after every step of the task and every hold or release.
     progress: watch::Sender<()>,
 }
 

@@ -22,14 +22,18 @@ Before 1.0 a breaking change raises the second number. To keep that rare:
   `Operation`, `NameError`, `RecordError`, `RrsetTtl`, `FieldKind`, `JsonShape`, `FieldConstraint`,
   `TypeSet`, `Preconditions`, `TtlSupport`, `ProviderDefaultTtl`, `ValueGuarantee`, `SkipReason`,
   `Expect`, `SetOutcome`, `DeleteOutcome`, `AddOutcome`, `RemoveOutcome`, `SvcParam`, `AnyProvider`,
-  `CnameError`, and in the inspector `Answer` and its variant `Records`, `Condition`, `NsDiscovery`,
-  `NsSource`, `IpFamilies`, `NotAsked`, `AddressRefusal`, `DiscoveryFailure`, `InspectorError` and
-  each of its variants.
+  `CnameError`, and in the inspector `Answer` and its variant `Records`, `ChainEnd` and its
+  variants, `Condition`, `NsDiscovery`, `NsSource`, `IpFamilies`, `NotAsked`, `AddressRefusal`,
+  `DiscoveryFailure`, `InspectorError` and each of its variants.
 - `#[non_exhaustive]` structs: `ProviderMeta`, `ConfigField`, `Capabilities`, `CheckReport`,
   `ZoneCheck`, `ZoneInfo`, `ZoneListing`, `SkippedRrset`, `ContextOptions`, `HttpProxy`, every
   `…Config` and `…Credentials`, `yandex_cloud::AuthorizedKey`, `CnameChain`, `InspectorConfig`,
-  `NameServer`, `WaitOptions`, `ServerReport`, `Report`, `Question`, `Expectation`.
+  `NameServer`, `WaitOptions`, `ServerReport`, `Report`, `Question`, `Expectation`, `Resolution`,
+  `ChainLink`.
 - Exhaustive on purpose: `Mx`, `Srv`, `Caa`, `Tlsa`, `Svcb`.
+- `zonewright-mock`: `Seed`, `Record` and similar data structs are exhaustive on purpose, so tests
+  can write them as literals; a new field is a breaking change of the mock and, with the shared
+  version, a minor release of both crates.
 - The `#[non_exhaustive]` structs that an implementation of `Provider` has to return (`CheckReport`,
   `ZoneCheck`, `ZoneInfo`, `ZoneListing`, `SkippedRrset`) have `new` constructors taking today's
   fields. A field added later gets a default in `new` and a setter, so existing callers keep
@@ -202,8 +206,9 @@ Added later:
 54. **acme-dns adds always report `Accepted`, and its memory is bounded and expires.** Section 11.3.
 55. **Response cap 4 MiB, page limit 1000.** Section 5.4.
 56. **The provider's default TTL has three capability levels.** Section 2.5, `ProviderDefaultTtl`.
-    Timeweb Cloud can request it only for new records; a bool would either overstate it or hide it.
-    The `ttl` setting's spelling is `"provider_default"`, not `null` (section 2.8).
+    Timeweb Cloud could request it only for new records; a bool would either overstate it or hide
+    it. Timeweb Cloud is `Absent` since decision 126. The `ttl` setting's spelling is
+    `"provider_default"`, not `null` (section 2.8).
 57. **An accepted write whose answer cannot be read is `Transient`, also outside a poll.** Section
     3.7. Hetzner's 2xx write answer without a readable action and an action or change with a status
     the client does not know leave the outcome unknown; `Protocol` would tell the caller not to
@@ -758,13 +763,14 @@ Added later:
       command in the documentation only, which is run when somebody remembers it.
 113.  **The number of attempts of a request is not a setting.** Decided by the maintainer on
       2026-12-05. Section 5.3. An application asked for `ContextOptions::max_attempts` to align the
-      crate with its own deadlines, found no recorded decision, and withdrew the request; it is not
-      implemented. The bound stays a private constant of the transport (three attempts, counting the
-      first, for idempotent requests only). An application bounds a call from outside:
-      `connect_timeout` and `request_timeout` bound each attempt, and its own timeout around the
-      call bounds the whole (see the decision on `cancel_safe` below before dropping a call). The
-      rustdoc of `ContextOptions` says what is and is not adjustable; the TLS configuration is the
-      other thing that is not (decision 66).
+      crate with its own deadlines, found no recorded decision, and asked for a caller-supplied TLS
+      configuration as well; it withdrew the second request (decision 66). The first was declined by
+      this decision, which the application accepts; it is not implemented. The bound stays a private
+      constant of the transport (three attempts, counting the first, for idempotent requests only).
+      An application bounds a call from outside: `connect_timeout` and `request_timeout` bound each
+      attempt, and its own timeout around the call bounds the whole (see the decision on
+      `cancel_safe` below before dropping a call). The rustdoc of `ContextOptions` says what is and
+      is not adjustable; the TLS configuration is the other thing that is not (decision 66).
 114.  **The crate does not say whether a dropped or expired write is still in flight.** 2026-12-06.
       Sections 2.6 and 3.2. Asked for by an application whose ACME rows stay due for an hour after a
       call it gave up on. Not implemented: a client keeps no record of its calls, the crate persists
@@ -811,22 +817,25 @@ Added later:
       `i64::MAX`, the former upper bound of DNSimple's `account_id`, arrives as 2^63. Every bound of
       `FieldKind::Integer` lies within −(2^53 − 1) ..= 2^53 − 1 (`FieldKind::MAX_SAFE_INTEGER`),
       checked by a conformance test. Where a client accepts more, the metadata states the bound it
-      can state: DNSimple's `account_id` is bounded at 2^53 − 1 in the metadata while the client's
-      validation still accepts up to `i64::MAX`. Rejected: a string kind for identifiers, which
-      would change what the stored settings hold for `account_id` (a number today).
+      can state: DNSimple's `account_id` is bounded at 2^53 − 1 in the metadata and in the client's
+      validation, which refuses a larger identifier with `Error::Config`; the former bound,
+      `i64::MAX`, is no longer accepted, and no real account id is known to reach 2^53. Rejected: a
+      string kind for identifiers, which would change what the stored settings hold for `account_id`
+      (a number today).
 118.  **Two warnings are capability flags: `list_is_transfer` and `cancel_safe`.** 2026-12-06.
       Sections 2.5 and 3.2. `Capabilities::list_is_transfer` is true where `list_rrsets` is a zone
       transfer (RFC 2136), so that an application can warn its operator: a server may log or refuse
       an AXFR. `Capabilities::cancel_safe` is false where dropping a write can leave the zone in a
       state the client then refuses until a person repairs it (nic.ru: staged changes whose origin
-      the client cannot show; section 11.3), so that an application knows not to cancel a call
-      there. Both are `bool`, like `atomic_rrset_write` and `asynchronous` next to them, and both
-      are set for every provider. `cancel_safe` promises no more than section 3.2 does: at a
-      provider where it is true, a dropped write is a write of unknown outcome, and a repeat
-      converges. OVHcloud is `true`: what a dropped write leaves there is published by the client's
-      next operation in the zone, and nothing is refused. Rejected: an enum of ways a drop can go
-      wrong, with one provider to describe; a note in `ProviderMeta`, which an application cannot
-      branch on.
+      the client cannot show; section 11.3), or leaves behind what a repeat does not look for
+      (Timeweb Cloud: the provider's SPF TXT record at a subdomain the call added, when it is
+      dropped before the cleanup), so that an application knows not to cancel a call there. Both are
+      `bool`, like `atomic_rrset_write` and `asynchronous` next to them, and both are set for every
+      provider. `cancel_safe` promises no more than section 3.2 does: at a provider where it is
+      true, a dropped write is a write of unknown outcome, and a repeat converges. OVHcloud is
+      `true`: what a dropped write leaves there is published by the client's next operation in the
+      zone, and nothing is refused. Rejected: an enum of ways a drop can go wrong, with two
+      providers to describe; a note in `ProviderMeta`, which an application cannot branch on.
 119.  **`Error::detail()` returns the `Detail` of the kinds that carry one.** 2026-12-06. Section
       2.9. `Detail` was public already (it is a field of nine variants and of `ZoneCheck`), so the
       accessor exposes nothing new and is consistent with hard rule 1: the text is the one `Display`
@@ -847,17 +856,27 @@ Added later:
       requesting the provider's default; an unknown constraint is treated as holding and left to the
       client's own refusal; an unknown shape accepts any JSON. Where the enum has helper methods,
       the documentation points at them first: they know every variant of the version they are
-      compiled with.
+      compiled with. The reading of an unknown variant is therefore a rule an application follows,
+      not one it can test: the wildcard arm cannot be exercised outside the crate, because no value
+      of a variant this version does not have can be built, and the crate has no test of it either.
 121.  **What `set_rrset` accepts for TXT is not a capability of its own.** 2026-12-06. Sections 2.5
       and 4.4. `Capabilities::txt_plain_only` describes the TXT value operations. The record level
-      has per-client limits (a backslash escape at Cloudflare and the other clients whose encoding
-      of it is not established, and limits on the length or the form of a value at some), decided by
-      each client's `can_send` after the operation's read. They are stated in `PROVIDERS.md` and not
-      in the metadata; the rustdoc of `txt_plain_only` now says what the flag tells an application
-      about `set_rrset`: where it is true, a TXT value whose canonical text needs a backslash escape
-      should be taken as not writable. Left open for the maintainer or the lead: a flag or an enum
-      that states the record-level limit exactly needs every client's `can_send` classified, and a
-      conformance test that calls it without a network read.
+      has per-client limits, decided by each client's `can_send` after the operation's read. A TXT
+      value with a backslash is refused by every client whose flag is true that writes TXT, and by
+      DigitalOcean (its API refuses it), reg.ru, Timeweb Cloud, Gandi and Azure DNS, whose flag is
+      false; Cloudflare (since 2026-12-06), Porkbun (since 2026-12-07), nic.ru (since 2026-12-07),
+      Gcore (since 2026-12-07, its flag now false; EdgeCenter, which shares its code, keeps its flag
+      and refuses it), Selectel v2, Yandex Cloud, Yandex 360, deSEC and RFC 2136 write it. Some
+      clients have limits on the length or the form of a value as well (Cloudflare: an empty value,
+      a control character, text beyond 255 octets that is not UTF-8; Porkbun: an empty value, a
+      control character, text outside ASCII that is not UTF-8; nic.ru: an empty value, a space at
+      either end, two spaces in a row, a control character, octets that are not UTF-8). They are
+      stated in `PROVIDERS.md` and not in the metadata; the rustdoc of `txt_plain_only` now says
+      what the flag tells an application about `set_rrset`: where it is true, a TXT value whose
+      canonical text needs a backslash escape should be taken as not writable. Left open for the
+      maintainer or the lead: a flag or an enum that states the record-level limit exactly needs
+      every client's `can_send` classified, and a conformance test that calls it without a network
+      read.
 122.  **The zone of a name is read from the answer to `name SOA`; `discover(zone)` does not look for
       the zone.** 2026-12-06. Section 8.13. `Inspector::discover_zone_of(name)` returns a
       `Discovery` whose zone is the apex of the zone the name belongs to, in every discovery mode:
@@ -923,5 +942,150 @@ Added later:
       `NsSource`: the source says who named the servers, which is still the descent from the root.
       In the cache, a list served for a new name is not stored again and the name's entry takes the
       age of the list, so lookups of new names cannot keep a list alive past `ns_cache_ttl`.
+128.  **A server of the root is held to what a root server answers with authority.** 2026-12-07.
+      Section 8.12, "What a root server answers with authority", after an application's review of
+      the release. From a server of the root an authoritative answer ends the walk only for the root
+      or a top-level name, for a name at or below `root-servers.net` (the root servers serve the
+      zone of their own names, and discovering the root zone needs it), or when it is NXDOMAIN with
+      the root's SOA and no other (the top-level domain does not exist). Anything else is what a
+      network that redirects port 53 to a resolver serving local data with AA answers: passed over
+      like an answer without AA, and with no usable root answer the walk fails with
+      `RootUnreachable`, noted for `root_unreachable_ttl`; no new error variant or cause. It does
+      not count toward the two silent root servers (decision 125), because it costs no time. Below
+      the root no rule is added: a server is asked only about names at or below its cut, which the
+      walk already guarantees, and within its cut a server may serve child zones. Taken on purpose:
+      an intercepting resolver's answer for a one-label name is taken; a stub that answers every
+      zone with authority can no longer stand in for the root (it is a static list). Not established
+      offline, and left as a limit: whether the root servers still serve `arpa`; the rule is not
+      widened for it, because resolvers serve private reverse zones as local data. Rejected:
+      applying the rule only to the compiled-in root addresses, which keeps a stub root that answers
+      everything working but leaves an application's own hints, and every test of the rule, outside
+      it; requiring the root's SOA for one-label NXDOMAIN as well, which adds nothing a root server
+      would not do. With it, a root server that answers clears a remembered unreachable root, and
+      `Inspector::root_unreachable()` reports whether one is remembered.
+
+129.  **Timeweb Cloud: the client deletes no record it did not write, the provider's SPF record
+      included.** 2026-12-07, decided by the maintainer. Sections 3.5 and 11.3; it replaces the
+      maintainer's decision of 2026-12-06 that the client deletes the TXT record
+      `v=spf1 include:_spf.timeweb.ru ~all` the provider puts at every new subdomain. That cleanup
+      deleted the TXT records new at the name since a listing read before the subdomain was added,
+      so a record another writer added in that moment could be deleted with the provider's, against
+      hard rule 2 ("someone else's value is never deleted") and the `ValueGuarantee::PerValue` the
+      client declares. Considered and not taken: narrowing the cleanup to at most one new record
+      with exactly the provider's text, which still deletes one of two identical records when
+      another writer adds the same text in that moment, and keeps a rule with an exception. Now the
+      client leaves the provider's record: a create at a name that needs a new subdomain leaves it
+      beside the record asked for, an `INFO` event says that a subdomain was added, and an
+      application that wants only its own values removes it with `remove_txt_value`. Hard rule 2
+      holds without exception. With no cleanup, a call dropped part-way leaves nothing a repeat does
+      not settle, so `Capabilities::cancel_safe` is true for Timeweb Cloud. Extended by the
+      maintainer the same day: a CNAME at a name that needs a new subdomain is allowed and
+      documented. The client creates it as asked and deletes nothing, so the provider's TXT record
+      stays next to the CNAME; the API accepts the pair (a probe of 2026-12-06 created and changed
+      such a CNAME), the client refuses later writes of that CNAME set before any request until the
+      TXT record is gone, and the application removes it with `delete_rrset` of the TXT rrset at
+      that name or `remove_txt_value`. A name that begins with an underscore or already is a
+      subdomain gets no such record. `live_timeweb_cloud_assumptions` shows the sequence through the
+      client.
+
+130.  **A question answered SERVFAIL can be asked again within the round; off by default.**
+      2026-12-07. Section 8.6, "Repeating a question after SERVFAIL". Decided by the maintainer: a
+      setting, default off, so that existing behavior does not change; during live verification one
+      provider's authoritative servers answered SERVFAIL to 10 to 25 percent of the questions, and a
+      wait that needs every server to agree in one round kept missing. The design, by the lead
+      agent, which the maintainer may overrule: `InspectorConfig::servfail_retries: u8`, default 0,
+      at most 3 (`SERVFAIL_RETRIES_CEILING`), a `Config` error above. It applies to the rounds of
+      `observe`, `observe_at`, `wait`, `wait_at` and the links of `resolve`, not to discovery (which
+      moves on to another server and has its own bounds), the resolvers (whose SERVFAIL is their own
+      and may be cached) or `query_server`. Only SERVFAIL is repeated, at once, at the same address.
+      The question and its repeats share one `query_timeout` and the deadline of `Within`, so the
+      time bounds of rounds, waits and budgets stay as documented; the price is that a repeat after
+      a slow SERVFAIL has less time. A repeat without an answer in the time left keeps the SERVFAIL
+      in the row. `ServerReport::servfail_retries` counts the repeats of the last round; it is a
+      field of a `#[non_exhaustive]` struct, so it adds nothing an application has to change.
+      Rejected: a fixed pause before a repeat, which would spend the shared time with nothing to
+      show it helps; a full `query_timeout` per repeat, which would multiply the documented bound of
+      a round; counting repeats against `max_questions_per_round`, which would make a call near the
+      limit invalid with the setting on; a count for `observe`, whose rows are pairs and would need
+      a new return type.
+
+131.  **The records a provider adds at a new name are a capability: `provider_added_records`.**
+      2026-12-07. Section 2.5. The maintainer decided that a request of an application goes into
+      0.4.0: an application (a mail server that creates A and AAAA records for its mail host, and
+      CNAMEs) must learn from the metadata, without knowing the provider by name, that Timeweb Cloud
+      leaves its TXT record `v=spf1 include:_spf.timeweb.ru ~all` at a name that needed a new
+      subdomain (decision 129). The design, by the lead agent, which the maintainer may overrule:
+      `Capabilities::provider_added_records: &'static [ProviderAddedRecord]`, empty for every
+      provider but Timeweb Cloud. `ProviderAddedRecord` (`#[non_exhaustive]`) states `rtype`,
+      `data: Option<&'static str>` (the data in canonical zone-file text, so it compares directly
+      with a member of the rrset read at the name, and `Txt::from_data` of that member is what
+      `remove_txt_value` takes; `None` where the data is not fixed, meaning any record of the type
+      may be the provider's) and `when: AddedWhen` (`#[non_exhaustive]`, one variant,
+      `NewSubdomain`, whose rustdoc says what needs a new subdomain at Timeweb Cloud). The safe
+      reading of an unknown variant is "records of the provider may appear at any name a record is
+      created at: read the name after creating it". The rustdoc tells the application what to do
+      (read the rrsets of the name after a create; remove what it does not want with
+      `remove_txt_value` or `delete_rrset`) and that the client never removes them. Rejected: a bare
+      `bool`, which says that something appears but not what or where, so an application cannot find
+      the record without knowing the provider; a call or an outcome that returns the records found
+      at a name the client had just created, which changes return types of the record operations and
+      cannot tell the provider's record from the same record another writer added in that moment
+      (the reason of decision 129), while `get_rrset` after the create gives the application the
+      same facts; `RecordData` in place of the text, which cannot be built in a `static`. A
+      conformance test pins the values, and a mock-backed test of Timeweb Cloud shows that a create
+      at a new name leaves what the capability states.
+
+132.  **A question the host cannot send is reported as `NotAsked::NoRoute`, on request.**
+      2026-12-07. Sections 8.4 and 8.6. The maintainer decided that a request of an application goes
+      into 0.4.0: with `IpFamilies::Both` on a host without working IPv6, every IPv6 address was a
+      failed row and no wait could succeed. The design, by the lead agent, which the maintainer may
+      overrule: the transport recognizes a question that cannot be sent by the error of a step
+      before anything leaves the host (`EAFNOSUPPORT` opening the socket, `ENETUNREACH`,
+      `EHOSTUNREACH` or `ENETDOWN` connecting it or sending the first datagram), never by an error
+      after the first datagram, which can follow a question the server received.
+      `InspectorConfig::report_no_route` (off) makes such a question of a round
+      `Answer::NotAsked(NotAsked::NoRoute)`, a new variant of the existing reason, and with it
+      `WaitOptions::ignore_unaskable_name_servers` also leaves out a server none of whose questions
+      in the round could be sent; `Report::no_route_ignored` counts them. Rows are per address, so a
+      name server reachable over one family counts as asked there. Off, the row is `Failed` with the
+      same text as before. Rejected: widening `ignore_unaskable_name_servers` alone, which would
+      make waits of applications that already set it succeed where they failed, against its
+      documented promise that only servers known to be unaskable before any query are left out;
+      making `NotAsked` the default answer, which changes rows the application has accepted; setting
+      `NameServer::not_asked` in the row, which would make the row's server differ from the
+      discovered one; a mode that probes which families work on the host, which sends traffic of its
+      own and guesses from one moment; a dependency on `libc` for `EAFNOSUPPORT`, where the numbers
+      per target, taken from `libc` 0.2.191 and the standard library, are a few constants and an
+      unknown target falls back to an ordinary failure.
+
+133.  **The error of an unusable root says whether a root address answered unlike a root server.**
+      2026-12-07. Section 8.12. A request of an application, into 0.4.0 by the maintainer's
+      decision: tell an intercepted root from a silent one. The design, by the lead agent:
+      `InspectorError::NoNameServers` gains `answered_unlike_a_root: bool`, true with the cause
+      `RootUnreachable` when a DNS message arrived from a root address in the walk that failed at
+      the root. Every such message is one a root server does not send, because the walk takes every
+      referral toward the name and every authoritative answer a root server gives. Silence, network
+      errors and questions that could not be sent leave it false. The remembered failure stores it
+      with its time and detail. The wording claims what is seen, an answer unlike a root server's,
+      not who sent it. Rejected: a new `DiscoveryFailure` variant, which an application matching
+      `RootUnreachable` would stop seeing; a field on `DiscoveryFailure::RootUnreachable`, a unit
+      variant of a `Copy` enum whose patterns would break; counting only authoritative answers below
+      a top-level domain, which would miss the usual interception, a resolver answering without AA.
+
+134.  **The character-strings of a TXT answer are reported beside the values, and not compared.**
+      2026-12-07. Section 8.5. A request of an application, into 0.4.0 by the maintainer's decision:
+      see that a TXT value arrived as several character-strings, without touching the record model
+      (settled decision 9). The design, by the lead agent: `Answer::Records` (a `#[non_exhaustive]`
+      variant) gains `served_txt: Vec<TxtStrings>`, one entry per TXT record of the answer in the
+      order served, each with the value and the lengths of its strings; empty for other types and in
+      `Answer::records`. `Answer` gets a hand-written `PartialEq` that compares `ttl` and `records`
+      and ignores the field, so every comparison an application or a condition makes is what it was,
+      and a value read from a provider still equals the inspector's. It covers every call that
+      returns an `Answer`. Rejected: a field on `ServerReport`, which leaves `observe`,
+      `query_server` and the links of `resolve` without it; a new `observe` that returns rows, which
+      duplicates a call for one diagnosis; a derived `PartialEq` that compares the field, which
+      would make an answer built with `Answer::records` differ from the one the inspector reads;
+      boundaries inside `RecordData`, which settled decision 9 excludes. The price of the
+      hand-written `PartialEq`: an `Answer` constant can no longer be used as a pattern.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

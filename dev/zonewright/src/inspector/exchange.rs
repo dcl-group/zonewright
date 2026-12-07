@@ -89,6 +89,30 @@ pub(crate) struct ReplyRecord {
     /// The value, or why the RDATA is malformed for its type. Conversion errors are kept per
     /// record so that a malformed record that classification does not look at fails nothing.
     pub(crate) data: Result<RecordData, String>,
+    /// For a TXT record, the length of each character-string of its RDATA, in order
+    /// ([`character_strings`]). Empty for every other type and for RDATA that cannot be read
+    /// that way, whose `data` is then an error.
+    pub(crate) txt_strings: Vec<usize>,
+}
+
+/// The type code of TXT.
+pub(crate) const TYPE_TXT: u16 = 16;
+
+/// The lengths of the character-strings of TXT RDATA, in order (RFC 1035 section 3.3.14: one or
+/// more character-strings, each a length octet and that many octets). `None` when the RDATA is
+/// empty or its last string runs past its end.
+pub(crate) fn character_strings(rdata: &[u8]) -> Option<Vec<usize>> {
+    let mut lengths = Vec::new();
+    let mut rest = rdata;
+    while let Some((&len, tail)) = rest.split_first() {
+        let len = usize::from(len);
+        rest = tail.get(len..)?;
+        lengths.push(len);
+    }
+    if lengths.is_empty() {
+        return None;
+    }
+    Some(lengths)
 }
 
 /// Why no answer was obtained.
@@ -98,6 +122,15 @@ pub(crate) enum Failure {
     Timeout,
     /// A socket operation failed: unreachable, refused, no route.
     Network(String),
+    /// The question could not be sent at all: the socket for the server's address family could
+    /// not be opened because the host does not support the family, or connecting it or sending
+    /// its first datagram failed because the host has no route to the network or the host of
+    /// the server ([`unsendable`]). Nothing left the host, so the server was not asked. The text
+    /// is the one [`Failure::Network`] would carry.
+    ///
+    /// An error after the first datagram left (on a repeat, on a receive, over TCP) is
+    /// [`Failure::Network`]: the server may have been asked.
+    Unsendable(String),
     /// The answer to the question arrived and cannot be read: a message from the queried
     /// address with the ID of a query that is out, or the message on the TCP connection of
     /// the query, that does not decode, is larger than a UDP answer may be, or whose answer
@@ -119,6 +152,25 @@ impl Failure {
         Failure::Network(bounded(&format!("{what}: {}", err.kind())))
     }
 
+    /// The failure of a step that comes before anything is sent: [`Failure::Unsendable`] when
+    /// [`unsendable`] says the error means that nothing can be sent to the address, otherwise
+    /// [`Failure::network`]. The text is the same either way.
+    fn before_sending(what: &str, err: &std::io::Error) -> Failure {
+        match Failure::network(what, err) {
+            Failure::Network(detail) if unsendable(err) => Failure::Unsendable(detail),
+            other => other,
+        }
+    }
+
+    /// This failure, for a step after the first datagram of the question left: the server may
+    /// have been asked, so it is never [`Failure::Unsendable`].
+    fn after_sending(self) -> Failure {
+        match self {
+            Failure::Unsendable(detail) => Failure::Network(detail),
+            other => other,
+        }
+    }
+
     fn unreadable(what: &str) -> Failure {
         Failure::Unreadable(bounded(what))
     }
@@ -132,6 +184,85 @@ impl Failure {
 pub(crate) fn bounded(text: &str) -> String {
     Detail::new(text).as_str().to_owned()
 }
+
+/// True when a socket error before the first datagram of a question means that the host cannot
+/// send anything to the address (design section 8.4): no route to the network
+/// (`ENETUNREACH`, [`ErrorKind::NetworkUnreachable`]), no route to the host (`EHOSTUNREACH`,
+/// [`ErrorKind::HostUnreachable`]), the network is down (`ENETDOWN`,
+/// [`ErrorKind::NetworkDown`]), or the address family is not supported (`EAFNOSUPPORT`, which
+/// the standard library does not give an [`ErrorKind`] of its own, so it is recognized by its
+/// number, [`EAFNOSUPPORT`]).
+///
+/// [`ErrorKind`]: std::io::ErrorKind
+/// [`ErrorKind::NetworkUnreachable`]: std::io::ErrorKind::NetworkUnreachable
+/// [`ErrorKind::HostUnreachable`]: std::io::ErrorKind::HostUnreachable
+/// [`ErrorKind::NetworkDown`]: std::io::ErrorKind::NetworkDown
+pub(crate) fn unsendable(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::NetworkDown
+    ) || EAFNOSUPPORT.is_some_and(|code| err.raw_os_error() == Some(code))
+}
+
+/// The number of `EAFNOSUPPORT` ("address family not supported by protocol") on the target,
+/// where it is known; the values are those of the `libc` crate 0.2.191 (Linux in
+/// `src/unix/linux_like/linux/*/`, Android in `src/unix/linux_like/android/mod.rs`, the BSDs and
+/// Apple in `src/unix/bsd/`) and of the standard library for Windows (`WSAEAFNOSUPPORT` in
+/// `std/src/sys/pal/windows/c/windows_sys.rs`). Elsewhere `None`: an unsupported family is then
+/// an ordinary network failure.
+#[cfg(any(
+    target_os = "android",
+    target_os = "fuchsia",
+    all(
+        target_os = "linux",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    )
+))]
+const EAFNOSUPPORT: Option<i32> = Some(97);
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "mips32r6",
+        target_arch = "mips64r6"
+    )
+))]
+const EAFNOSUPPORT: Option<i32> = Some(124);
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ),
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const EAFNOSUPPORT: Option<i32> = Some(47);
+#[cfg(windows)]
+const EAFNOSUPPORT: Option<i32> = Some(10047);
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "fuchsia",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    windows
+)))]
+const EAFNOSUPPORT: Option<i32> = None;
 
 /// Sends one question to one server and returns its answer.
 ///
@@ -223,9 +354,12 @@ impl<W: Wire> NetTransport<W> {
         name: &Name,
         ask: &Ask,
     ) -> Result<(Udp, Sent), Failure> {
+        // A failure up to and including the first datagram can mean that nothing can be sent
+        // to the address (`Failure::Unsendable`); after it, the server may have been asked.
         let socket = self.wire.udp(server).await?;
         let first = encode_query(name, ask, true, None)?;
         socket.transmit(&first.octets).await?;
+        let sent = |failure: Failure| failure.after_sending();
         // An instant that cannot be represented is one the query timeout ends first.
         let resend_at = Instant::now().checked_add(self.resend_after);
         // False once the first datagram is answered with FORMERR.
@@ -244,11 +378,11 @@ impl<W: Wire> NetTransport<W> {
                 // No answer in the first part of the time: a lost datagram, or a server or
                 // a path that drops queries with EDNS without a word.
                 let query = encode_query(name, ask, false, Some(first.id))?;
-                socket.transmit(&query.octets).await?;
+                socket.transmit(&query.octets).await.map_err(sent)?;
                 second = Some(query);
                 continue;
             };
-            let (len, from) = arrived?;
+            let (len, from) = arrived.map_err(sent)?;
             if from != server {
                 continue;
             }
@@ -272,7 +406,7 @@ impl<W: Wire> NetTransport<W> {
                     first_open = false;
                     if second.is_none() {
                         let query = encode_query(name, ask, false, Some(first.id))?;
-                        socket.transmit(&query.octets).await?;
+                        socket.transmit(&query.octets).await.map_err(sent)?;
                         second = Some(query);
                     }
                     continue;
@@ -325,7 +459,10 @@ impl<W: Wire> Transport for NetTransport<W> {
             // A truncated answer to the datagram without EDNS is cut at 512 octets; TCP has
             // room for the whole rrset either way, and the server is asked there in the form
             // it answered.
-            Udp::Answer(_) | Udp::Truncated => self.tcp(server, &query, ask).await?,
+            Udp::Answer(_) | Udp::Truncated => self
+                .tcp(server, &query, ask)
+                .await
+                .map_err(Failure::after_sending)?,
         };
         reply_from(&answer)
     }
@@ -348,11 +485,11 @@ impl Wire for Sockets {
         };
         let socket = UdpSocket::bind(bind)
             .await
-            .map_err(|err| Failure::network("UDP bind failed", &err))?;
+            .map_err(|err| Failure::before_sending("UDP bind failed", &err))?;
         socket
             .connect(server)
             .await
-            .map_err(|err| Failure::network("UDP connect failed", &err))?;
+            .map_err(|err| Failure::before_sending("UDP connect failed", &err))?;
         Ok(socket)
     }
 
@@ -385,10 +522,11 @@ impl Wire for Sockets {
 
 impl Datagrams for UdpSocket {
     async fn transmit(&self, octets: &[u8]) -> Result<(), Failure> {
+        // The transport makes this `Failure::Network` for every datagram after the first.
         self.send(octets)
             .await
             .map(|_| ())
-            .map_err(|err| Failure::network("UDP send failed", &err))
+            .map_err(|err| Failure::before_sending("UDP send failed", &err))
     }
 
     async fn receive(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), Failure> {
@@ -547,6 +685,11 @@ fn reply_from(received: &Received) -> Result<Reply, Failure> {
             rtype,
             ttl: record.ttl,
             data: convert_record(&record.data, rtype, raw),
+            txt_strings: if rtype == TYPE_TXT {
+                character_strings(raw).unwrap_or_default()
+            } else {
+                Vec::new()
+            },
         });
     }
     let authority_has = |rtype: WireType| {
@@ -1241,5 +1384,125 @@ mod tests {
         let mut bad = message.clone();
         bad[12] = 0x40;
         assert!(answer_rdata(&bad).is_none());
+    }
+
+    #[test]
+    fn the_character_strings_of_txt_rdata_are_read_in_order() {
+        assert_eq!(character_strings(b"\x02ab\x01c"), Some(vec![2, 1]));
+        assert_eq!(character_strings(b"\x00"), Some(vec![0]));
+        let mut long = vec![255u8];
+        long.extend_from_slice(&[b'a'; 255]);
+        long.extend_from_slice(b"\x02bc");
+        assert_eq!(character_strings(&long), Some(vec![255, 2]));
+        assert_eq!(character_strings(b""), None);
+        assert_eq!(character_strings(b"\x03ab"), None);
+    }
+
+    /// Design section 8.4: the errors that mean nothing can be sent to an address, and only
+    /// those. The text is that of a network failure either way.
+    #[test]
+    fn only_a_missing_route_or_family_means_nothing_can_be_sent() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkDown,
+        ] {
+            assert!(unsendable(&Error::from(kind)), "{kind:?}");
+        }
+        if let Some(code) = EAFNOSUPPORT {
+            assert!(unsendable(&Error::from_raw_os_error(code)));
+        }
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::TimedOut,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
+        ] {
+            assert!(!unsendable(&Error::from(kind)), "{kind:?}");
+        }
+        let err = Error::from(ErrorKind::NetworkUnreachable);
+        assert_eq!(
+            Failure::before_sending("UDP connect failed", &err),
+            Failure::Unsendable("UDP connect failed: network unreachable".to_owned())
+        );
+        assert_eq!(
+            Failure::network("UDP connect failed", &err),
+            Failure::Network("UDP connect failed: network unreachable".to_owned())
+        );
+        assert_eq!(
+            Failure::before_sending("UDP send failed", &Error::from(ErrorKind::TimedOut)),
+            Failure::network("UDP send failed", &Error::from(ErrorKind::TimedOut))
+        );
+    }
+
+    /// A wire whose socket cannot send: from the first datagram on (`from` 0), or from the
+    /// second; nothing ever arrives.
+    struct Unroutable {
+        from: usize,
+    }
+
+    struct UnroutableSocket {
+        from: usize,
+        sent: Mutex<usize>,
+    }
+
+    impl Wire for Unroutable {
+        type Socket = UnroutableSocket;
+
+        async fn udp(&self, _server: SocketAddr) -> Result<UnroutableSocket, Failure> {
+            Ok(UnroutableSocket {
+                from: self.from,
+                sent: Mutex::new(0),
+            })
+        }
+
+        async fn tcp(&self, _server: SocketAddr, _query: &[u8]) -> Result<Vec<u8>, Failure> {
+            Err(Failure::other("no TCP in this test"))
+        }
+    }
+
+    impl Datagrams for UnroutableSocket {
+        async fn transmit(&self, _octets: &[u8]) -> Result<(), Failure> {
+            let mut sent = self.sent.lock().unwrap();
+            if *sent >= self.from {
+                return Err(Failure::Unsendable(
+                    "UDP send failed: network unreachable".to_owned(),
+                ));
+            }
+            *sent += 1;
+            Ok(())
+        }
+
+        async fn receive(&self, _buffer: &mut [u8]) -> Result<(usize, SocketAddr), Failure> {
+            std::future::pending().await
+        }
+    }
+
+    /// Only a failure before the first datagram left says that the server was not asked; the
+    /// same error on the repeat is a network failure, since the first datagram may have
+    /// reached the server.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_is_unsendable_only_when_its_first_datagram_could_not_leave() {
+        let ask = Ask {
+            name: wire("example.org"),
+            rtype: 16,
+            recursion: false,
+        };
+        let text = "UDP send failed: network unreachable".to_owned();
+        let first = NetTransport::over(Unroutable { from: 0 }, Duration::from_secs(2));
+        assert_eq!(
+            first.exchange(addr(53), &ask).await,
+            Err(Failure::Unsendable(text.clone()))
+        );
+        let repeat = NetTransport::over(Unroutable { from: 1 }, Duration::from_secs(2));
+        let started = Instant::now();
+        assert_eq!(
+            repeat.exchange(addr(53), &ask).await,
+            Err(Failure::Network(text))
+        );
+        // The repeat went out at half of the query timeout.
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
     }
 }

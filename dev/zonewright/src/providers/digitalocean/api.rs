@@ -418,8 +418,10 @@ impl Api {
     /// (a URL from an answer is not requested, design section 5.1); the presence of that link
     /// says whether another page follows. The listing is complete when no link follows and the
     /// items received reach `meta.total`; fewer, an absent `meta.total`, a `meta.total` that
-    /// changes between pages (items moved while the pages were read, so one may have been passed
-    /// over), an absent list field, or an empty page with a next link is `Error::Protocol`.
+    /// changes between pages (items were added or removed while the pages were read), an absent
+    /// list field, or an empty page with a next link is `Error::Protocol`. A change that keeps
+    /// the count (one record deleted and another created between two pages) is not detected:
+    /// a record can then be passed over, and the API offers no consistent view across pages.
     // Source: Domains and Domain Records, list answers: `links` optional with `pages.next`
     // among the forward links, `meta` required with `total`. Assumption (not documented): that
     // `meta.total` counts the items under the request's filters and that `pages.next` is absent

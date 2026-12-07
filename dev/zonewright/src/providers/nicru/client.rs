@@ -64,6 +64,13 @@ const OWN_CHANGES: &str = "the zone has staged changes of this process that are 
      yet; the next operation in the zone commits them or, if they belong to a record-level \
      operation that did not finish or the provider refuses to publish them, rolls them back";
 
+/// The same, when an earlier commit of them ended without a known outcome (a mark confirmed as
+/// unsure, see [`Mark`]): nothing is ever rolled back under such a mark.
+const OWN_CHANGES_UNSURE: &str = "the zone has staged changes of this process that are not \
+     committed yet, after a commit of them ended without a known outcome; the next operation in \
+     the zone commits them, and if the provider refuses to publish them, nothing is rolled back \
+     and the zone is refused until its staged changes are committed or rolled back by hand";
+
 /// Which commit [`Nicru::commit_own`] sends: it decides the wording of a refusal and what the
 /// error says about the call (`Error::maybe_applied`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -807,6 +814,11 @@ impl Nicru {
                         unsure: true,
                         ..
                     }) => UNCONFIRMED_CHANGES,
+                    Some(Mark {
+                        pending: Pending::Commit,
+                        unsure: true,
+                        confirmed: true,
+                    }) => OWN_CHANGES_UNSURE,
                     Some(mark) if mark.confirmed => OWN_CHANGES,
                     Some(_) => UNCONFIRMED_CHANGES,
                     None => FOREIGN_CHANGES,

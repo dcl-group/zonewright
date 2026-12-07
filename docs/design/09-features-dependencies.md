@@ -222,9 +222,9 @@ and `missing_docs`, and the workspace clippy denials do not apply to it.
 gets no `--cfg` and enables no unstable rustdoc feature, so the pages carry no per-item feature
 labels (decision 69 of section 13.3).
 
-`cargo deny` (`dev/deny.toml`): `ring`, `openssl`, `openssl-sys` and `native-tls` are banned;
-`[graph] all-features = true`; wildcard versions denied, path dependencies included (the mock crate
-is named with its version); duplicate versions are a warning; only the crates.io registry is
-allowed; licenses allowed: MIT, Apache-2.0, ISC, Unicode-3.0, Unlicense, BSD-3-Clause,
-CDLA-Permissive-2.0 (confidence 0.8). `openssl-probe`, a certificate-path helper pulled in by the
-platform verifier, is not OpenSSL and is not banned.
+`cargo deny` (`dev/deny.toml`): `ring`, `openssl`, `openssl-sys`, `openssl-src`, `native-tls` and
+`rsa` (RustCrypto, settled decision 3) are banned; `[graph] all-features = true`; wildcard versions
+denied, path dependencies included (the mock crate is named with its version); duplicate versions
+are a warning; only the crates.io registry is allowed; licenses allowed: MIT, Apache-2.0, ISC,
+Unicode-3.0, Unlicense, BSD-3-Clause, CDLA-Permissive-2.0 (confidence 0.8). `openssl-probe`, a
+certificate-path helper pulled in by the platform verifier, is not OpenSSL and is not banned.

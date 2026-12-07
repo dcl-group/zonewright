@@ -36,8 +36,8 @@
 //!   becomes the character (`"\065BC"` is stored as `"ABC"`), a character outside ASCII becomes
 //!   the `\DDD` escapes of its UTF-8 octets (`"café"` is stored as `"caf\195\169"`), and
 //!   `\"`, `\\` and the `\DDD` of other octets stay as they are. Content without double
-//!   quotes is stored as sent and published as one character-string of its text without its
-//!   backslashes (`a\b` is published as `"ab"`);
+//!   quotes is stored without spaces at its ends (observed on 2026-12-07) and published as one
+//!   character-string of its text without its backslashes (`a\b` is published as `"ab"`);
 //! - a record path under a zone identifier the API does not know answers `403`, code `10000`,
 //!   "Authentication error" (observed for the record listing and the create, under a random
 //!   identifier and under the identifier of a zone deleted two seconds before; the update and
@@ -45,7 +45,12 @@
 //!   this mock invented before the observation, for the client's handling of a `404`;
 //! - the page count of an empty listing is `0`, and a page past the end of a listing that has
 //!   items states `count` 0, `total_count` 0 and `total_pages` 1;
-//! - a delete of an unknown record answers `404` (the code, `81044`, is not observed).
+//! - a delete of an unknown record answers `404` (the code, `81044`, is not observed);
+//! - observed on 2026-12-07 (plain requests): a quoted string of more than 255 octets is stored
+//!   as strings of 255 and the rest; empty TXT content, bare or `""`, answers `400`, code
+//!   `9007`, "Content for TXT record is invalid."; a `ttl` of 59 or 86401 answers `400`, code
+//!   `9021`, "TTL must be between 60 and 86400 seconds, or 1 for Automatic."; a `ttl` of 0, and
+//!   a create without `ttl`, are stored as 1 (automatic).
 //!
 //! Answers this mock invents because the documentation is silent (the schema names only the
 //! failure class `4XX` for every call). A test that depends on one of them proves only how the
@@ -54,10 +59,10 @@
 //! - a missing or wrong token answers `401`, code `10000`;
 //! - a create of a record that exists (same zone, name, type and content) answers `400`, code
 //!   `81058` (the client does not read the code: it reads again after any refused create);
-//! - a create that breaks the documented rules (name outside the zone, bad TTL, a missing
-//!   field) answers `400`, code `9000`, and so does TXT content in double quotes that is not
-//!   a sequence of quoted strings of at most 255 octets each with no escape but `\"`, `\\`
-//!   and `\DDD` (no other form was tried against the API), and empty TXT content;
+//! - a create that breaks the documented rules (name outside the zone, a missing field)
+//!   answers `400`, code `9000`; TXT content in double quotes that is not a sequence of quoted
+//!   strings with no escape but `\"`, `\\` and `\DDD` (no other form was tried against the API)
+//!   answers `400`, code `9007`, as empty content does;
 //! - a `per_page` outside the documented range answers `400`, code `9000`;
 //! - a zone that is not `active` is listed with its status and its record paths answer as
 //!   usual;
@@ -863,8 +868,9 @@ fn quoted(bytes: &[u8]) -> String {
     out
 }
 
-/// TXT content as the mock stores it (module documentation): content without double quotes as
-/// sent; quoted character strings of at most 255 octets each in their normal form. `None` for
+/// TXT content as the mock stores it (module documentation): content without double quotes
+/// without spaces at its ends; quoted character strings of at most 255 octets each in their
+/// normal form, a longer one split. `None` for
 /// content the mock refuses.
 fn stored_txt_content(content: &str) -> Option<String> {
     let trimmed = content.trim();
@@ -872,7 +878,8 @@ fn stored_txt_content(content: &str) -> Option<String> {
         return None;
     }
     if !trimmed.starts_with('"') {
-        return Some(content.to_owned());
+        // Observed on 2026-12-07: spaces at the ends of unquoted content are dropped.
+        return Some(trimmed.to_owned());
     }
     let mut strings = Vec::new();
     let mut rest = trimmed;
@@ -895,11 +902,19 @@ fn stored_txt_content(content: &str) -> Option<String> {
                 c => octets.extend(c.to_string().bytes()),
             }
         }
-        if octets.len() > 255 {
-            return None;
+        // Observed on 2026-12-07: one quoted string of 300 octets is stored as two, of 255 and
+        // 45 octets.
+        if octets.is_empty() {
+            strings.push(quoted(&octets));
         }
-        strings.push(quoted(&octets));
+        for piece in octets.chunks(255) {
+            strings.push(quoted(piece));
+        }
         rest = chars.as_str().trim_start();
+    }
+    // Observed on 2026-12-07: `""` alone is refused like empty content.
+    if strings.len() == 1 && strings.first().is_some_and(|s| s == "\"\"") {
+        return None;
     }
     Some(strings.join(" "))
 }
@@ -965,8 +980,17 @@ fn validate_fields(record: &mut Record) -> Result<(), Response> {
     if !WRITABLE.contains(&rtype) {
         return Err(bad_request("this record type is not supported by the mock"));
     }
+    // Observed on 2026-12-07: a `ttl` of 0 is stored as 1 (automatic); 59 and 86401 are
+    // refused with code 9021 and this message.
+    if record.ttl == 0 {
+        record.ttl = 1;
+    }
     if record.ttl != 1 && !(60..=86_400).contains(&record.ttl) {
-        return Err(bad_request("invalid ttl"));
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            9021,
+            "TTL must be between 60 and 86400 seconds, or 1 for Automatic.",
+        ));
     }
     if record.proxied {
         if !matches!(rtype, "A" | "AAAA" | "CNAME") {
@@ -978,7 +1002,12 @@ fn validate_fields(record: &mut Record) -> Result<(), Response> {
     }
     if rtype == "TXT" {
         let Some(stored) = stored_txt_content(&record.content) else {
-            return Err(bad_request("the content is not valid for the record type"));
+            // Observed on 2026-12-07 for empty content, bare and as `""`.
+            return Err(failure(
+                StatusCode::BAD_REQUEST,
+                9007,
+                "Content for TXT record is invalid.",
+            ));
         };
         record.content = stored;
     }
@@ -1122,12 +1151,9 @@ async fn record_create(
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
         return bad_request("the body is not JSON");
     };
-    let (Some(rtype), Some(name), Some(_)) = (
-        body["type"].as_str(),
-        body["name"].as_str(),
-        body["ttl"].as_u64(),
-    ) else {
-        return bad_request("type, name and ttl are required");
+    // A create without `ttl` is automatic (observed on 2026-12-07, module documentation).
+    let (Some(rtype), Some(name)) = (body["type"].as_str(), body["name"].as_str()) else {
+        return bad_request("type and name are required");
     };
     if !matches!(rtype, "CAA" | "SRV" | "TLSA") && body["content"].as_str().is_none() {
         return bad_request("content is required");
@@ -1234,8 +1260,30 @@ async fn record_delete(
 
 #[cfg(test)]
 mod tests {
-    use super::{Record, page_of, stored_txt_content};
+    use super::{Record, page_of, stored_txt_content, validate_fields};
+    use axum::http::StatusCode;
     use serde_json::json;
+
+    /// The TTL ladder of 2026-12-07: 0 is stored as 1 (automatic), 59 and 86401 are refused,
+    /// 60 and 86400 are kept.
+    #[test]
+    fn the_ttl_ladder_is_as_observed() {
+        let record = |ttl: u32| Record {
+            rtype: "A".into(),
+            content: "192.0.2.1".into(),
+            ttl,
+            ..Record::bare()
+        };
+        for (sent, stored) in [(0, 1), (1, 1), (60, 60), (86_400, 86_400)] {
+            let mut r = record(sent);
+            assert!(validate_fields(&mut r).is_ok(), "{sent}");
+            assert_eq!(r.ttl, stored, "{sent}");
+        }
+        for sent in [59, 86_401] {
+            let refused = validate_fields(&mut record(sent)).err().map(|r| r.status());
+            assert_eq!(refused, Some(StatusCode::BAD_REQUEST), "{sent}");
+        }
+    }
 
     /// Each form of TXT content that was tried against the API (module documentation), as
     /// sent and as stored.
@@ -1257,16 +1305,29 @@ mod tests {
             ("caf\u{e9}", "caf\u{e9}"),
             (r#""part one" "part two""#, r#""part one" "part two""#),
             (r#""\065BC""#, r#""ABC""#),
+            // Observed on 2026-12-07: spaces at the ends of unquoted content are dropped, kept
+            // inside quotes; two spaces in a row are kept either way.
+            (" lead", "lead"),
+            ("trail ", "trail"),
+            (r#"" lead""#, r#"" lead""#),
+            (r#""trail ""#, r#""trail ""#),
+            ("two  spaces", "two  spaces"),
+            (r#""two  spaces""#, r#""two  spaces""#),
         ] {
             assert_eq!(stored_txt_content(sent).as_deref(), Some(stored), "{sent}");
         }
-        // Refusals the mock invents: forms that were not tried.
-        for sent in ["", r#""open"#, r#""a" b"#, r#""a\qb""#, r#""\999""#] {
+        // Observed on 2026-12-07: empty content, bare and quoted, is refused.
+        for sent in ["", "\"\""] {
             assert_eq!(stored_txt_content(sent), None, "{sent}");
         }
+        // Refusals the mock invents: forms that were not tried.
+        for sent in [r#""open"#, r#""a" b"#, r#""a\qb""#, r#""\999""#] {
+            assert_eq!(stored_txt_content(sent), None, "{sent}");
+        }
+        // Observed on 2026-12-07: a quoted string of 300 octets is stored as 255 and 45.
         assert_eq!(
-            stored_txt_content(&format!("\"{}\"", "z".repeat(256))),
-            None
+            stored_txt_content(&format!("\"{}\"", "z".repeat(300))),
+            Some(format!("\"{}\" \"{}\"", "z".repeat(255), "z".repeat(45)))
         );
     }
 

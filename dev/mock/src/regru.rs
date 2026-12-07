@@ -51,7 +51,20 @@
 //!   domain errors without a `service_id`);
 //! - the TXT alphabet: `zone/add_txt` accepted texts with `-`, `_`, a space, `=`, `:`, `.`, `~`,
 //!   `;`, `"` and `\`, and a text of 300 characters, and refused a text of Cyrillic letters. The
-//!   mock accepts printable ASCII (0x20 to 0x7E) and refuses everything else;
+//!   mock accepts ASCII other than DEL and refuses everything else;
+//! - more of the TXT alphabet (2026-12-07): spaces at either end of a text were dropped (` lead`
+//!   was stored and served as `lead`), two spaces in a row and a `"` at one end only were stored
+//!   and served as written, a tab was dropped (`tab<TAB>here` became `tabhere`) and the control
+//!   character 0x01 was stored and served as written. An empty `text` was refused with `NO_PARAM`
+//!   (empty `error_text`, `error_params` `{"data": null}`); texts of 1024 characters were
+//!   accepted and of 2048 and 4096 refused with `TEXT_TOOLONG` ("Text too long", the text in
+//!   `error_params.data`). The mock does the same, with its limit at 1024;
+//! - the root as a target (2026-12-07): `zone/add_mx` with `mail_server` `.` was refused with
+//!   `MAILHOST_INVALID` ("Error in mail_server IP address or domain name") and `zone/add_srv`
+//!   with `target` `.` with `TARGET_INVALID` (empty text), each with `error_params`
+//!   `{"data": "."}`; `zone/add_srv` with a `service` that does not begin with a service and a
+//!   protocol label (`srv-plain.<label>`) with `SERVICE_INVALID` ("Service not found or have
+//!   incorrect data"). None stored a record. The mock refuses the same;
 //! - what becomes of a quote and a backslash: `quo"te` was stored, listed and served as written;
 //!   `"quoted"`, a text between double quotes, was stored, listed and served as `quoted`; and
 //!   `back\slash` was stored and listed as written and served by the name servers as `backslash`.
@@ -103,10 +116,9 @@
 //!   and [`Control::add_record`] can store another spelling;
 //! - the family check of `add_alias` and `add_aaaa`: an IPv6 address for the first and an IPv4
 //!   address for the second are `IP_INVALID` (observed only for text that is no address);
-//! - the level of `TEXT_NOT_FOUND` and `TEXT_TOOLONG` (the domain's entry, like the observed
-//!   parameter errors) and the limit behind `TEXT_TOOLONG`, 2048 characters (300 were accepted;
-//!   the documentation names the code and no limit); a control character in a text is refused
-//!   like a non-ASCII one;
+//! - the exact limit behind `TEXT_TOOLONG`, 1024 characters (1024 were accepted and 2048
+//!   refused; the documentation names the code and no limit); which service and protocol labels
+//!   `zone/add_srv` takes (the mock takes any two labels that begin with `_`);
 //! - a missing parameter of any function is the error `PARAMETER_MISSING` of the whole call, and
 //!   an unknown `record_type` of a removal `INVALID_ZONE_RECORD_TYPE`;
 //! - `mail_server`, `dns_server` and the `target` of an SRV record without the trailing dot get
@@ -173,8 +185,9 @@ use crate::{Faults, MockServer, RequestLog};
 /// Path of the API below the server's base URL.
 pub const API_PATH: &str = "/api/regru2";
 
-/// Longest `text` of `add_txt` the mock accepts: invented, see the module documentation.
-const TEXT_MAX: usize = 2048;
+/// Longest `text` of `add_txt` the mock accepts. Observed: 1024 characters were accepted and 2048
+/// refused; the limit between them is invented, see the module documentation.
+const TEXT_MAX: usize = 1024;
 
 /// The TTL the provider's name servers were observed to serve every record with.
 const SERVED_TTL: u32 = 86_400;
@@ -830,17 +843,25 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
         "zone/add_txt" => {
             let text = text_of("text");
             if text.is_empty() {
-                return Err(refusal("TEXT_NOT_FOUND", "Text for record not found"));
+                return Err(("NO_PARAM", String::new(), json!({"data": null})));
             }
-            // One pair of quotes around a text is stripped.
+            // One pair of quotes around a text is stripped, spaces at either end are dropped,
+            // and so is a tab (observed; the order of the first two is invented).
             let text = text
                 .strip_prefix('"')
                 .and_then(|rest| rest.strip_suffix('"'))
-                .unwrap_or(text);
+                .unwrap_or(text)
+                .trim_matches(' ')
+                .replace('\t', "");
+            let text = text.as_str();
             if text.chars().count() > TEXT_MAX {
-                return Err(refusal("TEXT_TOOLONG", "Text too long"));
+                return Err((
+                    "TEXT_TOOLONG",
+                    "Text too long".to_owned(),
+                    json!({"data": text}),
+                ));
             }
-            if !text.chars().all(|c| (' '..='~').contains(&c)) {
+            if !text.chars().all(|c| c.is_ascii() && c != '\x7f') {
                 return Err(refusal(
                     "TEXT_CONTAINS_INVALID_CHARACTERS",
                     "Text contains invalid characters",
@@ -860,6 +881,13 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
         }
         "zone/add_cname" => add(s, sub, "CNAME", dotted(text_of("canonical_name")), 0),
         "zone/add_mx" => {
+            if text_of("mail_server") == "." {
+                return Err((
+                    "MAILHOST_INVALID",
+                    "Error in mail_server IP address or domain name".to_owned(),
+                    json!({"data": "."}),
+                ));
+            }
             let prio = number(input, "priority").unwrap_or(0);
             add(s, sub, "MX", dotted(text_of("mail_server")), prio);
         }
@@ -868,6 +896,22 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
             add(s, sub, "NS", dotted(text_of("dns_server")), prio);
         }
         "zone/add_srv" => {
+            let service = text_of("service").to_ascii_lowercase();
+            let mut labels = service.split('.');
+            let mut underscored = || {
+                labels
+                    .next()
+                    .is_some_and(|l| l.len() > 1 && l.starts_with('_'))
+            };
+            if !(underscored() && underscored()) {
+                return Err(refusal(
+                    "SERVICE_INVALID",
+                    "Service not found or have incorrect data",
+                ));
+            }
+            if text_of("target") == "." {
+                return Err(("TARGET_INVALID", String::new(), json!({"data": "."})));
+            }
             let content = format!(
                 "{} {} {}",
                 number(input, "weight").unwrap_or(0),
@@ -971,4 +1015,99 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
         _ => {}
     }
     Ok(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{Changes, Inner, Seed, apply};
+
+    fn call(s: &mut Inner, function: &str, input: Value) -> Result<Value, (&'static str, Value)> {
+        apply(s, function, "example.org", &input).map_err(|(code, _, params)| (code, params))
+    }
+
+    /// What the live API was observed to do on 2026-12-07 (probes `txt` and `forms`).
+    #[test]
+    fn add_functions_answer_as_observed() {
+        let mut s = Inner::new(Seed::standard(), Changes::new());
+        for (sub, text, stored) in [
+            ("t1", " lead space", "lead space"),
+            ("t2", "trail space ", "trail space"),
+            ("t3", "two  spaces", "two  spaces"),
+            ("t4", "\"open quote", "\"open quote"),
+            ("t5", "close quote\"", "close quote\""),
+            ("t6", "\"part one\" \"part two\"", "part one\" \"part two"),
+            ("t7", "tab\there", "tabhere"),
+            ("t8", "ctrl\u{1}char", "ctrl\u{1}char"),
+        ] {
+            call(
+                &mut s,
+                "zone/add_txt",
+                json!({"subdomain": sub, "text": text}),
+            )
+            .unwrap();
+            let held: Vec<&str> = s
+                .records
+                .iter()
+                .filter(|r| r.sub == sub)
+                .map(|r| r.content.as_str())
+                .collect();
+            assert_eq!(held, [stored], "{text:?}");
+        }
+        let refused = |s: &mut Inner, function: &str, input: Value| {
+            call(s, function, input).map(drop).unwrap_err().0
+        };
+        assert_eq!(
+            refused(
+                &mut s,
+                "zone/add_txt",
+                json!({"subdomain": "e", "text": ""})
+            ),
+            "NO_PARAM"
+        );
+        let long = |n: usize| "x".repeat(n);
+        call(
+            &mut s,
+            "zone/add_txt",
+            json!({"subdomain": "l", "text": long(1024)}),
+        )
+        .unwrap();
+        assert_eq!(
+            refused(
+                &mut s,
+                "zone/add_txt",
+                json!({"subdomain": "l", "text": long(2048)})
+            ),
+            "TEXT_TOOLONG"
+        );
+        assert_eq!(
+            refused(
+                &mut s,
+                "zone/add_mx",
+                json!({"subdomain": "m", "mail_server": ".", "priority": 0})
+            ),
+            "MAILHOST_INVALID"
+        );
+        let srv = |service: &str, target: &str| json!({"service": service, "priority": 0, "weight": 0, "port": 0, "target": target});
+        assert_eq!(
+            refused(&mut s, "zone/add_srv", srv("_r._tcp.x", ".")),
+            "TARGET_INVALID"
+        );
+        assert_eq!(
+            refused(
+                &mut s,
+                "zone/add_srv",
+                srv("srv-plain.x", "sip.example.net.")
+            ),
+            "SERVICE_INVALID"
+        );
+        call(&mut s, "zone/add_srv", srv("_s._tcp.x", "example.org.")).unwrap();
+        assert!(!s.records.iter().any(|r| r.sub == "e" || r.sub == "m"));
+        assert!(
+            !s.records
+                .iter()
+                .any(|r| r.sub.ends_with(".x") && r.sub != "_s._tcp.x")
+        );
+    }
 }

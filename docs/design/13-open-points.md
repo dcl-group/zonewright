@@ -5,18 +5,18 @@ Part of the [zonewright design](./README.md). Section numbers are those of the w
 ### 13.4 Open points for the maintainer
 
 The maintainer reviewed these points on 2026-11-14. Decided then: the MSRV is 1.99 (item 1); the
-inspector stays without iterative resolution from the root (item 5, added later, on 2026-12-06);
-Timeweb Cloud writes through the v2 calls only, and reading through the listing calls that are not
-deprecated is accepted (item 12); the reading of hard rule 2 for providers without a conditional
-write is accepted (item 14); an explicit proxy setting is added (item 15); a write can request the
-provider's default TTL where the provider has one (sections 2.2 and 3.6, `ProviderDefaultTtl`); an
-rrset that a web resource manages at Selectel v2 is deleted like any other (section 11.3);
-`atomic_rrset_write` stays false for nic.ru, since a replacement there is several requests even
-though one commit publishes it (section 11.3). Accepted as they stand: the retry rule for
-non-idempotent requests (item 2), the inspector's default resolvers (item 4) and its refusal of
-private addresses by default (item 16), strict settings keys, and the provider's own published
-client code as a source of API facts next to its documentation. The remaining items stay open until
-a live check or a concrete need settles them.
+inspector stays without iterative resolution from the root (item 5; reversed by the maintainer on
+2026-12-06, when discovery from the root was added, section 8.12); Timeweb Cloud writes through the
+v2 calls only, and reading through the listing calls that are not deprecated is accepted (item 12);
+the reading of hard rule 2 for providers without a conditional write is accepted (item 14); an
+explicit proxy setting is added (item 15); a write can request the provider's default TTL where the
+provider has one (sections 2.2 and 3.6, `ProviderDefaultTtl`); an rrset that a web resource manages
+at Selectel v2 is deleted like any other (section 11.3); `atomic_rrset_write` stays false for
+nic.ru, since a replacement there is several requests even though one commit publishes it (section
+11.3). Accepted as they stand: the retry rule for non-idempotent requests (item 2), the inspector's
+default resolvers (item 4) and its refusal of private addresses by default (item 16), strict
+settings keys, and the provider's own published client code as a source of API facts next to its
+documentation. The remaining items stay open until a live check or a concrete need settles them.
 
 On 2026-11-24 the maintainer decided on eleven questions that only the live API can answer: the code
 stays as it is until the answer has been observed, and each question is recorded here in the words a
@@ -25,8 +25,8 @@ passages headed "Question of 2026-11-24" in items 18, 34, 35, 37 and 39, and the
 which was answered on 2026-12-05. The runs of 2026-12-06 answered items 43 and 44, the question of
 item 18, and the Yandex Cloud parts of items 40 and 41; section 12.5 lists the seven that remain.
 
-Status of every point at a glance. Open points come first in the lists below, settled ones last; the
-numbers never change.
+Status of every point at a glance. The table lists the items by number, which never change; the
+status column says which are open.
 
 | Item | Subject                                       | Status         | Provider                     |
 | ---- | --------------------------------------------- | -------------- | ---------------------------- |
@@ -204,6 +204,19 @@ with an opaque `nextPageToken`, `pageSize` over 1000 and a token the API did not
 the second page was not read (the probe sent the token with a newline appended), so whether
 following the token returns every record set exactly once is not observed.
 
+Yandex Cloud, standard probes and the widened live tests of 2026-12-07.
+`live_yandex_cloud_assumptions` wrote every writable type through the client (ANAME, CAA with all
+five tags and the flags 0 and 128, MX, PTR, SRV and SVCB among them), with targets outside the zone,
+inside it and the zone itself, a wildcard and `_svc._tcp` names, replaced members, changed only the
+TTL of a set of each type, and deleted every set: each read back and listed as written and, NS and
+ANAME apart, served exactly by both name servers (the slowest removal took about 6 s). TXT: quoted
+spaces at the start, at the end and in a row are kept; unquoted spaces only separate strings. TTL:
+1, 59 and 604801 are stored and served as sent, a set sent without a TTL gets 0, answers leave out a
+TTL of 0, and 2147483648 and -1 are `400` (code 3): the client's range 0 to 2147483647 is the API's.
+A deleted zone's identifier is answered like one that never existed, `404` with code 5, by every
+method. No rate refusal within 1600 reads in 22 seconds. A name asked before it exists is answered
+NXDOMAIN, and the experiment saw a set created right afterwards served at once by both servers.
+
 Yandex 360, live run of 2026-12-06 (the live tests, a probe of plain requests, the listing
 afterwards, and the domain's two name servers): settled for this provider, with the edges at the end
 left. Names in listings are relative to the domain, `@` for the domain itself (item 27). Names
@@ -275,8 +288,8 @@ for an SRV record, item 21). The listings of the subdomains therefore stay, and 
 lists that name too, because a record of a type other than TXT at an underscore name is in no other
 listing: `list_rrsets` cannot find it (section 11.3). A `PATCH` does not keep an omitted TTL (item
 25); its body is the whole object of the type, so the client omits nothing else. The provider puts a
-TXT record `v=spf1 include:_spf.timeweb.ru ~all` at every new subdomain, and the client deletes the
-one of a subdomain it has just added (decided by the maintainer on 2026-12-06, section 11.3).
+TXT record `v=spf1 include:_spf.timeweb.ru ~all` at every new subdomain, and the client leaves it
+there (decided by the maintainer on 2026-12-07, decision 129, section 11.3).
 
 A second probe of the same day asked the name servers 6, 11 and 16 minutes after the last write (at
 6 minutes one of the four was still at the old SOA serial; at 16 minutes all four had one serial),
@@ -288,7 +301,7 @@ listing of its name and was `NXDOMAIN` at all four name servers at every look, w
 `_acme-challenge.<label>` and a TXT record at `_t-<label>` (no subdomains either) were served by all
 four. The client refuses an A rrset at a name whose leftmost label begins with an underscore before
 any request (`InvalidInput`), since the write would report success for a record that never appears;
-AAAA, MX and SRV at such a name were not observed and are not refused. Also seen: the provider's TXT
+AAAA, MX and SRV at such names were settled later that day, below. Also seen: the provider's TXT
 record is in the zone's listing asked for right after the call that adds the subdomain answered; the
 listing of an underscore name that holds a TXT record only is `200` with an empty list; `limit=500`
 is accepted; and a wildcard is a name like any other: a create at `*.w.<label>` was `404` until
@@ -354,13 +367,13 @@ served: `1 svc.example.net. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1`, `1 svc.exa
 `1 . no-default-alpn alpn=h2` (parameters must be in key order), `1 . ech=<base64>` (parsed as
 `ech="<base64>"`) and `1 . key65000=abc` (parsed as `key65000="abc"`). The client maps canonical
 text to that spelling (section 11.2). Through the client, the live test wrote and read back the
-first three forms, the target `.` and alias mode. Written without an accepted request behind them,
-on the spelling the API stated: `no-default-alpn` after `alpn`, the quoted `ech` value and the
-quoted `keyNNNNN` value; the live test now holds a set for each. Still not written: an `alpn`
-identifier with a character other than a letter, a digit, `/` and `.`, a `keyNNNNN` value of
-anything but letters and digits, and parameters in alias mode. TLSA was refused with `400`, and the
-message lists the accepted types: A, AAAA, ALIAS, CAA, CNAME, DNAME, HTTPS, MX, NS, SOA, SRV, SVCB,
-SSHFP, TXT.
+first three forms, the target `.` and alias mode. Written on the spelling the API stated, and then
+accepted, read back and served by every name server in the run of the live test that passed
+(2026-12-06): `no-default-alpn` after `alpn`, the quoted `ech` value and the quoted `keyNNNNN`
+value. Still not written: an `alpn` identifier with a character other than a letter, a digit, `/`
+and `.`, a `keyNNNNN` value of anything but letters and digits, and parameters in alias mode. TLSA
+was refused with `400`, and the message lists the accepted types: A, AAAA, ALIAS, CAA, CNAME, DNAME,
+HTTPS, MX, NS, SOA, SRV, SVCB, SSHFP, TXT.
 
 Timeweb Cloud, live run of 2026-12-06: settled for this provider, and the client writes SRV. The
 create takes `service`, `protocol`, `priority`, `port` and `host` through the path of the name the
@@ -391,8 +404,14 @@ a quote or a backslash (the client refuses both), a CAA value sent between quote
 CAA record, which the client still does not send. `live_yandex_360_assumptions` of the same day
 added one refusal: a create of `128 issuewild "ca.example.net; account=zw-live"` was answered `400`
 "value invalid", while `0 issue` with a value of letters and dots was accepted; which of the flag,
-the tag and the value's `;`, space and `=` the API refuses was not told apart. The client still
-sends such a value, and the refusal is then the API's (`Rejected`).
+the tag and the value's `;`, space and `=` the API refuses was not told apart. Settled on 2026-12-07
+(a probe of plain requests, one class per record, and `live_yandex_360_assumptions`): the tags
+`issue`, `issuewild` and `iodef` and the flags 0, 1 and 128 were accepted, `;` and `=` in a value
+were accepted and served as sent; every value with a space was refused, "value invalid", and the
+tags `tbs` and `ISSUE`, "tag invalid". A value sent between quotes keeps the quotes as part of it.
+An edit of a CAA record with `flag`, `tag` and `value` restated was accepted, and refused without
+them ("flag invalid"). The client now refuses other tags and values with a space before any request,
+and changes the TTL of a CAA set by edits.
 
 reg.ru, live run of 2026-12-06 (a probe of plain calls, the listing afterwards, and the zone's two
 name servers five minutes later): settled for this provider, and the client writes CNAME, MX, NS,
@@ -484,8 +503,9 @@ the client's own. It is not built.
 `null` is how the client turns an explicit TTL back into the zone's default; the schema allows
 `null` with the description "If not set, the Zone's Default TTL is used", but no sentence says it
 resets the TTL and no live run has shown it. If it does not, the provider becomes `ForNewRecords`.
-Timeweb Cloud stays `ForNewRecords` until a live run shows whether a `PATCH` without `ttl` clears an
-explicit TTL, which would make it `Requestable`.
+Timeweb Cloud stayed `ForNewRecords` until a live run showed whether a `PATCH` without `ttl` clears
+an explicit TTL, which would have made it `Requestable`; the paragraph below records what the run
+showed and that the provider is `Absent` (decision 126).
 
 Timeweb Cloud, live runs of 2026-12-06: settled, and with neither of the levels the question was
 about. A record created without `ttl` is answered and listed with TTL 600, and a `PATCH` without
@@ -580,6 +600,16 @@ listing of a name below the zone was not seen in any answer, so the question as 
 with the live API; the client's reading of that form (relative to the zone, evidence of the other
 reading refused) stays for an answer that states one.
 
+The description as read on 2026-12-07 no longer has the wording the client quoted ("only the
+subdomain without the main domain"): `data.subdomain` is "the record's name relative to `fqdn`",
+absent for the records of `fqdn` itself, and a subdomain's listing states that subdomain in `fqdn`
+and no `data.subdomain`. That agrees with both observed shapes, for names two and three labels below
+the zone, whether or not the name above them is a subdomain of its own (`v6.<label>` of
+`live_timeweb_cloud_probes`, with `<label>` no subdomain). The one shape where the description and
+the client's reading would give different owners, a `data.subdomain` beside an `fqdn` other than the
+zone, was not seen; since 2026-12-07 the client refuses it (`Protocol`) instead of reading it
+relative to the zone.
+
 **29.** **Beget answer for a name without records.** The client accepts a name without records only
 when `getData` states `records` as an empty list (an assumption: what an empty PHP array encodes to)
 or as an object of placeholders (the DNS page's example). lego's test answer `getData_empty.json`,
@@ -642,11 +672,44 @@ every rrset once, which by the client's end rule means pages of 10 and a `total_
 total of the listing; a listing that fits in one page took two requests, the second for the empty
 page. Plain requests of 2026-12-06 settled the two questions the run had left: a create of an
 existing rrset is answered `409` with `{"error":"rrset is already exists"}`, whatever its value, and
-the rrset stays as it was, which the client reports as `Rejected`, as for the documented refusals;
-the auth word is accepted in any case (`APIKey`, `apikey`, `APIKEY`, `Apikey`, `ApiKey`), and
-`Bearer` with the same token is `401`. The maintainer moved Gcore to "Verified against the live API"
-on 2026-12-06. Not covered by decision of the maintainer: writes to disabled or secondary zones, and
-rrsets with pickers, filters or metadata.
+the rrset stays as it was, which the client follows with a read: the rrset found there makes the
+result `Error::Conflict` (design section 3.5, `create_rrset`); a refused create after which no rrset
+is found stays `Error::Rejected`; the auth word is accepted in any case (`APIKey`, `apikey`,
+`APIKEY`, `Apikey`, `ApiKey`), and `Bearer` with the same token is `401`. The maintainer moved Gcore
+to "Verified against the live API" on 2026-12-06. Not covered by decision of the maintainer: writes
+to disabled or secondary zones, and rrsets with pickers, filters or metadata.
+
+Plain requests of 2026-12-07 (a create of a TXT rrset with TTL 120 and one string, the `content` a
+read listed, what the zone's name server served) settled how the API treats a TXT string, which the
+client had left to plain values: spaces (inside, doubled, at the ends), `;` and a bare `"` are
+stored and served as sent; a backslash is an escape character (`a\b` served as `ab`, `a\\b` as
+`a\b`, `a\"b` as `a"b`, `x\;y` as `x;y`, `\065BC` as `ABC`, `caf\195\169` and raw `café` as the
+octets of `café`, `tab\009end` with a tab), and the listing states the string exactly as sent; a
+string that begins and ends with `"` loses that pair (`"quoted words"` listed and served as
+`quoted words`, `"part one" "part two"` as the one string `part one" "part two`, a lone `"` as the
+empty string), while `\"quoted words\"` is served with its quotes; 300 octets are listed whole and
+served as strings of at most 255; two strings in one `content` are refused with `400`; a TTL below
+120 is refused on the Free plan as before. The Gcore client now writes any TXT value but an empty
+one, one with a NUL octet and one that is not UTF-8, with `\` and `"` escaped and control octets as
+`\DDD` (on the one observation of `\009`), at both levels (`src/providers/gcore_shared/content.rs`).
+`live_gcore_assumptions`, rewritten on 2026-12-07 to the procedure of `TESTING_PROVIDERS.md` and not
+run yet, writes such values through the client and checks them at the name servers, with every
+writable type, replacements, TTL changes, refusals, concurrent value operations and deletes, each
+asked at the name servers.
+
+The runs of 2026-12-07 (the five tests in the form of `TESTING_PROVIDERS.md`, the paging and rate
+probes, and plain requests for the literal forms, the TTL bounds and an unknown zone) passed but for
+one step: the API holds no SOA rrset (a read of the apex SOA was answered `404`, and the listing
+held the apex NS rrset alone), so SOA was taken out of Gcore's record types. Also observed: names in
+`content` are stored and listed exactly as sent (letter case, with or without the trailing dot) and
+served absolute, with their case; an AAAA address is stored as sent (`2001:DB8::2`); records are
+listed in the order sent; an rrset written without `ttl`, or with `ttl` 0, gets 600 (the spec says
+300); TTL 1 and 119 are refused on the Free plan, 120, 121 and 2147483647 are stored and served,
+2147483648 is refused with the stated range 1 to 2147483647; a zone the account does not hold is
+`404` for the zone, an rrset in it and its listing; two creates of one rrset at once give `Created`
+and `Conflict` (the second `POST` answered `409`), two deletes at once both `Deleted`; the name
+servers served every write within 4.5 seconds, and a name asked for before it existed was served at
+once after its create. The client and the mock follow these observations.
 
 **32.** **Live check of the EdgeCenter client.** `live_edgecenter_assumptions` (ignored) is the run.
 The assumptions are those of item 31, with these of its own: the shape of the zone answer (wrapped
@@ -655,7 +718,9 @@ by a read like any refusal of a create: what does it answer when the rrset exist
 something else is wrong? Whether a TXT value with a space inside is stored as one string as written
 at record level (`set_rrset`), as it is at Gcore by its record guide; no source shows a space for
 EdgeCenter, and the client assumes it (`src/providers/gcore_shared/content.rs`). If it is not, the
-record-level write refuses such a value for EdgeCenter.
+record-level write refuses such a value for EdgeCenter. The escapes Gcore's API was observed to take
+in a TXT string (item 31, 2026-12-07) are not assumed here: the EdgeCenter client keeps to plain
+strings until its own API is observed.
 
 **33.** **Live check of the deSEC client.** `desec_live_assumptions` (ignored; environment
 `ZONEWRIGHT_LIVE_DESEC_*`; it paces writes 4.1 s apart, about 40 writes, run it at most once an
@@ -711,23 +776,44 @@ documents it for no other route (section 11.3). If the other routes need it, a d
 `list_zones` shows with the setting cannot be reached by `check` or by any read or write, and the
 setting has to travel on those requests too (`src/providers/gandi/api.rs`).
 
-**36.** **Live check of the Porkbun client.** `porkbun_live_assumptions` (ignored) is the run.
-Settled by it: the `GET` reads take the keys as the headers `X-API-Key` and `X-Secret-API-Key` and
-`/ping` answers `credentialsValid: true`; `/dns/retrieve` states names fully qualified, for the apex
-and for a wildcard as well; the `content` forms the client writes read back as written (host names
-without the dot, SRV `weight port target`, CAA `flags tag "value"`, TLSA
-`usage selector matching hex`, TXT the value itself; CAA and TLSA rest on dns-update's code alone);
-a TTL of 600 is accepted and an edit of the whole record with a new `ttl` changes only the TTL; a
-delete of a record already gone is answered `INVALID_RECORD_ID`. The run of 2026-12-06 passed, with
-the other three live tests; the TXT values and every rrset the run wrote were then asked at the
-zone's four name servers, which served them as written within six seconds. A probe of plain requests
-on the same day settled the TTL bounds: a create without `ttl` or with 0 is listed with 600; 599,
-300 and 60 are stored as sent and 1 is stored as 60, so a TTL below that account's minimum (60, not
-the documented 600) is raised, not refused; 86400 is stored as sent, and 86401 and everything larger
-is refused with 400 and `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`. The client keeps the
-documented minimum of 600, because a raised TTL would read back different from the one written, and
-takes 86400 as the maximum (it was 2147483647). Not covered: an account whose minimum is 600, and
-that only the last page of `/domain/listAll` holds fewer than 1000 domains (the account holds five).
+**36.** **Live check of the Porkbun client.** `live_porkbun_assumptions` (ignored; called
+`porkbun_live_assumptions` until 2026-12-07) is the run. Settled by it: the `GET` reads take the
+keys as the headers `X-API-Key` and `X-Secret-API-Key` and `/ping` answers `credentialsValid: true`;
+`/dns/retrieve` states names fully qualified, for the apex and for a wildcard as well; the `content`
+forms the client writes read back as written (host names without the dot, SRV `weight port target`,
+CAA `flags tag "value"`, TLSA `usage selector matching hex`, TXT the value itself, since 2026-12-07
+quoted strings with escapes; CAA and TLSA rest on dns-update's code alone); a TTL of 600 is accepted
+and an edit of the whole record with a new `ttl` changes only the TTL; a delete of a record already
+gone is answered `INVALID_RECORD_ID`. The run of 2026-12-06 passed, with the other three live tests;
+the TXT values and every rrset the run wrote were then asked at the zone's four name servers, which
+served them as written within six seconds. A probe of plain requests on the same day settled the TTL
+bounds: a create without `ttl` or with 0 is listed with 600; 599, 300 and 60 are stored as sent and
+1 is stored as 60, so a TTL below that account's minimum (60, not the documented 600) is raised, not
+refused; 86400 is stored as sent, and 86401 and everything larger is refused with 400 and
+`CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`. The client keeps the documented minimum of
+600, because a raised TTL would read back different from the one written, and takes 86400 as the
+maximum (it was 2147483647). Not covered: an account whose minimum is 600, and that only the last
+page of `/domain/listAll` holds fewer than 1000 domains (the account holds five). A probe of plain
+requests on 2026-12-07 settled the TXT content forms (`records.rs`, "TXT content"; section 11.3);
+the client now writes every TXT value as quoted strings with escapes. On the same day the live tests
+were brought to the standard procedure (`TESTING_PROVIDERS.md`): the new
+`live_porkbun_record_round_trip`, and `live_porkbun_assumptions` with every writable type (AAAA and
+NS added), two-member sets, targets inside and outside the zone and the zone itself, a TTL change of
+every type, replacements, the refusals, TXT value operations on a record-level set and by two
+clients at once, deletes, every write and removal asked at the name servers, and a negative-answer
+experiment. Their runs of 2026-12-07: the round trip passed; the assumptions test met every step but
+two, and fifty questions to the name servers were answered as written within 11 seconds. The two
+steps settled what the documentation says otherwise: a create of a record that exists is refused
+with `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`, not `DUPLICATE_RECORD`, which the
+client now confirms by a read like the documented code; and the NS set the API lists at the apex
+(`<city>.porkbun.com.`) is not the one the name servers serve (`<city>.ns.porkbun.com.`), now an
+observation the test prints. `live_porkbun_probes` stopped at a create answered 503 with the HTML
+page of the provider's proxy; a probe of plain requests showed that answer to be the rate limit (8
+requests in about 2 seconds, no stated wait), which the client now treats as one. The negative
+answer of a name asked for before its create did not delay it: the name and a wildcard next to it
+were served 5 seconds after the create. Both failed tests are to be run again on the fixed code. A
+probe of the same day sent three series of 60 pings one after another, about one a second, and all
+were accepted; the client now spaces its requests by `min_request_interval_ms`, 1000 ms by default.
 
 **37.** **Live check of the OVHcloud client.** `ovh_live_assumptions` (ignored) is the run, on a
 zone with nothing staged (every operation refreshes the zone and so publishes whatever else is

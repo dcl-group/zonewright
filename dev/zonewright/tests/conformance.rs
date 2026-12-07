@@ -14,10 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use zonewright::{
-    AnyProvider, CheckReport, Detail, DomainName, Error, ErrorKind, Expect, FieldConstraint,
-    FieldKind, JsonShape, Operation, Preconditions, Provider, ProviderDefaultTtl, ProviderId,
-    RecordData, RecordType, RrSet, RrsetTtl, Ttl, TtlSupport, Txt, TypeSet, ValueGuarantee,
-    ZoneCheck,
+    AddedWhen, AnyProvider, CheckReport, Detail, DomainName, Error, ErrorKind, Expect,
+    FieldConstraint, FieldKind, JsonShape, Operation, Preconditions, Provider, ProviderDefaultTtl,
+    ProviderId, RecordData, RecordType, RrSet, RrsetTtl, Ttl, TtlSupport, Txt, TypeSet,
+    ValueGuarantee, ZoneCheck,
 };
 
 use common::{context, dn, sample_client};
@@ -452,6 +452,34 @@ fn warning_capabilities_are_the_documented_ones() {
         assert_eq!(caps.list_is_transfer, id == ProviderId::Rfc2136, "{id}");
         assert!(!caps.list_is_transfer || caps.list_rrsets, "{id}");
         assert_eq!(caps.cancel_safe, id != ProviderId::Nicru, "{id}");
+    }
+}
+
+/// The records a provider adds of its own accord, written out: Timeweb Cloud's TXT record at a
+/// new subdomain alone. Every listed record is of a type the client reads, so that an
+/// application can find it, and data that is stated is canonical, so that it compares directly
+/// with what a read returns.
+#[test]
+fn provider_added_records_are_the_documented_ones() {
+    for &id in ProviderId::ALL {
+        let caps = &id.meta().capabilities;
+        if id == ProviderId::TimewebCloud {
+            assert_eq!(caps.provider_added_records.len(), 1);
+            let record = caps.provider_added_records[0];
+            assert_eq!(record.rtype, RecordType::TXT);
+            assert_eq!(record.data, Some("\"v=spf1 include:_spf.timeweb.ru ~all\""));
+            assert_eq!(record.when, AddedWhen::NewSubdomain);
+        } else {
+            assert!(caps.provider_added_records.is_empty(), "{id}");
+        }
+        for record in caps.provider_added_records {
+            assert!(caps.can_read(record.rtype), "{id}");
+            if let Some(text) = record.data {
+                let data = RecordData::parse(record.rtype, text).unwrap();
+                assert!(data.is_canonical(), "{id}");
+                assert_eq!(data.as_str(), text, "{id}");
+            }
+        }
     }
 }
 
@@ -1139,6 +1167,48 @@ fn json_fields_take_the_document_as_a_string() {
                 ErrorKind::Config,
                 "{id}.{key}"
             );
+        }
+    }
+    if cfg!(feature = "all-providers") {
+        assert_eq!(json_fields, 5);
+    }
+}
+
+/// A `FieldKind::Json` field whose document is empty (`{}`) counts as not given (the rule of
+/// `FieldConstraint`): building the client with the key set to `{}`, as text and as a JSON
+/// object, has the outcome of building it with the key left out. For a required field both are
+/// refused as `Config`; for an optional one both build, or both are refused because another
+/// field is then missing (Yandex Cloud without `folder_id`).
+#[test]
+fn an_empty_json_document_counts_as_not_given() {
+    let ctx = zonewright::Context::new(zonewright::ContextOptions::default()).unwrap();
+    let mut json_fields = 0;
+    for &id in ProviderId::ALL.iter().filter(|id| id.available()) {
+        let (settings, credentials) = common::sample_config(id);
+        for field in id.meta().fields {
+            if !matches!(field.kind, FieldKind::Json { .. }) {
+                continue;
+            }
+            json_fields += 1;
+            let key = field.key;
+            let object = if field.secret { credentials } else { settings };
+            let outcome = |value: Option<serde_json::Value>| {
+                let edited = edit_object(object, key, value);
+                let built = if field.secret {
+                    AnyProvider::from_json(id, settings, &edited.into(), &ctx)
+                } else {
+                    AnyProvider::from_json(id, &edited, &credentials.to_owned().into(), &ctx)
+                };
+                built.map(drop).map_err(|e| e.kind())
+            };
+            let absent = outcome(None);
+            let as_text = outcome(Some(serde_json::Value::from("{}")));
+            let as_object = outcome(Some(serde_json::json!({})));
+            assert_eq!(as_text, absent, "{id}.{key}: `{{}}` as text");
+            assert_eq!(as_object, absent, "{id}.{key}: `{{}}` as an object");
+            if field.required {
+                assert_eq!(absent, Err(ErrorKind::Config), "{id}.{key}");
+            }
         }
     }
     if cfg!(feature = "all-providers") {

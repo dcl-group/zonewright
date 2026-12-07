@@ -8,6 +8,11 @@
 //! and the addresses it has established, are kept for the rest of the discovery, so the walk
 //! for the address of a name server starts at the deepest cut already known.
 //!
+//! A server of a cut is only ever asked about names at or below that cut: a walk starts at the
+//! deepest cut known that holds the name, and follows a referral only toward the name. At the
+//! root one more rule applies ([`from_a_root`]): an authoritative answer about a name below a
+//! top-level domain is not one a root server gives, so it does not end the walk.
+//!
 //! What bounds it: every question by the query timeout and the deadline of the call, the
 //! number of questions by [`MAX_DESCENT_QUESTIONS`], the nesting of address lookups for name
 //! servers that come without glue by [`MAX_GLUELESS_DEPTH`], CNAME links in an address lookup
@@ -57,6 +62,15 @@ const TYPE_AAAA: u16 = 28;
 
 /// The wire form of the root name.
 const ROOT: &[u8] = &[0];
+
+/// The wire form of `root-servers.net`, the zone that holds the names of the root servers
+/// themselves (`a.root-servers.net` to `m.root-servers.net`, as the root hints file names
+/// them) and that the root servers also serve.
+const ROOT_SERVERS_NET: &[u8] = b"\x0croot-servers\x03net\x00";
+
+/// The kind, in the detail of a failed walk, of an authoritative answer from a server of the
+/// root that no root server gives ([`from_a_root`]).
+const NOT_FROM_A_ROOT: &str = "authoritative_below_a_top_level_domain";
 
 /// One server of a zone cut: an address to ask, or a name whose address has to be found first.
 #[derive(Clone, Debug)]
@@ -120,8 +134,9 @@ enum Step {
     Found(Found, Vec<Vec<u8>>),
     /// A referral to this cut.
     Referral(Vec<u8>, Cut),
-    /// Nothing to go on; the kind of the answer, for the error.
-    Nothing(&'static str),
+    /// Nothing to go on: the kind of the answer, for the error, and whether a DNS message
+    /// arrived (as opposed to a timeout or a network error).
+    Nothing(&'static str, bool),
 }
 
 /// Why a walk gave no authoritative answer.
@@ -129,6 +144,9 @@ enum Step {
 pub(crate) struct Failed {
     cause: DiscoveryFailure,
     detail: String,
+    /// With [`DiscoveryFailure::RootUnreachable`]: a root address answered the walk's question
+    /// with a message the walk could not take from a root server.
+    unlike_a_root: bool,
     /// The question limit is used up: nothing more can be asked, so the failure ends the
     /// discovery also where a failure is otherwise passed over.
     exhausted: bool,
@@ -214,9 +232,7 @@ impl<'a, T: Transport> Descent<'a, T> {
         &mut self,
         name: &DomainName,
     ) -> Result<(DomainName, Option<Failed>), InspectorError> {
-        let failure = |failed: &Failed| {
-            InspectorError::no_servers_because(name, failed.cause, &failed.detail)
-        };
+        let failure = |failed: &Failed| failed.error(name, &failed.detail);
         let mut current = TargetName::from(name).wire().to_vec();
         for _ in 0..=MAX_ZONE_CLIMB {
             match self.walk_from(&current, TYPE_SOA, 0).await {
@@ -374,9 +390,9 @@ impl<'a, T: Transport> Descent<'a, T> {
             ))),
             // Not when the walk ended for want of time or of questions: the servers of the
             // zone were then not all asked, and nothing is known about them.
-            Err(failed) if failed.exhausted || self.expired() => Err(
-                InspectorError::no_servers_because(zone, failed.cause, &failed.detail),
-            ),
+            Err(failed) if failed.exhausted || self.expired() => {
+                Err(failed.error(zone, &failed.detail))
+            }
             Err(failed) => match self.cuts.get(apex) {
                 Some(cut) if !cut.names.is_empty() => {
                     // The delegation becomes the result, so it has to be whole: what the
@@ -401,11 +417,7 @@ impl<'a, T: Transport> Descent<'a, T> {
                     names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
                     Ok((names, true))
                 }
-                _ => Err(InspectorError::no_servers_because(
-                    zone,
-                    failed.cause,
-                    &failed.detail,
-                )),
+                _ => Err(failed.error(zone, &failed.detail)),
             },
         }
     }
@@ -546,7 +558,8 @@ impl<'a, T: Transport> Descent<'a, T> {
     /// At the root the walk gives up once [`ROOT_SILENT_LIMIT`] root servers have left the
     /// question without an answer; a walk that fails at the root for any reason other than the
     /// deadline of the call is noted for
-    /// [`root_unreachable_ttl`](super::InspectorConfig::root_unreachable_ttl).
+    /// [`root_unreachable_ttl`](super::InspectorConfig::root_unreachable_ttl), and a root server
+    /// that gives a referral or an authoritative answer the walk takes clears that note.
     async fn walk_from(&mut self, name: &[u8], rtype: u16, depth: usize) -> Result<Walked, Failed> {
         let ask = Ask {
             name: name.to_vec(),
@@ -564,23 +577,31 @@ impl<'a, T: Transport> Descent<'a, T> {
             let mut outcomes: Vec<&'static str> = Vec::new();
             let mut referred: Option<Vec<u8>> = None;
             let mut silent = 0usize;
+            // A server of the cut answered with a message the walk could not take.
+            let mut answered = false;
             'hops: for hop in hops {
                 let servers = match hop {
                     Hop::Addr(server) => vec![server],
                     Hop::Name(server) => self.glueless(server, depth).await?,
                 };
                 for server in servers {
-                    match self.step(server, &ask, &cut).await? {
+                    let step = self.step(server, &ask, &cut).await?;
+                    if cut == ROOT && !matches!(step, Step::Nothing(..)) {
+                        // A root server answered: whatever was noted about the root is past.
+                        self.engine.cache.forget_root_unreachable();
+                    }
+                    match step {
                         Step::Found(found, soa) => return Ok(Walked { found, soa, cut }),
                         Step::Referral(below, servers) => {
                             self.cuts.insert(below.clone(), servers);
                             referred = Some(below);
                             break 'hops;
                         }
-                        Step::Nothing(kind) => {
+                        Step::Nothing(kind, arrived) => {
                             if !outcomes.contains(&kind) {
                                 outcomes.push(kind);
                             }
+                            answered |= arrived;
                             if kind == Answer::Timeout.kind() {
                                 silent += 1;
                             }
@@ -602,20 +623,37 @@ impl<'a, T: Transport> Descent<'a, T> {
                     } else {
                         outcomes.join(", ")
                     };
+                    let why = if outcomes.contains(&NOT_FROM_A_ROOT) {
+                        "; an authoritative answer about a name below a top-level domain is not \
+                         a root server's, as when the network answers DNS at the root's \
+                         addresses itself"
+                    } else {
+                        ""
+                    };
                     let detail = format!(
-                        "no server of {} gave a referral or an authoritative answer ({said})",
+                        "no server of {} gave a usable referral or authoritative answer \
+                         ({said}){why}",
                         shown(&cut)
                     );
-                    if cut == ROOT && !self.expired() {
-                        self.engine.cache.note_root_unreachable(&detail);
+                    let at_root = cut == ROOT;
+                    // At the root, a message that arrived and was not taken is one a root
+                    // server does not send: every question of a walk is about a name at or
+                    // below a top-level domain, and a root server answers it with a referral
+                    // or, for the root zone's own names, with authority (design section 8.12).
+                    let unlike_a_root = at_root && answered;
+                    if at_root && !self.expired() {
+                        self.engine
+                            .cache
+                            .note_root_unreachable(&detail, unlike_a_root);
                     }
                     return Err(Failed {
-                        cause: if cut == ROOT {
+                        cause: if at_root {
                             DiscoveryFailure::RootUnreachable
                         } else {
                             DiscoveryFailure::Other
                         },
                         detail,
+                        unlike_a_root,
                         exhausted: false,
                     });
                 }
@@ -623,12 +661,14 @@ impl<'a, T: Transport> Descent<'a, T> {
         }
     }
 
-    /// One question to one server of `cut`.
+    /// One question to one server of `cut`. An authoritative answer from a server of the root
+    /// that [`from_a_root`] does not accept is nothing to go on, like an answer without AA.
     async fn step(&mut self, server: SocketAddr, ask: &Ask, cut: &[u8]) -> Result<Step, Failed> {
         if self.budget == 0 {
             return Err(Failed {
                 cause: DiscoveryFailure::Other,
                 detail: format!("the discovery needs more than {MAX_DESCENT_QUESTIONS} questions"),
+                unlike_a_root: false,
                 exhausted: true,
             });
         }
@@ -649,6 +689,14 @@ impl<'a, T: Transport> Descent<'a, T> {
                 .map(|reply| reply.soa.clone())
                 .unwrap_or_default()
         };
+        let authoritative = matches!(
+            classified.answer,
+            Answer::Records { .. } | Answer::Cname(_) | Answer::NoData | Answer::NxDomain
+        );
+        if authoritative && cut == ROOT && !from_a_root(&ask.name, &classified.answer, &soa()) {
+            return Ok(Step::Nothing(NOT_FROM_A_ROOT, true));
+        }
+        let arrived = reply.is_some();
         Ok(match classified.answer {
             Answer::Records { records, .. } => Step::Found(Found::Records(records), soa()),
             Answer::Cname(target) => Step::Found(Found::Cname(target), soa()),
@@ -662,10 +710,10 @@ impl<'a, T: Transport> Descent<'a, T> {
                     .and_then(|reply| delegation(reply, ask, cut, families, allow_private))
                 {
                     Some((below, servers)) => Step::Referral(below, servers),
-                    None => Step::Nothing("not_authoritative"),
+                    None => Step::Nothing("not_authoritative", arrived),
                 }
             }
-            other => Step::Nothing(other.kind()),
+            other => Step::Nothing(other.kind(), arrived),
         })
     }
 
@@ -718,7 +766,7 @@ fn address_failure(
         DiscoveryFailure::NotDelegated => DiscoveryFailure::Other,
         cause => cause,
     };
-    InspectorError::no_servers_because(
+    InspectorError::root_failure(
         zone,
         cause,
         &format!(
@@ -726,6 +774,7 @@ fn address_failure(
             RecordType::from_code(rtype),
             failed.detail
         ),
+        failed.unlike_a_root,
     )
 }
 
@@ -734,8 +783,14 @@ impl Failed {
         Failed {
             cause: DiscoveryFailure::Other,
             detail,
+            unlike_a_root: false,
             exhausted: false,
         }
+    }
+
+    /// The error of this failure for `zone`, with `detail`.
+    fn error(&self, zone: &DomainName, detail: &str) -> InspectorError {
+        InspectorError::root_failure(zone, self.cause, detail, self.unlike_a_root)
     }
 }
 
@@ -875,6 +930,37 @@ fn delegation(
             left_out,
         },
     ))
+}
+
+/// Whether an authoritative answer from a server of the root about `name` (a record set, a
+/// CNAME, NODATA or NXDOMAIN; `soa` the owners of the SOA records in its authority section) is
+/// one a root server gives (design section 8.12, "What a root server answers with authority").
+///
+/// A root server is authoritative for the root zone, which holds the root's own records and,
+/// for each top-level domain, its delegation; and for the zones it serves beside it. So:
+///
+/// - The root and a top-level name (one label): any authoritative answer. A delegated
+///   top-level domain is a referral; what a root server answers with authority about one is the
+///   root zone's own data (the DS set), or the data of a top-level zone it serves itself.
+/// - A name at or below `root-servers.net`: any authoritative answer. The root servers serve
+///   the zone of their own names, and the walk needs their addresses from it to discover the
+///   root zone itself.
+/// - Any other name: only NXDOMAIN whose authority section holds the SOA of the root and nothing
+///   else, which says that the name's top-level domain does not exist (RFC 2308 section 3: a
+///   negative answer from an authoritative server carries the SOA of its zone).
+///
+/// Anything else (records, a CNAME or NODATA for a name below a top-level domain, an NXDOMAIN
+/// with the SOA of another zone or without one) comes from something that answers DNS at the
+/// address of a root server and holds data of its own, as a network that redirects port 53 to
+/// a local resolver serving local zones does. Not covered: a name of more than one label
+/// directly inside a top-level zone the root servers serve beside the root zone, such as `arpa`
+/// where they serve it; such an answer is passed over too. Names below the delegations of such
+/// a zone (`in-addr.arpa`, `ip6.arpa`) get referrals and are not affected.
+fn from_a_root(name: &[u8], answer: &Answer, soa: &[Vec<u8>]) -> bool {
+    if name == ROOT || parent(name) == Some(ROOT) || is_within(name, ROOT_SERVERS_NET) {
+        return true;
+    }
+    matches!(answer, Answer::NxDomain) && !soa.is_empty() && soa.iter().all(|owner| owner == ROOT)
 }
 
 /// The wire name one label up; `None` for the root and for a name cut short.
@@ -1323,6 +1409,43 @@ mod tests {
         let err = e.name_servers(&zone()).await.unwrap_err();
         assert_eq!(cause(&err), DiscoveryFailure::RootUnreachable);
         assert_eq!(e.transport.total_calls(), 1);
+    }
+
+    /// Design section 8.12: an answer without AA that holds the delegation's NS records in the
+    /// answer section is not a referral and is not followed, also when the authority section
+    /// and the glue name the same servers. A resolver that intercepts the root's addresses
+    /// answers in that shape.
+    #[tokio::test(start_paused = true)]
+    async fn ns_records_in_the_answer_section_without_aa_are_not_a_referral() {
+        let e = engine(&[ROOT]);
+        root_refers_to_org(&e, "example.org", RecordType::NS);
+        // What the exchange reads from such an answer: records, so no referral shape.
+        let mut answer = reply(
+            0,
+            false,
+            vec![
+                rec("example.org", RecordType::NS, 300, "ns1.example.org."),
+                rec("example.org", RecordType::NS, 300, "ns2.example.org."),
+            ],
+        );
+        for (ns, ip) in [("ns1.example.org", Z1), ("ns2.example.org", Z2)] {
+            answer.delegation.push((
+                crate::inspector::testing::wire("example.org"),
+                crate::inspector::testing::wire(ns),
+            ));
+            answer
+                .glue
+                .push((crate::inspector::testing::wire(ns), ip.parse().unwrap()));
+        }
+        assert!(!answer.referral);
+        e.transport
+            .reply(server(ORG), "example.org", RecordType::NS, Ok(answer));
+        let err = e.name_servers(&zone()).await.unwrap_err();
+        assert_eq!(cause(&err), DiscoveryFailure::Other, "{err:?}");
+        assert!(detail(&err).contains("no server of org."), "{err:?}");
+        // Neither server named in that answer was asked.
+        assert_eq!(e.transport.total_calls(), 2);
+        assert_eq!(asked(&e), vec![server(ROOT), server(ORG)]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2226,5 +2349,396 @@ mod tests {
 
     fn ips_of(count: usize) -> Vec<String> {
         (1..=count).map(|i| format!("203.0.113.{i}")).collect()
+    }
+
+    /// The servers that name the zone of a name and then answer that it has no NS set
+    /// contradict themselves: that is no statement that the name is not a delegated zone, and
+    /// the failure is retryable. For `discover` of the same zone it is one.
+    #[tokio::test(start_paused = true)]
+    async fn servers_that_name_a_zone_and_deny_its_ns_set_are_not_a_zone_that_is_not_delegated() {
+        let e = engine(&[ROOT]);
+        in_zone(&e);
+        soa_path(&e, "www.example.org", &negative("example.org", true, true));
+        for z in [Z1, Z2] {
+            e.transport
+                .reply(server(z), "example.org", RecordType::NS, nodata());
+        }
+        let err = e
+            .discovery_of(&name("www.example.org"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(cause(&err), DiscoveryFailure::Other, "{err:?}");
+        assert!(err.is_retryable());
+        assert!(
+            detail(&err).contains("do not answer for it as a zone"),
+            "{err:?}"
+        );
+        assert!(detail(&err).contains("NODATA"), "{err:?}");
+        assert!(
+            matches!(&err, InspectorError::NoNameServers { zone: at, .. } if *at == zone()),
+            "{err:?}"
+        );
+
+        let err = e.discovery(&zone(), None).await.unwrap_err();
+        assert_eq!(cause(&err), DiscoveryFailure::NotDelegated, "{err:?}");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // What a root server answers with authority
+
+    #[test]
+    fn the_root_rule_takes_what_a_root_server_answers_with_authority() {
+        use crate::inspector::testing::wire;
+        let records = || Answer::records(crate::record::Ttl::from_secs(300).unwrap(), Vec::new());
+        let cname = || Answer::Cname(TargetName::parse("example.net.").unwrap());
+        let taken = |name: &str, answer: Answer, soa: &[&str]| {
+            let soa: Vec<Vec<u8>> = soa.iter().map(|owner| wire(owner)).collect();
+            from_a_root(&wire(name), &answer, &soa)
+        };
+        // The root zone's own names: the root and the top-level names, whatever the answer.
+        assert!(taken(".", records(), &[]));
+        assert!(taken(".", Answer::NoData, &["."]));
+        assert!(taken("org", records(), &[]));
+        assert!(taken("org", Answer::NoData, &["."]));
+        assert!(taken("org", cname(), &[]));
+        assert!(taken("nope", Answer::NxDomain, &["."]));
+        // The zone of the root servers' own names, which they serve.
+        assert!(taken(
+            "a.root-servers.net",
+            records(),
+            &["root-servers.net"]
+        ));
+        assert!(taken(
+            "root-servers.net",
+            Answer::NoData,
+            &["root-servers.net"]
+        ));
+        assert!(taken(
+            "zz.root-servers.net",
+            Answer::NxDomain,
+            &["root-servers.net"]
+        ));
+        // NXDOMAIN with the root's SOA: the top-level domain does not exist.
+        assert!(taken("www.nope", Answer::NxDomain, &["."]));
+        assert!(taken("a.b.c.nope", Answer::NxDomain, &["."]));
+
+        // Below a top-level domain anything else is not a root server's answer.
+        for answer in [records(), cname(), Answer::NoData] {
+            assert!(!taken("example.org", answer.clone(), &["."]), "{answer:?}");
+            assert!(!taken("mail.example.org", answer, &["example.org"]));
+        }
+        assert!(!taken("example.org", Answer::NxDomain, &[]));
+        assert!(!taken("example.org", Answer::NxDomain, &["example.org"]));
+        assert!(!taken(
+            "example.org",
+            Answer::NxDomain,
+            &[".", "example.org"]
+        ));
+        assert!(!taken(
+            "8.8.8.in-addr.arpa",
+            Answer::NoData,
+            &["in-addr.arpa"]
+        ));
+        // A label boundary, not a suffix of octets.
+        assert!(!taken("a.xroot-servers.net", records(), &[]));
+        assert!(!taken("root-servers.net.example", records(), &[]));
+    }
+
+    /// A network that answers DNS at the root's address itself, from data of its own and with
+    /// the AA flag (a local resolver serving local zones): whatever it says about a name below a
+    /// top-level domain does not end the walk, and the discovery fails at the root.
+    #[tokio::test(start_paused = true)]
+    async fn an_authoritative_answer_from_the_root_about_a_deeper_name_is_not_a_root_servers() {
+        let mut nxdomain_local = negative("example.org", false, true).unwrap();
+        nxdomain_local
+            .soa
+            .push(crate::inspector::testing::wire("."));
+        let local = [
+            ns_set("example.org", &["ns1.example.org."]),
+            ok(vec![rec(
+                "example.org",
+                RecordType::CNAME,
+                300,
+                "example.net.",
+            )]),
+            negative("example.org", true, true),
+            nodata(),
+            negative("example.org", false, true),
+            nxdomain(),
+            Ok(nxdomain_local),
+        ];
+        for answer in local {
+            let mut remembering = config(&[ROOT]);
+            remembering.root_unreachable_ttl = Duration::from_secs(60);
+            let e = Engine::new(remembering, Fake::default()).unwrap();
+            e.transport
+                .reply(server(ROOT), "example.org", RecordType::NS, answer.clone());
+            let err = e.name_servers(&zone()).await.unwrap_err();
+            assert_eq!(cause(&err), DiscoveryFailure::RootUnreachable, "{answer:?}");
+            assert!(detail(&err).contains(NOT_FROM_A_ROOT), "{err:?}");
+            assert!(detail(&err).contains("not a root server's"), "{err:?}");
+            assert!(err.is_retryable());
+            // Nothing else was asked, nothing is cached, and the failure is remembered.
+            assert_eq!(e.transport.total_calls(), 1, "{answer:?}");
+            assert_eq!(e.cache.len(), 0);
+            assert!(e.remembered_root().is_some());
+
+            // The zone of a name: the same.
+            let e = engine(&[ROOT]);
+            e.transport.reply(
+                server(ROOT),
+                "mail.example.org",
+                RecordType::SOA,
+                answer.clone(),
+            );
+            let err = e
+                .discovery_of(&name("mail.example.org"), None)
+                .await
+                .unwrap_err();
+            assert_eq!(cause(&err), DiscoveryFailure::RootUnreachable, "{answer:?}");
+            assert_eq!(e.transport.total_calls(), 1, "{answer:?}");
+        }
+
+        // A root server among the hints that answers as one: the walk goes on to it.
+        let e = engine(&[ROOT, "198.51.100.2"]);
+        in_zone(&e);
+        e.transport.reply(
+            server("198.51.100.2"),
+            "example.org",
+            RecordType::NS,
+            ns_set("example.org", &["ns1.example.org."]),
+        );
+        let servers = e.name_servers(&zone()).await.unwrap();
+        assert_eq!(servers.len(), 2);
+        assert!(asked(&e).contains(&server(ROOT)));
+    }
+
+    /// What a root server does answer with authority still ends the walk: the data of a
+    /// top-level name, and NXDOMAIN with the root's SOA for a name under a top-level domain that
+    /// does not exist (the zone of the root servers' own names is held by
+    /// `a_name_under_a_top_level_domain_that_does_not_exist_belongs_to_the_root_zone`).
+    #[tokio::test(start_paused = true)]
+    async fn what_a_root_server_answers_with_authority_ends_the_walk() {
+        // A top-level zone the root's servers serve themselves.
+        let e = engine(&[ROOT]);
+        e.transport.reply(
+            server(ROOT),
+            "org",
+            RecordType::NS,
+            ns_set("org", &["a.nic.org."]),
+        );
+        root_refers_to_org(&e, "a.nic.org", RecordType::A);
+        e.transport.reply(
+            server(ORG),
+            "a.nic.org",
+            RecordType::A,
+            address("a.nic.org", RecordType::A, &[ORG]),
+        );
+        let found = e.discovery(&name("org"), None).await.unwrap();
+        assert_eq!(
+            found.servers(),
+            [NameServer::new(ns("a.nic.org."), server(ORG))]
+        );
+        assert!(!found.from_delegation());
+
+        // A top-level domain that does not exist: the name is not a delegated zone.
+        let e = engine(&[ROOT]);
+        e.transport.reply(
+            server(ROOT),
+            "example.nope",
+            RecordType::NS,
+            negative(".", false, true),
+        );
+        let err = e.name_servers(&name("example.nope")).await.unwrap_err();
+        assert_eq!(cause(&err), DiscoveryFailure::NotDelegated, "{err:?}");
+    }
+
+    /// A discovery that was under way when another one found the root unreachable, and then
+    /// got an answer from a root server: the remembered failure is forgotten, and the next
+    /// discovery asks the root again.
+    #[tokio::test(start_paused = true)]
+    async fn a_root_server_that_answers_ends_the_remembered_failure() {
+        let mut remembering = config(&[ROOT]);
+        remembering.root_unreachable_ttl = Duration::from_secs(60);
+        let e = Engine::new(remembering, Fake::default()).unwrap();
+        // The root does not answer for `example.com`, which fails that discovery after the
+        // query timeout of three seconds, and answers every other question after one. The
+        // discovery of `example.org` asks it a second time, for the address of a name server
+        // without glue, after the servers of `org` (one and a half seconds): the answer comes
+        // at three and a half, after the failure was noted.
+        e.transport
+            .on(server(ROOT), "example.com", RecordType::NS, Behavior::Hang);
+        e.transport.slow(server(ROOT), Duration::from_secs(1));
+        e.transport.slow(server(ORG), Duration::from_millis(1500));
+        out_of_zone(&e);
+        e.transport.reply(
+            server("203.0.113.31"),
+            "example.org",
+            RecordType::NS,
+            ns_set("example.org", &["ns1.example.net."]),
+        );
+        let (com, org) = (name("example.com"), zone());
+        let started = Instant::now();
+        let (failed, found) = tokio::join!(e.name_servers(&com), e.name_servers(&org));
+        assert_eq!(
+            cause(&failed.unwrap_err()),
+            DiscoveryFailure::RootUnreachable
+        );
+        assert_eq!(found.unwrap().len(), 1);
+        assert_eq!(started.elapsed(), Duration::from_millis(3500));
+        assert_eq!(e.remembered_root(), None);
+        // The next discovery asks the root again.
+        let calls = e.transport.total_calls();
+        let err = e.name_servers(&name("example.com")).await.unwrap_err();
+        assert_eq!(remembered(&err), None);
+        assert!(e.transport.total_calls() > calls);
+        // Which it now remembers.
+        assert!(e.remembered_root().is_some());
+    }
+
+    fn unlike_a_root(err: &InspectorError) -> bool {
+        match err {
+            InspectorError::NoNameServers {
+                answered_unlike_a_root,
+                ..
+            } => *answered_unlike_a_root,
+            other => panic!("expected NoNameServers, got {other:?}"),
+        }
+    }
+
+    /// Design section 8.12: the error of a root that cannot be used says whether something
+    /// answered at a root address unlike a root server, or whether nothing answered at all.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_unlike_a_root_servers_is_told_from_a_root_that_does_not_answer() {
+        let roots = ["198.51.100.1", "198.51.100.2"];
+        let unlike: Vec<(&str, Behavior)> = vec![
+            // Authoritative data of its own about a name below a top-level domain.
+            (
+                "authoritative",
+                Behavior::Seq(vec![ns_set("example.org", &["ns1.example.org."])]),
+            ),
+            // A resolver's answer: the records, without AA.
+            (
+                "recursive",
+                Behavior::Seq(vec![Ok(reply(
+                    0,
+                    false,
+                    vec![rec("example.org", RecordType::NS, 300, "ns1.example.org.")],
+                ))]),
+            ),
+            (
+                "refused",
+                Behavior::Seq(vec![Ok(reply(5, false, Vec::new()))]),
+            ),
+            (
+                "servfail",
+                Behavior::Seq(vec![Ok(reply(2, false, Vec::new()))]),
+            ),
+            (
+                "notimp",
+                Behavior::Seq(vec![Ok(reply(4, false, Vec::new()))]),
+            ),
+        ];
+        for (what, behavior) in unlike {
+            // One root address answers so, the other stays silent: still told apart.
+            let e = engine(&roots);
+            e.transport.on(
+                server(roots[0]),
+                "example.org",
+                RecordType::NS,
+                behavior.clone(),
+            );
+            e.transport.on(
+                server(roots[1]),
+                "example.org",
+                RecordType::NS,
+                Behavior::Hang,
+            );
+            let err = e.name_servers(&zone()).await.unwrap_err();
+            assert_eq!(cause(&err), DiscoveryFailure::RootUnreachable, "{what}");
+            assert!(unlike_a_root(&err), "{what}: {err:?}");
+        }
+
+        // Nothing answers: silence, or a network error, at every root address.
+        for failure in [
+            Behavior::Hang,
+            Behavior::Seq(vec![Err(Failure::Network(
+                "UDP receive failed: connection refused".to_owned(),
+            ))]),
+            Behavior::Seq(vec![Err(Failure::Unsendable(
+                "UDP connect failed: network unreachable".to_owned(),
+            ))]),
+        ] {
+            let e = engine(&roots);
+            for root in roots {
+                e.transport
+                    .on(server(root), "example.org", RecordType::NS, failure.clone());
+            }
+            let err = e.name_servers(&zone()).await.unwrap_err();
+            assert_eq!(
+                cause(&err),
+                DiscoveryFailure::RootUnreachable,
+                "{failure:?}"
+            );
+            assert!(!unlike_a_root(&err), "{failure:?}: {err:?}");
+        }
+
+        // A failure below the root is another cause, and the flag is false with it, also when
+        // the servers there answer something unusable.
+        let e = engine(&[ROOT]);
+        root_refers_to_org(&e, "example.org", RecordType::NS);
+        e.transport.reply(
+            server(ORG),
+            "example.org",
+            RecordType::NS,
+            Ok(reply(5, false, Vec::new())),
+        );
+        let err = e.name_servers(&zone()).await.unwrap_err();
+        assert_eq!(cause(&err), DiscoveryFailure::Other);
+        assert!(!unlike_a_root(&err));
+
+        // The address of a name server looked up from the root: the same flag.
+        let e = engine(&[ROOT]);
+        root_refers_to_org(&e, "example.org", RecordType::NS);
+        e.transport.reply(
+            server(ORG),
+            "example.org",
+            RecordType::NS,
+            referral_to("example.org", &[("ns1.example.net", &["203.0.113.66"])]),
+        );
+        e.transport.reply(
+            server(ROOT),
+            "ns1.example.net",
+            RecordType::A,
+            Ok(reply(5, false, Vec::new())),
+        );
+        let err = e.name_servers(&zone()).await.unwrap_err();
+        assert_eq!(cause(&err), DiscoveryFailure::RootUnreachable, "{err:?}");
+        assert!(unlike_a_root(&err), "{err:?}");
+    }
+
+    /// The remembered failure carries the flag of the discovery that found it, and the
+    /// default (nothing remembered) is unchanged.
+    #[tokio::test(start_paused = true)]
+    async fn a_remembered_root_failure_says_what_answered_at_the_root() {
+        for (answered, outcome) in [
+            (true, Behavior::Seq(vec![Ok(reply(5, false, Vec::new()))])),
+            (false, Behavior::Hang),
+        ] {
+            let mut remembering = config(&[ROOT]);
+            remembering.root_unreachable_ttl = Duration::from_secs(60);
+            let e = Engine::new(remembering, Fake::default()).unwrap();
+            e.transport
+                .on(server(ROOT), "example.org", RecordType::NS, outcome);
+            let err = e.name_servers(&zone()).await.unwrap_err();
+            assert_eq!(remembered(&err), None);
+            assert_eq!(unlike_a_root(&err), answered);
+            let calls = e.transport.total_calls();
+            let err = e.name_servers(&name("example.com")).await.unwrap_err();
+            assert!(remembered(&err).is_some());
+            assert_eq!(cause(&err), DiscoveryFailure::RootUnreachable);
+            assert_eq!(unlike_a_root(&err), answered, "{err:?}");
+            assert_eq!(e.transport.total_calls(), calls);
+        }
     }
 }

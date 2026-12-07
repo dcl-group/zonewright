@@ -97,15 +97,18 @@ limits are in section 5.4). Values are canonical `RecordData` where the provider
 non-canonical data otherwise (section 4.9). Records a provider marks as disabled are not part of the
 result. A type the provider reports that is outside `Capabilities::record_types` is still listed.
 What cannot be an `RrSet` at all is not dropped: it gets an entry in `ZoneListing::skipped` with the
-owner name, the provider's type name and the reason (a type name that maps to no `RecordType`, a set
-that is not plain records, an owner name outside the rules of section 2.1), and the client logs one
-`WARN` event per listing with the number of skipped sets. An application that reconciles a zone can
-thus see that there is something at a name it must not treat as empty. The result is a snapshot;
-nothing guarantees it is still current when the application acts on it, which is what `Expect` is
-for.
+owner name (the zone's name when the owner is not a valid name), the provider's type name and the
+reason (a type name that maps to no `RecordType`, a set that is not plain records, an owner name
+outside the rules of section 2.1), and the client logs one `WARN` event per listing with the number
+of skipped sets. An application that reconciles a zone can thus see that there is something at a
+name it must not treat as empty. The result is a snapshot; nothing guarantees it is still current
+when the application acts on it, which is what `Expect` is for.
 
-`get_rrset(zone, name, rtype)` returns that one rrset or `None`. It is the same data `list_rrsets`
-would return for that name and type.
+`get_rrset(zone, name, rtype)` returns that one rrset or `None`. For a type the client reads
+(`Capabilities::can_read`), it is the same data `list_rrsets` would return for that name and type. A
+type outside `Capabilities::record_types` is `Error::UnsupportedRecordType` before any request
+(section 3.1), although `list_rrsets` lists such a set; a set the record model cannot hold (two
+records of a singleton type), which `list_rrsets` reports in `skipped`, is `Error::Protocol`.
 
 `set_rrset(zone, rrset, expect)`:
 
@@ -191,7 +194,10 @@ Guard rails in this version, as `read_only_types` or explicit refusals:
   where the client's read already shows it (a read that returns every record of the name). There, a
   `set_rrset` of a CNAME at a name with other data, or of another type at a name with a CNAME, is
   `Error::InvalidInput` after the read and before any write. Elsewhere the write is sent and the
-  provider's refusal is returned as any other refusal; no request is made only to find out.
+  provider's refusal is returned as any other refusal; no request is made only to find out. The TXT
+  value operations do not make this check: their write is sent and a refusal is returned as any
+  other; an application that may meet a CNAME at a challenge name follows it first
+  (`dns01::follow_cname`).
 
 ### 3.5 TXT value operations
 
@@ -217,15 +223,15 @@ several records with the same value, removal removes all of them.
 How "never overwrite, never delete a foreign value" is achieved depends on the native unit, and with
 it what holds across processes:
 
-| Native unit                                                                                          | Add                                                               | Remove                                                      | Against a concurrent writer outside this process                                                                                                                                                                                                              |
-| ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Individual records with identifiers                                                                  | read the name's TXT records; create one record                    | read; delete the records with that value by identifier      | Foreign values are never part of a request, so they cannot be lost. A duplicate of our value is possible. A provider with a zone-wide commit and rollback (nic.ru) can still publish or discard edits another writer staged but did not commit (section 11.3) |
-| Rrset with value-level add/remove calls (Hetzner, Gandi)                                             | read; ask the provider to add the value                           | read; ask the provider to remove the value                  | Same as above                                                                                                                                                                                                                                                 |
-| Rrset replaced whole, with a conditional write (Route 53, Yandex Cloud, Azure DNS, Google Cloud DNS) | read; write old set + value, conditional on the old set           | read; write old set − value (or delete), conditional        | The provider rejects the write if the rrset changed; the client returns `Error::Conflict`                                                                                                                                                                     |
-| Rrset replaced whole, no conditional write (Selectel v2, Beget, deSEC, Gcore, EdgeCenter)            | read; write old set + value                                       | read; write old set − value (or delete)                     | A value another process adds between the read and the write is lost. Not detectable                                                                                                                                                                           |
-| Rrset replaced whole, no conditional write, re-read first (Cloud.ru)                                 | read; modify; read again and compare; write                       | same; a sole value is re-read immediately before the delete | The window shrinks to one request but does not close. A detected change is `Error::Conflict`                                                                                                                                                                  |
-| DNS UPDATE (RFC 2136)                                                                                | read by query; send "add this RR"                                 | read; send "delete this RR"                                 | The server applies the single-RR change; other RRs are not in the message                                                                                                                                                                                     |
-| Add-only slots (acme-dns)                                                                            | send the value unless this process already sent it (section 11.3) | not possible                                                | Not applicable                                                                                                                                                                                                                                                |
+| Native unit                                                                                          | Add                                                               | Remove                                                      | Against a concurrent writer outside this process                                                                                                                                                                                                               |
+| ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Individual records with identifiers                                                                  | read the name's TXT records; create one record                    | read; delete the records with that value by identifier      | Foreign values are never part of a request, so they cannot be lost. A duplicate of our value is possible. A provider with a zone-wide commit and rollback (nic.ru) can still publish or discard edits another writer staged but did not commit (section 11.3). |
+| Rrset with value-level add/remove calls (Hetzner, Gandi)                                             | read; ask the provider to add the value                           | read; ask the provider to remove the value                  | Same as above                                                                                                                                                                                                                                                  |
+| Rrset replaced whole, with a conditional write (Route 53, Yandex Cloud, Azure DNS, Google Cloud DNS) | read; write old set + value, conditional on the old set           | read; write old set − value (or delete), conditional        | The provider rejects the write if the rrset changed; the client returns `Error::Conflict`                                                                                                                                                                      |
+| Rrset replaced whole, no conditional write (Selectel v2, Beget, deSEC, Gcore, EdgeCenter)            | read; write old set + value                                       | read; write old set − value (or delete)                     | A value another process adds between the read and the write is lost. Not detectable                                                                                                                                                                            |
+| Rrset replaced whole, no conditional write, re-read first (Cloud.ru)                                 | read; modify; read again and compare; write                       | same; a sole value is re-read immediately before the delete | The window shrinks to one request but does not close. A detected change is `Error::Conflict`                                                                                                                                                                   |
+| DNS UPDATE (RFC 2136)                                                                                | read by query; send "add this RR"                                 | read; send "delete this RR"                                 | The server applies the single-RR change; other RRs are not in the message                                                                                                                                                                                      |
+| Add-only slots (acme-dns)                                                                            | send the value unless this process already sent it (section 11.3) | not possible                                                | Not applicable                                                                                                                                                                                                                                                 |
 
 Rules common to all of them:
 
@@ -443,8 +449,11 @@ identifier can go stale when a zone is deleted and created again.
   by the maintainer on 2026-11-24; Cloudflare and Hetzner were brought in line with the rule the
   same day). In the other clients with a cache the read hands the identifier over as its context. No
   client takes the identifier for a write from the cache. A write under an identifier that is gone
-  is refused by the provider: a 404 is reported as `Conflict`, any other refusal as it is. That 404
-  is documented for some of these calls and assumed for others; each client's `api.rs` says which.
+  is refused by the provider: a 404 is reported as `Conflict`, any other refusal as it is.
+  Cloudflare answers such an identifier `403`; its client follows a `403` to a write with one lookup
+  by name and reports `Conflict` when the zone is gone or has another identifier (section 11.3).
+  That 404 is documented for some of these calls and assumed for others; each client's `api.rs` says
+  which.
 - `check` always resolves zones afresh and refreshes the cache.
 - `list_zones` caches the identifier of a name only where an operation's lookup of that name would
   find it, by the same rule over the same zones. A name of the listing that several zones carry now,

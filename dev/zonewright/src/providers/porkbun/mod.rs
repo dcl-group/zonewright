@@ -7,7 +7,11 @@
 //!
 //! This version offers `check`, `list_zones`, the record-level operations (`list_rrsets`,
 //! `get_rrset`, `set_rrset`, `delete_rrset`) for A, AAAA, CAA, CNAME, MX, NS, SRV, TLSA and TXT,
-//! and the TXT value operations on plain values. The API's unit is the individual record: the
+//! and the TXT value operations. A TXT value is written as quoted character-strings with
+//! escapes; an empty value, one with a control character and one with octets outside ASCII that
+//! is not UTF-8 are refused before any request. Requests are spaced by
+//! `min_request_interval_ms`, one a second by default, the rate observed to hold at the
+//! provider (`config.rs`). The API's unit is the individual record: the
 //! TXT value operations create and delete single records and never write a foreign value (see
 //! [`ValueGuarantee::PerValue`](crate::ValueGuarantee::PerValue)); replacing an rrset is several
 //! requests, creates before deletes, without a condition the provider checks (see

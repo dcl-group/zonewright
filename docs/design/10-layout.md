@@ -5,8 +5,9 @@ Part of the [zonewright design](./README.md). Section numbers are those of the w
 ## 10. Layout
 
 ```text
-README.md, CHANGELOG.md, PROVIDERS.md, AGENTS.md, CLAUDE.md, LICENSE-MIT, LICENSE-APACHE,
-.gitignore, .prettierrc.json, .prettierignore
+README.md, CHANGELOG.md, PROVIDERS.md, TESTING_PROVIDERS.md, AGENTS.md, CLAUDE.md, LICENSE-MIT,
+LICENSE-APACHE, .gitignore, .gitattributes, .prettierrc.json, .prettierignore
+todo/                    one file per open task (AGENTS.md)
 docs/
   design/                this document: README.md (the index and section 1), 02-public-api.md to
                          13-open-points.md (one file per section, two for section 13), and
@@ -88,7 +89,11 @@ dev/
       common/            mod.rs (context and client builders, sample configurations), echo.rs
                          (canaries, echo dialects, tracing capture), link.rs (helpers for the
                          tests of the link between a provider mock and the DNS mock),
-                         gcore_shared.rs (the test cases `gcore` and `edgecenter` share)
+                         gcore_shared.rs (the test cases `gcore` and `edgecenter` share), live.rs
+                         (helpers of the ignored live tests)
+      feature_isolation.rs, future_size.rs, send_bound.rs, small_stack.rs
+                         the crate's own checks: a feature builds alone; sizes of futures; `Send`
+                         bounds; operations on a small stack
       <id>.rs            one file per provider, `#![cfg(feature = "<id>")]`, live tests #[ignore]d
       conformance.rs     IDs, metadata, PROVIDERS.md, capability/behavior agreement, source
                          scans, required tests

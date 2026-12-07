@@ -117,7 +117,10 @@ pub enum DiscoveryFailure {
     TimedOut,
     /// Discovery from the root ([`NsDiscovery::Iterative`]): no root server gave a referral or
     /// an authoritative answer. None of them answered, or what answered at their addresses
-    /// was not a root server, as in a network that redirects DNS to a resolver of its own.
+    /// was not a root server, as in a network that redirects DNS to a resolver of its own:
+    /// an answer without the AA flag, or an authoritative answer about a name below a
+    /// top-level domain, which a root server does not give (an NXDOMAIN with the root's SOA,
+    /// for a top-level domain that does not exist, excepted).
     /// The application decides what to ask instead; nothing falls back to the resolvers on
     /// its own.
     RootUnreachable,
@@ -141,8 +144,9 @@ pub(crate) struct NsCache {
     /// [`Engine::discovery_of`] learned, so that a second look at the same name within the
     /// lifetime of the cache asks nothing.
     zones: Mutex<HashMap<DomainName, (Instant, DomainName)>>,
-    /// When a discovery from the root last found the root unreachable, and what it said.
-    root_unreachable: Mutex<Option<(Instant, String)>>,
+    /// When a discovery from the root last found the root unreachable, what it said, and
+    /// whether a root address answered unlike a root server.
+    root_unreachable: Mutex<Option<(Instant, String, bool)>>,
 }
 
 impl NsCache {
@@ -213,24 +217,36 @@ impl NsCache {
         zones.insert(name.clone(), (listed, zone.clone()));
     }
 
-    /// Notes that a discovery from the root found the root unreachable just now.
-    pub(crate) fn note_root_unreachable(&self, detail: &str) {
+    /// Notes that a discovery from the root found the root unreachable just now, and whether a
+    /// root address answered unlike a root server.
+    pub(crate) fn note_root_unreachable(&self, detail: &str, answered_unlike_a_root: bool) {
         let mut noted = self
             .root_unreachable
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *noted = Some((Instant::now(), detail.to_owned()));
+        *noted = Some((Instant::now(), detail.to_owned(), answered_unlike_a_root));
     }
 
-    /// How long ago the root was found unreachable and what was said then, while that is
-    /// younger than `ttl`.
-    fn root_unreachable(&self, ttl: Duration) -> Option<(Duration, String)> {
+    /// Forgets that the root was found unreachable: a root server has answered since.
+    pub(crate) fn forget_root_unreachable(&self) {
+        let mut noted = self
+            .root_unreachable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *noted = None;
+    }
+
+    /// How long ago the root was found unreachable, what was said then and whether a root
+    /// address answered unlike a root server, while that is younger than `ttl`.
+    fn root_unreachable(&self, ttl: Duration) -> Option<(Duration, String, bool)> {
         let mut noted = self
             .root_unreachable
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match noted.as_ref() {
-            Some((at, detail)) if at.elapsed() < ttl => Some((at.elapsed(), detail.clone())),
+            Some((at, detail, unlike)) if at.elapsed() < ttl => {
+                Some((at.elapsed(), detail.clone(), *unlike))
+            }
             Some(_) => {
                 *noted = None;
                 None
@@ -276,7 +292,8 @@ impl NsCache {
 ///   NAT64 well-known prefix `64:ff9b::/96` (RFC 6052), 6to4 `2002::/16` (RFC 3056), Teredo
 ///   `2001::/32` (RFC 4380: both the server address and the de-obfuscated client address), and
 ///   an ISATAP interface identifier `0:5efe:a.b.c.d` or `200:5efe:a.b.c.d` under any global
-///   prefix (RFC 5214 section 6.1).
+///   prefix other than Teredo's, whose last 64 bits are not an interface identifier (RFC 5214
+///   section 6.1).
 /// - The documentation blocks (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`,
 ///   `2001:db8::/32`, `3fff::/20`) are accepted on purpose, although the registries mark them
 ///   not globally reachable: they are routed nowhere, so a query to them times out and
@@ -371,6 +388,12 @@ fn refusal_v6(ip: Ipv6Addr, allow_private: bool) -> Option<AddressRefusal> {
     }
     if s0 & 0xe000 != 0x2000 {
         return Some(AddressRefusal::NotGlobalUnicast);
+    }
+    if (s0, s1) == (0x2001, 0) {
+        // Teredo: the last 64 bits are flags, a port and the client's address, not an interface
+        // identifier, so the ISATAP rule below does not apply. Flags 0 and the obfuscated port
+        // `0x5efe` would otherwise read the inverted client address as an ISATAP IPv4 address.
+        return refusal_2001(&s, allow_private);
     }
     let prefix = if s0 == 0x2002 {
         // 6to4: the IPv4 address follows the 16-bit prefix.
@@ -491,6 +514,29 @@ pub(crate) fn soa_zone(owners: &[Vec<u8>], name: &[u8]) -> ZoneHint {
 /// The owner name a wire name stands for; `None` when it is not one a zone can have.
 pub(crate) fn owner_name(wire: &[u8]) -> Option<DomainName> {
     TargetName::from_wire(wire).ok()?.to_domain_name()
+}
+
+/// The error of the search for the zone of a name once that zone is known (design section
+/// 8.13). [`DiscoveryFailure::NotDelegated`] says that a name is not a delegated zone, which is
+/// never the answer to "the zone of this name": the zone was named by its servers' own answer,
+/// so servers that then answer that it has no NS set, or is a CNAME, contradict themselves.
+/// That is [`DiscoveryFailure::Other`], retryable like any failure of the servers.
+fn not_delegated_is_other(error: InspectorError) -> InspectorError {
+    match error {
+        InspectorError::NoNameServers {
+            zone,
+            detail,
+            cause: DiscoveryFailure::NotDelegated,
+            ..
+        } => InspectorError::no_servers(
+            &zone,
+            &format!(
+                "the servers that named the zone of the name do not answer for it as a zone: \
+                 {detail}"
+            ),
+        ),
+        other => other,
+    }
 }
 
 impl<T: Transport> Engine<T> {
@@ -619,7 +665,10 @@ impl<T: Transport> Engine<T> {
                 {
                     return Ok((zone, servers, Origin::Cache(listed)));
                 }
-                let (found, cacheable) = descent.servers_of_zone(&zone, unanswered).await?;
+                let (found, cacheable) = descent
+                    .servers_of_zone(&zone, unanswered)
+                    .await
+                    .map_err(not_delegated_is_other)?;
                 let servers = self.servers_of(&zone, found)?;
                 Ok((zone, servers, Origin::Discovered { cacheable }))
             }
@@ -714,16 +763,25 @@ impl<T: Transport> Engine<T> {
     /// [`root_unreachable_ttl`](super::InspectorConfig::root_unreachable_ttl) ago: the
     /// discovery from the root that is about to start would ask the same servers again.
     fn remembered_root_failure(&self, name: &DomainName) -> Result<(), InspectorError> {
-        let ttl = self.config.root_unreachable_ttl;
-        if ttl.is_zero() || !matches!(self.config.discovery, NsDiscovery::Iterative(_)) {
-            return Ok(());
-        }
-        match self.cache.root_unreachable(ttl) {
-            Some((age, detail)) => Err(InspectorError::remembered_root_unreachable(
-                name, age, &detail,
+        match self.remembered_root() {
+            Some((age, detail, unlike)) => Err(InspectorError::remembered_root_unreachable(
+                name, age, &detail, unlike,
             )),
             None => Ok(()),
         }
+    }
+
+    /// How long ago the root was found unreachable, what was said then and whether a root
+    /// address answered unlike a root server, while the inspector remembers it: discovery from
+    /// the root with a
+    /// [`root_unreachable_ttl`](super::InspectorConfig::root_unreachable_ttl) above zero, and
+    /// that time not yet passed since.
+    pub(crate) fn remembered_root(&self) -> Option<(Duration, String, bool)> {
+        let ttl = self.config.root_unreachable_ttl;
+        if ttl.is_zero() || !matches!(self.config.discovery, NsDiscovery::Iterative(_)) {
+            return None;
+        }
+        self.cache.root_unreachable(ttl)
     }
 
     /// Runs `discover`, the discovery for `name`, within the discovery timeout and `until`,
@@ -1152,6 +1210,11 @@ mod tests {
             "64:ff9b::8.8.8.8",
             "2002:808:808::1",
             "2001:0:808:808::f7f7:f7f7",
+            // Teredo with flags 0 and the obfuscated port `0x5efe`: the stored client address
+            // (`192.168.1.1`, `127.0.0.1`) is inverted, so the clients are `63.87.254.254` and
+            // `128.255.255.254`; read as ISATAP, the raw tail would be private or loopback.
+            "2001:0:808:808:0:5efe:c0a8:101",
+            "2001:0:808:808:0:5efe:7f00:1",
             "2001:1::1",
             "2001:1::3",
             "2001:3::1",

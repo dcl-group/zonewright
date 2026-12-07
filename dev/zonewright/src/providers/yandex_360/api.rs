@@ -74,6 +74,18 @@
 //!   a new `ttl` is `200`. A delete is `200` with `{}`. The values of each type are in
 //!   `records.rs`.
 //!
+//! Observed against the live API of Yandex 360 on 2026-12-07 (probes of plain requests):
+//!
+//! - The domain in a path. With a trailing dot it is `400` "domain is not valid"; in upper case
+//!   `404`, as a domain the organization does not hold; `GET` on the domain's own path is `405`.
+//!   The client sends the name without the dot, in the lower case of its canonical form.
+//! - Rate. 1600 reads of the record listing, eight at a time, took 213 s and were all answered
+//!   `200`: no limit was met at that rate, so the client does not pace its requests; a `429`
+//!   would be `Error::RateLimited` (the transport's mapping).
+//! - Edits of every type the client writes (A, AAAA, CAA, CNAME, MX, NS, SRV, TXT) with the
+//!   record's fields restated and another `ttl` were `200`, and each record read back and was
+//!   served with its value and the new TTL (`live_yandex_360_assumptions`).
+//!
 //! Endpoints used, all below the `base_url`:
 //!
 //! | Call          | Request                                                 | Success |
@@ -201,16 +213,13 @@ impl Fields {
         field.and_then(Value::as_u64)
     }
 
-    /// The fields an edit may carry: these, without the CAA fields, which the edit request does
-    /// not have.
+    /// The fields an edit carries: all of them, the CAA fields included.
     // Source: Edit, request body (no `flag`, `tag` or `value`).
+    // Observed against the live API of Yandex 360 on 2026-12-07 (the `caa` probe of plain
+    // requests): an edit of a CAA record takes `flag`, `tag` and `value`, and is refused without
+    // them (`records.rs`, module documentation, note 3).
     pub(super) fn for_edit(&self) -> Fields {
-        Fields {
-            flag: None,
-            tag: None,
-            value: None,
-            ..self.clone()
-        }
+        self.clone()
     }
 }
 
@@ -428,8 +437,8 @@ impl Api {
     // record; `404` among the documented answers.
     // Observed against the live API of Yandex 360 on 2026-12-06 (the record-level live test: a
     // TTL change of two A records): each edit was `200`, and the records read back with the
-    // new TTL and their addresses. No edit of another type and no edit answered `404` was
-    // observed.
+    // new TTL and their addresses. Observed again on 2026-12-07 for every type the client
+    // writes (module documentation). No edit answered `404` was observed.
     pub(super) async fn edit_record(
         &self,
         zone: &DomainName,

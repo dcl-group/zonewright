@@ -9,7 +9,8 @@
 //! The tests run in every build of the test suite, whatever features it was compiled with: they
 //! read files and ask `cargo tree`, and do not depend on the code under test. They need no
 //! network (`cargo tree --offline` reads the lock file and the local registry cache, which a
-//! machine that has built the crate has).
+//! machine that has built the crate has). `--locked` makes a lock file that does not match the
+//! manifests fail the test instead of being rewritten by it.
 // Test code: a failed assumption is a failed test.
 #![allow(
     clippy::unwrap_used,
@@ -71,7 +72,14 @@ fn tree(arguments: &[&str]) -> Vec<String> {
         .arg("tree")
         .arg("--manifest-path")
         .arg(manifest_dir().join("Cargo.toml"))
-        .args(["--offline", "-p", "zonewright", "--prefix", "none"])
+        .args([
+            "--offline",
+            "--locked",
+            "-p",
+            "zonewright",
+            "--prefix",
+            "none",
+        ])
         .args(["--format", "{p}"])
         .args(arguments)
         .output()

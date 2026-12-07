@@ -10,7 +10,7 @@ use super::answer::Mode;
 use super::exchange::{Ask, Transport};
 use super::{
     Answer, Condition, Discovery, Engine, Expectation, InspectorConfig, InspectorError, NameServer,
-    NsSource, Question, Until, ask_for,
+    NotAsked, NsSource, Question, Until, ask_for,
 };
 use crate::name::DomainName;
 
@@ -53,6 +53,16 @@ pub struct WaitOptions {
     ///
     /// It has no effect on a static name-server list, every entry of which is asked.
     ///
+    /// With [`InspectorConfig::report_no_route`] on, the option also leaves out, round by
+    /// round, every server none of whose questions in that round could be sent: its answers
+    /// are all [`Answer::NotAsked`] with [`NotAsked::NoRoute`](super::NotAsked::NoRoute), as
+    /// for an IPv6 address on a host without working IPv6. [`Report::no_route_ignored`]
+    /// counts them; they keep their rows. Such a server is not known to be impossible to ask
+    /// before the round, so this is a second opt-in: with `report_no_route` off, the default,
+    /// the question is [`Answer::Failed`] and keeps the wait from being satisfied, as before.
+    /// This applies to a static list too. A server with one address that can be asked and
+    /// another that cannot is waited for at the first.
+    ///
     /// What "has no address" rests on: discovery takes the addresses of an NS name from the
     /// first resolver that answers, and an answer that there is none counts. The discovered
     /// list, such entries included, is reused for [`InspectorConfig::ns_cache_ttl`] (default
@@ -88,6 +98,9 @@ impl WaitOptions {
 ///
 /// A server that is not asked ([`NameServer::not_asked`]) has a row too: `satisfied` is false,
 /// every answer is [`Answer::NotAsked`] with the reason, and `first_satisfied_after` is `None`.
+/// With [`InspectorConfig::report_no_route`] on, a server that is asked can have answers
+/// [`Answer::NotAsked`] with [`NotAsked::NoRoute`](super::NotAsked::NoRoute) too: the
+/// questions of the round that could not be sent to it.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ServerReport {
@@ -100,6 +113,12 @@ pub struct ServerReport {
     pub answers: Vec<Answer>,
     /// When this server first satisfied all expectations, from the start of the wait.
     pub first_satisfied_after: Option<Duration>,
+    /// How many questions were asked again at this server in the last round because it
+    /// answered SERVFAIL ([`InspectorConfig::servfail_retries`]). A question asked once more
+    /// counts once, one asked three more times counts three times. Always zero with the
+    /// setting at zero, the default, and for a server that is not asked. A satisfied row with
+    /// a count above zero is a server that answered only after a repeat.
+    pub servfail_retries: usize,
 }
 
 /// The outcome of a wait: the state of every server in the last round.
@@ -119,6 +138,16 @@ pub struct Report {
     /// wait with a non-zero count means the expectations were met at every server that was
     /// asked, and these servers were not checked.
     pub unaskable_ignored: usize,
+    /// How many servers of the last round were left out of the condition because no question
+    /// of that round could be sent to them: rows whose every answer is
+    /// [`Answer::NotAsked`] with [`NotAsked::NoRoute`](super::NotAsked::NoRoute), which only
+    /// [`InspectorConfig::report_no_route`] makes, counted while
+    /// [`WaitOptions::ignore_unaskable_name_servers`] is on. Always zero with either off, so
+    /// always zero by default. Unlike `unaskable_ignored` it can change from round to round,
+    /// since a route can come and go. A satisfied wait with a non-zero count means the
+    /// expectations were met at every server that could be asked, and these addresses were
+    /// not checked.
+    pub no_route_ignored: usize,
     /// Where the list of name servers came from: the source of every row of this report. The
     /// list is fixed for the whole wait, so one report has one source.
     pub source: NsSource,
@@ -293,13 +322,17 @@ impl<T: Transport> Engine<T> {
     /// The servers are those of a [`Discovery`]: a static list, whose answers are read
     /// without AA when the configuration says so, or discovered servers, which always need AA.
     /// No question outlasts `until`.
+    ///
+    /// With [`InspectorConfig::servfail_retries`] above zero a question answered SERVFAIL is
+    /// asked again at the same server ([`Engine::ask_in_round`]). Per server: the answers, and
+    /// how many repeats were sent to it.
     async fn round(
         &self,
         servers: &[NameServer],
         source: NsSource,
         asks: &[Ask],
         until: Until,
-    ) -> Vec<Vec<Answer>> {
+    ) -> Vec<(Vec<Answer>, usize)> {
         let mode = Mode::Server {
             require_aa: !self.config.reads_without_aa(source),
         };
@@ -310,11 +343,11 @@ impl<T: Transport> Engine<T> {
         for server in servers {
             if let Some(addr) = server.query_addr() {
                 for ask in asks {
-                    pending.push(self.ask(addr, ask, mode, until));
+                    pending.push(self.ask_in_round(addr, ask, mode, until));
                 }
             }
         }
-        let flat: Vec<Answer> = stream::iter(pending)
+        let flat: Vec<(Answer, usize)> = stream::iter(pending)
             .buffered(QUESTIONS_AT_ONCE)
             .collect()
             .await;
@@ -322,11 +355,76 @@ impl<T: Transport> Engine<T> {
         let mut out = Vec::with_capacity(servers.len());
         for server in servers {
             match server.reason() {
-                None => out.push(flat.by_ref().take(asks.len()).collect()),
-                Some(reason) => out.push(vec![Answer::NotAsked(reason); asks.len()]),
+                None => {
+                    let mut answers = Vec::with_capacity(asks.len());
+                    let mut repeats = 0usize;
+                    for (answer, repeated) in flat.by_ref().take(asks.len()) {
+                        answers.push(answer);
+                        repeats = repeats.saturating_add(repeated);
+                    }
+                    out.push((answers, repeats));
+                }
+                Some(reason) => out.push((vec![Answer::NotAsked(reason); asks.len()], 0)),
             }
         }
         out
+    }
+
+    /// One question of a round at `addr`, and how many times it was asked again: with
+    /// [`InspectorConfig::servfail_retries`] at zero exactly [`Engine::ask`], otherwise up to
+    /// that many repeats at once while the server answers SERVFAIL (design section 8.6).
+    ///
+    /// The question and its repeats share one `query_timeout` from the first question, and
+    /// `until`: no repeat is sent once that time has passed. A repeat without an answer in the
+    /// time left keeps the SERVFAIL as the answer, since that is what the server said.
+    async fn ask_in_round(
+        &self,
+        addr: std::net::SocketAddr,
+        ask: &Ask,
+        mode: Mode,
+        until: Until,
+    ) -> (Answer, usize) {
+        let retries = self.config.servfail_retries;
+        if retries == 0 {
+            return (self.ask_row(addr, ask, mode, until).await, 0);
+        }
+        // An instant that cannot be represented is one `until` ends first, or none at all.
+        let limit = match (Instant::now().checked_add(self.config.query_timeout), until) {
+            (Some(own), Some(at)) => Some(own.min(at)),
+            (own, at) => own.or(at),
+        };
+        let mut answer = self.ask_row(addr, ask, mode, limit).await;
+        let mut repeats = 0usize;
+        for _ in 0..retries {
+            if answer != Answer::ServFail || limit.is_some_and(|at| at <= Instant::now()) {
+                break;
+            }
+            repeats = repeats.saturating_add(1);
+            match self.ask_row(addr, ask, mode, limit).await {
+                Answer::Timeout => break,
+                other => answer = other,
+            }
+        }
+        (answer, repeats)
+    }
+
+    /// [`Engine::ask`] for a row of a round: a question that could not be sent at all is
+    /// [`Answer::NotAsked`] with [`NotAsked::NoRoute`] when
+    /// [`InspectorConfig::report_no_route`] is on, and [`Answer::Failed`] as from
+    /// [`Engine::ask`] otherwise.
+    async fn ask_row(
+        &self,
+        addr: std::net::SocketAddr,
+        ask: &Ask,
+        mode: Mode,
+        until: Until,
+    ) -> Answer {
+        let classified = self.ask_classified(addr, ask, mode, until).await;
+        if classified.unsendable && self.config.report_no_route {
+            Answer::NotAsked(NotAsked::NoRoute)
+        } else {
+            classified.answer
+        }
     }
 
     /// Fails when a round would hold more than `max_questions_per_round` questions. Only
@@ -387,7 +485,11 @@ impl<T: Transport> Engine<T> {
         let servers = discovery.servers();
         self.check_round_size(servers, asks.len())?;
         let answers = self.round(servers, discovery.source(), &asks, until).await;
-        Ok(servers.iter().cloned().zip(answers).collect())
+        Ok(servers
+            .iter()
+            .cloned()
+            .zip(answers.into_iter().map(|(answers, _)| answers))
+            .collect())
     }
 
     pub(crate) async fn wait(
@@ -442,8 +544,6 @@ impl<T: Transport> Engine<T> {
         } else {
             0
         };
-        // With every server left out nothing was asked: never satisfied, never vacuously.
-        let any_counted = !ignore || unaskable_ignored < servers.len();
 
         let start = Instant::now();
         let mut first: Vec<Option<Duration>> = vec![None; servers.len()];
@@ -453,7 +553,7 @@ impl<T: Transport> Engine<T> {
             let answers = self.round(servers, source, &asks, until).await;
             let elapsed = start.elapsed();
             let mut reports = Vec::with_capacity(servers.len());
-            for ((server, server_answers), first) in
+            for ((server, (server_answers, servfail_retries)), first) in
                 servers.iter().zip(answers).zip(first.iter_mut())
             {
                 let answers: Vec<Answer> = index
@@ -472,27 +572,51 @@ impl<T: Transport> Engine<T> {
                     satisfied,
                     answers,
                     first_satisfied_after: *first,
+                    servfail_retries,
                 });
             }
+            // A row of a server no question of this round could be sent to, which only
+            // `report_no_route` makes (`NotAsked::NoRoute`); left out like a server that
+            // cannot be asked when the option is on.
+            let no_route = |report: &ServerReport| {
+                report.server.reason().is_none()
+                    && !report.answers.is_empty()
+                    && report
+                        .answers
+                        .iter()
+                        .all(|answer| *answer == Answer::NotAsked(NotAsked::NoRoute))
+            };
+            let left_out = |report: &ServerReport| {
+                ignore && (report.server.reason().is_some() || no_route(report))
+            };
+            let no_route_ignored = if ignore {
+                reports.iter().filter(|report| no_route(report)).count()
+            } else {
+                0
+            };
+            // With every server left out nothing was asked: never satisfied, never vacuously.
+            let any_counted = !ignore || reports.iter().any(|report| !left_out(report));
             let done = any_counted
                 && reports
                     .iter()
-                    .all(|report| report.satisfied || (ignore && report.server.reason().is_some()));
+                    .all(|report| report.satisfied || left_out(report));
             let mut report = Report {
                 servers: reports,
                 rounds,
                 elapsed,
                 unaskable_ignored,
+                no_route_ignored,
                 source,
                 deadline_reached: false,
                 from_delegation: discovery.from_delegation(),
             };
             if done {
-                if unaskable_ignored > 0 {
+                if unaskable_ignored > 0 || no_route_ignored > 0 {
                     tracing::warn!(
                         target: super::TARGET,
                         zone = %zone,
                         unaskable_ignored,
+                        no_route_ignored,
                         rounds,
                         elapsed_ms = super::duration_ms(elapsed),
                         "expectations met with name servers that cannot be asked left out"
@@ -563,10 +687,10 @@ mod tests {
     }
 
     fn records(values: &[&str]) -> Answer {
-        Answer::Records {
-            ttl: Ttl::from_secs(60).unwrap(),
-            records: values.iter().map(|v| txt(v)).collect(),
-        }
+        Answer::records(
+            Ttl::from_secs(60).unwrap(),
+            values.iter().map(|v| txt(v)).collect(),
+        )
     }
 
     fn txt_reply(values: &[&str]) -> Result<crate::inspector::exchange::Reply, Failure> {
@@ -1875,5 +1999,478 @@ mod tests {
         let defaults = InspectorConfig::default();
         assert_eq!(defaults.max_questions, 32);
         assert_eq!(defaults.max_questions_per_round, 1024);
+    }
+
+    // SERVFAIL retries (design section 8.6).
+
+    fn servfail() -> Result<crate::inspector::exchange::Reply, Failure> {
+        Ok(crate::inspector::testing::reply(2, true, Vec::new()))
+    }
+
+    fn with_retries(servers: &[SocketAddr], retries: u8) -> Engine<Fake> {
+        engine_cfg(servers, |c| c.servfail_retries = retries)
+    }
+
+    fn quick_wait() -> WaitOptions {
+        let mut options = WaitOptions::new(Duration::from_secs(20));
+        options.jitter_percent = 0;
+        options
+    }
+
+    #[test]
+    fn servfail_retries_are_off_by_default_and_bounded_at_construction() {
+        assert_eq!(InspectorConfig::default().servfail_retries, 0);
+        for retries in 0..=InspectorConfig::SERVFAIL_RETRIES_CEILING {
+            let config = InspectorConfig {
+                servfail_retries: retries,
+                ..InspectorConfig::default()
+            };
+            assert!(Engine::new(config, Fake::default()).is_ok(), "{retries}");
+        }
+        let config = InspectorConfig {
+            servfail_retries: InspectorConfig::SERVFAIL_RETRIES_CEILING + 1,
+            ..InspectorConfig::default()
+        };
+        assert!(matches!(
+            Engine::new(config, Fake::default()),
+            Err(InspectorError::Config { detail })
+                if detail == "servfail_retries is 4, more than the ceiling of 3"
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_servfail_retries_a_servfail_is_asked_once_and_costs_a_round() {
+        let (s1, s2) = (addr(1), addr(2));
+        let e = with_retries(&[s1, s2], 0);
+        e.transport
+            .reply(s1, name(), RecordType::TXT, txt_reply(&["v"]));
+        e.transport.on(
+            s2,
+            name(),
+            RecordType::TXT,
+            Behavior::Seq(vec![servfail(), txt_reply(&["v"])]),
+        );
+        let report = e.wait(&zone(), &present_v(), &quick_wait()).await.unwrap();
+        // Round 1: s2 answered SERVFAIL and was not asked again; round 2 at 5 s: both agree.
+        assert_eq!(report.rounds, 2);
+        assert_eq!(report.elapsed, Duration::from_secs(5));
+        assert_eq!(e.transport.total_calls(), 4);
+        assert!(report.servers.iter().all(|row| row.servfail_retries == 0));
+        assert_eq!(
+            report.servers[1].first_satisfied_after,
+            Some(Duration::from_secs(5))
+        );
+
+        // observe: one question per server, the SERVFAIL is the answer.
+        e.transport.on(
+            s2,
+            name(),
+            RecordType::TXT,
+            Behavior::Seq(vec![servfail(), txt_reply(&["v"])]),
+        );
+        let observed = e.observe(&zone(), &[question()]).await.unwrap();
+        assert_eq!(observed[1].1, vec![Answer::ServFail]);
+        assert_eq!(e.transport.total_calls(), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_servfail_is_asked_again_at_the_same_server_within_the_round() {
+        let (s1, s2) = (addr(1), addr(2));
+        let e = with_retries(&[s1, s2], 1);
+        e.transport
+            .reply(s1, name(), RecordType::TXT, txt_reply(&["v"]));
+        e.transport.on(
+            s2,
+            name(),
+            RecordType::TXT,
+            Behavior::Seq(vec![servfail(), txt_reply(&["v"])]),
+        );
+        let report = e.wait(&zone(), &present_v(), &quick_wait()).await.unwrap();
+        assert_eq!(report.rounds, 1);
+        assert_eq!(report.elapsed, Duration::ZERO);
+        let repeats: Vec<usize> = report.servers.iter().map(|r| r.servfail_retries).collect();
+        assert_eq!(repeats, vec![0, 1]);
+        assert_eq!(report.servers[1].answers, vec![records(&["v"])]);
+        // The repeat went to the server that failed, and to no other.
+        assert_eq!(server_calls_all(&e), vec![s1, s2, s2]);
+    }
+
+    /// Every query the fake received, by server, in the order sent (the round runs the
+    /// questions of the first server first).
+    fn server_calls_all(e: &Engine<Fake>) -> Vec<SocketAddr> {
+        let mut calls: Vec<SocketAddr> = e
+            .transport
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(server, _)| *server)
+            .collect();
+        calls.sort();
+        calls
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_servfail_is_repeated_and_never_more_often_than_configured() {
+        let s1 = addr(1);
+        let e = with_retries(&[s1], InspectorConfig::SERVFAIL_RETRIES_CEILING);
+        // A server that always fails: 1 + 3 questions, the last SERVFAIL is the answer.
+        e.transport.reply(s1, name(), RecordType::TXT, servfail());
+        let observed = e.observe(&zone(), &[question()]).await.unwrap();
+        assert_eq!(observed[0].1, vec![Answer::ServFail]);
+        assert_eq!(e.transport.total_calls(), 4);
+        let err = e
+            .wait(&zone(), &present_v(), &WaitOptions::new(Duration::ZERO))
+            .await
+            .unwrap_err();
+        let InspectorError::Timeout { report } = err else {
+            panic!("expected a timeout");
+        };
+        assert_eq!(report.servers[0].servfail_retries, 3);
+        assert_eq!(e.transport.total_calls(), 8);
+
+        // Any other answer is taken as it is, after a repeat as well as at once.
+        let others = [
+            nodata(),
+            nxdomain(),
+            Ok(crate::inspector::testing::reply(5, true, Vec::new())),
+            Ok(crate::inspector::testing::reply(0, false, Vec::new())),
+            Err(Failure::Network("unreachable".to_owned())),
+        ];
+        for other in others {
+            let e = with_retries(&[s1], 3);
+            e.transport.on(
+                s1,
+                name(),
+                RecordType::TXT,
+                Behavior::Seq(vec![other.clone()]),
+            );
+            e.observe(&zone(), &[question()]).await.unwrap();
+            assert_eq!(e.transport.total_calls(), 1, "{other:?}");
+            let e = with_retries(&[s1], 3);
+            e.transport.on(
+                s1,
+                name(),
+                RecordType::TXT,
+                Behavior::Seq(vec![servfail(), other.clone()]),
+            );
+            let observed = e.observe(&zone(), &[question()]).await.unwrap();
+            assert_ne!(observed[0].1, vec![Answer::ServFail], "{other:?}");
+            assert_eq!(e.transport.total_calls(), 2, "{other:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeats_share_the_query_timeout_of_their_question() {
+        let s1 = addr(1);
+        let e = with_retries(&[s1], 3);
+        e.transport.reply(s1, name(), RecordType::TXT, servfail());
+        // Every exchange takes 1.2 s; the question has 3 s with its repeats: the first answer
+        // at 1.2 s, the first repeat at 2.4 s, the second repeat is cut at 3 s.
+        *e.transport.delay.lock().unwrap() = Duration::from_millis(1200);
+        let started = Instant::now();
+        let observed = e.observe(&zone(), &[question()]).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        // The cut repeat had no answer: the SERVFAIL the server gave stays the answer.
+        assert_eq!(observed[0].1, vec![Answer::ServFail]);
+        assert_eq!(e.transport.total_calls(), 3);
+        assert_eq!(e.transport.in_flight(), 0);
+
+        // A wait keeps its bound of one query timeout per round, and counts the repeats sent.
+        e.transport.calls.lock().unwrap().clear();
+        let started = Instant::now();
+        let err = e
+            .wait(&zone(), &present_v(), &WaitOptions::new(Duration::ZERO))
+            .await
+            .unwrap_err();
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        let InspectorError::Timeout { report } = err else {
+            panic!("expected a timeout");
+        };
+        assert_eq!(report.servers[0].servfail_retries, 2);
+        assert_eq!(report.servers[0].answers, vec![Answer::ServFail]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_repeat_outlasts_the_deadline_of_the_call() {
+        let s1 = addr(1);
+        let e = with_retries(&[s1], 3);
+        e.transport.reply(s1, name(), RecordType::TXT, servfail());
+        *e.transport.delay.lock().unwrap() = Duration::from_millis(1200);
+        // 2 s for the call: the first answer at 1.2 s, the repeat cut at 2 s.
+        let started = Instant::now();
+        let until = Some(started + Duration::from_secs(2));
+        let observed = e
+            .observe_until(&zone(), &[question()], until)
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        assert_eq!(observed[0].1, vec![Answer::ServFail]);
+        assert_eq!(e.transport.total_calls(), 2);
+
+        // A SERVFAIL that arrives at the deadline sends no repeat at all.
+        e.transport.calls.lock().unwrap().clear();
+        let started = Instant::now();
+        let until = Some(started + Duration::from_millis(1200));
+        let observed = e
+            .observe_until(&zone(), &[question()], until)
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(1200));
+        assert_eq!(observed[0].1, vec![Answer::ServFail]);
+        assert_eq!(e.transport.total_calls(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn servers_that_are_not_asked_and_discovery_are_never_repeated() {
+        use crate::inspector::testing::config_with;
+        // A resolver that answers SERVFAIL for the NS set: asked once, the discovery fails.
+        let r1 = addr(1);
+        let mut config = config_with(vec![r1]);
+        config.servfail_retries = 3;
+        let e = Engine::new(config, Fake::default()).unwrap();
+        e.transport
+            .reply(r1, "example.org", RecordType::NS, servfail());
+        let err = e.observe(&zone(), &[question()]).await.unwrap_err();
+        assert!(
+            matches!(err, InspectorError::NoNameServers { .. }),
+            "{err:?}"
+        );
+        assert_eq!(e.transport.calls_of(RecordType::NS), 1);
+
+        // ns1 asked and failing, ns2 refused, ns3 without an address: only ns1 is repeated.
+        let e = engine_with_config(&[Some("192.0.2.53"), Some("127.0.0.1"), None], |c| {
+            c.servfail_retries = 2;
+        });
+        e.transport
+            .reply(addr(53), name(), RecordType::TXT, servfail());
+        let err = e
+            .wait(&zone(), &present_v(), &WaitOptions::new(Duration::ZERO))
+            .await
+            .unwrap_err();
+        let InspectorError::Timeout { report } = err else {
+            panic!("expected a timeout");
+        };
+        let repeats: Vec<usize> = report.servers.iter().map(|r| r.servfail_retries).collect();
+        assert_eq!(repeats, vec![2, 0, 0]);
+        assert_eq!(server_calls(&e), vec![addr(53); 3]);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // A question that cannot be sent (design section 8.4)
+
+    fn no_route() -> Result<crate::inspector::exchange::Reply, Failure> {
+        Err(Failure::Unsendable(
+            "UDP connect failed: network unreachable".to_owned(),
+        ))
+    }
+
+    /// `ns1.example.net` with an IPv4 and an IPv6 address, discovered through the fake
+    /// resolver `addr(1)` with both families: the IPv4 address answers `v`, a question to the
+    /// IPv6 address cannot be sent (`v6` gives what the exchange returns for it).
+    fn dual_stack(
+        report_no_route: bool,
+        v6: Result<crate::inspector::exchange::Reply, Failure>,
+    ) -> Engine<Fake> {
+        use crate::inspector::IpFamilies;
+        use crate::inspector::testing::config_with;
+        let r1 = addr(1);
+        let mut config = config_with(vec![r1]);
+        config.ip_families = IpFamilies::Both;
+        config.report_no_route = report_no_route;
+        let e = Engine::new(config, Fake::default()).unwrap();
+        e.transport.reply(
+            r1,
+            "example.org",
+            RecordType::NS,
+            ok(vec![rec(
+                "example.org",
+                RecordType::NS,
+                300,
+                "ns1.example.net.",
+            )]),
+        );
+        e.transport.reply(
+            r1,
+            "ns1.example.net",
+            RecordType::A,
+            ok(vec![rec(
+                "ns1.example.net",
+                RecordType::A,
+                300,
+                "192.0.2.53",
+            )]),
+        );
+        e.transport.reply(
+            r1,
+            "ns1.example.net",
+            RecordType::AAAA,
+            ok(vec![rec(
+                "ns1.example.net",
+                RecordType::AAAA,
+                300,
+                "2001:db8::53",
+            )]),
+        );
+        e.transport
+            .reply(addr(53), name(), RecordType::TXT, txt_reply(&["v"]));
+        e.transport.reply(v6_addr(), name(), RecordType::TXT, v6);
+        e
+    }
+
+    fn v6_addr() -> SocketAddr {
+        "[2001:db8::53]:53".parse().unwrap()
+    }
+
+    type Outcome = (Vec<(Option<SocketAddr>, bool, Vec<Answer>)>, bool, u32);
+
+    /// What a wait gives: per row the address, `satisfied` and the answers, then whether it was
+    /// satisfied and how many rounds ran.
+    fn outcome(result: Result<Report, InspectorError>) -> Outcome {
+        let (report, satisfied) = match result {
+            Ok(report) => (report, true),
+            Err(InspectorError::Timeout { report }) => (report, false),
+            Err(other) => panic!("{other:?}"),
+        };
+        let rows = report
+            .servers
+            .iter()
+            .map(|row| (row.server.addr, row.satisfied, row.answers.clone()))
+            .collect();
+        (rows, satisfied, report.rounds)
+    }
+
+    /// The default is what it was before `report_no_route` existed: a question that cannot be
+    /// sent gives the same row as a network error with the same text, and a wait with such a
+    /// server is not satisfied, with or without `ignore_unaskable_name_servers`.
+    #[tokio::test(start_paused = true)]
+    async fn by_default_a_question_that_cannot_be_sent_is_a_failed_row_as_before() {
+        let text = "UDP connect failed: network unreachable";
+        for ignore in [false, true] {
+            let mut options = ignoring(Duration::from_secs(10));
+            options.ignore_unaskable_name_servers = ignore;
+            let unsendable = dual_stack(false, no_route());
+            let before = dual_stack(false, Err(Failure::Network(text.to_owned())));
+            let got = outcome(unsendable.wait(&zone(), &present_v(), &options).await);
+            let expected = outcome(before.wait(&zone(), &present_v(), &options).await);
+            assert_eq!(got, expected, "ignore {ignore}");
+            assert!(!got.1, "ignore {ignore}");
+            assert_eq!(got.0[1].2, vec![Answer::Failed(text.to_owned())]);
+
+            // The rows of a round, and the report's counts, are the same too.
+            let rows = unsendable.observe(&zone(), &[question()]).await.unwrap();
+            assert_eq!(rows[1].1, vec![Answer::Failed(text.to_owned())]);
+            let err = unsendable
+                .wait(&zone(), &present_v(), &options)
+                .await
+                .unwrap_err();
+            let InspectorError::Timeout { report } = &err else {
+                panic!("{err:?}");
+            };
+            assert_eq!(report.no_route_ignored, 0);
+            assert_eq!(report.unaskable_ignored, 0);
+            assert!(err.is_retryable());
+        }
+        assert!(!InspectorConfig::default().report_no_route);
+    }
+
+    /// With `report_no_route`, the address that cannot be asked says so in its row, and with
+    /// `ignore_unaskable_name_servers` it is left out: the server is asked through its other
+    /// family, and that address satisfies the wait.
+    #[tokio::test(start_paused = true)]
+    async fn with_report_no_route_an_address_that_cannot_be_asked_can_be_left_out() {
+        use crate::inspector::NotAsked;
+        let not_asked = Answer::NotAsked(NotAsked::NoRoute);
+        let e = dual_stack(true, no_route());
+        let rows = e.observe(&zone(), &[question(), question()]).await.unwrap();
+        assert_eq!(rows[0].1, vec![records(&["v"]), records(&["v"])]);
+        assert_eq!(rows[1].1, vec![not_asked.clone(), not_asked.clone()]);
+        // The server is the one discovery returned: asked, with its address.
+        assert_eq!(rows[1].0.not_asked, None);
+        assert_eq!(rows[1].0.addr, Some(v6_addr()));
+
+        // Waited for unless the option says otherwise.
+        let mut off = ignoring(Duration::from_secs(10));
+        off.ignore_unaskable_name_servers = false;
+        let err = e.wait(&zone(), &present_v(), &off).await.unwrap_err();
+        let InspectorError::Timeout { report } = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(report.no_route_ignored, 0);
+        assert!(!report.servers[1].satisfied);
+
+        let report = e
+            .wait(&zone(), &present_v(), &ignoring(Duration::from_secs(10)))
+            .await
+            .unwrap();
+        assert_eq!(report.rounds, 1);
+        assert_eq!(report.no_route_ignored, 1);
+        assert_eq!(report.unaskable_ignored, 0);
+        assert_eq!(
+            outcome(Ok(report)).0,
+            vec![
+                (Some(addr(53)), true, vec![records(&["v"])]),
+                (Some(v6_addr()), false, vec![not_asked.clone()]),
+            ]
+        );
+
+        // An address that cannot be asked is not a silent server: a timeout is still waited
+        // for, with the option on.
+        let silent = dual_stack(true, Err(Failure::Timeout));
+        let err = silent
+            .wait(&zone(), &present_v(), &ignoring(Duration::from_secs(10)))
+            .await
+            .unwrap_err();
+        let InspectorError::Timeout { report } = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(report.no_route_ignored, 0);
+        assert_eq!(report.servers[1].answers, vec![Answer::Timeout]);
+    }
+
+    /// Only a server none of whose questions could be sent is left out, and never all servers.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_is_left_out_only_when_nothing_could_be_sent_to_it() {
+        use crate::inspector::NotAsked;
+        // One question sent and answered, the other could not be sent: not left out.
+        let e = dual_stack(true, no_route());
+        let other = Question::new(
+            DomainName::parse("other.example.org").unwrap(),
+            RecordType::TXT,
+        );
+        e.transport
+            .reply(v6_addr(), "other.example.org", RecordType::TXT, nodata());
+        e.transport
+            .reply(addr(53), "other.example.org", RecordType::TXT, nodata());
+        let expectations = [
+            present_v()[0].clone(),
+            Expectation::new(other, Condition::Exact(Vec::new())),
+        ];
+        let err = e
+            .wait(&zone(), &expectations, &ignoring(Duration::from_secs(5)))
+            .await
+            .unwrap_err();
+        let InspectorError::Timeout { report } = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(report.no_route_ignored, 0);
+        assert_eq!(
+            report.servers[1].answers,
+            vec![Answer::NotAsked(NotAsked::NoRoute), Answer::NoData]
+        );
+
+        // No server could be asked: never satisfied.
+        let e = dual_stack(true, no_route());
+        e.transport
+            .reply(addr(53), name(), RecordType::TXT, no_route());
+        let err = e
+            .wait(&zone(), &present_v(), &ignoring(Duration::from_secs(5)))
+            .await
+            .unwrap_err();
+        let InspectorError::Timeout { report } = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(report.no_route_ignored, 2);
+        assert!(report.servers.iter().all(|row| !row.satisfied));
     }
 }

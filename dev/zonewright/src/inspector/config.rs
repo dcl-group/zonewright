@@ -104,8 +104,20 @@ pub enum NsDiscovery {
     /// the application decides what to ask instead. The resolvers still serve
     /// [`Inspector::query_recursive`](super::Inspector::query_recursive) and the CNAME lookup.
     ///
+    /// A server asked as a root is held to what a root server answers with authority: the
+    /// root zone's own names (the root and the top-level names), the names under
+    /// `root-servers.net`, and NXDOMAIN with the root's SOA for a top-level domain that does
+    /// not exist. Any other authoritative answer from it, such as records of
+    /// `mail.example.org`, is not taken: something else answers DNS at that address, as a
+    /// network that redirects port 53 to its own resolver does, and when no root gives a
+    /// usable answer the discovery fails with
+    /// [`DiscoveryFailure::RootUnreachable`](super::DiscoveryFailure::RootUnreachable).
+    ///
     /// The hints are the application's choice, like the resolvers: no address policy applies
-    /// to them, so a private root or a stub server of a test can stand in. At least one and
+    /// to them, so a private root or a stub server of a test can stand in, as long as it
+    /// answers as a root server does (a referral for a name below a top-level domain). A stub
+    /// that answers every zone with authority itself belongs in [`NsDiscovery::Static`]. At
+    /// least one and
     /// at most 32, at least one of them in the configured address families, none with port 0,
     /// the unspecified address or a multicast address:
     /// [`InspectorError::Config`] otherwise.
@@ -263,6 +275,21 @@ pub enum NotAsked {
     /// The address policy refuses the address, for a reason in [`AddressRefusal`]
     /// (design section 8.3, `docs/design/08-inspector.md` in the repository).
     AddressRefused(AddressRefusal),
+    /// The question could not be sent to the address at all: the host has no route to the
+    /// network or the host of the address, its network is down, or the host does not support
+    /// the address family (as an IPv6 address on a host without working IPv6). Nothing left
+    /// the host, so the server was not asked; a server that is asked and stays silent is
+    /// [`Answer::Timeout`](super::Answer::Timeout) instead.
+    ///
+    /// Only an answer, and only with [`InspectorConfig::report_no_route`] on: then a question
+    /// in a round ([`Inspector::observe`](super::Inspector::observe),
+    /// [`Inspector::wait`](super::Inspector::wait), the links of
+    /// [`Inspector::resolve`](super::Inspector::resolve)) that cannot be sent is
+    /// [`Answer::NotAsked`](super::Answer::NotAsked) with this reason instead of
+    /// [`Answer::Failed`](super::Answer::Failed). Discovery never sets it in
+    /// [`NameServer::not_asked`]: whether a question can be sent is known only when one is
+    /// (design section 8.4).
+    NoRoute,
 }
 
 impl NotAsked {
@@ -272,6 +299,7 @@ impl NotAsked {
         match self {
             NotAsked::NoAddress => "no address in the configured address families",
             NotAsked::AddressRefused(reason) => reason.as_str(),
+            NotAsked::NoRoute => "no route to the address from this host",
         }
     }
 }
@@ -279,7 +307,7 @@ impl NotAsked {
 impl std::fmt::Display for NotAsked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NotAsked::NoAddress => f.write_str(self.as_str()),
+            NotAsked::NoAddress | NotAsked::NoRoute => f.write_str(self.as_str()),
             NotAsked::AddressRefused(reason) => write!(f, "address refused: {}", reason.as_str()),
         }
     }
@@ -374,8 +402,9 @@ pub struct InspectorConfig {
     ///
     /// The order matters. Discovery tries them one after another and takes the first usable
     /// answer. The CNAME lookup ([`CnameLookup`](crate::dns01::CnameLookup)) asks all of them
-    /// at once and counts their answers in this order: the first two that give an answer
-    /// decide, whichever resolver is fastest.
+    /// at once and counts their answers in this order, whatever order they arrive in: a resolver
+    /// is counted only once every resolver before it has answered, failed or timed out, and the
+    /// first two votes so counted decide (design section 8.7).
     ///
     /// The addresses are the application's choice and no address policy applies to them:
     /// loopback and private addresses are accepted. An address no query can be sent to is
@@ -402,8 +431,10 @@ pub struct InspectorConfig {
     /// How long a discovered server list is reused. Default 300 s. Zero disables the cache.
     ///
     /// The list is reused as a whole, the servers that are not asked
-    /// ([`NameServer::not_asked`](super::NameServer::not_asked)) included; a failed discovery is
-    /// not cached. [`Inspector::wait`](super::Inspector::wait) discovers the servers once,
+    /// ([`NameServer::not_asked`](super::NameServer::not_asked)) included. A failed discovery
+    /// is not cached; the one failure the inspector can remember, when the application asks for
+    /// it, is an unreachable root ([`InspectorConfig::root_unreachable_ttl`], zero by default).
+    /// [`Inspector::wait`](super::Inspector::wait) discovers the servers once,
     /// when it starts, and keeps that list until it returns. A change of the zone's delegation
     /// is therefore not seen by a wait that is running, nor by a call that starts while the
     /// cached list is younger than this value. With zero every call discovers the servers anew;
@@ -468,9 +499,10 @@ pub struct InspectorConfig {
     ///
     /// This is the load one round puts on name servers the application usually does not run,
     /// and it bounds the duration of a round. A round sends at most `max_questions_per_round`
-    /// questions, each of them at most 3 network exchanges (UDP, UDP without EDNS, TCP), at most
-    /// [`InspectorConfig::QUESTIONS_IN_FLIGHT`] (128) at a time, each bounded by
-    /// `query_timeout`. One round therefore takes at most
+    /// questions, and with [`InspectorConfig::servfail_retries`] above zero their repeats after
+    /// a SERVFAIL. Each of them is at most 3 network exchanges (UDP, UDP without EDNS, TCP).
+    /// At most [`InspectorConfig::QUESTIONS_IN_FLIGHT`] (128) questions are under way at a
+    /// time, each bounded, with its repeats, by `query_timeout`. One round therefore takes at most
     /// `ceil(max_questions_per_round / 128) × query_timeout`, and more precisely
     /// `ceil(asked servers × distinct questions / 128) × query_timeout`. With the defaults:
     /// 1024 questions, 8 × 3 s = 24 s. At the ceiling: 8192 questions, 64 × `query_timeout`.
@@ -502,9 +534,78 @@ pub struct InspectorConfig {
     /// value.
     ///
     /// Only that one failure is remembered: not a discovery that timed out or that the
-    /// deadline of a call ended, and nothing about a single zone. Without effect on the other
-    /// kinds of discovery.
+    /// deadline of a call ended, and nothing about a single zone. A root server that gives a
+    /// usable answer to a discovery that was already under way ends it early.
+    /// [`Inspector::root_unreachable`](super::Inspector::root_unreachable) says whether it is in
+    /// force. Without effect on the other kinds of discovery.
     pub root_unreachable_ttl: Duration,
+    /// How many times a question of a round that a name server answered with SERVFAIL is asked
+    /// again at that same server, within the same round. Default 0: never, and the inspector
+    /// behaves as without the setting. At most [`InspectorConfig::SERVFAIL_RETRIES_CEILING`]
+    /// (3).
+    ///
+    /// For name servers that answer SERVFAIL to a share of the questions while answering the
+    /// rest correctly. [`Inspector::wait`](super::Inspector::wait) needs every server to
+    /// satisfy every expectation in the same round, so one SERVFAIL anywhere costs a whole
+    /// round; with servers that each fail one question in five, a round with many servers and
+    /// questions seldom has none. A repeat inside the round turns most of those SERVFAILs into
+    /// the answer the server gives the next time.
+    ///
+    /// It applies to the rounds of [`Inspector::observe`](super::Inspector::observe),
+    /// [`Inspector::observe_at`](super::Inspector::observe_at),
+    /// [`Inspector::wait`](super::Inspector::wait),
+    /// [`Inspector::wait_at`](super::Inspector::wait_at) and the links of
+    /// [`Inspector::resolve`](super::Inspector::resolve), the same calls made through
+    /// [`Inspector::within`](super::Inspector::within) included. Not to discovery, not to
+    /// [`Inspector::query_server`](super::Inspector::query_server), not to the resolvers
+    /// ([`Inspector::query_recursive`](super::Inspector::query_recursive), the CNAME lookup).
+    ///
+    /// A repeat is sent at once, to the address that answered SERVFAIL and to no other, as a
+    /// question of its own (a new socket, a new ID, its own event). Only SERVFAIL is repeated.
+    /// The first question and its repeats share one
+    /// [`query_timeout`](InspectorConfig::query_timeout), counted from the first question, and
+    /// the deadline of a call made through [`Inspector::within`](super::Inspector::within): no
+    /// repeat is sent once either has passed, and a repeat is cut when either passes. The time
+    /// bounds of a round and of a wait therefore stay as they are. The answer of a server is
+    /// that of its last repeat; a repeat that gets no answer in the time left leaves the
+    /// SERVFAIL in the row. [`ServerReport::servfail_retries`](super::ServerReport::servfail_retries)
+    /// counts the repeats sent to a server in the last round of a wait.
+    ///
+    /// The cost: a server that keeps answering SERVFAIL is asked each such question up to
+    /// `1 + servfail_retries` times per round, so a round can send up to that many times
+    /// [`max_questions_per_round`](InspectorConfig::max_questions_per_round) questions, the
+    /// repeats all to servers that answered SERVFAIL.
+    pub servfail_retries: u8,
+    /// Report a question to a name server that cannot be sent at all as
+    /// [`Answer::NotAsked`](super::Answer::NotAsked) with [`NotAsked::NoRoute`] instead of
+    /// [`Answer::Failed`](super::Answer::Failed). Default false: such a question is
+    /// `Failed` with the text of the network error, as before the setting existed.
+    ///
+    /// A question cannot be sent when opening the UDP socket for the address family fails
+    /// because the host does not support the family, or when connecting that socket or sending
+    /// the first datagram fails because the host has no route to the network or the host of
+    /// the address, or its network is down. These are errors of the host, before anything
+    /// leaves it, not of the server: an IPv6 address on a host without working IPv6 is the
+    /// usual case. An error after the first datagram left (on its repeat, on a receive, over
+    /// TCP) can follow a question the server received, and stays `Failed`. A host with a route
+    /// whose packets are lost further on cannot be told from a silent server: its questions
+    /// are [`Answer::Timeout`](super::Answer::Timeout) (design section 8.4).
+    ///
+    /// It applies to the rounds of [`Inspector::observe`](super::Inspector::observe),
+    /// [`Inspector::observe_at`](super::Inspector::observe_at),
+    /// [`Inspector::wait`](super::Inspector::wait),
+    /// [`Inspector::wait_at`](super::Inspector::wait_at) and the links of
+    /// [`Inspector::resolve`](super::Inspector::resolve), through
+    /// [`Inspector::within`](super::Inspector::within) too. Not to discovery, not to
+    /// [`Inspector::query_server`](super::Inspector::query_server), not to the resolvers.
+    ///
+    /// With it on, [`WaitOptions::ignore_unaskable_name_servers`](super::WaitOptions::ignore_unaskable_name_servers)
+    /// also leaves out of the condition of a round every server none of whose questions in
+    /// that round could be sent, and [`Report::no_route_ignored`](super::Report::no_route_ignored)
+    /// counts them. A server whose NS name has addresses in two families and can be asked over
+    /// one of them is still waited for at that address: a wait over
+    /// [`IpFamilies::Both`] on a host without IPv6 is then satisfied by the IPv4 addresses.
+    pub report_no_route: bool,
 }
 
 impl Default for InspectorConfig {
@@ -523,6 +624,8 @@ impl Default for InspectorConfig {
             max_questions_per_round: 1024,
             max_cname_links: crate::dns01::CNAME_CHAIN_MAX,
             root_unreachable_ttl: Duration::ZERO,
+            servfail_retries: 0,
+            report_no_route: false,
         }
     }
 }
@@ -545,6 +648,11 @@ impl InspectorConfig {
 
     /// Questions of one round in flight at the same time: 128, fixed. Each holds one socket.
     pub const QUESTIONS_IN_FLIGHT: usize = 128;
+
+    /// The largest accepted `servfail_retries`: 3. With it, a server that answers SERVFAIL to
+    /// every question is asked each question four times per round; a server that fails more
+    /// often than that is not helped by more repeats in the same moment.
+    pub const SERVFAIL_RETRIES_CEILING: u8 = 3;
 
     /// True when answers from the servers of a list from `source` are read without requiring
     /// the AA flag: only for a static list with [`InspectorConfig::accept_static_without_aa`]
@@ -605,6 +713,13 @@ impl InspectorConfig {
                 "max_cname_links is {}, more than the ceiling of {}",
                 self.max_cname_links,
                 Self::CNAME_LINKS_CEILING
+            )));
+        }
+        if self.servfail_retries > Self::SERVFAIL_RETRIES_CEILING {
+            return Err(InspectorError::config(&format!(
+                "servfail_retries is {}, more than the ceiling of {}",
+                self.servfail_retries,
+                Self::SERVFAIL_RETRIES_CEILING
             )));
         }
         if self.resolvers.len() > MAX_RESOLVERS {

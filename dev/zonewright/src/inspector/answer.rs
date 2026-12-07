@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 use hickory_proto::rr::RData;
 
-use super::Answer;
-use super::exchange::{Ask, Failure, Reply, ReplyRecord, bounded, name_to_wire};
+use super::exchange::{Ask, Failure, Reply, ReplyRecord, TYPE_TXT, bounded, name_to_wire};
+use super::{Answer, TxtStrings};
 use crate::name::TargetName;
 use crate::record::{RecordData, RecordType, Ttl};
 
@@ -103,6 +103,11 @@ pub(crate) struct Classified {
     /// error, a response code, an answer that was not accepted as the answer or that
     /// contradicts itself. Only the CNAME lookup reads it (design section 8.7).
     pub(crate) unreadable: bool,
+    /// True when the question could not be sent at all ([`Failure::Unsendable`]): the answer
+    /// is then [`Answer::Failed`] with the text of a network failure. Read by the rounds, which
+    /// report it as [`NotAsked::NoRoute`](super::NotAsked::NoRoute) when
+    /// [`InspectorConfig::report_no_route`](super::InspectorConfig::report_no_route) is on.
+    pub(crate) unsendable: bool,
 }
 
 impl Classified {
@@ -111,6 +116,7 @@ impl Classified {
         Classified {
             answer,
             unreadable: false,
+            unsendable: false,
         }
     }
 
@@ -119,6 +125,7 @@ impl Classified {
         Classified {
             answer: Answer::Failed(detail),
             unreadable: true,
+            unsendable: false,
         }
     }
 }
@@ -136,6 +143,10 @@ pub(crate) fn classify(
         Err(Failure::Network(detail) | Failure::Other(detail)) => {
             Classified::of(Answer::Failed(detail.clone()))
         }
+        Err(Failure::Unsendable(detail)) => Classified {
+            unsendable: true,
+            ..Classified::of(Answer::Failed(detail.clone()))
+        },
         Err(Failure::Unreadable(detail)) => Classified::unreadable(detail.clone()),
     };
     (classified, outcome.ok())
@@ -254,14 +265,22 @@ fn cname_at(reply: &Reply, owner: &[u8]) -> Result<Option<TargetName>, Classifie
 }
 
 /// The rrset of the matching records: values deduplicated and sorted, the smallest TTL. A
-/// record whose RDATA is malformed for its type makes the answer unreadable.
+/// record whose RDATA is malformed for its type makes the answer unreadable. For TXT, the
+/// character-strings of every record as served, in the order received.
 fn rrset(records: &[&ReplyRecord]) -> Classified {
     let mut values: BTreeSet<RecordData> = BTreeSet::new();
+    let mut served_txt = Vec::new();
     let mut ttl = u32::MAX;
     for record in records {
         match &record.data {
             Ok(data) => {
                 values.insert(data.clone());
+                if record.rtype == TYPE_TXT {
+                    served_txt.push(TxtStrings {
+                        value: data.clone(),
+                        lengths: record.txt_strings.clone(),
+                    });
+                }
             }
             Err(detail) => return Classified::unreadable(detail.clone()),
         }
@@ -281,6 +300,7 @@ fn rrset(records: &[&ReplyRecord]) -> Classified {
     Classified::of(Answer::Records {
         ttl,
         records: values.into_iter().collect(),
+        served_txt,
     })
 }
 
@@ -320,10 +340,10 @@ mod tests {
         let c = |r: Reply, m| classify(Ok(r), &q, m);
         assert_eq!(
             c(reply(0, false, vec![txt.clone()]), UNFLAGGED),
-            Answer::Records {
-                ttl: Ttl::from_secs(60).unwrap(),
-                records: vec![data(RecordType::TXT, "\"v\"")],
-            }
+            Answer::records(
+                Ttl::from_secs(60).unwrap(),
+                vec![data(RecordType::TXT, "\"v\"")]
+            )
         );
         assert_eq!(c(reply(0, false, vec![]), UNFLAGGED), Answer::NoData);
         assert_eq!(c(reply(3, false, vec![]), UNFLAGGED), Answer::NxDomain);
@@ -412,13 +432,13 @@ mod tests {
         let answer = classify(Ok(reply(0, true, records)), &q, SERVER);
         assert_eq!(
             answer,
-            Answer::Records {
-                ttl: Ttl::from_secs(60).unwrap(),
-                records: vec![
+            Answer::records(
+                Ttl::from_secs(60).unwrap(),
+                vec![
                     data(RecordType::TXT, "\"a\""),
                     data(RecordType::TXT, "\"b\"")
-                ],
-            }
+                ]
+            )
         );
     }
 
@@ -516,6 +536,7 @@ mod tests {
             rtype: rtype.code().unwrap(),
             ttl: 60,
             data: Err("invalid record data: broken".into()),
+            txt_strings: Vec::new(),
         };
         let good = rec("a.example.org", RecordType::TXT, 60, "\"v\"");
         let answer = classify(
@@ -552,6 +573,7 @@ mod tests {
             rtype: CNAME,
             ttl: 60,
             data: Err("invalid record data: broken".into()),
+            txt_strings: Vec::new(),
         };
 
         // The message itself.
@@ -629,10 +651,10 @@ mod tests {
         ];
         assert_eq!(
             classify(Ok(reply(0, false, records.clone())), &q, RESOLVER),
-            Answer::Records {
-                ttl: Ttl::from_secs(30).unwrap(),
-                records: vec![data(RecordType::TXT, "\"end\"")],
-            }
+            Answer::records(
+                Ttl::from_secs(30).unwrap(),
+                vec![data(RecordType::TXT, "\"end\"")]
+            )
         );
         // Without following, the first link is the answer.
         assert_eq!(
@@ -776,5 +798,116 @@ mod tests {
             rdata: NULL::with(pointer.to_vec()),
         };
         assert!(convert_record(&compressed, 39, &pointer).is_err());
+    }
+
+    /// Design section 8.5: a TXT answer says how every record was served, and two answers that
+    /// differ only in that are equal; the values are the record model's either way.
+    #[test]
+    fn a_txt_answer_says_in_which_strings_each_record_was_served() {
+        use crate::inspector::TxtStrings;
+        use crate::inspector::testing::txt_in;
+        let q = ask("a.example.org", RecordType::TXT);
+        let served = vec![
+            txt_in("a.example.org", 60, &["ab", "cd"]),
+            rec("a.example.org", RecordType::TXT, 60, "\"x\""),
+            txt_in("a.example.org", 60, &["abcd"]),
+            txt_in("a.example.org", 60, &["", "x"]),
+        ];
+        let answer = classify(Ok(reply(0, true, served)), &q, SERVER);
+        let abcd = data(RecordType::TXT, "\"abcd\"");
+        let x = data(RecordType::TXT, "\"x\"");
+        let strings = |value: &RecordData, lengths: &[usize]| TxtStrings {
+            value: value.clone(),
+            lengths: lengths.to_vec(),
+        };
+        let Answer::Records {
+            records,
+            served_txt,
+            ..
+        } = &answer
+        else {
+            panic!("{answer:?}");
+        };
+        // One value per distinct data, whatever the strings.
+        assert_eq!(records, &[abcd.clone(), x.clone()]);
+        assert_eq!(
+            served_txt,
+            &[
+                strings(&abcd, &[2, 2]),
+                strings(&x, &[1]),
+                strings(&abcd, &[4]),
+                strings(&x, &[0, 1]),
+            ]
+        );
+        // Equal to the answer built from the values alone, and to the same values served in
+        // other strings.
+        let ttl = Ttl::from_secs(60).unwrap();
+        assert_eq!(answer, Answer::records(ttl, vec![x.clone(), abcd.clone()]));
+        let whole = classify(
+            Ok(reply(
+                0,
+                true,
+                vec![
+                    txt_in("a.example.org", 60, &["abcd"]),
+                    txt_in("a.example.org", 60, &["x"]),
+                ],
+            )),
+            &q,
+            SERVER,
+        );
+        assert_eq!(answer, whole);
+        assert!(matches!(
+            Answer::records(ttl, vec![x]),
+            Answer::Records { served_txt, .. } if served_txt.is_empty()
+        ));
+        // Other answers do not equal it.
+        assert_ne!(answer, Answer::NoData);
+        assert_ne!(answer, Answer::records(ttl, vec![abcd]));
+
+        // Nothing for another type, and the same for a resolver's answer after a CNAME.
+        let a = classify(
+            Ok(reply(
+                0,
+                true,
+                vec![rec("a.example.org", RecordType::A, 60, "192.0.2.1")],
+            )),
+            &ask("a.example.org", RecordType::A),
+            SERVER,
+        );
+        assert!(matches!(a, Answer::Records { served_txt, .. } if served_txt.is_empty()));
+        let followed = classify(
+            Ok(reply(
+                0,
+                false,
+                vec![
+                    rec("a.example.org", RecordType::CNAME, 60, "b.example.net."),
+                    txt_in("b.example.net", 60, &["a", "bcd"]),
+                ],
+            )),
+            &q,
+            RESOLVER,
+        );
+        let Answer::Records { served_txt, .. } = &followed else {
+            panic!("{followed:?}");
+        };
+        assert_eq!(
+            served_txt,
+            &[strings(&data(RecordType::TXT, "\"abcd\""), &[1, 3])]
+        );
+    }
+
+    /// The flag the rounds read: set for a question that could not be sent, whose answer is
+    /// the `Failed` a network error gives.
+    #[test]
+    fn a_question_that_could_not_be_sent_is_failed_and_flagged() {
+        let q = ask("a.example.org", RecordType::TXT);
+        let text = "UDP connect failed: network unreachable";
+        let unsendable = super::classify(Err(Failure::Unsendable(text.into())), &q, SERVER).0;
+        assert_eq!(unsendable.answer, Answer::Failed(text.into()));
+        assert!(unsendable.unsendable);
+        assert!(!unsendable.unreadable);
+        let network = super::classify(Err(Failure::Network(text.into())), &q, SERVER).0;
+        assert_eq!(network.answer, unsendable.answer);
+        assert!(!network.unsendable);
     }
 }

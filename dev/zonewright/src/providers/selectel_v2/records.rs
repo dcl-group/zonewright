@@ -72,6 +72,28 @@
 //! - TLSA is refused with `400`; the message lists the accepted types: A, AAAA, ALIAS, CAA,
 //!   CNAME, DNAME, HTTPS, MX, NS, SOA, SRV, SVCB, SSHFP, TXT.
 //!
+//! Observed against the live API of Selectel on 2026-12-07 (a probe of plain requests under a
+//! label of its own, the listing, the zone's four name servers; and `live_selectel_v2_assumptions`,
+//! which wrote every type the client writes through the client):
+//!
+//! - TXT `" lead and trail "`, `"two  spaces"`, `";"`, `"a;b"` and `"   "` are accepted,
+//!   listed byte for byte and served as the octets inside the quotes.
+//! - Names inside values keep the case they were sent in: `10 MX.Example.NET.` and the CNAME
+//!   `Target.Example.NET.` are listed and served so. AAAA content is stated in its compressed
+//!   lower-case form (`2001:DB8:0:0:0:0:0:1` is listed as `2001:db8::1`), and SSHFP hex in lower
+//!   case. Canonical data has names and hex in lower case (design section 4.3), so a value
+//!   another writer sent in upper case reads equal to the same value the client writes.
+//! - The order of the records of an rrset is not kept: the answer to a create states them in one
+//!   order, the listing in another, the name servers in a third. The client compares rrsets as
+//!   sets.
+//! - A wildcard owner (`*.<label>`) and a name two labels below the label are stated absolute,
+//!   and the listing's `name` filter finds each by the name the client sends. A target at the
+//!   zone itself (CNAME, DNAME, MX, NS, SRV, ALIAS, HTTPS) is stated as the zone's name with
+//!   the dot, never as `@`.
+//! - An ALIAS rrset is served as the addresses of its target: at a name in the zone with an A
+//!   set, that A set; at the zone itself, the zone's A set with the zone's TTL. An NS rrset
+//!   below the zone is answered as a delegation.
+//!
 //! What the client does with that:
 //!
 //! - TXT. Canonical TXT text is quoted 255-octet chunks with `\"`, `\\` and `\DDD` escapes
@@ -90,9 +112,9 @@
 //! - HTTPS and SVCB ([`svcb_content`]). The API takes these two types only in its own spelling:
 //!   parameters in key order, the `alpn` value unquoted (canonical text quotes it), the `ech`
 //!   and `keyNNNNN` values quoted. The client writes that spelling, and only for values whose
-//!   spelling the API was observed to accept or stated itself in a refusal; [`svcb_content`]
-//!   lists the forms and says which of them rest on a statement of the API alone
-//!   (`no-default-alpn`, `ech`, `keyNNNNN`). Every other value is not sent
+//!   spelling the API was observed to accept; [`svcb_content`] lists the forms and says which
+//!   of them the API first stated in a refusal (`no-default-alpn`, `ech`, `keyNNNNN`) and then
+//!   accepted from the client. Every other value is not sent
 //!   ([`RrsetBase::can_send`] is false, `Error::InvalidInput`): an `alpn` identifier with a
 //!   character other than a letter, a digit, `/` and `.`, a `keyNNNNN` value of anything but
 //!   letters and digits, and parameters in alias mode. An rrset that already holds such a
@@ -252,10 +274,13 @@ pub(super) fn write_content(rtype: RecordType, data: &RecordData) -> Option<Stri
 // exactly its own spelling: parameters in key order, `ech` and `keyNNNNN` values quoted, the
 // others not.
 //
-// Three forms are written on the strength of the spelling the API stated in such a refusal,
-// without having been accepted in a request: `no-default-alpn` after `alpn`, the quoted `ech`
-// value and the quoted `keyNNNNN` value. The spellings the API stated for `"hello"`, for names
-// with the trailing dot and for `1 . alpn=h2` were each accepted when sent. Also not sent
+// Three forms were first written on the strength of the spelling the API stated in such a
+// refusal: `no-default-alpn` after `alpn`, the quoted `ech` value and the quoted `keyNNNNN`
+// value. Observed against the live API of Selectel on 2026-12-06 (`live_selectel_v2_assumptions`,
+// the run that passed): `1 . alpn=h2 no-default-alpn`, `1 . ech="<base64>"` and
+// `1 . key65000="abc"` sent by the client were accepted, read back and served by every name
+// server, as the spellings the API stated for `"hello"`, for names with the trailing dot and for
+// `1 . alpn=h2` were each accepted when sent. Also not sent
 // themselves: several keys in `mandatory`, several `ipv6hint` addresses (lists of `alpn`
 // identifiers and of `ipv4hint` addresses were), and a `keyNNNNN` value other than `abc`, which
 // is why only letters and digits are written there. Parameters in alias mode were not sent.

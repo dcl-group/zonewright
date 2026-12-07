@@ -27,6 +27,14 @@ key), so the key must be allowed to transfer the zone. An application that lists
 `Capabilities::list_rrsets` is true sends AXFR queries to such a server, which some name servers log
 as refused transfers. The details are in `PROVIDERS.md`.
 
+Some providers put records of their own at a name when a client creates a record there.
+`Capabilities::provider_added_records` lists them, each with its type, its data where it is fixed
+(`ProviderAddedRecord::data`, canonical text) and when it appears (`AddedWhen`). The client never
+removes them. An application that wants a name to hold only its own records reads the rrsets of the
+name after a create and removes what it does not want with `remove_txt_value` or `delete_rrset`. The
+one such provider is Timeweb Cloud: a create at a name that needs a new subdomain, an A record of a
+mail host for example, leaves the TXT record `v=spf1 include:_spf.timeweb.ru ~all` there.
+
 ## Installation
 
 ```toml
@@ -174,16 +182,17 @@ integer or a TTL with bounds, a JSON document), and in `ProviderMeta::constraint
 involve several fields, such as "exactly one of `project_id` and `project_name`".
 `ProviderMeta::violated_constraints` checks a set of filled-in keys against them before the form is
 sent. The enums of the metadata are `#[non_exhaustive]`; the documentation of each says how to read
-a variant a later version adds.
+a variant a later version adds. A client sends its credentials to a URL setting such as an endpoint,
+so only someone trusted with the credentials should be able to set it.
 
 Build one client per stored account and keep it for as long as the account's settings and
 credentials stay the same; do not build one for every call. A client holds what it has learned: the
 zone identifiers it looked up, the access token it obtained, the spacing of its requests
-(`min_request_interval_ms` of Beget, EdgeCenter, nic.ru and reg.ru) and, at OVHcloud, the record of
-writes that no refresh has published yet. A new client looks the zones up and obtains a token again,
-is not spaced against the requests of another client of the same account, and does not know of a
-refresh an earlier client owed. The per-name locks belong to the `Context`, so clients built from
-one context still take their turns on a name.
+(`min_request_interval_ms` of Beget, EdgeCenter, nic.ru, Porkbun and reg.ru) and, at OVHcloud, the
+record of writes that no refresh has published yet. A new client looks the zones up and obtains a
+token again, is not spaced against the requests of another client of the same account, and does not
+know of a refresh an earlier client owed. The per-name locks belong to the `Context`, so clients
+built from one context still take their turns on a name.
 
 `Error::kind` returns an `ErrorKind` with a stable snake_case identifier (`ErrorKind::as_str`) that
 an application can map to its own error codes. `ErrorKind::ALL` lists every kind, so that a test of
@@ -241,6 +250,14 @@ policy refuses) is reported with its reason and, by default, keeps the wait from
 `WaitOptions::ignore_unaskable_name_servers` to wait only for the name servers that can be asked;
 `Report::unaskable_ignored` then says how many were left out.
 
+A question the host cannot send at all, because it has no route to the address (an IPv6 address on a
+host without working IPv6, with `IpFamilies::Both`), is `Answer::Failed` with the network error by
+default, like before. With `InspectorConfig::report_no_route` it is `Answer::NotAsked(NoRoute)`
+instead, told apart from a server that is asked and stays silent (`Timeout`), and
+`ignore_unaskable_name_servers` then also leaves out a server none of whose questions in the round
+could be sent; `Report::no_route_ignored` counts them. A name server with an IPv4 address that
+answers is still waited for at that address.
+
 The inspector's types can gain fields: `Question` and `Expectation` are built with `new`, and a
 pattern that names a variant of `InspectorError`, or `Answer::Records`, ends in `..`.
 `InspectorError::is_retryable()` says whether repeating the call can succeed without a change of the
@@ -251,6 +268,13 @@ holds a name server that was waited for and cannot be asked.
 and `max_questions_per_round` (default 1024) for the servers × questions of one round. Answers must
 carry the AA flag; `accept_static_without_aa` lifts that for the servers of a static list only, for
 example a test DNS server that never sets it.
+
+Some authoritative servers answer SERVFAIL to a share of the questions and the rest correctly, and a
+wait needs every server to agree in the same round. `InspectorConfig::servfail_retries` (default 0,
+at most 3) asks a question that a name server answered with SERVFAIL again at once at that server,
+within the round, up to that many times; the question and its repeats share one `query_timeout`, so
+a round takes no longer than before, and `ServerReport::servfail_retries` counts the repeats.
+Discovery and the resolvers are never repeated.
 
 A question to a server is one UDP datagram, sent a second time without EDNS when half of
 `InspectorConfig::query_timeout` has passed without an answer, and asked over TCP when the answer is
@@ -280,10 +304,15 @@ crate are `inspector::ROOT_SERVERS`.
 
 The crate does not fall back from the root to the resolvers on its own. A discovery that fails says
 why in `InspectorError::NoNameServers { cause, .. }`: `DiscoveryFailure::RootUnreachable` when no
-root server gave a usable answer (none answered, or the network answers DNS itself), `NotDelegated`
-when a server answered with authority that the name is not a delegated zone, `TimedOut`, or `Other`.
-The application decides what follows; `Inspector::query_recursive` asks the configured resolvers,
-which discovery from the root does not use.
+root server gave a usable answer (none answered, or the network answers DNS itself, also when it
+answers with authority from local data: a root server answers with authority only for the root
+zone's own names, for `root-servers.net` and with NXDOMAIN for a top-level domain that does not
+exist), `NotDelegated` when a server answered with authority that the name is not a delegated zone,
+`TimedOut`, or `Other`. The application decides what follows; `Inspector::query_recursive` asks the
+configured resolvers, which discovery from the root does not use. With `RootUnreachable`, the field
+`answered_unlike_a_root` of `NoNameServers` is true when something answered at a root address with a
+message a root server does not send (a network that answers DNS itself), and false when the root
+addresses stayed silent; it says what was seen, not who sent it.
 
 #### One source and one deadline for a check
 
@@ -350,22 +379,25 @@ Ok(())
 What one server said is an `Answer`, and its variants keep "there is no such record" apart from "no
 answer was obtained":
 
-| `Answer`                       | Meaning                                                                         |
-| ------------------------------ | ------------------------------------------------------------------------------- |
-| `Records { ttl, records, .. }` | the rrset, values in canonical text, sorted, without duplicates                 |
-| `NoData`                       | the name exists and has no rrset of the type                                    |
-| `NxDomain`                     | the name does not exist                                                         |
-| `Cname(target)`                | the name is an alias; the server did not answer the question itself             |
-| `Refused`                      | the server refused the question                                                 |
-| `ServFail`                     | the server failed to answer                                                     |
-| `NotAuthoritative`             | an answer without the AA flag, or a referral: the server does not hold the zone |
-| `Timeout`                      | no answer within `query_timeout`, or before the deadline of `within`            |
-| `Failed(text)`                 | another response code, a malformed message, a network error                     |
-| `NotAsked(reason)`             | the server was not asked (no address in the families, or an address refused)    |
+| `Answer`                       | Meaning                                                                                                             |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `Records { ttl, records, .. }` | the rrset, values in canonical text, sorted, without duplicates                                                     |
+| `NoData`                       | the name exists and has no rrset of the type                                                                        |
+| `NxDomain`                     | the name does not exist                                                                                             |
+| `Cname(target)`                | the name is an alias; the server did not answer the question itself                                                 |
+| `Refused`                      | the server refused the question                                                                                     |
+| `ServFail`                     | the server failed to answer                                                                                         |
+| `NotAuthoritative`             | an answer without the AA flag, or a referral: the server does not hold the zone                                     |
+| `Timeout`                      | no answer within `query_timeout`, or before the deadline of `within`                                                |
+| `Failed(text)`                 | another response code, a malformed message, a network error                                                         |
+| `NotAsked(reason)`             | the server was not asked (no address in the families, an address refused, or with `report_no_route` no route to it) |
 
 Only the first three say something about the record; the rest satisfy no expectation, absence
-included. The inspector reads any record type: values are `RecordData` in the same canonical text a
-provider client returns, including PTR and NS in zones under `in-addr.arpa` and `ip6.arpa`.
+included. A TXT value is one value whatever character-strings it was served in; for diagnosis,
+`Records { served_txt, .. }` lists for each TXT record the value and the lengths of its strings as
+served (`TxtStrings`). It is not compared: two answers that differ only there are equal. The
+inspector reads any record type: values are `RecordData` in the same canonical text a provider
+client returns, including PTR and NS in zones under `in-addr.arpa` and `ip6.arpa`.
 
 #### The zone of a name, and CNAME chains
 
@@ -424,6 +456,8 @@ With discovery from the root, `InspectorConfig::root_unreachable_ttl` (off by de
 reasonable value) makes the inspector remember that the root was found unreachable, so that an
 application that falls back to resolvers pays the timeouts once per period and not once per check; a
 remembered failure has `remembered: Some(age)` in `InspectorError::NoNameServers`.
+`Inspector::root_unreachable()` returns that age, or `None`, without asking anything; a root server
+that answers a discovery already under way ends the period early.
 
 #### Test stands
 
@@ -435,8 +469,12 @@ resolver; the inspector has no other address to send to. `discover_zone_of` and 
 stub which zone a name belongs to, so for them the stub has to answer a SOA question with the zone's
 SOA record, in the answer or in the authority section of a negative answer. Root hints are a setting
 too (`NsDiscovery::Iterative(vec![stub])`) for a test of the descent itself; what a referral names
-is asked on port 53 and through the address policy, as in production. The crate `zonewright-mock`
-has such a server (`dns::DnsMock`).
+is asked on port 53 and through the address policy, as in production. A stub given as a root hint is
+held to what a root server answers with authority (the root and top-level names, names under
+`root-servers.net`, NXDOMAIN with the root's SOA): a stub that answers `mail.example.org` with
+authority itself is taken for a network that intercepts DNS, and the discovery fails with
+`RootUnreachable`. Such a stub belongs in `NsDiscovery::Static`. The crate `zonewright-mock` has
+such a server (`dns::DnsMock`).
 
 #### What the feature brings into a build
 
@@ -485,12 +523,12 @@ Dropping is safe where `Capabilities::cancel_safe` is true, which it is for ever
 After a dropped write, and after a failed one whose error says so (`Error::maybe_applied()`), the
 outcome at the provider is unknown, and repeating the same call converges on the same state: a
 repeated `add_txt_value` answers `AlreadyPresent` (`Accepted` at acme-dns, whose records cannot be
-read), a repeated `remove_txt_value` `NotPresent`, a repeated `set_rrset` `Unchanged`. The one
-provider whose `cancel_safe` is false is nic.ru: it stages changes and publishes them with a commit,
-and a zone left with staged changes by a write that was dropped part-way is refused by later
-operations until the staged changes are committed or rolled back in the provider's panel. An
-application that serves nic.ru runs each write in a task of its own that nothing cancels and puts
-its timeout around waiting for the task.
+read), a repeated `remove_txt_value` `NotPresent`, a repeated `set_rrset` `Unchanged`. The provider
+whose `cancel_safe` is false is nic.ru. nic.ru stages changes and publishes them with a commit, and
+a zone left with staged changes by a write that was dropped part-way is refused by later operations
+until the staged changes are committed or rolled back in the provider's panel. An application that
+serves nic.ru runs each write in a task of its own that nothing cancels and puts its timeout around
+waiting for the task.
 
 The crate has no call that says whether a dropped write, or one whose error left the outcome open,
 is still in flight at the provider: it keeps no state of a call that ended. The application waits
@@ -584,9 +622,11 @@ operating system's trust store is not read. With the `platform-verifier` feature
 a fixed set. `ContextOptions::russian_trusted_root` adds the Russian Trusted Root CA, which the
 crate carries and which neither Mozilla's list nor a typical system store has; it is off by default,
 because every additional authority can issue certificates for any provider's host. The crate does
-not enforce that root's expiry date (2032-02-27); a later release replaces or removes it.
-DER-encoded certificates in `ContextOptions::extra_root_certificates` are trusted in addition to all
-of these. With `TrustRoots::Mozilla` and `TrustRoots::None` certificate revocation is not checked.
+not enforce that root's expiry date (2032-02-27); a later release replaces or removes it. The file
+is the issuer's public trust anchor, included unmodified and not relicensed by its inclusion
+(`dev/zonewright/roots/README.md` records its origin). DER-encoded certificates in
+`ContextOptions::extra_root_certificates` are trusted in addition to all of these. With
+`TrustRoots::Mozilla` and `TrustRoots::None` certificate revocation is not checked.
 
 ```rust
 use zonewright::{Context, ContextOptions, TrustRoots};
@@ -616,12 +656,15 @@ provider or `rfc2136` is enabled.
 
 Tokens, keys and passwords are held in `secrecy` wrappers and are not printed by `Debug` or
 `Display`. Credentials are passed in as `SecretString`. The text of an `Error` is redacted, and
-provider responses that echo a credential do not reach error text. Every credential value a client
-holds, except private keys, which are never sent, is removed from error text wherever it occurs,
-whatever its length, and so is the account login at Beget, reg.ru and nic.ru and the key ID at
-Cloud.ru, which travel next to the secret. A very short value of such a field can therefore also
-remove matching fragments of unrelated text from an error, or have the whole message withheld. The
-crate emits `tracing` events only (no `metrics` or `prometheus`) and installs no subscriber.
+provider responses that echo a credential do not reach error text. Redaction is by substring: a
+credential echoed in a spelling the scrubber does not know (base64, a hash, a part of the value,
+more than three layers of encoding) is not recognized (design section 5.5). Every credential value a
+client holds, except private keys, which are never sent, is removed from error text wherever it
+occurs, whatever its length, and so is the account login at Beget, reg.ru and nic.ru, the user name
+at VK Cloud and Selectel v2 and the key ID at Cloud.ru, which travel next to the secret. A very
+short value of such a field can therefore also remove matching fragments of unrelated text from an
+error, or have the whole message withheld. The crate emits `tracing` events only (no `metrics` or
+`prometheus`) and installs no subscriber.
 
 Each provider operation (`check`, `list_zones`, `add_txt_value` and the others) emits one `DEBUG`
 event with target `zonewright::operation` when it ends. The event names the provider, the operation,
@@ -654,9 +697,10 @@ cargo test
 ```
 
 No CI configuration is part of the repository; the gates are run by hand, also with no features,
-with each feature alone (`cargo hack --each-feature`) and with all features. The default test run
-needs no network: clients are tested against mocks with synthetic fixtures. Tests against a live API
-are `#[ignore]`d, read credentials from environment variables, and are run only by the maintainer.
+with each feature alone (`cargo hack test --each-feature`, with `check` and `clippy` likewise) and
+with all features. The default test run needs no network: clients are tested against mocks with
+synthetic fixtures. Tests against a live API are `#[ignore]`d, read credentials from environment
+variables, and are run only by the maintainer.
 
 ## License
 

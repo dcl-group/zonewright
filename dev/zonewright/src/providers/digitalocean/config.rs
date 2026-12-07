@@ -33,7 +33,10 @@ pub(super) const DEFAULT_TTL: u32 = 30;
 // /v2/domains/{zone}/records`, and the live tests): a `ttl` of 29, 1 and 0 was answered `422`
 // `unprocessable_entity`, "record ttl must be greater than 30", while 30 itself was accepted in
 // the live tests, so the bound is 30 inclusive whatever the message says; a `ttl` of 86401,
-// 604800 and 2147483647 was answered `201` and stored and returned as sent. 2147483647 is also
+// 604800 and 2147483647 was answered `201` and stored and returned as sent. A probe of
+// 2026-12-07 repeated the ladder (none, 0, 1, 29, 30, 86401, 2147483647) with the same answers
+// and asked each of the zone's three name servers: 30, 86401 and 2147483647 were served as
+// stored, and a record created without `ttl` was stored and served with 1800. 2147483647 is also
 // the largest TTL the record model holds (RFC 2181 section 8), so the client sets no bound of
 // its own above.
 pub(super) const TTL_MIN: u32 = 30;

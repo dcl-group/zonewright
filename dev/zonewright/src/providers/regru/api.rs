@@ -43,10 +43,13 @@
 //!     optional, "when it is absent, all records that satisfy the other parameters are marked for
 //!     deletion";
 //!   - 9.19 `zone/clear` deletes every record of a zone and is never called.
-//! - lego `providers/dns/regru/internal/client.go` and `types.go`: the request bodies of
+//! - lego `providers/dns/regru/internal/client.go` and `types.go` at commit
+//!   `eb1e2d6c7ad1b298e399741eb48beb415b7e1fe5` (2026-12-06, the last that changed
+//!   `providers/dns/regru/` when it was read); every lego line number in this client, here and in
+//!   `config.rs`, `records.rs` and `txt.rs`, is of that commit: the request bodies of
 //!   `add_txt` and `remove_record` (`domains: [{dname}]`, `subdomain`, `text` or `content`,
 //!   `record_type: "TXT"`, `output_content_type: "plain"`; client.go lines 41 to 74 and types.go
-//!   lines 57 to 77), the form fields `username`, `password`, `input_data` and
+//!   lines 57 to 72), the form fields `username`, `password`, `input_data` and
 //!   `input_format=json` (client.go lines 84 to 88), and the check of both levels of errors
 //!   (types.go lines 22 to 36).
 //! - Observed against the live API of reg.ru on 2026-12-06 (the live tests of `tests/regru.rs`
@@ -97,7 +100,7 @@ use reqwest::Method;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::http::{Endpoint, Http, Request, Response};
 use crate::name::DomainName;
 use crate::redact::Detail;
@@ -191,7 +194,7 @@ struct DomainRef<'a> {
 
 /// The `input_data` of a zone call: the one domain and the parameters of the function.
 // Source: the documentation, 9.1, 9.2, 9.3, 9.9, 9.11 and 9.18 (request examples); lego types.go
-// lines 57 to 77. The parameters of the add functions of CNAME, MX, NS, SRV and CAA
+// lines 57 to 72. The parameters of the add functions of CNAME, MX, NS, SRV and CAA
 // (`canonical_name`, `mail_server`, `dns_server`, `record_number`, `service`, `target`, `port`,
 // `weight`, `flags`, `tag`, `value`, and `priority` as a JSON number): observed against the live
 // API of reg.ru on 2026-12-06 (probe); each `Api::add_*` function says what was sent and stored.
@@ -407,7 +410,8 @@ enum Class {
 ///   [`Api::remove_record`] reads it before this function is asked; from any other call it would
 ///   be `Rejected`;
 /// - `DOMAIN_NOT_FOUND` (`Domain <name> not found or not owned by You`) for a valid name under
-///   `.ru` that the account does not hold;
+///   `.ru` that the account does not hold, and (2026-12-07, probe `zone`) under `.com`, from
+///   `zone/nop` and `zone/get_resource_records` alike;
 /// - `INVALID_DOMAIN_NAME_FORMAT` (`<name> is invalid or unsupported zone`) for a name with a
 ///   space, for a name with an empty label, and for a well-formed name under a top-level domain
 ///   the registrar does not serve (`.invalid`), from `zone/get_resource_records` and, for the
@@ -425,7 +429,10 @@ enum Class {
 /// refusal appear to prolong it. The client therefore never repeats a call answered with either
 /// code: the answer arrives with status 200, which the transport does not retry, and it ends
 /// the operation with `Error::RateLimited` without a wait (the API states none).
-/// `ACCOUNT_EXCEEDED_ALLOWED_CONNECTION_RATE` was not observed.
+/// `ACCOUNT_EXCEEDED_ALLOWED_CONNECTION_RATE` was not observed. On 2026-12-07 (probe `rate`, a
+/// rested account) 300 calls of `nop` one after another without pauses, in 72 s, were all
+/// accepted: the short-window limit seen the day before is not one on the rate of `nop` alone,
+/// or was not reached, and what triggers it is not known. The client keeps its pacing.
 fn classify(code: &str) -> Class {
     match code {
         "NO_USERNAME"
@@ -461,6 +468,18 @@ fn classify(code: &str) -> Class {
         | "INVALID_DOMAIN_NAME_FORMAT" => Class::NotFound,
         _ => Class::Rejected,
     }
+}
+
+/// Whether `code` says that the call was refused and changed nothing: every code but those of an
+/// outcome the API itself does not know (`Class::Transient`: `SERVICE_UNAVAILABLE`,
+/// `INTERNAL_ERROR`).
+// Observed against the live API of reg.ru on 2026-12-06 and 2026-12-07 (live tests and probes):
+// every add answered with an error code in the domain's entry (`IP_INVALID`,
+// `TEXT_CONTAINS_INVALID_CHARACTERS`, `TEXT_TOOLONG`, `NO_PARAM`, `MAILHOST_INVALID`,
+// `TARGET_INVALID`, `SERVICE_INVALID`, `INVALID_ZONE_RECORD_TYPE`) left no record in the listing
+// that followed, and a removal answered `RR_NOT_FOUND` removed nothing.
+fn certain_refusal(code: &str) -> bool {
+    !matches!(classify(code), Class::Transient)
 }
 
 /// The client's handle on the API: the transport, the endpoint and the credentials that go into
@@ -770,7 +789,29 @@ impl Api {
         function: Function,
         input: &Input<'_>,
     ) -> Result<(DomainEntry, u16), Error> {
-        let (envelope, status) = self.send(function, Some(input)).await?;
+        // The request runs as a call of its own, so that what the transport reports of it is
+        // known here: the transport takes an answer with status 200 as a write that may have
+        // been applied, and every answer of this API has that status. The report is passed on to
+        // the operation's call unless the answer is a certain refusal (`refused`).
+        let (sent, applied) = crate::applied::track(|| self.send(function, Some(input))).await;
+        let refused = match &sent {
+            Ok((envelope, _)) => envelope
+                .answer
+                .as_ref()
+                .and_then(|answer| answer.domains.as_deref())
+                .is_some_and(|domains| match domains {
+                    [entry] => {
+                        entry.result.as_deref().is_some_and(|r| r != "success")
+                            && entry.error_code.as_deref().is_some_and(certain_refusal)
+                    }
+                    _ => false,
+                }),
+            Err(e) => e.kind() != ErrorKind::Transient && e.kind() != ErrorKind::Protocol,
+        };
+        if applied && !refused {
+            crate::applied::note();
+        }
+        let (envelope, status) = sent?;
         let domains = envelope
             .answer
             .and_then(|answer| answer.domains)

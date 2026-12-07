@@ -12,18 +12,22 @@
 //!   side by fully qualified name and type. The read sees every record at the name, so it tells
 //!   the layer whether a CNAME or other data is there (`holds_cname`, `holds_other_data`);
 //! - create: `POST /dns/create/{domain}`, sent once, with the name relative to the domain, the
-//!   type's fields and the TTL the layer chose. A refusal `DUPLICATE_RECORD` is confirmed by a
-//!   new read: the value found there now was created by another writer after the read, and the
-//!   result is `Error::Conflict`; otherwise the refusal is the error;
+//!   type's fields and the TTL the layer chose. A refusal `DUPLICATE_RECORD`, or
+//!   `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD` (observed for a record that exists
+//!   already, `api::CREATE_ERROR`), is followed by a new read: the value found there now was
+//!   created by another writer after the read, and the result is `Error::Conflict`; otherwise
+//!   the refusal is the error;
 //! - update: `POST /dns/edit/{domain}/{id}`, sent once, with the whole record: `name`, `type`,
 //!   and `content`, `ttl` and `prio` new where they change (a TTL, or the value of a CNAME
 //!   replaced in place) and as read otherwise; the record's `notes`, which the model does not
 //!   carry, are left out and so kept. `INVALID_RECORD_ID` means the record went away after the
 //!   read: nothing was written, `Error::Conflict`, and the caller's repeat reads again;
-//! - plan: a create whose `content` a record of the type at the name has already, or that the
-//!   plan creates twice, is refused with `Error::InvalidInput` before any write. The provider
-//!   refuses such a create as a duplicate, and for MX and SRV the priority is outside `content`:
-//!   changing only the priority of a value cannot be done by a create and a delete;
+//! - plan: a requested set in which two values have the same `content` (an MX exchange or an
+//!   SRV weight, port and target at two priorities), and a create whose `content` a record of
+//!   the type at the name has already, are refused with `Error::InvalidInput` before any write.
+//!   The provider holds one record per name, type and content, and for MX and SRV the priority
+//!   is outside `content`: the first set cannot be written at all, and changing only the
+//!   priority of a value cannot be done by a create and a delete (delete the rrset first);
 //! - delete: `POST /dns/delete/{domain}/{id}`, repeated by the transport (idempotent). An
 //!   `INVALID_RECORD_ID` counts as done only when a new read finds no record with the value at
 //!   the name.
@@ -40,16 +44,26 @@
 //! - "spec": <https://porkbun.com/api/json/v3/spec>, version 3.79 (`content` "The record value",
 //!   examples `1.2.3.4`; `prio` "Priority for MX and SRV records"; the type list `A, AAAA, MX,
 //!   CNAME, ALIAS, TXT, NS, SRV, TLSA, CAA, SSHFP, HTTPS, SVCB, DS`);
-//! - "kb": the provider's knowledge base, <https://kb.porkbun.com/article/109> (SRV: "Specify the
+//! - "kb": the provider's knowledge base, read 2026-12-07,
+//!   <https://kb.porkbun.com/article/109-how-to-create-an-srv-record> (SRV: "Specify the
 //!   "Weight", "Port", and "Target". These should all go in the same line with a space in
 //!   between each value (e.g. 5 5060 sip.goosehollow.design)", the priority in its own field)
-//!   and <https://kb.porkbun.com/article/231> (the answer of CNAME, MX and NS records is "a fully
-//!   qualified domain name");
+//!   and <https://kb.porkbun.com/article/231-how-to-add-dns-records-on-porkbun> ("The Answer for
+//!   a CNAME record must be a fully qualified domain name."; "Answers for MX records can be a
+//!   either a fully qualified domain name or an IPv4 address."; "The Answer for NS records needs
+//!   to be a fully qualified domain or IPv4 address."). The client writes MX and NS targets as
+//!   domain names only, since the record model holds a domain name there (RFC 1035 sections
+//!   3.3.9 and 3.3.11); it does not write an IPv4 address as such. A target name whose labels
+//!   are all digits, such as `192.0.2.1.`, is a valid domain name and is sent as `192.0.2.1`,
+//!   which the provider documents as an IPv4 address answer; what its name servers serve for it
+//!   was not observed. Content of that form written by another tool reads as that name;
 //! - "dns-update": `src/providers/porkbun.rs` at commit `e1ef020` (lines 555 to 587: host names
 //!   without their trailing dot, MX and SRV with `prio`, SRV `content` as "weight port target",
 //!   CAA as `flags tag "value"` and TLSA as `usage selector matching hex`, both through
 //!   `src/utils.rs` lines 104 to 120 and 173 to 233);
-//! - "lego": `providers/dns/porkbun/porkbun.go` line 129 (TXT: the value itself in `content`).
+//! - "lego": `providers/dns/porkbun/porkbun.go` at commit `436c8b7`, line 134 (TXT: the value
+//!   itself in `content`, `Content: info.Value`);
+//! - "observed": the live API, see "TXT content" below.
 //!
 //! | Type  | Canonical text from the API's fields | Source                |
 //! | ----- | ------------------------------------ | --------------------- |
@@ -61,9 +75,9 @@
 //! | SRV   | `<prio> <content>`, `content` "weight port target" (1) | kb, dns-update |
 //! | CAA   | `content`, `<flags> <tag> "<value>"` | dns-update            |
 //! | TLSA  | `content`, `<usage> <selector> <matching> <hex>` | dns-update |
-//! | TXT   | `content`, the value itself (2)      | lego, dns-update      |
+//! | TXT   | `content`, quoted character-strings with escapes (2) | observed |
 //!
-//! (1) Written without the trailing dot. (2) TXT dialect `Raw` on write, `Auto` on read.
+//! (1) Written without the trailing dot. (2) See "TXT content".
 //!
 //! Reading: a host name in `content` without a trailing dot is absolute, which is how
 //! `RecordData::parse` reads it. Text the parser refuses — an MX without `prio`, a field out of
@@ -75,7 +89,7 @@
 //!
 //! - host names: never the root (`.`: a null MX or an SRV "no service", which no source shows)
 //!   and never with a backslash escape;
-//! - TXT: plain values only (`Txt::is_plain`), the values the TXT value operations send;
+//! - TXT: the values [`sendable_txt`] accepts (see "TXT content");
 //! - CAA: the tags `issue`, `issuewild` and `iodef` (the ones dns-update writes), flags 0 to 255,
 //!   and a value of printable ASCII without space, `"`, `\` and `;`.
 //!
@@ -88,6 +102,57 @@
 //! Porkbun default NS records are excluded", `/dns/retrieve`); the record layer refuses writes to
 //! the NS rrset at the apex before any request. ALIAS, SSHFP, HTTPS, SVCB and DS records are
 //! listed but cannot be read alone or written: no source shows their `content` form.
+//!
+//! Observed against the live API of Porkbun on 2026-12-07 (`live_porkbun_assumptions`): in a
+//! zone delegated to the provider, `/dns/retrieve` listed an NS rrset at the apex of four
+//! records `<city>.porkbun.com.` with a TTL of 86400, while the zone's name servers, the ones
+//! it is delegated to, are `<city>.ns.porkbun.com.` and serve those at the apex. What the API
+//! lists at the apex is therefore not what the name servers serve; the client reads it as
+//! listed, and never writes it.
+//!
+//! Observed against the live API of Porkbun on 2026-12-07 (a probe of plain requests: one
+//! record of each type created, the record read back by its identifier and in the listing, and
+//! asked at one of the zone's name servers): `name` is stated fully qualified, without a
+//! trailing dot and in lower case, a wildcard as `*.<name>`; `content` of AAAA, CNAME, MX and
+//! TLSA is stated in lower case (`2001:DB8:0::1` as `2001:db8:0::1`, `Target.Example.NET` as
+//! `target.example.net`, the hex of TLSA in lower case), an address is not shortened, and a
+//! host name sent with a trailing dot keeps it; `prio` is `"0"` for the types without one;
+//! `ttl` is a string, 600 for a create without one; the listing is not in the order of
+//! creation, and its answer has no member about pages (`status`, `records`, `requestId`, and
+//! `cloudflare`). Every value was served as the canonical text this client reads: host names
+//! absolute, SRV `<prio> <weight> <port> <target>`, CAA and TLSA as sent.
+//!
+//! # TXT content
+//!
+//! Observed against the live API of Porkbun on 2026-12-07 (plain requests: each content
+//! created, the `content` a `/dns/retrieve` stated for the record, and what the zone's name
+//! server served for it; the API stated every content exactly as it was sent, except where
+//! noted):
+//!
+//! - Content in double quotes is read by the rules of a zone file (RFC 1035 section 5.1), each
+//!   quoted string one character-string: `"quoted words"` was served as `quoted words`, `"part
+//!   one" "part two"` as two character-strings, `"a\"b"` as `a"b`, `"a\\b"` as `a\b`,
+//!   `"caf\195\169"` and `"café"` (raw UTF-8) as the octets of `café`, `"  lead and trail  "`
+//!   and `"two  spaces"` with their spaces.
+//! - Content without double quotes is one character-string of its text (split into strings of
+//!   at most 255 octets): `plain`, `two words`, `semi;colon k=v`, `a"b` (the quote as it is)
+//!   and raw `café` were served as that text. A backslash is an escape there: `a\b` was served
+//!   as `ab`, `a\\b` as `a\b`, `caf\195\169` as the octets. Spaces at either end are lost:
+//!   ` lead and trail ` was stated and served as `lead and trail`. 300 `x` were served as
+//!   strings of 255 and 45 octets.
+//!
+//! So the client writes every TXT value as its canonical text, quoted character-strings of at
+//! most 255 octets with `\"`, `\\` and `\DDD`, at both levels (`txt_plain_only` is false).
+//! Octets outside printable ASCII go as `\DDD`, not as raw UTF-8: both were observed to serve
+//! the same octets, and the escape keeps `content` ASCII and the value's text identical to what
+//! the record layer compares. It reads quoted content with the parser and unquoted content by
+//! the observed rules ([`read_txt`]), so a record another tool wrote in either form compares by
+//! its value. Records the client wrote in earlier versions, a plain value unquoted, read as the
+//! same value: an operation that finds the value there writes nothing and leaves them unquoted.
+//!
+//! What was not observed is refused with `Error::InvalidInput` before any write
+//! ([`sendable_txt`]): an empty value, a value with a control octet (below 0x20, or 0x7F), and
+//! a value with octets above 0x7E that is not UTF-8 text.
 
 use std::collections::BTreeMap;
 
@@ -106,12 +171,78 @@ use crate::rrsets::{
 use super::api::{Created, NewRecord, Record, RecordEdit, Written};
 use super::client::Porkbun;
 
-/// How TXT data is read: quoted text as presentation format, anything else as the value
-/// (design section 11.2).
-pub(super) const TXT_READ: TxtDialect = TxtDialect::Auto;
+/// The value of TXT `content` (module documentation, "TXT content"): quoted content through
+/// the parser; unquoted content as one string without the spaces at its ends, `\DDD` an octet
+/// and a backslash before any other character that character. `None` for content the client
+/// cannot read: quoted content the parser refuses, and unquoted content with a backslash at its
+/// end or a `\D` escape that is not three digits up to 255.
+// Observed against the live API of Porkbun on 2026-12-07 (plain requests, see the module
+// documentation): unquoted `a\b` was served as `ab`, `a\\b` as `a\b`, `caf\195\169` as the
+// octets of `café`, and ` lead and trail ` was stored trimmed. The rule for a backslash before
+// another character, and the refusal of malformed `\D`, follow the zone-file escapes these
+// observations match; they were not tried one by one.
+pub(super) fn read_txt(content: &str) -> Option<Txt> {
+    if content.trim_start().starts_with('"') {
+        return TxtDialect::Presentation.read(content);
+    }
+    let bytes = content.trim_matches(' ').as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut pos = 0usize;
+    while let Some(&b) = bytes.get(pos) {
+        if b != b'\\' {
+            out.push(b);
+            pos += 1;
+            continue;
+        }
+        match bytes.get(pos + 1) {
+            None => return None,
+            Some(d) if d.is_ascii_digit() => {
+                let digits = bytes
+                    .get(pos + 1..pos + 4)
+                    .filter(|digits| digits.iter().all(u8::is_ascii_digit))?;
+                let value = digits
+                    .iter()
+                    .fold(0u16, |acc, d| acc * 10 + u16::from(d - b'0'));
+                out.push(u8::try_from(value).ok()?);
+                pos += 4;
+            }
+            // The other octets of a multi-octet character follow as literals.
+            Some(&other) => {
+                out.push(other);
+                pos += 2;
+            }
+        }
+    }
+    Txt::new(out).ok()
+}
 
-/// How TXT data is written: the value itself (lego porkbun.go line 129).
-pub(super) const TXT_WRITE: TxtDialect = TxtDialect::Raw;
+/// Whether the client sends `value` (module documentation, "TXT content"): non-empty, no
+/// control octet, and octets above 0x7E only in UTF-8 text.
+pub(super) fn sendable_txt(value: &Txt) -> bool {
+    let bytes = value.as_bytes();
+    let no_control = bytes.iter().all(|&b| b >= 0x20 && b != 0x7f);
+    !bytes.is_empty() && no_control && (bytes.is_ascii() || value.as_str().is_some())
+}
+
+/// The refusal of a TXT value the client does not send.
+pub(super) fn unsendable_txt() -> Error {
+    Error::InvalidInput {
+        detail: Detail::constant(
+            "the provider's handling of this TXT value was not observed: the client sends a \
+             non-empty value without control characters, and text outside ASCII only as UTF-8",
+        ),
+        code: None,
+        maybe_applied: false,
+    }
+}
+
+/// `content` for a TXT value: its canonical text, quoted character-strings of at most 255
+/// octets with escapes; `None` for a value the client does not send.
+pub(super) fn write_txt(value: &Txt) -> Option<String> {
+    sendable_txt(value)
+        .then(|| TxtDialect::Presentation.write(value))
+        .flatten()
+}
 
 /// The CAA tags the client writes.
 // Source: dns-update `src/utils.rs` lines 133 to 172 (`issue`, `issuewild`, `iodef`).
@@ -127,12 +258,19 @@ pub(super) fn read_record(rtype: RecordType, record: &Record) -> RecordData {
         // MX: `prio` and the exchange. SRV: `prio` and "weight port target" (kb article 109;
         // dns-update porkbun.rs lines 416 to 435).
         RecordType::MX | RecordType::SRV => match record.prio() {
-            Some(prio) => {
-                RecordData::from_provider(rtype, &format!("{prio} {content}"), None, TXT_READ)
-            }
+            Some(prio) => RecordData::from_provider(
+                rtype,
+                &format!("{prio} {content}"),
+                None,
+                TxtDialect::Presentation,
+            ),
             None => RecordData::non_canonical(content),
         },
-        _ => RecordData::from_provider(rtype, content, None, TXT_READ),
+        RecordType::TXT => read_txt(content)
+            .and_then(|value| value.to_data().ok())
+            .unwrap_or_else(|| RecordData::non_canonical(content)),
+        // The TXT rule passed here is never used: TXT is read above.
+        _ => RecordData::from_provider(rtype, content, None, TxtDialect::Presentation),
     }
 }
 
@@ -171,7 +309,8 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
             .ok()
             .and_then(|target| host(&target))
             .map(Encoded::content),
-        // Source: dns-update porkbun.rs lines 566 to 569; kb article 231.
+        // Source: dns-update porkbun.rs lines 566 to 569; kb article 231 (an IPv4 address,
+        // which the article also allows, is not written: see the module documentation).
         RecordType::MX => {
             let mx = Mx::from_data(data).ok()?;
             Some(Encoded {
@@ -194,11 +333,13 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
         }
         RecordType::CAA => write_caa(data),
         RecordType::TLSA => write_tlsa(data),
-        RecordType::TXT => {
-            // Source: lego porkbun.go line 129; dns-update porkbun.rs line 570.
-            let txt = Txt::from_data(data).ok().filter(Txt::is_plain)?;
-            TXT_WRITE.write(&txt).map(Encoded::content)
-        }
+        // The canonical text. Observed against the live API of Porkbun on 2026-12-07 (module
+        // documentation, "TXT content").
+        RecordType::TXT => Txt::from_data(data)
+            .ok()
+            .as_ref()
+            .and_then(write_txt)
+            .map(Encoded::content),
         _ => None,
     }
 }
@@ -333,9 +474,11 @@ fn identifier(record: &Stored<Handle>) -> Result<u64, Error> {
 }
 
 /// The refusal of a plan that creates a record whose `content` another record of the type at
-/// the name already has, or that the plan creates twice.
+/// the name has as read (a change of only the priority of an MX or SRV value).
 // Source: the spec, "Error codes", `DUPLICATE_RECORD`: "A record with this exact name, type and
-// content already exists, so nothing was created." For MX and SRV the priority is not part of
+// content already exists, so nothing was created." Observed against the live API of Porkbun on
+// 2026-12-07: such a create was answered `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`
+// instead (`api::CREATE_ERROR`); either way it is refused. For MX and SRV the priority is not part of
 // `content` (`CreateDnsRequest.prio`), so a value that differs only in its priority would be
 // refused, and the record layer creates before it deletes: the plan could never complete.
 fn same_content() -> Error {
@@ -344,6 +487,21 @@ fn same_content() -> Error {
             "the provider refuses a second record with the same name, type and content, and the \
              priority of an MX or SRV value is not part of its content: delete the rrset first \
              to change only the priority of a value",
+        ),
+        code: None,
+        maybe_applied: false,
+    }
+}
+
+/// The refusal of a requested set that holds two values with the same `content` (an MX
+/// exchange or an SRV weight, port and target at two priorities): the provider holds one record
+/// per name, type and content, so no order of requests writes it.
+fn same_content_twice() -> Error {
+    Error::InvalidInput {
+        detail: Detail::constant(
+            "the provider holds one record per name, type and content, and the priority of an \
+             MX or SRV value is not part of its content: a set with the same exchange or target \
+             at two priorities cannot be written",
         ),
         code: None,
         maybe_applied: false,
@@ -425,15 +583,37 @@ impl PerRecord for Porkbun {
         context: &ReadContext,
         steps: &[Step<'_, Handle>],
     ) -> Result<(), Error> {
-        let mut contents: Vec<String> = context.contents.clone();
-        for step in steps {
-            if let Step::Create { data, .. } = step {
-                let encoded = encode(rtype, data).ok_or_else(not_sendable)?;
-                if contents.contains(&encoded.content) {
-                    return Err(same_content());
-                }
-                contents.push(encoded.content);
+        // The `content` of every record the set will hold: those read and kept, those created,
+        // those changed in place.
+        let mut kept: Vec<String> = context.contents.clone();
+        let mut created: Vec<String> = Vec::new();
+        let mut changed: Vec<String> = Vec::new();
+        let mut drop_kept = |old: &Option<String>| {
+            if let Some(position) = old.as_ref().and_then(|c| kept.iter().position(|k| k == c)) {
+                kept.remove(position);
             }
+        };
+        for step in steps {
+            match step {
+                Step::Create { data, .. } => {
+                    created.push(encode(rtype, data).ok_or_else(not_sendable)?.content);
+                }
+                Step::Delete(record) => drop_kept(&record.handle.content),
+                Step::Update { record, update } => {
+                    if let Some(data) = update.data {
+                        drop_kept(&record.handle.content);
+                        changed.push(encode(rtype, data).ok_or_else(not_sendable)?.content);
+                    }
+                }
+            }
+        }
+        let mut requested: Vec<&String> = kept.iter().chain(&created).chain(&changed).collect();
+        requested.sort();
+        if requested.windows(2).any(|pair| pair.first() == pair.get(1)) {
+            return Err(same_content_twice());
+        }
+        if created.iter().any(|c| context.contents.contains(c)) {
+            return Err(same_content());
         }
         Ok(())
     }
@@ -462,8 +642,9 @@ impl PerRecord for Porkbun {
         match self.api.create(zone, &record).await? {
             Created::Done => Ok(()),
             Created::Duplicate(refusal) => {
-                // "A record with this exact name, type and content already exists": it was not
-                // there when the operation read the name. Only a new read shows whether it is
+                // "A record with this exact name, type and content already exists" (or the code
+                // observed for it, `api::CREATE_ERROR`): it was not there when the operation
+                // read the name. Only a new read shows whether it is
                 // the value asked for (created by another writer since) or something the
                 // provider compares differently.
                 let now = <Self as PerRecord>::read(self, zone, name, rtype).await?;
@@ -761,7 +942,13 @@ mod tests {
                 None,
             ),
             (RecordType::TLSA, "3 1 1 0A1B", "3 1 1 0a1b", None),
-            (RecordType::TXT, "\"v1\"", "v1", None),
+            (RecordType::TXT, "\"v1\"", "\"v1\"", None),
+            (
+                RecordType::TXT,
+                "\" lead; \\\"q\\\" \\\\ caf\\195\\169 \"",
+                "\" lead; \\\"q\\\" \\\\ caf\\195\\169 \"",
+                None,
+            ),
         ] {
             let encoded = encode(rtype, &data(rtype, text)).unwrap();
             assert_eq!(
@@ -786,8 +973,10 @@ mod tests {
             (RecordType::MX, "0 ."),
             (RecordType::SRV, "0 0 0 ."),
             (RecordType::CNAME, "a\\.b.example.net."),
-            (RecordType::TXT, "\"two words\""),
-            (RecordType::TXT, "\"quo\\\"te\""),
+            (RecordType::TXT, "\"\""),
+            (RecordType::TXT, "\"tab\\009\""),
+            (RecordType::TXT, "\"del\\127\""),
+            (RecordType::TXT, "\"latin1 \\233\""),
             (RecordType::CAA, "0 issue \";\""),
             (RecordType::CAA, "0 issue \"ca.example.net; account=1\""),
             (RecordType::CAA, "0 issue \"\""),
@@ -800,5 +989,73 @@ mod tests {
             );
         }
         assert!(encode(RecordType::A, &RecordData::non_canonical("x")).is_none());
+    }
+
+    /// TXT `content` in both forms the API was observed to take (module documentation, "TXT
+    /// content"), and what the client makes of each.
+    #[test]
+    fn txt_content_reads_by_the_observed_rules() {
+        let x300 = "x".repeat(300);
+        let long = format!("\"{}\" \"{}\"", "x".repeat(255), "x".repeat(45));
+        for (content, canonical) in [
+            // Unquoted: one string, the text as it is.
+            ("plain", "\"plain\""),
+            ("two words", "\"two words\""),
+            ("semi;colon k=v", "\"semi;colon k=v\""),
+            ("a\"b", "\"a\\\"b\""),
+            ("café", "\"caf\\195\\169\""),
+            (x300.as_str(), long.as_str()),
+            // Unquoted: backslash escapes, trimmed ends.
+            ("a\\b", "\"ab\""),
+            ("a\\\\b", "\"a\\\\b\""),
+            ("caf\\195\\169", "\"caf\\195\\169\""),
+            (" lead and trail ", "\"lead and trail\""),
+            // Quoted: zone-file rules.
+            ("\"quoted words\"", "\"quoted words\""),
+            ("\"part one\" \"part two\"", "\"part onepart two\""),
+            ("\"a\\\"b\"", "\"a\\\"b\""),
+            ("\"a\\\\b\"", "\"a\\\\b\""),
+            ("\"caf\\195\\169\"", "\"caf\\195\\169\""),
+            ("\"café\"", "\"caf\\195\\169\""),
+            ("\"  lead and trail  \"", "\"  lead and trail  \""),
+            ("\"two  spaces\"", "\"two  spaces\""),
+        ] {
+            let got = read(RecordType::TXT, content, serde_json::Value::Null);
+            assert!(got.is_canonical(), "{content}");
+            assert_eq!(got.as_str(), canonical, "{content}");
+        }
+        for content in ["trailing\\", "short\\19", "big\\256", "\"open"] {
+            let got = read(RecordType::TXT, content, serde_json::Value::Null);
+            assert!(!got.is_canonical(), "{content}");
+            assert_eq!(got.as_str(), content);
+        }
+    }
+
+    /// A value is written as its canonical text and reads back equal, also in more than one
+    /// character-string; what the client wrote before, unquoted, reads as the same value.
+    #[test]
+    fn txt_values_round_trip() {
+        let long = format!("{}é{}", "x".repeat(254), "y".repeat(100));
+        for value in [
+            "v1",
+            "two  words",
+            " edge ",
+            "a\"b\\c;d",
+            "café",
+            long.as_str(),
+        ] {
+            let data = super::Txt::new(value).unwrap().to_data().unwrap();
+            let encoded = encode(RecordType::TXT, &data).unwrap();
+            assert_eq!(encoded.content, data.as_str(), "{value}");
+            assert_eq!(
+                read(RecordType::TXT, &encoded.content, serde_json::Value::Null),
+                data,
+                "{value}"
+            );
+        }
+        assert_eq!(
+            read(RecordType::TXT, "v1", serde_json::Value::Null),
+            data(RecordType::TXT, "\"v1\"")
+        );
     }
 }

@@ -2,7 +2,9 @@
 //!
 //! The keys are a compatibility surface: applications persist them. The credential keys follow
 //! the names lego reads (`PORKBUN_API_KEY`, `PORKBUN_SECRET_API_KEY`, lego
-//! providers/dns/porkbun/porkbun.go lines 24 and 25).
+//! providers/dns/porkbun/porkbun.go at commit `436c8b7`, lines 24 and 25).
+
+use std::time::Duration;
 
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -22,9 +24,12 @@ pub(super) const DEFAULT_BASE_URL: &str = "https://api.porkbun.com/api/json/v3";
 
 /// TTL of a new record when the caller gives none: the documented minimum.
 // Source: the OpenAPI description, `CreateDnsRequest.ttl`: "Minimum is determined by account
-// settings (typically 600)"; the knowledge base, <https://kb.porkbun.com/article/33> ("Porkbun
-// DNS allows a minimum TTL of 600 seconds"). lego sends 300 by default (porkbun.go line 33,
-// `minTTL = 300`), which the documentation does not allow; the documentation is followed.
+// settings (typically 600)"; the knowledge base,
+// <https://kb.porkbun.com/article/33-how-long-will-it-take-for-changes-to-dns-to-show-up>, read
+// 2026-12-07 ("Porkbun DNS allows a minimum TTL of 600 seconds, or ten minutes."). lego sends
+// 300 by default (providers/dns/porkbun/porkbun.go at commit `436c8b7`, line 34,
+// `const minTTL = 300`), which the documentation does not allow; the documentation is
+// followed.
 pub(super) const DEFAULT_TTL: u32 = 600;
 
 /// TTL range the client accepts, in seconds.
@@ -42,6 +47,22 @@ pub(super) const DEFAULT_TTL: u32 = 600;
 pub(super) const TTL_MIN: u32 = 600;
 pub(super) const TTL_MAX: u32 = 86_400;
 
+/// Default minimum time between two requests of one client, in milliseconds (design section
+/// 5.7, `RateGate`).
+// The spec's "Rate limiting" section states no figure. Observed against the live API of Porkbun
+// on 2026-12-07: eight `POST /ping` sent five at a time were accepted within about 2 seconds
+// and the ninth was refused (503 with the HTML page of the provider's proxy, no stated wait;
+// `api.rs`, "Rate limit"); the client without pacing, one request at a time, each `/dns/*` call
+// answered in about 0.45 s (roughly two requests a second), was refused about once every three
+// minutes during the live tests; three series of 60 `POST /ping` sent one after another, each
+// taking about a second, so about one request a second for a minute each, were all accepted.
+// One request a second is the only rate observed to hold; faster rates were not shown
+// sustainable, so it is the default, without a further margin. 0 turns the pacing off.
+pub(super) const DEFAULT_INTERVAL_MS: u64 = 1000;
+
+/// Largest interval the setting accepts, in milliseconds.
+pub(super) const MAX_INTERVAL_MS: u64 = 60_000;
+
 /// Settings of the Porkbun client: the non-secret part of its configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -51,6 +72,15 @@ pub struct PorkbunConfig {
     pub base_url: String,
     /// TTL of a new record, in seconds: 600 to 86400, default 600.
     pub ttl: RrsetTtl,
+    /// Minimum time between two requests of this client, in milliseconds: 0 to 60000, default
+    /// 1000; 0 turns the pacing off.
+    ///
+    /// The provider refuses requests that come faster than it allows, with an answer that
+    /// states no wait (`Error::RateLimited`); one request a second is the rate observed to hold
+    /// on 2026-12-07, and faster ones were refused within minutes. The spacing applies to the
+    /// requests of this client only: two clients of one account, in one process or in several,
+    /// are not spaced against each other.
+    pub min_request_interval_ms: u64,
 }
 
 impl Default for PorkbunConfig {
@@ -58,6 +88,7 @@ impl Default for PorkbunConfig {
         PorkbunConfig {
             base_url: DEFAULT_BASE_URL.to_owned(),
             ttl: RrsetTtl::Explicit(Ttl::clamped(DEFAULT_TTL)),
+            min_request_interval_ms: DEFAULT_INTERVAL_MS,
         }
     }
 }
@@ -78,9 +109,15 @@ impl PorkbunConfig {
                 ));
             }
         };
+        if self.min_request_interval_ms > MAX_INTERVAL_MS {
+            return Err(config(
+                "min_request_interval_ms must be between 0 and 60000",
+            ));
+        }
         Ok(Settings {
             api: Endpoint::parse("base_url", &self.base_url, ctx)?,
             ttl,
+            interval: Duration::from_millis(self.min_request_interval_ms),
         })
     }
 }
@@ -92,6 +129,8 @@ pub(super) struct Settings {
     pub(super) api: Endpoint,
     /// TTL of a new record.
     pub(super) ttl: u32,
+    /// Minimum time between two requests; zero for none.
+    pub(super) interval: Duration,
 }
 
 /// Credentials of the Porkbun client: the secret part of its configuration.

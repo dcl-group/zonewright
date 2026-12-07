@@ -25,7 +25,7 @@
 //!   zone with the created records; `ttl` is optional, numeric or in BIND form (4.6); the type's
 //!   element must be complete: an IPv4 address for A, an IPv6 address for AAAA, a name for
 //!   CNAME, NS, PTR and DNAME, a 16-bit preference and a name for MX, three 16-bit numbers and a
-//!   name for SRV, one to many strings of at most 255 bytes for TXT; the zone then has changes;
+//!   name for SRV, one to many strings for TXT; the zone then has changes;
 //! - `DELETE …/records/{id}` deletes one record (lego's fixture answers `success`);
 //! - `POST …/commit` publishes every staged change of the zone; `POST …/rollback` discards them.
 //!
@@ -56,6 +56,38 @@
 //! - `DELETE …/records/{id}` of a committed record and the commit after it were each answered
 //!   200 `success`, and `has-changes` was `false` after the commit.
 //!
+//! Observed on 2026-12-07 (a probe of plain requests: TXT records staged, committed, listed and
+//! queried at the zone's name server): the text of each `string` element is one
+//! character-string, taken literally with no escape processing. `two words`, `semi;colon k=v`,
+//! `a"b` (sent as `a&quot;b`), `a\b`, `café`, `"quoted words"`, `a\\b` and `caf\195\169` were
+//! listed exactly as sent and served so (`caf\195\169` as that text, `café` as its UTF-8
+//! octets); two `string` elements were listed and served as two strings; one `string` of 300
+//! octets was accepted, listed whole and served as strings of 255 and 45 octets. The mock stores
+//! each string as sent, lists it as stored and publishes it so. It accepts a string of any
+//! length: the provider's limit, if it has one above 300 octets, is not known.
+//!
+//! Observed on 2026-12-07 as well (probes of plain requests and the client's live tests), and
+//! followed by the mock:
+//!
+//! - TXT white space: a tab, a line feed and a carriage return become a space, a run of spaces
+//!   becomes one, spaces at the end of a string are removed, a space at the start is kept; an
+//!   empty `string` is refused with `409`, code 4305; a `txt` element without a `string` is
+//!   stored as `_`;
+//! - a CNAME, MX, PTR or DNAME target that is the zone itself is listed as `@`; PTR and DNAME
+//!   targets inside the zone are listed relative, as those of NS, CNAME and MX;
+//! - the commit's check of an NS target applies to a DNAME target too (a DNAME to `@` without an
+//!   address record at the apex was refused with code 4019, one to a name with an A record was
+//!   committed); an AAAA record at the name satisfies it, a wildcard covering the name and a
+//!   CNAME at it do not; an MX target inside the zone at which nothing exists is not checked;
+//! - an SRV record whose name relative to the zone is not `_service._protocol` or
+//!   `name._service._protocol` is refused at the `PUT` with `409`, code 4315 and the message
+//!   the mock repeats (`_svc._tcp.label` was refused; that every name of the two forms is taken
+//!   is inferred from the message);
+//! - a TTL of 0, 1, 29, 86401 and 2147483647 is stored as sent; a record without a TTL is listed
+//!   without one;
+//! - letter case in names is kept as sent; the mock lowercases the names it stores, which a
+//!   client that compares names without regard to case does not see.
+//!
 //! Answers this mock invents because the documentation is silent and no run has shown them. A
 //! test that depends on one of them proves only how the client handles that answer, not that the
 //! provider gives it:
@@ -63,19 +95,16 @@
 //! - every `fail` answer other than the refused commit above has HTTP status 200 (the
 //!   documentation says "HTTP with the error code" for most calls and "HTTP with the error code
 //!   200" for one; lego's tests serve its error fixture with 200);
-//! - an AAAA record at the target's name satisfies the commit's check as an A record does; the
-//!   mock checks every staged NS record whatever was staged since the last commit, and names
-//!   the first one that fails. A commit applied through the [`Control`] or by a fault hook is
-//!   not checked;
-//! - the targets of SRV, PTR and DNAME records inside the zone are stored relative as those of
-//!   NS, CNAME and MX records are (seen for these three only); a target that is the zone itself
-//!   is stored as sent;
+//! - the mock checks every staged NS and DNAME record whatever was staged since the last
+//!   commit, and names the first one that fails. A commit applied through the [`Control`] or by
+//!   a fault hook is not checked;
+//! - the targets of SRV records inside the zone are stored relative as those of the other types
+//!   are (not seen for SRV);
 //! - an unknown service or zone answers code `4026` "zone not found"; an unknown record `4030`
 //!   "record not found"; a malformed or unsupported record `4004`;
 //! - a refused token request answers `400` with `{"error":"invalid_grant"}` or
 //!   `{"error":"invalid_scope"}` (the form of RFC 6749 section 5.2);
-//! - a record name is stored relative to the zone, lowercase; an absolute name in a request is
-//!   converted;
+//! - an absolute record name in a request is stored relative to the zone;
 //! - the mock accepts A, AAAA, CNAME, NS, PTR, DNAME, MX, SRV and TXT records in a `PUT`
 //!   (section 4.6 also shows SOA, HINFO, NAPTR and RP; the client does not send them); any other
 //!   type is refused with `4004`; other types exist only through the control;
@@ -91,7 +120,9 @@
 //! a commit reports the whole difference the zone's staged changes make. Every zone is
 //! published. An owner name is read as a zone file reads it: `@` is the apex, a name with the
 //! trailing dot is absolute, any other name is relative to the zone. The published form of a
-//! value: TXT as its strings, each quoted, separated by spaces; A and AAAA as stored; a name in
+//! value: TXT as its strings, each cut into pieces of at most 255 octets, quoted with `"` and `\`
+//! escaped and octets outside printable ASCII as `\DDD`, separated by spaces; A and AAAA as
+//! stored; a name in
 //! a CNAME, NS, PTR, DNAME, MX or SRV value read the same way as an owner name and written
 //! fully qualified; other types as their fields separated by spaces. The TTL of the set is the
 //! smallest TTL of its records (a BIND-form TTL converted to seconds), none when no record has
@@ -295,14 +326,16 @@ impl Inner {
         }
     }
 
-    /// The target, as stored, of the first staged NS record of `zone` whose target is a name
-    /// inside the zone without a staged A or AAAA record: what makes a commit request fail
-    /// (module documentation; observed with an A record, invented for AAAA).
+    /// The target, as stored, of the first staged NS or DNAME record of `zone` whose target is
+    /// a name inside the zone (the zone itself included) without a staged A or AAAA record at
+    /// that exact name: what makes a commit request fail (module documentation; observed for
+    /// NS with an A and an AAAA record, a wildcard and a CNAME, and for DNAME with an A record
+    /// and with the zone itself).
     fn ns_without_address(&self, zone: &Zone) -> Option<String> {
         let suffix = format!(".{}.", zone.name);
         let of_zone = || self.staged.iter().filter(|r| r.zone_id == zone.id);
         of_zone()
-            .filter(|r| r.rtype == "NS" && r.raw.is_none())
+            .filter(|r| matches!(r.rtype.as_str(), "NS" | "DNAME") && r.raw.is_none())
             .filter_map(|r| r.strings.first())
             .find(|target| {
                 let host = absolute(target, &zone.name).to_lowercase();
@@ -479,15 +512,18 @@ impl NicruMock {
 
     /// The next `times` commits are applied and then answered `502`, as commits whose answers
     /// are lost; each of them also makes the next `failing_listings` zone listings fail
-    /// ([`Control::fail_zone_listings`]), so that a listing right after it fails as well.
+    /// ([`Control::fail_zone_listings`]), so that a listing right after it fails as well. Only
+    /// the zone the request names is committed.
     pub fn lose_commit_answers(&self, times: u32, failing_listings: u32) {
         let control = self.control.clone();
+        let (fault, zone) =
+            for_its_zone(Fault::on("POST", "/dns-master/services/*/zones/*/commit"));
         self.server.faults().push(
-            Fault::on("POST", "/dns-master/services/*/zones/*/commit")
+            fault
                 .times(times)
                 .run(move || {
                     // The commit request itself is applied: an API change.
-                    for zone in control.zone_names() {
+                    if let Some(zone) = taken(&zone) {
                         control.commit_as(&zone, Origin::Api);
                     }
                     control.fail_zone_listings(failing_listings);
@@ -498,13 +534,16 @@ impl NicruMock {
 
     /// The next `times` rollbacks are applied and then answered `502`, as rollbacks whose
     /// answers are lost; each of them also makes the next `failing_listings` zone listings fail.
+    /// Only the zone the request names is rolled back.
     pub fn lose_rollback_answers(&self, times: u32, failing_listings: u32) {
         let control = self.control.clone();
+        let (fault, zone) =
+            for_its_zone(Fault::on("POST", "/dns-master/services/*/zones/*/rollback"));
         self.server.faults().push(
-            Fault::on("POST", "/dns-master/services/*/zones/*/rollback")
+            fault
                 .times(times)
                 .run(move || {
-                    for zone in control.zone_names() {
+                    if let Some(zone) = taken(&zone) {
                         control.rollback(&zone);
                     }
                     control.fail_zone_listings(failing_listings);
@@ -865,7 +904,17 @@ fn published_value(record: &Record, zone: &str) -> String {
     let field = |i: usize| record.strings.get(i).map(String::as_str).unwrap_or("");
     match record.rtype.as_str() {
         "TXT" => {
-            let quoted: Vec<String> = record.strings.iter().map(|s| quote(s)).collect();
+            // A string longer than 255 octets is served as 255-octet pieces (observed).
+            let quoted: Vec<String> = record
+                .strings
+                .iter()
+                .flat_map(|s| {
+                    if s.is_empty() {
+                        return vec![quote(b"")];
+                    }
+                    s.as_bytes().chunks(255).map(quote).collect::<Vec<_>>()
+                })
+                .collect();
             quoted.join(" ")
         }
         "CNAME" | "NS" | "PTR" | "DNAME" => absolute(field(0), zone),
@@ -881,15 +930,22 @@ fn published_value(record: &Record, zone: &str) -> String {
     }
 }
 
-/// `text` as one quoted character-string, `"` and `\` escaped.
-fn quote(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
+/// `octets` as one quoted character-string: `"` and `\` escaped, octets outside printable ASCII
+/// as `\DDD`.
+fn quote(octets: &[u8]) -> String {
+    let mut out = String::with_capacity(octets.len() + 2);
     out.push('"');
-    for c in text.chars() {
-        if matches!(c, '"' | '\\') {
-            out.push('\\');
+    for &b in octets {
+        match b {
+            b'"' | b'\\' => {
+                out.push('\\');
+                out.push(char::from(b));
+            }
+            0x20..=0x7e => out.push(char::from(b)),
+            _ => {
+                let _ = write!(out, "\\{b:03}");
+            }
         }
-        out.push(c);
     }
     out.push('"');
     out
@@ -928,6 +984,31 @@ fn normalize(name: &str) -> String {
 }
 
 /// XML escaping of text and attribute values.
+/// The zone a request to `…/zones/{zone}/…` names, as a fault's hook sees it: `fault` takes only
+/// such requests and records the zone of the one it takes, which the hook reads with [`taken`].
+/// The fault's predicate runs for the request the hook then acts on.
+fn for_its_zone(fault: Fault) -> (Fault, Arc<Mutex<Option<String>>>) {
+    let slot = Arc::new(Mutex::new(None));
+    let seen = slot.clone();
+    let fault = fault.when(move |request| {
+        let mut parts = request.path.split('/');
+        let zone = parts
+            .by_ref()
+            .skip_while(|part| *part != "zones")
+            .nth(1)
+            .map(|zone| zone.trim_end_matches('.').to_ascii_lowercase());
+        let found = zone.is_some();
+        *seen.lock().unwrap_or_else(PoisonError::into_inner) = zone;
+        found
+    });
+    (fault, slot)
+}
+
+/// The zone [`for_its_zone`] recorded, taken out of its slot.
+fn taken(slot: &Mutex<Option<String>>) -> Option<String> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -968,6 +1049,10 @@ fn fail_with(status: StatusCode, code: &str, text: &str) -> Response {
 /// The code of a commit refused for an NS target without an address record (module
 /// documentation, observed).
 const NO_ADDRESS_RECORD: &str = "4019";
+/// The code of the refusal of an empty TXT string (observed on 2026-12-07).
+const EMPTY_TXT_STRING: &str = "4305";
+/// The code of the refusal of an SRV name outside the two forms (observed on 2026-12-07).
+const INVALID_SRV_NAME: &str = "4315";
 
 /// A `success` answer with `data` inside `<data>`, or without `<data>` for `None`.
 fn success(data: Option<&str>) -> Response {
@@ -1316,6 +1401,30 @@ async fn add_records(
         }
         let name = relative(&name, &zone.name);
         let mut strings = strings;
+        if rtype == "TXT" {
+            // Observed on 2026-12-07: an empty string is refused with this answer; the others
+            // are stored with their white space changed.
+            if strings.iter().any(String::is_empty) {
+                return fail_with(
+                    StatusCode::CONFLICT,
+                    EMPTY_TXT_STRING,
+                    "One of text blocks in TXT record is empty or longer than 65535 characters \
+                     RFC 1035, 6763",
+                );
+            }
+            strings = strings.iter().map(|s| stored_string(s)).collect();
+        }
+        if rtype == "SRV" && !srv_owner_ok(&name) {
+            return fail_with(
+                StatusCode::CONFLICT,
+                INVALID_SRV_NAME,
+                &format!(
+                    "Invalid label for service name and protocol '{name}' for SRV record. Use \
+                     format 'Descriptive name'._service._protocol or _service._protocol RFC \
+                     2782, 6763"
+                ),
+            );
+        }
         if let Some((_, paths)) = shape(&rtype) {
             // Observed for NS, CNAME and MX: a name inside the zone is stored relative to it.
             for (path, field) in paths.iter().zip(&mut strings) {
@@ -1358,14 +1467,16 @@ fn record_fields(rr: roxmltree::Node<'_, '_>, rtype: &str) -> Result<Vec<String>
     }
     if rtype == "TXT" {
         let txt = child(rr, "txt").ok_or("a TXT rr lacks txt")?;
-        // The raw text of each string, as sent.
+        // The text of each string, as sent: taken literally (observed on 2026-12-07; a string
+        // longer than 255 octets was accepted).
         let strings: Vec<String> = txt
             .children()
             .filter(|c| c.is_element() && c.tag_name().name() == "string")
             .map(|c| c.text().unwrap_or("").to_owned())
             .collect();
-        if strings.is_empty() || strings.iter().any(|s| s.len() > 255) {
-            return Err("a TXT string is missing or longer than 255 bytes");
+        if strings.is_empty() {
+            // Observed on 2026-12-07: a `txt` element without a `string` is stored as `_`.
+            return Ok(vec!["_".to_owned()]);
         }
         return Ok(strings);
     }
@@ -1438,17 +1549,58 @@ fn relative(name: &str, zone: &str) -> String {
 }
 
 /// A name in a record's value as stored: an absolute name below `zone` loses the zone's suffix
-/// and is lowercased (observed); any other name, the zone's own included, stays as sent (how
-/// the provider states the zone itself as a target was not observed).
+/// (observed), the zone's own absolute name is `@` (observed on 2026-12-07), any other name
+/// stays as sent. The mock lowercases a name it shortens; the API keeps the case as sent
+/// (observed on 2026-12-07), which a client that compares names without regard to case does
+/// not see.
 fn relative_target(name: &str, zone: &str) -> String {
     let lower = name.to_lowercase();
-    match lower
-        .strip_suffix('.')
-        .and_then(|absolute| absolute.strip_suffix(&format!(".{zone}")))
-    {
+    let Some(absolute) = lower.strip_suffix('.') else {
+        return name.to_owned();
+    };
+    if absolute == zone {
+        return "@".to_owned();
+    }
+    match absolute.strip_suffix(&format!(".{zone}")) {
         Some(rest) if !rest.is_empty() => rest.to_owned(),
         _ => name.to_owned(),
     }
+}
+
+/// Whether `name`, an owner name relative to the zone, is one the API takes for an SRV record:
+/// `_service._protocol` or `name._service._protocol`, the two forms the refusal names (observed
+/// on 2026-12-07: `_svc._tcp.label` refused with code 4315). That the API takes every name of
+/// these forms is inferred from the message, not observed.
+fn srv_owner_ok(name: &str) -> bool {
+    let labels: Vec<&str> = name.split('.').collect();
+    let underscored = |label: &&str| label.len() > 1 && label.starts_with('_');
+    match labels.as_slice() {
+        [service, protocol] => underscored(service) && underscored(protocol),
+        [first, service, protocol] => {
+            !first.is_empty() && underscored(service) && underscored(protocol)
+        }
+        _ => false,
+    }
+}
+
+/// A TXT string as the API stores it (observed on 2026-12-07): a tab, a line feed and a carriage
+/// return become a space, a run of spaces becomes one, and spaces at the end are removed; a space
+/// at the start is kept.
+fn stored_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let c = if matches!(c, '\t' | '\n' | '\r') {
+            ' '
+        } else {
+            c
+        };
+        if c == ' ' && out.ends_with(' ') {
+            continue;
+        }
+        out.push(c);
+    }
+    out.truncate(out.trim_end_matches(' ').len());
+    out
 }
 
 async fn delete_record(
@@ -1574,6 +1726,22 @@ mod tests {
     }
 
     #[test]
+    fn txt_white_space_is_stored_as_observed() {
+        assert_eq!(stored_string("two  spaces"), "two spaces");
+        assert_eq!(stored_string("trailing space "), "trailing space");
+        assert_eq!(stored_string(" leading"), " leading");
+        assert_eq!(stored_string("tab\there\nand\r"), "tab here and");
+    }
+
+    #[test]
+    fn srv_names_take_the_two_forms() {
+        assert!(srv_owner_ok("_sip._tcp"));
+        assert!(srv_owner_ok("label._sip._tcp"));
+        assert!(!srv_owner_ok("_svc._tcp.label"));
+        assert!(!srv_owner_ok("@"));
+    }
+
+    #[test]
     fn names_become_relative() {
         assert_eq!(
             relative("_acme-challenge", "example.org"),
@@ -1590,10 +1758,7 @@ mod tests {
             relative_target("X.Other.net.", "example.org"),
             "X.Other.net."
         );
-        assert_eq!(
-            relative_target("example.org.", "example.org"),
-            "example.org."
-        );
+        assert_eq!(relative_target("example.org.", "example.org"), "@");
         assert_eq!(relative_target("www", "example.org"), "www");
     }
 }

@@ -148,6 +148,26 @@ macro_rules! assert_not_impl {
 assert_not_impl!(VkCloud: std::fmt::Display, serde::Serialize);
 assert_not_impl!(VkCloudCredentials: std::fmt::Display, serde::Serialize);
 
+/// The user name the client sends next to the password is registered for redaction, as other
+/// clients register their login: an identity service that quotes it back (here an e-mail
+/// address) does not put it into the error.
+#[tokio::test]
+async fn vk_cloud_user_name_never_reaches_an_error() {
+    let (mock, client) = setup().await;
+    let body = format!(
+        r#"{{"error":{{"code":400,"title":"Bad Request","message":"Invalid user {USER} in domain"}}}}"#
+    );
+    mock.faults()
+        .push(Fault::on("POST", TOKENS).respond(400, body));
+    let e = add(&client, "AAA").await.unwrap_err();
+    let text = format!("{e} | {e:?}");
+    assert!(!text.contains(USER), "{text}");
+    assert!(
+        text.contains(REDACTED),
+        "the message did not reach the error: {text}"
+    );
+}
+
 /// What an echo round does for its write.
 #[derive(Clone, Copy, Debug)]
 enum Write {

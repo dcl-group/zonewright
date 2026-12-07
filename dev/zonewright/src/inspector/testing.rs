@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::InspectorConfig;
-use super::exchange::{Ask, Failure, Reply, ReplyRecord, Transport};
+use super::exchange::{Ask, Failure, Reply, ReplyRecord, Transport, character_strings};
 use crate::name::TargetName;
 use crate::record::{RecordData, RecordType};
 
@@ -129,11 +129,35 @@ pub(crate) fn data(rtype: RecordType, text: &str) -> RecordData {
 }
 
 pub(crate) fn rec(owner: &str, rtype: RecordType, ttl: u32, text: &str) -> ReplyRecord {
+    let value = data(rtype, text);
+    // A TXT record is served in the character-strings of its canonical wire form.
+    let txt_strings = if rtype == RecordType::TXT {
+        character_strings(&value.to_wire(rtype).unwrap()).unwrap()
+    } else {
+        Vec::new()
+    };
     ReplyRecord {
         owner: wire(owner),
         rtype: rtype.code().unwrap(),
         ttl,
-        data: Ok(data(rtype, text)),
+        data: Ok(value),
+        txt_strings,
+    }
+}
+
+/// A TXT record served in exactly these character-strings.
+pub(crate) fn txt_in(owner: &str, ttl: u32, strings: &[&str]) -> ReplyRecord {
+    let mut raw = Vec::new();
+    for string in strings {
+        raw.push(u8::try_from(string.len()).unwrap());
+        raw.extend_from_slice(string.as_bytes());
+    }
+    ReplyRecord {
+        owner: wire(owner),
+        rtype: RecordType::TXT.code().unwrap(),
+        ttl,
+        data: Ok(RecordData::from_wire(RecordType::TXT, &raw).unwrap()),
+        txt_strings: strings.iter().map(|string| string.len()).collect(),
     }
 }
 

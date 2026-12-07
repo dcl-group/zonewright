@@ -6,7 +6,9 @@
 //! both with one client, `providers/dns/internal/gcore`, with another base URL for EdgeCenter
 //! (`providers/dns/edgecenter/edgecenter.go`). Their published specifications differ in a few
 //! places; this code reads every such difference in a form both providers' answers fit, and
-//! [`Flavor`] carries only the provider's identity and capabilities:
+//! [`Flavor`] carries the provider's identity and capabilities, and the one difference that is not
+//! read in such a form, the treatment of TXT strings ([`TxtForm`]: escapes observed at Gcore,
+//! not assumed at EdgeCenter). The other differences:
 //!
 //! - what a create of an rrset that exists is answered with is not documented with a meaning at
 //!   either (EdgeCenter lists `409` for a create and for a replacement, without saying what it
@@ -52,6 +54,23 @@ pub(super) struct Flavor {
     pub(super) provider: ProviderId,
     /// Its capabilities in this version of the crate.
     pub(super) capabilities: &'static Capabilities,
+    /// How the client writes and reads the string of TXT `content` (`content.rs`).
+    pub(super) txt: TxtForm,
+}
+
+/// How a provider's API is known to treat the one string of TXT `content` (`content.rs` gives
+/// the rules and their sources).
+// A build with one of the two providers constructs only its own variant.
+#[cfg_attr(not(all(feature = "gcore", feature = "edgecenter")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TxtForm {
+    /// The string is the value's bytes as they are. Only text without `"` and `\`, without a space
+    /// at either end and of 1 to 255 printable ASCII octets is written: nothing establishes how
+    /// the API treats anything else. EdgeCenter's.
+    Plain,
+    /// The string carries backslash escapes, as observed against Gcore's live API on 2026-12-07:
+    /// `\\`, `\"` and `\DDD` (a decimal octet) stand for one octet each. Gcore's.
+    Escaped,
 }
 
 /// Why a zone that exists is reported with a remark by `check`.

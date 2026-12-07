@@ -44,7 +44,8 @@
 //! address in the configured families), with the zone, the NS name, the address when there is
 //! one and the reason — and one `WARN` event when a wait is satisfied with servers that cannot
 //! be asked left out ([`WaitOptions::ignore_unaskable_name_servers`]), with the zone, the
-//! number left out, the rounds and the elapsed time. NS names and their addresses are public
+//! numbers left out ([`Report::unaskable_ignored`], [`Report::no_route_ignored`]), the rounds
+//! and the elapsed time. NS names and their addresses are public
 //! delegation data, not secrets; no event carries a value of a record the application asks
 //! about.
 
@@ -154,7 +155,11 @@ impl Question {
 }
 
 /// What one server said about one question.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Two answers are equal when they say the same: [`Answer::Records`] compares its `ttl` and
+/// its `records`, and not `served_txt`, which describes how the values were served and not
+/// what they are (design section 8.5).
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Answer {
     /// The rrset, normalized: values in canonical form, deduplicated, sorted. `ttl` is the
@@ -166,6 +171,17 @@ pub enum Answer {
         ttl: Ttl,
         /// The values.
         records: Vec<RecordData>,
+        /// For an answer of type TXT read from a server: how each TXT record was served, one
+        /// entry per record in the order the answer held them, a value the server sent twice
+        /// included. Empty for every other type and in an answer built with
+        /// [`Answer::records`].
+        ///
+        /// A TXT value is one value whatever character-strings it was served in: `records`
+        /// holds it once, it is compared as one value, and it equals the value a provider
+        /// client returned (design section 4.4). This field is for diagnosis only, to see
+        /// that a value arrived as several character-strings; it takes no part in comparing
+        /// answers or in any [`Condition`].
+        served_txt: Vec<TxtStrings>,
     },
     /// The name exists, there is no rrset of this type. In an answer of
     /// [`Inspector::query_recursive`] whose CNAME chain was followed, the name the chain ends at.
@@ -188,8 +204,12 @@ pub enum Answer {
     /// Anything else: another response code, a malformed message, a network error. The text is
     /// at most 512 bytes without control characters and quotes no record data.
     Failed(String),
-    /// The server was not asked, for this reason (see [`NameServer`]). Appears only in the
-    /// results of [`Inspector::observe`] and [`Inspector::wait`]; it satisfies nothing.
+    /// The server was not asked, for this reason (see [`NameServer`]). Appears in every result
+    /// with a row per name server: [`Inspector::observe`], [`Inspector::observe_at`],
+    /// [`Inspector::wait`], [`Inspector::wait_at`] and the links of [`Inspector::resolve`]; it
+    /// satisfies nothing. With [`InspectorConfig::report_no_route`] on, also the answer to a
+    /// question of such a round that could not be sent to a server that is asked
+    /// ([`NotAsked::NoRoute`]).
     NotAsked(NotAsked),
 }
 
@@ -201,7 +221,11 @@ impl Answer {
     pub fn records(ttl: Ttl, mut records: Vec<RecordData>) -> Answer {
         records.sort();
         records.dedup();
-        Answer::Records { ttl, records }
+        Answer::Records {
+            ttl,
+            records,
+            served_txt: Vec::new(),
+        }
     }
 
     /// A short name of the variant, for events.
@@ -219,6 +243,68 @@ impl Answer {
             Answer::NotAsked(_) => "not_asked",
         }
     }
+}
+
+impl PartialEq for Answer {
+    /// Equal when the two say the same; `served_txt` of [`Answer::Records`] is not compared.
+    fn eq(&self, other: &Answer) -> bool {
+        match (self, other) {
+            (
+                Answer::Records { ttl, records, .. },
+                Answer::Records {
+                    ttl: other_ttl,
+                    records: other_records,
+                    ..
+                },
+            ) => ttl == other_ttl && records == other_records,
+            (Answer::Cname(target), Answer::Cname(other)) => target == other,
+            (Answer::Failed(detail), Answer::Failed(other)) => detail == other,
+            (Answer::NotAsked(reason), Answer::NotAsked(other)) => reason == other,
+            (Answer::NoData, Answer::NoData)
+            | (Answer::NxDomain, Answer::NxDomain)
+            | (Answer::Refused, Answer::Refused)
+            | (Answer::ServFail, Answer::ServFail)
+            | (Answer::NotAuthoritative, Answer::NotAuthoritative)
+            | (Answer::Timeout, Answer::Timeout) => true,
+            // Every variant is named, so that a new one cannot be forgotten above.
+            (
+                Answer::Records { .. }
+                | Answer::NoData
+                | Answer::NxDomain
+                | Answer::Cname(_)
+                | Answer::Refused
+                | Answer::ServFail
+                | Answer::NotAuthoritative
+                | Answer::Timeout
+                | Answer::Failed(_)
+                | Answer::NotAsked(_),
+                _,
+            ) => false,
+        }
+    }
+}
+
+impl Eq for Answer {}
+
+/// How one TXT record of an answer was served: its value, and the lengths of the
+/// character-strings the server sent it in ([`Answer::Records`], field `served_txt`).
+///
+/// A value of 300 octets is usually served as two strings, of 255 and 45 octets; a value of 20
+/// octets that arrives as `[7, 13]` was split by whoever wrote it. Either way `value` is the
+/// same [`RecordData`] the record model gives for the data, which compares directly with a
+/// value read from a provider (design section 8.5).
+///
+/// Built by the inspector; the struct can gain fields, so it has no literal form outside the
+/// crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TxtStrings {
+    /// The value of the record, as it appears in `records` of the answer.
+    pub value: RecordData,
+    /// The length in octets of each character-string of the record, in the order served:
+    /// one entry for a value served as one string. Each is at most 255, there is at least one,
+    /// and they add up to the length of the value's data.
+    pub lengths: Vec<usize>,
 }
 
 /// What the rrset of a question must look like at a server.
@@ -333,8 +419,10 @@ pub enum InspectorError {
     /// an unreadable value, or the discovery timeout passed. From the root: no root server
     /// gave a usable answer, the delegations could not be followed down to the zone, a server
     /// answered with authority that the name is not a delegated zone, or the address of a name
-    /// server could not be established. `cause` tells these apart. Usually transient; nothing
-    /// is cached.
+    /// server could not be established. `cause` tells these apart. Usually transient. A failed
+    /// discovery is not cached, with one exception the application turns on: a discovery from
+    /// the root that ended with [`DiscoveryFailure::RootUnreachable`] is remembered for
+    /// [`InspectorConfig::root_unreachable_ttl`] (zero by default), and `remembered` says so.
     #[error("no usable name servers for zone {zone}: {detail}")]
     #[non_exhaustive]
     NoNameServers {
@@ -352,6 +440,21 @@ pub enum InspectorError {
         /// [`DiscoveryFailure::RootUnreachable`]. `None` for a failure this call established
         /// itself.
         remembered: Option<Duration>,
+        /// With [`DiscoveryFailure::RootUnreachable`]: true when at least one root address
+        /// answered the discovery's question with a DNS message, and the answer was one a root
+        /// server does not give: an answer without the AA flag that is not a referral toward
+        /// the name, an authoritative answer about a name below a top-level domain, `REFUSED`,
+        /// `SERVFAIL` or another error code. False when every root address that was asked
+        /// stayed silent or could not be reached (a timeout, a network error).
+        ///
+        /// It tells a network that answers DNS at the root's addresses itself (a redirect of
+        /// port 53 to a resolver of its own, a split-horizon server) from one that lets no DNS
+        /// through. The inspector sees the answer, not who sent it: true says that something
+        /// answered at a root address unlike a root server, not what it was. Some root
+        /// addresses may also have stayed silent. With `remembered` set, the value is the one
+        /// the remembered discovery found ([`InspectorConfig::root_unreachable_ttl`]). Always
+        /// false for any other cause (design section 8.12).
+        answered_unlike_a_root: bool,
     },
     /// The zone has more name servers than the limits allow; the list is never truncated.
     #[error("zone {zone} has {count} name server addresses, more than the configured limit")]
@@ -397,7 +500,10 @@ impl InspectorError {
     ///   server that was waited for and cannot be asked ([`NameServer::not_asked`]): with
     ///   [`WaitOptions::ignore_unaskable_name_servers`] off, any such server; with it on, the
     ///   case that no server of the zone can be asked. While discovery finds the same servers,
-    ///   no wait on the zone succeeds, however long it runs.
+    ///   no wait on the zone succeeds, however long it runs. A row of a server that is asked
+    ///   and that a question could not be sent to ([`NotAsked::NoRoute`], with
+    ///   [`InspectorConfig::report_no_route`]) does not count as one that cannot be asked
+    ///   here: the host's route can come back.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
@@ -449,15 +555,36 @@ impl InspectorError {
             detail: bounded(detail),
             cause,
             remembered: None,
+            answered_unlike_a_root: false,
+        }
+    }
+
+    /// [`InspectorError::no_servers_because`] for a failure of a discovery from the root,
+    /// with the flag `answered_unlike_a_root` (set only with
+    /// [`DiscoveryFailure::RootUnreachable`]).
+    fn root_failure(
+        zone: &DomainName,
+        cause: DiscoveryFailure,
+        detail: &str,
+        answered_unlike_a_root: bool,
+    ) -> InspectorError {
+        InspectorError::NoNameServers {
+            zone: zone.clone(),
+            detail: bounded(detail),
+            cause,
+            remembered: None,
+            answered_unlike_a_root: answered_unlike_a_root
+                && cause == DiscoveryFailure::RootUnreachable,
         }
     }
 
     /// The error of a discovery from the root that was not started, because the root was
-    /// found unreachable `age` ago with `detail`.
+    /// found unreachable `age` ago with `detail`, and with what answered at its addresses then.
     fn remembered_root_unreachable(
         zone: &DomainName,
         age: Duration,
         detail: &str,
+        answered_unlike_a_root: bool,
     ) -> InspectorError {
         InspectorError::NoNameServers {
             zone: zone.clone(),
@@ -467,6 +594,7 @@ impl InspectorError {
             )),
             cause: DiscoveryFailure::RootUnreachable,
             remembered: Some(age),
+            answered_unlike_a_root,
         }
     }
 }
@@ -476,7 +604,8 @@ impl Inspector {
     /// timeout, `max_servers` of zero, `max_questions` of zero or above
     /// [`InspectorConfig::QUESTIONS_CEILING`], `max_questions_per_round` above
     /// [`InspectorConfig::QUESTIONS_PER_ROUND_CEILING`] or below `max_questions`,
-    /// `max_cname_links` above [`InspectorConfig::CNAME_LINKS_CEILING`], more than 16
+    /// `max_cname_links` above [`InspectorConfig::CNAME_LINKS_CEILING`], `servfail_retries`
+    /// above [`InspectorConfig::SERVFAIL_RETRIES_CEILING`], more than 16
     /// resolvers, a resolver listed twice, recursive discovery without resolvers, a static
     /// list that is empty or longer than `max_servers` or holds a server that is not asked, or
     /// a resolver or static name-server address no query can be sent to: port 0, the
@@ -625,6 +754,34 @@ impl Inspector {
     /// one budget.
     pub async fn resolve(&self, question: &Question) -> Result<Resolution, InspectorError> {
         self.engine.resolve(question, None).await
+    }
+
+    /// How long ago a discovery from the root found the root unreachable, while the inspector
+    /// remembers that ([`InspectorConfig::root_unreachable_ttl`]): until that time has passed,
+    /// every discovery from the root fails at once with
+    /// [`DiscoveryFailure::RootUnreachable`] and asks nothing. Asks nothing itself.
+    ///
+    /// `None` when nothing is remembered: the setting is zero (the default), the discovery is
+    /// not from the root, no discovery found the root unreachable, the time has passed, or a
+    /// root server has answered since (a discovery that was already under way when another one
+    /// failed). An application that falls back to resolvers reads it to choose the source of a
+    /// check before it starts, instead of learning it from the first error.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use zonewright::inspector::{Inspector, InspectorConfig, NsDiscovery};
+    ///
+    /// let mut config = InspectorConfig::default();
+    /// config.discovery = NsDiscovery::from_root();
+    /// config.root_unreachable_ttl = Duration::from_secs(60);
+    /// let inspector = Inspector::new(config)?;
+    /// // Nothing has been asked yet, so nothing is remembered.
+    /// assert_eq!(inspector.root_unreachable(), None);
+    /// # Ok::<(), zonewright::inspector::InspectorError>(())
+    /// ```
+    #[must_use]
+    pub fn root_unreachable(&self) -> Option<Duration> {
+        self.engine.remembered_root().map(|(age, ..)| age)
     }
 
     /// The same calls with one deadline for all of them: `budget` from now.

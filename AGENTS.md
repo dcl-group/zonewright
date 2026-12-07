@@ -132,7 +132,10 @@ maintainer can overrule it.
 2. **Client invariants.** The name is inside the zone; a TXT value operation never overwrites an
    rrset; someone else's value is never deleted; operations on one name are serialized. Where a
    provider's API offers neither a per-value call nor a conditional write, these guarantees hold
-   within one process; the client's capabilities say so.
+   within one process; the client's capabilities say so. Where a provider publishes changes by a
+   zone-wide commit, changes another writer staged but did not commit can be published or discarded
+   together with the client's own; no published value of another writer is deleted, and the client's
+   capabilities say so.
 3. **Nothing invented.** Provider endpoints, request shapes, limits and error codes come from the
    provider's documentation, lego or `dns-update`, or the provider's own published client code (its
    CLI, SDK or Terraform provider), with a reference in the code, or from behavior a developer
@@ -165,8 +168,10 @@ maintainer can overrule it.
   is recorded next to the version in `Cargo.toml` with its reason, and lifted when the reason is
   gone.
 - Gates: `cargo fmt --check`, `cargo clippy`, `cargo deny check`, `cargo test`, run from `dev/` with
-  no features, with each feature alone and with all features (`cargo hack --each-feature`). There is
-  no CI configuration in the repository yet; the gates are run by hand before every commit.
+  no features, with each feature alone and with all features
+  (`cargo hack clippy --each-feature --all-targets -- -D warnings` and
+  `cargo hack test --each-feature`). There is no CI configuration in the repository yet; the gates
+  are run by hand before every commit.
 
 ## Tests
 
