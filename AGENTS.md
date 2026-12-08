@@ -69,6 +69,9 @@ Top-level directories:
   version). Cargo commands, including the gates, run from `dev/`.
 - `todo/` — short documents, one per concrete task, created when the first task is filed. A task's
   file is deleted when the task is closed; finished tasks are not archived here.
+- `live/` — the live-API tooling: `live/scripts/` (the runner and the probe scripts, which read
+  credentials and zones only from the environment) and `live/logs/` (sanitized logs of past runs);
+  running any of it is the maintainer's initiative.
 
 Top-level files:
 
