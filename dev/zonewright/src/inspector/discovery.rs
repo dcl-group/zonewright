@@ -11,6 +11,7 @@ use futures_util::stream;
 use tokio::time::Instant;
 
 use super::answer::Mode;
+use super::cuts::CutMemory;
 use super::exchange::{Ask, Reply, Transport};
 use super::iterative::{Descent, is_within};
 use super::{
@@ -147,6 +148,9 @@ pub(crate) struct NsCache {
     /// When a discovery from the root last found the root unreachable, what it said, and
     /// whether a root address answered unlike a root server.
     root_unreachable: Mutex<Option<(Instant, String, bool)>>,
+    /// The zone cuts discoveries from the root learned (design section 8.12, "Delegations
+    /// remembered between discoveries"). Not a failure: only referrals that were followed.
+    pub(crate) cuts: CutMemory,
 }
 
 impl NsCache {
@@ -170,8 +174,10 @@ impl NsCache {
 
     /// Stores the list for `zone`, discovered just now, evicting the oldest entry when the
     /// cache is full. Only for a list that was discovered by this call: a list taken from the
-    /// cache keeps its age. Returns the time it is stamped with.
-    fn put(&self, zone: &DomainName, servers: Vec<NameServer>) -> Instant {
+    /// cache keeps its age. Returns the time it is stamped with: now, or `basis` when that is
+    /// earlier, the time of the oldest referral of the remembered cuts the discovery used, so
+    /// that a list is never younger than what it was found through.
+    fn put(&self, zone: &DomainName, servers: Vec<NameServer>, basis: Option<Instant>) -> Instant {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if !entries.contains_key(zone) && entries.len() >= MAX_CACHED_ZONES {
             let oldest = entries
@@ -182,7 +188,7 @@ impl NsCache {
                 entries.remove(&oldest);
             }
         }
-        let now = Instant::now();
+        let now = earliest(Instant::now(), basis);
         entries.insert(zone.clone(), (now, servers));
         now
     }
@@ -262,6 +268,34 @@ impl NsCache {
             .unwrap_or_else(PoisonError::into_inner)
             .len()
     }
+
+    /// Forgets every list and every zone of a name, and keeps the remembered cuts.
+    /// The time the list of `zone` is stamped with, if one is stored.
+    #[cfg(test)]
+    pub(crate) fn stamp_of(&self, zone: &DomainName) -> Option<Instant> {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(zone)
+            .map(|(stamp, _)| *stamp)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_lists(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.zones
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/// `at`, or `basis` when that is earlier.
+fn earliest(at: Instant, basis: Option<Instant>) -> Instant {
+    basis.map_or(at, |basis| basis.min(at))
 }
 
 /// Why an address is refused, or `None` when it is usable.
@@ -614,16 +648,17 @@ impl<T: Transport> Engine<T> {
             });
         }
         self.remembered_root_failure(name)?;
-        let (zone, servers, origin) = self
+        let (zone, servers, origin, basis) = self
             .within_bounds(name, until, self.locate(name, until))
             .await?;
         // A list that came from the cache keeps the age it has there, and the zone of the
         // name is remembered no longer than that list: stamping either anew would let a flow
-        // of new names keep one list alive past `ns_cache_ttl`.
+        // of new names keep one list alive past `ns_cache_ttl`. Neither is younger than the
+        // remembered cuts the zone was found through.
         let listed = match origin {
-            Origin::Cache(listed) => Some(listed),
+            Origin::Cache(listed) => Some(earliest(listed, basis)),
             Origin::Discovered { cacheable: true } if !ttl.is_zero() => {
-                Some(self.cache.put(&zone, servers.clone()))
+                Some(self.cache.put(&zone, servers.clone(), basis))
             }
             Origin::Discovered { .. } => None,
         };
@@ -642,12 +677,13 @@ impl<T: Transport> Engine<T> {
 
     /// The zone of `name` and its servers, by the configured discovery other than a static
     /// list, with the flag of [`Engine::discover`]. Once the zone is known, a list of its
-    /// servers that is in the cache is taken from there.
+    /// servers that is in the cache is taken from there. The instant is that of
+    /// [`Descent::basis`]; `None` through resolvers.
     async fn locate(
         &self,
         name: &DomainName,
         until: Until,
-    ) -> Result<(DomainName, Vec<NameServer>, Origin), InspectorError> {
+    ) -> Result<(DomainName, Vec<NameServer>, Origin, Option<Instant>), InspectorError> {
         let ttl = self.config.ns_cache_ttl;
         let cached = |zone: &DomainName| {
             if ttl.is_zero() {
@@ -663,14 +699,19 @@ impl<T: Transport> Engine<T> {
                 if unanswered.is_none()
                     && let Some((listed, servers)) = cached(&zone)
                 {
-                    return Ok((zone, servers, Origin::Cache(listed)));
+                    return Ok((zone, servers, Origin::Cache(listed), descent.basis()));
                 }
                 let (found, cacheable) = descent
                     .servers_of_zone(&zone, unanswered)
                     .await
                     .map_err(not_delegated_is_other)?;
                 let servers = self.servers_of(&zone, found)?;
-                Ok((zone, servers, Origin::Discovered { cacheable }))
+                Ok((
+                    zone,
+                    servers,
+                    Origin::Discovered { cacheable },
+                    descent.basis(),
+                ))
             }
             NsDiscovery::Recursive | NsDiscovery::Static(_) => {
                 let mode = Mode::Resolver { follow: false };
@@ -678,11 +719,11 @@ impl<T: Transport> Engine<T> {
                     .zone_through(&self.config.resolvers, mode, true, "resolver", name, until)
                     .await?;
                 if let Some((listed, servers)) = cached(&zone) {
-                    return Ok((zone, servers, Origin::Cache(listed)));
+                    return Ok((zone, servers, Origin::Cache(listed), None));
                 }
                 let found = self.through_resolvers(&zone, until).await?;
                 let servers = self.servers_of(&zone, found)?;
-                Ok((zone, servers, Origin::Discovered { cacheable: true }))
+                Ok((zone, servers, Origin::Discovered { cacheable: true }, None))
             }
         }
     }
@@ -843,11 +884,11 @@ impl<T: Transport> Engine<T> {
             return Ok((servers, false));
         }
         self.remembered_root_failure(zone)?;
-        let (servers, cacheable) = self
+        let (servers, cacheable, basis) = self
             .within_bounds(zone, until, self.discover(zone, until))
             .await?;
         if !ttl.is_zero() && cacheable {
-            self.cache.put(zone, servers.clone());
+            self.cache.put(zone, servers.clone(), basis);
         }
         // The one list that is not cached is the delegation's (design section 8.12, step 1).
         Ok((servers, !cacheable))
@@ -857,18 +898,19 @@ impl<T: Transport> Engine<T> {
     /// resolvers or from the root (design section 8.12), then the address policy. The flag
     /// says whether the list may be cached: not the list of a discovery from the root that
     /// had to take the delegation's NS names because no server of the zone answered for it.
+    /// The instant is that of [`Descent::basis`]; `None` through resolvers.
     async fn discover(
         &self,
         zone: &DomainName,
         until: Until,
-    ) -> Result<(Vec<NameServer>, bool), InspectorError> {
-        let (found, cacheable) = match &self.config.discovery {
+    ) -> Result<(Vec<NameServer>, bool, Option<Instant>), InspectorError> {
+        let (found, cacheable, basis) = match &self.config.discovery {
             NsDiscovery::Iterative(roots) => Descent::new(self, roots, until).run(zone).await?,
             NsDiscovery::Recursive | NsDiscovery::Static(_) => {
-                (self.through_resolvers(zone, until).await?, true)
+                (self.through_resolvers(zone, until).await?, true, None)
             }
         };
-        Ok((self.servers_of(zone, found)?, cacheable))
+        Ok((self.servers_of(zone, found)?, cacheable, basis))
     }
 
     /// Steps 1 to 3 through the resolvers: the NS names of the zone and the addresses of each.
@@ -1827,7 +1869,7 @@ mod tests {
             let ttl = Duration::from_secs(3600);
             for i in 0..=MAX_CACHED_ZONES {
                 let zone = DomainName::parse(&format!("z{i}.example")).unwrap();
-                cache.put(&zone, Vec::new());
+                cache.put(&zone, Vec::new(), None);
                 tokio::time::advance(Duration::from_millis(1)).await;
             }
             assert_eq!(cache.len(), MAX_CACHED_ZONES);

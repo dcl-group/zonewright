@@ -53,8 +53,11 @@ mod answer;
 mod chain;
 mod cname;
 mod config;
+mod cuts;
 mod discovery;
 mod exchange;
+#[cfg(test)]
+mod harness;
 mod iterative;
 #[cfg(test)]
 mod testing;

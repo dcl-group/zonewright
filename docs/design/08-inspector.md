@@ -228,7 +228,10 @@ returns with the list and a `Report` repeats (section 8.11).
    whatever a failed discovery found before it failed, are not. The one exception is turned on by
    the application and holds no list: discovery from the root can remember that the root was
    unreachable (`root_unreachable_ttl`, section 8.12). Concurrent discoveries of one zone are not
-   merged; each is bounded on its own.
+   merged; each is bounded on its own. Discovery from the root also remembers the delegations it
+   followed below the top-level domains (section 8.12, "Delegations remembered between
+   discoveries"); that memory holds no list and no failure, and a list found through it is stamped
+   no later than the oldest delegation it rests on.
 
 `NsDiscovery::Static` uses the given list as is, without the address filter and without the cache:
 the application chose those addresses. For `discover` it asks nobody; `discover_zone_of` asks the
@@ -865,7 +868,10 @@ For a zone, in place of steps 1 and 3 of section 8.3:
    are asked after them, each once its address has been looked up as in step 3. Such a lookup can
    meet a server without glue itself; this nests two deep and no further, and a name whose lookup is
    under way is not looked up again inside it, which ends the mutual case (the servers of zone A
-   named under zone B and the reverse).
+   named under zone B and the reverse). A lookup the nesting stops is put off, not given up: the
+   outermost walk looks it up from its own level once it has no other server of the cut to ask, and
+   then tries the servers that waited for it again ("The nesting limit does not depend on what is
+   remembered", below).
 
 3. The addresses. For each NS name and each configured address family, ask for the address record
    the same way, from the deepest cut already known for that name down to an authoritative answer.
@@ -887,14 +893,340 @@ address on port 53 with the servers that cannot be asked kept as rows, `max_serv
 What is kept during one discovery, and dropped with it: the servers of every cut seen and every
 address established. The walk for the address of `ns1.example.net` after the walk for `example.org`
 starts at the root; the walk for `ns2.example.net` after that starts at the servers of
-`example.net`. Nothing of this is shared between discoveries or put into the cache; only the
-finished list is.
+`example.net`. The addresses stay with the discovery. The cuts are also remembered by the inspector
+for later discoveries, as the next part says.
+
+Delegations remembered between discoveries. Asked for on 2026-12-07 by an application, after the
+review of 0.4.0, for 0.4.1; revised after four reviews and a design of the trust rule (findings F1
+to F9, N1 to N8, M1, V1 and V3, and X1 to X13 of that design, below). Before, only the finished list
+of a zone was cached, and every discovery walked down from the root again. Twenty names through
+`discover_zone_of`, one root hint, defaults, cold (without the memory) and warm
+(`twenty_names_in_the_four_shapes_ask_what_the_design_measured` in `iterative.rs`):
+
+| Shape                                                                         | Cold | Warm |
+| ----------------------------------------------------------------------------- | ---- | ---- |
+| `example.org` under `org`, its servers in the zone with glue                  | 63   | 44   |
+| names under `sub.example.org`, delegated with glue by the servers above       | 82   | 44   |
+| `example.org` served by `ns1.provider.net`, without glue, under `net`         | 121  | 83   |
+| names under `sub.example.org`, delegated with glue by the server of the third | 142  | 104  |
+
+In the first shape the servers of `org` are asked once instead of twenty times; the root is asked
+twenty times in both. The design, by the lead agent (decision 135):
+
+- What is remembered. A cut below a top-level domain, for the inspector as a whole (every call and
+  every `Within` of it), as a referral the walk followed gave it: its NS names, its glue in the
+  configured address families before the address policy, and what was left out when the referral was
+  read (step 1). The walk follows a referral only from a server of a cut it already holds, only
+  toward the asked name and only to a cut strictly below the one whose server gave it; so a cut is
+  remembered only when it was reached through a chain that started at the root hints and that the
+  rules of this section accepted, and only when that chain is glue alone (below). Not remembered:
+  the root (it is the hints); the top-level domains, which every discovery takes from its own root
+  answer; a cut of several labels that a root referral names, which real root servers do not send
+  (they delegate top-level domains only), and every cut below one: the walk follows such a referral
+  within its discovery, as before, and keeps nothing of it (F5); an answer without AA that is no
+  referral, an authoritative answer the root rule does not take, the addresses established, the
+  zone's own NS set (that is the list of the cache, step 7 of section 8.3), and any failure. The
+  note of `root_unreachable_ttl` stays the one failure the inspector remembers.
+- Which remembered cut is trusted: the glue-chain rule. A cut is remembered only when the chain of
+  referrals that produced it consists of glue alone: from a server of its top-level domain down to
+  the server that referred to the cut, every server was asked at an address that the referral of its
+  own cut gave as glue, none at an address the walk had to look up and none at a root hint address.
+  The cut keeps the address of the top-level server that chain began at, its source. A discovery
+  uses a remembered cut only after its own root referral for the cut's top-level domain gives that
+  address as glue. Nothing else of the two root referrals is compared: not the name sets, not the NS
+  name the address was glue of, not the order, not the glue of other servers. A walk for a name
+  under a top-level domain the discovery has not been given yet asks the root (the first question of
+  that walk without the memory too).
+
+  Why it holds against an interceptor at the configured root hint addresses. Let a clean discovery D
+  (none of its questions went to an address captured when it was sent) be given a cut C, stored by a
+  discovery D' from the chain h0 to hm: h0 a server of the top-level domain t asked at address a0,
+  each later hi asked at glue that the referral from the one before gave for its cut, hm the server
+  that referred to C, none at a root hint address. An interceptor that holds the root hint addresses
+  only cannot answer for any host on that chain, so every referral on it is what the host at its
+  address said. D's root is not captured and gives a0 as glue for t, so a0 is a server of t, and by
+  induction along the chain C is a delegation the DNS had when D' asked, at most 30 s ago. The only
+  fact from a root address in the chain is "a0 serves t", and D's own root confirms it.
+
+  Why the rule before it was replaced. That rule kept, per cut, the server of the top-level domain
+  its chain began at and admitted the cut when the root of now gave that server at that address; but
+  a cut learned from a server whose address the walk had looked up inherited that source while
+  resting also on the root answers and servers of the lookup, which nothing checked again. A design
+  of the trust rule after the fourth review found three ways through it, each confirmed by a test
+  (now `a_cut_below_a_looked_up_server_is_not_remembered_across_top_level_domains`,
+  `..._within_one_top_level_domain`, and
+  `a_root_that_answers_one_top_level_domain_unlike_a_root_is_detected_with_the_memory_as_without`),
+  and a fourth by trace (`a_chain_through_a_root_hint_address_is_not_remembered`). The first: while
+  the root's address is intercepted, `example.org` is learned from the real `org` server, and
+  `sub.example.org` from a server of `example.org` whose name, without glue, was resolved through
+  the interceptor's `net`; after the interception the real root confirms the `org` server, and
+  `sub.example.org` pointed at the interceptor's server, where a discovery without the memory finds
+  the real one. The second is the same inside one top-level domain, through the rotation of its
+  servers; the third lets a later discovery skip the walk that would have asked the root about
+  another top-level domain and so miss an answer unlike a root's; the fourth is a top-level server
+  at a root hint address. The rules before that one compared the stored and the current top-level
+  delegation as a whole, and an interceptor that left glue out (M1), or copied one server's real
+  glue and left out or faked another's (V1, V3), planted cuts used after the real root was back.
+
+  What this resists and what it does not:
+
+  | Who                                                                                                                                         | After it is gone                                                                                                                                                                                                                                                              |
+  | ------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | An interceptor at the configured root hint addresses only                                                                                   | Nothing it said is used through the memory; lists cached while it was there are kept for `ns_cache_ttl`, as in 0.4.0                                                                                                                                                          |
+  | One that also answers at addresses of top-level or zone servers (a network that intercepts all DNS and answers the root plausibly included) | A cut it gave is used for at most 30 s; a list found through that cut lives in the list cache as in 0.4.0, no longer than `ns_cache_ttl` from when the oldest cut behind it was learned; so what it said is bounded by `ns_cache_ttl` after it said it, as without the memory |
+  | A spoofed referral the transport accepted                                                                                                   | As the line above                                                                                                                                                                                                                                                             |
+  | A hostile server of a zone                                                                                                                  | Speaks for its zone, as in DNS; its referral is kept where a walk without the memory might have asked another server of the zone                                                                                                                                              |
+
+  The configured root hint addresses are those an interceptor must hold for the first line: a root
+  server that is not among the hints (the IPv6 addresses of the root when only IPv4 hints are
+  configured, say) is to the walk a server below the root, and one that answers there is in the
+  second line. The difference from 0.4.0 in the second line: such a server reaches lists of zones
+  that a discovery without the memory would not have asked it about, those discovered through a cut
+  it gave within the cut's 30 s
+  (`a_list_found_through_a_planted_cut_is_served_no_longer_than_ns_cache_ttl` in `harness.rs`: a
+  list found at 10 s through a cut planted at 0 s is still served at 299 s, not at 300 s); the bound
+  in time is the one 0.4.0 has for the lists of the zones it was asked about.
+
+  No rule that skips a question resists the second and third lines: every remembered cut was said by
+  some server below the root, and such an interceptor can answer in that server's place; asking the
+  server again is the question the memory exists to save. 0.4.0's list cache already returns an
+  undetected interceptor's list of the zones it was asked about for `ns_cache_ttl` without asking
+  the root; the memory does not change that. The cost of the rule: a cut below a name server whose
+  address had to be looked up is not remembered, so the fourth shape above asks 104 questions where
+  the rule before asked 47, by using exactly the cut it could not vouch for.
+
+- A discovery that meets an answer unlike a root's leaves nothing. When any root address answers a
+  question of a discovery with a message the root rule does not take (the messages that set
+  `answered_unlike_a_root`), the discovery takes out of the memory every cut it stored (it keeps
+  their identities) and every cut stored by any discovery below a top-level domain its root gave it,
+  and for the rest of it stores none and takes none (F4, N7). This is not needed for the argument
+  above; it narrows what a detected interceptor that also answers plausibly elsewhere leaves behind.
+  Silence at the root does not count: it says nothing about who answers there. What can remain: a
+  discovery running at the same moment that already took such a cut keeps using it until it ends,
+  and may cache a list found through it, stamped with the cut's basis. One such answer empties the
+  memory under the top-level domains of that discovery for every discovery, so a network that
+  answers unlike a root again and again keeps it empty there: each discovery then costs what it
+  costs without the memory, and its result is the same. A flaky network loses the saving, never
+  correctness.
+- How long. A remembered cut is used while it is younger than 30 s, than the smallest TTL of the
+  records of its referral (the NS records of the authority section and the address records of the
+  additional section) and than `ns_cache_ttl`, all counted from the arrival of the referral, and
+  only while its basis is younger than 30 s and than `ns_cache_ttl`. The basis is the oldest arrival
+  of anything the cut rests on: the referral of the cut whose server gave it, with that cut's own
+  basis, and, when the address of that server was looked up (a server without glue), the oldest
+  remembered cut the discovery used, since the lookup may have gone through one (F1: before this, a
+  cut learned from a server whose address came through a remembered cut of another zone was as young
+  as its parent, and a delegation changed at its parent could be followed for one more life per such
+  lookup, chained). Taking the oldest cut of the whole discovery for a lookup is coarser than needed
+  and only shortens lifetimes. Using a cut renews nothing. A newer referral for the same cut, which
+  a discovery receives only when it has to ask the parent, replaces it, since it is what the parent
+  says now. A TTL of zero is not remembered; with `ns_cache_ttl` zero nothing is, as nothing is
+  cached.
+- The life of a cut: 30 s, a constant. The maintainer's decision of 2026-12-08: a cut is used for at
+  most a fixed time, independent of `ns_cache_ttl`, because that bounds how long a cut a server
+  answering at the addresses of top-level or zone servers gave, or a changed delegation whose old
+  servers still answer, steers walks, while a burst of checks keeps the saving; the value, 30 or 60
+  s, to be chosen by measurement. Questions without the memory and with it, default configuration
+  (`ns_cache_ttl` 300 s), the clock paused (`the_life_of_a_cut_is_set_by_what_it_saves`):
+
+  | Load (5 minutes unless said)                      | Without        | 30 s     | 60 s     |
+  | ------------------------------------------------- | -------------- | -------- | -------- |
+  | 20 names of one zone at once                      | 63             | 44       | 44       |
+  | `wait` on the zone, every 5 s (the default pause) | 127            | 127      | 127      |
+  | `wait` every 10, 15, 30, 60 s                     | 67, 47, 27, 17 | the same | the same |
+  | `discover_zone_of` of one name, every 5 to 60 s   | 12             | 12       | 12       |
+  | a new name of the zone, every 5 s                 | 189            | 139      | 134      |
+  | a new name of the zone, every 10 s                | 99             | 79       | 74       |
+  | a new name of the zone, every 15 s                | 69             | 59       | 54       |
+  | a new name of the zone, every 30 s                | 39             | 39       | 34       |
+  | a new name of the zone, every 60 s                | 24             | 24       | 24       |
+  | 5 names of one zone, once a minute for 10 minutes | 54             | 42       | 42       |
+
+  The crate's wait discovers the servers once and then asks only them, so the memory saves nothing
+  in it whatever its life; polling the zone of one name is served by the list cache; checks repeated
+  once a minute save only within each burst, the same under both values. 60 s saves more only when
+  an application asks a new name of one zone every few seconds, 5 questions in 5 minutes against
+  about 140, and pays for it with twice the window in which an interceptor's answers at top-level or
+  zone addresses, or a changed delegation whose old servers still answer, steer walks. So 30 s.
+
+  The life of a cut does not bound results. A list found through a cut lives in the list cache as in
+  0.4.0, no longer than `ns_cache_ttl` from when the oldest cut behind it was learned; so what a
+  server answering at top-level or zone addresses said is bounded by `ns_cache_ttl` after it said
+  it, as without the memory. The maintainer's decision of 2026-12-08, after the fifth review: the
+  code is not changed and this is what is claimed. Rejected: capping such lists at the rest of the
+  cut's 30 s. A trial of it by the reviewer made lists and zones of names found through a cut expire
+  within 30 s while a discovery without the memory keeps them for `ns_cache_ttl`, so five names of
+  one zone checked once a minute for 10 minutes cost 90 questions with the memory against 54 without
+  (42 with the memory as it is): more than no memory at all.
+
+- The bound on a changed delegation. A remembered cut that rests on a referral received before a
+  delegation changed at its parent is not used once 30 s (or `ns_cache_ttl`, when shorter) have
+  passed since the change. A list built by a discovery that used remembered cuts is stamped in the
+  cache with the basis of the oldest of them when that is earlier than the time of storing, and so
+  is the zone found for a name, and is kept as any list, for `ns_cache_ttl` from that stamp: once
+  `ns_cache_ttl` has passed since a delegation changed at its parent, no cached list or cached zone
+  of a name that rests on a referral received before the change is used, apart from a list or zone
+  stored by a discovery that was running at the moment of the change, which is stamped when it ends,
+  as before the memory. That is the bound the list cache gave alone. What changes is where it
+  applies: before, a zone whose list was not cached was always walked from the root; now a discovery
+  of any zone below a remembered cut can follow a delegation of that cut that changed less than 30 s
+  ago, where a discovery without the memory would ask the parent and follow the new one.
+- A cut whose servers do not help is forgotten and learned again. When a walk ends at a remembered
+  cut without a referral or an authoritative answer, and a server of the cut was tried, the cut is
+  dropped from the memory (only the stored referral the discovery took, identified by a number given
+  when it was stored, not a newer one another discovery stored meanwhile, F9), and the walk goes to
+  the parent to learn the delegation again (N3). A server was tried when a question went to it, or
+  when the lookup of its address completed without the nesting limit or the guard against a lookup
+  inside itself firing during it: it found no address, or failed for reasons of its servers. That
+  covers silent, lame and refusing servers, and server names that no longer have an address (X5:
+  before, a zone that moved and whose old host names were deleted was returned with its old
+  delegation for the life of the cut). When the parent gives another delegation (the zone moved),
+  the walk follows it in the same discovery; when it gives the same one, the walk fails as it did,
+  without asking the same servers the same question a second time, and the result is the one without
+  the memory; when the parent gives none, the walk also fails as it did at the cut. Not forgotten
+  for what is this call's context: the deadline of the call passed, the question budget ran out, or
+  a server waited for a lookup the nesting limit put off (F8). This remembers no failure: it stops
+  nothing, it only takes away a success that did not help.
+- The address policy applies when a cut is used. The servers of a remembered cut are worked out from
+  its names and glue each time it is taken from the memory, by the same function that works them out
+  from a referral just read, with the address policy and the address families in force. In one
+  inspector these cannot change (the configuration is fixed at `Inspector::new`, and `within`
+  changes only the deadline), so the servers are the same; the point is that no address is asked
+  because it was accepted once, and that the stored glue keeps the addresses the policy refuses, so
+  that the detail of a cut whose addresses are all refused says why, as without the memory.
+- The root is asked by every discovery. The first question of every discovery goes to the root hints
+  and is chosen and judged as without the memory: the memory is read only below a top-level domain
+  the root has delegated in this discovery. So when a discovery without the memory fails at its
+  first question, the one with it fails the same way, with the same note of `root_unreachable_ttl`
+  and its clearing. Later in a discovery, while the delegations do not change, the memory never adds
+  a question to the root, and it skips one only where a remembered cut lets the walk skip a cut
+  every server at glue of which would have failed, so that a walk without the memory would have
+  fallen back to a name it had to look up under another top-level domain. Then, when a root address
+  answers some top-level domains like a root and others unlike one, the discovery with the memory
+  does not see that answer, as it does not see any other answer of a server it does not ask. Apart
+  from that, `RootUnreachable` and `answered_unlike_a_root` come out as without the memory (I2 of
+  the design). Rejected: trusting a remembered cut for its lifetime without asking the root. The
+  root's answer is the one check that a network answers DNS itself, and it is made per discovery. A
+  process that moves to such a network (a laptop on another network, a resolver with local zones
+  that answers at every address) would for the life of a cut have that network's answers at the
+  remembered addresses of the top-level and zone servers taken as authoritative: with local data, a
+  success that a walk from the root refuses; without AA, the cause `Other` in place of
+  `RootUnreachable`, which an application that falls back to resolvers on `RootUnreachable` does not
+  recognize. The price of asking the root is one question per discovery: 44 questions for the twenty
+  names of the first shape, where trusting the memory would ask 25. Rejected too: asking the root
+  once per period, which leaves the same window.
+- The nesting limit does not depend on what is remembered (F2, N1, N2). An address lookup for a
+  server without glue may meet another one, two deep (step 2). A remembered cut can spare a lookup
+  one level of that nesting, so with the limit as it was, a first discovery could give up on an
+  address where a later one, starting below a remembered cut, found it. Now a lookup the limit stops
+  is put off instead of given up. When the outermost walk then finds no server of a cut it could
+  ask, it looks up the names put off from its own level, the deepest first: a name whose own lookup
+  puts off another name is taken up again after that one, and only after a name that had not come up
+  before, so a round ends. Then it tries the servers that waited for them again, and repeats for as
+  long as a round establishes a new address; a round that establishes none ends the walk, as does
+  the question limit (each such round costs a question) and a bound of 160 rounds. Addresses already
+  established in the discovery are taken at any depth. Names put off belong to the outermost walk
+  that put them off and are dropped when the next one starts (N8). A lookup that failed for reasons
+  of its servers (no lookup inside it was put off or stopped by the guard against a lookup inside
+  itself, and the deadline had not passed) is not made again in the discovery, so silent servers
+  cost their timeouts once (N2). Measured with a chain of n zones without glue, each served by a
+  server of the next, the last with glue
+  (`chains_of_one_to_seven_lookups_without_glue_reach_the_zones_own_ns_set`,
+  `silent_servers_at_the_end_of_a_chain_are_asked_once`,
+  `a_cycle_of_lookups_without_glue_ends_with_the_error_of_0_4_0`; the same scenarios run on 0.4.0
+  for the comparison): 0.4.0 returned the zone's own NS set for one and two lookups, the
+  delegation's list without having asked the zone's server for three, and the error "the A address
+  of name server ... could not be established" from four on; now every length up to seven (the
+  longest tried) gives the zone's own NS set, 4 + 2n questions, cold and with remembered cuts. With
+  the last zone's server silent, every length ends with the error 0.4.0 gave ("the A address of name
+  server ... could not be established from the root"), and each silent server is asked once, one
+  query timeout each (3 s with one silent server in the tests). 0.4.0, with the same scenarios, took
+  6 s for one and two lookups (it asked the silent server twice; with two silent servers, as the
+  critic measured, that ran into `discovery_timeout` and ended in `TimedOut`), 3 s for three, and 0
+  s from four on, where it gave up before it reached the server. A cycle of zones naming each
+  other's servers without glue ends with the error of 0.4.0, at once. The price: a zone whose server
+  lies at the end of a long chain without glue, hostile or not, can make a discovery spend its whole
+  budget, 160 questions within `discovery_timeout` (a chain of 80 lookups ends there with "the
+  discovery needs more than 160 questions"); 0.4.0 gave up at the nesting limit after about a dozen.
+  The bound per discovery is the one that always held, and a zone could already reach it by fanning
+  out.
+- How much. At most 512 remembered cuts. Storing into a full table drops its expired cuts first and
+  then the cut that expires first, unless the new cut expires sooner than every cut stored: then it
+  is not stored (F7). The top-level domains are not remembered at all. A zone can create cuts only
+  below itself, one per referral the walk follows, at most 160 in a discovery; such a flood pushes
+  out other cuts, which costs later discoveries their questions and changes no result. A cut is
+  typically a few hundred octets; the largest one a referral can make (16 NS names of 255 octets and
+  8 addresses per name and family, the glue stored by the place of its name) is about 16 KiB, so the
+  memory is bounded near 8 MiB, and is a few hundred KiB with real roots. Taking a cut from the
+  memory takes one lock for one pass up the labels of a name. The questions of a discovery stay at
+  most 160 and its time at most `discovery_timeout`; in an unchanged DNS the memory never adds a
+  question (a cut forgotten for failing servers costs the question to the parent that a walk without
+  the memory asks too); in a changed DNS, learning a delegation again costs the old servers'
+  timeouts once.
+- Concurrency. Discoveries that run at the same moment read and store cuts through one lock that is
+  held only while the table is read or changed, never across a question. Two discoveries that learn
+  the same cut store it twice; the later referral stays.
+- Results. While the delegations do not change, the result of a discovery, its list, its error and
+  every flag of either, is the one it gives without the memory, unless without the memory it would
+  run out of its 160 questions or of `discovery_timeout`; only the questions differ
+  (`remembered_cuts_change_no_result` runs fifteen scenarios of this section both ways). The bounds
+  of a discovery are unchanged and per discovery.
+- How it is checked. Besides one test per finding, a harness in `harness.rs` runs an engine with the
+  memory against one without it over generated worlds and adversary schedules, and checks the
+  invariants of the design after every discovery. A world is answered from zone data: zones under
+  `org`, `net` and `com` with glue in the zone, served by a provider's host without glue under
+  another or the same top-level domain, through a CNAME at the NS name, through chains of one to
+  seven zones without glue, or through a cycle; sub-zones with and without glue; one or two root
+  hints, sometimes a top-level server at a root hint address. A schedule of 8 to 20 steps advances
+  the clock, may change a delegation (the old servers keep answering, or go silent with their host
+  names deleted), and may let an adversary hold addresses: the root's (a per top-level domain choice
+  of fake glue, names without glue through a fake top-level domain, some real and some fake glue, a
+  referral below a top-level domain, an answer unlike a root's, silence, or answering as a top-level
+  server at a root hint address; with the real root's answers losing their glue now and then), every
+  address, or some addresses below the root; or the network loses questions and glue, or some
+  servers never answer. After every discovery: a clean discovery under an interceptor at the root
+  equals the one without the memory, and every cut the memory gave it is a delegation the world had
+  in the last 30 s; the first question is the same, a failure at it is the same, and the memory asks
+  the root about no top-level domain more; a discovery at least 30 s after any adversary is gone
+  equals the one without the memory; during a capture of the root both report the same
+  `RootUnreachable` and `answered_unlike_a_root`, unless the one with the memory asked its first
+  question and left out a root question about a top-level domain the interceptor answers unlike a
+  root or not at all (a mutation that hides an unlike answer from the engine with the memory fails
+  this check, as does one that reads the memory before the root); in an unchanged world the results
+  are equal, the memory asks no more questions when every server answers, every zone whose servers
+  can be found gets its own NS set, and no silent server is asked the same question twice; a
+  remembered delegation whose servers do not help is learned again; the memory holds no top-level
+  domain, nothing a root referral named, and at most 512 cuts. The list cache is emptied before
+  every discovery, except in one schedule in three, which keeps it in both engines: there the bounds
+  above are counted in `ns_cache_ttl` instead of 30 s, the result-level bound of the memory, and the
+  list of a zone found through remembered cuts must be stamped no later than the oldest of them (a
+  mutation that stamps it with the time of storing fails this check). The default run takes 500
+  schedules, each under two rotations of the servers' order (1000 runs, 332 of them keeping the list
+  cache), and a variant runs three discoveries of a step at once under every kind of schedule,
+  adversaries included (250 schedules): a batch under an interceptor at the root none of whose
+  questions went to a captured address gets honest cuts only, and after the bound its results are
+  the ones without the memory; the variable `ZONEWRIGHT_HARNESS_SEEDS` sets another number. Each
+  earlier rule, put back as a mutation in a copy of the code, makes the default run fail, by the
+  properties named: top-level domains remembered and taken without the root's glue (a cut that is
+  not an honest delegation, the memory holding a top-level domain, a difference after the adversary
+  was gone, more root questions); cuts a root referral named remembered (the memory holding them); a
+  cut taken when the root gave no glue for its top-level domain (M1: a cut that is not honest, a
+  difference after the adversary); a cut taken whenever the root gave any glue (V1, V3: a cut that
+  is not honest); the rule of the fourth review, a chain through a looked-up server keeping its
+  source (more root questions); a chain through a root hint address (X3: a cut that is not honest);
+  the memory read before the root is asked (a different first question, and four more); a cut kept
+  when its servers' names have no address (X5: not learned again); the nesting limit without the
+  outermost walk's rounds (N1: a zone without its own NS set); failed lookups repeated (N2: a silent
+  server asked twice).
+- Configuration. None: the memory is on whenever the list cache is (`ns_cache_ttl` above zero), and
+  `ns_cache_ttl` zero turns both off. A setting of its own was not added: it would change only the
+  number of questions, and the life of a cut is the maintainer's bound (above).
 
 Bounds: a question is bounded by `query_timeout` and the deadline of the call, a discovery by
 `discovery_timeout`, and the number of questions of one discovery by 160. A zone under a top-level
-domain whose two name servers are under another one takes seven (below). The questions go out one at
-a time: the walk is a chain in which each step depends on the last, and the address lookups reuse
-what the walks before them learned.
+domain whose two name servers are under another one takes seven (below), fewer when the cuts on the
+way are remembered. The questions go out one at a time: the walk is a chain in which each step
+depends on the last, and the address lookups reuse what the walks before them learned.
 
 Observed on 2026-12-06, from a development machine against the root servers, with a program outside
 the repository that calls `Inspector::discover` with `NsDiscovery::from_root()` and the default
@@ -1058,9 +1390,10 @@ up to its timeout) until the first one has finished; with `root_unreachable_ttl`
 discovery that starts after that is answered from the memory at once. Shared waiting state for a
 rare failure mode was rejected as not worth its cost.
 
-Not done, and why: no priming query and no cache of delegations across discoveries (the finished
-list is cached for `ns_cache_ttl`, and a discovery is short); no parallel questions (above); no
-serving of stale delegations when a parent's servers do not answer (it is a failure, retryable).
+Not done, and why: no priming query; no memory of the addresses of name servers across discoveries
+(the delegations are remembered, above, and the finished list is cached for `ns_cache_ttl`); no
+parallel questions (above); no serving of stale delegations when a parent's servers do not answer
+(it is a failure, retryable).
 
 ### 8.13 The zone of a name
 
@@ -1144,10 +1477,12 @@ a name asks nothing, and a look at another name of a zone whose list is cached a
 zone. Neither changes the age of the list: a list taken from the cache is not stored again, only a
 list discovered by the call is stamped with the time of the call, and the entry of a name is as old
 as the list it points to, so it expires with that list and not `ns_cache_ttl` after the name was
-first seen. A steady flow of new names in one zone (a new challenge name per host, say) therefore
-does not keep a list alive: `ns_cache_ttl` after its discovery the zone is discovered again. The
-price is the one the list already has: a delegation created below the name while the entry is fresh
-is not seen until it expires.
+first seen. Neither is younger than the remembered cuts the zone was found through either (section
+8.12, "Delegations remembered between discoveries"): the stamp is the basis of the oldest of them
+when that is earlier. A steady flow of new names in one zone (a new challenge name per host, say)
+therefore does not keep a list alive: `ns_cache_ttl` after its discovery the zone is discovered
+again. The price is the one the list already has: a delegation created below the name while the
+entry is fresh is not seen until it expires.
 
 The result is a `Discovery` and nothing more: it already holds the apex, the servers and the source,
 `observe_at` and `wait_at` take it, and the calls through `Within` give the search the deadline of

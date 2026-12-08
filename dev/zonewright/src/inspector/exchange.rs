@@ -70,6 +70,12 @@ pub(crate) struct Reply {
     /// The A and AAAA records of class IN in the additional section: owner in wire form, and
     /// the address. Read only by discovery from the root, as the glue of a referral.
     pub(crate) glue: Vec<(Vec<u8>, IpAddr)>,
+    /// The smallest TTL of the NS records of class IN in the authority section and of the A and
+    /// AAAA records of class IN in the additional section; 0 when there are none. Read only by
+    /// discovery from the root, as the time a referral may be remembered for (design section
+    /// 8.12): the smallest of all of them, so that nothing a remembered cut holds outlives its
+    /// own record.
+    pub(crate) referral_ttl: u32,
     /// The owners of the SOA records of class IN in the authority section, in uncompressed
     /// wire form with ASCII letters lowercased. Read only to find the zone a name belongs to:
     /// the SOA of a negative answer is owned by the apex of the zone that gave it (RFC 2308
@@ -702,11 +708,14 @@ fn reply_from(received: &Received) -> Result<Reply, Failure> {
     let referral =
         answers.is_empty() && authority_has(WireType::NS) && !authority_has(WireType::SOA);
     let mut delegation = Vec::new();
+    let mut referral_ttl: Option<u32> = None;
+    let mut shortest = |ttl: u32| referral_ttl = Some(referral_ttl.map_or(ttl, |was| was.min(ttl)));
     for record in &received.message.authorities {
         if record.dns_class == DNSClass::IN
             && let RData::NS(target) = &record.data
         {
             delegation.push((name_to_wire(&record.name), name_to_wire(&target.0)));
+            shortest(record.ttl);
         }
     }
     let mut glue = Vec::new();
@@ -720,6 +729,7 @@ fn reply_from(received: &Received) -> Result<Reply, Failure> {
             _ => continue,
         };
         glue.push((name_to_wire(&record.name), ip));
+        shortest(record.ttl);
     }
     let soa = received
         .message
@@ -735,6 +745,7 @@ fn reply_from(received: &Received) -> Result<Reply, Failure> {
         referral,
         delegation,
         glue,
+        referral_ttl: referral_ttl.unwrap_or(0),
         soa,
     })
 }
@@ -1504,5 +1515,88 @@ mod tests {
         );
         // The repeat went out at half of the query timeout.
         assert_eq!(started.elapsed(), Duration::from_secs(1));
+    }
+
+    /// The time a referral may be remembered for, read from a message as it arrives: the
+    /// smallest TTL of the NS records of the authority section and of the A and AAAA records
+    /// of the additional section. The answer section, SOA records, other types and other
+    /// classes do not count; without any such record it is zero.
+    #[test]
+    fn the_ttl_of_a_referral_is_read_from_the_message() {
+        use hickory_proto::rr::Record;
+        use hickory_proto::rr::rdata::{A, AAAA, NS, SOA, TXT};
+        let name = |text: &str| Name::from_ascii(text).unwrap();
+        let read = |message: Message| {
+            let raw = message.to_vec().unwrap();
+            let message = Message::from_vec(&raw).unwrap();
+            reply_from(&Received { message, raw }).unwrap()
+        };
+        let mut message = Message::response(7, OpCode::Query);
+        message.add_queries(vec![Query::query(name("www.example.org."), WireType::A)]);
+        for (ns, ttl) in [("ns1.example.org.", 3600), ("ns2.example.org.", 900)] {
+            message.authorities.push(Record::from_rdata(
+                name("example.org."),
+                ttl,
+                RData::NS(NS(name(ns))),
+            ));
+        }
+        message.additionals.push(Record::from_rdata(
+            name("ns1.example.org."),
+            1200,
+            RData::A(A(Ipv4Addr::new(203, 0, 113, 1))),
+        ));
+        message.additionals.push(Record::from_rdata(
+            name("ns2.example.org."),
+            1000,
+            RData::AAAA(AAAA(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2))),
+        ));
+        let reply = read(message.clone());
+        assert!(reply.referral);
+        assert_eq!(reply.referral_ttl, 900);
+
+        // A shorter address record counts; other types, other classes and the answer section
+        // do not.
+        let mut shorter = message.clone();
+        shorter.additionals.push(Record::from_rdata(
+            name("ns2.example.org."),
+            30,
+            RData::A(A(Ipv4Addr::new(203, 0, 113, 2))),
+        ));
+        assert_eq!(read(shorter).referral_ttl, 30);
+        #[allow(deprecated)]
+        let txt = RData::TXT(TXT::new(vec!["x".to_owned()]));
+        let mut ignored = message.clone();
+        ignored
+            .additionals
+            .push(Record::from_rdata(name("ns1.example.org."), 5, txt));
+        let mut chaos = Record::from_rdata(
+            name("ns1.example.org."),
+            5,
+            RData::A(A(Ipv4Addr::new(203, 0, 113, 3))),
+        );
+        chaos.dns_class = DNSClass::CH;
+        ignored.additionals.push(chaos);
+        assert_eq!(read(ignored).referral_ttl, 900);
+
+        // A negative answer: its SOA is not a delegation, and without NS or address records
+        // the time is zero.
+        let mut negative = Message::response(7, OpCode::Query);
+        negative.add_queries(vec![Query::query(name("www.example.org."), WireType::A)]);
+        negative.authorities.push(Record::from_rdata(
+            name("example.org."),
+            5,
+            RData::SOA(SOA::new(
+                name("ns1.example.org."),
+                name("hostmaster.example.org."),
+                1,
+                7200,
+                3600,
+                1_209_600,
+                300,
+            )),
+        ));
+        let reply = read(negative);
+        assert!(!reply.referral);
+        assert_eq!(reply.referral_ttl, 0);
     }
 }

@@ -439,6 +439,26 @@ pub struct InspectorConfig {
     /// is therefore not seen by a wait that is running, nor by a call that starts while the
     /// cached list is younger than this value. With zero every call discovers the servers anew;
     /// a wait still keeps its list for its whole duration.
+    ///
+    /// Discovery from the root ([`NsDiscovery::Iterative`]) also remembers the delegations it
+    /// followed below the top-level domains, for later discoveries. A delegation is used for at
+    /// most 30 s, and no longer than the smallest TTL of its referral and this value, all
+    /// counted from its arrival, nor longer than 30 s or this value, whichever is shorter,
+    /// counted from the oldest delegation the discovery that learned it relied on. A list found
+    /// through it lives in the list cache as any other, no longer than this value from when the
+    /// oldest delegation behind it was learned. So what a server answering at the addresses of
+    /// top-level or zone servers said is bounded by this value after it said it, as without the
+    /// memory; once this value has passed since a delegation changed, no list that rests on
+    /// the old one is used, and once 30 s have passed (or this value, when shorter), no
+    /// remembered delegation. Within that time a discovery can follow a remembered delegation
+    /// that has changed since while its old servers still answer for the zone, where without
+    /// the memory it would have followed the new one; when they do not answer usefully
+    /// (silent, lame, refusing, or whose names no longer have an address), it asks the parent
+    /// again. Every discovery still asks a root server first. While the delegations do not
+    /// change, a discovery returns what it returns without the memory, unless without it the
+    /// discovery would run out of its 160 questions or of
+    /// [`InspectorConfig::discovery_timeout`]; only the questions it sends differ. With zero
+    /// nothing is remembered either.
     pub ns_cache_ttl: Duration,
     /// Upper bound on the name servers (addresses) of one zone. Default 32.
     pub max_servers: usize,

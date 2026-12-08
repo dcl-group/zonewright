@@ -9,9 +9,11 @@ certificate chains to it would otherwise have to ship the certificate itself. Th
 file with `include_bytes!` (`src/http/roots.rs`) and trusts it only when
 `ContextOptions::russian_trusted_root` is set; by default it is not trusted.
 
-The crate's `MIT OR Apache-2.0` license covers the crate's code. The certificate is the public trust
-anchor of its issuer, included unmodified so that the crate can verify the servers that chain to it,
-and is not relicensed by its inclusion.
+The crate's `MIT OR Apache-2.0` license covers the crate's code, not this file. The certificate is
+the public trust anchor of its issuer, which the issuer publishes for anyone to download and install
+(see "Origin and checks"). It is included unmodified so that the crate can verify the servers that
+chain to it, and is not relicensed by its inclusion. No license or redistribution terms of the
+issuer for the file were found to cite; the crate relies on its being published for that use.
 
 Only the root certificate is here. No intermediate certificate is added: `rustls` makes every
 certificate in a root store a trust anchor of its own, and a server sends its intermediates itself.
