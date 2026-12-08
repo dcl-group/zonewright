@@ -30,9 +30,10 @@
 //! way.
 //!
 //! TXT dialect (design sections 4.4 and 11.2, and `records.rs`, "TXT content"): a value is
-//! written as its canonical text, quoted character-strings with escapes; quoted content is
-//! read with the parser and unquoted content without a backslash as the value itself. A value
-//! outside what was observed is refused before any request ([`TxtBase::check_value`]).
+//! written as its canonical text, quoted character-strings with escapes; content is read as the
+//! name servers serve it (`records.rs`, `read_txt`). An empty value, which the API refuses, is
+//! refused before any request
+//! ([`TxtBase::check_value`]).
 //!
 //! TTL: the API stores a TTL on every record, `1` meaning automatic, which reads as the
 //! provider's default (design section 3.6). A record added to an existing set gets the smallest

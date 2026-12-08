@@ -13,7 +13,8 @@
 //!   lock second.
 //! - Read operations take no lock.
 //! - Waiting has no timeout of its own. Dropping the waiting future, or the guard, is always
-//!   safe and releases everything.
+//!   safe and releases everything. Under a [`StopSignal`](crate::StopSignal) the wait is a safe
+//!   point: a fired stop ends it with `Error::Stopped`, before any request of the operation.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -48,9 +49,11 @@ impl NameLocks {
     }
 
     /// Waits until no other holder of `name` remains and returns the guard. The lock is held
-    /// until the guard is dropped. Taken by provider clients only.
+    /// until the guard is dropped. Taken by provider clients only. A call that runs under a
+    /// stop and is stopped while it waits gets `Error::Stopped` instead (design section 3.9);
+    /// the wait is dropped, which leaves nothing behind.
     #[cfg(feature = "__provider")]
-    pub(crate) async fn lock(&self, name: &DomainName) -> NameGuard {
+    pub(crate) async fn lock(&self, name: &DomainName) -> Result<NameGuard, crate::error::Error> {
         let entry = {
             let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
             Arc::clone(map.entry(name.clone()).or_default())
@@ -62,11 +65,11 @@ impl NameLocks {
             name: name.clone(),
             entry: Some(Arc::clone(&entry)),
         };
-        let guard = entry.lock_owned().await;
-        NameGuard {
+        let guard = crate::stop::interruptible(crate::stop::at::LOCK, entry.lock_owned()).await?;
+        Ok(NameGuard {
             _guard: guard,
             _ticket: ticket,
-        }
+        })
     }
 
     /// The number of names that currently have a holder or a waiter.
@@ -137,12 +140,12 @@ mod tests {
     async fn same_name_is_serialized() {
         let locks = NameLocks::new();
         let name = dn("a.example.org");
-        let guard = locks.lock(&name).await;
+        let guard = locks.lock(&name).await.unwrap();
         let task = {
             let locks = locks.clone();
             let name = name.clone();
             tokio::spawn(async move {
-                let _guard = locks.lock(&name).await;
+                let _guard = locks.lock(&name).await.unwrap();
             })
         };
         for _ in 0..10 {
@@ -157,7 +160,7 @@ mod tests {
     #[tokio::test]
     async fn other_names_are_not_blocked() {
         let locks = NameLocks::new();
-        let _a = locks.lock(&dn("a.example.org")).await;
+        let _a = locks.lock(&dn("a.example.org")).await.unwrap();
         let b = tokio::time::timeout(Duration::from_secs(5), locks.lock(&dn("b.example.org")))
             .await
             .unwrap();
@@ -169,7 +172,7 @@ mod tests {
     #[tokio::test]
     async fn the_key_is_the_whole_name() {
         let locks = NameLocks::new();
-        let _parent = locks.lock(&dn("example.org")).await;
+        let _parent = locks.lock(&dn("example.org")).await.unwrap();
         let _child = tokio::time::timeout(Duration::from_secs(5), locks.lock(&dn("a.example.org")))
             .await
             .unwrap();
@@ -179,7 +182,7 @@ mod tests {
     async fn dropped_waiter_leaves_no_entry() {
         let locks = NameLocks::new();
         let name = dn("a.example.org");
-        let guard = locks.lock(&name).await;
+        let guard = locks.lock(&name).await.unwrap();
         let waited = tokio::time::timeout(Duration::from_millis(20), locks.lock(&name)).await;
         assert!(waited.is_err());
         assert_eq!(locks.len(), 1);
@@ -191,12 +194,12 @@ mod tests {
     async fn waiter_cancelled_after_holder_released_leaves_no_entry() {
         let locks = NameLocks::new();
         let name = dn("a.example.org");
-        let guard = locks.lock(&name).await;
+        let guard = locks.lock(&name).await.unwrap();
         let waiter = {
             let locks = locks.clone();
             let name = name.clone();
             tokio::spawn(async move {
-                let _guard = locks.lock(&name).await;
+                let _guard = locks.lock(&name).await.unwrap();
             })
         };
         tokio::task::yield_now().await;
@@ -205,6 +208,39 @@ mod tests {
         drop(guard);
         waiter.abort();
         let _ = waiter.await;
+        assert_eq!(locks.len(), 0);
+    }
+
+    /// A stop while queued ends the wait with `Error::Stopped` before anything else; the
+    /// holder is not affected, and nothing is left in the map once it releases.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_wait_and_leaves_no_entry() {
+        let locks = NameLocks::new();
+        let name = dn("a.example.org");
+        let guard = locks.lock(&name).await.unwrap();
+        let stop = crate::StopSignal::new();
+        let fire = stop.clone();
+        let (waited, ()) = tokio::join!(
+            crate::stop::run(&stop, || async { locks.lock(&name).await.map(drop) }),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                fire.stop();
+            }
+        );
+        let e = waited.unwrap_err();
+        assert_eq!(e.kind(), crate::ErrorKind::Stopped);
+        assert!(!e.maybe_applied());
+        assert_eq!(locks.len(), 1);
+        drop(guard);
+        assert_eq!(locks.len(), 0);
+        // A free lock is not taken once the stop has fired: the stop wins.
+        let late = crate::StopSignal::new();
+        let e = crate::stop::run(&late, || async {
+            late.stop();
+            locks.lock(&name).await.map(drop)
+        })
+        .await;
+        assert_eq!(e.unwrap_err().kind(), crate::ErrorKind::Stopped);
         assert_eq!(locks.len(), 0);
     }
 
@@ -221,7 +257,7 @@ mod tests {
             let inside = Arc::clone(&inside);
             let max_inside = Arc::clone(&max_inside);
             tasks.push(tokio::spawn(async move {
-                let _guard = locks.lock(&name).await;
+                let _guard = locks.lock(&name).await.unwrap();
                 let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
                 max_inside.fetch_max(now, Ordering::SeqCst);
                 tokio::task::yield_now().await;

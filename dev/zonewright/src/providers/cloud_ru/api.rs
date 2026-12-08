@@ -636,6 +636,7 @@ impl Api {
             None if !message => Written::Done,
             Some(CODE_NOT_FOUND) => Written::NotFound,
             _ => Written::Refused(Error::Rejected {
+                reason: None,
                 status: None,
                 detail: match status.message.filter(|m| !m.is_empty()) {
                     Some(message) => self.http.detail(&message),

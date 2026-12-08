@@ -2,6 +2,8 @@
 //!
 //! The keys are a compatibility surface: applications persist them.
 
+use std::time::Duration;
+
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +36,23 @@ pub(super) const DEFAULT_TTL: u32 = 3600;
 pub(super) const TTL_MIN: u32 = 1;
 pub(super) const TTL_MAX: u32 = 86_400;
 
+/// Default minimum time between two writes of one client to one domain, in milliseconds
+/// (design section 5.7, `RateGate`).
+// Source: https://desec.readthedocs.io/en/latest/rate-limits.html, read 2026-12-08, section "API
+// Request Throttling": `dns_api_per_domain_expensive`, "RRset creation/deletion/modification
+// (per domain)", 2/s, 15/min, 100/h and 300/day, enforced "in a sliding-window fashion", "When
+// several rates are given, all are enforced at the same time"; a throttled request is answered
+// `429 Too Many Requests` with `Retry-After`. 15 a minute is one write every 4 s on average. The
+// gate spaces the moments the client sends; the server counts the moments requests arrive, and
+// a write that arrives sooner after the one before than it was sent (the earlier one delayed on
+// the way) would put a sixteenth write into a window of exactly 60 s. 5 s, 12 writes a minute,
+// leaves three writes of margin in every minute. No pacing keeps a client within 100 an hour
+// and 300 a day: at this pace 100 writes take a little over 8 minutes.
+pub(super) const DEFAULT_WRITE_INTERVAL_MS: u64 = 5000;
+
+/// Largest `min_write_interval_ms`.
+pub(super) const MAX_WRITE_INTERVAL_MS: u64 = 60_000;
+
 /// Settings of the deSEC client: the non-secret part of its configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -44,6 +63,17 @@ pub struct DesecConfig {
     pub ttl: RrsetTtl,
     /// API endpoint; default `https://desec.io/api/v1`.
     pub base_url: String,
+    /// Minimum time between two writes (create, change, delete of an rrset) of this client to
+    /// one domain, in milliseconds: 0 to 60000, default 5000; 0 turns the pacing off. Reads are
+    /// not spaced.
+    ///
+    /// The provider allows 2 writes a second, 15 a minute, 100 an hour and 300 a day per domain,
+    /// and refuses a write beyond them with `429` and the time to wait
+    /// (`Error::RateLimited`). The default keeps one client within the per-minute limit; no
+    /// spacing keeps it within the hourly and daily ones. The spacing applies to the writes of
+    /// this client only: two clients writing to one domain, in one process or in several, are
+    /// not spaced against each other.
+    pub min_write_interval_ms: u64,
 }
 
 impl Default for DesecConfig {
@@ -51,6 +81,7 @@ impl Default for DesecConfig {
         DesecConfig {
             ttl: RrsetTtl::Explicit(Ttl::clamped(DEFAULT_TTL)),
             base_url: DEFAULT_BASE_URL.to_owned(),
+            min_write_interval_ms: DEFAULT_WRITE_INTERVAL_MS,
         }
     }
 }
@@ -70,9 +101,13 @@ impl DesecConfig {
                 ));
             }
         };
+        if self.min_write_interval_ms > MAX_WRITE_INTERVAL_MS {
+            return Err(config("min_write_interval_ms must be between 0 and 60000"));
+        }
         Ok(Settings {
             api: Endpoint::parse("base_url", &self.base_url, ctx)?,
             ttl,
+            write_interval: Duration::from_millis(self.min_write_interval_ms),
         })
     }
 }
@@ -84,6 +119,8 @@ pub(super) struct Settings {
     pub(super) api: Endpoint,
     /// TTL of a new rrset.
     pub(super) ttl: u32,
+    /// Minimum time between two writes to one domain; zero for none.
+    pub(super) write_interval: Duration,
 }
 
 /// Credentials of the deSEC client: the secret part of its configuration.

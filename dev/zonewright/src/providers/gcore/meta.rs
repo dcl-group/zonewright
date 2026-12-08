@@ -5,8 +5,8 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations for the types whose content form a source establishes (the shared
-//! `content.rs` gives the sources; PTR, HTTPS, SVCB and DS are in the API's type list without
-//! one; SOA is in it too, but the API serves none), and the TXT value operations on any value
+//! `content.rs` gives the sources and the observations; SOA is in the API's type list, but the
+//! API serves none), and the TXT value operations on any value
 //! the client can escape (the shared `content.rs`).
 
 use std::time::Duration;
@@ -25,6 +25,11 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     verified: true,
     // Source: lego providers/dns/internal/gcore/provider.go:19 (`DefaultPropagationTimeout =
     // 360 * time.Second`), which lego's Gcore provider uses (providers/dns/gcore/gcore.go).
+    // Gcore's documentation states no time for a change to reach its name servers (its record
+    // guide, <https://docs.gcore.com/dns/dns-records/manage-dns-records-non-advanced-interface-mode>,
+    // speaks only of the TTL resolvers cache for). Observed against the live API of Gcore on
+    // 2026-12-07 (the live series and probes): every write was served by every name server within
+    // 4.5 s, far within half of the default, which stays.
     default_propagation_timeout: Some(Duration::from_secs(360)),
     fields: FIELDS,
     constraints: &[],
@@ -78,14 +83,20 @@ const CAPABILITIES: Capabilities = Capabilities {
     delete_rrset: true,
     add_txt_value: true,
     remove_txt_value: true,
+    // PTR, HTTPS, SVCB and DS: observed against the live API of Gcore on 2026-12-07 (the probe
+    // `types`; the shared `content.rs` gives the forms).
     record_types: TypeSet::Listed(&[
         RecordType::A,
         RecordType::AAAA,
         RecordType::CAA,
         RecordType::CNAME,
+        RecordType::from_code(43),
+        RecordType::HTTPS,
         RecordType::MX,
         RecordType::NS,
+        RecordType::PTR,
         RecordType::SRV,
+        RecordType::SVCB,
         RecordType::TXT,
     ]),
     // SOA is not among the types: the API's type list names it, but the API holds none.
@@ -95,9 +106,10 @@ const CAPABILITIES: Capabilities = Capabilities {
     // own making.
     read_only_types: &[],
     // Any value at both levels, written with backslash escapes as observed against the live API
-    // of Gcore on 2026-12-07 (the shared `content.rs` gives the observations). Refused before
-    // any request, because nothing establishes how they are treated: an empty value, a value
-    // with a NUL octet and a value that is not UTF-8 (`PROVIDERS.md`).
+    // of Gcore on 2026-12-07 (the shared `content.rs` gives the observations), the empty value
+    // and control octets included. Refused, by the TXT value operations before any request and
+    // by `set_rrset` after its read and before any write: a value that is not UTF-8 (it cannot
+    // be a JSON string) and one whose string has more than 4000 characters (the API refuses it).
     txt_plain_only: false,
     // The rrset is replaced whole by PUT, which carries no condition (design section 3.5).
     txt_values: ValueGuarantee::ReadThenWrite,
@@ -113,7 +125,9 @@ const CAPABILITIES: Capabilities = Capabilities {
     // ("TTL value must be a number, with a minimum value of 1, and a maximum value of
     // 2147483647"), and 4294967296 too; TTL 0 is taken as no TTL and stored as 600. So the
     // client's range is the one the API states, 1 to 2147483647, and the plan's minimum above 1
-    // is left to the API (the client cannot know the plan).
+    // is left to the API (the client cannot know the plan). Gcore's DNS overview
+    // (<https://docs.gcore.com/dns>) states the minimum TTL per plan: 120 s on Free, 30 s on Pro,
+    // 1 s on Enterprise; the client's minimum is the Enterprise plan's.
     ttl: TtlSupport::PerRrset {
         min: 1,
         max: 2_147_483_647,
@@ -126,5 +140,7 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    check_and_list_zones_cancel_safe: true,
+    staged_changes: false,
     provider_added_records: &[],
 };

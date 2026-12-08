@@ -36,7 +36,11 @@
 //!   printable ASCII as `\DDD`; other types any text without control characters. Content an rrset
 //!   holds already is accepted as it is (another writer's data written back unchanged);
 //! - a throttled request is `429` with `Retry-After` and a body that says how long to wait
-//!   ([`Control::set_throttled`]).
+//!   ([`Control::set_throttled`]);
+//! - rrset writes are limited per domain in a sliding window, 15 a minute among the documented
+//!   rates ([`WriteLimit::documented`]), when a test turns the limit on
+//!   ([`Control::set_write_limit`]; off by default); a write beyond it is `429` with the whole
+//!   seconds until the oldest write in the window leaves it, and is not counted.
 //!
 //! What the mock invents because the documentation is silent, chosen so that a client cannot
 //! rely on a lenient reading:
@@ -62,19 +66,23 @@
 //!
 //! Not modeled: bulk writes (an array body is `400`), the `…` subname syntax of a path, token
 //! management and policies, `allowed_subnets`, the zone file export, the SOA rrset and the DNSSEC
-//! records the provider manages, and the rate limits themselves beyond the throttled answer.
+//! records the provider manages, and the rate limits beyond the per-domain write limit a test sets:
+//! the read limits, the other rates of the write limit (2 a second, 100 an hour, 300 a day) and
+//! the daily limit of a user.
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records (every
-//! rrset, in every domain) through [`DesecMock::changes`], and a [`link`](crate::link::link)
+//! rrset, in every domain) through [`DesecMock::changes`], and a `link::link`
 //! serves them over DNS. [`Control::reset`] returns the mock to its seed.
 
 // Handlers return finished HTTP answers as their error values and hand them straight to axum;
 // boxing them would only add noise.
 #![allow(clippy::result_large_err)]
 
+use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -221,6 +229,27 @@ pub enum Paging {
     SplitLinkFields,
 }
 
+/// A limit of rrset writes (create, change, delete) per domain in a sliding window
+/// ([`Control::set_write_limit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteLimit {
+    /// The most writes to one domain within any `window`.
+    pub writes: usize,
+    /// The length of the window.
+    pub window: Duration,
+}
+
+impl WriteLimit {
+    /// 15 writes a minute per domain: the per-minute rate of `dns_api_per_domain_expensive`,
+    /// <https://desec.readthedocs.io/en/latest/rate-limits.html> (read 2026-12-08).
+    pub fn documented() -> Self {
+        Self {
+            writes: 15,
+            window: Duration::from_secs(60),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
     original: Seed,
@@ -229,6 +258,9 @@ struct Inner {
     rrsets: Vec<Rrset>,
     paging: Paging,
     throttled: Option<u32>,
+    write_limit: Option<WriteLimit>,
+    /// The times of the writes each domain accepted under the write limit, oldest first.
+    write_times: HashMap<String, VecDeque<Instant>>,
     next_created: u64,
     changes: Changes,
 }
@@ -241,6 +273,8 @@ impl Inner {
             rrsets: Vec::new(),
             paging: Paging::Documented,
             throttled: None,
+            write_limit: None,
+            write_times: HashMap::new(),
             next_created: 0,
             changes,
             seed: seed.clone(),
@@ -472,6 +506,15 @@ impl Control {
         lock(&self.state).throttled = retry_after;
     }
 
+    /// With `Some(limit)`, rrset writes to one domain beyond `limit` within its sliding window
+    /// are answered `429 Too Many Requests` with `Retry-After` until this is called with `None`.
+    /// Writes accepted before the limit was set do not count.
+    pub fn set_write_limit(&self, limit: Option<WriteLimit>) {
+        let mut inner = lock(&self.state);
+        inner.write_limit = limit;
+        inner.write_times.clear();
+    }
+
     /// Every rrset.
     pub fn rrsets(&self) -> Vec<Rrset> {
         lock(&self.state).rrsets.clone()
@@ -618,6 +661,41 @@ fn admit(state: &Shared, headers: &HeaderMap) -> Result<(), Response> {
         Some(token) if inner.seed.tokens.iter().any(|t| t == token) => Ok(()),
         _ => Err(detail(StatusCode::UNAUTHORIZED, "Invalid token.")),
     }
+}
+
+/// Counts a write to `zone` against the write limit, if one is set: refused with `429` and the
+/// whole seconds (at least one) until the oldest write of the window leaves it, and then not
+/// counted.
+fn admit_write(state: &Shared, zone: &str) -> Result<(), Response> {
+    let mut inner = lock(state);
+    let Some(limit) = inner.write_limit else {
+        return Ok(());
+    };
+    let now = Instant::now();
+    let times = inner.write_times.entry(plain(zone)).or_default();
+    while times
+        .front()
+        .is_some_and(|t| now.duration_since(*t) >= limit.window)
+    {
+        times.pop_front();
+    }
+    if times.len() < limit.writes {
+        times.push_back(now);
+        return Ok(());
+    }
+    let left = times.front().map_or(Duration::ZERO, |t| {
+        limit.window.saturating_sub(now.duration_since(*t))
+    });
+    let wait = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+    let wait = wait.max(1);
+    let mut response = detail(
+        StatusCode::TOO_MANY_REQUESTS,
+        &format!("Request was throttled. Expected available in {wait} seconds."),
+    );
+    response
+        .headers_mut()
+        .insert("retry-after", HeaderValue::from(wait));
+    Err(response)
 }
 
 fn query<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -1050,6 +1128,9 @@ async fn rrset_create(
     if let Err(response) = admit(&state, &headers) {
         return response;
     }
+    if let Err(response) = admit_write(&state, &zone) {
+        return response;
+    }
     let mut inner = lock(&state);
     if inner.zone(&zone).is_none() {
         return not_found();
@@ -1112,6 +1193,9 @@ fn rrset_update(
     partial: bool,
 ) -> Response {
     if let Err(response) = admit(state, headers) {
+        return response;
+    }
+    if let Err(response) = admit_write(state, zone) {
         return response;
     }
     let mut inner = lock(state);
@@ -1189,6 +1273,9 @@ async fn rrset_delete(
     Path((zone, subname, rtype)): Path<(String, String, String)>,
 ) -> Response {
     if let Err(response) = admit(&state, &headers) {
+        return response;
+    }
+    if let Err(response) = admit_write(&state, &zone) {
         return response;
     }
     let mut inner = lock(&state);
@@ -1326,7 +1413,12 @@ fn quote(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Inner, Seed, canonical, records_check, subname_valid};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+
+    use super::{Inner, Seed, WriteLimit, admit_write, canonical, records_check, subname_valid};
     use crate::changes::Changes;
 
     #[test]
@@ -1421,5 +1513,33 @@ mod tests {
         };
         assert!(check(long(249)).is_ok());
         assert!(check(long(250)).is_err());
+    }
+
+    /// The write limit counts per domain within its window, refuses with `429` and the whole
+    /// seconds left, does not count a refusal, and admits again once the window has moved on.
+    #[test]
+    fn writes_are_limited_per_domain_in_a_sliding_window() {
+        let state = Arc::new(Mutex::new(Inner::new(Seed::standard(), Changes::new())));
+        assert!((0..20).all(|_| admit_write(&state, "example.org").is_ok()));
+        state.lock().unwrap().write_limit = Some(WriteLimit::documented());
+        for _ in 0..15 {
+            admit_write(&state, "example.org").unwrap();
+        }
+        let refused = admit_write(&state, "example.org").unwrap_err();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()["retry-after"], "60");
+        assert_eq!(state.lock().unwrap().write_times["example.org"].len(), 15);
+        admit_write(&state, "example.net").unwrap();
+
+        state.lock().unwrap().write_limit = Some(WriteLimit {
+            writes: 1,
+            window: Duration::from_millis(50),
+        });
+        state.lock().unwrap().write_times.clear();
+        admit_write(&state, "example.org").unwrap();
+        let refused = admit_write(&state, "example.org").unwrap_err();
+        assert_eq!(refused.headers()["retry-after"], "1");
+        std::thread::sleep(Duration::from_millis(60));
+        admit_write(&state, "example.org").unwrap();
     }
 }

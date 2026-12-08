@@ -126,7 +126,11 @@ impl Poller {
         let mut wait = self.interval;
         for poll in 1..=self.max_polls {
             if poll > 1 {
-                tokio::time::sleep(wait).await;
+                // A safe point (design section 3.9): the write was accepted before the first
+                // look, so a stop here may leave it applied.
+                crate::stop::pause(crate::stop::at::POLL, wait)
+                    .await
+                    .map_err(|e| e.with_maybe_applied(true))?;
             }
             wait = self.interval;
             let (step, unavailable) = scoped::run(&UNAVAILABLE, None, &mut look).await;
@@ -134,6 +138,9 @@ impl Poller {
                 Ok(PollStep::Done(value)) => return Ok(value),
                 Ok(PollStep::Failed(e)) => return Err(e),
                 Ok(PollStep::Pending) => {}
+                // A look stopped in flight or before its request: the stop is final, never a
+                // failed look to follow with another.
+                Err(e @ Error::Stopped { .. }) => return Err(e.with_maybe_applied(true)),
                 Err(e) => match self.wait_after(&e, unavailable) {
                     Some(next) if poll < self.max_polls => wait = next,
                     _ => return Err(as_transient(e)),
@@ -166,8 +173,11 @@ impl Poller {
 
 /// A failed look as `Error::Transient`, keeping the detail where the error has one. The write
 /// was accepted before the first look, so the error says that it may have been applied
-/// whatever the look itself did.
+/// whatever the look itself did. A stop stays a stop.
 fn as_transient(e: Error) -> Error {
+    if let Error::Stopped { .. } = e {
+        return e.with_maybe_applied(true);
+    }
     let detail = match e {
         Error::Transient { detail, .. }
         | Error::Config { detail, .. }
@@ -494,6 +504,55 @@ mod tests {
         .await;
         assert_eq!(result.unwrap(), 3);
         assert_eq!(times, [Duration::ZERO, SECOND]);
+    }
+
+    /// A stop in a wait between two looks, or in a look, ends the polling with
+    /// `Error::Stopped`, never `Transient`, and says that the accepted write may have been
+    /// applied.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_polling_as_a_stop() {
+        let stop = crate::StopSignal::new();
+        let fire = stop.clone();
+        let looks = AtomicU32::new(0);
+        let start = Instant::now();
+        let poller = Poller::new(SECOND * 10, 60);
+        let (result, ()) = tokio::join!(
+            crate::stop::run(&stop, || poller.run(|| async {
+                looks.fetch_add(1, Ordering::SeqCst);
+                Ok(PollStep::<()>::Pending)
+            })),
+            async {
+                tokio::time::sleep(SECOND * 15).await;
+                fire.stop();
+            }
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Stopped);
+        assert!(e.maybe_applied());
+        assert_eq!(looks.load(Ordering::SeqCst), 2);
+        assert_eq!(start.elapsed(), SECOND * 15);
+
+        // A look that the stop ended: the polling ends at once.
+        let looks = AtomicU32::new(0);
+        let late = crate::StopSignal::new();
+        let poller = Poller::new(SECOND, 60);
+        let e = crate::stop::run(&late, || {
+            poller.run(|| async {
+                looks.fetch_add(1, Ordering::SeqCst);
+                late.stop();
+                crate::stop::point(crate::stop::at::READ)?;
+                Ok(PollStep::<()>::Pending)
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Stopped);
+        assert!(e.maybe_applied());
+        assert_eq!(looks.load(Ordering::SeqCst), 1);
+        // And `as_transient` keeps a stop as it is.
+        let kept = as_transient(Error::stopped(crate::StopCause::Signal, false, "s"));
+        assert_eq!(kept.kind(), ErrorKind::Stopped);
+        assert!(kept.maybe_applied());
     }
 
     #[tokio::test(start_paused = true)]

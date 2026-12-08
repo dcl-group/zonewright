@@ -19,67 +19,78 @@
 //! - `PATCH /zones/{zone}/dns_records/{record}` changes the fields it names and answers `200`
 //!   with the record;
 //! - A and AAAA take an address in `content`, CNAME, NS and PTR a host name, MX a host name and
-//!   `priority` (0 to 65535, required); CAA, SRV and TLSA take `data` (`flags`/`tag`/`value`,
-//!   `priority`/`weight`/`port`/`target`, `usage`/`selector`/`matching_type`/`certificate`) and
-//!   their `content` is read-only;
+//!   `priority` (0 to 65535, required); CAA, SRV, TLSA, SSHFP, HTTPS and SVCB take `data`
+//!   (`flags`/`tag`/`value`, `priority`/`weight`/`port`/`target`,
+//!   `usage`/`selector`/`matching_type`/`certificate`, `algorithm`/`type`/`fingerprint`,
+//!   `priority`/`target`/`value`), and their `content` is formatted from it;
 //! - "A/AAAA records cannot exist on the same name as CNAME records. NS records cannot exist on
 //!   the same name as any other record type";
 //! - a record carries `proxied` (default false), `settings`, `comment` and `tags`, and A and AAAA
-//!   `private_routing`; a proxied record's TTL is automatic and cannot be edited;
+//!   `private_routing`; a proxied record's TTL is automatic;
 //! - the identifiers are 32 characters at most.
 //!
-//! What was observed against the live API of Cloudflare on 2026-12-06 (plain requests; the
-//! client's `api.rs` and `records.rs` have the observations in full), and is mocked as observed:
+//! What was observed against the live API of Cloudflare on 2026-12-06, 2026-12-07 and 2026-12-08 (plain
+//! requests; the client's `api.rs`, `config.rs` and `records.rs` have the observations in full),
+//! and is mocked as observed:
 //!
-//! - TXT `content` in double quotes is read by zone-file rules and stored in a normal form:
-//!   each quoted string keeps its place, a `\DDD` escape of a printable ASCII character
-//!   becomes the character (`"\065BC"` is stored as `"ABC"`), a character outside ASCII becomes
-//!   the `\DDD` escapes of its UTF-8 octets (`"café"` is stored as `"caf\195\169"`), and
-//!   `\"`, `\\` and the `\DDD` of other octets stay as they are. Content without double
-//!   quotes is stored without spaces at its ends (observed on 2026-12-07) and published as one
-//!   character-string of its text without its backslashes (`a\b` is published as `"ab"`);
-//! - a record path under a zone identifier the API does not know answers `403`, code `10000`,
-//!   "Authentication error" (observed for the record listing and the create, under a random
-//!   identifier and under the identifier of a zone deleted two seconds before; the update and
-//!   the delete are mocked alike). [`Control::set_unknown_zone_not_found`] switches to the `404`, code `7003`,
-//!   this mock invented before the observation, for the client's handling of a `404`;
+//! - TXT `content` that is a sequence of quoted strings is read by zone-file rules and stored in
+//!   a normal form: each quoted string keeps its place (a string of more than 255 octets becomes
+//!   strings of 255 and the rest), a `\DDD` escape of a printable ASCII character becomes the
+//!   character (`"\065BC"` is stored as `"ABC"`), a character outside ASCII and a control octet
+//!   become `\DDD` escapes, an escape above 255 is taken modulo 256 (`"\999"` is stored as
+//!   `"\231"`), an escape of another character is the character (`"a\qb"` is stored as
+//!   `"aqb"`), and `\"`, `\\` and the `\DDD` of other octets stay as they are. Any other content
+//!   (`plain`, `"open`, `"a" b`) is stored as sent without spaces at its ends and published as
+//!   one character-string of its text, with its backslash escapes read (`a\065` is published as
+//!   `"aA"`, `a\b` as `"ab"`) and a backslash at the end dropped. Empty content, bare or `""`,
+//!   answers `400`, code 9007, "Content for TXT record is invalid.";
+//! - names and host names (CNAME, MX, NS, PTR `content`, the SRV `data.target`) sent in upper
+//!   case or with a final dot are stored in lower case without it; an HTTPS or SVCB target is
+//!   stored with a final dot; `.` stays `.` (a null MX, an SRV or HTTPS target); an AAAA address
+//!   is stored in lower case; a CAA value outside ASCII is stored as `\DDD` escapes and a
+//!   backslash in it is dropped; a TLSA `certificate` and an SSHFP `fingerprint` keep their
+//!   case; the formatted `content` of CAA (`flags tag "value"`), SRV (`weight port target`),
+//!   TLSA (`usage selector matching_type certificate`), SSHFP (`algorithm type fingerprint`)
+//!   and HTTPS and SVCB (`priority target value`) is as the mock writes it;
+//! - a name that does not end with the zone's is taken as relative to it;
+//! - a `ttl` of 0, a create without `ttl`, and any `ttl` on a proxied record are stored as 1
+//!   (automatic); a `ttl` of 59 or 86401 answers `400`, code 9021, "TTL must be between 60 and
+//!   86400 seconds, or 1 for Automatic.";
+//! - refusals: an A without an address, code 9005; a type the API does not know, code 9002;
+//!   `proxied` on a type other than A, AAAA and CNAME, code 9004; an MX without `priority`, code
+//!   9100; a CNAME, MX, NS or PTR target that is not a host name, code 9007; a CAA without its
+//!   `data` fields, code 9101; a second CNAME at a name, or a CNAME next to an A, code 81053;
+//!   a record that exists (same zone, name, type and content), code 81058; a `per_page`
+//!   outside 1 to 5000000, code 9205;
+//! - a `PATCH` that names another type or another name is applied;
+//! - a record path under a zone identifier of 32 hex digits the API does not know answers
+//!   `403`, code `10000`, "Authentication error" (for the record listing and the create, under a
+//!   random identifier and under the identifier of a zone deleted two seconds before; the
+//!   update and the delete are mocked alike); an identifier that is not hex answers `404`, code
+//!   7003. [`Control::set_unknown_zone_not_found`] makes every unknown identifier answer the
+//!   `404`, for the client's handling of it;
+//! - a delete and a `PATCH` of an unknown record answer `404`, code 81044, "Record does not
+//!   exist.";
+//! - a wrong token answers `401`, code 1000, "Invalid API Token" (observed on
+//!   `/user/tokens/verify`; the code on the record paths was not observed);
 //! - the page count of an empty listing is `0`, and a page past the end of a listing that has
-//!   items states `count` 0, `total_count` 0 and `total_pages` 1;
-//! - a delete of an unknown record answers `404` (the code, `81044`, is not observed);
-//! - observed on 2026-12-07 (plain requests): a quoted string of more than 255 octets is stored
-//!   as strings of 255 and the rest; empty TXT content, bare or `""`, answers `400`, code
-//!   `9007`, "Content for TXT record is invalid."; a `ttl` of 59 or 86401 answers `400`, code
-//!   `9021`, "TTL must be between 60 and 86400 seconds, or 1 for Automatic."; a `ttl` of 0, and
-//!   a create without `ttl`, are stored as 1 (automatic).
+//!   items states `count` 0, `total_count` 0 and `total_pages` 1.
 //!
-//! Answers this mock invents because the documentation is silent (the schema names only the
-//! failure class `4XX` for every call). A test that depends on one of them proves only how the
-//! client handles that answer, not that the provider gives it:
+//! Where the mock is simpler than the API, or invents (a test that depends on one of these
+//! proves only how the client handles it, not that the provider does so):
 //!
-//! - a missing or wrong token answers `401`, code `10000`;
-//! - a create of a record that exists (same zone, name, type and content) answers `400`, code
-//!   `81058` (the client does not read the code: it reads again after any refused create);
-//! - a create that breaks the documented rules (name outside the zone, a missing field)
-//!   answers `400`, code `9000`; TXT content in double quotes that is not a sequence of quoted
-//!   strings with no escape but `\"`, `\\` and `\DDD` (no other form was tried against the API)
-//!   answers `400`, code `9007`, as empty content does;
-//! - a `per_page` outside the documented range answers `400`, code `9000`;
+//! - the API lists the records of one name and type newest first; the mock lists them in the
+//!   order they were created (the client does not depend on the order);
 //! - a zone that is not `active` is listed with its status and its record paths answer as
-//!   usual;
-//! - a host name in `content` or `data.target` must be lowercase letters, digits, `-`, `_` and
-//!   `*` in dot-separated labels, without a trailing dot (stricter than "a valid hostname"); a
-//!   TLSA `certificate` must be non-empty hex; a request that sends `content` for CAA, SRV or
-//!   TLSA, a record type other than A, AAAA, CAA, CNAME, MX, NS, PTR, SRV, TLSA and TXT, a
-//!   `proxied: true` on a type other than A, AAAA and CNAME, a TTL other than `1` on a proxied
-//!   record, a second CNAME at a name, or a `PATCH` that names another type or a name other
-//!   than the record's answers `400`, code `9000` (the mock does not rename records; that
-//!   refusal is invented like the others and says nothing about what the API does with such
-//!   a `PATCH`);
-//! - the formatted `content` of a CAA record is `<flags> <tag> "<value>"`, of a TLSA record
-//!   `<usage> <selector> <matching type> <certificate>` (the SRV form, `<weight> <port>
-//!   <target>`, is the one of the provider's record type reference);
-//! - a listed record carries `data` only for the types that take it;
-//! - a `PATCH` of an unknown record answers `404`, code `81044`.
+//!   usual (no such zone was observed);
+//! - the mock takes `tags`, which a Free-plan zone refuses (`400`, code 9300, "DNS record has 1
+//!   tags, exceeding the quota of 0."), as a plan with a tag quota would;
+//! - a host name must be letters, digits, `-`, `_` and `*` in dot-separated labels (stricter
+//!   than "a valid hostname"); a TLSA `certificate` and an SSHFP `fingerprint` must be
+//!   non-empty hex; other malformed `data` answers `400`, code 9000;
+//! - a proxied record is published with its own content: the name servers answer it with the
+//!   provider's own addresses and TTL 300 (observed on 2026-12-08), which the mock has not;
+//! - a listed record carries `data` only for the types that take it.
 //!
 //! Error texts are invented.
 //!
@@ -95,13 +106,13 @@
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`CloudflareMock::changes`], each record of a name and type grouped into one rrset, and a
-//! [`link`](crate::link::link) serves them over DNS. The published form of a record: its
-//! `content` (TXT content without double quotes as one quoted string, see above; in pieces of
-//! 255 octets when it is longer, which is invented), a host name with the trailing dot added (CNAME, NS, PTR), MX as
-//! `<priority> <host>.`, SRV as `<priority> <weight> <port> <target>.`; the TTL of the set is the
-//! smallest TTL of its records, none when every record's TTL is automatic (`1`). A proxied
-//! record is published with its own content (the mock has no proxy addresses), and the status of
-//! a zone does not change what is published. [`Control::reset`] returns the mock to its seed.
+//! `link::link` serves them over DNS. The published form of a record: its
+//! `content` (TXT content that is not a sequence of quoted strings as one quoted string, see
+//! above; in pieces of 255 octets when it is longer, which is invented), a host name with the
+//! trailing dot added (CNAME, NS, PTR), MX as `<priority> <host>.`, SRV as `<priority> <weight>
+//! <port> <target>.`; the TTL of the set is the smallest TTL of its records, none when every
+//! record's TTL is automatic (`1`). A proxied record is published with its own content (see
+//! above), and the status of a zone does not change what is published. [`Control::reset`] returns the mock to its seed.
 
 // Handlers return finished HTTP answers as their error values and hand them straight to axum;
 // boxing them would only add noise.
@@ -226,8 +237,8 @@ impl Record {
                     host(&target)
                 )
             }
-            "TXT" if !self.content.trim_start().starts_with('"') => {
-                let text: Vec<u8> = self.content.bytes().filter(|b| *b != b'\\').collect();
+            "TXT" if quoted_normal(self.content.trim()).is_none() => {
+                let text = unquoted_octets(&self.content);
                 let strings: Vec<String> = text.chunks(255).map(quoted).collect();
                 if strings.is_empty() {
                     "\"\"".to_owned()
@@ -705,8 +716,12 @@ fn bad_request(message: &str) -> Response {
 
 /// The answer of a record path under a zone identifier the mock does not know (module
 /// documentation).
-fn unknown_zone(inner: &Inner) -> Response {
-    if inner.unknown_zone_not_found {
+fn unknown_zone(inner: &Inner, zone: &str) -> Response {
+    // Observed against the live API on 2026-12-08: a zone path whose identifier is not hex is
+    // answered `404`, code 7003, "Could not route to ..., perhaps your object identifier is
+    // invalid?"; one of 32 hex digits that is no zone `403`, code 10000.
+    let hex = zone.len() == 32 && zone.bytes().all(|b| b.is_ascii_hexdigit());
+    if inner.unknown_zone_not_found || !hex {
         failure(StatusCode::NOT_FOUND, 7003, "No route for the URI")
     } else {
         failure(StatusCode::FORBIDDEN, 10000, "Authentication error")
@@ -730,11 +745,9 @@ fn authenticate(inner: &Inner, headers: &HeaderMap) -> Result<(), Response> {
         .and_then(|value| value.to_str().ok())
     {
         Some(got) if got == want => Ok(()),
-        _ => Err(failure(
-            StatusCode::UNAUTHORIZED,
-            10000,
-            "Authentication error",
-        )),
+        // Observed against the live API on 2026-12-08 for a wrong token on
+        // `/user/tokens/verify`: `401`, code 1000, "Invalid API Token" (module documentation).
+        _ => Err(failure(StatusCode::UNAUTHORIZED, 1000, "Invalid API Token")),
     }
 }
 
@@ -750,7 +763,14 @@ fn paging(
             .parse::<usize>()
             .ok()
             .filter(|n| (min..=max).contains(n))
-            .ok_or_else(|| bad_request("per_page is out of range"))?,
+            // Observed against the live API on 2026-12-08 for 0 and 5000001: code 9205.
+            .ok_or_else(|| {
+                failure(
+                    StatusCode::BAD_REQUEST,
+                    9205,
+                    &format!("per_page must be a number between {min} and {max}."),
+                )
+            })?,
     };
     let page = match query.get("page") {
         None => 1,
@@ -828,7 +848,7 @@ async fn records_list(
         return response;
     }
     if inner.zone(&zone).is_none() {
-        return unknown_zone(&inner);
+        return unknown_zone(&inner, &zone);
     }
     let (per_page, page) = match paging(&query, inner.page_cap, (1, 5_000_000, 100)) {
         Ok(paging) => paging,
@@ -868,18 +888,26 @@ fn quoted(bytes: &[u8]) -> String {
     out
 }
 
-/// TXT content as the mock stores it (module documentation): content without double quotes
-/// without spaces at its ends; quoted character strings of at most 255 octets each in their
-/// normal form, a longer one split. `None` for
-/// content the mock refuses.
+/// TXT content as the mock stores it (module documentation): content that is a sequence of
+/// quoted strings in its normal form, each string of at most 255 octets (a longer one split);
+/// any other content as sent, without spaces at its ends. `None` for content the mock refuses:
+/// empty content, bare or `""`.
 fn stored_txt_content(content: &str) -> Option<String> {
     let trimmed = content.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == "\"\"" {
         return None;
     }
+    // Observed on 2026-12-08: content that is not a sequence of quoted strings (`"open`, `"a" b`)
+    // is stored as sent and served as one string of its text.
+    Some(quoted_normal(trimmed).unwrap_or_else(|| trimmed.to_owned()))
+}
+
+/// The normal form of content that is a sequence of quoted strings, `None` for other content.
+// Observed on 2026-12-07: one quoted string of 300 octets is stored as two, of 255 and 45 octets;
+// on 2026-12-08: `"a\qb"` is stored as `"aqb"` and `"\999"` as `"\231"`.
+fn quoted_normal(trimmed: &str) -> Option<String> {
     if !trimmed.starts_with('"') {
-        // Observed on 2026-12-07: spaces at the ends of unquoted content are dropped.
-        return Some(trimmed.to_owned());
+        return None;
     }
     let mut strings = Vec::new();
     let mut rest = trimmed;
@@ -889,21 +917,21 @@ fn stored_txt_content(content: &str) -> Option<String> {
         loop {
             match chars.next()? {
                 '"' => break,
-                '\\' => match chars.next()? {
-                    c @ ('"' | '\\') => octets.push(u8::try_from(c).ok()?),
-                    d if d.is_ascii_digit() => {
-                        let digits: String = [Some(d), chars.next(), chars.next()]
+                '\\' => {
+                    let c = chars.next()?;
+                    if c.is_ascii_digit() {
+                        let digits: String = [Some(c), chars.next(), chars.next()]
                             .into_iter()
                             .collect::<Option<String>>()?;
-                        octets.push(digits.parse::<u8>().ok()?);
+                        let value = digits.parse::<u16>().ok()?;
+                        octets.push(u8::try_from(value % 256).ok()?);
+                    } else {
+                        octets.extend(c.to_string().bytes());
                     }
-                    _ => return None,
-                },
+                }
                 c => octets.extend(c.to_string().bytes()),
             }
         }
-        // Observed on 2026-12-07: one quoted string of 300 octets is stored as two, of 255 and
-        // 45 octets.
         if octets.is_empty() {
             strings.push(quoted(&octets));
         }
@@ -912,16 +940,43 @@ fn stored_txt_content(content: &str) -> Option<String> {
         }
         rest = chars.as_str().trim_start();
     }
-    // Observed on 2026-12-07: `""` alone is refused like empty content.
-    if strings.len() == 1 && strings.first().is_some_and(|s| s == "\"\"") {
-        return None;
-    }
     Some(strings.join(" "))
+}
+
+/// The octets of content that is not a sequence of quoted strings, as the name servers serve
+/// it: its text with each backslash escape read as the octet it names (three digits: the value;
+/// any other character: itself), and a backslash at the end dropped.
+// Observed on 2026-12-08: unquoted `a\\b`, `a\"b`, `a\065`, `zw-end\` and `\bzw` were served as
+// `a\b`, `a"b`, `aA`, `zw-end` and `bzw`.
+fn unquoted_octets(content: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = content.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        match rest {
+            [d1, d2, d3, tail @ ..] if [d1, d2, d3].iter().all(|d| d.is_ascii_digit()) => {
+                let value =
+                    u16::from(d1 - b'0') * 100 + u16::from(d2 - b'0') * 10 + u16::from(d3 - b'0');
+                out.push(u8::try_from(value % 256).unwrap_or_default());
+                rest = tail;
+            }
+            [c, tail @ ..] => {
+                out.push(*c);
+                rest = tail;
+            }
+            [] => break,
+        }
+    }
+    out
 }
 
 /// The record types this mock accepts in a write.
 const WRITABLE: &[&str] = &[
-    "A", "AAAA", "CAA", "CNAME", "MX", "NS", "PTR", "SRV", "TLSA", "TXT",
+    "A", "AAAA", "CAA", "CNAME", "HTTPS", "MX", "NS", "PTR", "SRV", "SSHFP", "SVCB", "TLSA", "TXT",
 ];
 
 /// A host name as this mock accepts it (see the module documentation).
@@ -957,7 +1012,29 @@ fn formatted(rtype: &str, data: &Value) -> Option<String> {
             let weight = data_number(data, "weight", 65_535)?;
             let port = data_number(data, "port", 65_535)?;
             let target = data.get("target").and_then(Value::as_str)?;
-            valid_host(target).then(|| format!("{weight} {port} {target}"))
+            (valid_host(target) || target == ".").then(|| format!("{weight} {port} {target}"))
+        }
+        // Observed on 2026-12-08: `<algorithm> <type> <fingerprint>`, the fingerprint as sent.
+        "SSHFP" => {
+            let algorithm = data_number(data, "algorithm", 255)?;
+            let fp_type = data_number(data, "type", 255)?;
+            let fingerprint = data.get("fingerprint").and_then(Value::as_str)?;
+            (!fingerprint.is_empty() && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| format!("{algorithm} {fp_type} {fingerprint}"))
+        }
+        // Observed on 2026-12-08: `<priority> <target> <value>`, the value as sent.
+        "HTTPS" | "SVCB" => {
+            let priority = data_number(data, "priority", 65_535)?;
+            let target = data.get("target").and_then(Value::as_str)?;
+            let value = data.get("value").and_then(Value::as_str)?;
+            let host = target.strip_suffix('.').unwrap_or(target);
+            (target == "." || valid_host(host)).then(|| {
+                if value.is_empty() {
+                    format!("{priority} {target}")
+                } else {
+                    format!("{priority} {target} {value}")
+                }
+            })
         }
         "TLSA" => {
             let usage = data_number(data, "usage", 255)?;
@@ -978,7 +1055,11 @@ fn formatted(rtype: &str, data: &Value) -> Option<String> {
 fn validate_fields(record: &mut Record) -> Result<(), Response> {
     let rtype = record.rtype.as_str();
     if !WRITABLE.contains(&rtype) {
-        return Err(bad_request("this record type is not supported by the mock"));
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            9002,
+            &format!("DNS record type \"{rtype}\" is invalid."),
+        ));
     }
     // Observed on 2026-12-07: a `ttl` of 0 is stored as 1 (automatic); 59 and 86401 are
     // refused with code 9021 and this message.
@@ -992,13 +1073,17 @@ fn validate_fields(record: &mut Record) -> Result<(), Response> {
             "TTL must be between 60 and 86400 seconds, or 1 for Automatic.",
         ));
     }
+    // Observed against the live API on 2026-12-08: `proxied` on an MX is refused (code 9004),
+    // and a proxied A created with `ttl` 120 is stored with 1 (automatic).
     if record.proxied {
         if !matches!(rtype, "A" | "AAAA" | "CNAME") {
-            return Err(bad_request("this record type cannot be proxied"));
+            return Err(failure(
+                StatusCode::BAD_REQUEST,
+                9004,
+                "This record type cannot be proxied.",
+            ));
         }
-        if record.ttl != 1 {
-            return Err(bad_request("the TTL of a proxied record is automatic"));
-        }
+        record.ttl = 1;
     }
     if rtype == "TXT" {
         let Some(stored) = stored_txt_content(&record.content) else {
@@ -1011,19 +1096,94 @@ fn validate_fields(record: &mut Record) -> Result<(), Response> {
         };
         record.content = stored;
     }
-    let content = record.content.as_str();
-    let valid = match rtype {
-        "A" => content.parse::<std::net::Ipv4Addr>().is_ok(),
-        "AAAA" => content.parse::<std::net::Ipv6Addr>().is_ok(),
-        "CNAME" | "NS" | "PTR" => valid_host(content),
-        "MX" => valid_host(content) && record.priority.is_some(),
-        _ => true,
-    };
-    if !valid {
-        return Err(bad_request("the content is not valid for the record type"));
+    // Observed on 2026-12-07 (plain requests, module documentation): host names are stored in
+    // lower case without a final dot, whether sent with one or in upper case, and an AAAA
+    // address in its lower-case form.
+    if matches!(rtype, "CNAME" | "NS" | "PTR" | "MX") && record.content != "." {
+        record.content = normalize(&record.content);
     }
-    if matches!(rtype, "CAA" | "SRV" | "TLSA") {
+    if rtype == "AAAA"
+        && let Ok(address) = record.content.parse::<std::net::Ipv6Addr>()
+    {
+        record.content = address.to_string();
+    }
+    if matches!(rtype, "SRV" | "HTTPS" | "SVCB")
+        && let Some(target) = record
+            .data
+            .as_mut()
+            .and_then(|d| d.get_mut("target"))
+            .filter(|t| t.is_string())
+    {
+        let sent = target.as_str().unwrap_or_default();
+        // Observed on 2026-12-08: an HTTPS or SVCB target is stored with a final dot, an SRV
+        // target without one; `.` stays `.`.
+        let host = match (sent, rtype) {
+            (".", _) => ".".to_owned(),
+            (_, "SRV") => normalize(sent),
+            _ => format!("{}.", normalize(sent)),
+        };
+        *target = Value::String(host);
+    }
+    // Observed on 2026-12-08: a CAA value outside ASCII is stored as `\DDD` escapes, and a
+    // backslash in it is dropped.
+    if rtype == "CAA"
+        && let Some(value) = record
+            .data
+            .as_mut()
+            .and_then(|d| d.get_mut("value"))
+            .filter(|v| v.is_string())
+    {
+        let sent = value.as_str().unwrap_or_default();
+        let mut stored = String::new();
+        for b in sent.bytes().filter(|b| *b != b'\\') {
+            if b.is_ascii() {
+                stored.push(char::from(b));
+            } else {
+                stored.push_str(&format!("\\{b:03}"));
+            }
+        }
+        *value = Value::String(stored);
+    }
+    let content = record.content.as_str();
+    // Observed against the live API on 2026-12-08: the codes and messages of these refusals.
+    match rtype {
+        "A" if content.parse::<std::net::Ipv4Addr>().is_err() => {
+            return Err(failure(
+                StatusCode::BAD_REQUEST,
+                9005,
+                "Content for A record must be a valid IPv4 address.",
+            ));
+        }
+        "AAAA" if content.parse::<std::net::Ipv6Addr>().is_err() => {
+            return Err(bad_request("the content is not valid for the record type"));
+        }
+        "MX" if record.priority.is_none() => {
+            return Err(failure(
+                StatusCode::BAD_REQUEST,
+                9100,
+                "priority is a required field.",
+            ));
+        }
+        "CNAME" | "NS" | "PTR" | "MX"
+            if !(valid_host(content) || (rtype == "MX" && content == ".")) =>
+        {
+            return Err(failure(
+                StatusCode::BAD_REQUEST,
+                9007,
+                &format!("Content for {rtype} record is invalid."),
+            ));
+        }
+        _ => {}
+    }
+    if matches!(rtype, "CAA" | "SRV" | "TLSA" | "SSHFP" | "HTTPS" | "SVCB") {
         let Some(content) = record.data.as_ref().and_then(|d| formatted(rtype, d)) else {
+            if rtype == "CAA" {
+                return Err(failure(
+                    StatusCode::BAD_REQUEST,
+                    9101,
+                    "flags is a required data field.",
+                ));
+            }
             return Err(bad_request("the data is not valid for the record type"));
         };
         record.content = content;
@@ -1050,8 +1210,12 @@ fn validate_neighbors(inner: &Inner, record: &Record) -> Result<(), Response> {
             || (other == "NS" && rtype != "NS")
     });
     if clash {
-        return Err(bad_request(
-            "the record cannot exist next to the other records of the name",
+        // Observed against the live API on 2026-12-08 for a second CNAME at a name and a CNAME
+        // next to an A: `400`, code 81053.
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            81053,
+            "An A, AAAA, or CNAME record with that host already exists.",
         ));
     }
     if others.iter().any(|r| {
@@ -1078,8 +1242,13 @@ fn apply_body(record: &mut Record, body: &Value) -> Result<(), Response> {
         match key.as_str() {
             "type" | "name" => {}
             "content" => {
-                if matches!(record.rtype.as_str(), "CAA" | "SRV" | "TLSA") {
-                    return Err(bad_request("content is read-only for this record type"));
+                // Observed on 2026-12-08: a CAA create with `content` and no `data` is refused
+                // for its missing `data` fields; the `content` of these types is not read.
+                if matches!(
+                    record.rtype.as_str(),
+                    "CAA" | "SRV" | "TLSA" | "SSHFP" | "HTTPS" | "SVCB"
+                ) {
+                    continue;
                 }
                 record.content = value
                     .as_str()
@@ -1146,7 +1315,7 @@ async fn record_create(
         return response;
     }
     let Some(zone_name) = inner.zone(&zone).map(|z| z.name.clone()) else {
-        return unknown_zone(&inner);
+        return unknown_zone(&inner, &zone);
     };
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
         return bad_request("the body is not JSON");
@@ -1155,12 +1324,22 @@ async fn record_create(
     let (Some(rtype), Some(name)) = (body["type"].as_str(), body["name"].as_str()) else {
         return bad_request("type and name are required");
     };
-    if !matches!(rtype, "CAA" | "SRV" | "TLSA") && body["content"].as_str().is_none() {
+    let with_data = matches!(rtype, "CAA" | "SRV" | "TLSA" | "SSHFP" | "HTTPS" | "SVCB");
+    if !with_data && body["content"].as_str().is_none() {
+        if rtype == "A" {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                9005,
+                "Content for A record must be a valid IPv4 address.",
+            );
+        }
         return bad_request("content is required");
     }
-    let name = normalize(name);
+    // Observed against the live API on 2026-12-08: a name that does not end with the zone's is
+    // taken as relative to it (`zwprobe-outside.invalid` became `zwprobe-outside.invalid.<zone>`).
+    let mut name = normalize(name);
     if name != zone_name && !name.ends_with(&format!(".{zone_name}")) {
-        return bad_request("the name is outside the zone");
+        name = format!("{name}.{zone_name}");
     }
     if !name.is_ascii() {
         return bad_request("names are in Punycode");
@@ -1196,7 +1375,7 @@ async fn record_update(
         return response;
     }
     if inner.zone(&zone).is_none() {
-        return unknown_zone(&inner);
+        return unknown_zone(&inner, &zone);
     }
     let Some(index) = inner
         .records
@@ -1209,17 +1388,21 @@ async fn record_update(
         return bad_request("the body is not JSON");
     };
     let mut record = inner.records[index].clone();
-    if body
-        .get("type")
-        .is_some_and(|t| t.as_str() != Some(record.rtype.as_str()))
-    {
-        return bad_request("the type of a record cannot change");
+    // Observed against the live API on 2026-12-08: a `PATCH` naming another type (A to AAAA,
+    // with a new `content`) or another name was applied.
+    if let Some(rtype) = body.get("type").and_then(Value::as_str) {
+        record.rtype = rtype.to_owned();
     }
-    if body
-        .get("name")
-        .is_some_and(|n| n.as_str().map(normalize).as_deref() != Some(record.name.as_str()))
-    {
-        return bad_request("the mock does not rename records");
+    if let Some(name) = body.get("name").and_then(Value::as_str) {
+        let zone_name = inner
+            .zone(&zone)
+            .map(|z| z.name.clone())
+            .unwrap_or_default();
+        let mut name = normalize(name);
+        if name != zone_name && !name.ends_with(&format!(".{zone_name}")) {
+            name = format!("{name}.{zone_name}");
+        }
+        record.name = name;
     }
     if let Err(response) = apply_body(&mut record, &body)
         .and_then(|()| validate_fields(&mut record))
@@ -1244,7 +1427,7 @@ async fn record_delete(
         return response;
     }
     if inner.zone(&zone).is_none() {
-        return unknown_zone(&inner);
+        return unknown_zone(&inner, &zone);
     }
     let published = inner.published();
     let before = inner.records.len();
@@ -1263,6 +1446,37 @@ mod tests {
     use super::{Record, page_of, stored_txt_content, validate_fields};
     use axum::http::StatusCode;
     use serde_json::json;
+
+    /// Host names and AAAA addresses as the probe of 2026-12-07 saw them stored: lower case,
+    /// without the final dot.
+    #[test]
+    fn host_names_are_stored_as_observed() {
+        for (rtype, sent, stored) in [
+            ("CNAME", "TARGET.EXAMPLE.NET.", "target.example.net"),
+            ("NS", "NS1.EXAMPLE.NET", "ns1.example.net"),
+            ("PTR", "PTR1.Example.Net.", "ptr1.example.net"),
+            ("AAAA", "2001:DB8::AB", "2001:db8::ab"),
+        ] {
+            let mut record = Record {
+                rtype: rtype.into(),
+                content: sent.into(),
+                ttl: 60,
+                ..Record::bare()
+            };
+            assert!(validate_fields(&mut record).is_ok(), "{rtype} {sent}");
+            assert_eq!(record.content, stored, "{rtype} {sent}");
+        }
+        let mut srv = Record {
+            rtype: "SRV".into(),
+            ttl: 60,
+            data: Some(
+                json!({"priority": 10, "weight": 5, "port": 5060, "target": "SIP1.EXAMPLE.NET."}),
+            ),
+            ..Record::bare()
+        };
+        assert!(validate_fields(&mut srv).is_ok());
+        assert_eq!(srv.content, "5 5060 sip1.example.net");
+    }
 
     /// The TTL ladder of 2026-12-07: 0 is stored as 1 (automatic), 59 and 86401 are refused,
     /// 60 and 86400 are kept.
@@ -1320,9 +1534,15 @@ mod tests {
         for sent in ["", "\"\""] {
             assert_eq!(stored_txt_content(sent), None, "{sent}");
         }
-        // Refusals the mock invents: forms that were not tried.
-        for sent in [r#""open"#, r#""a" b"#, r#""a\qb""#, r#""\999""#] {
-            assert_eq!(stored_txt_content(sent), None, "{sent}");
+        // Observed on 2026-12-08: content that is not a sequence of quoted strings is stored as
+        // sent; an unknown escape is the character, an escape above 255 is taken modulo 256.
+        for (sent, stored) in [
+            (r#""open"#, r#""open"#),
+            (r#""a" b"#, r#""a" b"#),
+            (r#""a\qb""#, r#""aqb""#),
+            (r#""\999""#, r#""\231""#),
+        ] {
+            assert_eq!(stored_txt_content(sent).as_deref(), Some(stored), "{sent}");
         }
         // Observed on 2026-12-07: a quoted string of 300 octets is stored as 255 and 45.
         assert_eq!(
@@ -1343,6 +1563,13 @@ mod tests {
             ("caf\u{e9}", r#""caf\195\169""#),
             (r#""a\\b""#, r#""a\\b""#),
             (r#""part one" "part two""#, r#""part one" "part two""#),
+            // Observed on 2026-12-08.
+            (r"a\065", r#""aA""#),
+            (r"zw-end\", r#""zw-end""#),
+            (r"\bzw", r#""bzw""#),
+            ("zw\ttab", r#""zw\009tab""#),
+            (r#""open"#, r#""\"open""#),
+            (r#""a" b"#, r#""\"a\" b""#),
         ] {
             let record = Record {
                 rtype: "TXT".into(),

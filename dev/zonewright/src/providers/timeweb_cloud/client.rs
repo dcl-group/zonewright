@@ -67,6 +67,14 @@ use super::config::{self, TimewebCloudConfig, TimewebCloudCredentials};
 /// belongs to is the zone or a subdomain; one whose service belongs to another name is
 /// reported in `skipped`, because the provider states that it exists and not where.
 ///
+/// # Pacing
+///
+/// Requests are spaced by `min_request_interval_ms`, 60 ms by default: the provider refused
+/// reads after 175 within 4 s (`429` without a stated wait, `Error::RateLimited`), and a read
+/// costs two requests more than the zone has subdomains. The spacing covers the requests of this
+/// client, those of operations running at once included, and not those of another client of the
+/// same account.
+///
 /// # Subdomains and the provider's SPF record
 ///
 /// A record at a name below the zone whose leftmost label does not begin with an underscore
@@ -85,10 +93,10 @@ use super::config::{self, TimewebCloudConfig, TimewebCloudCredentials};
 /// (decided by the maintainer on 2026-12-07): the create leaves the provider's TXT record next to
 /// the CNAME. The API accepts that pair (observed on 2026-12-06: a CNAME created, and changed, at
 /// a subdomain that held the provider's record), but the client refuses a later write of that
-/// CNAME set before any request (a CNAME next to other data, RFC 1034 section 3.6.2) until the
-/// TXT record is gone; the application removes it with `delete_rrset` of the TXT rrset at that
-/// name, or `remove_txt_value`. A name that begins with an underscore, or that already is a
-/// subdomain, gets no such record.
+/// CNAME set after its read and before any write (a CNAME next to other data, RFC 1034 section
+/// 3.6.2) until the TXT record is gone; the application removes it with `delete_rrset` of the
+/// TXT rrset at that name, or `remove_txt_value`. A name that begins with an underscore, or that
+/// already is a subdomain, gets no such record.
 ///
 /// When the call that adds the subdomain ends without a usable answer, the operation ends with
 /// that error, the record asked for is not created and `Error::maybe_applied` is true; a repeat
@@ -129,8 +137,10 @@ use super::config::{self, TimewebCloudConfig, TimewebCloudCredentials};
 /// A TXT value, at both levels, is printable ASCII without `"` and `\`, with no space at
 /// either end and no two spaces in a row, of any length: what the provider was observed to
 /// store as it is sent. It refuses quotes, backslashes and text outside ASCII and trims spaces
-/// at the ends, so the client refuses those before any request (`Error::InvalidInput`). A value
-/// of more than 255 octets is served as several strings and reads back as the one value it is.
+/// at the ends, so the client refuses those (`Error::InvalidInput`), by the TXT value
+/// operations before any request and by `set_rrset` after its read and before any write. A
+/// value of more than 255 octets is served as several strings and reads back as the one value
+/// it is.
 ///
 /// An SRV rrset is written at a name that begins with the service and the protocol
 /// (`_sip._tcp.<name>`), each label beginning with an underscore, and only with the weight 0:
@@ -145,7 +155,8 @@ use super::config::{self, TimewebCloudConfig, TimewebCloudCredentials};
 /// else; every other update sends the record's TTL as read, because the provider resets a TTL
 /// an update does not state. An A record can be bound to an App Platform application (`app_id`
 /// of the create call), which the listing does not return and this client never sends; whether
-/// the provider keeps that binding through an update is not documented.
+/// the provider keeps that binding through an update is not documented, and is left to a mock
+/// test by the maintainer's decision (2026-12-08: the account has no such application).
 pub struct TimewebCloud {
     config: TimewebCloudConfig,
     /// The API.
@@ -188,6 +199,7 @@ impl TimewebCloud {
             .secret(raw)
             .message(api::error_message)
             .code(api::error_code)
+            .pacing(settings.interval)
             .build()?;
         Ok(TimewebCloud {
             api: Api::new(http, settings.api),

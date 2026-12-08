@@ -327,8 +327,8 @@ pub(super) struct Rr {
     pub(super) prio: Option<u32>,
 }
 
-/// Reads `prio`: a JSON number, as observed, or a string of digits. The string form was not
-/// observed; it is read so that another spelling of the same number does not make a whole
+/// Reads `prio`: a JSON number, as observed, `null`, as observed for AAAA records on 2026-12-07
+/// (probes `addr` and `ttl2`), or a string of digits. The string form was not observed; it is read so that another spelling of the same number does not make a whole
 /// listing unreadable. Anything else is `None`, and a record whose removal needs the number is
 /// then refused before any write (`records.rs`).
 fn number<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
@@ -356,9 +356,10 @@ where
 /// (documentation 9.18; observed on 2026-12-06 for TXT, A, CNAME and CAA records). Whether the
 /// API trims white space before it looks at the field is not documented. For double quotes:
 /// observed against the live API of reg.ru on 2026-12-06 (probe), `zone/add_txt` stores a text
-/// sent between double quotes without them, so a content of `""` may well reach the removal as
-/// an empty one. That was not tried, and the listing was never seen to state such a content; the
-/// check is local, asks nothing of the API and costs nothing.
+/// sent between double quotes without them. Observed on 2026-12-07 (probe `remove`): a removal
+/// with the `content` `""` removed both TXT records of the name, as one without a content does,
+/// and one with `" "` removed nothing (`RR_NOT_FOUND`). The listing was never seen to state a
+/// blank content; the check is local, asks nothing of the API and costs nothing.
 pub(super) fn blank_content(content: &str) -> bool {
     content.chars().all(|c| c.is_whitespace() || c == '"')
 }
@@ -397,6 +398,11 @@ enum Class {
 /// identification errors, availability errors and other errors, and 9.9 for the `TEXT_*` codes.
 /// Codes the table does not list are `Rejected`.
 ///
+/// Observed against the live API of reg.ru on 2026-12-08 (probe `login`, one `nop` each): a
+/// wrong password for the account's user name is `USER_AUTHENTICATION_FAILED` ("Login or password
+/// is incorrect."), `Auth`; a user name that does not exist is `ACCESS_DENIED_FROM_IP`,
+/// `Forbidden` (the API answers it like an address outside the account's list).
+///
 /// Observed against the live API of reg.ru on 2026-12-06 (live tests and probe), each with HTTP
 /// status 200:
 ///
@@ -432,7 +438,11 @@ enum Class {
 /// `ACCOUNT_EXCEEDED_ALLOWED_CONNECTION_RATE` was not observed. On 2026-12-07 (probe `rate`, a
 /// rested account) 300 calls of `nop` one after another without pauses, in 72 s, were all
 /// accepted: the short-window limit seen the day before is not one on the rate of `nop` alone,
-/// or was not reached, and what triggers it is not known. The client keeps its pacing.
+/// or was not reached, and what triggers it is not known. A second run on the same day (probes
+/// `rate2` and `rate`) met no refusal either: 12 zone reads 2.5 s apart in 35 s, then 300 `nop`
+/// calls in 35 s. The client keeps its pacing: the refusal of 2026-12-06 is the only one seen,
+/// and it lasted over a quarter of an hour. On 2026-12-08 (probe `rate3`) 40 `zone/add_txt`
+/// calls one after another without pauses, in 26 s, met no refusal either.
 fn classify(code: &str) -> Class {
     match code {
         "NO_USERNAME"
@@ -638,7 +648,9 @@ impl Api {
     // Observed against the live API of reg.ru on 2026-12-06 (probe): `zone/add_ns` with
     // `subdomain`, `dns_server` `ns.example.net.` and `record_number` 1 was accepted and listed
     // with the `content` `ns.example.net.` and `prio` 1: the record number is what the listing
-    // calls `prio`. Not observed: a record number of 0, and two records with one number at a name.
+    // calls `prio`. Observed on 2026-12-07 (probe `ns`): the numbers 0, 2, 2 again and 5 were
+    // accepted at one name and listed as sent, two records with one number included, and each
+    // was removed with its content and its number as `priority`.
     pub(super) async fn add_ns(
         &self,
         zone: &DomainName,
@@ -687,8 +699,10 @@ impl Api {
     // Observed against the live API of reg.ru on 2026-12-06 (probe): `zone/add_caa` with
     // `subdomain`, `flags` 0 (a JSON number), `tag` `issue` and `value` `letsencrypt.org` was
     // accepted and listed with the `content` `0 issue "letsencrypt.org"`, which both name servers
-    // served. Not observed: another tag, a flag other than 0, and a value with a space, a
-    // semicolon or a quote.
+    // served. Observed through the client on 2026-12-07 (`live_regru_assumptions`): the tags
+    // `issuewild` and `iodef`, the flags 128, and a value with a space and a `;`, each stored and
+    // served as sent. Not observed: other tags, other flags, and a value with a quote or a
+    // backslash (the client does not send those two).
     pub(super) async fn add_caa(
         &self,
         zone: &DomainName,
@@ -712,10 +726,10 @@ impl Api {
     /// when the API found nothing to remove; the callers read the zone after either answer.
     ///
     /// A `content` that is blank ([`blank_content`]: nothing but white space and double quotes) is
-    /// refused before any request: with no content the function removes every record of the type
-    /// at the name (documentation 9.18), which is never what this client means. The layers above
-    /// only ever pass the content of a record as the listing returned it; the check guards the
-    /// request itself.
+    /// refused before the request is sent: with no content the function removes every record of
+    /// the type at the name (documentation 9.18), which is never what this client means. The
+    /// layers above only ever pass the content of a record as the listing returned it; the check
+    /// guards the request itself.
     // Source: the documentation, 9.18 (`priority`: "default 0; not applicable to the removal of
     // an A record and similar records").
     // Observed against the live API of reg.ru on 2026-12-06 (probe and its cleanup run):
@@ -969,6 +983,7 @@ impl Api {
             Class::NotFound => match zone {
                 Some(zone) => Error::zone_not_found(zone.clone()),
                 None => Error::Rejected {
+                    reason: None,
                     status: Some(status),
                     detail: detail(),
                     code: provider_code(),
@@ -976,6 +991,7 @@ impl Api {
                 },
             },
             Class::Rejected => Error::Rejected {
+                reason: None,
                 status: Some(status),
                 detail: detail(),
                 code: provider_code(),

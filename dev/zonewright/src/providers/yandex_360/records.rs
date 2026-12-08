@@ -61,13 +61,20 @@
 //! domain, so the client never sends `@` in a value; a target inside the domain and the domain
 //! itself, sent absolute with the dot, were stored, listed and served as sent, for CNAME, MX,
 //! NS and SRV; a target in upper case and an AAAA address in upper case were listed in lower
-//! case; three A records of one name were listed in the order of their creates.
+//! case; three A records of one name were listed in the order of their creates. Observed
+//! against the live API of Yandex 360 on 2026-12-07 (the `tails-values` probe of plain
+//! requests): the root `.` as a CNAME `target`, an MX `exchange` (preference 0, a null MX) and
+//! an SRV `target` (`0 0 0 .`, "no service") was stored, listed and served as sent; an SRV and
+//! an NS `target` without the trailing dot were stored with one appended, as a CNAME's is.
 //!
 //! (2) NS. Observed: `{"type":"NS","name":...,"target":"ns.example.net.","ttl":300}` was
 //! answered `200` and listed with `target`; the same record with `nsdname` in place of
 //! `target`, and one with no value field, were refused with `400` "target missing". No page of
 //! the reference names the field. The NS set at the apex is not written (design section 3.4);
-//! the observed domain's listing held no NS record at the apex.
+//! the observed domain's listing held no NS record at the apex. Observed against the live API
+//! of Yandex 360 on 2026-12-07 (the `tails-values` probe): both name servers answer a question
+//! at or below a delegated name with a referral, without the AA flag, the NS set in the
+//! authority section.
 //!
 //! (3) CAA. Observed: `{"type":"CAA",...,"flag":0,"tag":"issue","value":"letsencrypt.org"}` was
 //! answered `200`, listed with the same three fields, the value without quotes, and served as
@@ -78,7 +85,7 @@
 //! - a value sent between double quotes (`"ca.example.net"`) was accepted with the quotes as
 //!   part of the value: listed escaped and without its last quote (`\"ca.example.net\`), as a
 //!   TXT text is, and served as `0 issue "\"ca.example.net\""`. So the value is sent as it
-//!   is, without quotes, and a listed value with a quote or a backslash is not read as a value;
+//!   is, without quotes, and a listed value is read in the escapes of a TXT text;
 //! - an edit with `flag`, `tag` and `value` restated and another `ttl` was `200`, listed and
 //!   served with the new TTL and the same value; an edit with another value was `200` as well;
 //!   an edit without the CAA fields was refused, `400` "flag invalid". So an edit of a CAA
@@ -90,6 +97,14 @@
 //!   (`ca.example.net; account=zwlive`, `ca.example.net zwlive`, and on 2026-12-06
 //!   `ca.example.net; account=zw-live` with the flag 128 and the tag `issuewild`).
 //!
+//! Observed against the live API of Yandex 360 on 2026-12-07 (the `tails-values` probe of plain
+//! requests): the flags 2, 64, 127, 129 and 255 were accepted and served, 256 was refused,
+//! `400` "flag invalid"; a value with a backslash inside (`ca\zwprobe`) and one with a double
+//! quote inside (`ca"zwprobe`) were stored, listed escaped as a TXT text is (`ca\\zwprobe`,
+//! `ca\"zwprobe`) and served as sent; a value with text outside ASCII (`cé.example.net`) was
+//! stored, listed and served as its A-label (`xn--c-bga.example.net`), so the client does not
+//! send text outside ASCII, which would not come back as it was given.
+//!
 //! (4) TXT. See [`read_text`] and [`unsendable_text`]: the value is sent as it is and listed
 //! in an escaped form without quotes around it.
 //!
@@ -99,12 +114,13 @@
 //! Writing stays within what was observed or documented, and `RrsetBase::can_send` refuses
 //! everything else with `Error::InvalidInput` before any write:
 //!
-//! - host names: never the root (`.`, a null MX or an SRV "no service": not observed) and never
-//!   with a backslash escape;
+//! - host names: never with a backslash escape; the root (`.`) only as a CNAME target, an MX
+//!   exchange and an SRV target (note 1), not as an NS target: observed against the live API of
+//!   Yandex 360 on 2026-12-08 (the `apex` probe), an NS record with the target `.` was stored,
+//!   and both name servers answered SERVFAIL for its name;
 //! - CAA: flag 0 to 255, one of the tags `issue`, `issuewild` and `iodef` (the API refuses
 //!   others, note 3), and a value of printable ASCII without a space (refused by the API, note
-//!   3), `"` and `\` (stored as part of the value, or not observed), not empty. A flag other than
-//!   0, 1 and 128 was not tried; it is sent, and a refusal is the API's (`Error::Rejected`);
+//!   3), not empty and not ending with `"` (the listing drops a last quote, note 3);
 //! - TXT: what [`unsendable_text`] refuses.
 //!
 //! The API documents no disabled record, no comment and no other attribute the model does not
@@ -113,10 +129,10 @@
 //! record (design section 3.6). An edit that changes only the TTL states the record's value
 //! again, as a create would state it ([`kept_fields`]): the fields as they were read, except
 //! the `text` of a TXT record, which the listing states escaped and a write takes as it is, so
-//! the edit sends the decoded text. A TXT record whose listed text the client cannot decode,
-//! and a CAA record whose listed value holds a quote or a backslash, cannot be given another
-//! TTL: the write is refused with `Error::InvalidInput` before any request, and the set has to
-//! be deleted and created again.
+//! the edit sends the decoded text, and so does the edit of a CAA record with its value. A TXT
+//! or CAA record whose listed text the client cannot decode cannot be given another
+//! TTL: the write is refused with `Error::InvalidInput` after the read and before any write, and
+//! the set has to be deleted and created again.
 
 use std::collections::BTreeMap;
 
@@ -141,13 +157,13 @@ use super::client::Yandex360;
 /// text it does not touch. TXT text has this API's own form and is read by [`read_text`].
 const NOT_TXT: TxtDialect = TxtDialect::Raw;
 
-/// The longest TXT value the client sends, in octets: one character-string.
+/// The longest TXT value the client sends, in octets: one character-string, the API's limit.
 // Observed against the live API of Yandex 360 on 2026-12-06 (a create of a TXT record with a
-// text of 300 letters `a`): refused, `400`, code 3, "Некорректный запрос.". The longest text
-// seen in a listing had 239 characters (a DKIM key made in the provider's console). Where
-// between the two the limit lies was not probed, and whether it counts octets or characters
-// is not known either; 255 octets is the length of one character-string, which is as far as
-// the client goes.
+// text of 300 letters `a`): refused, `400`, code 3, "Некорректный запрос.". Observed against the
+// live API of Yandex 360 on 2026-12-07 (the `tails-txt` probe of plain requests): 255 octets (127
+// two-octet characters and one ASCII letter) were stored and served; 256, 257, 270 and 299 ASCII
+// letters, and 128 two-octet characters (256 octets), were refused the same way. The limit
+// counts octets.
 const MAX_TEXT: usize = 255;
 
 /// The CAA tags the client sends: those the API was seen to accept.
@@ -262,11 +278,10 @@ fn read_srv(fields: &Fields) -> RecordData {
 
 /// CAA: `flag`, `tag` and the value in `value`.
 ///
-/// The value is the property value itself, without quotes, as the API was seen to list it. A
-/// value with quotes around it, the form the pages describe, is read as quoted text. A value
-/// without quotes around it that holds a quote or a backslash is kept as non-canonical data:
-/// the API lists a quote of the value escaped and drops a last one (module documentation, note
-/// 3), so such a listing does not state the value whole.
+/// The value is the property value itself, without quotes around it, in the escaped form of a
+/// listed TXT text ([`read_text`]): `\"` is a quote and `\\` a backslash of the value. A value
+/// that is not in that form (a quote without its backslash, the escaped form of a value that
+/// ended with a quote, whose last quote the listing drops) is kept as non-canonical data.
 // Source: Create, List: `flag` ("flag for a CAA record", an integer), `tag` ("tag for a CAA
 // record"), `value` ("a CAA record enclosed in double quotes, for example `"ca.example.net"`").
 // Observed against the live API of Yandex 360 on 2026-12-06 (module documentation, note 3): a
@@ -279,26 +294,27 @@ fn read_caa(fields: &Fields) -> RecordData {
     let Some(flag) = Fields::number_of(fields.flag.as_ref()) else {
         return opaque();
     };
-    if value.starts_with('"') {
-        return RecordData::from_provider(
-            RecordType::CAA,
-            &format!("{flag} {tag} {value}"),
-            None,
-            NOT_TXT,
-        );
-    }
     let Ok(flags) = u8::try_from(flag) else {
         return opaque();
     };
-    if value.contains(['"', '\\']) {
+    let Some(decoded) = caa_value(value) else {
         return opaque();
-    }
+    };
     let caa = Caa {
         flags,
         tag: tag.to_owned(),
-        value: value.as_bytes().to_vec(),
+        value: decoded.into_bytes(),
     };
     caa.to_data().unwrap_or_else(|_| opaque())
+}
+
+/// The value of a listed CAA record, decoded from the listing's escaped form ([`read_text`]):
+/// `None` for text that is not in that form or does not decode to text.
+// Observed against the live API of Yandex 360 on 2026-12-07 (module documentation, note 3): a
+// CAA value is listed in the escapes of a TXT text.
+fn caa_value(listed: &str) -> Option<String> {
+    let decoded = read_text(listed)?;
+    decoded.as_str().map(str::to_owned)
 }
 
 /// TXT: the value in `text`, in the listing's escaped form ([`read_text`]); text that is not in
@@ -338,9 +354,11 @@ fn read_txt(fields: &Fields) -> RecordData {
 // So the name servers serve the octets that were sent, and the listing states them in the
 // escapes of zone-file text without the quotes around it. The last row is the exception: the
 // listed form of a text that ends with a quote lacks that quote and ends with a lone
-// backslash, while the name servers serve the text whole. One sample does not show what the
-// API does with two quotes at the end, so such text is not decoded.
-// An escape of another character (`\;`) was not observed; it is read as that character, its
+// backslash, while the name servers serve the text whole. Observed against the live API of
+// Yandex 360 on 2026-12-07 (the `tails-txt` probe): `a""` was listed as `a\"\`, its last quote
+// dropped in the same way; such text is not decoded.
+// The listing states `;` as it is (`zwprobe;`, 2026-12-07). An escape of another character
+// (`\;`) was not observed; it is read as that character, its
 // meaning in zone-file text.
 pub(super) fn read_text(listed: &str) -> Option<Txt> {
     let bytes = listed.as_bytes();
@@ -378,19 +396,27 @@ pub(super) fn read_text(listed: &str) -> Option<Txt> {
 /// Why the client does not send `value` as the text of a TXT record, or `None` when it does.
 ///
 /// Sent is what the API was seen to store, list and serve unchanged, octet for octet: 1 to
-/// 255 octets of valid UTF-8, without a control character, without white space at either end
-/// and without a quote at the end. Spaces inside, semicolons, quotes and backslashes elsewhere
-/// and text outside ASCII are all sent as they are.
+/// 255 octets of valid UTF-8, without white space at either end and without a quote at the end.
+/// Spaces, tabs, newlines and the control characters U+0001 to U+001F inside, semicolons,
+/// quotes and backslashes elsewhere and text outside ASCII are all sent as they are; U+0000,
+/// U+007F and the controls U+0080 to U+009F, which were not tried, are refused.
 // Observed against the live API of Yandex 360 on 2026-12-06 (creates of TXT records, the
 // listing afterwards and the name servers' answers; see [`read_text`] for the texts that came
 // back unchanged):
 // - ` lead and trail ` (a space at each end) was stored, listed and served as
 //   `lead and trail`: the API removes spaces at the ends, so the value would not be the one
-//   asked for. Other white space at the ends was not tried and is refused with it;
+//   asked for. A tab at either end was removed the same way (2026-12-07); other white space
+//   at the ends was not tried and is refused with them;
 // - `"quoted"` was served whole but listed as `\"quoted\`, without its last quote, so a value
 //   that ends with a quote cannot be read back and compared;
 // - a text of 300 characters was refused (see [`MAX_TEXT`]).
-// Not observed, and therefore not sent: an empty text, a control character, and octets that
+// Observed against the live API of Yandex 360 on 2026-12-07 (the `tails-txt` probe of plain
+// requests): an empty text and one of three spaces were refused, `400` "text missing"; a tab at
+// the start or the end was removed as a space is; a tab, a newline and U+0001 inside were
+// stored, listed as `\009`, `\010` and `\001` and served; `a""` was listed as `a\"\`
+// (without its last quote, as for one quote) and served whole; a backslash at the end and a
+// quote at the start were stored, listed escaped and served as sent.
+// Not observed, and therefore not sent: U+0000, U+007F and U+0080 to U+009F, and octets that
 // are not UTF-8 (the request is JSON, which cannot carry them).
 pub(super) fn unsendable_text(value: &Txt) -> Option<&'static str> {
     let Some(text) = value.as_str() else {
@@ -400,13 +426,10 @@ pub(super) fn unsendable_text(value: &Txt) -> Option<&'static str> {
         );
     };
     if text.is_empty() {
-        return Some("whether the provider accepts an empty TXT value is not established");
+        return Some("the provider refuses an empty TXT value (\"text missing\")");
     }
     if text.len() > MAX_TEXT {
-        return Some(
-            "the provider refused a TXT value of 300 characters, and no value longer than 255 \
-             octets was seen accepted",
-        );
+        return Some("the provider refuses a TXT value longer than 255 octets");
     }
     if text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace) {
         return Some(
@@ -420,9 +443,13 @@ pub(super) fn unsendable_text(value: &Txt) -> Option<&'static str> {
              that quote, so the value could not be read back",
         );
     }
-    if text.chars().any(char::is_control) {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !('\u{1}'..='\u{1f}').contains(&c))
+    {
         return Some(
-            "how the provider stores a control character in a TXT value is not established",
+            "how the provider stores U+0000, U+007F and the controls U+0080 to U+009F in a TXT \
+             value is not established",
         );
     }
     None
@@ -438,7 +465,7 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Fields> {
     }
     match rtype {
         RecordType::A | RecordType::AAAA => write_address(data),
-        RecordType::CNAME | RecordType::NS => write_target(data),
+        RecordType::CNAME | RecordType::NS => write_target(rtype, data),
         RecordType::MX => write_mx(data),
         RecordType::SRV => write_srv(data),
         RecordType::CAA => write_caa(data),
@@ -469,10 +496,10 @@ fn write_address(data: &RecordData) -> Option<Fields> {
 // Observed against the live API of Yandex 360 on 2026-12-06 (module documentation, notes 1
 // and 2): a target with the trailing dot is stored as sent, for a CNAME and for an NS record;
 // one without it gets a dot appended, so the dot is what makes the request say what is stored.
-fn write_target(data: &RecordData) -> Option<Fields> {
+fn write_target(rtype: RecordType, data: &RecordData) -> Option<Fields> {
     let target = TargetName::parse(data.as_str()).ok()?;
     Some(Fields {
-        target: string(host(&target)?),
+        target: string(host(&target, rtype == RecordType::CNAME)?),
         ..Fields::default()
     })
 }
@@ -485,7 +512,7 @@ fn write_target(data: &RecordData) -> Option<Fields> {
 fn write_mx(data: &RecordData) -> Option<Fields> {
     let mx = Mx::from_data(data).ok()?;
     Some(Fields {
-        exchange: string(host(&mx.exchange)?),
+        exchange: string(host(&mx.exchange, true)?),
         preference: number(mx.preference),
         ..Fields::default()
     })
@@ -500,7 +527,7 @@ fn write_mx(data: &RecordData) -> Option<Fields> {
 fn write_srv(data: &RecordData) -> Option<Fields> {
     let srv = Srv::from_data(data).ok()?;
     Some(Fields {
-        target: string(host(&srv.target)?),
+        target: string(host(&srv.target, true)?),
         priority: number(srv.priority),
         weight: number(srv.weight),
         port: number(srv.port),
@@ -509,20 +536,20 @@ fn write_srv(data: &RecordData) -> Option<Fields> {
 }
 
 /// CAA: `flag`, `tag`, and the value itself, without quotes, as `value`; `None` for a tag
-/// other than [`CAA_TAGS`] and for a value with a space, `"` or `\`.
+/// other than [`CAA_TAGS`], for a value with a space or outside printable ASCII, and for one
+/// that ends with `"`.
 // Source: Create: `flag`, `tag`, `value` ("a CAA record enclosed in double quotes, for example
 // `"ca.example.net"`").
 // Observed against the live API of Yandex 360 on 2026-12-06 and 2026-12-07 (module
 // documentation, note 3): the value sent without quotes was stored, listed without quotes and
 // served as the property value; quotes sent around it became part of the value; a value with a
-// space was refused, "value invalid", and a tag other than these three, "tag invalid".
+// space was refused, "value invalid", and a tag other than these three, "tag invalid"; a quote
+// or a backslash inside was stored and served as sent.
 fn write_caa(data: &RecordData) -> Option<Fields> {
     let caa = Caa::from_data(data).ok()?;
     let plain = !caa.value.is_empty()
-        && caa
-            .value
-            .iter()
-            .all(|&b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\');
+        && caa.value.iter().all(|b| (0x21..=0x7e).contains(b))
+        && caa.value.last() != Some(&b'"');
     if !plain || !CAA_TAGS.contains(&caa.tag.as_str()) {
         return None;
     }
@@ -548,11 +575,11 @@ fn write_txt(data: &RecordData) -> Option<Fields> {
     })
 }
 
-/// A host name: absolute with its trailing dot; `None` for the root and for a name whose
-/// canonical text needs a backslash escape.
-fn host(name: &TargetName) -> Option<String> {
+/// A host name: absolute with its trailing dot; `None` for a name whose canonical text needs a
+/// backslash escape, and for the root unless `root` (module documentation, note 1).
+fn host(name: &TargetName, root: bool) -> Option<String> {
     let text = name.as_str();
-    (!name.is_root() && !text.contains('\\')).then(|| text.to_owned())
+    ((root || !name.is_root()) && !text.contains('\\')).then(|| text.to_owned())
 }
 
 // ---- The record layer ----------------------------------------------------------------------------
@@ -601,14 +628,18 @@ fn kept_fields(rtype: RecordType, record: &Record) -> Result<Fields, Error> {
         code: None,
         maybe_applied: false,
     };
-    if rtype == RecordType::CAA
-        && Fields::text_of(record.fields.value.as_ref()).is_none_or(|v| v.contains(['"', '\\']))
-    {
-        return Err(refused(
-            "the provider lists a CAA record of this rrset with a quote or a backslash in its \
-             value, a form the client cannot state back, so its TTL cannot be changed in place; \
-             delete the rrset and create it again",
-        ));
+    if rtype == RecordType::CAA {
+        let Some(value) = Fields::text_of(record.fields.value.as_ref()).and_then(caa_value) else {
+            return Err(refused(
+                "the provider lists a CAA record of this rrset in a form the client cannot read \
+                 back as the value (a value that ends with a double quote is listed without it), \
+                 so its TTL cannot be changed in place; delete the rrset and create it again",
+            ));
+        };
+        return Ok(Fields {
+            value: string(value),
+            ..record.fields.for_edit()
+        });
     }
     if rtype != RecordType::TXT {
         return Ok(record.fields.for_edit());
@@ -817,8 +848,8 @@ impl PerRecord for Yandex360 {
     }
 
     /// Refuses, before the first write, a plan with an edit the client does not send: a TTL
-    /// change of a TXT record whose listed text it cannot decode, or of a CAA record whose
-    /// listed value holds a quote or a backslash ([`kept_fields`]).
+    /// change of a TXT or CAA record whose listed text or value it cannot decode
+    /// ([`kept_fields`]).
     fn check_plan(
         &self,
         _zone: &DomainName,
@@ -1003,11 +1034,32 @@ mod tests {
                 json!({"flag": 0, "tag": "issue", "value": "ca.example.net; account=1"}),
                 "0 issue \"ca.example.net; account=1\"",
             ),
-            // The value as the pages describe it: between quotes.
+            // A backslash and a quote inside, listed escaped as the live API listed them on
+            // 2026-12-07.
             (
                 RecordType::CAA,
-                json!({"flag": 0, "tag": "issue", "value": "\"ca.example.net\""}),
-                "0 issue \"ca.example.net\"",
+                json!({"flag": 0, "tag": "issue", "value": "ca\\\\zwprobe"}),
+                "0 issue \"ca\\\\zwprobe\"",
+            ),
+            (
+                RecordType::CAA,
+                json!({"flag": 0, "tag": "issue", "value": "ca\\\"zwprobe"}),
+                "0 issue \"ca\\\"zwprobe\"",
+            ),
+            (
+                RecordType::CAA,
+                json!({"flag": 255, "tag": "issue", "value": "ca.example.net"}),
+                "255 issue \"ca.example.net\"",
+            ),
+            (
+                RecordType::MX,
+                json!({"exchange": ".", "preference": 0}),
+                "0 .",
+            ),
+            (
+                RecordType::SRV,
+                json!({"target": ".", "priority": 0, "weight": 0, "port": 0}),
+                "0 0 0 .",
             ),
             (
                 RecordType::TXT,
@@ -1071,8 +1123,15 @@ mod tests {
             // A quote or a backslash in a value without quotes around it: not established.
             (
                 RecordType::CAA,
-                json!({"flag": 0, "tag": "issue", "value": "a\\\"b"}),
-                "0 issue a\\\"b",
+                json!({"flag": 0, "tag": "issue", "value": "a\"b"}),
+                "0 issue a\"b",
+            ),
+            // The pages' form, quotes around the value, is not what the listing states: a
+            // quote without its backslash is not in the listing's escaped form.
+            (
+                RecordType::CAA,
+                json!({"flag": 0, "tag": "issue", "value": "\"ca.example.net\""}),
+                "0 issue \"ca.example.net\"",
             ),
             (
                 RecordType::CAA,
@@ -1157,8 +1216,15 @@ mod tests {
             r"ends with a backslash\",
             "юникод",
             "v=spf1 include:_spf.example.net ~all",
+            // Taken, listed escaped and served by the live API on 2026-12-07.
+            "tab\tinside",
+            "line\nbreak",
+            "control\u{1}inside",
+            "bell\u{7}",
+            "ends with a backslash\\",
+            "\"starts with a quote",
         ] {
-            assert_eq!(unsendable_text(&txt(sent)), None, "{sent}");
+            assert_eq!(unsendable_text(&txt(sent)), None, "{sent:?}");
         }
         assert_eq!(unsendable_text(&txt(&"x".repeat(255))), None);
         for refused in [
@@ -1169,8 +1235,9 @@ mod tests {
             "\u{a0}no-break space first",
             r#""quoted""#,
             r#"ends with a quote""#,
-            "line\nbreak",
-            "bell\u{7}",
+            "nul\u{0}inside",
+            "del\u{7f}inside",
+            "c1\u{85}inside",
         ] {
             assert!(unsendable_text(&txt(refused)).is_some(), "{refused:?}");
         }
@@ -1226,6 +1293,28 @@ mod tests {
                 json!({"flag": 0, "tag": "iodef", "value": "mailto:security@example.net"}),
             ),
             (RecordType::TXT, "\"v1\"", json!({"text": "v1"})),
+            // Observed on 2026-12-07 (module documentation, notes 1 and 3).
+            (
+                RecordType::MX,
+                "0 .",
+                json!({"exchange": ".", "preference": 0}),
+            ),
+            (
+                RecordType::SRV,
+                "0 0 0 .",
+                json!({"target": ".", "priority": 0, "weight": 0, "port": 0}),
+            ),
+            (RecordType::CNAME, ".", json!({"target": "."})),
+            (
+                RecordType::CAA,
+                "0 issue \"ca\\\\zw\\\"probe\"",
+                json!({"flag": 0, "tag": "issue", "value": "ca\\zw\"probe"}),
+            ),
+            (
+                RecordType::TXT,
+                "\"tab\\009in\"",
+                json!({"text": "tab\tin"}),
+            ),
             (
                 RecordType::TXT,
                 "\"two words; in\\\"ner back\\\\slash\"",
@@ -1283,8 +1372,6 @@ mod tests {
     #[test]
     fn values_without_an_established_encoding_are_not_sent() {
         for (rtype, text) in [
-            (RecordType::MX, "0 ."),
-            (RecordType::SRV, "0 0 0 ."),
             (RecordType::NS, "."),
             (RecordType::CNAME, "a\\.b.example.net."),
             (RecordType::TXT, "\" lead\""),
@@ -1293,9 +1380,10 @@ mod tests {
             (RecordType::TXT, "\"\""),
             (RecordType::TXT, "\"\\255\""),
             (RecordType::CAA, "0 issue \"\""),
-            (RecordType::CAA, "0 issue \"a\\\"b\""),
-            (RecordType::CAA, "0 issue \"a\\\\b\""),
             (RecordType::CAA, "0 issue \" a\""),
+            // The listing drops a last quote; text outside ASCII is stored as an A-label.
+            (RecordType::CAA, "0 issue \"ab\\\"\""),
+            (RecordType::CAA, "0 issue \"c\\195\\169\""),
             // Refused by the live API on 2026-12-07 (module documentation, note 3): a space
             // inside the value, a tag other than `issue`, `issuewild` and `iodef`.
             (RecordType::CAA, "0 issue \"ca.example.net; account=1\""),

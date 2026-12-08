@@ -5,8 +5,12 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-/// At most one request per interval per client: reg.ru 1000 ms, Beget 1000 ms, nic.ru 500 ms
-/// (`min_request_interval_ms`). Callers queue on the gate's lock in arrival order; each waits
+use crate::error::Error;
+use crate::stop;
+
+/// At most one request per interval per client (`min_request_interval_ms`; reg.ru 3000 ms,
+/// Beget and Porkbun 1000 ms, nic.ru 500 ms, EdgeCenter 250 ms, Timeweb Cloud 60 ms by default;
+/// deSEC 5000 ms per domain for writes). Callers queue on the gate's lock in arrival order; each waits
 /// until the interval since the previous request has passed. Every HTTP attempt passes the gate,
 /// retries and token requests included.
 #[derive(Debug)]
@@ -24,13 +28,16 @@ impl RateGate {
         }
     }
 
-    /// Waits until a request may be sent, and records that one is being sent now.
-    pub(crate) async fn wait(&self) {
-        let mut last = self.last.lock().await;
+    /// Waits until a request may be sent, and records that one is being sent now. Both waits,
+    /// for the lock (other calls queued ahead) and for the interval, are safe points of a stop
+    /// (design section 3.9); a wait the stop ends records nothing.
+    pub(crate) async fn wait(&self) -> Result<(), Error> {
+        let mut last = stop::interruptible(stop::at::PACING, self.last.lock()).await?;
         if let Some(next) = last.and_then(|previous| previous.checked_add(self.interval)) {
-            tokio::time::sleep_until(next).await;
+            stop::interruptible(stop::at::PACING, tokio::time::sleep_until(next)).await?;
         }
         *last = Some(Instant::now());
+        Ok(())
     }
 }
 
@@ -44,14 +51,14 @@ mod tests {
     async fn requests_are_spaced_by_the_interval() {
         let gate = RateGate::new(Duration::from_millis(1000));
         let start = Instant::now();
-        gate.wait().await;
+        gate.wait().await.unwrap();
         assert_eq!(start.elapsed(), Duration::ZERO);
-        gate.wait().await;
+        gate.wait().await.unwrap();
         assert_eq!(start.elapsed(), Duration::from_millis(1000));
         // After a pause longer than the interval, no wait.
         tokio::time::advance(Duration::from_millis(5000)).await;
         let before = Instant::now();
-        gate.wait().await;
+        gate.wait().await.unwrap();
         assert_eq!(before.elapsed(), Duration::ZERO);
     }
 
@@ -63,7 +70,7 @@ mod tests {
         for _ in 0..4 {
             let gate = gate.clone();
             tasks.spawn(async move {
-                gate.wait().await;
+                gate.wait().await.unwrap();
                 start.elapsed()
             });
         }

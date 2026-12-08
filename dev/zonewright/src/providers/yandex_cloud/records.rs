@@ -84,18 +84,18 @@
 //! probe read the answer section. `@` as a CNAME value is refused (`400`, code 3,
 //! "RecordSet.data\[0\] is invalid").
 //!
-//! [`read_content`] therefore reads a CNAME, MX, SRV, HTTPS or SVCB value whose name lacks the
-//! trailing dot as the canonical absolute name, the value DNS serves and the inspector sees.
-//! SVCB itself was not asked: it is read like HTTPS because the two share one presentation and
-//! wire format (RFC 9460 section 9) and the record types page describes them as one form; that
-//! is an inference, recorded as one. The provider's text is not rewritten for that: a
-//! `set_rrset` that asks for the canonical value finds it held and answers `Unchanged`, and a
-//! write that changes another member of the set sends this one back verbatim, as read. For NS
-//! (accepted, the served form not seen), PTR and ANAME (not asked), and for `@` in a value of
-//! any type, the value stays non-canonical data (design section 4.9): never read as relative,
-//! never read as absolute, never equal to a canonical value, so a `set_rrset` that asks for a
-//! canonical value replaces it rather than answering `Unchanged`, and a listing shows the
-//! provider's text.
+//! [`read_content`] therefore reads a CNAME, ANAME, MX, NS, PTR, SRV, HTTPS or SVCB value whose
+//! name lacks the trailing dot as the canonical absolute name, the value DNS serves and the
+//! inspector sees (NS, PTR, ANAME and SVCB observed on 2026-12-07, [`read_content`]), and `@` as
+//! an SRV, HTTPS or SVCB target as the root (observed for SRV and SVCB on 2026-12-07; HTTPS by its
+//! shared form, an inference); `@` is refused in the other types that hold a name. SVCB sets
+//! were also written by `live_yandex_cloud_assumptions` on 2026-12-07 and served by both name
+//! servers as written. The provider's text is not rewritten for that: a `set_rrset` that asks for
+//! the canonical value finds it held and answers `Unchanged`, and a write that changes another
+//! member of the set sends this one back verbatim, as read. A value the readings leave undecided
+//! stays non-canonical data (design section 4.9): never read as relative, never read as
+//! absolute, never equal to a canonical value, so a `set_rrset` that asks for a canonical value
+//! replaces it rather than answering `Unchanged`, and a listing shows the provider's text.
 //!
 //! TXT is read by `txt::read_txt`, the rule the TXT value operations read by too: the TXT
 //! section's master-file statement ("The space character serves as a separator. If an input
@@ -119,14 +119,23 @@
 //!   escape, are not sent.
 //! - Length. A data element is at most 1024 characters ([listRecordSets]; the page: "TXT records
 //!   have a maximum length of 1024 characters"), counted on the text sent.
-//! - CAA. Only the tags the page lists: `issue`, `issuewild`, `iodef`, `contactemail`,
-//!   `contactphone`.
-//! - SVCB and HTTPS. Only the parameters the page names with the spelling of RFC 9460:
-//!   `mandatory`, `alpn`, `no-default-alpn`, `port`, `ipv4hint`, `ipv6hint`. The page writes
-//!   `alpn` unquoted (`alpn=h3,h3-29,h2`), and so does the client, for identifiers of letters,
-//!   digits, `-`, `.`, `_` and `/` only; other identifiers would need the quoted or escaped form,
-//!   which the page does not show. `ech` (the page names an older `echconfig`) and numbered keys
-//!   are not sent.
+//! - CAA. Any tag of letters and digits (RFC 8659 section 4.1). Observed against the live API
+//!   of Yandex Cloud on 2026-12-07 (standard probe `values`): the tag `tbs`, which the page does
+//!   not list (it lists `issue`, `issuewild`, `iodef`, `contactemail`, `contactphone`), is
+//!   accepted, listed and served as sent, so the client no longer keeps to the page's list. A
+//!   value with an escaped backslash (`0 issue "ca\\example.net"`) is accepted and listed as sent
+//!   but served as `"caexample.net"`, the backslash dropped, and a value outside ASCII is
+//!   refused (`400`, code 3), so neither is sent.
+//! - SVCB and HTTPS. The parameters the page names with the spelling of RFC 9460:
+//!   `mandatory`, `alpn`, `no-default-alpn`, `port`, `ipv4hint`, `ipv6hint`, and `ech` and the
+//!   numbered keys `keyN`. The page writes `alpn` unquoted (`alpn=h3,h3-29,h2`), and so does the
+//!   client, for identifiers of letters, digits, `-`, `.`, `_` and `/` only, and a `keyN` value
+//!   of those characters; other values would need the quoted or escaped form, which was not
+//!   observed. Observed against the live API of Yandex Cloud on 2026-12-07 (standard probe
+//!   `values`: plain requests, the listing and both name servers): `1 . ech=AAAA` and `1 .
+//!   key65000=abc`, in SVCB and in HTTPS, are accepted, listed as sent and served as
+//!   `ech=AAAA` and `key65000="abc"`; `echconfig=AAAA`, the older name the page uses, is
+//!   accepted and served as `ech=AAAA`, so [`read_content`] reads it as `ech`.
 //! - ANAME. The page's example (`example.com.website.yandexcloud.net`) has no trailing dot; the
 //!   client writes the canonical name with the dot, the absolute form the page uses for CNAME,
 //!   to which ANAME "is similar", and reads a dotless name as non-canonical data, as above.
@@ -171,28 +180,33 @@ use super::txt::{MAX_DATA, read_txt};
 // maximum string length in characters for each value is 1024").
 pub(super) const MAX_ELEMENT: usize = 1024;
 
-/// CAA tags the record types page lists.
-// Source: https://yandex.cloud/en/docs/dns/concepts/resource-record, CAA.
-const CAA_TAGS: &[&str] = &[
-    "issue",
-    "issuewild",
-    "iodef",
-    "contactemail",
-    "contactphone",
-];
-
 /// A value as the API returned it (see the module documentation): TXT by `txt::read_txt`; any
-/// other type by the strict parser, names read as absolute. A CNAME, MX, SRV, HTTPS or SVCB
-/// value whose name lacks the trailing dot is the canonical absolute name. A value of another
-/// type with such a name (one that reads differently relative to `zone` than absolute), and a
-/// value of any type with `@`, are non-canonical data.
+/// other type by the strict parser, names read as absolute. A CNAME, ANAME, MX, NS, PTR, SRV,
+/// HTTPS or SVCB value whose name lacks the trailing dot is the canonical absolute name; `@` as
+/// an SRV, HTTPS or SVCB target is the root, `.`; an SVCB or HTTPS `echconfig` is `ech`. A
+/// value of another type with a name that reads differently relative to `zone` than absolute
+/// is non-canonical data.
 ///
 /// Observed against the live API of Yandex Cloud on 2026-12-06 (plain `updateRecordSets`
 /// requests, the listing, the answers of the zone's two name servers): the CNAME data
 /// `target.example.net` and `www`, the MX data `10 mx.example.net`, the SRV data `10 20 5060
 /// sip.example.net` and the HTTPS data `1 svc.example.net alpn=h2` are listed as sent and
 /// served with the names `target.example.net.`, `www.`, `mx.example.net.`, `sip.example.net.`
-/// and `svc.example.net.`. SVCB was not asked; it is read like HTTPS (module documentation).
+/// and `svc.example.net.`.
+///
+/// Observed against the live API of Yandex Cloud on 2026-12-07 (standard probe `foreign`:
+/// plain requests, the listing, both name servers; then `live_yandex_cloud_foreign_forms`,
+/// which read the same sets through the client before this change): the NS data
+/// `ns.example.net`, the PTR data `ptr.example.net` and the SVCB data `1 svc.example.net
+/// alpn=h2` are listed as sent and served as `ns.example.net.`, `ptr.example.net.` and `1
+/// svc.example.net. alpn="h2"`; an ANAME whose data name an A set of the zone without the dot
+/// (`host.label.example.org`) is served with that set's address, and one whose data are the
+/// same name relative to the zone (`host.label`) is served with none, so a dotless ANAME
+/// target is absolute too. `@` is refused as CNAME, ANAME, NS and PTR data (`400`, code 3,
+/// "RecordSet.data[0] is invalid") and as an MX exchange (`10 @`: `400`, "Null MX must have
+/// priority 0 and be the only MX record"), and accepted as an SRV and SVCB target, listed as
+/// sent and served as the root: `10 20 5060 .`, `1 . alpn="h2"`. The standard probe `values`
+/// of the same day: `echconfig=AAAA` is listed as sent and served as `ech=AAAA`.
 // Source: https://yandex.cloud/en/docs/dns/concepts/resource-record (read 2026-11-15): names in
 // the examples absolute with the trailing dot, fields described as "FQDN"; nothing on dotless
 // names or `@` inside values; the dotless ANAME section examples are absolute.
@@ -202,10 +216,33 @@ pub(super) fn read_content(zone: &DomainName, rtype: RecordType, content: &str) 
             .and_then(|value| value.to_data().ok())
             .unwrap_or_else(|| RecordData::non_canonical(content));
     }
-    let absolute = RecordData::from_provider(rtype, content, None, TxtDialect::Presentation);
-    // A dotless name (or `@`) is the only text the two readings take differently.
+    // The served form of `@` as a target and of `echconfig`.
+    let target_at = match rtype {
+        RecordType::SRV => Some(3),
+        RecordType::SVCB | RecordType::HTTPS => Some(1),
+        _ => None,
+    };
+    let served: String = content
+        .split(' ')
+        .enumerate()
+        .map(|(index, field)| {
+            if Some(index) == target_at && field == "@" {
+                ".".to_owned()
+            } else if target_at == Some(1) && index > 1 {
+                match field.strip_prefix("echconfig=") {
+                    Some(value) => format!("ech={value}"),
+                    None => field.to_owned(),
+                }
+            } else {
+                field.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let absolute = RecordData::from_provider(rtype, &served, None, TxtDialect::Presentation);
+    // A dotless name is the only text the two readings take differently.
     if absolute.is_canonical()
-        && RecordData::parse_provider(rtype, content, Some(zone))
+        && RecordData::parse_provider(rtype, &served, Some(zone))
             .ok()
             .as_ref()
             != Some(&absolute)
@@ -213,11 +250,14 @@ pub(super) fn read_content(zone: &DomainName, rtype: RecordType, content: &str) 
         let observed = matches!(
             rtype,
             RecordType::CNAME
+                | RecordType::ANAME
                 | RecordType::MX
+                | RecordType::NS
+                | RecordType::PTR
                 | RecordType::SRV
                 | RecordType::HTTPS
                 | RecordType::SVCB
-        ) && !content.split_ascii_whitespace().any(|field| field == "@");
+        ) && !served.split_ascii_whitespace().any(|field| field == "@");
         if !observed {
             return RecordData::non_canonical(content);
         }
@@ -256,14 +296,13 @@ pub(super) fn write_content(rtype: RecordType, data: &RecordData) -> Option<Stri
     (text.chars().count() <= MAX_ELEMENT).then_some(text)
 }
 
-/// CAA: the canonical text, for a tag the record types page lists.
+/// CAA: the canonical text, for any tag (module documentation: a tag the page does not list was
+/// observed to be stored and served as sent).
 // Source: https://yandex.cloud/en/docs/dns/concepts/resource-record, CAA ("128 issue
-// \"ca.example.net\"", the tags issue, issuewild, iodef, contactemail, contactphone).
+// \"ca.example.net\""); RFC 8659 section 4.1 (the tag).
 fn caa_content(data: &RecordData) -> Option<String> {
-    let caa = Caa::from_data(data).ok()?;
-    CAA_TAGS
-        .contains(&caa.tag.as_str())
-        .then(|| data.as_str().to_owned())
+    Caa::from_data(data).ok()?;
+    Some(data.as_str().to_owned())
 }
 
 /// SVCB and HTTPS: the canonical text with `alpn` unquoted, for the parameters the record types
@@ -273,40 +312,53 @@ fn caa_content(data: &RecordData) -> Option<String> {
 // ipv6hint=::1"; parameters port, alpn, no-default-alpn, ipv4hint, ipv6hint, mandatory).
 fn svcb_content(data: &RecordData) -> Option<String> {
     /// Keys of the named parameters, for `mandatory` (RFC 9460 section 14.3.2).
-    const NAMED: &[u16] = &[1, 2, 3, 4, 6];
+    const NAMED: &[u16] = &[1, 2, 3, 4, 5, 6];
+    let plain = |octets: &[u8]| {
+        !octets.is_empty()
+            && octets
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'/'))
+    };
     let svcb = Svcb::from_data(data).ok()?;
+    let mut unquote = vec!["alpn".to_owned()];
     for param in &svcb.params {
         let sendable = match param {
             SvcParam::Mandatory(keys) => keys.iter().all(|key| NAMED.contains(key)),
-            SvcParam::Alpn(ids) => ids.iter().all(|id| {
-                !id.is_empty()
-                    && id.iter().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'/')
-                    })
-            }),
+            SvcParam::Alpn(ids) => ids.iter().all(|id| plain(id)),
             SvcParam::NoDefaultAlpn
             | SvcParam::Port(_)
             | SvcParam::Ipv4Hint(_)
+            | SvcParam::Ech(_)
             | SvcParam::Ipv6Hint(_) => true,
-            _ => false,
+            SvcParam::Other { key, value } => {
+                unquote.push(format!("key{key}"));
+                plain(value)
+            }
         };
         if !sendable {
             return None;
         }
     }
-    let text = data.as_str();
-    // Canonical text writes `alpn="id1,id2"`; the identifiers hold no quote (checked above).
-    match text.find("alpn=\"") {
-        None => Some(text.to_owned()),
-        Some(start) => {
-            let (head, rest) = text.split_at(start);
-            let quoted = rest.get("alpn=\"".len()..)?;
-            let end = quoted.find('"')?;
-            let ids = quoted.get(..end)?;
-            let tail = quoted.get(end + 1..)?;
-            Some(format!("{head}alpn={ids}{tail}"))
-        }
+    // Canonical text writes `alpn="id1,id2"` and `keyN="value"`; the values hold no quote
+    // (checked above). They are sent unquoted, the form observed.
+    let mut text = data.as_str().to_owned();
+    for key in unquote {
+        let opening = format!("{key}=\"");
+        let Some(start) = text.find(&opening) else {
+            // A numbered key the canonical text spells by a name is not sent.
+            if key == "alpn" {
+                continue;
+            }
+            return None;
+        };
+        let (head, rest) = text.split_at(start);
+        let quoted = rest.get(opening.len()..)?;
+        let end = quoted.find('"')?;
+        let value = quoted.get(..end)?;
+        let tail = quoted.get(end + 1..)?;
+        text = format!("{head}{key}={value}{tail}");
     }
+    Some(text)
 }
 
 impl RrsetBase for YandexCloud {
@@ -600,16 +652,25 @@ mod tests {
             .as_deref(),
             Some("1 . mandatory=alpn alpn=h2 no-default-alpn")
         );
-        assert_eq!(send(RecordType::HTTPS, "1 . ech=AAAA"), None);
-        assert_eq!(send(RecordType::HTTPS, "1 . key999=x"), None);
+        // Observed on 2026-12-07: `ech` and a numbered key, unquoted, are stored and served.
+        assert_eq!(
+            send(RecordType::HTTPS, "1 . ech=AAAA").as_deref(),
+            Some("1 . ech=AAAA")
+        );
+        assert_eq!(
+            send(RecordType::HTTPS, "1 . key999=x").as_deref(),
+            Some("1 . key999=x")
+        );
+        assert_eq!(send(RecordType::HTTPS, "1 . key999=\"a b\""), None);
         assert_eq!(send(RecordType::HTTPS, "1 . alpn=\"a b\""), None);
         assert_eq!(
             send(RecordType::CAA, "0 issue \"ca.example.net\"").as_deref(),
             Some("0 issue \"ca.example.net\"")
         );
+        // Any tag: one the page does not list was stored and served on 2026-12-07.
         assert_eq!(
-            send(RecordType::CAA, "0 issuemail \"ca.example.net\""),
-            None
+            send(RecordType::CAA, "0 issuemail \"ca.example.net\"").as_deref(),
+            Some("0 issuemail \"ca.example.net\"")
         );
         // TXT: the escapes of the canonical text, `\DDD` for an octet outside printable ASCII.
         assert_eq!(

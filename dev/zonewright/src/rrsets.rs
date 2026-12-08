@@ -121,6 +121,7 @@ use crate::name::DomainName;
 use crate::provider::{DeleteOutcome, Expect, SetOutcome, SkipReason, SkippedRrset, ZoneListing};
 use crate::record::{RecordData, RecordType, RrSet, RrsetTtl, singleton};
 use crate::redact::Detail;
+use crate::stop;
 use crate::values::ttl_refusal;
 
 // ---- Shared types --------------------------------------------------------------------------------
@@ -949,11 +950,14 @@ pub(crate) async fn set_whole_set<B: WholeSet>(
     expect: Expect<'_>,
 ) -> Result<SetOutcome, Error> {
     check_set(backend, zone, rrset, expect)?;
-    let _guard = backend.locks().lock(rrset.name()).await;
+    let _guard = backend.locks().lock(rrset.name()).await?;
     let mut attempt = 1;
     loop {
         match set_whole_set_once(backend, zone, rrset, expect).await {
-            Err(Error::Conflict { .. }) if repeat_after_conflict(backend, attempt) => attempt += 1,
+            Err(Error::Conflict { .. }) if repeat_after_conflict(backend, attempt) => {
+                stop::point(stop::at::RERUN)?;
+                attempt += 1;
+            }
             result => return result,
         }
     }
@@ -1052,6 +1056,7 @@ async fn set_whole_set_once<B: WholeSet>(
     };
     backend.check_write(zone, name, rtype, context, &change)?;
     reread_unchanged(backend, zone, name, rtype, prior).await?;
+    stop::point(stop::at::WRITE)?;
     backend
         .write(zone, name, rtype, context, prior, &members, ttl)
         .await?;
@@ -1072,11 +1077,14 @@ pub(crate) async fn delete_whole_set<B: WholeSet>(
     expect: Expect<'_>,
 ) -> Result<DeleteOutcome, Error> {
     check_delete(backend, zone, name, rtype, expect)?;
-    let _guard = backend.locks().lock(name).await;
+    let _guard = backend.locks().lock(name).await?;
     let mut attempt = 1;
     loop {
         match delete_whole_set_once(backend, zone, name, rtype, expect).await {
-            Err(Error::Conflict { .. }) if repeat_after_conflict(backend, attempt) => attempt += 1,
+            Err(Error::Conflict { .. }) if repeat_after_conflict(backend, attempt) => {
+                stop::point(stop::at::RERUN)?;
+                attempt += 1;
+            }
             result => return result,
         }
     }
@@ -1118,6 +1126,7 @@ async fn delete_whole_set_once<B: WholeSet>(
     };
     backend.check_write(zone, name, rtype, context, &change)?;
     reread_unchanged(backend, zone, name, rtype, Some(prior)).await?;
+    stop::point(stop::at::WRITE)?;
     if disabled.is_empty() {
         backend.delete(zone, name, rtype, context, prior).await?;
     } else {
@@ -1140,6 +1149,7 @@ async fn reread_unchanged<B: WholeSet>(
     if !backend.reread_before_write() {
         return Ok(());
     }
+    stop::point(stop::at::WRITE)?;
     let again = backend.read(zone, name, rtype).await?;
     let same = match (prior, again.found.as_ref()) {
         (None, None) => true,
@@ -1180,11 +1190,14 @@ pub(crate) async fn set_per_record<B: PerRecord>(
     expect: Expect<'_>,
 ) -> Result<SetOutcome, Error> {
     check_set(backend, zone, rrset, expect)?;
-    let _guard = backend.locks().lock(rrset.name()).await;
+    let _guard = backend.locks().lock(rrset.name()).await?;
     let mut attempt = 1;
     loop {
         match set_per_record_once(backend, zone, rrset, expect).await {
-            Err(Error::Conflict { .. }) if repeat_after_conflict(backend, attempt) => attempt += 1,
+            Err(Error::Conflict { .. }) if repeat_after_conflict(backend, attempt) => {
+                stop::point(stop::at::RERUN)?;
+                attempt += 1;
+            }
             result => return result,
         }
     }
@@ -1379,6 +1392,12 @@ impl<'a, H> Plan<'a, H> {
 }
 
 /// Sends `steps` in order; the first error ends the sequence.
+///
+/// Under a [`StopSignal`](crate::StopSignal) (design section 3.9): for a type other than a
+/// singleton, a safe point before each step, so that a stop leaves the documented prefix (old
+/// values with some new ones, never fewer published records than either end). For a singleton
+/// type the steps are one settling section after one safe point: a stop between the delete and
+/// the create would leave the name without its CNAME, DNAME or SOA until a repeat.
 async fn send_steps<B: PerRecord>(
     backend: &B,
     zone: &DomainName,
@@ -1387,7 +1406,60 @@ async fn send_steps<B: PerRecord>(
     context: &B::Context,
     steps: &[Step<'_, B::Handle>],
 ) -> Result<(), Error> {
+    if singleton(rtype) {
+        stop::point(stop::at::WRITE)?;
+        return stop::settling(|| send_singleton(backend, zone, name, rtype, context, steps)).await;
+    }
+    send_each(backend, zone, name, rtype, context, steps).await
+}
+
+/// The steps of a singleton, inside their settling section. From a delete on that is followed
+/// by a create or an update, the name may hold no record of the type until that step: the
+/// steps from the delete on run to the end whatever the grace period of the stop (a delete is
+/// not started once the grace period has passed), so that a stop never leaves the name without
+/// its CNAME, DNAME or SOA (design section 3.9, rule 6; the bound counts those requests beyond
+/// the grace period).
+async fn send_singleton<B: PerRecord>(
+    backend: &B,
+    zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    context: &B::Context,
+    steps: &[Step<'_, B::Handle>],
+) -> Result<(), Error> {
+    for (at, step) in steps.iter().enumerate() {
+        let rest = steps.get(at..).unwrap_or_default();
+        if matches!(step, Step::Delete(_))
+            && rest.iter().any(|next| !matches!(next, Step::Delete(_)))
+        {
+            stop::before_request()?;
+            return stop::finishing(|| send_each(backend, zone, name, rtype, context, rest)).await;
+        }
+        send_each(
+            backend,
+            zone,
+            name,
+            rtype,
+            context,
+            std::slice::from_ref(step),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The loop of [`send_steps`]: a safe point before each step (a no-op inside a settling
+/// section).
+async fn send_each<B: PerRecord>(
+    backend: &B,
+    zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    context: &B::Context,
+    steps: &[Step<'_, B::Handle>],
+) -> Result<(), Error> {
     for step in steps {
+        stop::point(stop::at::STEP)?;
         match step {
             Step::Update { record, update } => {
                 backend
@@ -1415,7 +1487,7 @@ pub(crate) async fn delete_per_record<B: PerRecord>(
     expect: Expect<'_>,
 ) -> Result<DeleteOutcome, Error> {
     check_delete(backend, zone, name, rtype, expect)?;
-    let _guard = backend.locks().lock(name).await;
+    let _guard = backend.locks().lock(name).await?;
     let read = backend.read(zone, name, rtype).await?;
     let seen = published_for_write(name, rtype, smallest_ttl(&read.records), &read.records)?;
     evaluate_seen(expect, &seen)?;
@@ -1620,6 +1692,8 @@ mod tests {
             asynchronous: false,
             list_is_transfer: false,
             cancel_safe: true,
+            check_and_list_zones_cancel_safe: true,
+            staged_changes: false,
             provider_added_records: &[],
         }
     }
@@ -1687,6 +1761,14 @@ mod tests {
         /// The per-record plan hook refuses any plan that deletes a record, and logs the number
         /// of deletes of every plan it is shown.
         refuse_deletes: bool,
+        /// Reads and writes that reached the store.
+        requests: usize,
+        /// Fires the signal when the request with this number (1-based) arrives: a stop while
+        /// that request is in flight.
+        stop_on: Option<(usize, crate::StopSignal)>,
+        /// The next write is refused with `Error::Conflict`, as a provider that checks the
+        /// precondition refuses a changed set.
+        conflict_next_write: bool,
     }
 
     impl Store {
@@ -1716,7 +1798,23 @@ mod tests {
             texts
         }
 
+        /// Counts a request, and fires the stop when it is the one asked for.
+        fn arrive(&mut self) {
+            self.requests += 1;
+            if let Some((at, stop)) = &self.stop_on
+                && *at == self.requests
+            {
+                stop.stop();
+            }
+        }
+
         fn before_write(&mut self, rtype: RecordType) -> Result<(), Error> {
+            // What the transport checks before an attempt (design section 3.9, rules 3 and 6).
+            crate::stop::before_request()?;
+            self.arrive();
+            if std::mem::take(&mut self.conflict_next_write) {
+                return Err(Error::conflict("the rrset changed"));
+            }
             if !self.foreign_before_write.is_empty() {
                 let text = self.foreign_before_write.remove(0);
                 self.insert(rtype, &text, true, 600);
@@ -1737,6 +1835,7 @@ mod tests {
 
         /// Counts a read and lets another writer act right after it.
         fn after_read(&mut self, rtype: RecordType) {
+            self.arrive();
             self.reads += 1;
             if let Some((at, text)) = self.foreign_after_read.clone()
                 && at == self.reads
@@ -3260,6 +3359,231 @@ mod tests {
                 ("192.0.2.3".to_owned(), true, 600)
             ]
         );
+    }
+
+    /// A stop while each request of a per-record replacement is in flight (design section
+    /// 3.9). Another type than a singleton: the call stops before the next step, and the rrset
+    /// holds old values with some new ones, never fewer records than either end; a repeat
+    /// converges. A singleton replaced by a delete and a create: the two are one settling
+    /// section, so a stop during the delete still sends the create.
+    #[tokio::test]
+    async fn per_record_stops_between_steps_but_not_inside_a_singleton_replacement() {
+        let old = ["192.0.2.1", "192.0.2.2"];
+        let wanted = a(None, &["192.0.2.3", "192.0.2.4"]);
+        let texts = |fake: &RecordFake| -> Vec<String> {
+            store(&fake.0)
+                .texts(RecordType::A)
+                .into_iter()
+                .map(|(text, _, _)| text)
+                .collect()
+        };
+        let prepare = || {
+            let fake = per_record(false);
+            for text in old {
+                store(&fake.0).insert(RecordType::A, text, true, 600);
+            }
+            fake
+        };
+        let fake = prepare();
+        super::set_per_record(&fake, &zone(), &wanted, Expect::Any)
+            .await
+            .unwrap();
+        let n = store(&fake.0).requests;
+        assert_eq!(n, 5, "a read, two creates, two deletes");
+        for k in 1..n {
+            let fake = prepare();
+            let stop = crate::StopSignal::new();
+            store(&fake.0).stop_on = Some((k, stop.clone()));
+            let zone = zone();
+            let e = crate::stop::run(&stop, || {
+                super::set_per_record(&fake, &zone, &wanted, Expect::Any)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Stopped, "{k}: {e:?}");
+            assert_eq!(store(&fake.0).requests, k, "{k}: a request after the stop");
+            let held = texts(&fake);
+            assert!(held.len() >= 2, "{k}: {held:?}");
+            // The new values written so far, and every old value not yet deleted.
+            let created = k.saturating_sub(1).min(2);
+            assert!(
+                held.iter().filter(|t| t.as_str() >= "192.0.2.3").count() == created,
+                "{k}: {held:?}"
+            );
+            store(&fake.0).stop_on = None;
+            super::set_per_record(&fake, &zone, &wanted, Expect::Any)
+                .await
+                .unwrap();
+            assert_eq!(texts(&fake), ["192.0.2.3", "192.0.2.4"], "{k}: the repeat");
+            assert_eq!(fake.0.locks.len(), 0);
+        }
+
+        // With a grace period of zero, a stop during the delete still sends the create: once the
+        // delete was answered the rest runs to the end.
+        let cname = |target: &str| set(RecordType::CNAME, None, &[target]);
+        for grace in [None, Some(Duration::ZERO)] {
+            let fake = per_record(false);
+            store(&fake.0).insert(RecordType::CNAME, "a.example.net.", true, 600);
+            let stop = match grace {
+                Some(grace) => crate::StopSignal::new().with_grace(grace),
+                None => crate::StopSignal::new(),
+            };
+            store(&fake.0).stop_on = Some((2, stop.clone()));
+            let (zone, target) = (zone(), cname("b.example.net."));
+            let result = crate::stop::run(&stop, || {
+                super::set_per_record(&fake, &zone, &target, Expect::Any)
+            })
+            .await;
+            assert_eq!(result.unwrap(), SetOutcome::Replaced, "{grace:?}");
+            assert_eq!(
+                store(&fake.0).texts(RecordType::CNAME),
+                [("b.example.net.".to_owned(), true, 600)],
+                "{grace:?}"
+            );
+        }
+        for (k, completes) in [(1, false), (2, true), (3, true)] {
+            let fake = per_record(false);
+            store(&fake.0).insert(RecordType::CNAME, "a.example.net.", true, 600);
+            let stop = crate::StopSignal::new();
+            store(&fake.0).stop_on = Some((k, stop.clone()));
+            let (zone, target) = (zone(), cname("b.example.net."));
+            let result = crate::stop::run(&stop, || {
+                super::set_per_record(&fake, &zone, &target, Expect::Any)
+            })
+            .await;
+            let held = store(&fake.0).texts(RecordType::CNAME);
+            if completes {
+                assert_eq!(result.unwrap(), SetOutcome::Replaced, "{k}");
+                assert_eq!(held, [("b.example.net.".to_owned(), true, 600)], "{k}");
+            } else {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::Stopped, "{k}");
+                assert_eq!(held, [("a.example.net.".to_owned(), true, 600)], "{k}");
+                assert!(store(&fake.0).writes_logged().is_empty());
+            }
+        }
+    }
+
+    /// The explicit safe points of the layer, from its own code: every operation of every shape
+    /// is stopped at each point it passes, in turn, and the points stopped at cover every call
+    /// of `stop::point` in this file (a point no scenario reaches, or a point removed, fails the
+    /// test). At each: `Error::Stopped`, nothing after the point, and a repeat converges
+    /// (design section 3.9).
+    #[tokio::test]
+    async fn every_explicit_point_of_the_layer_is_stopped_at() {
+        #[derive(Clone, Copy, Debug)]
+        enum Kind {
+            Rtw,
+            Reread,
+            Atomic,
+            Records,
+            RecordsAtomic,
+            Singleton,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Op {
+            Set,
+            Delete,
+        }
+        fn fake(kind: Kind, conflict: bool) -> Shape {
+            let shape = match kind {
+                Kind::Rtw | Kind::Reread => Shape::Rtw(rtw()),
+                Kind::Atomic => Shape::Atomic(atomic()),
+                Kind::Records | Kind::Singleton => Shape::Records(per_record(false)),
+                Kind::RecordsAtomic => {
+                    Shape::Records(RecordFake(base(caps(Preconditions::Atomic, false)), false))
+                }
+            };
+            let rtype = rtype(kind);
+            let text = if let Kind::Singleton = kind {
+                "a.example.net."
+            } else {
+                "192.0.2.1"
+            };
+            shape.insert(rtype, text, true, 600);
+            if let Kind::Records | Kind::RecordsAtomic = kind {
+                shape.insert(rtype, "192.0.2.2", true, 600);
+            }
+            store(shape.base()).reread = matches!(kind, Kind::Reread);
+            store(shape.base()).conflict_next_write = conflict;
+            shape
+        }
+        fn rtype(kind: Kind) -> RecordType {
+            if let Kind::Singleton = kind {
+                RecordType::CNAME
+            } else {
+                RecordType::A
+            }
+        }
+        fn wanted(kind: Kind) -> RrSet {
+            match kind {
+                Kind::Singleton => set(RecordType::CNAME, None, &["b.example.net."]),
+                _ => a(None, &["192.0.2.3", "192.0.2.4"]),
+            }
+        }
+        async fn run(shape: &Shape, kind: Kind, op: Op) -> Result<(), Error> {
+            match op {
+                Op::Set => shape.set(&wanted(kind), Expect::Any).await.map(drop),
+                Op::Delete => shape
+                    .delete(&name(), rtype(kind), Expect::Any)
+                    .await
+                    .map(drop),
+            }
+        }
+        let mut scenarios = Vec::new();
+        for kind in [
+            Kind::Rtw,
+            Kind::Reread,
+            Kind::Atomic,
+            Kind::Records,
+            Kind::RecordsAtomic,
+            Kind::Singleton,
+        ] {
+            for op in [Op::Set, Op::Delete] {
+                scenarios.push((kind, op, false));
+            }
+        }
+        // A conflict re-runs a whole-set set and delete and a per-record set; a per-record
+        // delete has no re-run.
+        scenarios.push((Kind::Atomic, Op::Set, true));
+        scenarios.push((Kind::Atomic, Op::Delete, true));
+        scenarios.push((Kind::RecordsAtomic, Op::Set, true));
+        let mut stopped_at = std::collections::BTreeSet::new();
+        for (kind, op, conflict) in scenarios {
+            let shape = fake(kind, conflict);
+            let (result, points) =
+                crate::stop::run_probed(&crate::StopSignal::new(), None, || run(&shape, kind, op))
+                    .await;
+            result.unwrap();
+            let after = shape.texts(rtype(kind));
+            for j in 0..points.len() {
+                let case = format!("{kind:?} {op:?} conflict {conflict}, stopped at point {j}");
+                let shape = fake(kind, conflict);
+                let (result, seen) =
+                    crate::stop::run_probed(&crate::StopSignal::new(), Some(j), || {
+                        run(&shape, kind, op)
+                    })
+                    .await;
+                let e = result.unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::Stopped, "{case}: {e:?}");
+                assert_eq!(
+                    seen.len(),
+                    j + 1,
+                    "{case}: a point after the one stopped at"
+                );
+                assert_eq!(seen.last(), points.get(j), "{case}");
+                stopped_at.insert(seen[j]);
+                store(shape.base()).conflict_next_write = false;
+                run(&shape, kind, op).await.unwrap();
+                assert_eq!(shape.texts(rtype(kind)), after, "{case}: the repeat");
+            }
+        }
+        let points = crate::stop::points_in(file!(), include_str!("rrsets.rs"));
+        let missed: Vec<_> = points.difference(&stopped_at).collect();
+        assert!(
+            missed.is_empty(),
+            "points no scenario stopped at: {missed:?}"
+        );
+        assert_eq!(stopped_at, points);
     }
 
     #[tokio::test]

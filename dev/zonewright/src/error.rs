@@ -8,6 +8,7 @@ use crate::id::ProviderId;
 use crate::name::DomainName;
 use crate::record::RecordType;
 use crate::redact::Detail;
+use crate::staged::Rejection;
 
 /// An error of a provider operation, of building a client, or of building a [`Context`].
 ///
@@ -214,6 +215,9 @@ pub enum Error {
         /// Whether the call may have changed the provider's state: what
         /// [`Error::maybe_applied`] returns, which also states the rule.
         maybe_applied: bool,
+        /// Why the client refused, where the crate can tell more than the kind says: what
+        /// [`Error::rejection`] returns. `None` for an ordinary refusal.
+        reason: Option<Rejection>,
     },
 
     /// The provider answered with something the client cannot interpret. When that was the
@@ -228,6 +232,63 @@ pub enum Error {
         /// [`Error::maybe_applied`] returns, which also states the rule.
         maybe_applied: bool,
     },
+
+    /// The call was ended by its [`StopSignal`](crate::StopSignal) at a safe point (design
+    /// section 3.9): it did not complete what was asked. Repeating the call later converges, as
+    /// after any other error (design section 3.2). What the application may assume is stated at
+    /// [`Stoppable`](crate::Stoppable).
+    #[error("call stopped ({cause}): {detail}")]
+    #[non_exhaustive]
+    Stopped {
+        /// What ended the call.
+        cause: StopCause,
+        /// The zone holds changes that the provider has not published and that were neither
+        /// committed nor discarded: at nic.ru staged edits of this call, at OVHcloud stored
+        /// record changes of this client that still owe a zone refresh (this call's or an
+        /// earlier operation's of the client in the zone). True only when settling them was cut
+        /// by the grace period of the stop
+        /// ([`StopSignal::with_grace`](crate::StopSignal::with_grace)) or failed; always false
+        /// at every other provider. What follows is stated at [`Stoppable`](crate::Stoppable).
+        unsettled: bool,
+        /// Where the call stopped: a constant text, or the scrubbed text of the failure that
+        /// ended the settling when `unsettled` is true or the call had already failed.
+        detail: Detail,
+        /// Whether the call may have changed the provider's state: what
+        /// [`Error::maybe_applied`] returns, which also states the rule.
+        maybe_applied: bool,
+    },
+}
+
+/// What ended a call that returned [`Error::Stopped`].
+///
+/// # Unknown variants
+///
+/// A later version may add a cause; an application reads an unknown one as
+/// [`StopCause::Signal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StopCause {
+    /// [`StopSignal::stop`](crate::StopSignal::stop) was called before the deadline passed.
+    Signal,
+    /// The deadline of the signal passed before it was stopped.
+    Deadline,
+}
+
+impl StopCause {
+    /// Stable snake_case identifier: `"signal"` or `"deadline"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            StopCause::Signal => "signal",
+            StopCause::Deadline => "deadline",
+        }
+    }
+}
+
+impl fmt::Display for StopCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl Error {
@@ -251,17 +312,30 @@ impl Error {
             Error::Transient { .. } => ErrorKind::Transient,
             Error::Rejected { .. } => ErrorKind::Rejected,
             Error::Protocol { .. } => ErrorKind::Protocol,
+            Error::Stopped { .. } => ErrorKind::Stopped,
         }
     }
 
-    /// True for `RateLimited`, `Conflict` and `Transient`: repeating the same operation later
-    /// can succeed without anyone changing anything.
+    /// True for `RateLimited`, `Conflict`, `Transient` and `Stopped`: repeating the same
+    /// operation later can succeed without anyone changing anything.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         matches!(
             self.kind(),
-            ErrorKind::RateLimited | ErrorKind::Conflict | ErrorKind::Transient
+            ErrorKind::RateLimited
+                | ErrorKind::Conflict
+                | ErrorKind::Transient
+                | ErrorKind::Stopped
         )
+    }
+
+    /// The cause of an [`Error::Stopped`]; `None` for every other error.
+    #[must_use]
+    pub fn stop_cause(&self) -> Option<StopCause> {
+        match self {
+            Error::Stopped { cause, .. } => Some(*cause),
+            _ => None,
+        }
     }
 
     /// The wait the provider asked for, for `RateLimited`; `None` otherwise.
@@ -310,17 +384,22 @@ impl Error {
     /// stops a call on this side after such a request: a certificate that is refused, the
     /// proxy's refusal of its credentials.
     ///
-    /// A refusal is recognized by the status of the answer (the 4xx class), or by the RCODE of
-    /// a DNS update. Beget, reg.ru and nic.ru answer a refused write with status 200 and state
-    /// the error in the body; a refusal of a write at these three therefore answers `true`,
-    /// unknown, like every other error their body states. One answer of nic.ru is an exception:
-    /// a commit refused for what was staged is answered with a 4xx status (observed on
-    /// 2026-12-06: `409`), and when the client then discarded its own staged changes, the
-    /// refusal answers `false`. An RFC 2136 update answered with the
-    /// TSIG error BADKEY or BADSIG and an empty MAC answers `true` as well: RFC 8945 requires
-    /// that answer to be unsigned, so nothing verifies that the server sent it, and an applied
-    /// update can be made to look refused by whoever can write into the connection. A TSIG
-    /// error in an answer whose MAC verifies is a refusal.
+    /// A refusal is recognized by the status of the answer (the 4xx class), or by the RCODE of a
+    /// DNS update. Beget, reg.ru and nic.ru answer a refused write with status 200 and state the
+    /// error in the body; a refusal of a write at these three therefore answers `true`, unknown,
+    /// like every other error their body states. One answer of nic.ru is an exception: a commit
+    /// refused for what was staged is answered with a 4xx status (observed on 2026-12-06: `409`),
+    /// and when the client then discarded its own staged changes, the refusal answers `false`. So
+    /// does any error of a nic.ru record-level write after a rollback that discarded every edit of
+    /// the call, a stop ([`Error::Stopped`]) included, when a record listing after the rollback
+    /// shows the published zone as the call read it before its first edit; otherwise, as when
+    /// another writer committed in between, it answers `true`. At nic.ru `true` can also stand for
+    /// a call that rolled back or committed what an earlier operation of this process left staged:
+    /// that changes the provider's staged state. An RFC 2136 update answered with the TSIG
+    /// error BADKEY or BADSIG and an empty MAC answers `true` as well: RFC 8945 requires that
+    /// answer to be unsigned, so nothing verifies that the server sent it, and an applied update
+    /// can be made to look refused by whoever can write into the connection. A TSIG error in an
+    /// answer whose MAC verifies is a refusal.
     ///
     /// Whatever the answer, repeating the call is safe: it reads the state first and converges
     /// on the same result. The flag is for an application that has to know whether a failed
@@ -360,7 +439,8 @@ impl Error {
             | Error::Conflict { maybe_applied, .. }
             | Error::Transient { maybe_applied, .. }
             | Error::Rejected { maybe_applied, .. }
-            | Error::Protocol { maybe_applied, .. } => *maybe_applied,
+            | Error::Protocol { maybe_applied, .. }
+            | Error::Stopped { maybe_applied, .. } => *maybe_applied,
         }
     }
 
@@ -430,9 +510,27 @@ impl Error {
             | Error::Protocol {
                 maybe_applied: flag,
                 ..
+            }
+            | Error::Stopped {
+                maybe_applied: flag,
+                ..
             } => *flag = maybe_applied,
         }
         self
+    }
+
+    /// Why an `Error::Rejected` was refused, where the crate can tell more than
+    /// [`ErrorKind::Rejected`] says: staged changes of a zone that this context holds no mark
+    /// for ([`Rejection::ForeignStagedChanges`]), staged changes of this context whose outcome
+    /// is unknown ([`Rejection::OwnStagedChangesUnknown`]), or a conditional commit whose
+    /// expectation did not hold ([`Rejection::StagedChangesNotAsExpected`]). `None` for an
+    /// ordinary refusal and for every other error.
+    #[must_use]
+    pub fn rejection(&self) -> Option<Rejection> {
+        match self {
+            Error::Rejected { reason, .. } => *reason,
+            _ => None,
+        }
     }
 
     /// The provider's own code for the refusal, for `Rejected`, `InvalidInput` and
@@ -451,7 +549,8 @@ impl Error {
     /// reason. `Some` for the kinds that have a `detail` field (`Config`, `InvalidInput`,
     /// `Auth`, `Forbidden`, `PreconditionFailed`, `Conflict`, `Transient`, `Rejected` and
     /// `Protocol`), `None` for the others, whose `Display` text is made of the error's other
-    /// fields alone.
+    /// fields alone. `Stopped` has one too: where the call stopped, or the failure that ended
+    /// its settling.
     ///
     /// For an application that stores or shows the reason without the prefix `Display` puts in
     /// front of it, and without matching every variant: a variant with a detail that a later
@@ -479,7 +578,8 @@ impl Error {
             | Error::Conflict { detail, .. }
             | Error::Transient { detail, .. }
             | Error::Rejected { detail, .. }
-            | Error::Protocol { detail, .. } => Some(detail),
+            | Error::Protocol { detail, .. }
+            | Error::Stopped { detail, .. } => Some(detail),
             Error::NotCompiled { .. }
             | Error::Unsupported { .. }
             | Error::UnsupportedRecordType { .. }
@@ -651,6 +751,7 @@ impl Error {
             detail: Detail::new(detail),
             code: None,
             maybe_applied: false,
+            reason: None,
         }
     }
 
@@ -661,6 +762,19 @@ impl Error {
         Error::Protocol {
             detail: Detail::new(detail),
             maybe_applied: true,
+        }
+    }
+
+    /// `Error::Stopped`, for an implementation outside the crate (a test double). Its
+    /// [`Error::maybe_applied`] is unset, as for every constructor of an error decided on this
+    /// side; [`Error::with_maybe_applied`] changes it. The caller keeps secrets out of `detail`.
+    #[must_use]
+    pub fn stopped(cause: StopCause, unsettled: bool, detail: &str) -> Error {
+        Error::Stopped {
+            cause,
+            unsettled,
+            detail: Detail::new(detail),
+            maybe_applied: false,
         }
     }
 
@@ -787,6 +901,8 @@ pub enum ErrorKind {
     Rejected,
     /// [`Error::Protocol`].
     Protocol,
+    /// [`Error::Stopped`].
+    Stopped,
 }
 
 impl ErrorKind {
@@ -813,10 +929,11 @@ impl ErrorKind {
         ErrorKind::Transient,
         ErrorKind::Rejected,
         ErrorKind::Protocol,
+        ErrorKind::Stopped,
     ];
 
-    /// Stable snake_case identifier: `"config"`, `"not_compiled"`, ..., `"protocol"`. Part of
-    /// the public API: applications map these to their own error codes.
+    /// Stable snake_case identifier: `"config"`, `"not_compiled"`, ..., `"protocol"`,
+    /// `"stopped"`. Part of the public API: applications map these to their own error codes.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -836,6 +953,7 @@ impl ErrorKind {
             ErrorKind::Transient => "transient",
             ErrorKind::Rejected => "rejected",
             ErrorKind::Protocol => "protocol",
+            ErrorKind::Stopped => "stopped",
         }
     }
 }
@@ -866,6 +984,10 @@ pub enum Operation {
     AddTxtValue,
     /// [`Provider::remove_txt_value`](crate::Provider::remove_txt_value).
     RemoveTxtValue,
+    /// [`Provider::staged_state`](crate::Provider::staged_state).
+    StagedState,
+    /// [`Provider::settle_staged`](crate::Provider::settle_staged).
+    SettleStaged,
 }
 
 impl Operation {
@@ -881,6 +1003,8 @@ impl Operation {
             Operation::DeleteRrset => "delete_rrset",
             Operation::AddTxtValue => "add_txt_value",
             Operation::RemoveTxtValue => "remove_txt_value",
+            Operation::StagedState => "staged_state",
+            Operation::SettleStaged => "settle_staged",
         }
     }
 }
@@ -1012,6 +1136,37 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_call_is_retryable_and_names_its_cause() {
+        use super::StopCause;
+        for (cause, text) in [
+            (StopCause::Signal, "signal"),
+            (StopCause::Deadline, "deadline"),
+        ] {
+            let error = Error::stopped(cause, false, "before the write");
+            assert_eq!(error.kind(), ErrorKind::Stopped);
+            assert_eq!(error.kind().as_str(), "stopped");
+            assert!(error.is_retryable());
+            assert!(!error.maybe_applied());
+            assert_eq!(error.stop_cause(), Some(cause));
+            assert_eq!(cause.to_string(), text);
+            assert_eq!(
+                error.to_string(),
+                format!("call stopped ({text}): before the write")
+            );
+            assert!(error.clone().with_maybe_applied(true).maybe_applied());
+        }
+        assert_eq!(Error::transient("t").stop_cause(), None);
+        let unsettled = Error::stopped(StopCause::Deadline, true, "d");
+        assert!(matches!(
+            unsettled,
+            Error::Stopped {
+                unsettled: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn every_kind_a_call_returns_says_whether_a_write_may_have_been_applied() {
         // The public constructors of the two kinds that leave an outcome open know nothing
         // about the call: unknown.
@@ -1048,6 +1203,7 @@ mod tests {
             Error::precondition_failed("p"),
             Error::conflict("c"),
             Error::rejected(Some(400), "r").with_code(code.clone()),
+            Error::stopped(super::StopCause::Signal, false, "s"),
         ];
         for error in others {
             assert!(!error.maybe_applied(), "{error}");
@@ -1088,6 +1244,7 @@ mod tests {
             Error::transient("transient detail"),
             Error::rejected(Some(400), "rejected detail"),
             Error::protocol("protocol detail"),
+            Error::stopped(super::StopCause::Signal, false, "stopped detail"),
         ]
     }
 
@@ -1159,8 +1316,15 @@ mod tests {
                     detail,
                     code: _,
                     maybe_applied: _,
+                    reason: _,
                 } => Some(detail),
                 Error::Protocol {
+                    detail,
+                    maybe_applied: _,
+                } => Some(detail),
+                Error::Stopped {
+                    cause: _,
+                    unsettled: _,
                     detail,
                     maybe_applied: _,
                 } => Some(detail),
@@ -1214,9 +1378,10 @@ mod tests {
                 ErrorKind::Transient => 13,
                 ErrorKind::Rejected => 14,
                 ErrorKind::Protocol => 15,
+                ErrorKind::Stopped => 16,
             }
         }
-        const COUNT: usize = 16;
+        const COUNT: usize = 17;
         assert_eq!(ErrorKind::ALL.len(), COUNT);
         for (i, kind) in ErrorKind::ALL.iter().enumerate() {
             assert_eq!(position(*kind), i, "{kind}");

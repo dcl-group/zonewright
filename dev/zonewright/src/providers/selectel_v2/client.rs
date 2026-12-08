@@ -168,6 +168,7 @@ impl SelectelV2 {
                 maybe_applied: false,
             }),
             Lookup::Disabled => Err(Error::Rejected {
+                reason: None,
                 status: None,
                 detail: Detail::constant(ZONE_DISABLED),
                 code: None,

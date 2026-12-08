@@ -220,6 +220,46 @@
 //! assert_eq!(mock.state.lock().unwrap().names.len(), 1);
 //! # }
 //! ```
+//!
+// Where a link above leads when the feature of its item is off: the item is not in the build,
+// so the link goes to "Cargo features", which names the feature. With the feature on, the link
+// resolves to the item. So the docs build with warnings denied for every feature alone.
+#![cfg_attr(
+    not(feature = "http"),
+    doc = "[`echo`]: #cargo-features\n\
+           [`MockServer`]: #cargo-features\n\
+           [`MockServer::start`]: #cargo-features\n\
+           [`MockServer::start_on`]: #cargo-features\n\
+           [`RequestLog`]: #cargo-features\n\
+           [`LoggedRequest`]: #cargo-features\n\
+           [`Fault`]: #cargo-features\n\
+           [`Faults`]: #cargo-features\n\
+           [`axum`]: #cargo-features\n\
+           [`axum::Router`]: #cargo-features"
+)]
+#![cfg_attr(
+    not(feature = "dns"),
+    doc = "[`dns::DnsMock`]: #cargo-features\n\
+           [`dns::DnsMock::start_on`]: #cargo-features\n\
+           [`dns::Fault`]: #cargo-features\n\
+           [`link`]: #cargo-features\n\
+           [`link::link`]: #cargo-features\n\
+           [`link::Link::hold`]: #cargo-features\n\
+           [`link::Link::release`]: #cargo-features\n\
+           [`link::LinkOptions::delay`]: #cargo-features"
+)]
+#![cfg_attr(
+    not(feature = "proxy"),
+    doc = "[`proxy::ProxyServer`]: #cargo-features\n\
+           [`proxy::Behavior::Close`]: #cargo-features\n\
+           [`socks::SocksServer`]: #cargo-features"
+)]
+#![cfg_attr(
+    not(feature = "rfc2136"),
+    doc = "[`rfc2136::Rfc2136Mock`]: #cargo-features"
+)]
+#![cfg_attr(not(feature = "selectel_v2"), doc = "[`selectel_v2`]: #cargo-features")]
+#![cfg_attr(not(feature = "cloudflare"), doc = "[`cloudflare`]: #cargo-features")]
 
 pub mod changes;
 #[cfg(feature = "http")]

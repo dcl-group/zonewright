@@ -188,7 +188,8 @@ so only someone trusted with the credentials should be able to set it.
 Build one client per stored account and keep it for as long as the account's settings and
 credentials stay the same; do not build one for every call. A client holds what it has learned: the
 zone identifiers it looked up, the access token it obtained, the spacing of its requests
-(`min_request_interval_ms` of Beget, EdgeCenter, nic.ru, Porkbun and reg.ru) and, at OVHcloud, the
+(`min_request_interval_ms` of Beget, EdgeCenter, nic.ru, Porkbun, reg.ru and Timeweb Cloud, and
+`min_write_interval_ms` of deSEC, which spaces its writes to one domain) and, at OVHcloud, the
 record of writes that no refresh has published yet. A new client looks the zones up and obtains a
 token again, is not spaced against the requests of another client of the same account, and does not
 know of a refresh an earlier client owed. The per-name locks belong to the `Context`, so clients
@@ -301,6 +302,23 @@ Glue only shows the way down: it is used for names the referring server answers 
 families of `InspectorConfig::ip_families`, and only where the address policy accepts the address. A
 discovery asks at most 160 questions, within `discovery_timeout`. The root hints compiled into the
 crate are `inspector::ROOT_SERVERS`.
+
+The inspector remembers the delegations below the top-level domains that a discovery from the root
+followed, for later discoveries: each for at most 30 s, and no longer than the smallest TTL of its
+referral and `InspectorConfig::ns_cache_ttl`; at most 512. A check of many names in one zone then
+asks the servers of its top-level domain once. Every discovery still asks a root server first and
+judges that answer as before. A remembered delegation is used only when that discovery's root gives,
+as glue, the address of the top-level server it was learned through, and only delegations reached
+from there through glue alone are remembered, so what an interceptor at the configured root hint
+addresses said is not used after it through the memory (lists cached while it was there are kept for
+`ns_cache_ttl`, as in 0.4.0). A delegation is used for at most 30 s; a list found through it lives
+in the list cache as in 0.4.0, no longer than `ns_cache_ttl` from when the oldest delegation behind
+it was learned; so what a server answering at top-level or zone addresses said is bounded by
+`ns_cache_ttl` after it said it, as without the memory. While the delegations do not change, a
+discovery returns what it returns without the memory, unless without it the discovery would run out
+of its 160 questions or its `discovery_timeout`; a changed delegation is followed at most 30 s after
+it was learned, and a list found through it is kept until `ns_cache_ttl` after then. `ns_cache_ttl`
+zero turns it off with the list cache.
 
 The crate does not fall back from the root to the resolvers on its own. A discovery that fails says
 why in `InspectorError::NoNameServers { cause, .. }`: `DiscoveryFailure::RootUnreachable` when no
@@ -517,18 +535,127 @@ account and removed with `remove_txt_value` after validation.
 ### Timeouts and cancellation
 
 Every network call has a timeout (`ContextOptions::connect_timeout` and `request_timeout`), and only
-idempotent requests are retried, a bounded number of times. An operation as a whole has no deadline
-of its own: an application that wants one wraps the call in its own timeout and drops the future.
-Dropping is safe where `Capabilities::cancel_safe` is true, which it is for every provider but one.
-After a dropped write, and after a failed one whose error says so (`Error::maybe_applied()`), the
-outcome at the provider is unknown, and repeating the same call converges on the same state: a
-repeated `add_txt_value` answers `AlreadyPresent` (`Accepted` at acme-dns, whose records cannot be
-read), a repeated `remove_txt_value` `NotPresent`, a repeated `set_rrset` `Unchanged`. The provider
-whose `cancel_safe` is false is nic.ru. nic.ru stages changes and publishes them with a commit, and
-a zone left with staged changes by a write that was dropped part-way is refused by later operations
-until the staged changes are committed or rolled back in the provider's panel. An application that
-serves nic.ru runs each write in a task of its own that nothing cancels and puts its timeout around
-waiting for the task.
+idempotent requests are retried, a bounded number of times. A call as a whole has no deadline unless
+the application gives it one. The way to give it one is a `StopSignal`: a signal, an optional
+deadline and an optional grace period, given to the calls of a client through the view `Stoppable`.
+A stopped call ends at its next safe point (a wait, a request that only reads, the boundary between
+two steps of the operation), never abandons a write in flight, finishes what it must not leave half
+done (at nic.ru, an edit and the commit that publishes it), and returns `Error::Stopped`, whose
+`maybe_applied()` says as for any error whether the call may have changed something.
+
+```rust,no_run
+use std::time::Duration;
+use zonewright::{
+    AddOutcome, DomainName, Error, ErrorKind, Provider, StopSignal, Stoppable, Txt,
+};
+
+async fn add_within_budget(
+    client: &impl Provider,
+    shutdown: &StopSignal,
+    zone: &DomainName,
+    name: &DomainName,
+    value: &Txt,
+) -> Result<Option<AddOutcome>, Error> {
+    // At most two minutes for this job, and once stopped at most 20 s more to settle what the
+    // call staged. `shutdown.stop()`, called by the service's stop handler, stops it too.
+    let job = shutdown
+        .within(Duration::from_secs(120))
+        .with_grace(Duration::from_secs(20));
+    match Stoppable::new(client, job).add_txt_value(zone, name, value, None).await {
+        Ok(outcome) => Ok(Some(outcome)),
+        // Not done: the journal keeps the job, and it is repeated later. A repeat converges.
+        Err(e) if e.kind() == ErrorKind::Stopped => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+```
+
+How long a stop can take: a call under a signal that fires a time `D` after the call started returns
+by `D + g + T`, where `g` is the grace period and `T` the longest single attempt of a request
+(`request_timeout`; `connect_timeout + request_timeout` for RFC 2136). Lock queues, pacing, waits
+for a token (another call's exchange included), retries and polling are cut by the stop. One thing
+runs past the grace period: a CNAME or DNAME replaced by a delete and a create (reg.ru, nic.ru)
+whose delete has started sends its create, so that the name never loses its record; count two or
+three more attempts for it, and the waits behind other calls described under the table below.
+Without a grace period, `g` is replaced by what the call is still settling: the attempt in flight at
+most providers; three requests for a CNAME or DNAME replaced by a delete and a create; the closing
+zone refresh at OVHcloud (up to three attempts and their waits after the write in flight); the
+subdomain and the record at Timeweb Cloud (two requests); and at nic.ru the commit or rollback in
+progress, which at the default settings can take minutes.
+
+To bound a service's shutdown, keep one `StopSignal` for the process, give each job a handle made
+from it with `within` (the job's budget) and `with_grace`, and call `stop()` from the stop handler.
+For a stop timeout `S`, choose `T` and `g` so that `g + T` stays below `S` with room to spare:
+
+| Stop timeout `S` | `request_timeout` `T` | Grace `g` | A stopped call returns within |
+| ---------------- | --------------------- | --------- | ----------------------------- |
+| 30 s             | 10 s                  | 15 s      | 25 s                          |
+| 60 s             | 10 s                  | 40 s      | 50 s                          |
+| 90 s             | 20 s                  | 60 s      | 80 s                          |
+
+The last column counts the call's own requests. A request the stop does not cut (the create of a
+CNAME or DNAME replacement past the grace period, and any settling without a grace period) also
+waits, uncut, at the client's request pacing behind the requests of the client's other calls queued
+there, and for a token another call is exchanging. The clients that pace are reg.ru (3 s between
+requests by default), Beget, Porkbun, nic.ru, EdgeCenter, Timeweb Cloud and deSEC's writes. With at
+most `c` calls of one client at a time, each such attempt waits up to `(c − 1) × I` more at the
+pacing, `I` the interval, and at a client that exchanges a token (nic.ru) up to `c − 1` token
+exchanges of other calls, each of up to three attempts paced the same way: with reg.ru's defaults
+and ten calls at once, 27 s per attempt, past the 30 s budget of the first row. Without a limit on
+the calls of one client this wait has no bound; to keep a stop within its budget, limit the calls
+made at once through one client, and size `S` for that limit.
+
+How large `g` must be for nic.ru to finish its settling comes from the table in design section 3.7:
+a commit or rollback that has just started takes up to `2G + 7N + 1.2 s` (`G` a listing of three
+attempts, `N` a request sent once): 141.5 s with `T` = 10 s, pacing 500 ms and a valid token, and
+401.5 s at the defaults. A shorter grace period is still safe: what it cuts is left staged and
+reported (`unsettled`, below), not lost. At OVHcloud a grace period can cut the closing zone
+refresh, which `unsettled` reports too (the client's next operation in the zone refreshes); at
+Timeweb Cloud it can leave a new subdomain without the record it was added for, which a repeat
+creates. The other clients have nothing to settle. Every client but nic.ru is cancel-safe, and a
+timeout around the call works there as well.
+
+Dropping the future of a call is the other way to end it. It is safe where
+`Capabilities::cancel_safe` is true, which it is for every provider but one. After a dropped write,
+and after a failed one whose error says so (`Error::maybe_applied()`), the outcome at the provider
+is unknown, and repeating the same call converges on the same state: a repeated `add_txt_value`
+answers `AlreadyPresent` (`Accepted` at acme-dns, whose records cannot be read), a repeated
+`remove_txt_value` `NotPresent`, a repeated `set_rrset` `Unchanged`. The provider whose
+`cancel_safe` is false is nic.ru. nic.ru stages changes and publishes them with a commit, and a zone
+left with staged changes by a write that was dropped part-way, or by a process that stopped during a
+write, is refused by later operations until the staged changes are committed or rolled back. An
+application that serves nic.ru stops its calls with a `StopSignal` instead of dropping them. `check`
+and `list_zones` may be dropped at any provider (`Capabilities::check_and_list_zones_cancel_safe`).
+
+A stopped nic.ru call that had staged edits rolls them back before it returns (a record-level call)
+or has already committed them (a TXT value operation, which commits each edit). When a grace period
+cut that settling short, or the settling failed, the `Error::Stopped` has its field `unsettled` set:
+the zone holds staged changes of the call. `maybe_applied` false after a rolled back record-level
+call means that the published zone, read again after the rollback, is the one the call started from;
+when another writer committed in between it is true. They are resolved like the staged changes a
+stopped process leaves, below; in the same process the next operation in the zone refuses it
+(`Rejection::OwnStagedChangesUnknown`) until then.
+
+A process that is stopped during a nic.ru write loses the record that the staged changes are its
+own; after the restart they look like another writer's (`Error::rejection()` is
+`Some(Rejection::ForeignStagedChanges)`). An application that writes its intent to a journal before
+each write (the zone, and the value it adds or removes) recovers without a person, where
+`Capabilities::staged_changes` is true:
+
+1. At start, and before a write, `staged_state(zone)` says whether the zone holds staged changes and
+   whether this `Context` holds a mark for it.
+2. Staged changes, no mark, and an unfinished entry of the journal for the zone: the changes may be
+   the application's. `settle_staged(zone, Resolution::CommitIf(&[...]))` with the change the entry
+   names (`StagedChange::add_txt_value`, `remove_txt_value`, `set`, `delete`) publishes them only if
+   they are exactly that change; otherwise it is `Error::Rejected` with
+   `Rejection::StagedChangesNotAsExpected` and nothing changes. `Resolution::Rollback` discards them
+   instead, and is always safe for what is published; the entry's write is then repeated.
+   `Resolution::Commit` publishes whatever is staged, another writer's edits included.
+3. Staged changes and no unfinished entry: they are someone else's; the application reports them and
+   leaves them alone.
+
+`settle_staged` sets no mark and can itself be dropped and repeated. The conditional commit compares
+two reads with the commit after them: an edit another writer stages in between is published too.
 
 The crate has no call that says whether a dropped write, or one whose error left the outcome open,
 is still in flight at the provider: it keeps no state of a call that ended. The application waits
@@ -542,18 +669,23 @@ configuration is the crate's own; `ContextOptions` lists what can be adjusted.
 An operation called through `AnyProvider` allocates once: the method builds the selected client's
 future on the heap when it is first polled and awaits it there. The future of an `AnyProvider`
 method is a few dozen bytes on a 64-bit target, whatever the provider and however many providers are
-compiled in. A client called directly allocates nothing for this; its futures hold their work once
-and are a few KiB. No special stack is needed: an add and a remove of a TXT value pass on a 512 KiB
-thread in a debug build, a quarter of the 2 MiB default of tokio's workers and of the test harness.
-The futures are `Send`, and proving that inside an application's own futures stays within the
-compiler's default `recursion_limit` for calls through `AnyProvider`, because the type of an
-`AnyProvider` future ends at the box. A client called directly has a deep future type: nested in
-several of an application's own async layers where the whole future has to be `Send`, such a call
-can reach the recursion limit (a warning of nightly compilers today); call through `AnyProvider`
-there, or box the call at the application's own task boundary. Tests hold these numbers: future
-sizes (at most 256 bytes through `AnyProvider`, at most 8 KiB for a client), the 512 KiB stack, and
-a `Send` check that, built with a nightly compiler, also proves that the nesting fits the default
-recursion limit.
+compiled in. A call through `Stoppable` allocates once in the same way. A client called directly
+allocates nothing for this, except nic.ru, which boxes its work once per call; its futures hold
+their work once and are a few KiB. No special stack is needed: an add and a remove of a TXT value
+pass on a 512 KiB thread in a debug build, a quarter of the 2 MiB default of tokio's workers and of
+the test harness. The futures are `Send`, and proving that inside an application's own futures stays
+within the compiler's default `recursion_limit` for calls through `AnyProvider`, because the type of
+an `AnyProvider` future ends at the box. A client called directly has a deep future type, and the
+same limit bounds two things an application's future that awaits it needs: its layout, where going
+past the limit is a hard error on stable compilers ("queries overflow the depth limit"), and the
+proof that it is `Send`, where it is a warning of nightly compilers today. The reads and writes of
+every client, called directly or through `Stoppable` and joined inside two `async fn` of the caller,
+fit a limit of 96 on stable; an application that nests deeper and meets either limit calls through
+`AnyProvider` there, or boxes the call at its own task boundary. Tests hold these numbers: future
+sizes (at most 256 bytes through `AnyProvider`, 512 through `Stoppable`, at most 8 KiB for a
+client), the 512 KiB stack, the layout of every client's calls under the default limit, and a `Send`
+check that, built with a nightly compiler, also proves that the nesting fits the default recursion
+limit.
 
 ## What the crate does not do
 
@@ -694,13 +826,14 @@ cargo fmt --check
 cargo clippy
 cargo deny check
 cargo test
+RUSTDOCFLAGS="-D warnings" cargo hack doc --no-deps --each-feature
 ```
 
 No CI configuration is part of the repository; the gates are run by hand, also with no features,
-with each feature alone (`cargo hack test --each-feature`, with `check` and `clippy` likewise) and
-with all features. The default test run needs no network: clients are tested against mocks with
-synthetic fixtures. Tests against a live API are `#[ignore]`d, read credentials from environment
-variables, and are run only by the maintainer.
+with each feature alone (`cargo hack test --each-feature`, with `check`, `clippy` and `doc`
+likewise) and with all features. The default test run needs no network: clients are tested against
+mocks with synthetic fixtures. Tests against a live API are `#[ignore]`d, read credentials from
+environment variables, and are run only by the maintainer.
 
 ## License
 

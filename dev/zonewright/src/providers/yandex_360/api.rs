@@ -124,8 +124,11 @@ use crate::redact::Detail;
 // Source: List, query parameter `perPage` (no maximum stated).
 // Observed against the live API of Yandex 360 on 2026-12-06 (the record listing of a domain of
 // 14 records asked with `perPage` 50, 51, 100 and 1000): each was answered `200` with all 14
-// records and the `perPage` that was sent; no maximum was met. Whether the API returns 1000
-// records in one page was not observed: the listing follows `pages` either way.
+// records and the `perPage` that was sent; no maximum was met. Observed against the live API of
+// Yandex 360 on 2026-12-07 (the `tails-page` probe: 1001 records under one label in a domain of
+// 1009): `perPage=1000` gave 1000 records on page 1 with `pages` 2 and `total` 1009, and the 9
+// others on page 2; the client's listing (`live_yandex_360_read_only`) read all 1009 in two
+// requests.
 const RECORDS_PER_PAGE: u32 = 1000;
 
 /// Page size of the domain listing: the documented maximum of `perPage`.
@@ -438,7 +441,9 @@ impl Api {
     // Observed against the live API of Yandex 360 on 2026-12-06 (the record-level live test: a
     // TTL change of two A records): each edit was `200`, and the records read back with the
     // new TTL and their addresses. Observed again on 2026-12-07 for every type the client
-    // writes (module documentation). No edit answered `404` was observed.
+    // writes (module documentation). Observed against the live API of Yandex 360 on 2026-12-07
+    // (the `tails-api` probe of plain requests): an edit of the record identifier 1 and an edit
+    // of a record deleted before were each `404`, code 5, "Ресурс не найден.".
     pub(super) async fn edit_record(
         &self,
         zone: &DomainName,
@@ -695,8 +700,11 @@ pub(super) fn is_owner(stated: &str, zone: &DomainName, name: &DomainName) -> bo
 // its part left of the domain). The API reference itself does not say how the apex is written.
 // Observed against the live API of Yandex 360 on 2026-12-06 (creates below a generated label,
 // and the record listing): a create stores and lists the relative name it was sent, in lower
-// case, and the listing states the TXT and MX records at the domain itself as `@`. A create
-// with the name `@` was not observed: no test wrote at the domain itself.
+// case, and the listing states the TXT and MX records at the domain itself as `@`. Observed
+// against the live API of Yandex 360 on 2026-12-08 (the `apex` probe of plain requests): a TXT
+// create with the name `@` was `200`, listed as `@`, served at the domain by both name servers,
+// next to the domain's own TXT and MX records, which stayed as they were, and gone after its
+// delete.
 pub(super) fn write_name<'a>(name: &'a DomainName, zone: &DomainName) -> Option<&'a str> {
     match name.relative_to(zone)? {
         "" => Some("@"),

@@ -317,23 +317,42 @@ pub struct Capabilities {
     /// False: a write that is dropped after its first request was sent can leave something
     /// behind that a repeat of the call does not settle: at nic.ru the zone is left in a state
     /// in which the client refuses every later operation in it, reads included, until a person
-    /// repairs the zone at the provider. An application must not drop such a call: it lets the
-    /// call run to its end, for example in a task of its own that nothing cancels, and puts a
-    /// timeout around waiting for the task rather than around the call. The one such provider is
-    /// nic.ru.
+    /// repairs the zone at the provider. An application must not drop such a call: it stops it
+    /// with a [`StopSignal`](crate::StopSignal) through [`Stoppable`](crate::Stoppable), which
+    /// ends the call only at a safe point and settles what it staged, or lets the call run to its
+    /// end in a task of its own that nothing cancels. The one such provider is nic.ru.
     ///
-    /// At nic.ru the edits are staged and published by a commit that covers the whole
-    /// zone; a dropped write can leave its edits staged, the client cannot show afterwards that
-    /// the staged changes are its own, and it does not commit or roll back changes that may be
-    /// another writer's: every operation in the zone is `Error::Rejected` until the staged
-    /// changes are committed or rolled back by hand. A call that runs to its end settles what
-    /// it staged, by its commit or by a rollback, and leaves that state behind only when a
-    /// request of it and the listing that should establish its outcome both fail.
+    /// At nic.ru the edits are staged and published by a commit that covers the whole zone; a
+    /// dropped write can leave its edits staged, the client cannot show afterwards that the staged
+    /// changes are its own, and it does not commit or roll back changes that may be another
+    /// writer's: every operation in the zone is `Error::Rejected` until the staged changes are
+    /// committed or rolled back, by the application with
+    /// [`Provider::settle_staged`](crate::Provider::settle_staged) (see
+    /// [`staged_changes`](Capabilities::staged_changes)) or by hand. A call that runs to its end
+    /// settles what it staged, by its commit or by a rollback, and leaves that state behind only
+    /// when a request of it and the listing that should establish its outcome both fail.
     ///
     /// Where the flag is false it holds for every call, not only for the writes: a read at
     /// nic.ru first commits or rolls back what an unfinished write of this process left staged,
     /// so it can be the call that is dropped part-way.
     pub cancel_safe: bool,
+    /// [`Provider::check`](crate::Provider::check) and
+    /// [`Provider::list_zones`](crate::Provider::list_zones) may be dropped at any point: they
+    /// touch no state of the provider and none of the client's process-local state but the
+    /// token cache, whose fetch leaves nothing behind when dropped. True for every provider,
+    /// also where [`cancel_safe`](Capabilities::cancel_safe) is false: at nic.ru these two calls
+    /// exchange a token and list the zones, and touch neither staged changes nor marks. The
+    /// flag exists so that an application can rely on it per call, and so that a later client
+    /// for which it does not hold says so.
+    pub check_and_list_zones_cancel_safe: bool,
+    /// The provider stages changes that a separate commit publishes, so that a zone can hold
+    /// staged, uncommitted changes, possibly another writer's, which a commit publishes and a
+    /// rollback discards together with the client's own (hard rule 2). Where true,
+    /// [`Provider::staged_state`](crate::Provider::staged_state) reads that state and
+    /// [`Provider::settle_staged`](crate::Provider::settle_staged) resolves it; where false
+    /// both are [`Error::Unsupported`](crate::Error::Unsupported) before any request, like any
+    /// operation a client does not offer. True only for nic.ru.
+    pub staged_changes: bool,
     /// Records the provider itself puts at a name when the client creates a record there.
     /// Empty: the provider adds nothing, so after a write the name holds what was written and
     /// what other writers put there.
@@ -416,6 +435,7 @@ impl Capabilities {
             Operation::DeleteRrset => self.delete_rrset,
             Operation::AddTxtValue => self.add_txt_value,
             Operation::RemoveTxtValue => self.remove_txt_value,
+            Operation::StagedState | Operation::SettleStaged => self.staged_changes,
         }
     }
 
@@ -659,6 +679,8 @@ mod tests {
         asynchronous: false,
         list_is_transfer: false,
         cancel_safe: true,
+        check_and_list_zones_cancel_safe: true,
+        staged_changes: false,
         provider_added_records: &[],
     };
 

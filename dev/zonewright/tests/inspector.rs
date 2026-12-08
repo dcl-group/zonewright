@@ -4297,6 +4297,113 @@ async fn the_error_tells_a_root_that_answers_unlike_one_from_a_root_that_is_sile
     assert!(!answered_unlike_a_root(&err).1, "{err:?}");
 }
 
+/// Over real sockets, discoveries from a stub root that delegates the zone straight to a server
+/// whose glue the address policy refuses: every discovery asks the root its first question, and
+/// the lists are those of an inspector that remembers nothing (`ns_cache_ttl` zero). (A root
+/// referral below a top-level domain is not remembered at all; the unit test
+/// `over_sockets_a_remembered_cut_is_used_until_the_ttl_on_the_wire` in `iterative.rs` reuses a
+/// remembered cut over sockets, with servers off port 53.)
+#[tokio::test]
+async fn discoveries_with_remembered_delegations_ask_the_root_and_find_the_same_lists() {
+    let stub = DnsMock::start(Role::Authoritative).await;
+    stub.serve_zone("test");
+    stub.add(ZONE, TYPE_NS, 300, Data::name("ns1.example.test"));
+    stub.add("ns1.example.test", TYPE_A, 300, Data::a([127, 0, 0, 1]));
+    let mut forgetting = root_config(&[stub.addr()]);
+    forgetting.ns_cache_ttl = Duration::ZERO;
+    let names = ["a.example.test", "b.example.test", "c.example.test"];
+    let mut results = Vec::new();
+    for config in [root_config(&[stub.addr()]), forgetting] {
+        let inspector = Inspector::new(config).unwrap();
+        stub.clear_log();
+        let mut found = Vec::new();
+        for each in names {
+            found.push(inspector.discover_zone_of(&name(each)).await.unwrap());
+        }
+        let log = stub.log();
+        let asked: Vec<(&str, u16)> = log
+            .iter()
+            .map(|query| (query.name.as_str(), query.rtype))
+            .collect();
+        assert_eq!(
+            asked,
+            vec![
+                ("a.example.test.", TYPE_SOA),
+                ("b.example.test.", TYPE_SOA),
+                ("c.example.test.", TYPE_SOA),
+            ]
+        );
+        for each in &found {
+            assert_eq!(each.zone(), &name(ZONE));
+            assert!(each.from_delegation());
+            assert_eq!(
+                rows(each.servers()),
+                vec![row(
+                    "ns1.example.test.",
+                    Some("127.0.0.1:53"),
+                    Some(NotAsked::AddressRefused(AddressRefusal::Loopback))
+                )]
+            );
+        }
+        results.push(found);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+/// Over real sockets: a root that starts answering unlike a root server after it has given a
+/// delegation is `RootUnreachable`, as for an inspector that remembers nothing: no delegation
+/// learned before is used in its place, and every discovery asks the root first.
+#[tokio::test]
+async fn a_remembered_delegation_does_not_bypass_a_root_that_stopped_answering_as_one() {
+    let stub = DnsMock::start(Role::Authoritative).await;
+    stub.serve_zone("test");
+    stub.add(ZONE, TYPE_NS, 300, Data::name("ns1.example.test"));
+    stub.add("ns1.example.test", TYPE_A, 300, Data::a([127, 0, 0, 1]));
+    let mut config = root_config(&[stub.addr()]);
+    config.query_timeout = Duration::from_millis(300);
+    let inspector = Inspector::new(config).unwrap();
+    let found = inspector
+        .discover_zone_of(&name("a.example.test"))
+        .await
+        .unwrap();
+    assert!(found.from_delegation());
+
+    // The stub stops delegating and answers for names below the top-level domain with
+    // authority itself, as a resolver with local data that intercepts the root's address.
+    stub.remove(ZONE, TYPE_NS, &Data::name("ns1.example.test"));
+    stub.clear_log();
+    let err = inspector
+        .discover_zone_of(&name("b.example.test"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        answered_unlike_a_root(&err),
+        (DiscoveryFailure::RootUnreachable, true, None),
+        "{err:?}"
+    );
+    assert_eq!(stub.log().len(), 1);
+
+    // Silent: the same cause, and nothing answered.
+    stub.add(ZONE, TYPE_NS, 300, Data::name("ns1.example.test"));
+    stub.set_silent(true);
+    let err = inspector
+        .discover_zone_of(&name("c.example.test"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        answered_unlike_a_root(&err),
+        (DiscoveryFailure::RootUnreachable, false, None),
+        "{err:?}"
+    );
+    // Answering as a root again, the delegation is followed as before.
+    stub.set_silent(false);
+    let again = inspector
+        .discover_zone_of(&name("d.example.test"))
+        .await
+        .unwrap();
+    assert_eq!(again, found);
+}
+
 /// Over real sockets: a TXT answer says in which character-strings each record arrived, and
 /// compares, satisfies and reads as the values alone.
 #[tokio::test]

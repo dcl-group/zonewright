@@ -30,12 +30,22 @@
 
 mod common;
 
-use zonewright::{AnyProvider, Expect, Provider, ProviderId, RecordData, RecordType, RrSet, Txt};
+use zonewright::{
+    AnyProvider, Expect, Provider, ProviderId, RecordData, RecordType, RrSet, StopSignal,
+    Stoppable, Txt,
+};
 
 /// Most bytes of the future of a method of `AnyProvider`: four times the 64 measured. It covers
 /// the references the method takes, the pointer to the boxed future and the state of the
 /// `async fn`; it would have to grow with the client to be passed.
 const ANY_BOUND: usize = 256;
+
+/// Most bytes of the future of a method of the view of a stop (`Stoppable`), over a client or
+/// over `AnyProvider`: about 2.8 times the 184 measured (x86_64-unknown-linux-gnu, rustc
+/// 1.100.1, debug). The view boxes the future it runs, as `AnyProvider` does, so its size does
+/// not depend on the client; a view that held the client's future would take its few KiB
+/// (`tests/future_depth.rs` says why the box is there).
+const VIEW_BOUND: usize = 512;
 
 /// Most bytes of the future of a method of a client: about 1.8 times the 4504 measured, for other
 /// compilers and targets and for some growth of a client. A wrapper that holds a second copy of
@@ -77,13 +87,19 @@ fn sizes<P: Provider>(client: &P) -> [(&'static str, usize); 8] {
     ]
 }
 
-/// The sizes of the futures of the client inside `any`, called directly.
+/// The sizes of the futures of a view of a stop over `client`.
+fn view_sizes<P: Provider>(client: &P) -> [(&'static str, usize); 8] {
+    sizes(&Stoppable::new(client, StopSignal::new()))
+}
+
+/// The sizes `$of` measures for the client inside `any`: `sizes` for the client called
+/// directly, `view_sizes` for a view over it.
 macro_rules! client_sizes {
-    ($any:expr, $($feature:literal => $variant:ident),* $(,)?) => {
+    ($any:expr, $of:ident, $($feature:literal => $variant:ident),* $(,)?) => {
         match $any {
             $(
                 #[cfg(feature = $feature)]
-                AnyProvider::$variant(client) => sizes(client),
+                AnyProvider::$variant(client) => $of(client),
             )*
             #[allow(unreachable_patterns)]
             _ => panic!("a variant the test does not list"),
@@ -92,7 +108,37 @@ macro_rules! client_sizes {
 }
 
 fn client_of(any: &AnyProvider) -> [(&'static str, usize); 8] {
-    client_sizes!(any,
+    client_sizes!(any, sizes,
+        "acme_dns" => AcmeDns,
+        "azure_dns" => AzureDns,
+        "beget" => Beget,
+        "cloud_ru" => CloudRu,
+        "cloudflare" => Cloudflare,
+        "desec" => Desec,
+        "digitalocean" => DigitalOcean,
+        "dnsimple" => Dnsimple,
+        "edgecenter" => EdgeCenter,
+        "gandi" => Gandi,
+        "gcore" => Gcore,
+        "google_cloud" => GoogleCloud,
+        "hetzner" => Hetzner,
+        "nicru" => Nicru,
+        "ovh" => Ovh,
+        "porkbun" => Porkbun,
+        "regru" => Regru,
+        "rfc2136" => Rfc2136,
+        "route53" => Route53,
+        "selectel_v2" => SelectelV2,
+        "timeweb_cloud" => TimewebCloud,
+        "vk_cloud" => VkCloud,
+        "yandex_360" => Yandex360,
+        "yandex_cloud" => YandexCloud,
+    )
+}
+
+/// The sizes of the futures of a view over the client inside `any`.
+fn view_of(any: &AnyProvider) -> [(&'static str, usize); 8] {
+    client_sizes!(any, view_sizes,
         "acme_dns" => AcmeDns,
         "azure_dns" => AzureDns,
         "beget" => Beget,
@@ -141,6 +187,13 @@ fn operation_futures_are_small() {
         for (op, size) in client_of(&any) {
             if size > CLIENT_BOUND {
                 over.push(format!("{id} {op}: {size} bytes, bound {CLIENT_BOUND}"));
+            }
+        }
+        for (op, size) in view_sizes(&any).into_iter().chain(view_of(&any)) {
+            if size > VIEW_BOUND {
+                over.push(format!(
+                    "Stoppable ({id}) {op}: {size} bytes, bound {VIEW_BOUND}"
+                ));
             }
         }
     }

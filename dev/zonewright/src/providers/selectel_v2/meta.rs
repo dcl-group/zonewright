@@ -98,7 +98,7 @@ const FIELDS: &[ConfigField] = &[
         secret: false,
         required: false,
         kind: FieldKind::Ttl {
-            min: 60,
+            min: 5,
             max: 604_800,
             provider_default: false,
         },
@@ -167,16 +167,18 @@ const CAPABILITIES: Capabilities = Capabilities {
     preconditions: Preconditions::ReadThenWrite,
     // One create or update request carries the whole rrset.
     atomic_rrset_write: true,
-    // The documented range. The live API was observed to accept TTL 59 (an update on
-    // 2026-12-06, a create on 2026-12-07) and states 5 as its lower bound (the client's
-    // `config.rs`); the client does not write below what is documented.
+    // The range the live API takes: it states 5 as its lower bound and accepted, stored and
+    // served 5, 6, 30, 58 and 59 (2026-12-06 to 2026-12-08, the client's `config.rs`), below
+    // the documented 60.
     ttl: TtlSupport::PerRrset {
-        min: 60,
+        min: 5,
         max: 604_800,
     },
     provider_default_ttl: ProviderDefaultTtl::Absent,
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    check_and_list_zones_cancel_safe: true,
+    staged_changes: false,
     provider_added_records: &[],
 };

@@ -56,6 +56,9 @@ pub trait Family: 'static {
     const SELECTION: &'static str;
     /// The zone's answer is wrapped in `{"zone": …}`.
     const ZONE_WRAPPED: bool;
+    /// The answers observed at Gcore on 2026-12-07 hold: PTR, HTTPS, SVCB and DS are written, and
+    /// a `PUT` of a missing rrset creates it.
+    const GCORE_OBSERVED: bool;
     /// The client writes TXT strings with backslash escapes (Gcore, observed on 2026-12-07)
     /// rather than plain strings only (EdgeCenter).
     const TXT_ESCAPED: bool;
@@ -520,10 +523,10 @@ pub async fn name_outside_zone_sends_nothing<F: Family>() {
 pub async fn invalid_input_sends_nothing<F: Family>() {
     let (mock, client) = setup::<F>().await;
     let refused: Vec<Txt> = if F::TXT_ESCAPED {
+        // Not UTF-8, and more than 4000 characters (observed on 2026-12-07: the API refuses it).
         vec![
-            Txt::new(Vec::new()).unwrap(),
-            Txt::new(&b"nul\0octet"[..]).unwrap(),
             Txt::new(vec![b'x', 0xff]).unwrap(),
+            Txt::new("z".repeat(4001)).unwrap(),
         ]
     } else {
         ["two words", "quo\"te", "back\\slash", "caf\u{e9}"]
@@ -1524,12 +1527,21 @@ pub async fn unknown_write_outcome_is_settled_by_a_read<F: Family>() {
 
 /// A replacement answered 404 means the rrset went away after the read: `Conflict`, nothing
 /// written, and the repeat creates it.
+///
+/// At Gcore a `PUT` of a missing rrset creates it (observed on 2026-12-07, the probe `invented`):
+/// the replacement then writes the set as read with the value added, and the value operation is
+/// done; the other writer's delete is the change a `ReadThenWrite` client can lose.
 pub async fn replacement_of_a_vanished_rrset_is_conflict<F: Family>() {
     let (mock, client) = setup::<F>().await;
     add(&client, "AAA").await.unwrap();
     let hook = F::control(&mock).clone();
     mock.faults()
         .push(Fault::on("PUT", TXT_RRSET).run(move || hook.delete_rrset(NAME, "TXT")));
+    if F::GCORE_OBSERVED {
+        assert_eq!(add(&client, "BBB").await.unwrap(), AddOutcome::Appended);
+        assert_eq!(F::control(&mock).txt_values(NAME), ["AAA", "BBB"]);
+        return;
+    }
     let e = add(&client, "BBB").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Conflict, "{e:?}");
     assert!(F::control(&mock).rrsets().is_empty());
@@ -2079,7 +2091,7 @@ pub async fn reads_provider_spellings<F: Family>() {
 pub async fn escapes_and_non_canonical_data<F: Family>() {
     let (mock, client) = setup::<F>().await;
     let txt_refused: &[&str] = if F::TXT_ESCAPED {
-        &["\"\"", "\"nul\\000\"", "\"\\255\""]
+        &["\"\\255\""]
     } else {
         &["\"quo\\\"te\"", "\" padded\""]
     };
@@ -2154,12 +2166,20 @@ pub async fn protected_sets_send_nothing<F: Family>() {
         .await
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
-    for (rtype, text) in [
-        (RecordType::PTR, "host.example.net."),
-        (RecordType::TLSA, "3 1 1 0a1b"),
-        (RecordType::HTTPS, "1 . alpn=h2"),
-        (RecordType::DNAME, "target.example.net."),
-    ] {
+    let unsupported: &[(RecordType, &str)] = if F::GCORE_OBSERVED {
+        &[
+            (RecordType::TLSA, "3 1 1 0a1b"),
+            (RecordType::DNAME, "target.example.net."),
+        ]
+    } else {
+        &[
+            (RecordType::PTR, "host.example.net."),
+            (RecordType::TLSA, "3 1 1 0a1b"),
+            (RecordType::HTTPS, "1 . alpn=h2"),
+            (RecordType::DNAME, "target.example.net."),
+        ]
+    };
+    for &(rtype, text) in unsupported {
         let set = rrset(REC, rtype, None, &[text]);
         let e = client
             .set_rrset(&zone(), &set, Expect::Any)
@@ -2330,8 +2350,16 @@ pub async fn gcore_listed_strings_read_as_served<F: Family>() {
         ("caf\\195\\169", "caf\u{e9}"),
         ("x\\;y", "x;y"),
         ("a\"b", "a\"b"),
+        // Observed on 2026-12-07 (the probe `txt2`).
+        ("trail\\", "trail"),
+        ("\\12", "12"),
+        ("a\\1234", "a{4"),
+        ("\"abc", "\"abc"),
+        ("abc\"", "abc\""),
+        ("tab\there", "tab\there"),
+        ("a\\\u{e9}", "a\u{e9}"),
     ];
-    let unsettled = ["\"still wrapped\"", "trail\\", "\\12x"];
+    let unsettled = ["\"still wrapped\"", "\\256", "raw\u{1}control"];
     let contents: Vec<Value> = read_as
         .iter()
         .map(|(listed, _)| json!([listed]))

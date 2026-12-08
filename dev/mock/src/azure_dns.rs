@@ -96,7 +96,7 @@
 //! record set of every zone, except aliases, whose answer comes from the target resource the
 //! mock does not hold, and the SOA record set, which the server that serves the zone answers
 //! with its own) through [`AzureDnsMock::changes`], and a
-//! [`link`](crate::link::link) serves them over DNS. [`Control::reset`] returns the mock to its
+//! `link::link` serves them over DNS. [`Control::reset`] returns the mock to its
 //! seed.
 
 // Handlers return finished HTTP answers as their error values and hand them straight to axum;

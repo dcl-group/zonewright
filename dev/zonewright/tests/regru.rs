@@ -592,17 +592,18 @@ async fn regru_name_outside_zone_sends_nothing() {
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 }
 
-/// A value the client does not send (a backslash, which the name servers drop; a quote at both
-/// ends and a space at either end, which the API strips; a tab, which it drops; an octet outside
-/// printable ASCII; an empty value) and any TTL (the API cannot set one) are refused before any
+/// A value the client does not send (a quote at both ends and a space at either end, which the
+/// API strips; a tab and a line feed, which it drops; text outside ASCII and a control character
+/// that was not tried; an empty value) and any TTL (the API cannot set one) are refused before any
 /// request; a value the client sends but the provider refuses is `InvalidInput` with the
 /// provider's code, writes nothing, and is not `maybe_applied`.
 #[tokio::test]
 async fn regru_invalid_input_sends_nothing() {
     let (mock, client) = setup().await;
     for value in [
-        "back\\slash",
         "\"quoted\"",
+        "lf\ninside",
+        "c\u{3}three",
         "\"",
         "юникод",
         "tab\tinside",
@@ -741,7 +742,7 @@ async fn regru_add_whose_answer_is_lost_is_settled_by_a_read() {
 /// every such code on 2026-12-06 and 2026-12-07): the error is not `maybe_applied`, although the
 /// answer has the status 200. An answer that says the outcome is unknown (`INTERNAL_ERROR`) is.
 /// An SRV record at a name without service and protocol labels, which the API refuses with
-/// `SERVICE_INVALID`, is refused before any request.
+/// `SERVICE_INVALID`, is refused after the read and before any write.
 #[tokio::test]
 async fn regru_refused_write_is_not_maybe_applied() {
     let (mock, client) = setup().await;
@@ -780,7 +781,7 @@ async fn regru_refused_write_is_not_maybe_applied() {
     assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
     assert!(e.maybe_applied(), "{e:?}");
 
-    // The client refuses such a name before any request (the mock refuses it as the API did).
+    // The client refuses such a name before any write (the mock refuses it as the API did).
     let writes = record_writes(&mock);
     let plain = rr(
         "srv-plain.example.org",
@@ -902,13 +903,16 @@ async fn regru_txt_values_beyond_the_documented_alphabet() {
             "v=spf1 include:_spf.example.net ~all"
         ]
     );
-    // A foreign text with a backslash, which the API lists as written and its name servers serve
-    // without the backslash, is not read as a value: non-canonical data at the record level, and
-    // at the TXT value level a foreign value that is never ours and never removed.
+    // A foreign text with a backslash is read as the name servers serve it: `\s` as `s` (observed
+    // on 2026-12-06 and 2026-12-07). One with a backslash before a digit, which was not observed,
+    // is not read as a value: non-canonical data at the record level, and at the TXT value level a
+    // foreign value that is never ours and never removed.
     mock.control()
         .add_record("example.org", "odd", "TXT", "quo\"te");
     mock.control()
         .add_record("example.org", "odd", "TXT", "back\\slash");
+    mock.control()
+        .add_record("example.org", "odd", "TXT", "back\\1slash");
     let odd = client
         .get_rrset(&zone(), &dn("odd.example.org"), RecordType::TXT)
         .await
@@ -923,28 +927,49 @@ async fn regru_txt_values_beyond_the_documented_alphabet() {
     assert_eq!(
         read,
         [
+            ("\"backslash\"".to_owned(), true),
             ("\"quo\\\"te\"".to_owned(), true),
-            ("back\\slash".to_owned(), false)
+            ("back\\1slash".to_owned(), false)
         ]
     );
     let odd_name = dn("odd.example.org");
     assert_eq!(
         client
-            .add_txt_value(&zone(), &odd_name, &txt("backslash"), None)
+            .add_txt_value(&zone(), &odd_name, &txt("back1slash"), None)
             .await
             .unwrap(),
         AddOutcome::Appended
     );
     assert_eq!(
         client
-            .remove_txt_value(&zone(), &odd_name, &txt("backslash"))
+            .remove_txt_value(&zone(), &odd_name, &txt("back1slash"))
             .await
             .unwrap(),
         RemoveOutcome::Removed
     );
     assert_eq!(
         mock.control().txt("example.org", "odd"),
-        ["quo\"te", "back\\slash"]
+        ["quo\"te", "back\\slash", "back\\1slash"]
+    );
+    // A value with a backslash goes out with the backslash doubled and reads back as itself.
+    assert_eq!(
+        client
+            .add_txt_value(&zone(), &odd_name, &txt("two\\back"), None)
+            .await
+            .unwrap(),
+        AddOutcome::Appended
+    );
+    assert!(
+        mock.control()
+            .txt("example.org", "odd")
+            .contains(&"two\\\\back".to_owned())
+    );
+    assert_eq!(
+        client
+            .remove_txt_value(&zone(), &odd_name, &txt("two\\back"))
+            .await
+            .unwrap(),
+        RemoveOutcome::Removed
     );
     // The client does not send a text outside ASCII; the API's refusal of one, as it was
     // observed, is `InvalidInput` with the provider's code.
@@ -1837,7 +1862,15 @@ async fn regru_check_exercises_the_credentials() {
         let e = wrong.check(&zones).await.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Auth, "{e:?}");
         assert!(!format!("{e} {e:?} {wrong:?}").contains("wrong-password"));
+        assert!(format!("{e}").contains("USER_AUTHENTICATION_FAILED"), "{e}");
     }
+    // A user name that does not exist is answered like an address outside the account's list
+    // (observed on 2026-12-08): `Forbidden`.
+    let mut config = settings(mock.base_url());
+    config.username = "zw-no-such-user".to_owned();
+    let stranger = Regru::new(config, credentials(PASSWORD), &context()).unwrap();
+    let e = stranger.check(&[]).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Forbidden, "{e:?}");
     // A transient failure of a zone call is not "zone not found".
     mock.faults().push(
         Fault::on("POST", ZONE_NOP).respond(200, domain_error("SERVICE_UNAVAILABLE", "later")),
@@ -2174,6 +2207,146 @@ async fn regru_redirect_is_refused_and_the_password_is_not_forwarded() {
 fn client_certificate() -> (String, String) {
     let certified = rcgen::generate_simple_self_signed(vec!["client.example".to_owned()]).unwrap();
     (certified.cert.pem(), certified.signing_key.serialize_pem())
+}
+
+/// A reg.ru endpoint over TLS that requires a client certificate issued by its own test CA, as
+/// the API does when certificate access is on in the account, and answers every request with the
+/// success of `nop`. Returns its port, the DER of its own certificate (for the client's trust
+/// roots), a client certificate and key in PEM issued by the CA, and the number of connections
+/// that presented a certificate the server accepted.
+fn certificate_server() -> (
+    u16,
+    Vec<u8>,
+    (String, String),
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_key = rcgen::KeyPair::generate().unwrap();
+    let server_cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        .unwrap()
+        .self_signed(&server_key)
+        .unwrap();
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let client_key = rcgen::KeyPair::generate().unwrap();
+    let client_cert = rcgen::CertificateParams::new(vec!["client.example".to_owned()])
+        .unwrap()
+        .signed_by(&client_key, &issuer)
+        .unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .unwrap();
+    let private = rustls_pki_types::PrivateKeyDer::Pkcs8(server_key.serialize_der().into());
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![server_cert.der().clone()], private)
+            .unwrap(),
+    );
+    let presented = Arc::new(AtomicUsize::new(0));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let counter = presented.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let (config, counter) = (config.clone(), counter.clone());
+            std::thread::spawn(move || {
+                let mut conn = rustls::ServerConnection::new(config).unwrap();
+                let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                // The request line, the headers and the form body, as far as it comes.
+                while let Ok(n) = tls.read(&mut buf) {
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                if tls.conn.peer_certificates().is_some() {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                let body = r#"{"answer":{"login":"zw-test-user","user_id":1},"charset":"utf-8","messagestore":null,"result":"success"}"#;
+                let _ = write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tls.flush();
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            });
+        }
+    });
+    (
+        port,
+        server_cert.der().to_vec(),
+        (client_cert.pem(), client_key.serialize_pem()),
+        presented,
+    )
+}
+
+/// The client certificate of the credentials is presented in the TLS handshake. Against the mock
+/// only: the test account has no certificate access (probe `cert` of 2026-12-08 found no
+/// certificate in the credentials, and turning certificate access on needs a certificate the
+/// account does not have). A server that requires a certificate refuses the client without one.
+#[tokio::test]
+async fn regru_client_certificate_is_presented() {
+    let (port, server_der, (cert, key), presented) = certificate_server();
+    let ctx = {
+        let mut options = zonewright::ContextOptions::default();
+        options.loopback_only = true;
+        options.extra_root_certificates = vec![server_der];
+        Context::new(options).unwrap()
+    };
+    let base = format!("https://127.0.0.1:{port}/api/regru2");
+    let with = Regru::new(
+        settings(base.clone()),
+        RegruCredentials::with_client_certificate(
+            SecretString::from(PASSWORD.to_owned()),
+            SecretString::from(cert),
+            SecretString::from(key),
+        ),
+        &ctx,
+    )
+    .unwrap();
+    let report = with.check(&[]).await.unwrap();
+    assert!(report.credentials_verified, "{report:?}");
+    assert_eq!(presented.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let without = Regru::new(settings(base), credentials(PASSWORD), &ctx).unwrap();
+    let e = without.check(&[]).await.unwrap_err();
+    assert!(!matches!(e.kind(), ErrorKind::Auth), "{e:?}");
+    assert_eq!(presented.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -2910,7 +3083,7 @@ async fn regru_values_without_an_encoding_are_refused() {
     assert!(!raw.is_canonical());
     assert_eq!(raw.as_str(), "192.0.2.01");
     for set in [
-        rr("www.example.org", RecordType::TXT, &["\"back\\\\slash\""]),
+        rr("www.example.org", RecordType::TXT, &["\"line\\010feed\""]),
         rr("www.example.org", RecordType::TXT, &["\"\\\"quoted\\\"\""]),
         rr("www.example.org", RecordType::TXT, &["\" leading\""]),
         rr("www.example.org", RecordType::MX, &["0 ."]),
@@ -4307,42 +4480,6 @@ async fn regru_cleanup(
     left
 }
 
-/// A write of a live test whose outcome is unknown, settled the one honest way: a write that
-/// ends in an error with `maybe_applied` (a request that timed out, an answer that was lost) is
-/// followed by a read of the set. When `holds` finds the set as the write would have left it,
-/// the write counts as done, with `live: <test>: NOTE: ... timed out and was applied`, and
-/// `applied` is its outcome; otherwise the write is sent once more, and that answer is the
-/// outcome. Any other result of the write is returned as it is.
-// Observed against the live API of reg.ru on 2026-12-07 (`live_regru_assumptions`): one
-// `zone/add_cname` got no answer within the 30 s request timeout, and its record was listed
-// afterwards.
-#[allow(clippy::print_stderr, clippy::too_many_arguments)]
-async fn settle<T, Fut>(
-    test: &str,
-    what: &str,
-    reader: &AnyProvider,
-    (zone, name, rtype): (&DomainName, &DomainName, RecordType),
-    holds: impl Fn(Option<&RrSet>) -> bool,
-    applied: T,
-    attempt: impl Fn() -> Fut,
-) -> Result<T, Error>
-where
-    Fut: std::future::Future<Output = Result<T, Error>>,
-{
-    let e = match attempt().await {
-        Err(e) if e.maybe_applied() && e.kind() != ErrorKind::RateLimited => e,
-        other => return other,
-    };
-    eprintln!("live: {test}: NOTE: {what} ended in {e}, an unknown outcome; the set is read");
-    let read = reader.get_rrset(zone, name, rtype).await?;
-    if holds(read.as_ref()) {
-        eprintln!("live: {test}: NOTE: {what} timed out and was applied");
-        return Ok(applied);
-    }
-    eprintln!("live: {test}: NOTE: {what} was not applied; it is sent once more");
-    attempt().await
-}
-
 /// A client of the live tests built from the variables, with `interval_factor` times the
 /// configured pacing interval, and that interval. Each client has a context of its own. The
 /// settings and the credentials are never printed.
@@ -4406,37 +4543,40 @@ async fn live_regru_add_and_remove() {
             assert!(report.credentials_verified);
             assert!(report.zones[0].found, "{report:?}");
             let [a, b] = &values;
-            let at = (&zone, &name, RecordType::TXT);
-            let has = |v: &Txt| {
-                let data = v.to_data().unwrap();
-                move |r: Option<&RrSet>| r.is_some_and(|r| r.contains(&data))
-            };
-            let lacks = |v: &Txt| {
-                let data = v.to_data().unwrap();
-                move |r: Option<&RrSet>| !r.is_some_and(|r| r.contains(&data))
-            };
             let add = |v: &Txt, outcome: AddOutcome| {
-                let what = format!("the add of {}", shown(v));
-                let client = client.clone();
-                let v = v.clone();
-                let holds = has(&v);
+                let (client, zone, name, v) =
+                    (client.clone(), zone.clone(), name.clone(), v.clone());
                 async move {
-                    settle("add_and_remove", &what, &client, at, holds, outcome, || {
-                        client.add_txt_value(at.0, at.1, &v, None)
-                    })
+                    common::live::settle_value(
+                        "add_and_remove",
+                        "add",
+                        &client,
+                        &zone,
+                        &name,
+                        &v,
+                        true,
+                        outcome,
+                        || client.add_txt_value(&zone, &name, &v, None),
+                    )
                     .await
                     .unwrap()
                 }
             };
             let remove = |v: &Txt, outcome: RemoveOutcome| {
-                let what = format!("the removal of {}", shown(v));
-                let client = client.clone();
-                let v = v.clone();
-                let holds = lacks(&v);
+                let (client, zone, name, v) =
+                    (client.clone(), zone.clone(), name.clone(), v.clone());
                 async move {
-                    settle("add_and_remove", &what, &client, at, holds, outcome, || {
-                        client.remove_txt_value(at.0, at.1, &v)
-                    })
+                    common::live::settle_value(
+                        "add_and_remove",
+                        "removal",
+                        &client,
+                        &zone,
+                        &name,
+                        &v,
+                        false,
+                        outcome,
+                        || client.remove_txt_value(&zone, &name, &v),
+                    )
                     .await
                     .unwrap()
                 }
@@ -4556,14 +4696,13 @@ async fn live_regru_record_round_trip() {
             };
             const TEST: &str = "record_round_trip";
             for set in [&a1, &text] {
-                let what = format!("the create of {name} {}", set.rtype());
                 assert_eq!(
-                    settle(
+                    common::live::settle_set(
                         TEST,
-                        &what,
+                        "create",
                         &client,
-                        (&zone, &name, set.rtype()),
-                        |r| r.is_some_and(|r| r.same_records(set)),
+                        &zone,
+                        set,
                         SetOutcome::Created,
                         || client.set_rrset(&zone, set, Expect::Absent),
                     )
@@ -4589,11 +4728,13 @@ async fn live_regru_record_round_trip() {
             ])
             .await;
             assert_eq!(
-                settle(
+                common::live::settle(
                     TEST,
-                    &format!("the replacement of {name} A"),
+                    "replacement",
                     &client,
-                    (&zone, &name, RecordType::A),
+                    &zone,
+                    &name,
+                    RecordType::A,
                     |r| r.is_some_and(|r| r.same_records(&a2)),
                     SetOutcome::Replaced,
                     || client.set_rrset(&zone, &a2, Expect::Matches(&a1)),
@@ -4628,11 +4769,13 @@ async fn live_regru_record_round_trip() {
             assert!(log.since(mark).is_empty(), "the refusal sent a request");
             for (set, expected) in [(&a2, &read), (&text, &text)] {
                 assert_eq!(
-                    settle(
+                    common::live::settle(
                         TEST,
-                        &format!("the delete of {name} {}", set.rtype()),
+                        "delete",
                         &client,
-                        (&zone, &name, set.rtype()),
+                        &zone,
+                        &name,
+                        set.rtype(),
                         |r| r.is_none(),
                         DeleteOutcome::Deleted,
                         || client.delete_rrset(
@@ -4774,7 +4917,8 @@ impl Run {
     /// A TXT value of the record-level set, one of each class the client writes after the probe
     /// of 2026-12-07: `t1` and `t4` with `-` and `_`, `t2` with spaces, `;`, `=` and double
     /// quotes inside, `t3` more than 255 octets, `t5` exactly 255, `t6` a double quote at its
-    /// start and two spaces in a row.
+    /// start and two spaces in a row, `t7` a backslash, `t8` the control characters 0x01 and
+    /// 0x7F.
     fn text(&self, which: &str) -> RecordData {
         let tag = &self.tag;
         let value = match which {
@@ -4785,6 +4929,8 @@ impl Run {
                 format!("{start}{}", "z".repeat(255 - start.len()))
             }
             "t6" => format!("\"zw-live  {tag} open"),
+            "t7" => format!("zw-live-{tag}-back\\slash"),
+            "t8" => format!("zw-live-{tag}-ctrl\u{1}\u{7f}"),
             other => format!("zw-live_{tag}-{other}"),
         };
         txt(&value).to_data().unwrap()
@@ -4873,7 +5019,7 @@ impl Run {
                 self.owner("txt"),
                 RecordType::TXT,
                 None,
-                ["t1", "t2", "t3", "t5", "t6"].map(|t| self.text(t)),
+                ["t1", "t2", "t3", "t5", "t6", "t7", "t8"].map(|t| self.text(t)),
             )
             .unwrap(),
         ]
@@ -5293,11 +5439,13 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
     for set in &sets {
         let (name, rtype) = (set.name(), set.rtype());
         let mark = requests.mark();
-        let outcome = settle(
+        let outcome = common::live::settle(
             "assumptions",
-            &format!("the create of {name} {rtype}"),
+            "create",
             client,
-            (zone, name, rtype),
+            zone,
+            name,
+            rtype,
             |r| r.is_some_and(|r| r.same_records(set)),
             SetOutcome::Created,
             || client.set_rrset(zone, set, Expect::Absent),
@@ -5366,11 +5514,13 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
         let shown_value = shown(value);
         let mark = requests.mark();
         let data = value.to_data().unwrap();
-        let added = settle(
+        let added = common::live::settle(
             "assumptions",
-            &format!("the add of {shown_value} at {values_name}"),
+            "add",
             client,
-            (zone, &values_name, RecordType::TXT),
+            zone,
+            &values_name,
+            RecordType::TXT,
             |r| r.is_some_and(|r| r.contains(&data)),
             expected,
             || client.add_txt_value(zone, &values_name, value, None),
@@ -5434,11 +5584,13 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
         let before = state[at].clone();
         let mark = requests.mark();
         let data = joined_value.to_data().unwrap();
-        let added = settle(
+        let added = common::live::settle(
             "assumptions",
-            &format!("the add of a value to {txt_name}"),
+            "add",
             client,
-            (zone, &txt_name, RecordType::TXT),
+            zone,
+            &txt_name,
+            RecordType::TXT,
             |r| r.is_some_and(|r| r.contains(&data)),
             AddOutcome::Appended,
             || client.add_txt_value(zone, &txt_name, &joined_value, None),
@@ -5547,12 +5699,13 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
     let refused = run.owner("refused");
     let outside = dn("zw-live.example.net");
     for (what, value) in [
-        ("a backslash", "zw\\live"),
         ("a double quote at both ends", "\"zw-live\""),
         ("a space at the start", " zw-live"),
         ("a space at the end", "zw-live "),
         ("text outside ASCII", "zw-live-юникод"),
-        ("a control character", "zw\tlive"),
+        ("a tab", "zw\tlive"),
+        ("a line feed", "zw\nlive"),
+        ("a control character not tried", "zw\u{3}live"),
         ("no text", ""),
     ] {
         let value = txt(value);
@@ -5588,6 +5741,8 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
         (RecordType::MX, "0 ."),
         (RecordType::SRV, "0 0 0 ."),
         (RecordType::CAA, "0 issue \"quo\\\"te\""),
+        (RecordType::CAA, "0 issuemail \"ca.example.net\""),
+        (RecordType::CAA, "1 issue \"ca.example.net\""),
         (RecordType::HTTPS, "1 . alpn=\"h2\""),
     ]
     .into_iter()
@@ -5653,11 +5808,13 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
     if let (Some(before), Some(at)) = (joined_set, position(&state, &txt_name, RecordType::TXT)) {
         let mark = requests.mark();
         let data = joined_value.to_data().unwrap();
-        let removed = settle(
+        let removed = common::live::settle(
             "assumptions",
-            &format!("the removal of a value from {txt_name}"),
+            "removal",
             client,
-            (zone, &txt_name, RecordType::TXT),
+            zone,
+            &txt_name,
+            RecordType::TXT,
             |r| !r.is_some_and(|r| r.contains(&data)),
             RemoveOutcome::Removed,
             || client.remove_txt_value(zone, &txt_name, &joined_value),
@@ -5682,11 +5839,13 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
     if let Some(at) = position(&state, &values_name, RecordType::TXT) {
         let mark = requests.mark();
         let data = a.to_data().unwrap();
-        let removed = settle(
+        let removed = common::live::settle(
             "assumptions",
-            &format!("the removal of {shown_a} at {values_name}"),
+            "removal",
             client,
-            (zone, &values_name, RecordType::TXT),
+            zone,
+            &values_name,
+            RecordType::TXT,
             |r| !r.is_some_and(|r| r.contains(&data)),
             RemoveOutcome::Removed,
             || client.remove_txt_value(zone, &values_name, a),
@@ -5754,7 +5913,9 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
             "txt",
             RecordType::TXT,
             None,
-            ["t4", "t2", "t3", "t5", "t6"].map(|t| run.text(t)).to_vec(),
+            ["t4", "t2", "t3", "t5", "t6", "t7", "t8"]
+                .map(|t| run.text(t))
+                .to_vec(),
         ),
     ];
     let mut changed: Vec<usize> = Vec::new();
@@ -5769,11 +5930,13 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
         };
         let before = state[at].clone();
         let mark = requests.mark();
-        let outcome = settle(
+        let outcome = common::live::settle(
             "assumptions",
-            &format!("the replacement of {name} {rtype}"),
+            "replacement",
             client,
-            (zone, name, rtype),
+            zone,
+            name,
+            rtype,
             |r| r.is_some_and(|r| r.same_records(after)),
             SetOutcome::Replaced,
             || client.set_rrset(zone, after, Expect::Matches(&before)),
@@ -5845,11 +6008,13 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
     }
     let mut experimented = Vec::new();
     for set in &experiment {
-        let outcome = settle(
+        let outcome = common::live::settle(
             "assumptions",
-            &format!("the create of {} A", set.name()),
+            "create",
             client,
-            (zone, set.name(), set.rtype()),
+            zone,
+            set.name(),
+            set.rtype(),
             |r| r.is_some_and(|r| r.same_records(set)),
             SetOutcome::Created,
             || client.set_rrset(zone, set, Expect::Absent),
@@ -5885,11 +6050,13 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
                 } else {
                     RemoveOutcome::Removed
                 };
-                let removed = settle(
+                let removed = common::live::settle(
                     "assumptions",
-                    &format!("the removal of {shown_value} at {name}"),
+                    "removal",
                     client,
-                    (zone, name, RecordType::TXT),
+                    zone,
+                    name,
+                    RecordType::TXT,
                     |r| !r.is_some_and(|r| r.contains(&data)),
                     expected,
                     || client.remove_txt_value(zone, name, value),
@@ -5942,11 +6109,13 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
             )
         } else {
             let expected = set.clone().with_ttl(None);
-            let outcome = settle(
+            let outcome = common::live::settle(
                 "assumptions",
-                &format!("the delete of {name} {rtype}"),
+                "delete",
                 client,
-                (zone, name, rtype),
+                zone,
+                name,
+                rtype,
                 |r| r.is_none(),
                 DeleteOutcome::Deleted,
                 || client.delete_rrset(zone, name, rtype, Expect::Matches(&expected)),
@@ -6020,11 +6189,13 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
 
     // 11. The experiment, second half: its sets are deleted; their removal is not waited for.
     for set in &experimented {
-        let outcome = settle(
+        let outcome = common::live::settle(
             "assumptions",
-            &format!("the delete of {} A", set.name()),
+            "delete",
             client,
-            (zone, set.name(), set.rtype()),
+            zone,
+            set.name(),
+            set.rtype(),
             |r| r.is_none(),
             DeleteOutcome::Deleted,
             || client.delete_rrset(zone, set.name(), set.rtype(), Expect::Any),
@@ -6113,9 +6284,9 @@ async fn assumptions(run: Run) {
 ///    and SRV, three for CAA, five for TXT. CNAME, MX, NS and SRV targets outside the zone,
 ///    inside it (`host`, written first) and the zone itself. CAA with `issue`, `issuewild` and
 ///    `iodef`, flags 0 and 128, and a value with a space and a `;`. TXT, every class the client
-///    writes after the probe of 2026-12-07: `-` and `_`; spaces, `;`, `=` and double quotes
+///    writes after the probes of 2026-12-07: `-` and `_`; spaces, `;`, `=` and double quotes
 ///    inside; a double quote at one end and two spaces in a row; exactly 255 octets; more than
-///    255.
+///    255; a backslash; the control characters 0x01 and 0x7F.
 /// 3. `list_rrsets` holds every one of those sets with the same records, and nothing else under
 ///    the label; what it skipped and its requests are printed.
 /// 4. Every name server serves exactly each set, in one wait for the phase (the provider's
@@ -6125,12 +6296,12 @@ async fn assumptions(run: Run) {
 ///    one wait for every changed set.
 /// 6. NOT APPLICABLE: a change of the TTL alone (the API has no function that sets a TTL); the
 ///    refusal of a requested TTL is in item 7.
-/// 7. Refused before any write: TXT values with a backslash, a double quote at both ends, a
-///    space at either end, text outside ASCII, a control character, and an empty one, each
-///    through `add_txt_value` and `set_rrset`; a null MX and an SRV with the root as target, a
-///    CAA value with a quote, an HTTPS set (read only), an SRV set at a name without service and
-///    protocol labels, a name outside the zone, and a requested TTL on a set of every writable
-///    type.
+/// 7. Refused before any write: TXT values with a double quote at both ends, a space at either
+///    end, text outside ASCII, a tab, a line feed, a control character not tried, and an empty
+///    one, each through `add_txt_value` and `set_rrset`; a null MX and an SRV with the root as
+///    target, a CAA value with a quote, a CAA tag and flags the API refuses, an HTTPS set (read
+///    only), an SRV set at a name without service and protocol labels, a name outside the zone,
+///    and a requested TTL on a set of every writable type.
 /// 8. TXT value operations: two values added at a name of their own (`Created`, `Appended`), a
 ///    third by two clients of different contexts at once (each `Appended` or `AlreadyPresent`,
 ///    and the name holds it once); a value joins the record-level TXT set and leaves it, and the
@@ -6149,12 +6320,16 @@ async fn assumptions(run: Run) {
 /// NOT APPLICABLE: a change of the TTL alone (no function sets a TTL); NS rrsets below the zone
 /// at the name servers (delegations, answered with a referral: read through the API only).
 ///
-/// NOT COVERED, because an ordinary account cannot show it or the client never sends it: the
-/// API's answer to a record number 0 or to two NS records with one number (never sent); a `prio`
-/// the listing states as a string; a listing that states a record without a content; a removal
-/// that takes more than the record named; what the name servers serve for an HTTPS record (not
-/// written); `ACCOUNT_EXCEEDED_ALLOWED_CONNECTION_RATE` (not reached by 300 calls in 72 s); which
-/// service and protocol labels the API takes beyond those written here.
+/// NOT COVERED, because the client never sends it or an ordinary account cannot show it, each
+/// shown instead by a probe of plain calls (`live-probe-std-regru`, 2026-12-07) where it can be:
+/// a `prio` the listing states as a string and a listing that states a record without a content
+/// (never seen; pinned against the mock); a removal that takes more than the record named (the
+/// probe `remove` found exact matching; pinned against the mock); writing HTTPS (the client reads
+/// it only; probe `https`); `ACCOUNT_EXCEEDED_ALLOWED_CONNECTION_RATE` (not reached; probes
+/// `rate`, `rate2`, `rate3`); the API's answers to inputs the client never sends: record numbers
+/// 0 and repeated (probe `ns`), other SRV labels (`srv`), the exact `TEXT_TOOLONG` limit between
+/// 1025 and 1099 (`txt2`), other control characters, a blank or differently spelled removal
+/// content (`remove`), a target name without the trailing dot (`targets`).
 ///
 /// About 270 requests, one per interval of the client's pacing (3 s by default), about 14
 /// minutes; the items of two clients at once keep that rate. Three waits for the name servers

@@ -88,8 +88,14 @@
 //!   `200` for a subdomain without such records (`meta.total` 0), `200` for a name that is not
 //!   among the domain's subdomains but holds a record (`_u-label` with an A record; also
 //!   `_t-label`, which held a TXT record only: `meta.total` 0 and an empty list), and `404`
-//!   `not_found` "Domain not found" for a name with nothing. Where the records other than TXT of
-//!   the zone itself are listed was not observed (the zone had none).
+//!   `not_found` "Domain not found" for a name with nothing. A record other than TXT at the zone
+//!   itself is in the zone's listing: observed on 2026-12-08 (probe of plain requests) for an
+//!   MX record created through the zone's path, listed by `v1` and `v2` without
+//!   `data.subdomain` and with `"fqdn": "<zone>"`, and for an SRV record of the owner
+//!   `_svc._tcp.<zone>` created through the zone's path, listed so with its `data.service` and
+//!   also in the listing of its owner name with the same identifier (`names.rs`, "SRV records
+//!   in the zone's listing"), served by all four name servers, and deleted through the zone's
+//!   path (`204`).
 //! - Subdomains. A create at a name that is not a subdomain and whose leftmost label does not
 //!   begin with an underscore was `404` `domain_not_found`, for TXT as for A and CNAME; each name
 //!   needs its own subdomain (`a.label` was refused while `label` was a subdomain, and accepted
@@ -117,11 +123,13 @@
 //!   time): 175 reads were accepted within 4 s, then `429` with the body
 //!   `{"status_code":429,"message":"Too many requests","error_code":"too_many_requests"}` and no
 //!   `Retry-After` or `RateLimit-*` header. The transport maps it to `Error::RateLimited` without
-//!   a stated wait, after repeating a read with its own back-off. The client keeps no pace of its
-//!   own: one operation sends one request at a time, which took 19 to a few hundred
-//!   milliseconds (median 37 ms) in the live tests of that night, whose busiest second held 36
-//!   requests (two clients at once) and busiest four seconds 103; none was refused. How long
-//!   the refusal lasts was not observed.
+//!   a stated wait, after repeating a read with its own back-off. A probe of 2026-12-08 (plain
+//!   reads, eight at a time) had 311 reads accepted in 9 s and then `503` with an HTML page
+//!   ("503 Error", "Service Unavailable", "Try accessing the website api.timeweb.cloud in a few
+//!   minutes") and no `Retry-After`; the transport repeats a read on it and reports `Transient`.
+//!   A read was accepted again when the probe asked after 900 s of silence (2026-12-08), so
+//!   a refusal lasts less than 15 minutes; how much less was not measured. The client spaces its
+//!   requests by `min_request_interval_ms` (`config.rs`, `client.rs` "Pacing").
 //! - TTL. A record created without `ttl` had `"ttl": 600` in the create's answer and in the
 //!   listings. A `PATCH` whose body had no `ttl` set the TTL of a record to 600, from 3600 and
 //!   again from 120: an update does not keep a TTL it does not state.

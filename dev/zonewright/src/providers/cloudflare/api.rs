@@ -34,8 +34,18 @@
 //! may not make, and a missing zone shows only in the lookup by name. A later probe of plain
 //! requests the same day, with a token that could create zones, created a zone, deleted it and
 //! asked under its identifier: the record listing and a create were both answered `403` with
-//! code 10000, as for an unknown identifier, and the lookup by name found nothing. A `404` for
-//! a zone path was never seen; the client still reads it as "no such zone".
+//! code 10000, as for an unknown identifier, and the lookup by name found nothing. Observed on
+//! 2026-12-08 (plain requests): a zone path whose identifier is not hex, `zz-not-hex`, was
+//! answered `404`, code 7003, "Could not route to …, perhaps your object identifier is
+//! invalid?", and 32 random hex digits `403`, code 10000, again. The client only ever sends an
+//! identifier the API gave it, so the `404` is not expected; it still reads it as "no such
+//! zone".
+//!
+//! Tokens, observed on 2026-12-08 (plain requests to `GET /user/tokens/verify`, the read-only
+//! endpoint `check` uses): a wrong token of 40 characters was answered `401`, code 1000,
+//! "Invalid API Token"; a token with characters a header cannot carry `400`, code 6003,
+//! "Invalid request headers". The transport maps the `401` to `Error::Auth`; the client sends
+//! no token it has not been given.
 //!
 //! The read phase (`records.rs`, `fetch`) therefore treats a refusal of a read made with a
 //! cached identifier as a possibly stale identifier: the cache entry is dropped and the zone
@@ -67,6 +77,15 @@
 //! `Retry-After` and never the body of a `429`; a wait of 300 s is longer than it sleeps
 //! inside a call, so the call ends at once with `Error::RateLimited` and
 //! `retry_after: Some(300 s)`, for the application to schedule the repeat.
+//!
+//! Observed again on 2026-12-08 (plain requests, one at a time): 1500 record listings back to
+//! back took 944 s (mean latency 518 ms) and were all answered `200`, and 100 at one a second
+//! too; every answer stated `ratelimit: "default";r=1199;t=1` and
+//! `ratelimit-policy: "default";q=1200;w=300`. One request at a time never reached the
+//! documented limit, "1,200 requests per five minute period per user"
+//! (<https://developers.cloudflare.com/fundamentals/api/reference/limits/>), so that run did not
+//! observe it; the limit stands as documented and as the run of 2026-12-06 met it. The client
+//! sends one request at a time per operation and needs no pacing.
 
 use std::fmt;
 
@@ -258,9 +277,11 @@ pub(super) struct RecordPatch<'a> {
 pub(super) enum Written {
     /// The provider accepted the write.
     Done,
-    /// `404`: the record does not exist (any more), as observed for a delete (`txt.rs`), or,
-    /// which was never observed, the zone does not; also a `403` under an identifier the zone
-    /// no longer has (`Cloudflare::settle`).
+    /// `404`: the record does not exist (any more), as observed for a delete (`txt.rs`) and for
+    /// a `PATCH` of an unknown record (code 81044, "Record does not exist.", observed on
+    /// 2026-12-08 with plain requests), or the zone does not (observed only for an identifier
+    /// that is not hex, see "Zone identifiers"); also a `403` under an identifier the zone no
+    /// longer has (`Cloudflare::settle`).
     NotFound,
     /// Another refusal, as the error it maps to.
     Refused(Error),

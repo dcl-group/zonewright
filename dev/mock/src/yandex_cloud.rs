@@ -35,7 +35,7 @@
 //!   AAAA, ANAME, CAA, CNAME, HTTPS, MX, NS, PTR, SOA, SRV, SVCB and TXT, each in the form the
 //!   page describes; "Uppercase letters in domain names in values aren't supported without
 //!   quotation marks"; CAA tags `issue`, `issuewild`, `iodef`, `contactemail`, `contactphone`
-//!   with the value in double quotes; SVCB and HTTPS parameters `mandatory`, `alpn`,
+//!   (and any other tag of letters and digits, observed) with the value in double quotes; SVCB and HTTPS parameters `mandatory`, `alpn`,
 //!   `no-default-alpn`, `port`, `ipv4hint`, `ipv6hint`, `echconfig`, written unquoted as on the
 //!   page; a CNAME "can't coexist with other records under the same name". Data written by a
 //!   client are checked against these forms; data put in with [`Control::insert_rrset`] are not,
@@ -111,6 +111,34 @@
 //!   `getRecordSet`, `listRecordSets` and `updateRecordSets` answer both with `404`, code 5 and
 //!   `Zone not found: <id>`.
 //!
+//! # Observed against the live API on 2026-12-07 (standard probes)
+//!
+//! - IAM: the texts of a refused JWT (`jwt_check`).
+//! - `updateRecordSets`: more than 1000 additions are `400`, code 3, `Validation failed:\n  -
+//!   additions: Number of elements must be less than or equal to 1000`; a change over the quota
+//!   of record sets (1000 for the account) is `429`, code 8, "Quota limit dns.recordSets.count
+//!   exceeded" with a `yandex.cloud.quota.QuotaFailure` detail, and writes nothing
+//!   ([`Control::set_record_set_quota`]); a deletion whose data are the set's in another order
+//!   matches, one with another TTL is "changed"; a CNAME next to an A is `400`, code 3, `CNAME
+//!   record "N" can't be combined with other record types`; an AAAA value that is not an address
+//!   is `400`, code 3, "Incorrect format: Invalid address: V"; TLSA data with bad hexadecimal
+//!   digits are "Incorrect format: invalid hex encoding" and with two fields "Incorrect format:
+//!   expected an integer" (code 3).
+//! - Data: a CAA tag the page does not list (`tbs`) and a CAA value with an escaped backslash
+//!   are accepted (the backslash is not served); `ech`, `echconfig` (served as `ech`) and
+//!   `key65000=abc` (served `key65000="abc"`) are accepted in SVCB and HTTPS; a name with an
+//!   escape and `@` as CNAME, ANAME, NS or PTR data are `400`, code 3, `RecordSet.data[0] is
+//!   invalid`; `10 @` as MX data is `400`, code 3, "Null MX must have priority 0 and be the only
+//!   MX record"; `@` as an SRV or SVCB target is accepted and served as the root, `.`; NS, PTR,
+//!   SVCB and ANAME names without the trailing dot are served absolute.
+//! - TXT: `"a"b` and `a"b"` are accepted and served as two strings; an unterminated quote is
+//!   `400`, code 3, "Incorrect format: EOF in quoted string"; a quoted string of more than 255
+//!   octets that holds an escape is "Incorrect format: text string too long" (code 3).
+//! - Reads: `getRecordSet` of a name outside the zone is `404`, "RecordSet not found"; an
+//!   unknown custom method is `404`, code 5, `Zone not found: <id>:<method>`; `listRecordSets`
+//!   is ordered by name, then type, and takes `filter=name="N"`; without `pageSize` it returned
+//!   all six sets of the zone and no token.
+//!
 //! # Invented
 //!
 //! Answers this mock invents because neither the documentation nor an observation says, each
@@ -123,39 +151,29 @@
 //! - not observed: a failed condition reported through the operation's error instead of the
 //!   answer to the call ([`StrictFailure::Operation`]), and an operation that fails for another
 //!   reason ([`Control::fail_next_operation`]);
-//! - a deletion matches when name, type, TTL and description are equal and the data are the same
-//!   values in any order; deletions are checked before additions;
-//! - `getRecordSet` answers a name outside the zone with `404`;
-//! - an unknown custom method is `404`;
-//! - a JWT refused for a reason other than its lifetime (signature, `kid`, `iss`, `aud`, an
-//!   `exp` in the past) is `401` with code 16 and an invented text;
+//! - a deletion matches when the description is equal too; deletions are checked before
+//!   additions, and the quota after both;
+//! - the order in which a JWT's properties are checked, and the text for one that cannot be
+//!   decoded;
 //! - zone and operation identifiers are lowercase letters and digits; request identifiers are
 //!   invented;
-//! - data that break the rules of the record types page, a type neither the page lists nor an
-//!   observation covers, a TLSA value that is not three numbers and hexadecimal digits, and a
-//!   CNAME next to other data are refused with `400` and code 3 (`INVALID_ARGUMENT`) and an
-//!   invented text; so is an AAAA value that is not an address, in the words seen for A;
-//! - TXT data the observations do not cover are refused with `400` and code 3: an unterminated
-//!   quote, unquoted text right after a closing quote (`"a"b`), a `"` inside an unquoted word,
-//!   and data that hold no string. A
-//!   string of more than 255 octets that holds an escape is split on its octets and each chunk
-//!   written with the escapes of the canonical text; an element that holds both such a string
-//!   and a comment or parentheses is stored without them;
-//! - the published form of `@` inside a value is the zone (reachable only through
-//!   [`Control::insert_rrset`]; the same refusal as for CNAME is assumed for `@` in the name
-//!   field of the other types), and a name without the trailing dot inside a value of NS, PTR
-//!   or SVCB is published absolute as observed for CNAME, MX, SRV and HTTPS;
-//! - `listRecordSets` returns the record sets in the order they were created, names absolute
-//!   (or, with [`Control::set_listing_names`], relative to the zone, `@` for the apex: a form
-//!   never observed in an answer), and refuses a `filter`, as does `DnsZone.list` (the client
-//!   lists whole lists; a mock that ignored the filter would hide a client that relied on it);
-//!   its page token is an offset (the live token is opaque), and the default page size is the
-//!   maximum.
+//! - data that break the other rules of the record types page and a type neither the page
+//!   lists nor an observation covers are refused with `400` and code 3 (`INVALID_ARGUMENT`) and
+//!   an invented text; so are TXT data that hold no string, and a numbered SVCB key or an
+//!   `echconfig` with a quoted value;
+//! - `0 @` as MX data (a null MX) is refused like `10 @`; `@` as an HTTPS target is accepted
+//!   and served as the root, as observed for SRV and SVCB;
+//! - `listRecordSets` with [`Control::set_listing_names`] states names relative to the zone, `@`
+//!   for the apex (never observed in an answer); a `filter` other than `name="N"` is refused, as
+//!   is any `filter` of `DnsZone.list`; its page token is an offset (the live token is opaque),
+//!   and the default page size is the maximum;
+//! - the quota of record sets counts the sets of all the mock's zones (the usage the live API
+//!   stated counted more than the probe's zone held).
 //!
 //! # Published records
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
-//! [`YandexCloudMock::changes`], and a [`link`](crate::link::link) serves them over DNS. An
+//! [`YandexCloudMock::changes`], and a `link::link` serves them over DNS. An
 //! `updateRecordSets` is published when the mock applies it, which is when it is accepted (see
 //! above): polling its operation changes nothing, and a call refused or set to fail publishes
 //! nothing. Only public zones are published; a private zone is answered only inside the cloud
@@ -164,7 +182,9 @@
 //! resolve, and a set whose owner name is outside its zone (possible only through
 //! [`Control::insert_rrset`]). The published form of a set: its absolute owner name; the TTL as
 //! a number; a name inside a CNAME, NS, PTR, MX, SRV, SVCB or HTTPS value made absolute, `@` as
-//! the zone and a name without the trailing dot read as absolute and given the dot; a TXT value
+//! the root and a name without the trailing dot read as absolute and given the dot; an SVCB or
+//! HTTPS `echconfig` as `ech` and a numbered key's value quoted; a CAA value without its escaped
+//! backslashes; a TXT value
 //! in the master-file reading described above, as quoted character-strings of at most 255
 //! octets; any other value as stored. [`Control::reset`] returns the mock to its seed.
 
@@ -211,6 +231,10 @@ const MAX_FOLDER_ID: usize = 50;
 
 /// Largest number of deletions, and of additions, in one `updateRecordSets`.
 const MAX_CHANGES: usize = 1000;
+
+/// The quota of record sets the live API stated on 2026-12-07 (`dns.recordSets.count`, limit
+/// 1000).
+const RECORD_SET_QUOTA: usize = 1000;
 
 /// Longest JWT the token endpoint accepts.
 const MAX_JWT: usize = 8000;
@@ -277,6 +301,7 @@ pub fn ec_private_key_pem() -> String {
 
 /// How a failed condition of `updateRecordSets` is reported (see the module).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StrictFailure {
     /// The call is refused with `400` and code 9: observed against the live API on 2026-12-06.
     Http,
@@ -286,6 +311,7 @@ pub enum StrictFailure {
 
 /// How `listRecordSets` spells owner names (see the module).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ListingNames {
     /// Absolute, with the trailing dot: observed against the live API on 2026-12-06.
     Absolute,
@@ -440,6 +466,8 @@ struct Inner {
     page_size: Option<usize>,
     record_page_size: Option<usize>,
     listing_names: ListingNames,
+    /// The quota of record sets of all zones (`Control::set_record_set_quota`).
+    record_set_quota: usize,
     next_id: u64,
 }
 
@@ -463,6 +491,7 @@ impl Inner {
             page_size: None,
             record_page_size: None,
             listing_names: ListingNames::Absolute,
+            record_set_quota: RECORD_SET_QUOTA,
             next_id: 0,
         };
         for zone in &seed.zones {
@@ -520,9 +549,12 @@ impl Inner {
 
 /// A data element in zone-file text form (module documentation).
 fn published_value(rtype: &str, data: &str, zone: &str) -> String {
+    // Observed on 2026-12-07 (standard probe `foreign`): `@` as an SRV or SVCB target is served
+    // as the root, `.`; the API refuses it in the other types that hold a name.
+    let _ = zone;
     let host = |name: &str| {
         if name == "@" {
-            zone.to_owned()
+            ".".to_owned()
         } else if name.ends_with('.') {
             name.to_owned()
         } else {
@@ -540,10 +572,21 @@ fn published_value(rtype: &str, data: &str, zone: &str) -> String {
             let mut out = format!("{priority} {}", host(target));
             for param in params {
                 out.push(' ');
-                out.push_str(param);
+                // Observed on 2026-12-07: `echconfig=V` is served as `ech=V`, and
+                // `key65000=abc` as `key65000="abc"`.
+                match param.split_once('=') {
+                    Some(("echconfig", value)) => out.push_str(&format!("ech={value}")),
+                    Some((key, value)) if key.starts_with("key") && !value.starts_with('"') => {
+                        out.push_str(&format!("{key}=\"{value}\""));
+                    }
+                    _ => out.push_str(param),
+                }
             }
             out
         }
+        // Observed on 2026-12-07: `0 issue "ca\\example.net"` is served as `0 issue
+        // "caexample.net"`, the escaped backslash dropped.
+        ("CAA", _) => data.replace("\\\\", ""),
         ("TXT", _) => txt_value(data),
         _ => data.to_owned(),
     }
@@ -561,9 +604,10 @@ struct TxtString {
 }
 
 /// The character-strings of a TXT data element, read as a master file reads them (observed on
-/// 2026-12-06, see the module): strings separated by whitespace, quoted or not; outside quotes
-/// `;` starts a comment that runs to the end and parentheses are skipped. The second value is
-/// true when the element holds a comment or a parenthesis. The refusals are invented.
+/// 2026-12-06 and 2026-12-07, see the module): strings separated by whitespace or by a quote,
+/// quoted or not; outside quotes `;` starts a comment that runs to the end and parentheses are
+/// skipped. The second value is true when the element holds a comment or a parenthesis. The
+/// refusal of an unterminated quote is observed; the others are invented.
 fn txt_strings(data: &str) -> Result<(Vec<TxtString>, bool), &'static str> {
     /// One escape after a backslash at `at`: the octet and the index after it.
     fn escape(bytes: &[u8], at: usize) -> Result<(u8, usize), &'static str> {
@@ -603,7 +647,8 @@ fn txt_strings(data: &str) -> Result<(Vec<TxtString>, bool), &'static str> {
                 at += 1;
                 loop {
                     match bytes.get(at) {
-                        None => return Err("an unterminated quote"),
+                        // Observed on 2026-12-07 (`"abc`).
+                        None => return Err("Incorrect format: EOF in quoted string"),
                         Some(b'"') => break,
                         Some(b'\\') => {
                             let (octet, next) = escape(bytes, at)?;
@@ -617,13 +662,8 @@ fn txt_strings(data: &str) -> Result<(Vec<TxtString>, bool), &'static str> {
                     }
                 }
                 at += 1;
-                // Another quoted string may follow at once (observed: `"a""b"` is two strings).
-                if bytes
-                    .get(at)
-                    .is_some_and(|next| !next.is_ascii_whitespace() && *next != b'"')
-                {
-                    return Err("strings are separated by spaces");
-                }
+                // Another string of either kind may follow at once: observed, `"a""b"` on
+                // 2026-12-06 and `"a"b` on 2026-12-07, each served as two strings.
                 strings.push(TxtString {
                     quoted: true,
                     octets,
@@ -635,8 +675,9 @@ fn txt_strings(data: &str) -> Result<(Vec<TxtString>, bool), &'static str> {
                 let mut octets = Vec::new();
                 while let Some(&octet) = bytes.get(at) {
                     match octet {
-                        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'(' | b')' => break,
-                        b'"' => return Err("a quote inside an unquoted string"),
+                        // A quote starts the next string: observed on 2026-12-07, `a"b"` is
+                        // served as two strings.
+                        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'(' | b')' | b'"' => break,
                         b'\\' => {
                             let (octet, next) = escape(bytes, at)?;
                             octets.push(octet);
@@ -662,6 +703,18 @@ fn txt_strings(data: &str) -> Result<(Vec<TxtString>, bool), &'static str> {
     Ok((strings, extra))
 }
 
+/// A quoted string of more than 255 octets that holds an escape. Observed on 2026-12-07 (a
+/// quoted string of 563 octets with `\"` and `\DDD`): `400`, code 3, "Incorrect format: text
+/// string too long"; a quoted string of 300 letters without an escape was split on 2026-12-06.
+/// Where between the two the bound lies is not known.
+fn txt_too_long(data: &str) -> bool {
+    txt_strings(data).is_ok_and(|(strings, _)| {
+        strings
+            .iter()
+            .any(|s| s.quoted && s.octets.len() > 255 && s.raw.contains('\\'))
+    })
+}
+
 /// `octets` as one quoted character-string with the escapes of the canonical text.
 fn quoted(octets: &[u8]) -> String {
     let mut text = String::from("\"");
@@ -684,6 +737,8 @@ fn quoted(octets: &[u8]) -> String {
 /// on 2026-12-06 for a quoted and for an unquoted string of 300 letters; see the module for
 /// what is invented around that).
 fn stored_txt(data: &str) -> String {
+    // A quoted string of more than 255 octets that holds an escape is refused before this
+    // (`txt_too_long`).
     let Ok((strings, _)) = txt_strings(data) else {
         return data.to_owned();
     };
@@ -1060,6 +1115,12 @@ impl Control {
         lock(&self.state).record_page_size = Some(size);
     }
 
+    /// The quota of record sets over all zones: an `updateRecordSets` that would exceed it is
+    /// answered `429` as observed (the default, 1000, is the limit the live API stated).
+    pub fn set_record_set_quota(&self, limit: usize) {
+        lock(&self.state).record_set_quota = limit;
+    }
+
     /// How the record set listing spells owner names. The default, [`ListingNames::Absolute`],
     /// is the observed one.
     pub fn set_listing_names(&self, names: ListingNames) {
@@ -1121,6 +1182,29 @@ fn zone_not_found(id: &str) -> Response {
     error(StatusCode::NOT_FOUND, 5, &format!("Zone not found: {id}"))
 }
 
+/// The answer to a change over the quota of record sets, in the observed shape (see
+/// `update_record_sets`).
+fn quota_exceeded(limit: usize, usage: usize, required: usize) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        axum::Json(json!({
+            "code": 8,
+            "message": "Quota limit dns.recordSets.count exceeded",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/yandex.cloud.quota.QuotaFailure",
+                    "violations": [{
+                        "metric": {"name": "dns.recordSets.count", "limit": limit.to_string(), "usage": usage},
+                        "required": required.to_string(),
+                    }],
+                },
+                request_info(),
+            ],
+        })),
+    )
+        .into_response()
+}
+
 fn invalid(message: &str) -> Response {
     error(StatusCode::BAD_REQUEST, 3, message)
 }
@@ -1167,36 +1251,57 @@ const JWT_TOO_LONG: &str = "JWT should not be valid for longer than PT1H";
 ///
 /// Times: `exp - iat` at most 3600 (observed on 2026-12-06: 3600 accepted, 3660 refused with
 /// [`JWT_TOO_LONG`]); no bound on `iat` (observed: 900 seconds ahead of the clock and 3000
-/// behind it accepted); `exp` after `iat` and not in the past (invented).
-fn jwt_check(inner: &Inner, jwt: &str) -> Result<(), &'static str> {
+/// behind it accepted); `exp` not in the past. The texts of the other refusals were observed on
+/// 2026-12-07 (standard probe `jwt`, one property wrong at a time), each `401` with code 16: an
+/// unknown `kid`, `Key '<kid>' was not found`; an unknown `iss`,
+/// `Subject '<iss>' was not found`; another `aud`, "JWT audience is invalid"; an altered signature, "JWT signature
+/// validation fails"; an `exp` an hour in the past, "JWT already expired". The order in which
+/// the service checks them, and the text of a JWT that cannot be decoded, are invented.
+fn jwt_check(inner: &Inner, jwt: &str) -> Result<(), String> {
     const INVALID: &str = "the JWT is not valid";
     let parts: Vec<&str> = jwt.split('.').collect();
     let [header, claims, sig] = parts.as_slice() else {
-        return Err(INVALID);
+        return Err(INVALID.to_owned());
     };
     let (Some(h), Some(c), Ok(sig)) = (
         b64_json(header),
         b64_json(claims),
         URL_SAFE_NO_PAD.decode(sig),
     ) else {
-        return Err(INVALID);
+        return Err(INVALID.to_owned());
     };
     let seed = &inner.seed;
-    let header_ok = h["typ"] == "JWT" && h["alg"] == "PS256" && h["kid"] == seed.key_id.as_str();
-    let claims_ok =
-        c["iss"] == seed.service_account_id.as_str() && c["aud"] == inner.iam_url.as_str();
+    if !(h["typ"] == "JWT" && h["alg"] == "PS256") {
+        return Err(INVALID.to_owned());
+    }
+    if h["kid"] != seed.key_id.as_str() {
+        return Err(format!(
+            "Key '{}' was not found",
+            h["kid"].as_str().unwrap_or("")
+        ));
+    }
+    if c["iss"] != seed.service_account_id.as_str() {
+        return Err(format!(
+            "Subject '{}' was not found",
+            c["iss"].as_str().unwrap_or("")
+        ));
+    }
+    if c["aud"] != inner.iam_url.as_str() {
+        return Err("JWT audience is invalid".to_owned());
+    }
     let message = format!("{header}.{claims}");
     let signature_ok =
         UnparsedPublicKey::new(&signature::RSA_PSS_2048_8192_SHA256, &seed.public_key)
             .verify(message.as_bytes(), &sig)
             .is_ok();
-    if !(header_ok && claims_ok && signature_ok) {
-        return Err(INVALID);
+    if !signature_ok {
+        return Err("JWT signature validation fails".to_owned());
     }
     match (c["iat"].as_i64(), c["exp"].as_i64()) {
-        (Some(iat), Some(exp)) if exp.saturating_sub(iat) > 3600 => Err(JWT_TOO_LONG),
-        (Some(iat), Some(exp)) if exp > iat && exp > now() => Ok(()),
-        _ => Err(INVALID),
+        (Some(iat), Some(exp)) if exp.saturating_sub(iat) > 3600 => Err(JWT_TOO_LONG.to_owned()),
+        (Some(_), Some(exp)) if exp <= now() => Err("JWT already expired".to_owned()),
+        (Some(iat), Some(exp)) if exp > iat => Ok(()),
+        _ => Err(INVALID.to_owned()),
     }
 }
 
@@ -1212,7 +1317,7 @@ async fn iam_token(State(state): State<Shared>, body: Bytes) -> Response {
     }
     let mut inner = lock(&state);
     if let Err(message) = jwt_check(&inner, jwt) {
-        return error(StatusCode::UNAUTHORIZED, 16, message);
+        return error(StatusCode::UNAUTHORIZED, 16, &message);
     }
     let token = format!("t1.mock-iam-token-{:04}.zz", inner.issued.len() + 1);
     inner.tokens.insert(token.clone(), false);
@@ -1377,14 +1482,24 @@ async fn zone_get(
             }
         }
         "listRecordSets" => list_record_sets(&inner, &zone, &q),
-        _ => error(StatusCode::NOT_FOUND, 5, "no such method"),
+        // Observed on 2026-12-07 (`:fooBar`): the whole segment is taken for a zone identifier.
+        _ => zone_not_found(&segment),
     }
 }
 
 fn list_record_sets(inner: &Inner, zone: &Zone, q: &HashMap<String, String>) -> Response {
-    if q.contains_key("filter") {
-        return invalid("this mock does not implement filter");
-    }
+    // Observed on 2026-12-07: `filter=name="<absolute name>"` lists the record sets of that
+    // name. Other filters are refused: the mock implements only this one (invented).
+    let only = match q.get("filter") {
+        None => None,
+        Some(filter) => match filter
+            .strip_prefix("name=\"")
+            .and_then(|rest| rest.strip_suffix('"'))
+        {
+            Some(name) => Some(name.to_owned()),
+            None => return invalid("this mock implements only the filter name=\"...\""),
+        },
+    };
     let asked = match page_size(q) {
         Ok(size) => size,
         Err(response) => return response,
@@ -1395,10 +1510,16 @@ fn list_record_sets(inner: &Inner, zone: &Zone, q: &HashMap<String, String>) -> 
         Some(Ok(offset)) => offset,
         Some(Err(_)) => return invalid("Invalid page token"),
     };
-    let all: Vec<Value> = inner
+    // Observed on 2026-12-07: the listing is ordered by name, then type, not by creation.
+    let mut sets: Vec<&RecordSet> = inner
         .rrsets
         .iter()
         .filter(|r| r.zone_id == zone.id)
+        .filter(|r| only.as_ref().is_none_or(|name| *name == r.name))
+        .collect();
+    sets.sort_by(|a, b| (&a.name, &a.rtype).cmp(&(&b.name, &b.rtype)));
+    let all: Vec<Value> = sets
+        .into_iter()
         .map(|r| {
             let mut set = r.to_json();
             if inner.listing_names == ListingNames::Relative {
@@ -1557,7 +1678,13 @@ fn update_record_sets(inner: &mut Inner, zone: &Zone, body: &[u8]) -> Response {
                 .enumerate()
                 .map(|(index, v)| parse_set(v, zone, &format!("{key}[{index}]")))
                 .collect(),
-            Some(_) => Err(invalid("deletions and additions are lists of at most 1000")),
+            // Observed on 2026-12-07 for 1001 additions; the same bound for deletions is
+            // invented.
+            Some(Value::Array(_)) => Err(validation(
+                key,
+                "Number of elements must be less than or equal to 1000",
+            )),
+            Some(_) => Err(invalid("deletions and additions are lists")),
         }
     };
     let (deletions, additions) = match (list("deletions"), list("additions")) {
@@ -1605,14 +1732,19 @@ fn update_record_sets(inner: &mut Inner, zone: &Zone, body: &[u8]) -> Response {
             if kept.contains(&text) {
                 continue;
             }
-            // Observed on 2026-12-06 for a CNAME whose data are `@`; the same answer for `@` in
-            // the name field of another type is invented.
-            let names = matches!(
-                addition.rtype.as_str(),
-                "CNAME" | "ANAME" | "NS" | "PTR" | "MX" | "SRV" | "SVCB" | "HTTPS"
-            );
-            if names && text.split(' ').any(|field| field == "@") {
+            // Observed on 2026-12-06 and 2026-12-07: a CNAME, ANAME, NS or PTR whose data are
+            // `@`, or a name with an escape (`a\.b.example.net.`), is refused with these words;
+            // an MX `10 @` is taken for a null MX and refused; `@` as an SRV, SVCB or HTTPS
+            // target is accepted (and served as the root).
+            let single = matches!(addition.rtype.as_str(), "CNAME" | "ANAME" | "NS" | "PTR");
+            if single && (text == "@" || text.contains('\\')) {
                 return invalid(&format!("RecordSet.data[{index}] is invalid"));
+            }
+            if addition.rtype == "MX" && text.split(' ').nth(1) == Some("@") {
+                return invalid("Null MX must have priority 0 and be the only MX record");
+            }
+            if addition.rtype == "TXT" && txt_too_long(text) {
+                return invalid("Incorrect format: text string too long");
             }
             if let Err(message) = check_data(&addition.rtype, text) {
                 return invalid(&message);
@@ -1663,8 +1795,12 @@ fn update_record_sets(inner: &mut Inner, zone: &Zone, body: &[u8]) -> Response {
                     && r.name == addition.name
                     && (r.rtype == "CNAME") != (addition.rtype == "CNAME")
             });
+            // Observed on 2026-12-07 (a CNAME added next to an A).
             if cname_clash {
-                return invalid("a CNAME cannot coexist with other records under the same name");
+                return invalid(&format!(
+                    "CNAME record \"{}\" can't be combined with other record types",
+                    addition.name
+                ));
             }
             // Stored as sent, except that long TXT strings are split (observed).
             let mut stored = addition.clone();
@@ -1674,6 +1810,16 @@ fn update_record_sets(inner: &mut Inner, zone: &Zone, body: &[u8]) -> Response {
             next.push(stored.clone());
             applied.push(stored);
         }
+    }
+    // The quota of record sets. Observed on 2026-12-07 (standard probe `page`): an addition of
+    // 500 record sets that would have brought the account's count over 1000 was answered `429`,
+    // code 8, "Quota limit dns.recordSets.count exceeded", with a
+    // `yandex.cloud.quota.QuotaFailure` detail (the metric, its limit, the usage and the count
+    // required), and wrote nothing; an addition of one set within the quota was accepted at
+    // once. The mock counts the record sets of all its zones, as the usage there counted more
+    // than the zone held.
+    if failure.is_none() && next.len() > inner.record_set_quota {
+        return quota_exceeded(inner.record_set_quota, inner.rrsets.len(), next.len());
     }
     let mut error_of_operation = inner.fail_next_operation.take().map(|m| (9, m));
     if let Some(message) = failure {
@@ -1744,7 +1890,7 @@ fn check_data(rtype: &str, text: &str) -> Result<(), String> {
         // Observed on 2026-12-06 (the caller checks whole additions first).
         return Err("Non-ascii characters in record data are not allowed".to_owned());
     }
-    // Observed on 2026-12-06 for A; the same words for AAAA are invented.
+    // Observed on 2026-12-06 for A and on 2026-12-07 for AAAA.
     let address = match rtype {
         "A" => Some(text.parse::<std::net::Ipv4Addr>().is_ok()),
         "AAAA" => Some(text.parse::<std::net::Ipv6Addr>().is_ok()),
@@ -1767,7 +1913,9 @@ fn check_data(rtype: &str, text: &str) -> Result<(), String> {
             })
             && !name.contains("..")
     };
-    let target = |name: &str| name == "." || host(name);
+    // `@` as a target: accepted for SRV and SVCB on 2026-12-07 (served as the root); an MX with
+    // it is refused by the caller.
+    let target = |name: &str| name == "." || name == "@" || host(name);
     let number = |field: &str| field.parse::<u16>().is_ok();
     let ok = match (rtype, fields.as_slice()) {
         ("A", [address]) => address.parse::<std::net::Ipv4Addr>().is_ok(),
@@ -1783,17 +1931,13 @@ fn check_data(rtype: &str, text: &str) -> Result<(), String> {
                 && rest.len() == 5
                 && rest.iter().all(|f| f.parse::<u32>().is_ok())
         }
+        // A tag the page does not list (`tbs`) and a backslash in the value were accepted on
+        // 2026-12-07; the tag's letters and digits are the form of RFC 8659.
         ("CAA", [flag, tag, value @ ..]) => {
             let value = value.join(" ");
             flag.parse::<u8>().is_ok()
-                && [
-                    "issue",
-                    "issuewild",
-                    "iodef",
-                    "contactemail",
-                    "contactphone",
-                ]
-                .contains(tag)
+                && !tag.is_empty()
+                && tag.bytes().all(|b| b.is_ascii_alphanumeric())
                 && value.len() >= 2
                 && value.starts_with('"')
                 && value.ends_with('"')
@@ -1811,32 +1955,42 @@ fn check_data(rtype: &str, text: &str) -> Result<(), String> {
                         ("alpn", Some(rest)) => rest.strip_suffix('"').unwrap_or("\""),
                         _ => value,
                     };
+                    // `ech`, `echconfig` and `key65000` were accepted on 2026-12-07, unquoted.
+                    let numbered = key
+                        .strip_prefix("key")
+                        .is_some_and(|n| n.parse::<u16>().is_ok());
                     !value.contains('"')
                         && match key {
                             "no-default-alpn" => value.is_empty(),
-                            "mandatory" | "alpn" | "port" | "ipv4hint" | "ipv6hint"
+                            "mandatory" | "alpn" | "port" | "ipv4hint" | "ipv6hint" | "ech"
                             | "echconfig" => !value.is_empty(),
-                            _ => false,
+                            _ => numbered && !value.is_empty(),
                         }
                 })
         }
         // Accepted by the live API on 2026-12-06 (`3 1 1` and 64 hexadecimal digits); the page
         // does not list the type. The form checked is that of RFC 6698 section 2.2.
         ("TLSA", [usage, selector, matching, data]) => {
+            if !(!data.is_empty()
+                && data.len() % 2 == 0
+                && data.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                // Observed on 2026-12-07 for `3 1 1 xyz`.
+                return Err("Incorrect format: invalid hex encoding".to_owned());
+            }
             [usage, selector, matching]
                 .iter()
                 .all(|field| field.parse::<u8>().is_ok())
-                && !data.is_empty()
-                && data.len() % 2 == 0
-                && data.bytes().all(|b| b.is_ascii_hexdigit())
         }
+        // Observed on 2026-12-07 for `3 1`.
+        ("TLSA", _) => return Err("Incorrect format: expected an integer".to_owned()),
         ("TXT", _) => {
             return txt_strings(text)
                 .map(|_| ())
                 .map_err(|what| format!("TXT data: {what}"));
         }
         ("A" | "AAAA" | "CNAME" | "ANAME" | "NS" | "PTR" | "MX" | "SRV" | "SOA" | "CAA", _)
-        | ("SVCB" | "HTTPS" | "TLSA", _) => false,
+        | ("SVCB" | "HTTPS", _) => false,
         _ => return fail("the record type is not supported"),
     };
     if ok {
@@ -1910,6 +2064,16 @@ mod tests {
             ("SRV", "10 20 5060 sip.example.net"),
             ("HTTPS", "1 svc.example.net alpn=h2"),
             ("HTTPS", "1 . alpn=\"h2,h3\" port=8443"),
+            // Observed on 2026-12-07: accepted as sent.
+            ("CAA", "0 tbs \"x\""),
+            ("CAA", "0 issue \"ca\\\\example.net\""),
+            ("HTTPS", "1 . ech=AAAA"),
+            ("SVCB", "1 . echconfig=AAAA"),
+            ("SVCB", "1 . key65000=abc"),
+            ("SVCB", "1 @ alpn=h2"),
+            ("SRV", "10 20 5060 @"),
+            ("TXT", "\"a\"b"),
+            ("TXT", "a\"b\""),
             (
                 "TLSA",
                 "3 1 1 0000000000000000000000000000000000000000000000000000000000000000",
@@ -1925,11 +2089,8 @@ mod tests {
             ("A", "192.0.2.256"),
             ("CNAME", "Host.example.com."),
             ("MX", "10  mx.example.com."),
-            ("CAA", "0 issuemail \"ca.example.net\""),
             ("CAA", "0 issue ca.example.net"),
             ("SVCB", "1 . port=\"8443\""),
-            ("SVCB", "1 . key65000=x"),
-            ("TXT", "\"a\"b"),
             ("TXT", "\"open"),
             ("TXT", ";only a comment"),
             ("TLSA", "3 1 1 xyz"),

@@ -51,7 +51,10 @@ use super::config::{self, DigitalOceanConfig, DigitalOceanCredentials};
 /// of a listing that ends before the total it states is `Error::Protocol`.
 ///
 /// `check` reads the account (`GET /v2/account`), for which a custom-scoped token needs the
-/// `account:read` scope. No other operation reads the account.
+/// `account:read` scope. No other operation reads the account. A token the API does not accept
+/// is answered `401` (observed on 2026-12-08 for a well-formed token that is not the account's:
+/// `{"id":"Unauthorized","message":"Unable to authenticate you"}`), which the client reports as
+/// `Error::Auth`.
 ///
 /// # When a change is served
 ///
@@ -83,18 +86,20 @@ use super::config::{self, DigitalOceanConfig, DigitalOceanCredentials};
 /// and serves its octets (observed against the live API on 2026-12-06). The client writes a
 /// value as its text and reads `data` as the value, double quotes included, at record level and
 /// in the TXT value operations, a space at either end included (observed on 2026-12-07).
-/// Refused with [`Error::InvalidInput`] before any request: a value with a backslash and an
-/// empty value, which the API refuses; a value that is not UTF-8; and a value with a control
+/// Refused with [`Error::InvalidInput`], by the TXT value operations before any request and by
+/// `set_rrset` after its read and before any write: a value with a backslash and an empty
+/// value, which the API refuses; a value that is not UTF-8; and a value with a control
 /// character, which the API does not serve as stored (a tab, observed on 2026-12-07).
 ///
 /// # CAA
 ///
 /// For the tags `issue` and `issuewild` the API takes the CA's domain name with a final dot;
 /// the client adds it on a write and removes it on a read, so the value in an rrset is the one
-/// RFC 8659 defines (`letsencrypt.org`). Refused with [`Error::InvalidInput`] before any
-/// request, because the provider documents them as unsupported or no source shows their form:
-/// an empty value or `;`, a value with parameters (`ca.example.net; account=1`), and an `issue`
-/// or `issuewild` value that is not a domain name or ends with a dot.
+/// RFC 8659 defines (`letsencrypt.org`); `;` alone ("no CA may issue") is sent as it is, as the
+/// API was observed to store and serve it. Refused with [`Error::InvalidInput`] after the read of
+/// `set_rrset` and before any write, because the API refuses them or no source shows their form:
+/// an empty value, a value with parameters (`ca.example.net; account=1`), and an `issue` or
+/// `issuewild` value that is not a domain name or ends with a dot.
 pub struct DigitalOcean {
     config: DigitalOceanConfig,
     /// The API.

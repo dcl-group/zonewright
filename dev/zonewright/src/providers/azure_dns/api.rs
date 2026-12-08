@@ -329,7 +329,7 @@ impl Api {
 
     /// Whether the resource group holds the public zone `zone`.
     // Source: Zones Get (`200` with the zone). A `404` for a zone that does not exist is an
-    // assumption (module documentation), checked by `azure_dns_live_assumptions`.
+    // assumption (module documentation), checked by `live_azure_dns_assumptions`.
     pub(super) async fn zone_exists(&self, zone: &DomainName) -> Result<bool, Error> {
         let url = self.zone_url(zone).build()?;
         let response = self.send(&Request::get(api_version(url))).await?;

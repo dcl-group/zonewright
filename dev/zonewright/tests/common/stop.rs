@@ -1,0 +1,90 @@
+//! The harness of the stop tests (design section 3.9, section 12): a stop fired while each
+//! request of an operation is in flight, and the judgment of what the call returned.
+//!
+//! A test runs the operation once without a stop and counts the requests the mock received,
+//! `n`. For each `k` in `0..n` it starts afresh, has the mock fire the stop when request `k + 1`
+//! arrives ([`fire_on`]: the hook runs before the mock answers, so the request is in flight),
+//! runs the operation through `Stoppable`, and hands the result to [`judge`]. A stop fired
+//! before the call ([`fire_on`] is not used, the signal is stopped first) is the case `k = None`.
+
+use std::fmt::Debug;
+
+use zonewright::{Error, ErrorKind, StopSignal};
+use zonewright_mock::{Fault, Faults, LoggedRequest};
+
+/// Has `faults` fire `stop` when request number `k + 1` arrives, while it is in flight.
+pub fn fire_on(faults: &Faults, k: usize, stop: &StopSignal) {
+    let stop = stop.clone();
+    let skip = u32::try_from(k).unwrap();
+    faults.push(Fault::any().skip(skip).run(move || stop.stop()).pass());
+}
+
+/// What the zone may hold after a stopped call.
+pub struct Allowed<'a, S> {
+    /// The state before the call.
+    pub before: &'a S,
+    /// The state after the call without a stop.
+    pub after: &'a S,
+    /// Other states a prefix of the call's steps can leave.
+    pub prefixes: &'a [S],
+    /// The index of the first request that, in flight when the stop fires, no longer ends the
+    /// call with `Error::Stopped`: the last write when nothing follows it but what completes
+    /// with it (a settling section), else the number of requests. A call stopped while an
+    /// earlier request is in flight must be stopped; a completed result for it fails.
+    pub completes_from: usize,
+}
+
+/// The default [`Allowed::completes_from`] of a run without a stop whose requests are `log`:
+/// the last request when it changes state (a stop with it in flight lets it complete), else
+/// none.
+pub fn completes_from(log: &[LoggedRequest]) -> usize {
+    match log.last() {
+        Some(last) if last.method != "GET" => log.len() - 1,
+        _ => log.len(),
+    }
+}
+
+/// Judges the result of a call stopped while request `k + 1` was in flight (`None`: stopped
+/// before the call): the result is the normal one, or `Error::Stopped` after which no request
+/// followed the one in flight; `maybe_applied` false means the zone is as before; the zone is
+/// in an allowed state. `requests` is what the mock received, `held` what the zone holds now.
+/// Returns whether the call was stopped.
+pub fn judge<T: Debug, S: PartialEq + Debug>(
+    label: &str,
+    k: Option<usize>,
+    result: &Result<T, Error>,
+    requests: usize,
+    held: &S,
+    allowed: &Allowed<'_, S>,
+) -> bool {
+    let case = format!("{label}, stopped at request {k:?}");
+    match result {
+        Ok(_) => {
+            assert!(
+                k.is_some_and(|k| k >= allowed.completes_from),
+                "{case}: completed, although a safe point followed the request in flight (the \
+                 call completes from request {})",
+                allowed.completes_from
+            );
+            assert_eq!(held, allowed.after, "{case}: a completed call");
+            false
+        }
+        Err(e) => {
+            assert_eq!(e.kind(), ErrorKind::Stopped, "{case}: {e:?}");
+            assert!(e.detail().is_some(), "{case}");
+            assert_eq!(
+                requests,
+                k.map_or(0, |k| k + 1),
+                "{case}: a request after the one in flight"
+            );
+            if !e.maybe_applied() {
+                assert_eq!(held, allowed.before, "{case}: nothing applied, yet changed");
+            }
+            assert!(
+                held == allowed.before || held == allowed.after || allowed.prefixes.contains(held),
+                "{case}: {held:?}"
+            );
+            true
+        }
+    }
+}

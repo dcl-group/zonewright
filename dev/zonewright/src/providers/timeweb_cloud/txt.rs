@@ -50,7 +50,8 @@
 //!   Cyrillic letters.
 //!
 //! So the client sends a value that the API was seen to store as it is, and refuses every other
-//! before any request ([`sendable`]): 1 or more printable ASCII octets (0x20 to 0x7E) without
+//! ([`sendable`]; the TXT value operations before any request, `set_rrset` after its read and
+//! before any write): 1 or more printable ASCII octets (0x20 to 0x7E) without
 //! `"` and `\`, with no space at either end (the provider would store another value than the
 //! one asked for, and a later removal would not find it) and no two spaces in a row. Observed
 //! against the live API of Timeweb Cloud on 2026-12-07 (probe of plain requests, the zone's
@@ -60,8 +61,9 @@
 //! that was asked for, so the client refuses it. A tab, the octet 0x01 and 0x7f were refused
 //! with `400` `validation_error`; values of 255, 256, 512, 1024 and 2048 octets were stored and
 //! served as sent, in strings of 255; one of 4096 octets was refused with `400`
-//! `validation_error`. A length between 2049 and 4095 octets was not tried: the client sends it,
-//! and a refusal is the API's, with nothing written.
+//! `validation_error`, and so were values of 2100, 3000, 4000 and 4095 octets (2026-12-07,
+//! probe of plain requests). The limit lies between 2049 and 2099 octets; the client sends any
+//! length, and a refusal is the API's (`400`, `Error::InvalidInput`), with nothing written.
 //!
 //! The rule is the same for the TXT value operations and for a TXT value of `set_rrset`;
 //! `Capabilities::txt_plain_only` is false. A value longer than 255 octets is sent as one

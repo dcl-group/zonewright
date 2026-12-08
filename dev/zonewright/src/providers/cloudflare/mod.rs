@@ -6,12 +6,10 @@
 //! feature `cloudflare`.
 //!
 //! This version offers `check`, `list_zones`, the record-level operations (`list_rrsets`,
-//! `get_rrset`, `set_rrset`, `delete_rrset`) for A, AAAA, CAA, CNAME, MX, NS, PTR, SRV, TLSA and
-//! TXT, and the TXT value operations. A TXT value is written as quoted character-strings with
-//! escapes at both levels; an empty value, one with a control character, and text outside ASCII
-//! that is not UTF-8 or is longer than 255 octets are refused with
-//! [`Error::InvalidInput`](crate::Error::InvalidInput), because the provider's handling of them
-//! was not observed. The API's unit is the individual record, so the value operations create and
+//! `get_rrset`, `set_rrset`, `delete_rrset`) for A, AAAA, CAA, CNAME, HTTPS, MX, NS, PTR, SRV,
+//! SSHFP, SVCB, TLSA and TXT, and the TXT value operations. A TXT value is written as quoted
+//! character-strings with escapes at both levels; an empty value, which the API refuses, is
+//! refused with [`Error::InvalidInput`](crate::Error::InvalidInput). The API's unit is the individual record, so the value operations create and
 //! delete single records and never touch a foreign value (see
 //! [`ValueGuarantee::PerValue`](crate::ValueGuarantee::PerValue)). A record-level replacement is
 //! several requests, creates before deletes, after a read that evaluates the expectation (see

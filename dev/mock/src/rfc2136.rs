@@ -4,8 +4,8 @@
 //! cross-check the mock with independent tools, which use UDP by default.
 //!
 //! The mock answers queries for its zones itself, with the AA flag, so an ACME server such as
-//! Pebble can be pointed at it as its DNS server directly; no [`link`](crate::link::link) to a
-//! [`DnsMock`](crate::dns::DnsMock) is needed.
+//! Pebble can be pointed at it as its DNS server directly; no `link::link` to a
+//! `dns::DnsMock` is needed.
 //!
 //! Dropping the [`Rfc2136Mock`] closes its open connections and ends what they were doing: a
 //! request that a fault is delaying is not applied.
@@ -345,7 +345,7 @@ pub struct Call {
 /// A behavior injected into the next matching requests. Built with [`Fault::on`] and the
 /// methods below; the first fault in the queue whose operation matches takes the request.
 ///
-/// Order of effects: the delay, the foreign deletion and record, then either no answer ([`Fault::close`]), a
+/// Order of effects: the delay, the hook ([`Fault::run`]), the foreign deletion and record, then either no answer ([`Fault::close`]), a
 /// fixed RCODE without applying the request ([`Fault::rcode`]), or normal processing; then the
 /// changes to the answer; then how it is written ([`Fault::truncate`], [`Fault::short_length`],
 /// [`Fault::drop_reply`]).
@@ -358,7 +358,7 @@ pub struct Call {
 /// TSIG record has been read, whatever its key.
 ///
 /// A zone transfer that is answered (an AXFR query over TCP that the mock serves) takes only
-/// [`Fault::delay`], [`Fault::foreign_txt`], [`Fault::foreign_record`],
+/// [`Fault::delay`], [`Fault::run`], [`Fault::foreign_txt`], [`Fault::foreign_record`],
 /// [`Fault::foreign_delete`], [`Fault::close`], [`Fault::rcode`] (which answers with that RCODE
 /// in one message instead), [`Fault::drop_reply`], [`Fault::time_offset`],
 /// [`Fault::extra_answer`] and the `transfer_*` methods. The faults that change or break a
@@ -397,6 +397,9 @@ pub struct Fault {
     transfer_cut_after: Option<usize>,
     transfer_serial_change: bool,
     transfer_oversized_length: bool,
+    /// Only an UPDATE with records in its update section ([`Fault::on_write`]).
+    writes_only: bool,
+    hook: Option<Hook>,
     /// Makes the mock panic once it has processed and recorded the request, for the tests of
     /// what it does then.
     #[cfg(test)]
@@ -409,6 +412,18 @@ impl Fault {
         Fault {
             op: Some(op),
             times: 1,
+            ..Fault::default()
+        }
+    }
+
+    /// A fault for the next UPDATE that carries records in its update section, once: not one
+    /// of prerequisites only, which the client sends for `check` and to tell a stored name from
+    /// a wildcard's answer.
+    pub fn on_write() -> Fault {
+        Fault {
+            op: Some(Op::Update),
+            times: 1,
+            writes_only: true,
             ..Fault::default()
         }
     }
@@ -430,6 +445,14 @@ impl Fault {
     /// Waits this long before reading on.
     pub fn delay(mut self, delay: Duration) -> Fault {
         self.delay = delay;
+        self
+    }
+
+    /// Runs `hook` when the request has been read, after the delay and before anything else:
+    /// the request is then in flight for the client, which has not seen an answer. A test of
+    /// the stop fires a signal here.
+    pub fn run(mut self, hook: impl Fn() + Send + Sync + 'static) -> Fault {
+        self.hook = Some(Hook(Arc::new(hook)));
         self
     }
 
@@ -607,8 +630,18 @@ impl Fault {
         self
     }
 
-    fn matches(&self, op: Op) -> bool {
-        self.times > 0 && self.op.is_none_or(|o| o == op)
+    fn matches(&self, op: Op, write: bool) -> bool {
+        self.times > 0 && self.op.is_none_or(|o| o == op) && (write || !self.writes_only)
+    }
+}
+
+/// The function of [`Fault::run`].
+#[derive(Clone)]
+struct Hook(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
     }
 }
 
@@ -805,9 +838,10 @@ impl Control {
         &self.seed
     }
 
-    fn next_fault(&self, op: Op) -> Option<Fault> {
+    /// The fault for a request of `op`; `write`: an UPDATE with records in its update section.
+    fn next_fault(&self, op: Op, write: bool) -> Option<Fault> {
         let mut state = lock(&self.state);
-        let index = state.faults.iter().position(|f| f.matches(op))?;
+        let index = state.faults.iter().position(|f| f.matches(op, write))?;
         let fault = state.faults.get_mut(index)?;
         let taken = fault.clone();
         fault.times = fault.times.saturating_sub(1);
@@ -1636,9 +1670,14 @@ async fn handle_on(b: &[u8], control: &Control, transport: Transport) -> Reply {
     } else {
         Op::Query
     };
-    let fault = control.next_fault(op).unwrap_or_default();
+    let fault = control
+        .next_fault(op, !req.updates.is_empty())
+        .unwrap_or_default();
     if !fault.delay.is_zero() {
         tokio::time::sleep(fault.delay).await;
+    }
+    if let Some(hook) = &fault.hook {
+        (hook.0)();
     }
     if let Some((name, rtype)) = &fault.foreign_delete {
         control.change(|state| {
@@ -1850,6 +1889,32 @@ fn in_zone(name: &str, zone: &str) -> bool {
     name == zone || name.ends_with(&format!(".{zone}"))
 }
 
+/// True when a record is owned by a name below `name`: `name` is then an empty non-terminal,
+/// which exists (RFC 4592 section 2.2.2).
+fn in_use_below(records: &[MockRecord], name: &str) -> bool {
+    let suffix = format!(".{name}");
+    records.iter().any(|r| r.name.ends_with(&suffix))
+}
+
+/// The closest encloser of `name` in `zone` (RFC 4592 section 3.3.1): its nearest ancestor that
+/// exists, as an owner or as an empty non-terminal, the apex at the latest.
+fn closest_encloser<'a>(records: &[MockRecord], name: &'a str, zone: &str) -> Option<&'a str> {
+    let mut current = name;
+    loop {
+        let (_, parent) = current.split_once('.')?;
+        if parent.is_empty() || !in_zone(parent, zone) {
+            return None;
+        }
+        if parent == zone
+            || records.iter().any(|r| r.name == parent)
+            || in_use_below(records, parent)
+        {
+            return Some(parent);
+        }
+        current = parent;
+    }
+}
+
 /// Query and meta types: the reserved 0, OPT and 128 ..= 255 (RFC 6895 section 3.1), which RFC
 /// 2136 section 3.4.1.2 calls "ANY, AXFR, MAILA, MAILB, or any other QUERY metatype".
 fn is_meta(rtype: u16) -> bool {
@@ -1937,17 +2002,40 @@ fn process(req: &Request, control: &Control, refuse_queries: bool) -> Outcome {
             }
             // A CNAME at the name answers a query of any type (RFC 1034 section 4.3.2, step
             // 3a). The mock does not follow the chain to the target.
-            let answers: Vec<AnswerRr> = state
+            let wanted = |r: &MockRecord| {
+                req.qtype == r.rtype || req.qtype == TYPE_ANY || r.rtype == TYPE_CNAME
+            };
+            let mut answers: Vec<AnswerRr> = state
                 .records
                 .iter()
-                .filter(|r| {
-                    r.name == req.qname
-                        && (req.qtype == r.rtype || req.qtype == TYPE_ANY || r.rtype == TYPE_CNAME)
-                })
+                .filter(|r| r.name == req.qname && wanted(r))
                 .map(to_answer)
                 .collect();
-            let exists =
+            let mut exists =
                 state.records.iter().any(|r| r.name == req.qname) || zones.contains(&req.qname);
+            // A name that does not exist, not even as an empty non-terminal, is answered from
+            // the wildcard of its closest encloser, with the owner rewritten to the name (RFC
+            // 4592 sections 3.3.1 and 3.4); BIND, Knot DNS and PowerDNS answer so. The
+            // prerequisites of an update are never expanded: those servers evaluate them
+            // against the names as stored (observed on 2026-12-08, `tests/rfc2136_servers.rs`).
+            if !exists && !in_use_below(&state.records, &req.qname) {
+                let source = closest_encloser(&state.records, &req.qname, zone)
+                    .map(|encloser| format!("*.{encloser}"));
+                if let Some(source) = source
+                    && state.records.iter().any(|r| r.name == source)
+                {
+                    exists = true;
+                    answers = state
+                        .records
+                        .iter()
+                        .filter(|r| r.name == source && wanted(r))
+                        .map(|r| AnswerRr {
+                            owner: req.qname.clone(),
+                            ..to_answer(r)
+                        })
+                        .collect();
+                }
+            }
             // A negative answer (NXDOMAIN, or no data of the type) carries the zone's SOA in the
             // authority section, with the lower of its TTL and its MINIMUM field as the TTL (RFC
             // 2308 section 3). A seed without an apex SOA gets an empty authority section.
@@ -3714,9 +3802,9 @@ mod tests {
         let control = mock.control();
         control.push(Fault::any().times(0).rcode(SERVFAIL));
         control.push(Fault::any().rcode(REFUSED));
-        let first = control.next_fault(Op::Query).unwrap();
+        let first = control.next_fault(Op::Query, false).unwrap();
         assert_eq!(first.rcode, Some(REFUSED));
-        assert!(control.next_fault(Op::Query).is_none());
+        assert!(control.next_fault(Op::Query, false).is_none());
     }
 
     /// A delayed datagram does not hold the ones that come after it.

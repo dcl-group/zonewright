@@ -52,8 +52,8 @@
 //! - A `ttl` above 604800 is `400`, `Input should be less than or equal to 604800`, one below 5
 //!   is `400`, `Input should be greater than or equal to 5`, and a create without `ttl` is
 //!   `400`, `Field required`, each with `"location": "body.ttl"`; 59, 60 and 604800 are
-//!   accepted by a create and by an update (5 to 58 are taken on the strength of the stated
-//!   bound and were not sent). An empty `records`
+//!   accepted by a create and by an update, and so are 5, 6, 30 and 58 (2026-12-08). An empty
+//!   `records`
 //!   list is `400`, `List should have at least 1 item after validation, not 0`, `"location":
 //!   "body.records"`. An update with a `disabled` record answers `204`.
 //! - An owner name sent with upper-case letters is stored and listed in lower case.
@@ -70,6 +70,26 @@
 //!   end is `200` with an empty `result` and `next_offset` `0`. A request with the `name` of an
 //!   rrset and its type in `rrset_types` returned that rrset, with another type nothing, and
 //!   with a name no rrset has nothing.
+//! - Observed on 2026-12-08 (a probe of plain requests): the zone `filter` and the rrset `name`
+//!   filter match substrings (a prefix, a suffix, a name without the dot); `alpn=h3-29`,
+//!   `keyNNNNN` values with `-` and a space, and `mandatory=key65000` are accepted; parameters
+//!   in alias mode are refused with the text after the target (`' port=443'`); an unknown key
+//!   with `SvcParam '<key>' is not recognized or in keyNNNN format`; a key twice with "parsed
+//!   as" its first value; the trailing dot missing in an ALIAS, SVCB or HTTPS target with
+//!   "parsed as"; equal CAA contents with the duplicate text; `"a"  "b"` with "parsed as";
+//!   `"abc` with `Data field in DNS should end on a quote (") in '<content>'`, `"a"x"b"` with
+//!   `... should start with quote (") at position 3 ...`; `"\256"` is accepted (served as the
+//!   octet 0); an invalid AAAA with `Invalid IPv6 address`; SSHFP with a non-hex character with
+//!   `Unknown hexadecimal character '<its code>'`; an unquoted or unterminated CAA value with
+//!   the TXT texts; an owner name with an escaped label with `400` `contains_space`, `Spaces are
+//!   not allowed in DNS names`, `"location": "name"`, while a CNAME target `a\.b.example.net.`
+//!   is accepted. A request without the token header and one with a revoked token answer `401`
+//!   with the same page as an invalid token; a `GET` of an unknown rrset ID or zone ID `404`. An
+//!   update without `comment` keeps the comment; an `X-Managed-By` UUID on an update does not set
+//!   `managed_by`; a `DELETE` with an `X-Managed-By` that is not a UUID is `400` with
+//!   `"location": "header.X-Managed-By"`, one with a body `{}` deletes. Of an rrset with an
+//!   enabled and a disabled record, the answer to the create, a listing filtered by `name` and a
+//!   `GET` by ID state only the enabled one; the listing without filters states both.
 //! - Pages are not stable: with a zone of 12 rrsets listed in pages of 2, the last rrset of the
 //!   first page came again as the first of the second, and another rrset of the same name came
 //!   on no page, while every page stated `count` 12. The mock lists in a stable order by
@@ -82,47 +102,34 @@
 //! each chosen so that a client cannot rely on a lenient reading. A test that depends on one of
 //! them proves only how the client handles that answer, not that the provider gives it:
 //!
-//! - the zone `filter` and the rrset `name` filter match substrings, so a listing returns
-//!   "noisy" neighbors the client must skip (the requests observed do not tell a substring
-//!   match from an exact one);
 //! - a zone of another project is either hidden from `GET /zones` or listed
 //!   ([`Seed::list_foreign_zones`]); requests into it answer `403` on every path (documented
 //!   for `PATCH` and `DELETE` only);
 //! - the refusals of the observed kinds are extended to what was not sent: the duplicate check
-//!   to every type; the missing trailing dot to ALIAS, SVCB and HTTPS targets; the "parsed as"
-//!   refusal to TXT strings separated by more than one space; the `401` page to a request
-//!   without the token header and to a revoked token; the `404` `zone_not_found` and
-//!   `rrset_not_found` to every path with a zone or rrset ID; the listing rules to the zone
-//!   listing;
-//! - HTTPS and SVCB content in the spelling the API stated in a refusal is accepted, as the API
-//!   accepted it when the client sent it: `no-default-alpn` after `alpn`, `ech="<base64>"` and
-//!   `keyNNNNN="<letters and digits>"`;
-//! - content the observations do not cover is refused with `422` `bad_request` and a text of the
-//!   mock's own: TXT content that starts with a quote but is not quoted strings (an
-//!   unterminated quote, text between the strings, a `\DDD` above 255); an HTTPS or SVCB
-//!   parameter with an unknown key, a parameter twice, parameters in alias mode, an `alpn`
-//!   identifier with a character other than a letter, a digit, `/` and `.`, a `keyNNNNN` value
-//!   of anything else than letters and digits; AAAA, SSHFP and CAA content outside the
-//!   documented form (below); A content that is not an address gets the observed text whatever
-//!   it is;
+//!   to types other than A, TXT and CAA; the "parsed as" refusal to more than two spaces
+//!   between TXT strings; the `404` to paths with an ID other than those asked; the listing
+//!   rules to the zone listing;
+//! - content no observation covers is refused with `422` `bad_request` and a text of the mock's
+//!   own: an `alpn` identifier with a character other than a letter, a digit, `/`, `.` and `-`;
+//!   a `keyNNNNN` value of anything else than letters, digits, `-` and spaces; a known HTTPS or
+//!   SVCB key with a value outside its form; SSHFP and CAA content outside the documented form
+//!   (below) other than the observed refusals; A content that is not an address gets the
+//!   observed text whatever it is;
 //! - a record in an update whose content the rrset already holds is not checked against the
 //!   content rules: the provider's own data written back unchanged are accepted as they are
 //!   (the duplicate check still applies);
 //! - a create of an SOA rrset, and an update or delete of the SOA rrset or of the NS rrset at the
 //!   apex, is refused with `422` (the documentation says these "cannot be edited or deleted",
 //!   not with which status);
-//! - a `ttl` from 5 to 58, taken on the strength of the bound the API stated and not sent, is
-//!   accepted; a `ttl` that is not a whole number, a `records` list of more than 100 items, a name outside the zone, a comment that
+//! - a `ttl` that is not a whole number, a `records` list of more than 100 items, a name outside the zone, a comment that
 //!   is too long and a malformed body are refused with `422` or `400` and a text of the mock's
 //!   own;
-//! - an update replaces the comment with the one it carries (none when absent) and the
-//!   managing resource with its `X-Managed-By` header (none when absent);
 //! - a delete removes an rrset whether or not it is managed, with or without an `X-Managed-By`
-//!   header, and whatever UUID the header names (the documentation does not say whether the
-//!   header must match, or what it changes);
-//! - an `X-Managed-By` header that is not a UUID (`PATCH` and `DELETE`; the documented schema
-//!   is a UUID or null) and a `DELETE` with a request body (the documented call has none) are
-//!   refused with `422`, the documented validation status.
+//!   header, and whatever UUID the header names: a managed rrset cannot be made through the API
+//!   (an `X-Managed-By` on an update did not set `managed_by`, 2026-12-08), so how the API
+//!   treats one is not known; [`Control::set_managed_by`] makes one for the client's tests;
+//! - an `X-Managed-By` header that is not a UUID on a `PATCH` is refused as on a `DELETE`
+//!   (observed for `DELETE` only).
 //!
 //! Content per type where no observation was made, as the provider's Terraform documentation for
 //! `selectel_domains_rrset_v2` describes it (`docs/resources/domains_rrset_v2.md` in
@@ -147,7 +154,7 @@
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records (records
 //! that are not disabled, in every zone of every project) through [`SelectelV2Mock::changes`],
-//! and a [`link`](crate::link::link) serves them over DNS. The `disabled` flag of a zone does not
+//! and a `link::link` serves them over DNS. The `disabled` flag of a zone does not
 //! change what is published. [`Control::reset`] returns the mock to its seed.
 
 // Handlers return finished HTTP answers as their error values and hand them straight to axum;
@@ -1114,9 +1121,30 @@ async fn rrset_list(
         .iter()
         .filter(|r| r.zone_id == zone_id && r.name.contains(&name))
         .filter(|r| types.is_empty() || types.contains(&r.rtype.as_str()))
-        .cloned()
+        .map(|r| {
+            if name.is_empty() {
+                r.clone()
+            } else {
+                as_read_alone(r)
+            }
+        })
         .collect();
     paginate(&state, items, &pairs)
+}
+
+/// An rrset as a read of it alone states it: without its disabled records when it also holds an
+/// enabled one.
+// Observed against the live API of Selectel on 2026-12-08 (a probe of plain requests, reads
+// over 126 s): of an rrset with an enabled and a disabled record, the answer to the create, a
+// listing filtered by `name` (and `rrset_types`) and a `GET` by ID state only the enabled
+// record; the listing without filters states both, the disabled one with `disabled: true`. An
+// rrset whose records are all disabled is stated with them by every read.
+fn as_read_alone(rrset: &Rrset) -> Rrset {
+    let mut shown = rrset.clone();
+    if shown.records.iter().any(|r| !r.disabled) {
+        shown.records.retain(|r| !r.disabled);
+    }
+    shown
 }
 
 async fn rrset_get(
@@ -1137,7 +1165,7 @@ async fn rrset_get(
         .find(|r| r.id == rrset_id && r.zone_id == zone_id)
         .cloned();
     match found {
-        Some(rrset) => axum::Json(rrset).into_response(),
+        Some(rrset) => axum::Json(as_read_alone(&rrset)).into_response(),
         None => rrset_not_found(),
     }
 }
@@ -1277,9 +1305,10 @@ fn quoted_strings(text: &str) -> Option<Vec<&str>> {
                         for _ in 0..2 {
                             value = value * 10 + chars.next()?.1.to_digit(10)?;
                         }
-                        if value > 255 {
-                            return None;
-                        }
+                        // Observed against the live API of Selectel on 2026-12-08 (a probe of
+                        // plain requests): `"\256"` is accepted, listed as sent and served as
+                        // the octet 0, so a value above 255 is not refused here.
+                        let _ = value;
                     }
                 }
                 _ => {}
@@ -1294,6 +1323,34 @@ fn quoted_strings(text: &str) -> Option<Vec<&str>> {
         }
         rest = next;
     }
+}
+
+/// The refusal of TXT content that starts with a quote but is not quoted strings.
+// Observed against the live API of Selectel on 2026-12-08 (a probe of plain requests): `"abc`
+// is refused with "Data field in DNS should end on a quote (\") in '\"abc'", and `"a"x"b"` with
+// "Data field in DNS should start with quote (\") at position 3 of '\"a\"x\"b\"'": the position
+// is that of the first character after a closed string that is neither a space nor a quote.
+fn txt_refusal(content: &str) -> String {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, c) in content.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c != ' ' {
+            return format!(
+                "Data field in DNS should start with quote (\") at position {index} of '{content}'"
+            );
+        }
+    }
+    format!("Data field in DNS should end on a quote (\") in '{content}'")
 }
 
 /// TXT content: quoted strings separated by one space.
@@ -1313,7 +1370,7 @@ fn txt_check(content: &str) -> Result<(), String> {
             },
         );
     }
-    let strings = quoted_strings(content).ok_or_else(|| not_accepted("TXT"))?;
+    let strings = quoted_strings(content).ok_or_else(|| txt_refusal(content))?;
     let spelled = strings.join(" ");
     if spelled == content {
         Ok(())
@@ -1348,7 +1405,17 @@ fn svc_param(param: &str) -> Option<(u32, String)> {
         "ipv6hint",
     ];
     let (key, quoted, valid) = match name {
-        "mandatory" => (0, false, list(&|key| named.contains(&key))),
+        "mandatory" => (
+            0,
+            false,
+            list(&|key| {
+                named.contains(&key)
+                    || key
+                        .strip_prefix("key")
+                        .and_then(|n| n.parse::<u16>().ok())
+                        .is_some_and(|n| n > 6)
+            }),
+        ),
         "alpn" => (
             1,
             false,
@@ -1356,7 +1423,7 @@ fn svc_param(param: &str) -> Option<(u32, String)> {
                 !id.is_empty()
                     && id
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'.')
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-'))
             }),
         ),
         "no-default-alpn" => (2, false, value.is_none()),
@@ -1389,7 +1456,10 @@ fn svc_param(param: &str) -> Option<(u32, String)> {
             let key = name.strip_prefix("key")?.parse::<u16>().ok()?;
             let valid = key > 6
                 && bare.is_some_and(|value| {
-                    !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric())
+                    !value.is_empty()
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b' '))
                 });
             (u32::from(key), true, valid)
         }
@@ -1405,6 +1475,36 @@ fn svc_param(param: &str) -> Option<(u32, String)> {
             Some(value) => format!("{name}={value}"),
         },
     ))
+}
+
+/// The names of the parameters RFC 9460 defines, `mandatory` included.
+const SVC_NAMES: [&str; 7] = [
+    "mandatory",
+    "alpn",
+    "no-default-alpn",
+    "port",
+    "ipv4hint",
+    "ech",
+    "ipv6hint",
+];
+
+/// HTTPS or SVCB content split at the spaces outside quotes.
+fn svcb_fields(content: &str) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    for (index, c) in content.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            ' ' if !quoted => {
+                fields.push(content.get(start..index).unwrap_or(""));
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    fields.push(content.get(start..).unwrap_or(""));
+    fields
 }
 
 /// HTTPS and SVCB content: `<priority> <target>` and, in service mode, parameters. The content
@@ -1423,7 +1523,7 @@ fn svc_param(param: &str) -> Option<(u32, String)> {
 // (`live_selectel_v2_assumptions`, 2026-12-06). The refusal of anything else is the mock's own.
 fn svcb_check(rtype: &str, content: &str) -> Result<(), String> {
     let refused = || not_accepted(rtype);
-    let fields: Vec<&str> = content.split(' ').collect();
+    let fields = svcb_fields(content);
     let [priority, target, params @ ..] = fields.as_slice() else {
         return Err(refused());
     };
@@ -1435,21 +1535,37 @@ fn svcb_check(rtype: &str, content: &str) -> Result<(), String> {
     } else {
         return Err(refused());
     };
+    // Observed against the live API of Selectel on 2026-12-08 (a probe of plain requests):
+    // parameters in alias mode are refused with the text after the target, quoted
+    // (`0 alias.example.net. port=443` with "' port=443'").
     if priority == 0 && !params.is_empty() {
-        return Err(refused());
+        let rest = content.get(content.find(' ').unwrap_or(0)..).unwrap_or("");
+        let rest = rest
+            .trim_start()
+            .split_once(' ')
+            .map_or("", |(_, rest)| rest);
+        return Err(format!("' {rest}'"));
     }
-    let mut parsed = params
-        .iter()
-        .map(|param| svc_param(param))
-        .collect::<Option<Vec<(u32, String)>>>()
-        .ok_or_else(refused)?;
+    let mut parsed = Vec::new();
+    for param in params {
+        match svc_param(param) {
+            Some(param) => parsed.push(param),
+            None => {
+                let name = param.split_once('=').map_or(*param, |(name, _)| name);
+                // Observed on 2026-12-08: an unknown key is refused with this text.
+                if !name.starts_with("key") && !SVC_NAMES.contains(&name) {
+                    return Err(format!(
+                        "SvcParam '{name}' is not recognized or in keyNNNN format"
+                    ));
+                }
+                return Err(refused());
+            }
+        }
+    }
     parsed.sort_by_key(|(key, _)| *key);
-    if parsed
-        .windows(2)
-        .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
-    {
-        return Err(refused());
-    }
+    // Observed on 2026-12-08: `1 . port=1 port=2` is refused with "parsed as '1 . port=1'":
+    // a repeated key keeps its first value.
+    parsed.dedup_by_key(|(key, _)| *key);
     let mut spelled = format!("{priority} {target}");
     for (_, param) in &parsed {
         spelled.push(' ');
@@ -1483,7 +1599,14 @@ fn content_check(rtype: &str, content: &str) -> Result<(), String> {
                 ))
             }
         }
-        ("AAAA", [address]) => accept(address.parse::<std::net::Ipv6Addr>().is_ok()),
+        // Observed on 2026-12-08: `2001:db8::zz` is refused with "Invalid IPv6 address".
+        ("AAAA", _) => {
+            if content.parse::<std::net::Ipv6Addr>().is_ok() {
+                Ok(())
+            } else {
+                Err("Invalid IPv6 address".to_owned())
+            }
+        }
         ("TXT", _) => txt_check(content),
         ("CNAME" | "ALIAS" | "NS" | "DNAME", [target]) => {
             name_check(rtype, target, || format!("{target}."))
@@ -1498,6 +1621,15 @@ fn content_check(rtype: &str, content: &str) -> Result<(), String> {
                 format!("{priority} {weight} {port} {target}.")
             })
         }
+        // Observed on 2026-12-08: `4 2 xyz` is refused with "Unknown hexadecimal character
+        // '120'", the code of the first character that is not a hexadecimal digit.
+        ("SSHFP", [_, _, fingerprint]) if fingerprint.bytes().any(|b| !b.is_ascii_hexdigit()) => {
+            let bad = fingerprint
+                .bytes()
+                .find(|b| !b.is_ascii_hexdigit())
+                .unwrap_or_default();
+            Err(format!("Unknown hexadecimal character '{bad}'"))
+        }
         ("SSHFP", [algorithm, fp_type, fingerprint]) => accept(
             matches!(*algorithm, "1" | "2" | "3" | "4")
                 && matches!(*fp_type, "1" | "2")
@@ -1505,6 +1637,25 @@ fn content_check(rtype: &str, content: &str) -> Result<(), String> {
                 && fingerprint.len() % 2 == 0
                 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
         ),
+        // Observed on 2026-12-08: an unquoted value and an unterminated one are refused with the
+        // TXT texts, the position counted in the whole content.
+        ("CAA", [flag, tag, value @ ..])
+            if !value.is_empty()
+                && quoted_strings(&value.join(" ")).is_none()
+                && number(flag, 128) =>
+        {
+            let start = flag.len() + tag.len() + 2;
+            let joined = value.join(" ");
+            if joined.starts_with('"') {
+                Err(format!(
+                    "Data field in DNS should end on a quote (\") in '{content}'"
+                ))
+            } else {
+                Err(format!(
+                    "Data field in DNS should start with quote (\") at position {start} of '{content}'"
+                ))
+            }
+        }
         ("CAA", [flag, tag, value @ ..]) => accept(
             number(flag, 128)
                 && matches!(
@@ -1565,6 +1716,19 @@ async fn rrset_create(
     if !name.ends_with('.') {
         return validation("name must be absolute");
     }
+    // Observed against the live API of Selectel on 2026-12-08 (a probe of plain requests): an
+    // owner name with an escaped label (`a\.b.<label>.<zone>.`) is refused with this answer.
+    if name.contains('\\') {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "error": "contains_space",
+                "description": "Spaces are not allowed in DNS names",
+                "location": "name",
+            })),
+        )
+            .into_response();
+    }
     let name = name.to_lowercase();
     if name != zone.name && !name.ends_with(&format!(".{}", zone.name)) {
         return validation("name is outside the zone");
@@ -1613,7 +1777,7 @@ async fn rrset_create(
     let before = inner.published();
     inner.rrsets.push(rrset.clone());
     inner.report(&before, Origin::Api);
-    axum::Json(rrset).into_response()
+    axum::Json(as_read_alone(&rrset)).into_response()
 }
 
 async fn rrset_update(
@@ -1687,8 +1851,13 @@ async fn rrset_update(
     };
     rrset.ttl = ttl;
     rrset.records = records;
-    rrset.comment = comment;
-    rrset.managed_by = managed_by;
+    // Observed against the live API of Selectel on 2026-12-08 (a probe of plain requests): an
+    // update without `comment` keeps the comment, one with a comment replaces it; an update with
+    // an `X-Managed-By` UUID leaves `managed_by` as it was (it stayed `null`).
+    if request.contains_key("comment") {
+        rrset.comment = comment;
+    }
+    let _ = managed_by;
     inner.report(&before, Origin::Api);
     StatusCode::NO_CONTENT.into_response()
 }
@@ -1700,9 +1869,15 @@ fn managed_by(headers: &HeaderMap) -> Result<Option<String>, Response> {
     let Some(value) = headers.get("x-managed-by") else {
         return Ok(None);
     };
+    // Observed against the live API of Selectel on 2026-12-08 (a probe of plain requests): a
+    // delete with `X-Managed-By: not-a-uuid` is refused with 400 and a text that begins as
+    // below, with `"location": "header.X-Managed-By"`; the rest of the text is the mock's own.
     match value.to_str() {
         Ok(text) if is_uuid(text) => Ok(Some(text.to_owned())),
-        _ => Err(validation("X-Managed-By is not a UUID")),
+        _ => Err(out_of_range(
+            "Input should be a valid UUID, invalid character",
+            "header.X-Managed-By",
+        )),
     }
 }
 
@@ -1729,9 +1904,9 @@ async fn rrset_delete(
         Ok(zone) => zone,
         Err(response) => return response,
     };
-    if !body.is_empty() {
-        return validation("the delete takes no request body");
-    }
+    // Observed against the live API of Selectel on 2026-12-08 (a probe of plain requests): a
+    // delete with a JSON body `{}` is accepted and deletes the rrset; the body is ignored.
+    let _ = body;
     if let Err(response) = managed_by(&headers) {
         return response;
     }
@@ -1808,6 +1983,14 @@ mod tests {
             ("HTTPS", "1 . alpn=h2 no-default-alpn"),
             ("HTTPS", "1 . ech=\"AEX+DQBBtgAgACAAAQABAAEAA3d3dwAA\""),
             ("HTTPS", "1 . key65000=\"abc\""),
+            // Accepted by the live API on 2026-12-08.
+            ("TXT", "\"\\256\""),
+            ("HTTPS", "1 . alpn=h3-29"),
+            ("HTTPS", "1 . alpn=h3-29,h2"),
+            ("HTTPS", "1 . key65000=\"a-b\""),
+            ("HTTPS", "1 . key65000=\"a b\""),
+            ("HTTPS", "1 . mandatory=key65000 key65000=\"x\""),
+            ("CNAME", "a\\.b.example.net."),
         ] {
             assert!(content_valid(rtype, content), "{rtype} {content}");
         }
@@ -1833,14 +2016,10 @@ mod tests {
             ("TXT", "\"a\"  \"b\""),
             ("TXT", "\"a\" b"),
             ("TXT", "\"a\" "),
-            ("TXT", "\"\\256\""),
             ("TXT", "\"\\12\""),
             ("HTTPS", "1 . ech=AAAA"),
-            ("HTTPS", "1 . alpn=h-2"),
             ("HTTPS", "1 . alpn=h2 alpn=h3"),
-            ("HTTPS", "1 . key65000=\"a b\""),
             ("HTTPS", "1 . unknown=1"),
-            ("HTTPS", "1 . mandatory=key65000 key65000=\"abc\""),
             ("TXT", "\"a\" \"b"),
             ("CAA", "0 issue \"a\" \"b\""),
             ("CAA", "0 issue \"open"),
@@ -1850,6 +2029,83 @@ mod tests {
             assert!(!content_valid(rtype, content), "{rtype} {content}");
         }
         assert!(content_valid("TXT", &format!("\"{}\"", "a".repeat(300))));
+    }
+
+    /// The refusals observed at the live API on 2026-12-08, with their texts.
+    #[test]
+    fn refusals_observed_on_2026_12_08_carry_their_text() {
+        for (rtype, content, text) in [
+            ("SVCB", "0 alias.example.net. port=443", "' port=443'"),
+            ("HTTPS", "0 alias.example.net. alpn=h2", "' alpn=h2'"),
+            (
+                "HTTPS",
+                "1 . foo=1",
+                "SvcParam 'foo' is not recognized or in keyNNNN format",
+            ),
+            (
+                "HTTPS",
+                "1 . port=1 port=2",
+                "Not in expected format (parsed as '1 . port=1')",
+            ),
+            (
+                "HTTPS",
+                "1 . alpn=\"h3-29\"",
+                "Not in expected format (parsed as '1 . alpn=h3-29')",
+            ),
+            (
+                "HTTPS",
+                "1 . key65000=\"x\" mandatory=key65000",
+                "Not in expected format (parsed as '1 . mandatory=key65000 key65000=\"x\"')",
+            ),
+            (
+                "ALIAS",
+                "target.example.net",
+                "Not in expected format (parsed as 'target.example.net.')",
+            ),
+            (
+                "SVCB",
+                "0 alias.example.net",
+                "Not in expected format (parsed as '0 alias.example.net.')",
+            ),
+            (
+                "HTTPS",
+                "1 svc.example.net alpn=h2",
+                "Not in expected format (parsed as '1 svc.example.net. alpn=h2')",
+            ),
+            (
+                "TXT",
+                "\"a\"  \"b\"",
+                "Not in expected format (parsed as '\"a\" \"b\"')",
+            ),
+            (
+                "TXT",
+                "\"abc",
+                "Data field in DNS should end on a quote (\") in '\"abc'",
+            ),
+            (
+                "TXT",
+                "\"a\"x\"b\"",
+                "Data field in DNS should start with quote (\") at position 3 of '\"a\"x\"b\"'",
+            ),
+            ("AAAA", "2001:db8::zz", "Invalid IPv6 address"),
+            ("SSHFP", "4 2 xyz", "Unknown hexadecimal character '120'"),
+            (
+                "CAA",
+                "0 issue ca.example.net",
+                "Data field in DNS should start with quote (\") at position 8 of '0 issue ca.example.net'",
+            ),
+            (
+                "CAA",
+                "0 issue \"ca.example.net",
+                "Data field in DNS should end on a quote (\") in '0 issue \"ca.example.net'",
+            ),
+        ] {
+            assert_eq!(
+                content_check(rtype, content),
+                Err(text.to_owned()),
+                "{rtype} {content}"
+            );
+        }
     }
 
     /// The refusals observed at the live API on 2026-12-06, with their texts.

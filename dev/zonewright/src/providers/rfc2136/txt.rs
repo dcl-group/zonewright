@@ -10,6 +10,10 @@
 //!   that is not authoritative must not turn a removal into "not present". REFUSED (a server
 //!   that lets the key update but not query, design section 11.3) is
 //!   [`PerRecordRead::Unavailable`], and the layer takes the blind path of design section 3.5.
+//!   When the answer holds records, an UPDATE of the prerequisite "name is in use" alone asks
+//!   whether the name holds them or they were synthesized from a wildcard (RFC 4592;
+//!   `Rfc2136::stored_at`); synthesized values are not at the name, so an add stores the
+//!   value and a removal finds nothing (design section 13.4, item 23).
 //! - create: an UPDATE with one "add to an RRset" record (RFC 2136 section 2.5.1). It names only
 //!   our RR; the server adds it to the RRset and leaves the others alone. It carries the
 //!   prerequisite "no CNAME RRset at the name" (section 2.4.3): a server silently ignores the
@@ -135,6 +139,11 @@ impl PerRecord for Rfc2136 {
                 handle: rdata,
             });
         }
+        // Values synthesized from a wildcard are not at the name: an add of one of them must
+        // store it, and its removal finds nothing (design section 13.4, item 23).
+        if !records.is_empty() && !self.stored_at(zone, name).await? {
+            records.clear();
+        }
         Ok(PerRecordRead::Records(records))
     }
 
@@ -195,7 +204,8 @@ impl Rfc2136 {
             rcode::REFUSED => Err(Error::Forbidden {
                 detail: Detail::constant(
                     "the server refused the update (REFUSED): its allow-update or update-policy \
-                     does not let this key change the name",
+                     does not let this key change the name, or the server's checks of the zone \
+                     refuse the data",
                 ),
                 maybe_applied: false,
             }),
@@ -203,6 +213,7 @@ impl Rfc2136 {
             rcode::NOTZONE => Err(Error::name_outside_zone(name.clone(), zone.clone())),
             // Only the CNAME guard of create is a prerequisite that can fail this way.
             rcode::YXRRSET => Err(Error::Rejected {
+                reason: None,
                 code: rcode_code(rcode::YXRRSET),
                 status: None,
                 detail: Detail::constant(
@@ -222,6 +233,7 @@ pub(super) fn rcode_error(code: u8) -> Error {
         return super::transport::transient("the server answered SERVFAIL");
     }
     Error::Rejected {
+        reason: None,
         code: rcode_code(code),
         status: None,
         detail: Detail::constant(rcode_text(code)),

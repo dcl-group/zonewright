@@ -136,8 +136,18 @@ Operations:
     3.6. Rejected: a fixed TTL on every write; reading "no TTL" in a write as "the provider's
     default", which would let a value added without a TTL reset an rrset's TTL.
 25. **The lock key is the owner name; the locks live in `Context`.** Section 3.3.
-26. **No overall deadline per operation; every part is bounded and the future can be dropped.**
-    Section 3.7.
+26. **Every part of a call is bounded, and the call itself can be bounded from inside by an optional
+    cooperative deadline and stop.** Rewritten by the maintainer's decision of 2026-12-08 (decision
+    137), which replaces the decision of 2026-11-14 that a call has no overall deadline and is
+    bounded from outside by dropping its future. Sections 3.7 and 3.9. Every network call has a
+    timeout, repeats are bounded, polling and paging are bounded; a call in isolation is therefore
+    bounded by a sum of terms, but a call in a process with other calls is not, since lock, pacing
+    and token queues order it behind any number of others. The model of calls has two ways to bound
+    a call: dropping its future at any await point (safe where `cancel_safe` is true), and a
+    `StopSignal` with an optional deadline, given to a `Stoppable` view, which ends the call at a
+    safe point, never abandons a write in flight, finishes the settling the call is in and returns
+    `Error::Stopped`. The deadline is opt-in: a call made without the view has none, and nothing in
+    the crate imposes one.
 27. **A stale zone identifier is re-resolved once before "not found" is believed.** Section 3.8.
 28. **Unsupported operations are default trait methods returning a typed error; the trait is not
     sealed.** Section 2.6.
@@ -717,7 +727,23 @@ Added later:
       sizes, a 512 KiB stack for an add and remove in a debug build, and the `Send` proof under the
       default recursion limit. Rejected: raising the recursion limit or asking applications to box
       the calls, which moves the defect to every caller; a hand-written future with a pinned field,
-      which needs `unsafe` or a new dependency.
+      which needs `unsafe` or a new dependency. Amended 2026-12-08 (the review of the stop): two
+      more boxes. Every method of `Stoppable` (section 3.9) boxes the client's future, and the
+      nic.ru client boxes the work of each call inside `tracked`. The same limit also bounds the
+      layout of an application's future, where going past it is a hard error on stable compilers
+      ("queries overflow the depth limit"), not a warning: a nic.ru write through the view awaited
+      in one `async fn` of an application needed a depth of 130 against the default 128, and so did
+      the reads and writes of a nic.ru client called directly joined in a generic `async fn`. The
+      nic.ru box is what makes every client fit (a limit of 96 in that shape, with or without the
+      view's box); `tests/future_depth.rs` holds it to the default limit. The view's box keeps the
+      view from adding size or depth of its own whatever the client, for a client that grows;
+      `tests/future_size.rs` holds the view's futures to 512 bytes, which only a box allows. No test
+      of depth holds the view's box: a test double deep enough to need it meets the limit of its own
+      `Send` proof, or has its layout computed from its own body first, before the view's layers
+      could count (tried with nested `async` blocks and with generic `async fn` chains). The cost is
+      one allocation per call of the view and per call of the nic.ru client, which sends at least
+      one request. Rejected: boxing in the operation event of every client, which would allocate for
+      the clients that have the room.
 109.  **A list of name servers has a source, and a check can be pinned to one list.** 2026-12-06.
       Section 8.11. `Inspector::discover` returns a `Discovery`: the zone, the servers and an
       `NsSource` (`Static`, `Recursive`, `Iterative`); `observe_at` and `wait_at` ask exactly the
@@ -769,8 +795,11 @@ Added later:
       constant of the transport (three attempts, counting the first, for idempotent requests only).
       An application bounds a call from outside: `connect_timeout` and `request_timeout` bound each
       attempt, and its own timeout around the call bounds the whole (see the decision on
-      `cancel_safe` below before dropping a call). The rustdoc of `ContextOptions` says what is and
-      is not adjustable; the TLS configuration is the other thing that is not (decision 66).
+      `cancel_safe` below before dropping a call). Amended on 2026-12-08 (decision 137): it can also
+      bound the call from inside, with a `StopSignal` and its deadline given to a `Stoppable` view;
+      the number of attempts stays a constant, and a stop cuts the waits between them. The rustdoc
+      of `ContextOptions` says what is and is not adjustable; the TLS configuration is the other
+      thing that is not (decision 66).
 114.  **The crate does not say whether a dropped or expired write is still in flight.** 2026-12-06.
       Sections 2.6 and 3.2. Asked for by an application whose ACME rows stay due for an hour after a
       call it gave up on. Not implemented: a client keeps no record of its calls, the crate persists
@@ -781,7 +810,10 @@ Added later:
       `Provider` trait and of `Error::maybe_applied`: it does not drop the call but runs it in a
       task and waits for the task, or it reads the rrset and repeats the write, which reads first
       and converges (section 3.2). Rejected: a `Context` method that lists calls in flight, for the
-      reasons above.
+      reasons above. Amended on 2026-12-08 (decision 137): a call stopped with a `StopSignal` is not
+      dropped, so the question does not arise for it: it returns only after the write in flight was
+      answered, and `Error::Stopped` carries `maybe_applied` like any error. What a dropped call
+      leaves stays unknown as before.
 115.  **Cross-field rules of a configuration are a list in `ProviderMeta`.** 2026-12-06. Section
       2.5. `ProviderMeta::constraints` is a list of `FieldConstraint`: `ExactlyOne`, `AtLeastOne`
       and `AllOrNone`, each over field keys, settings and credentials alike. Declared for Selectel
@@ -870,13 +902,13 @@ Added later:
       clients have limits on the length or the form of a value as well (Cloudflare: an empty value,
       a control character, text beyond 255 octets that is not UTF-8; Porkbun: an empty value, a
       control character, text outside ASCII that is not UTF-8; nic.ru: an empty value, a space at
-      either end, two spaces in a row, a control character, octets that are not UTF-8). They are
-      stated in `PROVIDERS.md` and not in the metadata; the rustdoc of `txt_plain_only` now says
-      what the flag tells an application about `set_rrset`: where it is true, a TXT value whose
-      canonical text needs a backslash escape should be taken as not writable. Left open for the
-      maintainer or the lead: a flag or an enum that states the record-level limit exactly needs
-      every client's `can_send` classified, and a conformance test that calls it without a network
-      read.
+      the end, two spaces in a row, a C0 control character or DEL, octets that are not UTF-8, more
+      than 32000 octets, since 2026-12-08). They are stated in `PROVIDERS.md` and not in the
+      metadata; the rustdoc of `txt_plain_only` now says what the flag tells an application about
+      `set_rrset`: where it is true, a TXT value whose canonical text needs a backslash escape
+      should be taken as not writable. Left open for the maintainer or the lead: a flag or an enum
+      that states the record-level limit exactly needs every client's `can_send` classified, and a
+      conformance test that calls it without a network read.
 122.  **The zone of a name is read from the answer to `name SOA`; `discover(zone)` does not look for
       the zone.** 2026-12-06. Section 8.13. `Inspector::discover_zone_of(name)` returns a
       `Discovery` whose zone is the apex of the zone the name belongs to, in every discovery mode:
@@ -982,11 +1014,11 @@ Added later:
       maintainer the same day: a CNAME at a name that needs a new subdomain is allowed and
       documented. The client creates it as asked and deletes nothing, so the provider's TXT record
       stays next to the CNAME; the API accepts the pair (a probe of 2026-12-06 created and changed
-      such a CNAME), the client refuses later writes of that CNAME set before any request until the
-      TXT record is gone, and the application removes it with `delete_rrset` of the TXT rrset at
-      that name or `remove_txt_value`. A name that begins with an underscore or already is a
-      subdomain gets no such record. `live_timeweb_cloud_assumptions` shows the sequence through the
-      client.
+      such a CNAME), the client refuses later writes of that CNAME set, after the read and before
+      any write, until the TXT record is gone, and the application removes it with `delete_rrset` of
+      the TXT rrset at that name or `remove_txt_value`. A name that begins with an underscore or
+      already is a subdomain gets no such record. `live_timeweb_cloud_assumptions` shows the
+      sequence through the client.
 
 130.  **A question answered SERVFAIL can be asked again within the round; off by default.**
       2026-12-07. Section 8.6, "Repeating a question after SERVFAIL". Decided by the maintainer: a
@@ -1087,5 +1119,169 @@ Added later:
       would make an answer built with `Answer::records` differ from the one the inspector reads;
       boundaries inside `RecordData`, which settled decision 9 excludes. The price of the
       hand-written `PartialEq`: an `Answer` constant can no longer be used as a pattern.
+
+135.  **Discovery from the root remembers the delegations it follows below the top-level domains,
+      and still asks the root first.** 2026-12-07, revised after four reviews and a design of the
+      trust rule (2026-12-08). Sections 8.3 and 8.12. A request of an application after the review
+      of 0.4.0, for 0.4.1: a check of many names in one zone walked from the root for each. The
+      design, by the lead agent: the inspector remembers each cut below a top-level domain that a
+      followed referral gave (NS names, glue before the address policy, what was left out), at most
+      512, but only when the chain of referrals that produced it consists of glue alone: from a
+      server of its top-level domain down to the server that referred to the cut, every server was
+      asked at an address that the referral of its own cut gave as glue, none at an address that had
+      to be looked up, and none at a root hint address; it keeps the address of the top-level server
+      that chain began at. A discovery uses a remembered cut only after its own root referral for
+      that top-level domain gives that address as glue; nothing else of the two root referrals is
+      compared. Top-level domains, root referrals to cuts of several labels and what lies below them
+      are not remembered. A cut is used while younger than 30 s, than the smallest TTL of its
+      referral and than `ns_cache_ttl`, and while its basis (the oldest arrival of anything it rests
+      on) is younger than 30 s and than `ns_cache_ttl`; use renews nothing; a list or zone of a name
+      found through remembered cuts is stamped no later than their basis. A discovery in which a
+      root address answers unlike a root takes back what it stored and every cut below a top-level
+      domain its root gave it. A remembered cut at which a walk fails is dropped and learned again
+      from the parent in the same walk when a server of it was tried (a question went to it, or the
+      lookup of its address completed without the nesting limit or the in-progress guard firing);
+      not for the call's context (the deadline, the question budget, the nesting limit). Lookups the
+      nesting limit stops are made from the outermost walk while a round establishes an address, and
+      a failed lookup is not repeated in a discovery. No failure is remembered across discoveries.
+      No setting: `ns_cache_ttl` zero turns it off with the list cache. Twenty names of one zone: 63
+      questions before, 44 now. Rejected: trusting remembered cuts without asking the root (25
+      questions), because a network that starts intercepting DNS would have its answers at
+      remembered addresses taken as authoritative for up to `ns_cache_ttl`; asking the root once per
+      period, the same window; remembering top-level delegations, which would let what an
+      interceptor told one discovery reach later ones; comparing the stored and the current
+      top-level delegation as a whole, which let an interceptor that left glue out, or copied one
+      server's real glue and faked another's, plant cuts used after the real root was back;
+      admitting a cut by its top-level server alone while its chain passed through a looked-up
+      address (X1 to X4 of the design of the trust rule: a cut planted through a lookup across or
+      within a top-level domain, through a top-level server at a root hint address, and a walk that
+      skips the root question that would have shown an interceptor); comparing the name sets of the
+      stored and current top-level delegations, which is no part of the argument and costs misses;
+      keeping a cut whose servers are silent or whose names no longer have an address, which returns
+      a moved zone's old servers for up to `ns_cache_ttl`; repeating a failed walk or lookup, which
+      costs silent servers their timeouts twice; retrying a put-off lookup once, which leaves chains
+      of five or more lookups without the zone's servers asked; remembering the addresses of name
+      servers, which are answers, not delegations; a setting of its own, which would only change the
+      number of questions. The maintainer's answers of 2026-12-08 to the questions of the trust
+      design: the promise covers an interceptor at the configured root hint addresses only: what it
+      said is not used after it through the memory, while lists cached while it was there are kept
+      for `ns_cache_ttl`, as in 0.4.0; no hardening by two servers of a parent in 0.4.1; detection
+      as section 8.12 states it is accepted as "`RootUnreachable` and `answered_unlike_a_root`
+      behave as in 0.4.0". The life of a cut is the maintainer's decision of 2026-12-08, its value
+      delegated to measurement: a constant, independent of `ns_cache_ttl` and not a setting, that
+      bounds how long a cut a server answering at top-level or zone addresses gave, or a changed
+      delegation whose old servers still answer, steers walks, while a burst of checks keeps the
+      saving; 30 s or 60 s, whichever the measurement justifies. Measured with the paused clock and
+      the default configuration (questions without the memory / with 30 s / with 60 s;
+      `the_life_of_a_cut_is_set_by_what_it_saves`): twenty names of one zone at once 63 / 44 / 44;
+      the crate's `wait` on the zone for 5 minutes, every 5 s (its default pause), 10, 15, 30 and 60
+      s: 127, 67, 47, 27 and 17 under all three, since a wait discovers once; `discover_zone_of` of
+      one name polled every 5 to 60 s for 5 minutes 12 / 12 / 12, served by the list cache; a new
+      name of the zone every 5, 10, 15, 30 and 60 s for 5 minutes 189 / 139 / 134, 99 / 79 / 74, 69
+      / 59 / 54, 39 / 39 / 34 and 24 / 24 / 24; five names of one zone once a minute for 10 minutes
+      54 / 42 / 42. Chosen: 30 s. 60 s gains nothing for the crate's wait, for polling one name or
+      for checks a minute apart, and at most 5 questions in 5 minutes (3 % of the questions sent
+      without the memory at a new name every 5 s, 13 % at one every 30 s) for an application that
+      asks a new name of one zone every 5 to 30 s, against twice the window of exposure and of
+      staleness. What that bounds, as the maintainer decided on 2026-12-08 after the fifth review,
+      without a change of the code: a cut is used for at most 30 s; a list found through it lives in
+      the list cache as in 0.4.0, no longer than `ns_cache_ttl` from when the oldest cut behind it
+      was learned; so what a server answering at top-level or zone addresses said is bounded by
+      `ns_cache_ttl` after it said it, as without the memory
+      (`a_list_found_through_a_planted_cut_is_served_no_longer_than_ns_cache_ttl`). Rejected:
+      capping such lists at the rest of the cut's 30 s, which in the reviewer's trial cost five
+      names of one zone checked once a minute for 10 minutes 90 questions with the memory against 54
+      without: more questions than no memory.
+
+136.  **Staged changes are recovered by an explicit call of the application, not by a mark kept as
+      data or at the provider.** 2026-12-08, the maintainer's decision on a request of an
+      application for 0.4.1 (variant b of three). Section 11.3, nic.ru. An application that is
+      stopped while a nic.ru write is between its edit and its commit finds, after the restart, a
+      zone that every operation refuses: the mark that said the staged edits were its own was
+      process memory. Chosen: `Provider::staged_state` (read only: `has-changes` and this context's
+      mark) and `Provider::settle_staged(zone, Resolution)` with `Rollback`, `Commit` and
+      `CommitIf(&[StagedChange])`; a capability `staged_changes` says which providers have staged
+      state, and elsewhere both calls are `Error::Unsupported` before any request, like any
+      operation a client does not offer. Not a no-op: a no-op would report "nothing staged" for a
+      provider that never stages, which an application could take for a check that ran; the
+      capability lets it skip the call instead. A typed reason on `Error::Rejected`
+      (`Error::rejection`, `Rejection`, `#[non_exhaustive]`) tells foreign staged changes, own
+      changes of unknown outcome and a conditional commit's refusal apart from an ordinary refusal,
+      without parsing text. The decision who owns staged changes after a restart is the
+      application's, made from its journal; the crate offers the safe form, the conditional commit,
+      which compares the staged zone (record listing) with the published one (latest zone version,
+      Docs 4.3; observed on 2026-12-08 to hold what was committed and not what was staged, while the
+      current zone file of Docs 4.1.1 held the staged state) and commits only an exact match. Not
+      chosen: (a) the mark as data, observed when it changes and restored into a new `Context`: it
+      makes the crate's internal state machine (pending, confirmed, unsure) a public, persisted
+      format that every later change of the client would have to read back, and a restored mark
+      would vouch for staged changes that another writer may have added while the process was down,
+      which the conditional commit checks and a restored mark does not; (c) a marker kept at the
+      provider: the API has no field for one, a marker record would itself be a staged edit
+      published by the next commit of any writer, and the versions list only a date and an address.
+      `check` and `list_zones` are declared cancel-safe for every provider by a second flag,
+      `check_and_list_zones_cancel_safe`, so that `cancel_safe` keeps its meaning (every call).
+
+137.  **A call is stopped cooperatively at safe points: `StopSignal`, the view `Stoppable`, and
+      `Error::Stopped`; the bound is enforced, not computed.** 2026-12-08, the maintainer's
+      decisions on the six questions of the design of items 4 and 5 of an application's request for
+      0.4.1. Sections 3.7, 3.9 and 11.3. An application that serves nic.ru could not stop a write at
+      shutdown: dropping it can leave the zone refused, and the worst case of one write at the
+      default settings is minutes. Decided: (1) decision 26 is replaced: the optional cooperative
+      deadline and stop are part of the model of calls (decisions 113 and 114 are amended to name
+      it); (2) the stop is given through a crate-owned `StopSignal` (a signal, an optional deadline
+      as a `Duration`, an optional grace period; clones share the signal) and the view
+      `Stoppable<'_, P>`, which implements `Provider` and runs every call of the client under the
+      signal; no context-wide stop and no foreign token type; (3) a new error kind `stopped`,
+      `Error::Stopped { cause, unsettled, detail, maybe_applied }` with `StopCause`, retryable; (4)
+      a grace period, opt-in and unlimited by default: once it has passed after the stop, a settling
+      section starts no new request, and a settling cut so leaves `unsettled: true`, which
+      `settle_staged` repairs; (5) the guarantee is the enforced bound `D + g + T`, and the table of
+      section 3.7 gives nic.ru's bounds exactly and the other clients by shape, computed by a
+      private calculator held to the code by request-count tests; no public calculator; (6) at
+      nic.ru every error after a rollback that discarded all of the call's own edits says
+      `maybe_applied: false`, not only `Stopped`, since that is the truth (a change against 0.4.0,
+      in the direction of more certainty). The stop reaches the code of a call through a scope of
+      the call's future (`src/stop.rs`, the pattern of `applied` and `scoped`), so no signature of a
+      client changes and `AnyProvider` works through the view. A free constructor, not a provided
+      method of `Provider`, so that no method name can collide with a trait an application has in
+      scope. Rejected: an explicit stop parameter on every method (ten more methods and every
+      client's signatures); a stop in `ContextOptions` (no per-call budget, and a context cannot be
+      un-stopped); `tokio_util::sync::CancellationToken` in the public API (a foreign type and a
+      dependency; the application bridges its own token in four lines); settling on drop (a dropped
+      future cannot await, and the crate spawns no task); a hurried mode instead of a grace period
+      (it gives no bound the application chooses). On question 5 the maintainer decided further on
+      2026-12-08: the other clients get one general formula (section 3.7,
+      `steps × (attempts × (pacing + request_timeout) + back-off)`) and no exact table, now or
+      later. Reason: once a deadline is enforced, nobody needs the exact numbers, and a table per
+      client is a standing maintenance cost (a chain and a request-count test per client and
+      operation, to change with every retry rule). nic.ru keeps its exact table, because its
+      settling tail is what chooses the grace period. Two readings of `maybe_applied` at nic.ru,
+      decided with the lead on 2026-12-08: a zone found without staged changes where the call's own
+      edits had been staged is not an undone call (someone else committed or discarded them, so the
+      outcome is unknown; `maybe_applied` stays true); and the rollback of what an earlier operation
+      left staged counts as a change of this call, so an error after it says `maybe_applied: true`,
+      because the flag is defined (`Error::maybe_applied`) as whether the call may have changed the
+      provider's state, and that definition already names nic.ru's settling of leftovers as a
+      request judged like any other. After the review of 2026-12-08 (not ready: two must-fix
+      findings): every wait of a call for another call, the token cache's slot included, is a safe
+      point, held to the code by a source scan; a single-record replacement whose delete has started
+      completes its create past the grace period (`stop::finishing`), so that the stated invariant
+      holds and the bound states the extra requests, rather than documenting a name left without its
+      CNAME; nic.ru's `maybe_applied: false` after a rollback of the call's own edits needs a record
+      listing that shows the published zone unchanged (one more listing, in place of the one after a
+      failed rollback in the bound); a failed `settle_staged` of unknown outcome leaves the mark
+      unconfirmed; and the safe-point tests enumerate the explicit points from the code (a probe in
+      `stop::point` fires the stop at each in turn, and a list of the points per file fails when one
+      is added or removed). After the second review of 2026-12-08: the requests the stop does not
+      cut (any settling without a grace period, the single-record replacement past it) wait at the
+      client's pacing gate and for its token behind the client's other calls, and the bound says so
+      with the term `(c − 1) × I` per attempt for `c` calls of one client at a time and, at a client
+      that exchanges a token (nic.ru), up to `c − 1` exchanges of other calls of up to three paced
+      attempts each (section 3.7), rather than giving those requests priority: the token exchange
+      they may wait for is another call's and queues at the same gate, so priority would have to
+      reach the token cache as well, and the crate does not know how many calls an application runs
+      through one client. nic.ru boxes its work, and every method of `Stoppable` boxes the client's
+      future (decision 108, amended).
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

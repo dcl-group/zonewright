@@ -180,7 +180,11 @@ impl Core {
         }
     }
 
-    /// Replaces the TTL and the records of the rrset.
+    /// Replaces the TTL and the records of the rrset. A `404` (the rrset vanished after the read)
+    /// is `Conflict`. Observed against the live API of Gcore on 2026-12-07 (the probe `invented`):
+    /// a `PUT` of a missing rrset is answered `200` and creates it, so at Gcore a replacement after
+    /// another writer's delete writes the set as read with the change (the other writer's delete
+    /// is the change a `ReadThenWrite` client can lose); EdgeCenter's spec lists `404`.
     async fn replace_rrset(
         &self,
         zone: &DomainName,
@@ -229,6 +233,7 @@ impl Core {
 /// 3.4). The TXT value operations refuse it in the same way.
 fn not_plain() -> Error {
     Error::Rejected {
+        reason: None,
         status: None,
         detail: Detail::constant(
             "the rrset selects its answers per query (pickers, filters or metadata); it is not \

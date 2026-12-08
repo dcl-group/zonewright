@@ -43,7 +43,7 @@ pub(crate) mod pem;
 pub(crate) mod poll;
 pub(crate) mod proxy;
 pub(crate) mod request;
-mod retry;
+pub(crate) mod retry;
 pub(crate) mod roots;
 pub(crate) mod tls;
 pub(crate) mod token;
@@ -391,6 +391,7 @@ impl Http {
     /// `Error::Rejected` with the status, [`Http::body_detail`] and [`Http::body_code`].
     pub(crate) fn reject(&self, response: &Response) -> Error {
         Error::Rejected {
+            reason: None,
             status: Some(response.status()),
             detail: self.body_detail(response),
             code: self.body_code(response),

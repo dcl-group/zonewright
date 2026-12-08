@@ -17,6 +17,7 @@ use crate::provider::{
     ZoneListing,
 };
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
+use crate::staged::{Resolution, Settled, StagedState};
 
 pub mod acme_dns;
 pub mod azure_dns;
@@ -95,8 +96,10 @@ pub(crate) fn meta_of(id: ProviderId) -> &'static ProviderMeta {
 /// - the zone identifiers it looked up, which a new client looks up again;
 /// - the access token it exchanged its credentials for, which a new client obtains again, with
 ///   one more request to the identity service;
-/// - the spacing of its requests (`min_request_interval_ms` of Beget, EdgeCenter, nic.ru and
-///   reg.ru): two clients of one account are not spaced against each other;
+/// - the spacing of its requests (`min_request_interval_ms` of Beget, EdgeCenter, nic.ru,
+///   Porkbun, reg.ru and Timeweb Cloud) or of its writes to one domain (`min_write_interval_ms`
+///   of deSEC, 5 seconds by default, 0 for none): two clients of one account are not spaced
+///   against each other;
 /// - at OVHcloud, the record of the writes that no refresh has published yet: a new client does
 ///   not know that a refresh is owed.
 ///
@@ -109,15 +112,26 @@ pub(crate) fn meta_of(id: ProviderId) -> &'static ProviderMeta {
 /// polled, one allocation per call, and awaits it there. Its own future holds the arguments and
 /// that one pointer: a few dozen bytes, whatever the provider and however many providers are
 /// compiled in, and proving an application's future `Send` stops at the pointer. A client called
-/// directly allocates nothing for this; its futures hold their work once and take a few KiB.
+/// directly allocates nothing for this, except the nic.ru client, which boxes its work once per
+/// call (below); its futures hold their work once and take a few KiB.
 ///
 /// The type of a client's future, called directly, nests every layer of the client. It is
-/// `Send`, but an application that awaits such a call inside several `async fn` of its own and
-/// needs the whole future to be `Send` can reach the compiler's `recursion_limit` while that is
-/// proved (today a warning on nightly compilers). A Selectel v2 call inside seven `async fn` of
-/// the caller fits the default limit on nightly 1.102.0; an eighth, or a `join!` around a further
-/// `async fn`, does not. The remedies are to call through `AnyProvider`, whose future's type ends
-/// at the box, or to box the call (`Box::pin`) at the application's own task boundary.
+/// `Send`, but the compiler's `recursion_limit` (128 by default) bounds two things an
+/// application's future that awaits such a call needs:
+///
+/// - Its layout. Past the limit this is a hard error on stable compilers ("queries overflow the
+///   depth limit"). The nic.ru client, whose layers nest deepest, boxes its own work, and the
+///   view of a stop, [`Stoppable`](crate::Stoppable), boxes the future it runs. The reads and
+///   writes of every client, called directly or through a view and joined inside two `async fn`
+///   of the caller, compile with the limit lowered to 96 (stable 1.100.1; `tests/future_depth.rs`
+///   holds them to the default limit).
+/// - The proof that it is `Send`. Past the limit this is today a warning on nightly compilers,
+///   announced to become an error. A Selectel v2 call inside seven `async fn` of the caller fits
+///   the default limit on nightly 1.102.0; an eighth, or a `join!` around a further `async fn`,
+///   does not.
+///
+/// The remedies are to call through `AnyProvider`, whose future's type ends at the box, or to
+/// box the call (`Box::pin`) at the application's own task boundary.
 #[derive(Debug)]
 #[non_exhaustive]
 // A client is built once and lives as long as the application uses the account; boxing the larger
@@ -457,6 +471,18 @@ impl Provider for AnyProvider {
     ) -> Result<RemoveOutcome, Error> {
         erase::remove_txt_value(self, zone, name, value).await
     }
+
+    async fn staged_state(&self, zone: &DomainName) -> Result<StagedState, Error> {
+        erase::staged_state(self, zone).await
+    }
+
+    async fn settle_staged(
+        &self,
+        zone: &DomainName,
+        resolution: Resolution<'_>,
+    ) -> Result<Settled, Error> {
+        erase::settle_staged(self, zone, resolution).await
+    }
 }
 
 /// The dispatch of the operations of [`AnyProvider`]: the one place where the future of an
@@ -496,6 +522,7 @@ mod erase {
         ZoneInfo, ZoneListing,
     };
     use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
+    use crate::staged::{Resolution, Settled, StagedState};
 
     /// The future of one operation of a client, on the heap and with its type erased.
     pub(super) type Erased<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
@@ -631,6 +658,36 @@ mod erase {
         value: &'f Txt,
     ) -> Erased<'f, RemoveOutcome> {
         Box::pin(client.remove_txt_value(zone, name, value))
+    }
+
+    pub(super) fn staged_state<'f>(
+        any: &'f AnyProvider,
+        zone: &'f DomainName,
+    ) -> Erased<'f, StagedState> {
+        forward!(any, client => staged_state_of(client, zone))
+    }
+
+    fn staged_state_of<'f, P: Provider>(
+        client: &'f P,
+        zone: &'f DomainName,
+    ) -> Erased<'f, StagedState> {
+        Box::pin(client.staged_state(zone))
+    }
+
+    pub(super) fn settle_staged<'f>(
+        any: &'f AnyProvider,
+        zone: &'f DomainName,
+        resolution: Resolution<'f>,
+    ) -> Erased<'f, Settled> {
+        forward!(any, client => settle_staged_of(client, zone, resolution))
+    }
+
+    fn settle_staged_of<'f, P: Provider>(
+        client: &'f P,
+        zone: &'f DomainName,
+        resolution: Resolution<'f>,
+    ) -> Erased<'f, Settled> {
+        Box::pin(client.settle_staged(zone, resolution))
     }
 }
 

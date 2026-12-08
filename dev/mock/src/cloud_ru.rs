@@ -74,7 +74,7 @@
 //! the fault queue of the shared harness work as usual.
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
-//! [`CloudRuMock::changes`], and a [`link`](crate::link::link) serves them over DNS. A write is
+//! [`CloudRuMock::changes`], and a `link::link` serves them over DNS. A write is
 //! published when the mock applies it, which is when it is accepted (see above): polling its
 //! operation changes nothing, and a write whose operation is set to fail publishes nothing. Every
 //! zone of every project is published, read-only ones too, and so are read-only records: the flag
@@ -192,6 +192,7 @@ pub struct Record {
 
 /// How the mock spells a record's `name`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NameStyle {
     /// Relative to the zone, `@` for the zone itself.
     #[default]

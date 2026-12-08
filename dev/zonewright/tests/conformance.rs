@@ -1924,6 +1924,252 @@ fn provider_sources_use_no_text_constructors() {
     }
 }
 
+/// The code of a source file without its test module: the text before a `#[cfg(test)]` line
+/// followed by a `mod` line. A file that is a test module of its own (`live.rs`) is all test
+/// code.
+fn library_code(path: &Path, text: &str) -> String {
+    if path.file_name().is_some_and(|name| name == "live.rs") {
+        return String::new();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    // `#[cfg(test)]`, other attributes, then the `mod` line.
+    let end = (0..lines.len())
+        .find(|&at| {
+            lines[at].trim() == "#[cfg(test)]"
+                && lines[at + 1..]
+                    .iter()
+                    .find(|line| !line.trim_start().starts_with("#["))
+                    .is_some_and(|line| line.trim_start().starts_with("mod "))
+        })
+        .unwrap_or(lines.len());
+    lines[..end].join("\n")
+}
+
+/// What in `code`, the library code of a provider source, waits or sends past the layers that
+/// observe a stop (design section 3.9): a sleep that is not the work of `stop::pause` or
+/// `stop::interruptible` (one of them within the three lines before it or on its line), an HTTP
+/// request that is not made through the crate's transport, work spawned to run beside the call,
+/// and a socket of a file that does not check the stop before an attempt and cut a read in
+/// flight itself (`stop::before_request()` and `stop::cuts_reads()`: the RFC 2136 transport).
+fn bypasses_the_stop(code: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let lines: Vec<&str> = code.lines().collect();
+    for (at, line) in lines.iter().enumerate() {
+        let line = line.split("//").next().unwrap_or_default();
+        if line.contains("sleep(") || line.contains("sleep_until(") {
+            let window = lines[at.saturating_sub(3)..=at].join("\n");
+            if !window.contains("stop::pause(") && !window.contains("stop::interruptible(") {
+                found.push(format!("line {}: a sleep the stop does not end", at + 1));
+            }
+        }
+        for needle in [
+            "reqwest::Client",
+            "reqwest::get(",
+            ".execute(",
+            "tokio::spawn(",
+            "std::thread::spawn(",
+            "std::thread::sleep(",
+        ] {
+            if line.contains(needle) {
+                found.push(format!("line {}: {needle}", at + 1));
+            }
+        }
+    }
+    let sockets = ["TcpStream::connect", "UdpSocket::bind", "TcpSocket::new"];
+    if sockets.iter().any(|socket| code.contains(socket))
+        && !(code.contains("stop::before_request()") && code.contains("stop::cuts_reads()"))
+    {
+        found.push("a socket of a transport that does not observe the stop".to_owned());
+    }
+    found
+}
+
+/// What in `code` waits for another task or call without a safe point of a stop (design section
+/// 3.9): a lock, a semaphore, a cell another call fills, a notification or a channel, awaited
+/// without `stop::interruptible` around it (within the 200 characters before it). The code is
+/// read with its white space collapsed, so a chain over several lines counts.
+fn waits_past_the_stop(code: &str) -> Vec<String> {
+    let code: String = code
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let code = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    let code = code.replace(" .", ".");
+    let mut found = Vec::new();
+    for needle in [
+        ".lock().await",
+        ".lock_owned().await",
+        ".read().await",
+        ".write().await",
+        ".acquire().await",
+        ".acquire_owned().await",
+        ".get_or_try_init(",
+        ".get_or_init(",
+        ".notified()",
+        ".recv().await",
+        ".changed().await",
+    ] {
+        for (at, _) in code.match_indices(needle) {
+            let start = code[..at]
+                .char_indices()
+                .rev()
+                .nth(200)
+                .map_or(0, |(i, _)| i);
+            if !code[start..at].contains("interruptible(") {
+                let end = (at + needle.len() + 40).min(code.len());
+                let end = (end..=code.len())
+                    .find(|&i| code.is_char_boundary(i))
+                    .unwrap_or(code.len());
+                found.push(format!(
+                    "a wait the stop does not end: …{}",
+                    &code[start..end]
+                ));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_wait_scan_reads_locks_cells_and_notifications() {
+    assert_eq!(
+        waits_past_the_stop("let g = self.slot\n    .lock()\n    .await;").len(),
+        1
+    );
+    assert!(
+        waits_past_the_stop("stop::interruptible(stop::at::TOKEN, self.slot.lock()).await?")
+            .is_empty()
+    );
+    assert!(waits_past_the_stop("let g = map.lock().unwrap_or_else(f);").is_empty());
+    assert_eq!(
+        waits_past_the_stop("cell.get_or_try_init(|| async { x }).await?").len(),
+        1
+    );
+    assert_eq!(waits_past_the_stop("notify.notified().await;").len(), 1);
+    assert!(waits_past_the_stop("// self.slot.lock().await").is_empty());
+}
+
+/// The shared layers wait for other calls only at safe points of a stop (design section 3.9): a
+/// lock, a cell, a notification or a sleep outside `stop::interruptible` and `stop::pause` fails
+/// the scan. Every source file is read: the providers, the transport, the locks and the layers;
+/// the inspector, which runs under deadlines of its own, the stop module itself, which
+/// implements the waits, and the transport's test files are left out.
+#[test]
+fn every_wait_of_the_crate_is_a_safe_point() {
+    let src = manifest_dir().join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    let skipped = [
+        "stop.rs",
+        "http/tests.rs",
+        "http/proxy_tests.rs",
+        "http/testing.rs",
+    ];
+    let mut found = Vec::new();
+    let mut read = 0;
+    for path in files {
+        let relative = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if relative.starts_with("inspector/") || skipped.contains(&relative.as_str()) {
+            continue;
+        }
+        read += 1;
+        let code = library_code(&path, &std::fs::read_to_string(&path).unwrap());
+        for what in waits_past_the_stop(&code) {
+            found.push(format!("{relative}: {what}"));
+        }
+        let lines: Vec<&str> = code.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            let line = line.split("//").next().unwrap_or_default();
+            if line.contains("sleep(") || line.contains("sleep_until(") {
+                let window = lines[at.saturating_sub(3)..=at].join("\n");
+                if !window.contains("stop::pause(") && !window.contains("interruptible(") {
+                    found.push(format!(
+                        "{relative}: line {}: a sleep the stop does not end",
+                        at + 1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(read >= 100, "the scan read too few files: {read}");
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// Provider clients wait and send only through the layers that observe a stop (design section
+/// 3.9): the transport, the poller, the locks, `stop::pause` and `stop::interruptible`, and the
+/// RFC 2136 transport, which observes it itself. A wait or a request past them would not end at
+/// a stop, and work spawned beside a call would outlive a stopped call.
+#[test]
+fn provider_sources_wait_and_send_only_through_stop_aware_layers() {
+    let mut files = Vec::new();
+    rust_files(&manifest_dir().join("src/providers"), &mut files);
+    assert!(files.len() >= 45, "the scan found too few files");
+    let mut found = Vec::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for what in bypasses_the_stop(&library_code(&path, &text)) {
+            found.push(format!("{}: {what}", path.display()));
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+#[test]
+fn the_stop_bypass_scan_reads_waits_and_requests() {
+    let clean = "async fn f() {\n    stop::pause(stop::at::PAUSE, wait).await?;\n    \
+                 stop::interruptible(\n        stop::at::PACING,\n        \
+                 tokio::time::sleep_until(at),\n    )\n    .await?;\n}\n";
+    assert!(bypasses_the_stop(clean).is_empty());
+    assert_eq!(
+        bypasses_the_stop("fn f() {\n    tokio::time::sleep(wait).await;\n}\n").len(),
+        1
+    );
+    assert!(bypasses_the_stop("// tokio::time::sleep(wait)\n").is_empty());
+    assert_eq!(
+        bypasses_the_stop("let c = reqwest::Client::new();").len(),
+        1
+    );
+    assert_eq!(bypasses_the_stop("tokio::spawn(work);").len(), 1);
+    assert_eq!(bypasses_the_stop("TcpStream::connect(addr)").len(), 1);
+    assert!(
+        bypasses_the_stop("stop::before_request()?;\nstop::cuts_reads();\nTcpStream::connect(a)")
+            .is_empty()
+    );
+    let text = "fn f() {}\n#[cfg(test)]\nfn helper() {}\n#[cfg(test)]\nmod tests {\n    \
+                tokio::spawn(x);\n}\n";
+    let code = library_code(Path::new("api.rs"), text);
+    assert!(code.contains("helper") && !code.contains("spawn"));
+    assert!(library_code(Path::new("live.rs"), text).is_empty());
+}
+
+/// Every provider has a stop test (design section 3.9): a test file whose name holds `stop`
+/// gates a module or a test on the provider's feature.
+#[test]
+fn every_provider_has_a_stop_test() {
+    let mut texts = Vec::new();
+    for entry in std::fs::read_dir(manifest_dir().join("tests")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.contains("stop") && name.ends_with(".rs") {
+            texts.push(std::fs::read_to_string(&path).unwrap());
+        }
+    }
+    let missing: Vec<&str> = ProviderId::ALL
+        .iter()
+        .map(|id| id.as_str())
+        .filter(|id| {
+            let gate = format!("cfg(feature = \"{id}\")");
+            !texts.iter().any(|text| text.contains(&gate))
+        })
+        .collect();
+    assert!(missing.is_empty(), "no stop test for {missing:?}");
+}
+
 /// True when a file of the provider's module under `src/providers/<id>/` contains `needle`.
 fn provider_sources_contain(id: ProviderId, needle: &str) -> bool {
     provider_sources_any(id, |text| text.contains(needle))

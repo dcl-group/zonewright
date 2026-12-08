@@ -163,6 +163,12 @@ impl Rrset {
         // (`live_gcore_assumptions`, `live_gcore_probes`): plain rrsets of the types A, AAAA,
         // CAA, CNAME, MX, NS, SRV and TXT, each just created, were read back and none was taken
         // for dynamic. Not observed for EdgeCenter.
+        // Observed against the live API of Gcore on 2026-12-07 (the probe `foreign` and
+        // `live_gcore_foreign_sets`): an rrset created with pickers is answered with the same list
+        // as `filters` too and a non-zero `filter_set_id`; an rrset with `meta` `{"notes": …}`
+        // keeps it; a `filter_set_id` sent in a create is ignored (`null`). The client refused
+        // every operation on the first two without a write, and the listing skipped them. A
+        // replacement does not send rrset `meta` back, so an rrset with any is never written.
         let dynamic = non_empty(&wire.pickers)
             || non_empty(&wire.filters)
             || wire.filter_set_id.is_some_and(|id| id != 0)

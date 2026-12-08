@@ -56,7 +56,7 @@
 //! Error texts are invented.
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
-//! [`Route53Mock::changes`], and a [`link`](crate::link::link) serves them over DNS. Published
+//! [`Route53Mock::changes`], and a `link::link` serves them over DNS. Published
 //! are the public hosted zones, the first of each name (in the order the zones were added; a
 //! resolver follows one delegation), and in them every simple rrset with its TTL and its values
 //! as stored, a host name inside a CNAME, NS, PTR, MX or SRV value with the trailing dot added

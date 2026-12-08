@@ -117,8 +117,11 @@ impl Context {
 /// the proxy and the user agent. Two things are not adjustable, by decision (design section
 /// 13.3, `docs/design/13-decisions.md` in the repository). The number of attempts of a request
 /// is a constant of the crate (three, counting the first, and only for idempotent requests); an
-/// application with a deadline of its own bounds a call from outside, by the timeouts here and
-/// by its own timeout around the call (see [`Capabilities::cancel_safe`] before dropping one).
+/// application with a deadline of its own bounds a call by the timeouts here and by a
+/// [`StopSignal`](crate::StopSignal) with that deadline, given to the call through
+/// [`Stoppable`](crate::Stoppable): a call under it returns at most the grace period and one
+/// attempt after the deadline. Dropping the call is the other way (see
+/// [`Capabilities::cancel_safe`] before dropping one).
 /// And the TLS configuration is the crate's own: no `rustls` configuration is accepted, the
 /// trust roots are chosen with [`trust_roots`](ContextOptions::trust_roots) and the fields
 /// next to it, and protocol versions, key-exchange groups and session resumption are not

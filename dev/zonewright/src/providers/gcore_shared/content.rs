@@ -60,19 +60,58 @@
 //! - 300 octets were listed whole and served as strings of at most 255 octets;
 //! - two strings in one `content` array were refused with `400`: one string per record.
 //!
+//! Observed against the live API of Gcore on 2026-12-07, later that day (the probe of plain
+//! requests `txt2`, the same three steps):
+//!
+//! - the empty string was listed and served as the empty string;
+//! - `a\000b`, `a\001b`, `a\031b` and `a\127b` were listed as sent and served with that octet
+//!   (NUL included); a raw tab was listed as sent and served as the tab octet;
+//! - a string that begins with a bare `"` and does not end with one (`"abc`), or ends with one
+//!   and does not begin with one (`abc"`), was listed as sent and served with the quote;
+//! - a `\` at the end (`a\`) was served without it (`a`); a `\` before a character outside ASCII
+//!   (`a\é`) was served as that character; a `\` before one or two digits that are not followed
+//!   by a third (`a\12`) was served as the digits (`a12`); `a\1234` as `a{4` (`\123`, then `4`);
+//! - 1000 octets were listed whole and served in strings of at most 255; 4096 were refused with
+//!   `400` ("TXT-record value must not contain more than 4,000 characters").
+//!
 //! So a value is written as one string with every `\` written `\\`, every `"` written `\"`
 //! (which also keeps a value that begins and ends with a quote from losing them), every control
-//! octet other than NUL as `\DDD` (this relies on the one observation of `\009`), and every other
-//! character as it is (printable ASCII and UTF-8 raw). Not written, because nothing establishes
-//! it: the empty value (only a lone `"` was seen to give one), a value with a NUL octet, and a
-//! value that is not UTF-8. The length is not bounded by the client: a longer string than the
-//! 300 octets observed is left to the API. A listed string is read by the same rules: `\DDD`
-//! (at most 255) is that octet, `\` before any other printable ASCII character that is not a digit
-//! is that character, anything else as it is. A listed string that the observations do not
-//! settle is non-canonical data (design section 4.9), never a value: one that begins or ends
-//! with a bare `"` (the API removes such a pair when it is written, so how a listed one is served
-//! is not known), one with a raw control character, a `\` at its end, before a non-ASCII
-//! character, or before digits that are not an octet in three digits.
+//! octet as `\DDD` (NUL included), and every other character as it is (printable ASCII and UTF-8
+//! raw); the empty value as the empty string. Not written: a value that is not UTF-8 (it cannot
+//! be a JSON string) and a string of more than 4000 characters (the API refuses it). A listed
+//! string is read by the same rules: `\DDD` (at most 255) is that octet, `\` before one or two
+//! digits not followed by a third is those digits, `\` before any other character is that
+//! character, a `\` at the end is nothing, a raw tab is the tab octet, anything else as it is. A
+//! listed string the observations do not settle is non-canonical data (design section 4.9), never
+//! a value: one that begins and ends with a bare `"` (the API removes such a pair when it is
+//! written, so a listed one is not seen), one with a raw control character other than a tab, and
+//! one with a `\` followed by three digits above 255 or by a control character.
+//!
+//! # CAA values at Gcore
+//!
+//! Observed against the live API of Gcore on 2026-12-07 (the probe `caa`): the value string of
+//! CAA content is read by the same rules as a TXT string: `ca.example.net; account="x"` (bare
+//! quotes inside) and `ca.example.net; account=a b` were listed as sent and served as sent; `café`
+//! was served as its octets; `ca\example.net` was served as `caexample.net`. So at Gcore a CAA
+//! value is written as it is when it is UTF-8 without a `\`, without a control octet and not
+//! beginning and ending with `"` (none of these was written), and a listed value is read by the
+//! TXT rules. A name with an escaped octet (`we\.ird.example.net`, `we\046ird.example.net`) was
+//! refused with `400` as a CNAME target: names with an escaped octet are not sent.
+//!
+//! # PTR, HTTPS, SVCB and DS at Gcore
+//!
+//! Observed against the live API of Gcore on 2026-12-07 (the probe `types`), each created,
+//! listed and served: PTR `["host.example.org"]` (served `host.example.org.`); HTTPS
+//! `[1, ".", ["alpn", "h2"]]` (served `1 . alpn="h2"`); SVCB `[1, "svc.example.net",
+//! ["alpn", "h2"]]` and `[0, "svc.example.net"]`, listed with the target's trailing dot
+//! (`svc.example.net.`); DS `[12345, 13, 2, "<hex digest>"]` (served with the digest in upper
+//! case). Refused with `400`: any of these as one string; a parameter as `"alpn=h2"` instead of an
+//! array; `["port", "8443"]` ("must be valid uint16 port, got: string"); DS as one string ("should
+//! contain exactly 4 elements"). So the client writes PTR as a name, DS as four elements, and
+//! HTTPS and SVCB as the priority, the target (`.` as itself) and an `alpn` parameter as an array
+//! of the key and its identifiers; an HTTPS or SVCB value with any other parameter is not sent
+//! (none was seen accepted). A listed parameter array of strings or numbers is read as
+//! `key=value,…`.
 //!
 //! # The TXT string at EdgeCenter ([`TxtForm::Plain`])
 //!
@@ -85,10 +124,11 @@
 //! `Error::InvalidInput`), unless the rrset already holds the value, which is then written back
 //! exactly as the API returned it:
 //!
-//! - escapes: no source says how the API treats `"` or `\` inside a CAA string, so a CAA value
-//!   with either, or with a byte outside printable ASCII, and a name with an escaped octet are not
-//!   sent; at EdgeCenter neither is such a TXT value, nor TXT text with leading or trailing
-//!   spaces (it could be trimmed); at Gcore the TXT values listed above;
+//! - escapes: at EdgeCenter no source says how the API treats `"` or `\` inside a CAA string, so
+//!   a CAA value with either, or with a byte outside printable ASCII, is not sent, nor such a TXT
+//!   value, nor TXT text with leading or trailing spaces (it could be trimmed); at Gcore the TXT
+//!   and CAA values listed above; at both, a name with an escaped octet (Gcore refuses it);
+//! - at EdgeCenter, PTR, HTTPS, SVCB and DS: not among its types;
 //! - at EdgeCenter, TXT values over 255 octets: whether the API splits or refuses a longer string
 //!   is not documented, and a record with several strings has no documented form;
 //! - the root name as a target.
@@ -103,7 +143,11 @@ use serde_json::Value;
 
 use super::TxtForm;
 use crate::name::TargetName;
-use crate::record::{Caa, Mx, RecordData, RecordType, Srv, Txt};
+use crate::record::{Caa, Mx, RecordData, RecordType, Srv, SvcParam, Svcb, Txt};
+
+/// DS, which has no constant of its own: the crate holds it as RFC 3597 data (design section
+/// 4.7).
+const DS: RecordType = RecordType::from_code(43);
 
 /// Most octets of a TXT string the client writes: one character-string (RFC 1035 section 3.3).
 const MAX_STRING: usize = 255;
@@ -160,53 +204,64 @@ pub(super) fn read_txt(form: TxtForm, content: &[Value]) -> Option<Txt> {
 /// The octets a listed Gcore string is served as, or `None` where the observations do not settle
 /// it (module documentation).
 fn unescape(text: &str) -> Option<Vec<u8>> {
-    if text.starts_with('"') {
+    if text == "\"" || (text.len() > 1 && text.starts_with('"') && text.ends_with('"')) {
         return None;
     }
     let mut out = Vec::with_capacity(text.len());
     let mut chars = text.chars().peekable();
-    // Whether the last character read was a bare `"`.
-    let mut bare_quote_last = false;
     while let Some(c) = chars.next() {
-        bare_quote_last = c == '"';
         match c {
-            '\\' => {
-                let next = chars.next()?;
-                if next.is_ascii_digit() {
-                    let mut octet = next.to_digit(10)?;
-                    for _ in 0..2 {
-                        let digit = chars.next_if(char::is_ascii_digit)?.to_digit(10)?;
-                        octet = octet * 10 + digit;
+            '\\' => match chars.next() {
+                // A `\` at the end is nothing.
+                None => {}
+                Some(first) if first.is_ascii_digit() => {
+                    let mut digits = vec![first];
+                    while digits.len() < 3 {
+                        match chars.next_if(char::is_ascii_digit) {
+                            Some(digit) => digits.push(digit),
+                            None => break,
+                        }
                     }
-                    out.push(u8::try_from(octet).ok()?);
-                } else if next.is_ascii_graphic() || next == ' ' {
-                    out.push(u8::try_from(next).ok()?);
-                } else {
-                    return None;
+                    if digits.len() == 3 {
+                        let octet: u32 = digits
+                            .iter()
+                            .try_fold(0, |n, d| d.to_digit(10).map(|d| n * 10 + d))?;
+                        out.push(u8::try_from(octet).ok()?);
+                    } else {
+                        // One or two digits: the digits themselves.
+                        out.extend(digits.iter().filter_map(|d| u8::try_from(*d).ok()));
+                    }
                 }
-            }
+                Some(next) if next.is_control() => return None,
+                Some(next) => push_char(&mut out, next),
+            },
+            '\t' => out.push(b'\t'),
             c if c.is_ascii_control() => return None,
-            c => {
-                let mut buffer = [0; 4];
-                out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
-            }
+            c => push_char(&mut out, c),
         }
-    }
-    if bare_quote_last {
-        return None;
     }
     Some(out)
 }
 
-/// A value as Gcore's string (module documentation): `\` and `"` escaped, control octets other
-/// than NUL as `\DDD`, everything else as it is. `None` for an empty value, a NUL octet and data
-/// that is not UTF-8.
+/// Appends the UTF-8 octets of `c`.
+fn push_char(out: &mut Vec<u8>, c: char) {
+    let mut buffer = [0; 4];
+    out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+}
+
+/// Most characters of a TXT string Gcore takes. Observed against the live API of Gcore on
+/// 2026-12-07 (the probe `txt2`): 1000 octets were stored, 4096 refused with `400` ("TXT-record
+/// value must not contain more than 4,000 characters").
+const GCORE_MAX_TXT: usize = 4000;
+
+/// A value as Gcore's string (module documentation): `\` and `"` escaped, control octets as
+/// `\DDD`, everything else as it is. `None` for data that is not UTF-8 and for a string of more
+/// than [`GCORE_MAX_TXT`] characters.
 fn escape(value: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(value).ok().filter(|t| !t.is_empty())?;
+    let text = std::str::from_utf8(value).ok()?;
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
         match c {
-            '\0' => return None,
             '\\' | '"' => {
                 out.push('\\');
                 out.push(c);
@@ -217,7 +272,7 @@ fn escape(value: &[u8]) -> Option<String> {
             c => out.push(c),
         }
     }
-    Some(out)
+    (out.chars().count() <= GCORE_MAX_TXT).then_some(out)
 }
 
 /// The string of a new TXT record holding `value`, or `None` when the client does not write it
@@ -238,16 +293,22 @@ pub(super) fn read(form: TxtForm, rtype: RecordType, content: &[Value]) -> Recor
             [flags, Value::String(tag), Value::String(value)] => number(flags)
                 .and_then(|flags| u8::try_from(flags).ok())
                 .and_then(|flags| {
+                    let value = match form {
+                        TxtForm::Plain => Some(value.as_bytes().to_vec()),
+                        TxtForm::Escaped => unescape(value),
+                    }?;
                     Caa {
                         flags,
                         tag: tag.clone(),
-                        value: value.as_bytes().to_vec(),
+                        value,
                     }
                     .to_data()
                     .ok()
                 }),
             _ => None,
         },
+        RecordType::HTTPS | RecordType::SVCB => read_svcb(rtype, content),
+        rtype if rtype == DS => read_ds(content),
         _ => content
             .iter()
             .map(element)
@@ -256,6 +317,40 @@ pub(super) fn read(form: TxtForm, rtype: RecordType, content: &[Value]) -> Recor
             .and_then(|parts| RecordData::parse_provider(rtype, &parts.join(" "), None).ok()),
     };
     canonical.unwrap_or_else(|| opaque(content))
+}
+
+/// HTTPS or SVCB content (module documentation): a priority, a target and parameter arrays of
+/// strings or numbers, read as presentation text.
+fn read_svcb(rtype: RecordType, content: &[Value]) -> Option<RecordData> {
+    let [priority, Value::String(target), params @ ..] = content else {
+        return None;
+    };
+    let target = match target.as_str() {
+        "." => ".".to_owned(),
+        name if name.ends_with('.') => name.to_owned(),
+        name => format!("{name}."),
+    };
+    let mut text = format!("{} {target}", number(priority)?);
+    for param in params {
+        let Value::Array(items) = param else {
+            return None;
+        };
+        let [key, values @ ..] = items.as_slice() else {
+            return None;
+        };
+        let key = element(key)?;
+        let values = values
+            .iter()
+            .map(element)
+            .collect::<Option<Vec<String>>>()?;
+        text.push(' ');
+        text.push_str(&key);
+        if !values.is_empty() {
+            text.push('=');
+            text.push_str(&values.join(","));
+        }
+    }
+    RecordData::parse_provider(rtype, &text, None).ok()
 }
 
 /// Text the client writes as a string of its own: printable ASCII without `"` and `\`, without
@@ -286,6 +381,83 @@ fn name(target: &TargetName) -> Option<Value> {
         .map(|name| Value::String(name.to_owned()))
 }
 
+/// A CAA value as Gcore's string (module documentation): UTF-8 without `\` or a control octet,
+/// not beginning and ending with `"`.
+fn caa_value(value: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(value).ok()?;
+    let usable = !text.is_empty()
+        && !text.chars().any(|c| c == '\\' || c.is_control())
+        && !(text.len() > 1 && text.starts_with('"') && text.ends_with('"'));
+    usable.then(|| text.to_owned())
+}
+
+/// DS content (module documentation): the key tag, the algorithm, the digest type and the digest
+/// in hexadecimal, as RFC 4034 section 5 data.
+fn read_ds(content: &[Value]) -> Option<RecordData> {
+    let [tag, algorithm, digest_type, Value::String(digest)] = content else {
+        return None;
+    };
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&u16::try_from(number(tag)?).ok()?.to_be_bytes());
+    wire.push(u8::try_from(number(algorithm)?).ok()?);
+    wire.push(u8::try_from(number(digest_type)?).ok()?);
+    if digest.is_empty() || digest.len() % 2 != 0 {
+        return None;
+    }
+    for pair in digest.as_bytes().chunks(2) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        wire.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    RecordData::from_wire(DS, &wire).ok()
+}
+
+/// DS data as content: four elements, the digest in lower-case hexadecimal.
+fn write_ds(data: &RecordData) -> Option<Vec<Value>> {
+    let wire = data.to_wire(DS).ok()?;
+    let [tag_hi, tag_lo, algorithm, digest_type, digest @ ..] = wire.as_slice() else {
+        return None;
+    };
+    if digest.is_empty() {
+        return None;
+    }
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Some(vec![
+        Value::from(u16::from_be_bytes([*tag_hi, *tag_lo])),
+        Value::from(*algorithm),
+        Value::from(*digest_type),
+        Value::String(hex),
+    ])
+}
+
+/// HTTPS or SVCB content (module documentation): the priority, the target (`.` as itself, any
+/// other name without the trailing dot) and an `alpn` parameter as an array; `None` for any other
+/// parameter, or an identifier other than letters, digits, `-`, `/` and `.`.
+fn write_svcb(data: &RecordData) -> Option<Vec<Value>> {
+    let svcb = Svcb::from_data(data).ok()?;
+    let target = if svcb.target.is_root() {
+        Value::String(".".to_owned())
+    } else {
+        name(&svcb.target)?
+    };
+    let mut content = vec![Value::from(svcb.priority), target];
+    for param in &svcb.params {
+        let SvcParam::Alpn(ids) = param else {
+            return None;
+        };
+        let plain = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'/' | b'.');
+        let mut array = vec![Value::String("alpn".to_owned())];
+        for id in ids {
+            (!id.is_empty() && id.iter().all(plain)).then_some(())?;
+            array.push(Value::String(String::from_utf8(id.clone()).ok()?));
+        }
+        content.push(Value::Array(array));
+    }
+    Some(content)
+}
+
 /// The `content` of a new record holding `data`, or `None` when the client cannot send it (see
 /// the module documentation).
 pub(super) fn write(form: TxtForm, rtype: RecordType, data: &RecordData) -> Option<Vec<Value>> {
@@ -294,7 +466,7 @@ pub(super) fn write(form: TxtForm, rtype: RecordType, data: &RecordData) -> Opti
     }
     match rtype {
         RecordType::A | RecordType::AAAA => Some(vec![Value::String(data.as_str().to_owned())]),
-        RecordType::CNAME | RecordType::NS => {
+        RecordType::CNAME | RecordType::NS | RecordType::PTR => {
             let target = TargetName::parse(data.as_str()).ok()?;
             Some(vec![name(&target)?])
         }
@@ -313,7 +485,10 @@ pub(super) fn write(form: TxtForm, rtype: RecordType, data: &RecordData) -> Opti
         }
         RecordType::CAA => {
             let caa = Caa::from_data(data).ok()?;
-            let value = plain(&caa.value, usize::MAX)?;
+            let value = match form {
+                TxtForm::Plain => plain(&caa.value, usize::MAX)?,
+                TxtForm::Escaped => caa_value(&caa.value)?,
+            };
             Some(vec![
                 Value::from(caa.flags),
                 Value::String(caa.tag),
@@ -324,6 +499,8 @@ pub(super) fn write(form: TxtForm, rtype: RecordType, data: &RecordData) -> Opti
             let txt = Txt::from_data(data).ok()?;
             Some(vec![Value::String(write_txt(form, &txt)?)])
         }
+        RecordType::HTTPS | RecordType::SVCB => write_svcb(data),
+        rtype if rtype == DS => write_ds(data),
         _ => None,
     }
 }
@@ -444,13 +621,12 @@ mod tests {
     #[test]
     fn what_no_source_establishes_is_not_sent_in_either_form() {
         for (rtype, text) in [
-            (RecordType::TXT, "\"\""),
-            (RecordType::TXT, "\"a\\000b\""),
             (RecordType::TXT, "\"\\255\""),
-            (RecordType::CAA, "0 issue \"a\\\"b\""),
+            (RecordType::CAA, "0 issue \"a\\\\b\""),
             (RecordType::MX, "0 ."),
             (RecordType::CNAME, "we\\.ird.example.org."),
-            (RecordType::PTR, "host.example.org."),
+            (RecordType::HTTPS, "1 . port=443"),
+            (RecordType::DNAME, "other.example.net."),
         ] {
             let data = RecordData::parse(rtype, text).unwrap();
             for form in [TxtForm::Plain, TxtForm::Escaped] {
@@ -511,6 +687,16 @@ mod tests {
             ("a\"b", b"a\"b"),
             ("part one\" \"part two", b"part one\" \"part two"),
             ("", b""),
+            // The probe `txt2` of 2026-12-07.
+            ("a\\000b", b"a\0b"),
+            ("a\\127b", b"a\x7fb"),
+            ("a\tb", b"a\tb"),
+            ("\"abc", b"\"abc"),
+            ("abc\"", b"abc\""),
+            ("a\\", b"a"),
+            ("a\\\u{e9}", "a\u{e9}".as_bytes()),
+            ("a\\12", b"a12"),
+            ("a\\1234", b"a{4"),
         ] {
             let content = vec![Value::String(listed.to_owned())];
             assert_eq!(
@@ -522,13 +708,8 @@ mod tests {
         for listed in [
             "\"quoted words\"",
             "\"",
-            "\"lead",
-            "trail\"",
-            "end\\",
-            "\\12x",
             "\\256",
-            "\\\u{e9}",
-            "raw\ttab",
+            "raw\u{1}control",
             "x\\\u{1}",
         ] {
             let content = vec![Value::String(listed.to_owned())];
@@ -543,6 +724,113 @@ mod tests {
         );
     }
 
+    /// The forms of the probes `txt2`, `caa` and `types` of 2026-12-07 at Gcore, each written as
+    /// observed and read back; the same values are not sent at EdgeCenter.
+    #[test]
+    fn gcore_forms_of_2026_12_07() {
+        let long = format!("\"{}\"", "x".repeat(1000));
+        for (rtype, text, wire) in [
+            (RecordType::TXT, "\"\"", json!([""])),
+            (RecordType::TXT, "\"a\\000b\"", json!(["a\\000b"])),
+            (
+                RecordType::TXT,
+                "\"a\\001b\\031\\127\"",
+                json!(["a\\001b\\031\\127"]),
+            ),
+            (
+                RecordType::CAA,
+                "0 issue \"ca.example.net; account=\\\"x\\\"\"",
+                json!([0, "issue", "ca.example.net; account=\"x\""]),
+            ),
+            (
+                RecordType::CAA,
+                "0 issue \"caf\\195\\169.example\"",
+                json!([0, "issue", "caf\u{e9}.example"]),
+            ),
+            (
+                RecordType::CAA,
+                "0 issue \"ca.example.net; account=a b\"",
+                json!([0, "issue", "ca.example.net; account=a b"]),
+            ),
+            (
+                RecordType::PTR,
+                "host.example.org.",
+                json!(["host.example.org"]),
+            ),
+            (
+                RecordType::HTTPS,
+                "1 . alpn=h2",
+                json!([1, ".", ["alpn", "h2"]]),
+            ),
+            (
+                RecordType::SVCB,
+                "1 svc.example.net. alpn=h2,h3",
+                json!([1, "svc.example.net", ["alpn", "h2", "h3"]]),
+            ),
+            (
+                RecordType::SVCB,
+                "0 svc.example.net.",
+                json!([0, "svc.example.net"]),
+            ),
+        ] {
+            let data = RecordData::parse(rtype, text).unwrap();
+            let sent = write(TxtForm::Escaped, rtype, &data).unwrap();
+            assert_eq!(Value::Array(sent.clone()), wire, "{rtype} {text}");
+            assert_eq!(read(TxtForm::Escaped, rtype, &sent), data, "{rtype} {text}");
+        }
+        // EdgeCenter keeps to plain strings: none of the Gcore observations is assumed there.
+        for (rtype, text) in [
+            (RecordType::TXT, "\"a\\000b\""),
+            (
+                RecordType::CAA,
+                "0 issue \"ca.example.net; account=\\\"x\\\"\"",
+            ),
+            (RecordType::CAA, "0 issue \"caf\\195\\169.example\""),
+        ] {
+            let data = RecordData::parse(rtype, text).unwrap();
+            assert_eq!(write(TxtForm::Plain, rtype, &data), None, "{rtype} {text}");
+        }
+        let data = RecordData::parse(RecordType::TXT, &long).unwrap();
+        assert!(write(TxtForm::Escaped, RecordType::TXT, &data).is_some());
+        let over = format!("\"{}\"", "x".repeat(4001));
+        let data = RecordData::parse(RecordType::TXT, &over).unwrap();
+        assert_eq!(write(TxtForm::Escaped, RecordType::TXT, &data), None);
+        // SVCB as listed, with the trailing dot the API adds.
+        let listed = content(json!([1, "svc.example.net.", ["alpn", "h2"]]));
+        assert_eq!(
+            read(TxtForm::Escaped, RecordType::SVCB, &listed),
+            RecordData::parse(RecordType::SVCB, "1 svc.example.net. alpn=h2").unwrap()
+        );
+        // DS: four elements; the digest in either case reads the same.
+        let ds = super::DS;
+        let digest = "2bb183af5f22588179a53b0a98631fad1a292118bd0b6e4c3e3ac58e0f2c42b0";
+        let lower = read(
+            TxtForm::Escaped,
+            ds,
+            &content(json!([12345, 13, 2, digest])),
+        );
+        let upper = read(
+            TxtForm::Escaped,
+            ds,
+            &content(json!([12345, 13, 2, digest.to_uppercase()])),
+        );
+        assert!(lower.is_canonical(), "{lower:?}");
+        assert_eq!(lower, upper);
+        assert_eq!(
+            write(TxtForm::Escaped, ds, &lower).map(Value::Array),
+            Some(json!([12345, 13, 2, digest]))
+        );
+        // A CAA value with a backslash is listed and read by the TXT rules.
+        assert_eq!(
+            read(
+                TxtForm::Escaped,
+                RecordType::CAA,
+                &content(json!([0, "issue", "ca\\example.net"]))
+            ),
+            RecordData::parse(RecordType::CAA, "0 issue \"caexample.net\"").unwrap()
+        );
+    }
+
     #[test]
     fn what_no_source_establishes_is_not_sent_at_edgecenter() {
         for (rtype, text) in [
@@ -554,7 +842,7 @@ mod tests {
             (RecordType::MX, "0 ."),
             (RecordType::SRV, "0 0 0 ."),
             (RecordType::CNAME, "we\\.ird.example.org."),
-            (RecordType::PTR, "host.example.org."),
+            // PTR is written by the shared code, but EdgeCenter's capabilities do not offer it.
             (RecordType::DNAME, "other.example.net."),
         ] {
             let data = RecordData::parse(rtype, text).unwrap();

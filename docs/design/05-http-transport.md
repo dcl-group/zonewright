@@ -237,6 +237,13 @@ lengthen the time between the operation's read and its last write, and with it t
 another writer's change is overwritten (section 3.4). The same holds for an unconditional delete of
 a whole rrset, which can hold values another writer added after the read: it is sent once.
 
+Under a `StopSignal` (section 3.9) the transport checks the stop before every attempt (outside a
+settling section; inside one, whether the grace period has passed), races the wait for a token, the
+pacing wait and every wait before a repeat against it, and abandons an attempt in flight of a
+request that only reads; an attempt of a request that changes state is never abandoned. A stop is
+`Error::Stopped`, with `maybe_applied` as for any error of the request, and a write stopped before
+its first attempt is certainly unsent.
+
 - At most 3 attempts per request, counting the first.
 - An idempotent request is retried after a connection or timeout error and after a 5xx answer.
   Back-off before attempt `n + 1` is `500 ms × n` plus a random 0–25 %.
@@ -758,8 +765,12 @@ canary credentials, and asserts that the log is not empty and contains none of t
   second (250 ms) and for reg.ru (3000 ms: the average its documented 1200 requests an hour allow;
   on 2026-12-06 a dozen requests within half a minute were answered with a rate refusal that then
   lasted for many minutes) and Porkbun (1000 ms: on 2026-12-07 about one request a second held for a
-  minute three times, while about two a second were refused within minutes); the interval is
-  `min_request_interval_ms`.
+  minute three times, while about two a second were refused within minutes) and Timeweb Cloud (60
+  ms: on 2026-12-07 reads eight at a time were refused after 175 within 4 s, while one request at a
+  time up to 35 in a second and 1073 in a minute were accepted, and one read lists the zone and each
+  subdomain); the interval is `min_request_interval_ms`. deSEC paces only its writes, with one gate
+  per domain, as its documented limit of 15 rrset writes a minute is per domain (5000 ms,
+  `min_write_interval_ms`; section 11).
 - `Poller`: the bounded polling of section 3.7. A look that fails with `RateLimited` or `Transient`
   is followed by another while looks remain; a client's look therefore reports a status it cannot
   read as the end of the polling (`PollStep::Failed`), not as a failed look.

@@ -237,6 +237,7 @@ impl Api {
         match result {
             Value::Bool(true) => Ok(()),
             Value::Bool(false) => Err(Error::Rejected {
+                reason: None,
                 status: None,
                 detail: Detail::constant("the provider reported that the change was not made"),
                 code: None,
@@ -347,6 +348,7 @@ impl Api {
                 .find(|(code, _)| !code.is_empty())
                 .and_then(|(code, _)| self.http.scrubber().code(code));
             Error::Rejected {
+                reason: None,
                 status: None,
                 detail,
                 code,
@@ -519,6 +521,7 @@ pub(super) fn parse_records(result: &Map<String, Value>) -> Result<Parsed, Error
 
 fn refused(text: &'static str) -> Error {
     Error::Rejected {
+        reason: None,
         status: None,
         detail: Detail::constant(text),
         code: None,

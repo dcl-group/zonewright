@@ -50,32 +50,32 @@ until its record-level API (endpoints, the shape of each record type, TTL rules)
 the provider's documentation or observed against the live API, as hard rule 3 requires. Nothing in
 this table is a guess about such an API.
 
-| ID              | TXT values                                                                                                     | Record level                                                                                                      | Record types (record level)                                                                           | Default `ttl` setting | Default propagation timeout | TXT dialect, read / write                                                                                    | Source of API knowledge                                                                                    |
-| --------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | --------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `acme_dns`      | add only; plain values                                                                                         | impossible: the API has no read, no delete and nothing but TXT                                                    | —                                                                                                     | not settable          | 60 s                        | none / Raw                                                                                                   | acme-dns README and server source                                                                          |
-| `azure_dns`     | yes; strings of printable ASCII without `"` and `\`                                                            | list, get, set, delete; alias record sets are skipped and refused                                                 | A, AAAA, CAA, CNAME, MX, NS, PTR, SOA (read only), SRV, TXT                                           | 60                    | 120 s                       | strings of a record / strings, split at 255 octets                                                           | Azure DNS REST API reference (2018-05-01), Microsoft identity platform documentation, lego                 |
-| `beget`         | yes; plain values                                                                                              | TXT only until established (the write form of the A and MX records a write must repeat)                           | —                                                                                                     | 300                   | —                           | Auto / Raw                                                                                                   | Beget.API documentation, lego. Whether the API accepts POST is unconfirmed (section 13.4)                  |
-| `cloud_ru`      | yes; plain values                                                                                              | list, get, set, delete; GSLB records are skipped and refused                                                      | A, AAAA, CAA, CNAME, MX, NS, SPF, SRV, TXT                                                            | 60                    | —                           | Auto / Raw                                                                                                   | Evolution DNS OpenAPI specification and documentation                                                      |
-| `cloudflare`    | yes                                                                                                            | list, get, set, delete (several requests per set)                                                                 | A, AAAA, CAA, CNAME, MX, NS, PTR, SRV, TLSA, TXT                                                      | 120                   | 120 s                       | Auto / Presentation                                                                                          | Cloudflare API v4 documentation, lego                                                                      |
-| `desec`         | yes; any value                                                                                                 | list, get, set, delete                                                                                            | A, AAAA, CAA, CNAME, DNAME, HTTPS, MX, NS, PTR, SRV, SSHFP, SVCB, TLSA, TXT                           | 3600                  | 120 s                       | Presentation (quoted, with the documented escapes) / Presentation                                            | deSEC API documentation, lego                                                                              |
-| `digitalocean`  | yes                                                                                                            | list, get, set, delete (several requests per set)                                                                 | A, AAAA, CAA, CNAME, MX, NS, SOA (read only), SRV, TXT                                                | 30                    | 180 s                       | Raw / Raw                                                                                                    | DigitalOcean API v2 reference, lego                                                                        |
-| `dnsimple`      | yes; plain values                                                                                              | list, get, set, delete (several requests per set); system records and regional records are refused                | A, AAAA, CAA, CNAME, MX, NS, SOA (read only), SRV, TXT                                                | 120                   | 60 s                        | Auto / Raw                                                                                                   | DNSimple API v2 reference and OpenAPI description, support articles, lego, dns-update, dnsimple-go         |
-| `edgecenter`    | yes; plain values                                                                                              | list, get, set, delete; dynamic rrsets are skipped and refused                                                    | A, AAAA, CAA, CNAME, MX, NS, SOA (read only), SRV, TXT                                                | 300                   | 360 s                       | Raw / Raw                                                                                                    | EdgeCenter API description and SDK, lego                                                                   |
-| `gandi`         | yes; values the record level can write (one string of 1 to 255 printable ASCII characters without `"` and `\`) | list, get, set, delete                                                                                            | A, AAAA, CNAME, MX, NS, SRV, TXT                                                                      | 300                   | 1200 s                      | Auto / Presentation                                                                                          | Gandi LiveDNS API reference, lego, dns-update                                                              |
-| `gcore`         | yes; any value but an empty one, a NUL octet or non-UTF-8                                                      | list, get, set, delete; dynamic rrsets are skipped and refused                                                    | A, AAAA, CAA, CNAME, MX, NS, SRV, TXT                                                                 | 300                   | 360 s                       | One string with backslash escapes (observed) / the same                                                      | Gcore DNS API reference and description, lego, dns-update                                                  |
-| `google_cloud`  | yes; plain values                                                                                              | list, get, set, delete; routing-policy and signed rrsets are skipped and refused                                  | A, AAAA, CAA, CNAME, MX, NS, SOA (read only), SRV, TLSA, TXT                                          | 120                   | 180 s                       | Presentation (quoted strings or one unquoted string) / Presentation                                          | Cloud DNS API v1 reference and discovery document, Google OAuth 2.0 service account page, lego, dns-update |
-| `hetzner`       | yes; plain values                                                                                              | list, get, set, delete (a TTL change of an existing set is a second request)                                      | A, AAAA, CNAME, MX, NS, PTR, SOA (read only), SRV, TLSA, TXT                                          | 60                    | 120 s                       | Auto / Presentation                                                                                          | Hetzner Cloud API reference, lego, hcloud-go schema                                                        |
-| `nicru`         | yes; UTF-8 text without control characters, not empty, no space at either end, no two spaces in a row          | list, get, set, delete; one commit per operation                                                                  | A, AAAA, CNAME, DNAME, MX, NS, PTR, SOA (read only), SRV, TXT                                         | 30                    | 1200 s                      | Raw / Raw                                                                                                    | the provider's request description (2013, read in the Internet Archive copy), lego                         |
-| `ovh`           | yes; plain values                                                                                              | list, get, set, delete (several requests per set); one refresh per operation, and before a read while one is owed | A, AAAA, CAA, CNAME, MX, NS, SRV, TLSA, TXT                                                           | 120                   | 60 s                        | Auto / Raw                                                                                                   | the provider's API schema, go-ovh, the provider's guides and Terraform provider, lego, dns-update          |
-| `porkbun`       | yes                                                                                                            | list, get, set, delete (several requests per set; a change of only the priority of an MX or SRV value is refused) | A, AAAA, CAA, CNAME, MX, NS, SRV, TLSA, TXT                                                           | 600                   | 600 s                       | Auto, unquoted with escapes / Presentation                                                                   | Porkbun API v3 OpenAPI description and knowledge base, lego, dns-update, observed                          |
-| `regru`         | yes; printable ASCII with spaces, without `\`, no space at either end, no `"` at both ends                     | list, get, set, delete for A, AAAA, CAA, CNAME, MX, NS, SRV, TXT (several requests per set); get for HTTPS        | A, AAAA, CAA, CNAME, MX, NS, SRV, TXT; HTTPS read only                                                | not settable          | 600 s                       | Auto / Raw                                                                                                   | reg.ru API 2 documentation, lego; live runs of 2026-12-06                                                  |
-| `rfc2136`       | yes                                                                                                            | list by zone transfer (AXFR), get, set, delete with server-checked prerequisites                                  | any type with a wire form; SOA read only                                                              | 60                    | —                           | wire format                                                                                                  | RFC 2136, RFC 8945, RFC 5936, RFC 7766, RFC 1035                                                           |
-| `route53`       | yes; plain values                                                                                              | list, get, set, delete; alias and routing-policy sets are skipped and refused                                     | A, AAAA, CAA, CNAME, DS, HTTPS, MX, NAPTR, NS, PTR, SOA (read only), SPF, SRV, SSHFP, SVCB, TLSA, TXT | 60                    | 120 s                       | quoted strings with the documented octal escapes, or one unquoted word / Presentation                        | Amazon Route 53 API reference, lego                                                                        |
-| `selectel_v2`   | yes                                                                                                            | list, get, set, delete                                                                                            | A, AAAA, ALIAS, CAA, CNAME, DNAME, HTTPS, MX, NS, SOA (read only), SRV, SSHFP, SVCB, TXT              | 60                    | —                           | Presentation, quoted content only / Presentation                                                             | Selectel DNS API v2 and authorization documentation, live runs of 2026-11-15 and 2026-12-06                |
-| `timeweb_cloud` | yes; printable ASCII without `"` and `\`, no space at either end, no two spaces in a row                       | list, get, set, delete (several requests per set)                                                                 | A, AAAA, CNAME, MX, SRV, TXT                                                                          | 600                   | 1800 s                      | Auto / Raw                                                                                                   | the public API description (OpenAPI document), lego                                                        |
-| `vk_cloud`      | yes; plain values                                                                                              | list, get, set, delete (several requests per set)                                                                 | A, AAAA, CNAME, MX, NS, SRV, TXT                                                                      | 60                    | —                           | Auto / Raw                                                                                                   | the provider's published API description, lego                                                             |
-| `yandex_360`    | yes; values the API stores unchanged (section 11.3)                                                            | list, get, set, delete (several requests per set)                                                                 | A, AAAA, CAA, CNAME, MX, NS, SRV, TXT                                                                 | 300                   | 1200 s                      | escapes without quotes (section 11.3) / Raw                                                                  | Yandex 360 API documentation, lego, live run of 2026-12-06                                                 |
-| `yandex_cloud`  | yes                                                                                                            | list, get, set, delete                                                                                            | A, AAAA, ANAME, CAA, CNAME, HTTPS, MX, NS, PTR, SOA (read only), SRV, SVCB, TLSA, TXT                 | 60                    | —                           | master-file strings / Raw for a plain TXT value without `;`, `(`, `)`, else and at record level Presentation | Yandex Cloud DNS, IAM and Operation API documentation, lego; the live API observed on 2026-12-06           |
+| ID              | TXT values                                                                                                                 | Record level                                                                                                               | Record types (record level)                                                                           | Default `ttl` setting | Default propagation timeout | TXT dialect, read / write                                                                                    | Source of API knowledge                                                                                    |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | --------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `acme_dns`      | add only; plain values                                                                                                     | impossible: the API has no read, no delete and nothing but TXT                                                             | —                                                                                                     | not settable          | 60 s                        | none / Raw                                                                                                   | acme-dns README and server source                                                                          |
+| `azure_dns`     | yes; strings of printable ASCII without `"` and `\`                                                                        | list, get, set, delete; alias record sets are skipped and refused                                                          | A, AAAA, CAA, CNAME, MX, NS, PTR, SOA (read only), SRV, TXT                                           | 60                    | 120 s                       | strings of a record / strings, split at 255 octets                                                           | Azure DNS REST API reference (2018-05-01), Microsoft identity platform documentation, lego                 |
+| `beget`         | yes; plain values                                                                                                          | TXT only until established (the write form of the A and MX records a write must repeat)                                    | —                                                                                                     | 300                   | —                           | Auto / Raw                                                                                                   | Beget.API documentation, lego. Whether the API accepts POST is unconfirmed (section 13.4)                  |
+| `cloud_ru`      | yes; plain values                                                                                                          | list, get, set, delete; GSLB records are skipped and refused                                                               | A, AAAA, CAA, CNAME, MX, NS, SPF, SRV, TXT                                                            | 60                    | —                           | Auto / Raw                                                                                                   | Evolution DNS OpenAPI specification and documentation                                                      |
+| `cloudflare`    | yes                                                                                                                        | list, get, set, delete (several requests per set)                                                                          | A, AAAA, CAA, CNAME, HTTPS, MX, NS, PTR, SRV, SSHFP, SVCB, TLSA, TXT                                  | 120                   | 120 s                       | Auto / Presentation                                                                                          | Cloudflare API v4 documentation, lego                                                                      |
+| `desec`         | yes; any value                                                                                                             | list, get, set, delete                                                                                                     | A, AAAA, CAA, CNAME, DNAME, HTTPS, MX, NS, PTR, SRV, SSHFP, SVCB, TLSA, TXT                           | 3600                  | 120 s                       | Presentation (quoted, with the documented escapes) / Presentation                                            | deSEC API documentation, lego                                                                              |
+| `digitalocean`  | yes                                                                                                                        | list, get, set, delete (several requests per set)                                                                          | A, AAAA, CAA, CNAME, MX, NS, SOA (read only), SRV, TXT                                                | 30                    | 180 s                       | Raw / Raw                                                                                                    | DigitalOcean API v2 reference, lego                                                                        |
+| `dnsimple`      | yes; plain values                                                                                                          | list, get, set, delete (several requests per set); system records and regional records are refused                         | A, AAAA, CAA, CNAME, MX, NS, SOA (read only), SRV, TXT                                                | 120                   | 60 s                        | Auto / Raw                                                                                                   | DNSimple API v2 reference and OpenAPI description, support articles, lego, dns-update, dnsimple-go         |
+| `edgecenter`    | yes; plain values                                                                                                          | list, get, set, delete; dynamic rrsets are skipped and refused                                                             | A, AAAA, CAA, CNAME, MX, NS, SOA (read only), SRV, TXT                                                | 300                   | 360 s                       | Raw / Raw                                                                                                    | EdgeCenter API description and SDK, lego                                                                   |
+| `gandi`         | yes; values the record level can write (one string of 1 to 255 printable ASCII characters without `"` and `\`)             | list, get, set, delete                                                                                                     | A, AAAA, CNAME, MX, NS, SRV, TXT                                                                      | 300                   | 1200 s                      | Auto / Presentation                                                                                          | Gandi LiveDNS API reference, lego, dns-update                                                              |
+| `gcore`         | yes; any UTF-8 value of up to 4000 characters                                                                              | list, get, set, delete; dynamic rrsets are skipped and refused                                                             | A, AAAA, CAA, CNAME, DS, HTTPS, MX, NS, PTR, SRV, SVCB, TXT                                           | 300                   | 360 s                       | One string with backslash escapes (observed) / the same                                                      | Gcore DNS API reference and description, lego, dns-update                                                  |
+| `google_cloud`  | yes; plain values                                                                                                          | list, get, set, delete; routing-policy and signed rrsets are skipped and refused                                           | A, AAAA, CAA, CNAME, MX, NS, SOA (read only), SRV, TLSA, TXT                                          | 120                   | 180 s                       | Presentation (quoted strings or one unquoted string) / Presentation                                          | Cloud DNS API v1 reference and discovery document, Google OAuth 2.0 service account page, lego, dns-update |
+| `hetzner`       | yes; plain values                                                                                                          | list, get, set, delete (a TTL change of an existing set is a second request)                                               | A, AAAA, CNAME, MX, NS, PTR, SOA (read only), SRV, TLSA, TXT                                          | 60                    | 120 s                       | Auto / Presentation                                                                                          | Hetzner Cloud API reference, lego, hcloud-go schema                                                        |
+| `nicru`         | yes; UTF-8 text of at most 32000 octets without C0 controls or DEL, not empty, no space at the end, no two spaces in a row | list, get, set, delete; one commit per operation                                                                           | A, AAAA, CAA, CNAME, DNAME, MX, NS, PTR, SOA (read only), SRV, TXT                                    | 30                    | 1200 s                      | Raw / Raw                                                                                                    | the provider's request description (2013, read in the Internet Archive copy), lego                         |
+| `ovh`           | yes; plain values                                                                                                          | list, get, set, delete (several requests per set); one refresh per operation, and before a read while one is owed          | A, AAAA, CAA, CNAME, MX, NS, SRV, TLSA, TXT                                                           | 120                   | 60 s                        | Auto / Raw                                                                                                   | the provider's API schema, go-ovh, the provider's guides and Terraform provider, lego, dns-update          |
+| `porkbun`       | yes                                                                                                                        | list, get, set, delete (several requests per set; a change of only the priority of an MX or SRV value is an edit in place) | A, AAAA, CAA, CNAME, HTTPS, MX, NS, SRV, SSHFP, SVCB, TLSA, TXT                                       | 600                   | 600 s                       | Auto, unquoted with escapes / Presentation                                                                   | Porkbun API v3 OpenAPI description and knowledge base, lego, dns-update, observed                          |
+| `regru`         | yes; printable ASCII with spaces, without `\`, no space at either end, no `"` at both ends                                 | list, get, set, delete for A, AAAA, CAA, CNAME, MX, NS, SRV, TXT (several requests per set); get for HTTPS                 | A, AAAA, CAA, CNAME, MX, NS, SRV, TXT; HTTPS read only                                                | not settable          | 600 s                       | Auto / Raw                                                                                                   | reg.ru API 2 documentation, lego; live runs of 2026-12-06                                                  |
+| `rfc2136`       | yes                                                                                                                        | list by zone transfer (AXFR), get, set, delete with server-checked prerequisites                                           | any type with a wire form; SOA read only                                                              | 60                    | —                           | wire format                                                                                                  | RFC 2136, RFC 8945, RFC 5936, RFC 7766, RFC 1035                                                           |
+| `route53`       | yes; plain values                                                                                                          | list, get, set, delete; alias and routing-policy sets are skipped and refused                                              | A, AAAA, CAA, CNAME, DS, HTTPS, MX, NAPTR, NS, PTR, SOA (read only), SPF, SRV, SSHFP, SVCB, TLSA, TXT | 60                    | 120 s                       | quoted strings with the documented octal escapes, or one unquoted word / Presentation                        | Amazon Route 53 API reference, lego                                                                        |
+| `selectel_v2`   | yes                                                                                                                        | list, get, set, delete                                                                                                     | A, AAAA, ALIAS, CAA, CNAME, DNAME, HTTPS, MX, NS, SOA (read only), SRV, SSHFP, SVCB, TXT              | 60                    | —                           | Presentation, quoted content only / Presentation                                                             | Selectel DNS API v2 and authorization documentation, live runs of 2026-11-15 and 2026-12-06                |
+| `timeweb_cloud` | yes; printable ASCII without `"` and `\`, no space at either end, no two spaces in a row                                   | list, get, set, delete (several requests per set)                                                                          | A, AAAA, CNAME, MX, SRV, TXT                                                                          | 600                   | 1800 s                      | Auto / Raw                                                                                                   | the public API description (OpenAPI document), lego                                                        |
+| `vk_cloud`      | yes; plain values                                                                                                          | list, get, set, delete (several requests per set)                                                                          | A, AAAA, CNAME, MX, NS, SRV, TXT                                                                      | 60                    | —                           | Auto / Raw                                                                                                   | the provider's published API description, lego                                                             |
+| `yandex_360`    | yes; values the API stores unchanged (section 11.3)                                                                        | list, get, set, delete (several requests per set)                                                                          | A, AAAA, CAA, CNAME, MX, NS, SRV, TXT                                                                 | 300                   | 1680 s                      | escapes without quotes (section 11.3) / Raw                                                                  | Yandex 360 API documentation, lego, live run of 2026-12-06                                                 |
+| `yandex_cloud`  | yes                                                                                                                        | list, get, set, delete                                                                                                     | A, AAAA, ANAME, CAA, CNAME, HTTPS, MX, NS, PTR, SOA (read only), SRV, SVCB, TLSA, TXT                 | 60                    | —                           | master-file strings / Raw for a plain TXT value without `;`, `(`, `)`, else and at record level Presentation | Yandex Cloud DNS, IAM and Operation API documentation, lego; the live API observed on 2026-12-06           |
 
 Notes on the table:
 
@@ -85,37 +85,39 @@ Notes on the table:
   at most 255 octets. For Selectel v2 and Yandex Cloud the earlier record-level implementation
   establishes that form for printable ASCII without `"` and `\` (SPF, DKIM, DMARC and similar values
   of any length). A value that would need an escape is refused with `InvalidInput` until the
-  provider's handling of escapes is established. At Selectel v2 it is: the live API accepts content
-  with `\"`, `\\` and `\DDD` and its name servers serve the octets the text denotes (observed on
-  2026-12-06), so that client writes every TXT value as its canonical text, at record level and in
-  the TXT value operations, whose `txt_plain_only` is false. At Cloudflare it is too (observed on
-  2026-12-06, section 11.3): that client writes every TXT value as its canonical text at both levels
-  and refuses only the values whose handling was not observed. Route 53 writes quoted strings with
-  its documented octal escapes and `\"`; a TXT value with a backslash is not sent. It reads TXT text
-  by one rule at record level and in the TXT value operations (section 4.4). Cloud.ru writes the
-  text itself and refuses values that would need an escape. Yandex 360 writes the text itself at
-  both levels and refuses only what its API changes or cannot state back (observed on 2026-12-06,
-  section 11.3). DigitalOcean writes the text itself at both levels, quotes included, and refuses a
-  backslash and an empty value, which its API refuses, and control characters, which it does not
-  serve as stored (observed on 2026-12-06 and 2026-12-07, section 11.3). VK Cloud, DNSimple and
-  OVHcloud write plain values only (`Txt::is_plain`), as their TXT value operations do. Porkbun
-  writes every TXT value as its canonical text at both levels and refuses only the values whose
-  handling was not observed (observed on 2026-12-07, section 11.3). reg.ru writes, at both levels,
-  the text itself: printable ASCII without `\`, with neither a `"` nor a space at either end, of any
-  length (observed on 2026-12-06, section 11.3). Timeweb Cloud writes, at both levels, the text
-  itself: printable ASCII without `"` and `\`, with no space at either end and no two spaces in a
-  row, of any length (observed on 2026-12-06, section 11.3). Gcore writes, at both levels, a TXT
-  value as one string with `\` and `"` escaped and control octets as `\DDD`, UTF-8 as it is, of any
-  length, and refuses an empty value, a NUL octet and data that is not UTF-8 (observed on
-  2026-12-07, open point 31). EdgeCenter writes a TXT value as one string of printable ASCII without
-  `"` and `\`, spaces inside it included (not at its ends), at record level, and only plain values
-  in its TXT value operations; the space is assumed from Gcore's record guide, and Gcore's escapes
-  are not assumed to hold there (open point 32). Gandi writes one quoted string of at most 255
-  printable ASCII octets, and Azure DNS strings of at most 255 octets, with no `"` or `\` in either;
-  Google Cloud DNS writes quoted strings and refuses a value that needs an escape; deSEC writes the
-  documented presentation-format escapes, so any bytes. At Yandex Cloud the handling of escapes is
-  established too (observed on 2026-12-06, the note on Yandex Cloud below), and that client writes
-  every TXT value as its canonical text at record level.
+  provider's handling of escapes is established; Hetzner still refuses one, and the three others
+  write it (below for Selectel v2 and Cloudflare, at the end of this note for Yandex Cloud). At
+  Selectel v2 the handling is established: the live API accepts content with `\"`, `\\` and `\DDD`
+  and its name servers serve the octets the text denotes (observed on 2026-12-06), so that client
+  writes every TXT value as its canonical text, at record level and in the TXT value operations,
+  whose `txt_plain_only` is false. At Cloudflare it is too (observed on 2026-12-06 to 2026-12-08,
+  section 11.3): that client writes every TXT value as its canonical text at both levels and refuses
+  only an empty value, which the API refuses. Route 53 writes quoted strings with its documented
+  octal escapes and `\"`; a TXT value with a backslash is not sent. It reads TXT text by one rule at
+  record level and in the TXT value operations (section 4.4). Cloud.ru writes the text itself and
+  refuses values that would need an escape. Yandex 360 writes the text itself at both levels and
+  refuses only what its API changes or cannot state back (observed on 2026-12-06, section 11.3).
+  DigitalOcean writes the text itself at both levels, quotes included, and refuses a backslash and
+  an empty value, which its API refuses, and control characters, which it does not serve as stored
+  (observed on 2026-12-06 and 2026-12-07, section 11.3). VK Cloud, DNSimple and OVHcloud write plain
+  values only (`Txt::is_plain`), as their TXT value operations do. Porkbun writes every TXT value as
+  its canonical text at both levels and refuses only the values whose handling was not observed
+  (observed on 2026-12-07, section 11.3). reg.ru writes, at both levels, the text itself: printable
+  ASCII without `\`, with neither a `"` nor a space at either end, of any length (observed on
+  2026-12-06, section 11.3). Timeweb Cloud writes, at both levels, the text itself: printable ASCII
+  without `"` and `\`, with no space at either end and no two spaces in a row, of any length
+  (observed on 2026-12-06, section 11.3). Gcore writes, at both levels, a TXT value as one string
+  with `\` and `"` escaped and control octets as `\DDD` (NUL included), UTF-8 as it is, the empty
+  value included, and refuses data that is not UTF-8 and a string of more than 4000 characters,
+  which the API refuses (observed on 2026-12-07, open point 31). EdgeCenter writes a TXT value as
+  one string of printable ASCII without `"` and `\`, spaces inside it included (not at its ends), at
+  record level, and only plain values in its TXT value operations; the space is assumed from Gcore's
+  record guide, and Gcore's escapes are not assumed to hold there (open point 32). Gandi writes one
+  quoted string of at most 255 printable ASCII octets, and Azure DNS strings of at most 255 octets,
+  with no `"` or `\` in either; Google Cloud DNS writes quoted strings and refuses a value that
+  needs an escape; deSEC writes the documented presentation-format escapes, so any bytes. At Yandex
+  Cloud the handling of escapes is established too (observed on 2026-12-06, the note on Yandex Cloud
+  below), and that client writes every TXT value as its canonical text at record level.
 - TLSA is absent from the record types of Selectel v2 because its API does not accept it. Yandex
   Cloud's documentation does not list TLSA either, but the live API accepted a TLSA record set
   (observed on 2026-12-06), so that client reads and writes it. SOA is read only wherever a provider
@@ -167,10 +169,11 @@ Notes on the table:
   the client; the API accepted it, listed it as sent and the name servers served it, as the
   spellings the API stated for quoted TXT, names with the dot and `1 . alpn=h2` were each accepted
   when sent. Every other value (another character in an `alpn` identifier or a `keyNNNNN` value, a
-  `mandatory` list that names a `keyNNNNN`, parameters in alias mode) is `InvalidInput` before any
-  request, and one the rrset already holds is written back as the API returned it. DNAME is written
-  as its canonical text, and so is CAA, whose value the API accepted and served with `\"` inside the
-  quotes. A name with a label that needs an escape was not observed and is not sent.
+  `mandatory` list that names a `keyNNNNN`, parameters in alias mode) is `InvalidInput` after the
+  read and before any write, and one the rrset already holds is written back as the API returned it.
+  DNAME is written as its canonical text, and so is CAA, whose value the API accepted and served
+  with `\"` inside the quotes. A name with a label that needs an escape was not observed and is not
+  sent.
 - Every provider whose API allows it has record-level operations. Beget waits until the write form
   of the A and MX records is established: a write at a name must repeat them or deletes them
   (section 11.3, section 13.4 item 20).
@@ -317,15 +320,66 @@ Behavior that the design fixes because the generic sections cannot:
   answer `success` (observed). The record listing shows the staged state (observed on 2026-12-06;
   Docs 4.5.2 speaks only of "resource records which are already created in the zone file"). The
   client does not yet compare the staged state with what it staged and keeps no fingerprint of it
-  (section 13.4, item 22). The mark is process memory; after a restart a zone left with staged
-  changes needs a commit or a rollback by hand. Reads (`get_rrset`, `list_rrsets`) take the zone
-  lock too and refuse a zone with staged changes that are not under a confirmed mark of this process
-  (`Error::Rejected`). A record without `<ttl>` takes the zone's default (Docs 4.6) and reads as the
-  provider's default (`Requestable`): a record staged without `<ttl>` gets it, and a switch to it
-  from a number, like any TTL change, stages the value again (without `<ttl>`) and deletes the old
-  record. A zone under a Secondary service is not usable (`Error::Rejected`). A zone listed under
-  more than one DNS-master service of the contract is `Error::Config` (section 3.8): the client
-  cannot tell which service holds its records and has no setting that selects one.
+  (section 13.4, item 22). The mark is process memory (decision 136): after a restart, or in another
+  `Context`, a zone left with staged changes is refused like a foreign writer's
+  (`Error::rejection()` is `Rejection::ForeignStagedChanges`; under an unconfirmed or unsure mark of
+  this context, `Rejection::OwnStagedChangesUnknown`). Two calls, offered where the capability
+  `staged_changes` is true (nic.ru only), let an application that keeps a journal of its intent
+  recover without a person: `staged_state` lists the zones once and reports `has-changes` and this
+  context's mark, sending nothing else and taking no lock; `settle_staged` takes the zone lock,
+  looks the zone up, and rolls back (`Resolution::Rollback`), commits (`Resolution::Commit`, which
+  publishes whatever is staged, another writer's edits included, as hard rule 2 allows when the
+  capability says so) or commits only when the staged zone differs from the published one by exactly
+  the rrset changes the application names (`Resolution::CommitIf`; otherwise
+  `Rejection::StagedChangesNotAsExpected` and nothing sent but reads). The staged zone is the record
+  listing (observed). The published zone is the latest version (`GET …/revisions`, Docs 4.3.2, and
+  `GET …/revisions/<n>`, the zone file of Docs 4.3.3): the documentation calls the commit "fixing
+  zone version and zone upload to DNS servers", which makes the latest version the published zone,
+  and a probe of 2026-12-08 observed it: staging and a rollback added no version and the latest did
+  not hold the staged record, a commit added the next number, which held it (a number above the
+  latest is `409`, code 4037). The current zone file of Docs 4.1.1, "the current version" in the
+  documentation, held the staged record: it is the staged state, and the client does not read it.
+  `live_nicru_recovery` passed the same day. The comparison is by owner name and type, records as
+  canonical data, the TTL in effect, SOA left out; anything the client cannot read in either view
+  refuses. A comparison and the commit after it are two requests apart: an edit another writer
+  stages in between is published too. `settle_staged` sets no mark: dropped part-way it leaves the
+  zone as a stop leaves it, and a repeat reads the zone afresh; its commit and rollback are tried
+  three times, and one whose answers are lost is settled by a zone listing (a clean zone is reported
+  as settled). `check` and `list_zones` exchange a token and list the zones; they touch neither
+  staged state nor marks, and the token cache leaves nothing behind when its fetch is dropped, so
+  they are cancel-safe at nic.ru too (`check_and_list_zones_cancel_safe`, true for every provider).
+  Reads (`get_rrset`, `list_rrsets`) take the zone lock too and refuse a zone with staged changes
+  that are not under a confirmed mark of this process (`Error::Rejected`). A record without `<ttl>`
+  takes the zone's default (Docs 4.6) and reads as the provider's default (`Requestable`): a record
+  staged without `<ttl>` gets it, and a switch to it from a number, like any TTL change, stages the
+  value again (without `<ttl>`) and deletes the old record. A zone under a Secondary service is not
+  usable (`Error::Rejected`). A zone listed under more than one DNS-master service of the contract
+  is `Error::Config` (section 3.8): the client cannot tell which service holds its records and has
+  no setting that selects one. Under a `StopSignal` (section 3.9) the client's settling sections
+  are: a TXT edit from its mark to the end of its commit, or of the settling of an edit of unknown
+  outcome; the mark and the edit of each record-level edit; the commit of a complete record-level
+  change or the rollback of an incomplete one; the commit or rollback of what an earlier operation
+  left (after a safe point); and the attempts and the listing of `settle_staged` (after a safe
+  point). A stop is observed before a TXT edit's mark, between two edits of a record-level operation
+  (which then rolls its edits back), at the zone lock and at every listing outside a section. A
+  record-level call whose edits were all discarded by a rollback answered with success, with no
+  commit, edit of unknown outcome or leftover settled before, says `maybe_applied: false` for every
+  error, a stop included (decision 137; in 0.4.0 only a refused commit that was rolled back said
+  so), when a record listing after the rollback shows the published zone as the call's listing found
+  it before its first edit (compared by the records' identifiers, which the API never reuses and
+  never keeps for a changed record); otherwise another writer committed in between and the call says
+  `true`. A zone found without staged changes when the rollback was to be sent is not taken for that
+  either, since an edit answered with success that is no longer staged was committed or discarded by
+  someone else. A `settle_staged` whose attempt ended without a known outcome while the zone still
+  has staged changes makes the context's mark of the zone unconfirmed: what is staged may be another
+  writer's, and the zone is refused, never settled, under that mark. A grace period that ends the
+  commit or rollback of an earlier operation's leftovers before any attempt was sent puts that
+  operation's mark back as it was. With a grace period, the attempts of a commit or a rollback end
+  once it has passed (their error says so instead of "after three attempts"), the listing that
+  settles their outcome is not sent, and the call returns `Error::Stopped` with `unsettled` true
+  when a mark it set is still in the context; the next operation in the zone in this process refuses
+  it (`Rejection::OwnStagedChangesUnknown`), and `settle_staged` resolves it in any process. Bounds:
+  section 3.7.
 - `regru`. `check` calls the API's no-operation request, which the documentation describes as
   requiring valid credentials, on every call; `credentials_verified` is always true. No function
   sets a TTL and the listing states none: every set reads with the provider's default, which a write
@@ -344,9 +398,10 @@ Behavior that the design fixes because the generic sections cannot:
     and listed as written and dropped by the name servers (`back\slash` was served as `backslash`).
     Quotes around a text are stripped when it is stored (`"quoted"` became `quoted`); a quote at one
     end only was not tried. The client sends printable ASCII without `\` and with neither a `"` nor
-    a space at either end, and refuses the rest before any request; `txt_plain_only` is false. A
-    listed text with a `\` is not read as a value, since the name servers serve another text: it is
-    non-canonical data at the record level and a foreign value to the TXT value operations.
+    a space at either end, and refuses the rest (the TXT value operations before any request,
+    `set_rrset` after its read and before any write); `txt_plain_only` is false. A listed text with
+    a `\` is not read as a value, since the name servers serve another text: it is non-canonical
+    data at the record level and a foreign value to the TXT value operations.
   - An add the API does not store. `zone/add_txt` answers `success` and stores nothing for a text
     the name holds and for one that differs from a held text only in the case of letters. So every
     add, of every type, is followed by a read of the zone, as every removal is, and an operation
@@ -375,7 +430,7 @@ Behavior that the design fixes because the generic sections cannot:
     listed before the removal; a missing one is `Error::Protocol` with `maybe_applied` (the match
     was observed for the prefix case alone; another writer removing its own record at that moment
     causes the same error). A content of nothing but white space and double quotes counts as blank
-    and is refused before any request.
+    and is refused before the removal is sent.
   - Errors come with status 200, those about a function's parameters in the entry of the domain.
     `INVALID_DOMAIN_NAME_FORMAT` (a malformed name, or a zone under a top-level domain the registrar
     does not serve) is "zone not found", as `DOMAIN_NOT_FOUND` is (item 24).
@@ -504,32 +559,42 @@ Behavior that the design fixes because the generic sections cannot:
   record layer never asks for one value twice, so the client does not send equal contents. The API
   compares the text of contents, not their value: it accepted one rrset with the records `"ab"` and
   `"a" "b"`. Such an rrset reads as the value once; a write that keeps the value writes both records
-  back, and a removal or replacement takes both. The client writes TTLs in the documented range, 60
-  to 604800; the API refuses 604801 (`400`), accepts 59 in a create and in an update, refuses 0 and
-  1 with "Input should be greater than or equal to 5" and a create without `ttl` with "Field
-  required" (observed on 2026-12-06 and 2026-12-07). So its own lower bound is the 5 it states,
-  below the documented 60; the client keeps to the documentation, and a lower TTL another writer set
-  is read and kept as stated. The order of an rrset's records is not kept (a create's answer, the
-  listing and the name servers each state another), names inside values keep the case they were sent
-  in, and AAAA and SSHFP content is stated in lower case; the client compares sets of canonical
-  data, in which these differences vanish. An ALIAS rrset is served as the addresses of its target
-  (observed on 2026-12-07). An update sends back the comment and, in the documented `X-Managed-By`
-  header, the managing resource as read, since whether an update without them clears them is not
-  established. An rrset that a web resource manages (`managed_by` read) is deleted like any other,
-  by `delete_rrset` and by the removal of its last TXT value; taking a record over from an external
-  tool is the application's decision (decided by the maintainer on 2026-11-14). The delete carries
-  the managing resource in the `X-Managed-By` header as read, which the OpenAPI documents for
-  `DELETE` as for `PATCH`; the provider's own Go client sends the delete without it, and whether the
-  API needs it is not documented. A refused delete is the error its status maps to and is not sent
-  again in another form. A listing follows a positive `next_offset` until the items received reach
-  the stated `count`, and past it while pages still bring items and name a next offset, since an
-  earlier page's `count` may be stale; a listing that ends short of its `count` is
-  `Error::Protocol`. The pages of one listing are separate requests, and the live API does not keep
-  the order of the items between them: with a zone of 12 rrsets read in pages of 2, an rrset was the
-  last item of one page and the first of the next, and another rrset of the same name was on no
-  page, while every page stated `count` 12 (observed on 2026-12-06). The client asks for pages of
-  1000, the most the API gives (`limit=1001` is `400`), so a listing of up to 1000 items is one
-  answer and is taken as it is. A listing of several pages (the zones, the rrsets of a zone, the
+  back, and a removal or replacement takes both. The client writes TTLs from 5 to 604800, below the
+  documented minimum of 60: the API refuses 604801 (`400`), refuses 0 and 1 with "Input should be
+  greater than or equal to 5" and a create without `ttl` with "Field required", and accepts, stores
+  and serves 5, 6, 30, 58 and 59 (observed on 2026-12-06 to 2026-12-08). The order of an rrset's
+  records is not kept (a create's answer, the listing and the name servers each state another),
+  names inside values keep the case they were sent in, and AAAA and SSHFP content is stated in lower
+  case; the client compares sets of canonical data, in which these differences vanish. An ALIAS
+  rrset is served as the addresses of its target (observed on 2026-12-07). An update sends back the
+  comment and, in the documented `X-Managed-By` header, the managing resource as read. Observed on
+  2026-12-08 (a probe of plain requests): an update without `comment` keeps the comment, one with a
+  new comment replaces it; an update with an `X-Managed-By` UUID does not set `managed_by` (it stays
+  `null`), so a managed rrset cannot be made through the API and its handling is tested against the
+  mock only; a delete with an `X-Managed-By` that is not a UUID is refused with `400`
+  (`"location": "header.X-Managed-By"`), and a delete with a JSON body is accepted. A record created
+  with `disabled: true` is not served (all records disabled: NXDOMAIN); the full listing states it
+  with `disabled: true`, but the answer to the create, a listing filtered by name and type and a
+  read by ID state only the enabled records of a set that holds both, for as long as it was watched
+  (126 s). The client therefore reads an rrset from the zone's listing without filters, so that a
+  write keeps another writer's disabled records. A zone created and deleted through the API answers
+  `404` to a read, a listing and a create by its old ID (`zone_not_found`), which the client maps to
+  `Error::ZoneNotFound` after dropping the cached ID. 8000 reads in 695 s and 2000 updates in 291 s
+  met no rate refusal (2026-12-08). An rrset that a web resource manages (`managed_by` read) is
+  deleted like any other, by `delete_rrset` and by the removal of its last TXT value; taking a
+  record over from an external tool is the application's decision (decided by the maintainer on
+  2026-11-14). The delete carries the managing resource in the `X-Managed-By` header as read, which
+  the OpenAPI documents for `DELETE` as for `PATCH`; the provider's own Go client sends the delete
+  without it, and whether the API needs it is not documented. A refused delete is the error its
+  status maps to and is not sent again in another form. A listing follows a positive `next_offset`
+  until the items received reach the stated `count`, and past it while pages still bring items and
+  name a next offset, since an earlier page's `count` may be stale; a listing that ends short of its
+  `count` is `Error::Protocol`. The pages of one listing are separate requests, and the live API
+  does not keep the order of the items between them: with a zone of 12 rrsets read in pages of 2, an
+  rrset was the last item of one page and the first of the next, and another rrset of the same name
+  was on no page, while every page stated `count` 12 (observed on 2026-12-06). The client asks for
+  pages of 1000, the most the API gives (`limit=1001` is `400`), so a listing of up to 1000 items is
+  one answer and is taken as it is. A listing of several pages (the zones, the rrsets of a zone, the
   rrsets under a name filter) is returned only when no identifier occurs twice and the number of
   items is the `count` every page stated; otherwise the whole listing is read again, three times in
   all, and then it is `Error::Protocol`, never a listing with an item missing. The check cannot see
@@ -617,8 +682,8 @@ Behavior that the design fixes because the generic sections cannot:
   challenge name begins with an underscore and gets no such record. A name that already is a
   subdomain gets none either. A CNAME at a name that needs a new subdomain is created as asked and
   sits next to that record (decision 129; the API accepted such a create, and a change of it, in a
-  probe of 2026-12-06); the client refuses a later write of the CNAME set before any request until
-  the application has removed the TXT record (`delete_rrset` of the TXT rrset, or
+  probe of 2026-12-06); the client refuses a later write of the CNAME set, after its read and before
+  any write, until the application has removed the TXT record (`delete_rrset` of the TXT rrset, or
   `remove_txt_value`). If the call that adds the subdomain ends without a usable answer, the
   operation ends with the error, nothing is created and `maybe_applied` is true; a repeat finds the
   subdomain and creates the record. At the zone's own name the provider's name servers were seen to
@@ -638,46 +703,64 @@ Behavior that the design fixes because the generic sections cannot:
   outside ASCII, trims spaces at the ends, and stores a value with spaces inside or of 300
   characters as sent (served as strings of 255); the client writes, at both levels, printable ASCII
   without `"` and `\`, with no space at either end and no two spaces in a row, of any length, and
-  refuses the rest before any request (`txt_plain_only` is false; section 13.4, item 17). What the
-  provider accepts and does not publish, all at names whose leftmost label begins with an
-  underscore: an A and an AAAA record are listed and never served by its name servers; an SRV record
-  whose service belongs to such a name is listed, and while it exists the name servers take no
-  change of the whole zone (the SOA serial stands still and nothing written afterwards is served;
-  observed twice, section 13.4, item 18). A CNAME, an MX and a TXT record at such names are served.
-  `set_rrset` refuses an A or AAAA rrset at such a name and an SRV rrset whose service belongs to
-  one with `InvalidInput` before any request; a record of these kinds that another writer made is
-  still read and deleted, which for the SRV record is what lets the zone be published again, and a
-  zone listing reports that record in `skipped`. A wildcard name needs its own subdomain like any
-  other and is listed by its own name (section 13.4, item 18).
+  refuses the rest (the TXT value operations before any request, `set_rrset` after its read and
+  before any write; `txt_plain_only` is false; section 13.4, item 17). What the provider accepts and
+  does not publish, all at names whose leftmost label begins with an underscore: an A and an AAAA
+  record are listed and never served by its name servers; an SRV record whose service belongs to
+  such a name is listed, and while it exists the name servers take no change of the whole zone (the
+  SOA serial stands still and nothing written afterwards is served; observed twice, section 13.4,
+  item 18). A CNAME, an MX and a TXT record at such names are served. `set_rrset` refuses an A or
+  AAAA rrset at such a name and an SRV rrset whose service belongs to one with `InvalidInput` before
+  any request; a record of these kinds that another writer made is still read and deleted, which for
+  the SRV record is what lets the zone be published again, and a zone listing reports that record in
+  `skipped`. A wildcard name needs its own subdomain like any other and is listed by its own name
+  (section 13.4, item 18).
 - `cloudflare`. Observed against the live API on 2026-12-06 (the five live tests, and probes of
   plain requests for what the tests cannot show; section 13.4, item 17). TXT: the API reads content
   in double quotes by zone-file rules and may store it in another spelling of the same value
   (`"\065BC"` as `"ABC"`, raw UTF-8 as `\DDD` escapes); content without quotes is the value itself,
-  except that a backslash in it is lost. The client writes every value as its canonical text (quoted
-  strings of at most 255 octets with `\"`, `\\` and `\DDD`) at both levels, reads both forms,
-  carries unquoted content with a backslash as non-canonical data, and refuses before any write an
-  empty value, which the API refuses (`400`, code 9007, observed on 2026-12-07), and what was not
-  observed: a control octet, octets above 0x7E that are not UTF-8 text or are in a value of more
-  than 255 octets (`txt_plain_only` is false). A probe of 2026-12-07 found spaces at either end kept
-  inside quotes and dropped without them, two spaces in a row kept, and one quoted string of 300
-  octets stored and served as strings of 255 and 45. TTL (the same probe, Free plan): 60 to 86400
-  stored and served as sent, 59 and 86401 refused (code 9021), 0, 1 and none stored as automatic and
-  served with 300. Names and host names are stated in lower case without the final dot, CAA values
-  and TLSA data in the case they were sent in, the records of a name newest first. Zone identifiers:
-  a records call under an identifier the API does not know, a deleted zone's included, is answered
-  `403` with code 10000, like a call the token may not make, never `404` in what was observed. A
-  read refused under a cached identifier drops it and looks the zone up by name once: no zone is
-  `ZoneNotFound`, otherwise the read is repeated once and a second refusal stands (`Forbidden`). A
-  write answered `403` is followed by one lookup by name and is never repeated: the same identifier
-  and the refusal stands, no zone or another identifier and the write ends as `Conflict` (a delete
-  after a new read, as for `404`). A delete of a record that is gone is answered `404`. Listings
-  state their page count (`total_pages`, 0 for an empty one; 110 records came in two pages of 100).
-  The provider states its rate limit as 1200 requests in 300 s (`ratelimit-policy`); 1375 listings
-  within 42 s were answered before the first `429`, with `retry-after: 300` and an empty body, which
-  ends the call at once with `RateLimited` and that wait. A record created without `proxied` is not
-  proxied, and the name servers added no CAA record to the CAA sets the tests wrote. Not observed:
-  what the API answers to a create of a record that exists already (the client reads again after any
-  refused create). Record attributes the model does not carry (`comment`, `tags`, `proxied`,
+  with its backslash escapes read as the octets they name and a backslash at the end dropped
+  (observed on 2026-12-08: `a\065` served as `aA`, `a\\b` as `a\b`); content in double quotes that
+  is not a sequence of quoted strings (`"open`, `"a" b`) is stored as sent and served as one string
+  of its text. The client writes every value as its canonical text (quoted strings of at most 255
+  octets with `\"`, `\\` and `\DDD`) at both levels, reads every form as the name servers serve it,
+  and refuses before any write an empty value, which the API refuses (`400`, code 9007, observed on
+  2026-12-07) (`txt_plain_only` is false). A zero octet was stored and served too (2026-12-08).
+  Control octets, a tab, octets that are not UTF-8 and UTF-8 text of more than 255 octets were
+  stored and served as sent (observed on 2026-12-08), and the client writes them since. A probe of
+  2026-12-07 found spaces at either end kept inside quotes and dropped without them, two spaces in a
+  row kept, and one quoted string of 300 octets stored and served as strings of 255 and 45. TTL (the
+  same probe, Free plan): 60 to 86400 stored and served as sent, 59 and 86401 refused (code 9021),
+  0, 1 and none stored as automatic and served with 300. Names and host names are stated in lower
+  case without the final dot, CAA values and TLSA data in the case they were sent in, the records of
+  a name newest first. Types (a probe of 2026-12-08): SSHFP, HTTPS (target `.` and a name) and SVCB
+  (`alpn`, `port`) created by their `data` were stored, the HTTPS and SVCB target with a final dot,
+  and served, and the client reads and writes them since (HTTPS and SVCB with the parameters `alpn`
+  and `port`, and from a later probe that day `ipv4hint`, `ipv6hint`, `mandatory` and
+  `no-default-alpn`, one address or key each, only the forms observed); a null MX and an SRV "no
+  service" were stored and served and are written; a CNAME target with an escaped dot was refused
+  (code 9007) and is not sent; a CAA value outside ASCII is stored as `\DDD` escapes and served as
+  its octets, a backslash in one is dropped and a tab refused (code 9333), so the client sends the
+  first and neither of the others. CERT, LOC, NAPTR, SMIMEA and URI were stored and served too, but
+  the record model holds them in the generic form only, so the client does not write them; DS
+  without an NS record at its name (code 9210) and DNSKEY away from the apex (code 9222) were
+  refused. Zone identifiers: a records call under an identifier the API does not know, a deleted
+  zone's included, is answered `403` with code 10000, like a call the token may not make; only an
+  identifier that is not hex was answered `404` (code 7003, observed on 2026-12-08), which the
+  client never sends. A read refused under a cached identifier drops it and looks the zone up by
+  name once: no zone is `ZoneNotFound`, otherwise the read is repeated once and a second refusal
+  stands (`Forbidden`). A write answered `403` is followed by one lookup by name and is never
+  repeated: the same identifier and the refusal stands, no zone or another identifier and the write
+  ends as `Conflict` (a delete after a new read, as for `404`). A delete or a `PATCH` of a record
+  that is gone is answered `404` (code 81044). A wrong token on the read-only token check is
+  answered `401`, code 1000. Listings state their page count (`total_pages`, 0 for an empty one; 110
+  records came in two pages of 100). The provider states its rate limit as 1200 requests in 300 s
+  (`ratelimit-policy`); 1375 listings within 42 s were answered before the first `429`, with
+  `retry-after: 300` and an empty body, which ends the call at once with `RateLimited` and that
+  wait. A record created without `proxied` is not proxied, and the name servers added no CAA record
+  to the CAA sets the tests wrote. A create of a record that exists already is answered `400`, code
+  81058 (observed on 2026-12-08); the client does not read the code and reads again after any
+  refused create. Record attributes the model does not carry (`comment`, `tags`, `proxied`,
   `private_routing`, `settings`) survive: a record that keeps its value is not touched, and a TTL
   change or the in-place change of a CNAME is a `PATCH` whose body carries the record type and only
   the changed field. A new record in an existing rrset takes over `proxied`, `private_routing` and
@@ -686,43 +769,56 @@ Behavior that the design fixes because the generic sections cannot:
   and a `PATCH` with `ttl: 1` request it, also in place of an explicit TTL (`Requestable`; the API
   schema of `ttl` is the same for create and edit, "Setting to 1 means 'automatic'"). A requested
   explicit TTL for a proxied record is `InvalidInput`; the provider's default is what a proxied
-  record has anyway. The `ttl` setting accepts `"provider_default"` and, with the same meaning, the
-  stored `1`. Both refusals are made in the record layer's `check_plan` hook, over the whole plan,
-  before any write. The zone is found by exact name among the zones the token sees; of several with
-  that name the active one is used, and more than one active zone in the token's listing is
-  `Error::Config` (section 3.8). No setting selects a zone; a token granted on one of the zones only
-  resolves it. Whether two active zones of one name can be listed to one token is not documented, so
-  the case is refused rather than assumed away.
-- `digitalocean`. A host name stated as exactly `@` in the data of a CNAME, NS, MX or SRV record
-  reads as the domain's name. Observed against the live API on 2026-12-06: the API takes the value
-  of a CAA record with the tag `issue` or `issuewild` only as a domain name with a final dot, which
-  the client adds on a write and removes on a read; a value with parameters, an empty one and `;`
-  are refused before any request. An update of an MX record without `data` is refused, so an update
-  of a CNAME, MX, NS or CAA record states the value again. The provider's name servers answer a
-  changed or deleted rrset from a cache for up to the TTL it had, and a new name at once unless it
-  was asked for while it did not exist: that negative answer was kept for minutes, differently per
-  server, and the zone's SOA states a negative TTL of 1800 s, so an application never asks the name
-  servers for a name before writing it. The default propagation timeout is 180 s, twice the longest
-  wait of the live tests of 2026-12-07 rounded up to whole minutes (63.9 s, the absence of a deleted
-  set that had been served with a TTL of 60), and the note at it in `meta.rs` says what an
-  application that adds a value to an existing rrset has to wait for. A TTL below 30 is refused and
-  one of 2147483647 is stored as sent (a probe of the same day), so the client accepts 30 to
-  2147483647; a record created without a TTL gets 1800, which never happens through the client,
-  since it sends a TTL with every create. TXT (a probe of the same day): the API takes `data` as the
-  value itself, states it back as sent and serves its octets, a value of 300 octets as strings of
-  255 and 45; a double quote is an octet like any other, so `"two words"` sent with the quotes is
-  served with them; every `data` with a backslash is refused (`422`, "Data does not support
-  newlines"). The client reads and writes `data` as the value at both levels (`txt_plain_only` is
-  false) and refuses, before any request, a value with a backslash, one that is not UTF-8, an empty
-  value and a control character. A probe of 2026-12-07 settled the last forms: a space at the start
-  or at the end, and two spaces in a row, are stated back and served as sent, so the client writes
+  record has anyway (the API stores a proxied record created with `ttl` 120 as automatic, observed
+  on 2026-12-08). Observed the same day (`live_cloudflare_foreign_attributes` on records a probe
+  made proxied, with a comment, and differing in `proxied`): the client read them, refused an
+  explicit TTL and a create into the mixed set without a write, replaced and shrank the sets and
+  moved the CNAME, and every record it did not create or delete kept its `proxied`, `comment` and
+  TTL; the new record of the proxied set was proxied. The client never dropped or altered an
+  attribute it does not model. Tags are refused on a Free-plan zone (code 9300). The `ttl` setting
+  accepts `"provider_default"` and, with the same meaning, the stored `1`. Both refusals are made in
+  the record layer's `check_plan` hook, over the whole plan, before any write. The zone is found by
+  exact name among the zones the token sees; of several with that name the active one is used, and
+  more than one active zone in the token's listing is `Error::Config` (section 3.8). No setting
+  selects a zone; a token granted on one of the zones only resolves it. Whether two active zones of
+  one name can be listed to one token is not documented, so the case is refused rather than assumed
+  away.
+- `digitalocean`. A host name stated as exactly `@` is the domain's name (observed on 2026-12-08 for
+  CNAME, MX, NS and SRV). Observed against the live API on 2026-12-06: the API takes the value of a
+  CAA record with the tag `issue` or `issuewild` only as a domain name with a final dot, which the
+  client adds on a write and removes on a read; a value with parameters, an empty one and `;` are
+  refused after the read of `set_rrset` and before any write. An update of an MX record without
+  `data` is refused, so an update of a CNAME, MX, NS or CAA record states the value again. The
+  provider's name servers answer a changed or deleted rrset from a cache for up to the TTL it had,
+  and a new name at once unless it was asked for while it did not exist: that negative answer was
+  kept for minutes, differently per server, and the zone's SOA states a negative TTL of 1800 s, so
+  an application never asks the name servers for a name before writing it. The default propagation
+  timeout is 180 s, twice the longest wait of the live tests of 2026-12-07 rounded up to whole
+  minutes (63.9 s, the absence of a deleted set that had been served with a TTL of 60), and the note
+  at it in `meta.rs` says what an application that adds a value to an existing rrset has to wait
+  for. A TTL below 30 is refused and one of 2147483647 is stored as sent (a probe of the same day),
+  so the client accepts 30 to 2147483647; a record created without a TTL gets 1800, which never
+  happens through the client, since it sends a TTL with every create. TXT (a probe of the same day):
+  the API takes `data` as the value itself, states it back as sent and serves its octets, a value of
+  300 octets as strings of 255 and 45; a double quote is an octet like any other, so `"two words"`
+  sent with the quotes is served with them; every `data` with a backslash is refused (`422`, "Data
+  does not support newlines"). The client reads and writes `data` as the value at both levels
+  (`txt_plain_only` is false) and refuses a value with a backslash, one that is not UTF-8, an empty
+  value and a control character (the TXT value operations before any request, `set_rrset` after its
+  read and before any write). A probe of 2026-12-07 settled the last forms: a space at the start or
+  at the end, and two spaces in a row, are stated back and served as sent, so the client writes
   them; an empty `data` is refused (`422`, "Data can't be blank"); a tab is stated back as sent and
   served without it (`a<TAB>b` as `atb`), so control characters stay refused. Names are stated
   relative to the domain, in lower case whatever case they were sent in, and `@` for the domain
   itself; host names in values absolute without the final dot, in lower case; a CAA `issue` value
   without the dot it was sent with; the records of one name in the order they were created. The name
   servers serve the TTL as stored (30, 86401 and 2147483647 were asked; a record created without a
-  TTL is served with 1800).
+  TTL is served with 1800). A probe of 2026-12-08: edits of NS, CNAME and CAA `issue` without `data`
+  are refused like MX; the listing's `name` filter is exact; CR and other control characters in TXT
+  are served altered. A second probe the same day found CAA `issue ";"` and `issuewild ";"` and an
+  SRV "no service" (priority, weight and port 0, target `.`) served by the three name servers as
+  sent, so the client writes those forms (`;` without the final dot of a domain name); the root as
+  any other SRV target and as an MX exchange stays refused (the API refuses a null MX).
 - `vk_cloud`. Two zones of the project with one name and different identifiers are `Error::Config`
   (section 3.8; lego takes the first match); no setting selects one. The documented update (`PUT`)
   carries no TTL and, for A, AAAA and SRV, no value, so a replacement deletes and creates records,
@@ -741,29 +837,30 @@ Behavior that the design fixes because the generic sections cannot:
   around it (`\"`, `\\`, `\DDD` for every octet outside printable ASCII), and the name servers serve
   the octets that were sent. It removes spaces at the ends of a value, lists a value that ends with
   a quote without that quote, and refuses 300 characters. The client therefore sends the value
-  itself at both levels and decodes the listed form, and refuses before any request a value with
-  white space at either end, with a quote at its end, with a control character, that is empty,
-  longer than 255 octets or not UTF-8; `txt_plain_only` is false and the client's own check does the
-  refusing. A listed text that is not in the escaped form (an unescaped quote, a lone backslash at
-  the end) is non-canonical data at record level and a value of nobody in the TXT value operations.
-  Names inside values: a CNAME target and an MX exchange sent without the trailing dot are stored
-  with a dot appended, as absolute names; the client sends the absolute name with the dot and reads
-  either. NS is written and read in the field `target`. A CAA value is sent and listed without
-  quotes around it and served as the property value; the documentation describes it between quotes
-  and says the edit request has no CAA fields, so a CAA record is still never edited: a TTL change
-  of a CAA set that stays is refused, and its values are replaced by creates and deletes. A CNAME is
-  replaced in place by the edit call. An edit that changes only a TTL states the record's value
-  again: for a TXT record the decoded value, not the escaped text of the listing, and a TXT record
-  whose listed text cannot be decoded is not edited (`InvalidInput` before any request). TTL:
-  required in every create (`400` without one), 0 to 2147483647 accepted. A create of a record that
-  exists already is refused with the same `400` and generic message as an invalid record, so a
-  create that is refused is followed by a new read of the name, and counts as done when the value is
-  there. Paging: the client asks for 1000 records a page (accepted; the API's own default is 10, not
-  the documented 50) and reads a listing again, three times in all, when its pages repeat a record
-  or do not hold the `total` they state. The name servers served a new rrset after two to more than
-  thirteen minutes, and a deleted one for up to about thirteen minutes after its delete
-  (2026-12-07), each name standing for several machines that are not updated together; the default
-  propagation timeout is 1200 s.
+  itself at both levels and decodes the listed form, and refuses (the TXT value operations before
+  any request, `set_rrset` after its read and before any write) a value with white space at either
+  end, with a quote at its end, with a control character, that is empty, longer than 255 octets or
+  not UTF-8; `txt_plain_only` is false and the client's own check does the refusing. A listed text
+  that is not in the escaped form (an unescaped quote, a lone backslash at the end) is non-canonical
+  data at record level and a value of nobody in the TXT value operations. Names inside values: a
+  CNAME target and an MX exchange sent without the trailing dot are stored with a dot appended, as
+  absolute names; the client sends the absolute name with the dot and reads either. NS is written
+  and read in the field `target`. A CAA value is sent and listed without quotes around it and served
+  as the property value; the documentation describes it between quotes and says the edit request has
+  no CAA fields, so a CAA record is still never edited: a TTL change of a CAA set that stays is
+  refused, and its values are replaced by creates and deletes. A CNAME is replaced in place by the
+  edit call. An edit that changes only a TTL states the record's value again: for a TXT record the
+  decoded value, not the escaped text of the listing, and a TXT record whose listed text cannot be
+  decoded is not edited (`InvalidInput` after the read and before any write). TTL: required in every
+  create (`400` without one), 0 to 2147483647 accepted. A create of a record that exists already is
+  refused with the same `400` and generic message as an invalid record, so a create that is refused
+  is followed by a new read of the name, and counts as done when the value is there. Paging: the
+  client asks for 1000 records a page (accepted; the API's own default is 10, not the documented 50)
+  and reads a listing again, three times in all, when its pages repeat a record or do not hold the
+  `total` they state. The name servers served a new rrset after two to more than thirteen minutes,
+  and a deleted one for up to about thirteen minutes after its delete (2026-12-07), each name
+  standing for several machines that are not updated together; the default propagation timeout is
+  1680 s, twice the longest wait seen to end (828 s), in whole minutes.
 - `yandex_cloud`. The strict write must repeat the existing set exactly, including fields this crate
   does not model, so the client keeps the JSON object it read and sends that object as the deletion.
   TTL travels as a JSON string. What follows was observed against the live API on 2026-12-06 (a
@@ -823,6 +920,17 @@ Behavior that the design fixes because the generic sections cannot:
   spellings is refused as a duplicate. TLSA is served by the name servers as written.
   `live_yandex_cloud_assumptions` passed on the live API with the absolute names, the TXT escapes
   and TLSA.
+- Yandex Cloud, standard probes of 2026-12-07 (additions to the two notes above; section 13.4, item
+  17, has the details). NS, PTR, SVCB and ANAME values without the trailing dot are served absolute
+  and are now read as the canonical absolute name; `@` is refused as CNAME, ANAME, NS, PTR and MX
+  data and accepted as an SRV and SVCB target, served as the root, and is read so for SRV, SVCB and
+  HTTPS. CAA tags beyond the documentation's five, SVCB and HTTPS `ech` and numbered keys are stored
+  and served as sent and are now written; `echconfig` is served as `ech` and read so; a CAA
+  backslash is served dropped and is still not sent. TXT strings that touch (`"a"b`) are two
+  strings. An addition over the account's quota of record sets is `429`, code 8, with a
+  `QuotaFailure` detail and no `Retry-After`: the client reports it as `Error::Rejected` (a
+  permanent refusal) through the transport's `not_rate_limit` hook, not as a rate limit. One request
+  takes at most 1000 additions; the client sends one.
 - `azure_dns`. Azure Resource Manager (`management_url`, default `https://management.azure.com`),
   API version `2018-05-01` (the only stable one; lego's `armdns` v1.2.0 uses it), every path below
   `/subscriptions/{subscription_id}/resourceGroups/{resource_group}/providers/Microsoft.Network/dnsZones`.
@@ -887,12 +995,21 @@ Behavior that the design fixes because the generic sections cannot:
   reads the first page of the domain listing and each domain. The message is `detail`, else the
   strings of the body; no machine-readable error code is documented for these calls, so errors carry
   no `ProviderCode`. `429` with `Retry-After` is handled by the transport (reads repeated when the
-  wait is at most 30 s, writes end with `RateLimited`); the client does not pace requests. TTL 1 to
-  86400 is accepted by the client; the floor is the zone's `minimum_ttl`, set by the provider per
-  domain and not read ahead, so a lower TTL costs one write and comes back `Rejected`; default 3600
-  (the documentation's "common choice", lego's default). Token policies restrict writes while reads
-  stay allowed, so `check` can pass for a token that may not write; a token's `allowed_subnets` may
-  refuse requests from other addresses (answer not documented). Bulk writes are not used.
+  wait is at most 30 s, writes end with `RateLimited` with the wait and `maybe_applied` false). The
+  documented limits (rate-limits page, per account unless stated, sliding windows): reads 10 a
+  second and 50 a minute; rrset writes 2 a second, 15 a minute, 100 an hour and 300 a day per
+  domain; 2000 requests a day per user. Writes to one domain are spaced by `min_write_interval_ms`
+  (a `RateGate` per domain, section 5.7), 5000 ms by default: 12 writes a minute, three below the
+  per-minute limit, as margin for requests that arrive closer together than they were sent. Reads
+  are not spaced: an operation is one read and at most one write, so a paced series reads well below
+  50 a minute, and a short read throttle is waited out by the transport. No spacing keeps a client
+  within 100 writes an hour (at the default pace that many take about 8 minutes) or 300 a day; past
+  them a write ends with `RateLimited` and the provider's wait. TTL 1 to 86400 is accepted by the
+  client; the floor is the zone's `minimum_ttl`, set by the provider per domain and not read ahead,
+  so a lower TTL costs one write and comes back `Rejected`; default 3600 (the documentation's
+  "common choice", lego's default). Token policies restrict writes while reads stay allowed, so
+  `check` can pass for a token that may not write; a token's `allowed_subnets` may refuse requests
+  from other addresses (answer not documented). Bulk writes are not used.
 - `dnsimple`. Every path starts with the numeric account: `account_id` from the settings, or for an
   account token the account of `GET /whoami`, read on the first call that needs it and kept for the
   client's life. A user token without `account_id` is `Config`; only `check` compares `account_id`
@@ -1107,24 +1224,32 @@ Behavior that the design fixes because the generic sections cannot:
   be true) and looks each domain up with `/domain/listAll?domain=`: a domain with `apiAccess` 0 is
   not found (with a detail), one with `notLocal` 1 is found with a warning that writes are stored
   but not published. `list_zones` pages `/domain/listAll` by offset; a page of fewer than 1000
-  domains ends it, a repeated page is `Protocol`. TTL from 600 (the documentation's minimum, not
-  lego's 300) to 86400: no maximum is documented, and the live API refused 86401 and every larger
-  value tried (observed on 2026-12-06, `porkbun/config.rs`); the default `ttl` is 600, and a create
-  always carries a TTL, since without one the provider applies the account's minimum. TXT, observed
-  against the live API on 2026-12-07 (probes of plain requests): `content` is stored and stated back
-  as sent; content in double quotes is served by zone-file rules (several strings, `\"`, `\\`,
-  `\DDD`, raw UTF-8, spaces inside kept); content without quotes is served as one string split every
-  255 octets, a `"` as it is, a backslash an escape (`a\b` served `ab`), and spaces at its ends
-  dropped on store. The client writes every value as its canonical text (quoted strings of at most
-  255 octets with `\"`, `\\` and `\DDD`) at both levels, reads both forms by those rules, and
-  refuses before any write what was not observed: an empty value, a control octet, octets above 0x7E
-  that are not UTF-8 text (`txt_plain_only` is false). Observed on 2026-12-07 (the live tests and
-  probes of plain requests): a create of a record that exists is refused with
-  `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD` (the documentation names
-  `DUPLICATE_RECORD`), which the client confirms by a read like the documented code, so that two
-  writers adding one TXT value both succeed; the rate limit is a 503 with the HTML page of the
-  provider's proxy and no stated wait (8 requests in about 2 seconds were taken), which the client
-  treats as a rate-limit answer; the apex NS set the API lists is not the one the name servers
-  serve. The client spaces its requests by `min_request_interval_ms`, 1000 by default: one request a
-  second is the only rate observed to hold (three series of 60, on 2026-12-07); 0 turns the spacing
-  off.
+  domains ends it, a repeated page is `Protocol`. TTL from 60 (what the live account stored; the
+  documentation calls 600 typical, lego sends 300) to 86400: no maximum is documented, and the live
+  API refused 86401 and every larger value tried (observed on 2026-12-06, `porkbun/config.rs`); the
+  default `ttl` is 600, and a create always carries a TTL, since without one the provider applies
+  the account's minimum. TXT, observed against the live API on 2026-12-07 (probes of plain
+  requests): `content` is stored and stated back as sent; content in double quotes is served by
+  zone-file rules (several strings, `\"`, `\\`, `\DDD`, raw UTF-8, spaces inside kept); content
+  without quotes is served as one string split every 255 octets, a `"` as it is, a backslash an
+  escape (`a\b` served `ab`), and spaces at its ends dropped on store. The client writes every value
+  as its canonical text (quoted strings of at most 255 octets with `\"`, `\\` and `\DDD`) at both
+  levels, reads both forms by those rules, and refuses before any write what was not observed: an
+  empty value, a control octet, octets above 0x7E that are not UTF-8 text (`txt_plain_only` is
+  false). Observed on 2026-12-07 (the live tests and probes of plain requests): a create of a record
+  that exists is refused with `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD` (the
+  documentation names `DUPLICATE_RECORD`), which the client confirms by a read like the documented
+  code, so that two writers adding one TXT value both succeed; the rate limit is a 503 with the HTML
+  page of the provider's proxy and no stated wait (8 requests in about 2 seconds were taken), which
+  the client treats as a rate-limit answer; the apex NS set the API lists is not the one the name
+  servers serve. The client spaces its requests by `min_request_interval_ms`, 1000 by default: one
+  request a second is the only rate observed to hold (three series of 60, on 2026-12-07); 0 turns
+  the spacing off. Probes of plain requests on 2026-12-07 and 2026-12-08 settled the rest: the
+  client writes SSHFP, HTTPS and SVCB (alias and service mode, `mandatory`, `alpn`, `port`,
+  `ipv4hint`), a null MX, an SRV "no service" and CAA with any tag and values with `;`, spaces,
+  backslashes and UTF-8; TXT control octets, the octet 0 included, and octets that are not UTF-8 as
+  `\DDD`; it reads every TXT form tried as served; a change of only an MX or SRV priority is an edit
+  in place; it refuses an MX or NS target that reads as an IPv4 address (the API refused it) and
+  takes TTLs from 60 (what the account stored, and its name servers served on 2026-12-08). ALIAS (a
+  CNAME to the provider, refused next to other data) and DS (no text form in the record model;
+  stored and served at a delegation) stay unwritten.

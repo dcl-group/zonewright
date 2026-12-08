@@ -34,8 +34,21 @@
 //! RRsets, "Bulk Operations"; nrdcg `records.go` sends `"subname"` without `omitempty`). A
 //! wildcard owner's `*` is percent-encoded (`%2A`) in a path, which a server decodes before it
 //! routes: an assumption, not observed against the live API.
+//!
+//! Rate limits ([Rate limits], read 2026-12-08, "API Request Throttling"; per account unless
+//! stated, enforced "in a sliding-window fashion", all rates of a scope at once): reads
+//! (`dns_api_cheap`) 10 a second and 50 a minute; rrset writes (`dns_api_per_domain_expensive`)
+//! 2 a second, 15 a minute, 100 an hour and 300 a day per domain; any request of the user
+//! (`user`) 2000 a day. A throttled request is answered `429 Too Many Requests`, with the number
+//! of seconds to wait in `Retry-After` and a human-readable explanation with that wait in the
+//! body. The transport maps it (`http/retry.rs`): a read is repeated after a stated wait of at
+//! most 30 s, within its bounded attempts; a write is sent once and ends as
+//! `Error::RateLimited` with the wait, `maybe_applied` false (a `4xx` refusal). Writes to one
+//! domain are spaced by `min_write_interval_ms` (`WriteGates`); reads are not spaced.
 
-use std::sync::{Mutex, PoisonError};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use reqwest::{Method, Url};
 use serde::de::DeserializeOwned;
@@ -45,7 +58,7 @@ use serde_json::Value;
 use crate::error::Error;
 use crate::http::pager::{self, Page};
 use crate::http::url::UrlBuilder;
-use crate::http::{Endpoint, Http, Request, Response};
+use crate::http::{Endpoint, Http, RateGate, Request, Response};
 use crate::name::DomainName;
 use crate::redact::Detail;
 
@@ -132,10 +145,38 @@ pub(super) enum Written {
     Refused(Error),
 }
 
-/// The client's handle on the API: the transport and the endpoint.
+/// The client's handle on the API: the transport, the endpoint and the pacing of writes.
 pub(super) struct Api {
     http: Http,
     base: Endpoint,
+    writes: WriteGates,
+}
+
+/// The pacing of writes: one [`RateGate`] per domain, as the provider counts writes per domain
+/// (`config.rs`, `DEFAULT_WRITE_INTERVAL_MS`). A domain's gate is made at its first write and
+/// kept for the life of the client; there is one per domain the client has written to.
+struct WriteGates {
+    /// Zero: no pacing.
+    interval: Duration,
+    gates: Mutex<HashMap<DomainName, Arc<RateGate>>>,
+}
+
+impl WriteGates {
+    /// Waits until a write to `zone` may be sent. The wait is a safe point of a stop (design
+    /// section 3.9): a stop ends it with `Error::Stopped`, and nothing is sent.
+    async fn wait(&self, zone: &DomainName) -> Result<(), Error> {
+        if self.interval.is_zero() {
+            return Ok(());
+        }
+        let gate = {
+            let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
+            gates
+                .entry(zone.clone())
+                .or_insert_with(|| Arc::new(RateGate::new(self.interval)))
+                .clone()
+        };
+        gate.wait().await
+    }
 }
 
 impl std::fmt::Debug for Api {
@@ -157,9 +198,16 @@ pub(super) fn subname<'a>(zone: &DomainName, name: &'a DomainName) -> Result<&'a
 }
 
 impl Api {
-    /// The API at `base`.
-    pub(super) fn new(http: Http, base: Endpoint) -> Api {
-        Api { http, base }
+    /// The API at `base`, with writes to one domain spaced by `write_interval`.
+    pub(super) fn new(http: Http, base: Endpoint, write_interval: Duration) -> Api {
+        Api {
+            http,
+            base,
+            writes: WriteGates {
+                interval: write_interval,
+                gates: Mutex::new(HashMap::new()),
+            },
+        }
     }
 
     /// The first page of the domain listing: a request that every valid token can make,
@@ -303,10 +351,9 @@ impl Api {
             records,
         };
         let url = self.zone_url(zone).path("/rrsets/").build()?;
-        let response = self
-            .http
-            .send(&Request::new(Method::POST, url).json(&body)?)
-            .await?;
+        let request = Request::new(Method::POST, url).json(&body)?;
+        self.writes.wait(zone).await?;
+        let response = self.http.send(&request).await?;
         Ok(self.written(&response))
     }
 
@@ -330,10 +377,9 @@ impl Api {
     ) -> Result<Written, Error> {
         let url = self.rrset_url(zone, subname(zone, name)?, rtype)?;
         let body = RrsetChange { ttl, records };
-        let response = self
-            .http
-            .send(&Request::new(Method::PATCH, url).json(&body)?)
-            .await?;
+        let request = Request::new(Method::PATCH, url).json(&body)?;
+        self.writes.wait(zone).await?;
+        let response = self.http.send(&request).await?;
         Ok(self.written(&response))
     }
 
@@ -349,7 +395,9 @@ impl Api {
         rtype: &str,
     ) -> Result<Written, Error> {
         let url = self.rrset_url(zone, subname(zone, name)?, rtype)?;
-        let response = self.http.send(&Request::new(Method::DELETE, url)).await?;
+        let request = Request::new(Method::DELETE, url);
+        self.writes.wait(zone).await?;
+        let response = self.http.send(&request).await?;
         Ok(self.written(&response))
     }
 

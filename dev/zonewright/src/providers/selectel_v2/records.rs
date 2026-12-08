@@ -116,15 +116,20 @@
 //!   of them the API first stated in a refusal (`no-default-alpn`, `ech`, `keyNNNNN`) and then
 //!   accepted from the client. Every other value is not sent
 //!   ([`RrsetBase::can_send`] is false, `Error::InvalidInput`): an `alpn` identifier with a
-//!   character other than a letter, a digit, `/` and `.`, a `keyNNNNN` value of anything but
-//!   letters and digits, and parameters in alias mode. An rrset that already holds such a
-//!   record keeps it, written back exactly as the API returned it (design section 11.2).
+//!   character other than a letter, a digit, `/`, `.` and `-`, a `keyNNNNN` value of anything
+//!   but letters, digits, `-` and spaces, and parameters in alias mode, which the API refuses.
+//!   An rrset that already holds such a record keeps it, written back exactly as the API
+//!   returned it (design section 11.2).
 //! - CAA. Canonical CAA text has the value quoted, with the escapes of TXT content; the API
 //!   accepted and served a value with `\"` inside, so every CAA value is written as its
 //!   canonical text.
-//! - Escapes in names. A name with a label that needs an escape was not part of any
-//!   observation: a value with one is not sent unless the rrset already holds a record with
-//!   it, as above.
+//! - Escapes in names. Observed against the live API of Selectel on 2026-12-08 (a probe of
+//!   plain requests): a CNAME target with an escaped dot in a label, `a\.b.example.net.`, is
+//!   accepted, listed as sent and served; an owner name with such a label is refused with 400,
+//!   "Spaces are not allowed in DNS names". So a CNAME target whose only escapes are `\.` is
+//!   written as its canonical text; an owner name with an escape cannot be asked for, since
+//!   `DomainName` does not take one. Any other value with an escape in a name is not sent unless
+//!   the rrset already holds a record with it, as above.
 //! - Types. SOA is read-only: "created automatically ... cannot be edited or deleted"
 //!   (<https://docs.selectel.ru/en/networks-services/dns/records/add-record/>); its content form
 //!   is not documented, which is harmless for a type that is only read: text the parser refuses
@@ -222,12 +227,16 @@ pub(super) fn read_content(zone: &DomainName, rtype: RecordType, content: &str) 
 /// The API's text for a value of type `rtype`, or `None` when the client cannot send it (see
 /// the module documentation): non-canonical data; an HTTPS or SVCB value outside the forms of
 /// [`svcb_content`]; and, for every type but TXT and CAA, canonical text with a backslash
-/// escape, which only a name with an unusual label has.
+/// escape, which only a name with an unusual label has, but a CNAME target whose escapes are
+/// all `\.`.
 // Observed against the live API of Selectel on 2026-12-06 (creates of TXT and CAA rrsets, then
 // the listing and the name servers): canonical TXT text with `\"`, `\\` and `\DDD` is accepted,
 // listed back unchanged and served as the octets it denotes, and so is the CAA value
-// `0 issue "ca.example.net; account=\"x\""`. `\\` and `\DDD` inside a CAA value were not sent;
-// they are written as in TXT content, the same quoted string. No name with an escape was sent.
+// `0 issue "ca.example.net; account=\"x\""`.
+// Observed against the live API of Selectel on 2026-12-07 (`live_selectel_v2_assumptions`, the
+// runs that passed): the CAA value `0 issue "ca.example.net; x=back\\slash-caf\195\169"`,
+// written as in TXT content, was accepted, read back equal and served by every name server. No
+// name with an escape was sent.
 pub(super) fn write_content(rtype: RecordType, data: &RecordData) -> Option<String> {
     if !data.is_canonical() {
         return None;
@@ -238,7 +247,23 @@ pub(super) fn write_content(rtype: RecordType, data: &RecordData) -> Option<Stri
     if rtype == RecordType::HTTPS || rtype == RecordType::SVCB {
         return svcb_content(data);
     }
-    (!data.as_str().contains('\\')).then(|| data.as_str().to_owned())
+    let text = data.as_str();
+    if rtype == RecordType::CNAME && only_escaped_dots(text) {
+        return Some(text.to_owned());
+    }
+    (!text.contains('\\')).then(|| text.to_owned())
+}
+
+/// True when every backslash in `text` escapes a dot (`\.`), the one escape inside a name the
+/// API was seen to take (a CNAME target, observed on 2026-12-08; see the module documentation).
+fn only_escaped_dots(text: &str) -> bool {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.next() != Some('.') {
+            return false;
+        }
+    }
+    true
 }
 
 /// HTTPS or SVCB data in the API's spelling, or `None` for a value whose spelling at the API
@@ -247,7 +272,7 @@ pub(super) fn write_content(rtype: RecordType, data: &RecordData) -> Option<Stri
 ///
 /// | Parameter         | Written as                                              |
 /// | ----------------- | ------------------------------------------------------- |
-/// | `mandatory`       | `mandatory=<key>,<key>`, keys by name                   |
+/// | `mandatory`       | `mandatory=<key>,<key>`, by name or as `keyNNNNN`       |
 /// | `alpn`            | `alpn=<id>,<id>`, unquoted                              |
 /// | `no-default-alpn` | `no-default-alpn`                                       |
 /// | `port`            | `port=<number>`                                         |
@@ -256,11 +281,11 @@ pub(super) fn write_content(rtype: RecordType, data: &RecordData) -> Option<Stri
 /// | `ipv6hint`        | `ipv6hint=<address>,<address>`                          |
 /// | `keyNNNNN`        | `keyNNNNN="<value>"`, quoted                            |
 ///
-/// An `alpn` identifier is written when it is made of ASCII letters, digits, `/` and `.`, and a
-/// `keyNNNNN` value when it is made of ASCII letters and digits.
+/// An `alpn` identifier is written when it is made of ASCII letters, digits, `/`, `.` and `-`,
+/// and a `keyNNNNN` value when it is made of ASCII letters, digits, `-` and spaces.
 ///
-/// Not written: an `alpn` identifier or a `keyNNNNN` value with any other octet, a `mandatory`
-/// list that names a `keyNNNNN`, a name with an escaped label, and parameters in alias mode.
+/// Not written: an `alpn` identifier or a `keyNNNNN` value with any other octet, a name with an
+/// escaped label, and parameters in alias mode, which the API refuses.
 // Observed against the live API of Selectel on 2026-12-06 (creates of HTTPS and SVCB rrsets in
 // two probes and one run of the live tests, the listing, and the zone's name servers). Accepted
 // and listed as sent: `1 svc.example.net. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1`,
@@ -280,10 +305,20 @@ pub(super) fn write_content(rtype: RecordType, data: &RecordData) -> Option<Stri
 // the run that passed): `1 . alpn=h2 no-default-alpn`, `1 . ech="<base64>"` and
 // `1 . key65000="abc"` sent by the client were accepted, read back and served by every name
 // server, as the spellings the API stated for `"hello"`, for names with the trailing dot and for
-// `1 . alpn=h2` were each accepted when sent. Also not sent
-// themselves: several keys in `mandatory`, several `ipv6hint` addresses (lists of `alpn`
-// identifiers and of `ipv4hint` addresses were), and a `keyNNNNN` value other than `abc`, which
-// is why only letters and digits are written there. Parameters in alias mode were not sent.
+// `1 . alpn=h2` were each accepted when sent.
+// Observed against the live API of Selectel on 2026-12-07 (`live_selectel_v2_assumptions`, the
+// runs that passed): `1 . mandatory=alpn,port alpn=h2 port=443`,
+// `2 . ipv6hint=2001:db8::1,2001:db8::2` and `2 . key65001="zw9Live"` sent by the client were
+// accepted, read back and served.
+// Observed against the live API of Selectel on 2026-12-08 (a probe of plain requests, the
+// listing and the zone's four name servers): `1 . alpn=h3-29`, `1 . alpn=h3-29,h2`,
+// `1 . key65000="a-b"`, `1 . key65000="a b"` and `1 . mandatory=key65000 key65000="x"` are
+// accepted, listed as sent and served (`alpn="h3-29"`, `key65000="a b"`); `1 . alpn="h3-29"` is
+// refused with 422, "parsed as '1 . alpn=h3-29'", and the order `key65000=... mandatory=...`
+// with "parsed as '1 . mandatory=key65000 key65000=\"x\"'". Parameters in alias mode are refused
+// with 422 (`0 alias.example.net. port=443` with the text "' port=443'", and an HTTPS one
+// alike), so the client does not send them. Other octets in an `alpn` identifier or a
+// `keyNNNNN` value were not sent.
 fn svcb_content(data: &RecordData) -> Option<String> {
     let svcb = Svcb::from_data(data).ok()?;
     let target = svcb.target.to_string();
@@ -295,15 +330,17 @@ fn svcb_content(data: &RecordData) -> Option<String> {
         out.push(' ');
         match param {
             SvcParam::Mandatory(keys) => {
-                let names = keys
+                let names: Vec<String> = keys
                     .iter()
-                    .map(|&key| svc_key_name(key))
-                    .collect::<Option<Vec<&str>>>()?;
+                    .map(|&key| {
+                        svc_key_name(key).map_or_else(|| format!("key{key}"), str::to_owned)
+                    })
+                    .collect();
                 out.push_str("mandatory=");
                 out.push_str(&names.join(","));
             }
             SvcParam::Alpn(ids) => {
-                let plain = |b: &u8| b.is_ascii_alphanumeric() || *b == b'/' || *b == b'.';
+                let plain = |b: &u8| b.is_ascii_alphanumeric() || matches!(*b, b'/' | b'.' | b'-');
                 let ids = ids
                     .iter()
                     .map(|id| {
@@ -334,7 +371,8 @@ fn svcb_content(data: &RecordData) -> Option<String> {
                 out.push_str(&list.join(","));
             }
             SvcParam::Other { key, value } => {
-                if value.is_empty() || !value.iter().all(u8::is_ascii_alphanumeric) {
+                let plain = |b: &u8| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b' ');
+                if value.is_empty() || !value.iter().all(plain) {
                     return None;
                 }
                 let value = std::str::from_utf8(value).ok()?;

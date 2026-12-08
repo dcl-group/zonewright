@@ -127,5 +127,7 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    check_and_list_zones_cancel_safe: true,
+    staged_changes: false,
     provider_added_records: &[],
 };

@@ -33,8 +33,10 @@
 //!   denied transfer without a TSIG record (Knot DNS answers NOTAUTH and leaves the key out,
 //!   `process_query_acl_check` in `src/knot/nameserver/process_query.c`,
 //!   <https://gitlab.nic.cz/knot/knot-dns/-/blob/master/src/knot/nameserver/process_query.c>,
-//!   read on 2026-11-16) gives `Error::Protocol`: an unsigned error is not believed. A TSIG error
-//!   of the first message is `Error::Auth` as for every other request (`transport.rs`).
+//!   read on 2026-11-16; observed from Knot DNS 3.4.6 and PowerDNS 4.9.20 on 2026-12-08) is
+//!   taken as the request's refusal, `Error::Auth` unverified, as every unsigned NOTAUTH or
+//!   REFUSED is (`transport::verdict_error`); it cannot turn into records. A TSIG error of the first message is `Error::Auth` as for every other request
+//!   (`transport.rs`).
 //! - TSIG (RFC 8945 section 5.3.1): [`tsig::Stream`] verifies each message; the first and the
 //!   last message must be signed, at most 99 in a row may be unsigned. A message that fails is
 //!   the end of the transfer: the connection is closed and nothing of it is returned. Such a
@@ -62,6 +64,8 @@
 //!   2.3: no endless cycle of retries). In the worst case a listing therefore takes three times
 //!   [`DEADLINE_FACTOR`] times `ContextOptions::request_timeout`, plus the connects and the
 //!   back-off: about 30 minutes at the default of 30 s.
+//! - Stop (design section 3.9): under a `Stoppable` a fired stop ends the transfer before each
+//!   attempt, during the back-off and while an attempt is in flight (a transfer only reads).
 //! - Tracing: one `DEBUG` event per attempt, target `zonewright::rfc2136`, with the operation
 //!   `transfer`, the attempt, the RCODE of the first message when its TSIG verified, and the
 //!   duration.
@@ -76,6 +80,7 @@ use crate::error::Error;
 use crate::name::DomainName;
 use crate::record::{RecordData, RecordType};
 use crate::redact::Detail;
+use crate::stop;
 
 use super::transport::{
     MAX_ATTEMPTS, TARGET, Transport, backoff, framed, io_error, protocol, transient, unix_now,
@@ -173,9 +178,32 @@ pub(super) async fn transfer(
     let request = wire::Builder::query(zone, TYPE_AXFR).finish()?;
     let mut attempt = 1;
     loop {
+        // A safe point before every attempt (design section 3.9, rule 3).
+        stop::before_request()?;
         let started = Instant::now();
         let mut first_rcode = None;
-        let result = transfer_once(transport, zone, &request, limits, &mut first_rcode).await;
+        // A transfer is a read: outside a settling section it is abandoned, connect included,
+        // when the stop fires.
+        let once = transfer_once(transport, zone, &request, limits, &mut first_rcode);
+        let result = if stop::cuts_reads() {
+            stop::interruptible(stop::at::READ, once).await
+        } else {
+            Ok(once.await)
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(stopped) => {
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                tracing::debug!(
+                    target: TARGET,
+                    op = "transfer",
+                    attempt,
+                    elapsed_ms,
+                    "provider request"
+                );
+                return Err(stopped);
+            }
+        };
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match first_rcode {
             Some(rcode) => tracing::debug!(
@@ -197,7 +225,7 @@ pub(super) async fn transfer(
         if !matches!(result, Err(Error::Transient { .. })) || attempt >= MAX_ATTEMPTS {
             return result;
         }
-        tokio::time::sleep(backoff(attempt)).await;
+        stop::pause(stop::at::REPEAT, backoff(attempt)).await?;
         attempt += 1;
     }
 }

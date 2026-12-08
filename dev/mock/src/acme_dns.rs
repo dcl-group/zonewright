@@ -41,7 +41,7 @@
 //! ```
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
-//! [`AcmeDnsMock::changes`], and a [`link`](crate::link::link) serves them over DNS. The zone is
+//! [`AcmeDnsMock::changes`], and a `link::link` serves them over DNS. The zone is
 //! the server's own domain ([`Seed::domain`]); published is, per registration, the TXT rrset at
 //! its `fulldomain` (`<subdomain>.<domain>`) with the values of its two slots, each as one quoted
 //! character-string, a value held in both slots once, without a TTL (the mock does not model the

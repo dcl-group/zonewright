@@ -725,6 +725,7 @@ impl Api {
                 // The action's `code` is its machine-readable code (the reference, Actions).
                 let provider_code = self.http.scrubber().code(&code);
                 PollStep::Failed(Error::Rejected {
+                    reason: None,
                     status: None,
                     detail: self
                         .http

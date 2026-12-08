@@ -76,6 +76,23 @@
 //! - Edit and delete. An edit of an A record with a new `ttl` is `200` with the record; a
 //!   delete is `200` with `{}`.
 //!
+//! - Probes of 2026-12-07 (evening). A TXT `text` that is empty or only spaces is "text
+//!   missing"; a tab at its ends is removed as a space is; a tab, a newline and U+0001 inside
+//!   are stored and listed as `\009`, `\010`, `\001`; a text of more than 255 octets is
+//!   refused with the generic message (255 octets taken); a text ending with two quotes loses
+//!   only its last one in the listing. A CAA `value` with a backslash or a quote inside is
+//!   stored and listed escaped; a `flag` of 256 is "flag invalid", 2 to 255 are taken. An SRV and
+//!   an NS `target` without the trailing dot get one appended; `.` is taken as a CNAME `target`,
+//!   an MX `exchange` and an SRV `target`. A second A record with the value of an existing one
+//!   and another TTL is refused as a duplicate. An MX `preference` and an SRV `port` of 65536,
+//!   an A `address` `::1` and an AAAA `address` `192.0.2.1` are refused with the generic
+//!   message. A `ttl` that is a string other than digits is refused with the message of a
+//!   fraction. The listing ignores `name` and `type` in the query; the domain listing without
+//!   `perPage` gives 10 a page. An edit of an unknown or a deleted record is `404` with code 5. A
+//!   `recordId` in a path that is not a number is ``Ошибка проверки поля "record_id": Значение
+//!   должно быть целым числом.`` (seen for a delete). A TXT create with the name `@` (2026-12-08)
+//!   writes at the domain itself, listed as `@`.
+//!
 //! # Invented
 //!
 //! Answers this mock invents because neither the documentation nor an observation settles
@@ -83,35 +100,20 @@
 //! one of them proves only how the client handles that answer, not that the provider gives it:
 //!
 //! - the DNS endpoints refuse a domain that is not delegated with `400` and the generic
-//!   message;
-//! - a create or an edit with the name `@` writes at the domain itself (the listing states the
-//!   records there so, and the help page of the console's DNS editor,
-//!   <https://yandex.ru/support/yandex-360/business/admin/ru/domains/dns/a.md>, enters the main
-//!   domain as `@`; no such request was observed); an empty name is refused;
-//! - the generalization of the single TXT observations: every text that ends with a quote
-//!   loses exactly that one character in the listing; a text longer than 255 octets is refused
-//!   (300 characters were; the limit itself was not looked for); a text that is empty after
-//!   the spaces at its ends are removed is refused; only spaces are removed, no other white
-//!   space;
-//! - an SRV `target` without a trailing dot gets one appended, as the CNAME's does (only a
-//!   target with the dot was sent to the live API);
-//! - the checks of the type fields, each refused with `400` and the generic message unless
-//!   noted: A `address` an IPv4 address (observed for a text that is no address), AAAA `address`
-//!   an IPv6 address, CNAME and SRV a `target` ("target missing" without one, as for NS), MX an
-//!   `exchange` and a `preference` 0 to 65535, TXT a `text`, SRV `priority`, `weight`, `port`
-//!   0 to 65535 each, CAA `flag` 0 to 255 ("flag invalid" otherwise) and a non-empty `value`
-//!   without a backslash ("value invalid"; how the API takes a backslash is unknown); a field of
-//!   another type than the record's;
-//! - a `ttl` that is a string other than digits is "invalid ttl";
-//! - a duplicate is a record of the same type and name whose fields are all equal after the
-//!   changes above, whatever its TTL; an edit that would make a record equal to another one is
-//!   refused like a duplicate create;
+//!   message (the organization of the live runs held no such domain: mock-only);
+//! - an edit with the name `@` writes at the domain itself, as a create does (observed for a
+//!   TXT create on 2026-12-08); an empty name is refused;
+//! - the generalization of the TXT observations to the white space not tried: newlines and
+//!   other white space at the ends are kept (only spaces and tabs are removed);
+//! - a CAA `value` outside ASCII is stored as given (the live API stores its A-label; the client
+//!   never sends one);
+//! - CNAME and SRV without a `target` are "target missing", as NS is; a field of another type
+//!   than the record's is refused with the generic message;
+//! - an edit that would make a record equal to another one is refused like a duplicate create;
 //! - an edit replaces the record's type, name, TTL and fields with those of the body, under the
 //!   same checks as a create, and keeps its identifier; an unknown identifier is `404`;
-//! - the listing has no filter, so `type` and `name` in the query are ignored;
-//! - the domain listing without `perPage` gives 10 a page;
-//! - `pages` is at least 1, also for an empty listing;
-//! - a `recordId` in a path that is not a number is `400`;
+//! - `pages` is at least 1, also for an empty listing (a domain without records was not seen);
+//! - the answer to a `recordId` that is not a number in the path of an edit is that of a delete;
 //! - the `requestId` of an error is a counter.
 //!
 //! A test holds a [`Yandex360Mock`]. It dereferences to the [`MockServer`], so the request log
@@ -130,7 +132,7 @@
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`Yandex360Mock::changes`], the records of one name and type grouped into one rrset, and a
-//! [`link`](crate::link::link) serves them over DNS. Only delegated domains are published: the
+//! `link::link` serves them over DNS. Only delegated domains are published: the
 //! provider's name servers answer for a domain delegated to them, and a domain that is not is
 //! left out with its records. The published form of a record: the owner name made absolute (`@`
 //! is the domain; a stored name is relative, also one that repeats the domain); A and AAAA the
@@ -262,6 +264,10 @@ const CAA_TAGS: &[&str] = &["issue", "issuewild", "iodef"];
 
 /// The refusal of a TTL that is not an integer, in the observed wording.
 const TTL_NOT_INTEGER: &str = "Ошибка проверки поля \"ttl\": Значение должно быть целым числом.";
+
+/// The refusal of a record identifier that is not a number, in the observed wording.
+const ID_NOT_INTEGER: &str =
+    "Ошибка проверки поля \"record_id\": Значение должно быть целым числом.";
 
 #[derive(Debug)]
 struct Inner {
@@ -901,7 +907,7 @@ fn field_ok(rtype: &str, key: &str, value: &Value) -> bool {
         ("CAA", "tag") => value.as_str().is_some_and(|s| CAA_TAGS.contains(&s)),
         ("CAA", "value") => value
             .as_str()
-            .is_some_and(|s| !s.is_empty() && !s.contains([' ', '\\'])),
+            .is_some_and(|s| !s.is_empty() && !s.contains(' ')),
         // Checked after the spaces at its ends are removed.
         ("TXT", "text") => value.is_string(),
         _ => non_empty(value),
@@ -934,7 +940,10 @@ fn check_body(inner: &Inner, body: &[u8]) -> Result<Written, Response> {
         Some(Value::Number(n)) if n.is_u64() => n.as_u64(),
         Some(Value::Number(n)) if n.is_i64() => None,
         Some(Value::Number(_)) => return Err(bad_request(inner, TTL_NOT_INTEGER)),
-        Some(Value::String(digits)) => digits.parse::<u64>().ok(),
+        Some(Value::String(text)) => match text.parse::<u64>() {
+            Ok(ttl) => Some(ttl),
+            Err(_) => return Err(bad_request(inner, TTL_NOT_INTEGER)),
+        },
         _ => None,
     };
     let Some(ttl) = ttl else {
@@ -995,8 +1004,11 @@ fn check_body(inner: &Inner, body: &[u8]) -> Result<Written, Response> {
     let text = match fields.remove("text") {
         // The spaces at the ends are removed; what is left is the value.
         Some(Value::String(text)) => {
-            let text = text.trim_matches(' ').to_owned();
-            if text.is_empty() || text.len() > MAX_TEXT {
+            let text = text.trim_matches([' ', '\t']).to_owned();
+            if text.is_empty() {
+                return Err(bad_request(inner, "text missing"));
+            }
+            if text.len() > MAX_TEXT {
                 return Err(generic());
             }
             text
@@ -1090,7 +1102,7 @@ async fn record_edit(
         return response;
     }
     let Ok(id) = id.parse::<u64>() else {
-        return bad_request(&inner, GENERIC);
+        return bad_request(&inner, ID_NOT_INTEGER);
     };
     let written = match check_body(&inner, &body) {
         Ok(written) => written,
@@ -1131,7 +1143,7 @@ async fn record_delete(
         return response;
     }
     let Ok(id) = id.parse::<u64>() else {
-        return bad_request(&inner, GENERIC);
+        return bad_request(&inner, ID_NOT_INTEGER);
     };
     let published = inner.published();
     let before = inner.records.len();

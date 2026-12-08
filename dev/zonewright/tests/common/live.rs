@@ -17,12 +17,22 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt as _;
 use zonewright::{
-    AnyProvider, Context, ContextOptions, DomainName, ErrorKind, Expect, Operation, Provider,
-    ProviderId, RecordData, RecordType, RrSet, RrsetTtl, SetOutcome, TtlSupport,
+    AnyProvider, Context, ContextOptions, DomainName, Error, ErrorKind, Expect, Operation,
+    Provider, ProviderId, RecordData, RecordType, RrSet, RrsetTtl, SetOutcome, TtlSupport, Txt,
 };
 
 /// The target of the transport's events (`src/http/retry.rs`).
 const HTTP_TARGET: &str = "zonewright::http";
+
+/// The target of the RFC 2136 client's events (`src/providers/rfc2136/transport.rs` and
+/// `axfr.rs`): one per message exchange, with the operation (`op`), the attempt, the RCODE of
+/// the answer where there was one and the time; never the message.
+const RFC2136_TARGET: &str = "zonewright::rfc2136";
+
+/// The `op` of an RFC 2136 event that changes the zone: an UPDATE with an update section. The
+/// others (`check`, an UPDATE with a prerequisite alone; `query`; `transfer`, an AXFR) change
+/// nothing.
+pub const RFC2136_WRITE: &str = "update";
 
 /// The wait for the name servers where the provider's metadata states no propagation timeout.
 const DNS_TIMEOUT: Duration = Duration::from_secs(300);
@@ -47,14 +57,26 @@ pub fn random_u64() -> u64 {
 }
 
 /// One attempt of a request, as the transport reported it.
+///
+/// For the RFC 2136 client, which speaks DNS rather than HTTP, `method` is the event's `op`
+/// (`check`, `query`, `transfer` or [`RFC2136_WRITE`]), `path` is empty and `status` is the
+/// RCODE of the answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sent {
-    /// The HTTP method.
+    /// The HTTP method, or the operation of an RFC 2136 exchange.
     pub method: String,
-    /// The path, without the query string.
+    /// The path, without the query string; empty for an RFC 2136 exchange.
     pub path: String,
-    /// The status of the answer; `None` when the attempt ended without one.
+    /// The status of the answer, or the RCODE of an RFC 2136 answer; `None` when the attempt
+    /// ended without one.
     pub status: Option<u16>,
+}
+
+impl Sent {
+    /// Whether this is an RFC 2136 exchange that changes the zone.
+    pub fn is_rfc2136_write(&self) -> bool {
+        self.path.is_empty() && self.method == RFC2136_WRITE
+    }
 }
 
 /// The attempts the clients of this process sent, in order.
@@ -94,6 +116,8 @@ struct SentVisitor {
     method: Option<String>,
     path: Option<String>,
     status: Option<u16>,
+    op: Option<String>,
+    rcode: Option<u16>,
 }
 
 impl Visit for SentVisitor {
@@ -101,13 +125,16 @@ impl Visit for SentVisitor {
         match field.name() {
             "method" => self.method = Some(value.to_owned()),
             "path" => self.path = Some(value.to_owned()),
+            "op" => self.op = Some(value.to_owned()),
             _ => {}
         }
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        if field.name() == "status" {
-            self.status = u16::try_from(value).ok();
+        match field.name() {
+            "status" => self.status = u16::try_from(value).ok(),
+            "rcode" => self.rcode = u16::try_from(value).ok(),
+            _ => {}
         }
     }
 
@@ -120,11 +147,25 @@ impl<S: tracing::Subscriber> Layer<S> for RequestLog {
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        if event.metadata().target() != HTTP_TARGET {
+        let target = event.metadata().target();
+        if target != HTTP_TARGET && target != RFC2136_TARGET {
             return;
         }
         let mut visitor = SentVisitor::default();
         event.record(&mut visitor);
+        if target == RFC2136_TARGET {
+            if let Some(op) = visitor.op {
+                self.entries
+                    .lock()
+                    .expect("request log poisoned")
+                    .push(Sent {
+                        method: op,
+                        path: String::new(),
+                        status: visitor.rcode,
+                    });
+            }
+            return;
+        }
         if let (Some(method), Some(path)) = (visitor.method, visitor.path) {
             self.entries
                 .lock()
@@ -163,8 +204,158 @@ pub fn log() -> &'static RequestLog {
             .with(log.clone());
         tracing::subscriber::set_global_default(subscriber)
             .expect("no other global subscriber in a live test's process");
+        print_run();
         log
     })
+}
+
+/// Prints the line every live log begins with: the commit the test was built from and whether the
+/// tree was clean, from `ZONEWRIGHT_LIVE_COMMIT` and `ZONEWRIGHT_LIVE_TREE`, which the runner sets
+/// (`TESTING_PROVIDERS.md`, section 3); `unknown` for a variable that is not set. Called once per
+/// process by [`log`].
+pub fn print_run() {
+    let var = |key: &str| std::env::var(key).unwrap_or_else(|_| "unknown".to_owned());
+    eprintln!(
+        "live: run: commit {} tree {}",
+        var("ZONEWRIGHT_LIVE_COMMIT"),
+        var("ZONEWRIGHT_LIVE_TREE")
+    );
+}
+
+/// Settles a write whose outcome is unknown, the one honest way: one gateway error or timeout on
+/// one request must not fail a live test that runs for forty minutes, and an unknown outcome is
+/// settled by a read (`TESTING_PROVIDERS.md`, "Deciding what a failing step means").
+///
+/// `write` is sent; its answer is returned as it is, unless it is an error with
+/// [`Error::maybe_applied`] (a rate refusal excepted: nothing may follow it). Then the set at
+/// `zone`, `name` and `rtype` is read through `reader`. When `holds` finds it as the write would
+/// have left it, the line `live: <test>: NOTE: the <what> of <name> <type> ended in <error kind>
+/// and was applied` is printed and `applied` is returned as the write's outcome. Otherwise the
+/// write is sent once more and its answer is returned: an error then is the test's to record as
+/// `FAILED:`. An error of the read is returned as it is.
+///
+/// [`settle_set`], [`settle_delete`] and [`settle_value`] are this with the check of a create or
+/// replacement, of a delete and of a TXT value operation.
+#[allow(clippy::too_many_arguments)]
+pub async fn settle<T, Fut>(
+    test: &str,
+    what: &str,
+    reader: &AnyProvider,
+    zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    holds: impl Fn(Option<&RrSet>) -> bool,
+    applied: T,
+    write: impl Fn() -> Fut,
+) -> Result<T, Error>
+where
+    Fut: std::future::Future<Output = Result<T, Error>>,
+{
+    let e = match write().await {
+        Err(e) if e.maybe_applied() && e.kind() != ErrorKind::RateLimited => e,
+        other => return other,
+    };
+    let kind = e.kind().as_str();
+    eprintln!(
+        "live: {test}: NOTE: the {what} of {name} {rtype} ended in {kind} ({e}): an unknown \
+         outcome; the set is read"
+    );
+    let read = reader.get_rrset(zone, name, rtype).await?;
+    if holds(read.as_ref()) {
+        eprintln!(
+            "live: {test}: NOTE: the {what} of {name} {rtype} ended in {kind} and was applied"
+        );
+        return Ok(applied);
+    }
+    eprintln!(
+        "live: {test}: NOTE: the {what} of {name} {rtype} ended in {kind} and was not applied; \
+         it is sent once more"
+    );
+    write().await
+}
+
+/// [`settle`] for a create or a replacement: settled when the set reads with the records of
+/// `written` (the TTL is not compared).
+pub async fn settle_set<T, Fut>(
+    test: &str,
+    what: &str,
+    reader: &AnyProvider,
+    zone: &DomainName,
+    written: &RrSet,
+    applied: T,
+    write: impl Fn() -> Fut,
+) -> Result<T, Error>
+where
+    Fut: std::future::Future<Output = Result<T, Error>>,
+{
+    let holds = |read: Option<&RrSet>| read.is_some_and(|r| r.same_records(written));
+    settle(
+        test,
+        what,
+        reader,
+        zone,
+        written.name(),
+        written.rtype(),
+        holds,
+        applied,
+        write,
+    )
+    .await
+}
+
+/// [`settle`] for a delete: settled when the set at `name` and `rtype` is gone.
+#[allow(clippy::too_many_arguments)]
+pub async fn settle_delete<T, Fut>(
+    test: &str,
+    what: &str,
+    reader: &AnyProvider,
+    zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    applied: T,
+    write: impl Fn() -> Fut,
+) -> Result<T, Error>
+where
+    Fut: std::future::Future<Output = Result<T, Error>>,
+{
+    let holds = |read: Option<&RrSet>| read.is_none();
+    settle(test, what, reader, zone, name, rtype, holds, applied, write).await
+}
+
+/// [`settle`] for a TXT value operation at `name`: settled when the TXT set holds `value`
+/// (`present`, after an add) or does not (after a removal).
+#[allow(clippy::too_many_arguments)]
+pub async fn settle_value<T, Fut>(
+    test: &str,
+    what: &str,
+    reader: &AnyProvider,
+    zone: &DomainName,
+    name: &DomainName,
+    value: &Txt,
+    present: bool,
+    applied: T,
+    write: impl Fn() -> Fut,
+) -> Result<T, Error>
+where
+    Fut: std::future::Future<Output = Result<T, Error>>,
+{
+    let data = value.to_data().ok();
+    let holds = |read: Option<&RrSet>| {
+        let held = matches!((read, &data), (Some(set), Some(data)) if set.contains(data));
+        held == present
+    };
+    settle(
+        test,
+        what,
+        reader,
+        zone,
+        name,
+        RecordType::TXT,
+        holds,
+        applied,
+        write,
+    )
+    .await
 }
 
 /// Says which names a test is about to write, before it writes: after a run that was killed or
@@ -311,6 +502,9 @@ pub fn client(id: ProviderId) -> (Arc<AnyProvider>, DomainName) {
 /// check with the zone, and the zone listing and the record listing where the client offers
 /// them. It prints the counts, the record types met, what the record listing skipped, and the
 /// number of requests each step sent (for a listing of several pages, one per page).
+///
+/// It is `live_<id>_read_only` of `TESTING_PROVIDERS.md` (section 4), step 3 of its procedure,
+/// whose count of rrsets and records is the count before a series.
 pub async fn read_only(id: ProviderId) {
     let (client, zone) = client(id);
     let capabilities = id.meta().capabilities;
@@ -406,7 +600,9 @@ async fn create_paced(
 }
 
 /// Probes of what a provider's documentation leaves open, for any client; every step prints
-/// what it met, with the statuses of the requests it sent:
+/// what it met, with the statuses of the requests it sent. It is `live_<id>_probes` of
+/// `TESTING_PROVIDERS.md` (section 4), step 7 of its procedure; it asks no name server (section
+/// 4, rule 7: what it writes is asked by the assumptions test):
 ///
 /// - the check of a zone the account does not hold (`zw-live-<random>.invalid`), which must
 ///   report it as not found, and, where the client reads rrsets, a read in that zone;

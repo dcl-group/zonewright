@@ -71,6 +71,13 @@ use crate::redact::Detail;
 // `ratelimit-remaining`; then 429 with `retry-after: 38`, `ratelimit-remaining: 0` and the body
 // `{"id": "Too Many Requests", "message": "Too many requests"}`, although thousands of the
 // hourly 5000 remained: a limit on the burst, which the headers do not state.
+// Observed against the live API of DigitalOcean on 2026-12-08 (a probe of plain requests, one
+// request at a time): 300 reads back to back and then 100 reads at one a second were all
+// answered 200. One request at a time stays under the burst limit; the client sends one at a
+// time per operation and needs no pacing. The same day, reads sixteen at a time again: the first
+// 429 came at request 211 after 8.9 s, with `retry-after: 47`, `ratelimit-limit: 5000`,
+// `ratelimit-remaining: 0` and the same body; one read after the stated 47 s was answered 200
+// (`ratelimit-remaining: 4422`), so the stated wait is the one to keep.
 const PAGE_SIZE: u32 = 200;
 
 /// The record type name as the API spells it.
@@ -276,6 +283,13 @@ impl Api {
     /// Every record of type `rtype` (the API's spelling) whose name matches `name` according to
     /// the API's filters, all pages. The filters' exactness is not documented, so the caller
     /// compares names and types itself. A `404` is `Error::ZoneNotFound` for `zone`.
+    // Observed against the live API of DigitalOcean on 2026-12-08 (a probe of plain requests
+    // with records at `pre.<label>`, `pre-x`, `x-pre`, `a.pre`, `pre.a`, `prefix`, `pr` and the
+    // label itself, at `per_page` 2): `name` is exact, the absolute name without the final dot
+    // in any letter case; with the final dot, relative, or as a part of a name it matched
+    // nothing; `type` narrows it; `meta.total` was the number of records under the filters (5,
+    // 3, 2, 1) on every page, and `links.pages.next` was present on every page but the last and
+    // absent when one page held all.
     // Source: Domain Records, "List Domain Records": `name` ("A fully qualified record name",
     // example `sub.example.com`, no trailing dot) and `type`; `404` is among the documented
     // answers (OpenAPI `domains_list_records.yml`). The path names the domain only, so a `404`
@@ -348,7 +362,10 @@ impl Api {
     /// [`Written::NotFound`] (the record, or the domain, does not exist any more).
     // Source: Domain Records, "Update a Domain Record" (PATCH `/v2/domains/{domain_name}/records/
     // {domain_record_id}`): 200 with a `domain_record` object; 401, 404, 429, 500 (OpenAPI
-    // `domains_patch_record.yml`).
+    // `domains_patch_record.yml`). Observed against the live API of DigitalOcean on 2026-12-08
+    // (a probe of plain requests): a `PATCH` of a record deleted a moment before, and of an
+    // identifier the domain never had, was answered `404`,
+    // `{"id":"not_found","message":"Resource not found"}`.
     pub(super) async fn update_record(
         &self,
         zone: &DomainName,
@@ -384,7 +401,9 @@ impl Api {
     /// Deletes one record by its identifier. Idempotent: repeating it leaves the same state, so
     /// the transport may retry it.
     // Source: Domain Records, "Delete a Domain Record": 204, empty body; documented errors 401,
-    // 404, 429, 500.
+    // 404, 429, 500. Observed against the live API of DigitalOcean on 2026-12-08: a second
+    // delete of a deleted record was answered `404`, "The resource you were accessing could not
+    // be found.".
     pub(super) async fn delete_record(&self, zone: &DomainName, id: u64) -> Result<Written, Error> {
         let url = self
             .domain_url(zone)
@@ -423,9 +442,10 @@ impl Api {
     /// the count (one record deleted and another created between two pages) is not detected:
     /// a record can then be passed over, and the API offers no consistent view across pages.
     // Source: Domains and Domain Records, list answers: `links` optional with `pages.next`
-    // among the forward links, `meta` required with `total`. Assumption (not documented): that
-    // `meta.total` counts the items under the request's filters and that `pages.next` is absent
-    // on the last page. Being wrong makes a listing fail, never come back shorter.
+    // among the forward links, `meta` required with `total`. Not documented, observed on
+    // 2026-12-08 (`records` above): `meta.total` counts the items under the request's filters,
+    // and `pages.next` is absent on the last page. Were it otherwise, a listing would fail,
+    // never come back shorter.
     async fn list<T, U>(
         &self,
         url: U,

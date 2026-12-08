@@ -9,7 +9,8 @@
 //! the requests; this file turns them into the API's calls:
 //!
 //! - read: `GET …/records?type=&name=`, every page, an exact name and type match on the client's
-//!   side (the filters' exactness is not documented);
+//!   side as well (the filters' exactness is not documented; observed on 2026-12-08, see
+//!   `api.rs`, they are exact);
 //! - create: `POST …/records`, sent once, with the absolute name (the form `txt.rs` sends, see
 //!   `api::NewRecord`), the type's fields and the TTL the layer chose;
 //! - update: `PATCH …/records/{id}`, sent once, with the type and the attributes that change (a
@@ -73,17 +74,26 @@
 //! `2001:DB8::AB` is stated `2001:db8::ab`; a wildcard name is stated `*.<label>`; two A records
 //! of one name are listed in the order they were created. The client sends names in lower case
 //! and compares values in canonical form, so none of this changes what it reads. A host name
-//! stated as exactly `@` is the domain itself (see
-//! `stated_host`); that form comes from the provider's Terraform provider and was not seen in
-//! an answer. Text the parser refuses — a missing `priority`, a
+//! stated as exactly `@` is the domain itself (see `stated_host`). Observed against the live API
+//! of DigitalOcean on 2026-12-08 (a probe of plain requests, the create answer and a read by
+//! identifier): a CNAME, an MX, an NS and an SRV record below the label whose target was the
+//! domain itself, sent as `<zone>.`, were each stated with `data` `@`. Text the parser refuses — a missing `priority`, a
 //! field out of range — is kept as non-canonical data (design section 4.9): listed, compared by
 //! text, written back only as it is.
 //!
 //! Writing stays within what the sources show, and [`RrsetBase::can_send`] refuses everything
 //! else with `Error::InvalidInput` before any write:
 //!
-//! - host names: absolute with a trailing dot, never the root (`.`, a null MX or an SRV "no
-//!   service": no source shows how the API takes it) and never with a backslash escape;
+//! - host names: absolute with a trailing dot, never the root and never with a backslash
+//!   escape. Observed against the live API of DigitalOcean on 2026-12-08 (a probe of plain
+//!   requests): an MX record with `data` `.` was refused (`422`, "record hostname is missing");
+//!   an SRV record with the target `.` and priority, weight and port 0 was taken, stated `.`
+//!   and, in a second probe the same day (`served`), served as `0 0 0 .`, so that form, the SRV
+//!   "no service", is sent; the root as any other SRV target is not. The same
+//!   probe saw MX, CNAME and NS `data` without the final dot refused (`422`, "Data needs to end
+//!   with a dot (.)"), and an SRV target without it taken as relative to the domain
+//!   (`sip.example.net` stated `sip.example.net.<zone>`), which the client's final dot rules
+//!   out;
 //! - TXT: the value itself as `data`, for every value the API was observed to take as it is
 //!   (see "TXT" below); a value with a backslash and the few forms that were not observed are
 //!   refused. The TXT value operations follow the same rule;
@@ -115,8 +125,9 @@
 //! `data` that begins with a quote as zone-file text, which would have dropped quotes the value
 //! holds), and writes a value as its text. The record model holds a TXT value as its octets and
 //! not as a list of strings (design section 4.4), so a long value compares equal to what the
-//! name servers serve in pieces of 255 octets. Refused before any request, with
-//! `Error::InvalidInput` (`sendable_txt`):
+//! name servers serve in pieces of 255 octets. Refused with `Error::InvalidInput`
+//! (`sendable_txt`), by `set_rrset` after its read and before any write, and by the TXT value
+//! operations before any request:
 //!
 //! - a value with a backslash: the API refuses it;
 //! - a value that is not valid UTF-8: JSON text cannot carry it and the API has no escape;
@@ -133,6 +144,14 @@
 //! every server. `zw-probe  two`, two spaces in a row, was stated back as sent and served so by
 //! every server (a second run of the probe the same day); the client writes it, as it writes
 //! every value with spaces inside.
+//!
+//! Observed against the live API of DigitalOcean on 2026-12-08 (the same kind of probe): a
+//! value with a double quote at the start only and one with it at the end only, and values of
+//! exactly 255 and 256 octets, were stated back and served as sent, which the client writes; a
+//! line feed was refused (`422`, "Data does not support newlines"); a carriage return, the
+//! octets 0x01, 0x07 and 0x7f were stated back as sent and served altered by every server
+//! (`zw-probe<CR>cr` as `zw-probercr`, `<0x01>` as `x01`, `<0x07>` as `a`, `<0x7f>` as `x7f`), so
+//! control characters stay refused.
 //!
 //! The longest value observed is 300 octets; the client sets no bound of its own below the
 //! record model's, and a longer value the API refuses comes back as `Error::Rejected`.
@@ -159,14 +178,27 @@
 //! equal through the client and served by the name servers as the value without the dot. The
 //! API's answer states the value without the dot (a probe of plain requests the same day: a
 //! record created with `letsencrypt.org.` is stated `letsencrypt.org`); the client reads both
-//! forms. A value that is refused before any request, with
+//! forms. A value that is refused after the read and before any write, with
 //! `Error::InvalidInput`, because no source shows a form the API takes for it:
 //!
-//! - an empty value, or `;` ("no CA may issue"): the limits page says `;` is not supported;
+//! - an empty value: the API refuses it (below). `;` ("no CA may issue"), which the limits page
+//!   says is not supported, was taken and served (observed on 2026-12-08, below) and is sent;
 //! - a value with parameters (`ca.example.net; account=1`): the limits page says name-value
 //!   parameters are not supported;
 //! - an `issue` or `issuewild` value that is not a domain name, or that ends with a dot itself:
 //!   the dot the client would append and the one it removes on a read could not be told apart.
+//!
+//! Observed against the live API of DigitalOcean on 2026-12-08 (a probe of plain requests, one
+//! create each): `issue` with `ca.example.net; account=1` was refused (`422`, "Data needs to be
+//! a FQDN with issue or issuewild"), with empty `data` refused ("Data can't be blank and Data
+//! needs to be a FQDN with issue or issuewild"), with `ca.example.net..` refused ("must be a
+//! fully qualified domain name"), and without the final dot refused (the FQDN text), as the
+//! client expects; `issue` with `;` alone was taken and stated `;`; a second probe the same day
+//! (`served`) found `issue ";"` and `issuewild ";"` served by the three name servers as sent, so
+//! the client sends that value; the tags `issuemail` and `contactemail` were
+//! refused ("Tag must be issue, issuewild, or iodef"), which the client does not send; the flags
+//! 1, 64 and 255 were taken and 256 refused ("Flags must be an integer between 0 and 255"): the
+//! client sends any flags from 0 to 255.
 //!
 //! # Edits
 //!
@@ -188,8 +220,12 @@
 //! an NS and a CNAME edit with `data` ending with the dot and `ttl`; a CAA edit with `flags`,
 //! `tag`, `ttl` and `data` (with the final dot for `issue` and `issuewild`, bare for `iodef`);
 //! and an A, AAAA, SRV and TXT edit with the type and the TTL alone, which is how the client
-//! edits those four types. Not observed: whether an NS, CNAME or CAA edit without `data` would
-//! be refused as the MX one was; the client does not send one. A record whose stored value the
+//! edits those four types. Observed against the live API of DigitalOcean on 2026-12-08 (a probe
+//! of plain requests): an edit with the type and a `ttl` alone was refused for an NS and a CNAME
+//! record (`422`, "Data needs to end with a dot (.)") and for a CAA `issue` record ("Data needs
+//! to be a FQDN with issue or issuewild"), and taken for a CAA `iodef` record; the API keeps
+//! those values without the final dot, as for MX, and checks them again on every edit, which is
+//! what the client's restating answers. A record whose stored value the
 //! client cannot encode (non-canonical data) is edited with the type and the TTL alone, and the
 //! API's answer stands.
 //!
@@ -202,7 +238,11 @@
 //! DigitalOcean's name servers are automatically created",
 //! <https://docs.digitalocean.com/products/networking/dns/how-to/manage-records/>); the record
 //! layer refuses writes to it before any request. DS, TLSA and the other types are not documented
-//! for the API: a listing carries them, they cannot be read alone or written.
+//! for the API: a listing carries them, they cannot be read alone or written. Observed against
+//! the live API of DigitalOcean on 2026-12-08 (a probe of plain requests): a create of TLSA, DS,
+//! HTTPS, SSHFP, ALIAS, of an unknown type and without a type was refused (`422`, "Record type
+//! is not included in the list"), a create of SOA below the zone ("record type is invalid"); the
+//! zone's SOA is listed with the name `@`, `data` `1800` and the TTL 1800.
 
 use std::collections::BTreeMap;
 
@@ -503,8 +543,21 @@ fn write_mx(data: &RecordData) -> Option<Encoded> {
 /// `data`.
 // Source: API, `domain_record_srv` (`name`, `data`, `priority`, `port` required; `weight` "for
 // SRV records"); dns-update digitalocean.rs lines 391 to 396.
+// Observed against the live API of DigitalOcean on 2026-12-08 (a probe of plain requests): an SRV
+// record with priority, weight and port 0 and the target `.` was created (`201`), stated with
+// `data` `.` and served by the three name servers as `0 0 0 .`; that form, the SRV "no service"
+// of RFC 2782, is sent. The root as the target of any other SRV record was not observed and is
+// not sent.
 fn write_srv(data: &RecordData) -> Option<Encoded> {
     let srv = Srv::from_data(data).ok()?;
+    if srv.target.is_root() {
+        return (srv.priority == 0 && srv.weight == 0 && srv.port == 0).then(|| Encoded {
+            priority: Some(0),
+            weight: Some(0),
+            port: Some(0),
+            ..Encoded::data(".".to_owned())
+        });
+    }
     Some(Encoded {
         priority: Some(srv.priority),
         weight: Some(srv.weight),
@@ -525,10 +578,22 @@ fn caa_names_a_domain(tag: &str) -> bool {
 // 2026-12-06 (`live_digitalocean_assumptions`): `iodef` with the bare value
 // `mailto:security@example.net` was accepted; `issue` with the bare value `letsencrypt.org` was
 // answered `422`, "Data needs to be a FQDN with issue or issuewild".
+// Observed against the live API of DigitalOcean on 2026-12-08 (a probe of plain requests):
+// `issue` and `issuewild` with `data` `;` alone were created (`201`), stated `;` and served by the
+// three name servers as `0 issue ";"` and `0 issuewild ";"`, although the limits page says `;` is
+// not supported. That value ("no CA may issue", RFC 8659 section 4.2) is sent as `;`, without the
+// final dot of a domain name.
 fn write_caa(data: &RecordData) -> Option<Encoded> {
     let caa = Caa::from_data(data).ok()?;
     if !CAA_TAGS.contains(&caa.tag.as_str()) {
         return None;
+    }
+    if caa_names_a_domain(&caa.tag) && caa.value == b";" {
+        return Some(Encoded {
+            flags: Some(caa.flags),
+            tag: Some(caa.tag),
+            ..Encoded::data(";".to_owned())
+        });
     }
     let plain = !caa.value.is_empty()
         && caa
@@ -594,7 +659,9 @@ impl RrsetBase for DigitalOcean {
 /// when only the TTL changes (module documentation, "Edits").
 // Observed against the live API of DigitalOcean on 2026-12-06 (`live_digitalocean_assumptions`):
 // MX refused without `data` (`422`, "Data needs to end with a dot (.)") and accepted with it; NS,
-// CNAME and CAA accepted with it; A, AAAA, SRV and TXT accepted without it.
+// CNAME and CAA accepted with it; A, AAAA, SRV and TXT accepted without it. Observed on
+// 2026-12-08 (a probe of plain requests): NS, CNAME and CAA `issue` refused without it too; CAA
+// `iodef` taken without it.
 fn restated_in_an_edit(rtype: RecordType) -> bool {
     matches!(
         rtype,
@@ -1102,17 +1169,15 @@ mod tests {
     fn values_without_an_established_encoding_are_not_sent() {
         for (rtype, text) in [
             (RecordType::MX, "0 ."),
-            (RecordType::SRV, "0 0 0 ."),
+            (RecordType::SRV, "1 0 5060 ."),
             (RecordType::CNAME, "a\\.b.example.net."),
             (RecordType::TXT, "\"back\\\\slash\""),
             (RecordType::TXT, "\"\""),
             (RecordType::TXT, "\"line\\010feed\""),
             (RecordType::TXT, "\"tab\\009bed\""),
             (RecordType::TXT, "\"not\\255utf8\""),
-            (RecordType::CAA, "0 issue \";\""),
             (RecordType::CAA, "0 issue \"ca.example.net; account=1\""),
             (RecordType::CAA, "0 issue \"\""),
-            (RecordType::CAA, "0 issuewild \";\""),
             (RecordType::CAA, "0 issue \"ca.example.net.\""),
             (RecordType::CAA, "0 issue \".\""),
             (RecordType::CAA, "0 issue \"ca..example.net\""),

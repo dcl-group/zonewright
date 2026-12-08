@@ -120,6 +120,7 @@ impl CloudRu {
             Lookup::Missing => Err(Error::zone_not_found(zone.clone())),
             Lookup::Ambiguous => Err(config::config(AMBIGUOUS)),
             Lookup::ReadOnly => Err(Error::Rejected {
+                reason: None,
                 status: None,
                 detail: Detail::constant(ZONE_READ_ONLY),
                 code: None,

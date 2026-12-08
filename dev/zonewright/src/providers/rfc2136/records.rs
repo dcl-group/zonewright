@@ -19,7 +19,11 @@
 //!   REFUSED query is `Error::Forbidden`: the record model has no outcome for a write whose
 //!   prior state was not seen (`SetOutcome` has no counterpart of `AddOutcome::Accepted`), so
 //!   the record-level operations need a key that may query the zone and are refused rather than
-//!   reporting a guessed outcome.
+//!   reporting a guessed outcome. When the answer holds records at the name (or a CNAME there),
+//!   an UPDATE of the prerequisite "name is in use" alone asks whether the name holds them or
+//!   they were synthesized from a wildcard (RFC 4592; `Rfc2136::stored_at`); synthesized
+//!   records are not at the name, so the read finds nothing and a write there is a creation
+//!   (design section 13.4, item 23).
 //! - write: one UPDATE (RFC 2136 sections 2.4 and 2.5), applied by the server as one
 //!   transaction (section 3.4.2.1):
 //!   - when the read found no RRset: the prerequisite "RRset does not exist" (2.4.3). For a type
@@ -99,6 +103,7 @@ fn too_large() -> Error {
 
 fn cname_present() -> Error {
     Error::Rejected {
+        reason: None,
         code: None,
         status: None,
         detail: Detail::constant(
@@ -181,13 +186,20 @@ impl WholeSet for Rfc2136 {
             other => return Err(rcode_error(other)),
         }
         let (records, cname) = if answer.response.authoritative() {
-            let records = owned(&answer, &answer.response.answers, name, code)?;
-            let cname = code != TYPE_CNAME
+            let mut records = owned(&answer, &answer.response.answers, name, code)?;
+            let mut cname = code != TYPE_CNAME
                 && answer.response.answers.iter().any(|record| {
                     record.rtype == TYPE_CNAME
                         && record.class == CLASS_IN
                         && record.name == name.as_str()
                 });
+            // Records synthesized from a wildcard (a CNAME included) are not at the name: the
+            // name holds nothing, and a write there is a creation (design section 13.4, item
+            // 23).
+            if (!records.is_empty() || cname) && !self.stored_at(zone, name).await? {
+                records.clear();
+                cname = false;
+            }
             (records, cname)
         } else {
             (referral(&answer, zone, name, code)?, false)
@@ -322,6 +334,7 @@ impl Rfc2136 {
         match answer.rcode() {
             rcode::NOERROR => Ok(()),
             rcode::YXRRSET if cname_guard_only => Err(Error::Rejected {
+                reason: None,
                 code: rcode_code(rcode::YXRRSET),
                 status: None,
                 detail: Detail::constant(
@@ -340,6 +353,7 @@ impl Rfc2136 {
             }),
             // Only the "name is not in use" prerequisite of a new CNAME answers YXDOMAIN.
             rcode::YXDOMAIN => Err(Error::Rejected {
+                reason: None,
                 code: rcode_code(rcode::YXDOMAIN),
                 status: None,
                 detail: Detail::constant(
@@ -348,10 +362,16 @@ impl Rfc2136 {
                 ),
                 maybe_applied: false,
             }),
+            // BIND also answers REFUSED when its checks of the zone refuse the data: an MX
+            // whose target inside the zone has no address record (BIND 9.20.30, observed on
+            // 2026-12-08, `tests/rfc2136_servers.rs`; the log names the reason). Nothing in the
+            // answer tells the two apart.
             rcode::REFUSED => Err(Error::Forbidden {
                 detail: Detail::constant(
                     "the server refused the update (REFUSED): its allow-update or update-policy \
-                     does not let this key change the rrset",
+                     does not let this key change the rrset, or the server's checks of the zone \
+                     refuse the data (BIND refuses an MX whose target inside the zone has no \
+                     address record)",
                 ),
                 maybe_applied: false,
             }),
@@ -458,6 +478,7 @@ fn referral(
         return Ok(delegation);
     }
     Err(Error::Rejected {
+        reason: None,
         code: None,
         status: None,
         detail: Detail::constant(

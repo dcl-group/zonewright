@@ -154,7 +154,7 @@ impl TokenSource {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Token, Error>>,
     {
-        let mut slot = self.slot.lock().await;
+        let mut slot = self.wait_for_slot().await?;
         if let Some(cached) = slot.as_ref()
             && Instant::now() < cached.refresh_at
         {
@@ -191,7 +191,7 @@ impl TokenSource {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Token, Error>>,
     {
-        let mut slot = self.slot.lock().await;
+        let mut slot = self.wait_for_slot().await?;
         // Dropping this future here releases the lock and leaves the slot as it was.
         match fetch().await {
             Ok(token) => Ok(self.store(&mut slot, token)),
@@ -235,21 +235,33 @@ impl TokenSource {
         &self.secrets
     }
 
-    /// Discards the cached token if it is still of `generation`.
-    pub(crate) async fn invalidate(&self, generation: u64) {
-        let mut slot = self.slot.lock().await;
+    /// Discards the cached token if it is still of `generation`. A call stopped while it waits
+    /// for the slot leaves the token cached: the next request that carries it is answered 401
+    /// and discards it then.
+    pub(crate) async fn invalidate(&self, generation: u64) -> Result<(), Error> {
+        let mut slot = self.wait_for_slot().await?;
         if slot.as_ref().is_some_and(|c| c.generation == generation) {
             *slot = None;
         }
+        Ok(())
+    }
+
+    /// The slot's lock. Another call can hold it for a whole token exchange, so the wait is a
+    /// safe point of a stop (design section 3.9): outside a settling section the stop ends it,
+    /// inside one the grace period does. That exchange is not this call's request; dropping the
+    /// wait leaves the slot as it is.
+    async fn wait_for_slot(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Cached>>, Error> {
+        crate::stop::interruptible(crate::stop::at::TOKEN, self.slot.lock()).await
     }
 
     /// Discards the cached token if it is still the one `response` answered: for a provider that
     /// rejects a token with an answer the transport passes on (not a 401). `response` comes from
     /// [`Http::send_with_token`](super::Http::send_with_token) with this source; for any other
     /// response nothing happens. A token another call has fetched meanwhile is kept.
-    pub(crate) async fn discard_rejected(&self, response: &super::Response) {
-        if let Some(generation) = response.token_generation {
-            self.invalidate(generation).await;
+    pub(crate) async fn discard_rejected(&self, response: &super::Response) -> Result<(), Error> {
+        match response.token_generation {
+            Some(generation) => self.invalidate(generation).await,
+            None => Ok(()),
         }
     }
 
@@ -331,7 +343,7 @@ mod tests {
         assert_eq!(cached.token.expose_secret(), "tok-2");
         assert_eq!(count.load(Ordering::SeqCst), 2);
         // A late invalidation of the old generation keeps the new token.
-        source.invalidate(first.generation).await;
+        source.invalidate(first.generation).await.unwrap();
         assert!(!source.get(|| counting(&count, None)).await.unwrap().fresh);
         // With an empty source, renew is one fetch.
         let empty = TokenSource::new(None);
@@ -609,7 +621,7 @@ mod tests {
                 .fresh
         );
         // The provider answers the token with a refusal: the transport invalidates it.
-        source.invalidate(first.generation).await;
+        source.invalidate(first.generation).await.unwrap();
         let second = source.get(|| counting(&count, expired)).await.unwrap();
         assert!(second.fresh);
         assert_eq!(second.token.expose_secret(), "tok-2");
@@ -670,6 +682,97 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_every_wait_for_another_calls_token_exchange() {
+        // Another call renews the token, and its exchange takes a minute. Every wait of a
+        // stopped call for the slot ends at the stop (design section 3.9): `get`, `renew`,
+        // `invalidate` and `discard_rejected`.
+        let source = Arc::new(TokenSource::new(None));
+        let slow = {
+            let source = Arc::clone(&source);
+            tokio::spawn(async move {
+                source
+                    .renew(|| async {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        Ok(token("slow", None))
+                    })
+                    .await
+                    .unwrap();
+            })
+        };
+        tokio::task::yield_now().await;
+        let start = Instant::now();
+        let waits = 4;
+        for which in 0..waits {
+            let stop = crate::StopSignal::new();
+            let fire = stop.clone();
+            let source = &source;
+            let (result, ()) = tokio::join!(
+                crate::stop::run(&stop, || async move {
+                    match which {
+                        0 => source
+                            .get(|| async { Ok(token("never", None)) })
+                            .await
+                            .map(drop),
+                        1 => source
+                            .renew(|| async { Ok(token("never", None)) })
+                            .await
+                            .map(drop),
+                        2 => source.invalidate(1).await,
+                        _ => {
+                            let response = super::super::Response {
+                                status: 200,
+                                headers: reqwest::header::HeaderMap::new(),
+                                body: bytes::Bytes::new(),
+                                token_generation: Some(1),
+                            };
+                            source.discard_rejected(&response).await
+                        }
+                    }
+                }),
+                async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    fire.stop();
+                }
+            );
+            let e = result.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Stopped, "wait {which}");
+            assert_eq!(
+                e.detail().unwrap().as_str(),
+                crate::stop::at::TOKEN,
+                "wait {which}"
+            );
+        }
+        // Each stopped wait took the second until its stop, not the other call's minute.
+        assert_eq!(start.elapsed(), Duration::from_secs(waits));
+        slow.await.unwrap();
+        // A grace period inside a settling section ends the wait as well.
+        let stop = crate::StopSignal::new().with_grace(Duration::from_secs(2));
+        let holder = {
+            let source = Arc::clone(&source);
+            tokio::spawn(async move {
+                source
+                    .renew(|| async {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        Ok(token("slow", None))
+                    })
+                    .await
+                    .unwrap();
+            })
+        };
+        tokio::task::yield_now().await;
+        let start = Instant::now();
+        let e = crate::stop::run(&stop, || async {
+            stop.stop();
+            crate::stop::settling(|| source.invalidate(1)).await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Stopped);
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        holder.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_failed_fetch_stores_nothing() {
         let source = TokenSource::new(None);
         let e = source
@@ -690,12 +793,12 @@ mod tests {
         let source = TokenSource::new(None);
         let count = Arc::new(AtomicUsize::new(0));
         let first = source.get(|| counting(&count, None)).await.unwrap();
-        source.invalidate(first.generation).await;
+        source.invalidate(first.generation).await.unwrap();
         let second = source.get(|| counting(&count, None)).await.unwrap();
         assert!(second.fresh);
         assert_eq!(second.token.expose_secret(), "tok-2");
         // A late 401 for the first token does not discard the second.
-        source.invalidate(first.generation).await;
+        source.invalidate(first.generation).await.unwrap();
         let third = source.get(|| counting(&count, None)).await.unwrap();
         assert!(!third.fresh);
         assert_eq!(third.generation, second.generation);

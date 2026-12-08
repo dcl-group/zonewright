@@ -85,7 +85,7 @@
 //! ```
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
-//! [`HetznerMock::changes`], and a [`link`](crate::link::link) serves them over DNS. A write is
+//! [`HetznerMock::changes`], and a `link::link` serves them over DNS. A write is
 //! published when its action finishes (the `GET /v1/actions/{id}` that answers `success`), not
 //! when the action is accepted; an action that finishes with `error`, or that no test ever looks
 //! at, publishes nothing. Only zones in `primary` mode are published: a secondary zone's records
@@ -1520,7 +1520,17 @@ fn apply(inner: &mut Inner, change: Change) {
                 .iter_mut()
                 .find(|r| r.zone_id == zone_id && r.name == name && r.rtype == rtype)
             {
-                set.records.extend(records);
+                // A record is identified by its value within an rrset (the published OpenAPI
+                // description, https://docs.hetzner.cloud/cloud.spec.json, `Record`: "The
+                // `value` is used to identify the record in an RRSet"), so an rrset holds each
+                // value once. Two adds of one value accepted before either action finished (a
+                // race of two writers) leave one record; what the API answers in that case is
+                // not documented, and the mock lets both actions succeed.
+                for record in records {
+                    if !set.records.iter().any(|have| have.value == record.value) {
+                        set.records.push(record);
+                    }
+                }
                 if set.ttl.is_none() {
                     set.ttl = ttl;
                 }

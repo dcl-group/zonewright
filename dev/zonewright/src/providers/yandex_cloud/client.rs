@@ -30,6 +30,12 @@ use super::config::{self, DEFAULT_POLL_MS, YandexCloudConfig, YandexCloudCredent
 const ONLY_PRIVATE: &str = "the folder holds this zone as a private zone only";
 
 /// Why a zone is not usable when the folder holds two public zones of its name.
+///
+/// Observed against the live API of Yandex Cloud on 2026-12-08 (standard probe `zone dup`,
+/// plain requests): a second public zone of a name the folder already holds is refused, `400`,
+/// code 9, `Public Zone "<name>" is occupied`, while a private zone of that name is created and
+/// listed next to the public one. So one folder does not hold two public zones of a name; the
+/// answer is kept for a listing that would show them, and is tested against the mock only.
 const AMBIGUOUS: &str =
     "the folder holds more than one public zone of this name; set its ID in zone_ids";
 
@@ -118,6 +124,7 @@ impl YandexCloud {
             .secret(key.service_account_id.expose_secret())
             .message(api::error_message)
             .code(api::error_code)
+            .not_rate_limit(api::quota_exceeded)
             .build()?;
         let api = Api::new(
             http,

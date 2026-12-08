@@ -339,6 +339,7 @@ pub(super) fn owner_text(zone: &DomainName, name: &DomainName) -> Result<(String
 pub(super) fn writable(record: &Record) -> Result<(), Error> {
     if record.read_only {
         return Err(Error::Rejected {
+            reason: None,
             status: None,
             detail: Detail::constant("the record is read-only at the provider"),
             code: None,

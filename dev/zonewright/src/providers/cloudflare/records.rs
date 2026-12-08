@@ -36,23 +36,34 @@
 //! | CAA    | `data`: `flags`, `tag`, `value` (the value as is) | schema `dns-records_CAARecord`; dns-update   |
 //! | SRV    | `data`: `priority`, `weight`, `port`, `target`    | schema `dns-records_SRVRecord`; type ref.    |
 //! | TLSA   | `data`: `usage`, `selector`, `matching_type`, `certificate` (hex) | schema `dns-records_TLSARecord`; dns-update |
+//! | SSHFP  | `data`: `algorithm`, `type`, `fingerprint` (hex)  | schema; observed 2026-12-08                  |
+//! | HTTPS, SVCB | `data`: `priority`, `target`, `value` (the parameters seen) | schema; observed 2026-12-08 |
 //!
 //! Host names are sent in Punycode (the create and update notes of the schema: "Domain names are
 //! always represented in Punycode") and without the trailing dot, as every example of the schema,
 //! the type reference and `dns-update` spells them. A name the answer gives without the dot is
 //! read as absolute (`RecordData::parse`). Three limits keep the client within the sources:
 //!
-//! - No source says how a name that needs an escape (`\.`, `\DDD`), or the root name (null MX,
-//!   SRV "no service"), is written. Such a value is not sent ([`RrsetBase::can_send`] is false,
-//!   `Error::InvalidInput`) unless a record with it exists already, which is then left as it is.
-//! - TXT: see "TXT content" below; a value outside what was observed is not sent. CAA values
-//!   outside printable ASCII are not sent either.
-//! - SSHFP, HTTPS and SVCB have `data` objects in the schema, but no source gives the encoding of
-//!   the SSHFP fingerprint, nor the spelling of a non-root HTTPS or SVCB target or the syntax of
-//!   their `value` beyond one example. They are not in `record_types`; a listing carries them as
-//!   their formatted `content` (canonical where it parses), like CERT, DNSKEY, DS, LOC, NAPTR,
-//!   OPENPGPKEY, SMIMEA and URI. The API has no SOA record; the zone's own NS set is not a record
-//!   of the listing either, and the record layer refuses writes to an apex NS set anyway.
+//! - A name that needs an escape (`\.`, `\DDD`) is not sent ([`RrsetBase::can_send`] is false,
+//!   `Error::InvalidInput`) unless a record with it exists already, which is then left as it is:
+//!   observed against the live API of Cloudflare on 2026-12-08, a CNAME `content`
+//!   `a\046b.example.net` was refused (`400`, code 9007, "Content for CNAME record is
+//!   invalid."). The root name is sent in the two forms that were observed the same day, stored
+//!   and served: a null MX (`0 .`) and an SRV "no service" (`0 0 0 .`).
+//! - TXT: see "TXT content" below. A CAA value with a control character or a backslash is not
+//!   sent: the API drops a backslash (observed on 2026-12-08, `read_caa`) and refused a tab (a
+//!   probe the same day: `400`, code 9333, "Data field \"value\" contains non-printable
+//!   characters. Use a zone file escape sequence (RFC 1035 section 5.1) instead.").
+//! - SSHFP, HTTPS and SVCB are written from their fields (observed on 2026-12-08, `read_sshfp`,
+//!   `read_svcb`); HTTPS and SVCB only with the parameters seen (`encode_svcb`). CERT, DNSKEY, DS,
+//!   LOC, NAPTR, OPENPGPKEY, SMIMEA and URI are carried as their formatted `content`
+//!   (canonical where it parses) and not written: the record model holds them in the generic
+//!   form only. Observed the same day: SMIMEA, URI, NAPTR, CERT and LOC created by their `data`
+//!   objects were stored and served; DS was refused without an NS record at its name (code
+//!   9210), DNSKEY away from the zone apex (code 9222). The API has no SOA record; the zone's
+//!   own NS set is not a record of the listing either (its name servers serve one, the two
+//!   name servers the provider assigned, with TTL 86400, observed on 2026-12-08), and the record layer refuses writes to an
+//!   apex NS set anyway.
 //!
 //! The structured types are read from `data` (the schema marks their `content` read-only and
 //! formatted, and the SRV `content` of the type reference leaves the priority out). A record
@@ -111,19 +122,25 @@
 //!   and served as two character-strings.
 //! - Empty content, bare and `""`, was refused: `400`, code 9007, "Content for TXT record is
 //!   invalid.". The client refuses an empty value before any write, as before.
+//! - On 2026-12-08 a third probe found `"zw\000nul"` stored, listed and served as sent.
+//! - A second probe, on 2026-12-08: in quotes, `\001` and a raw control octet (stored as
+//!   `\001`), `\009` and a raw tab (stored as `\009`), `\128` and `\255` were stored and served
+//!   as those octets; UTF-8 text of 300 octets, in one quoted string and in two (254 and 46
+//!   octets), was stored as `\DDD` escapes and served as its octets; exactly 255 octets stayed one
+//!   string, 256 became two (255 and 1); `"a\qb"` was stored as `"aqb"` and `"\999"` as
+//!   `"\231"`. Without quotes, a raw tab was stored as sent and served as `\009`; `a\\b`,
+//!   `a\"b`, `a\065`, `zw-end\` and `\bzw` were served as `a\b`, `a"b`, `aA`, `zw-end` and `bzw`;
+//!   `zw-end"` as sent. `"open` and `"a" b`, which are not a sequence of quoted strings, were
+//!   stored as sent and served as one string of that text, quotes included.
 //!
 //! So the client writes every TXT value in one form, its canonical text: quoted
 //! character-strings of at most 255 octets with `\"`, `\\` and `\DDD`, at both levels
-//! (`txt_plain_only` is false). It reads quoted content with the parser and unquoted content
-//! as the value itself; unquoted content with a backslash is carried as non-canonical data
-//! (and holds no value a TXT value operation can match), because one observation does not
-//! establish what the API makes of other backslash sequences there.
+//! (`txt_plain_only` is false), any octet included. It reads content as the name
+//! servers serve it ([`read_txt`]): a sequence of quoted strings by zone-file rules, any other
+//! content as one string of its text with its backslash escapes read.
 //!
-//! What the API refuses or was not observed is still refused with `Error::InvalidInput`
-//! before any write ([`sendable_txt`]): an empty value (refused by the API, observed on
-//! 2026-12-07), a value with a control octet (below 0x20, or 0x7F), a
-//! value with octets above 0x7E that is not UTF-8 text, and such a value longer than 255
-//! octets, where a multi-octet character could be divided between two character-strings.
+//! Refused with `Error::InvalidInput` before any write ([`sendable_txt`]): an empty value, which
+//! the API refuses.
 //!
 //! # Attributes the model does not carry
 //!
@@ -173,7 +190,9 @@ use crate::locks::NameLocks;
 use crate::meta::Capabilities;
 use crate::name::DomainName;
 use crate::provider::ZoneListing;
-use crate::record::{Caa, RecordData, RecordType, RrsetTtl, Tlsa, Ttl, Txt, TxtDialect};
+use crate::record::{
+    Caa, RecordData, RecordType, RrsetTtl, SvcParam, Svcb, Tlsa, Ttl, Txt, TxtDialect,
+};
 use crate::redact::Detail;
 use crate::rrsets::{
     self, Listing, PerRecord, RecordUpdate, RecordsRead, RrsetBase, SetTtl, Step, Stored,
@@ -186,40 +205,98 @@ use super::config::TTL_AUTOMATIC;
 /// The records of one name and type in a listing: the parsed name and the records.
 type Group<'a> = (Option<DomainName>, Vec<&'a Record>);
 
-/// The value of TXT `content` (module documentation, "TXT content"): quoted content through
-/// the parser, unquoted content without a backslash as the value itself. `None` for content
-/// the client cannot read: quoted content the parser refuses, and unquoted content with a
-/// backslash.
-// Observed against the live API of Cloudflare on 2026-12-06 (plain requests, see the module
-// documentation): unquoted `a\b` was stored as sent and served as `ab`; no other backslash
-// sequence in unquoted content was tried.
+/// The value a TXT record's `content` holds, as the API serves it (module documentation, "TXT
+/// content"): content that is a sequence of quoted strings is read by zone-file rules, string by
+/// string; any other content is one string of its text, with a backslash escape read as the
+/// octet it names and a backslash at the end dropped. `None` only for content whose value the
+/// record model cannot hold (more octets than a TXT value takes).
+// Observed against the live API of Cloudflare on 2026-12-06 and 2026-12-08 (plain requests: the
+// `content` of the answer and of a read by identifier, and what both of the zone's name servers
+// served): unquoted `a\\b`, `a\"b`, `a\065`, `zw-end\` and `\bzw` were stored as sent and
+// served as `a\b`, `a"b`, `aA`, `zw-end` and `bzw`; `"open` and `"a" b`, quoted content that is
+// not a sequence of quoted strings, were stored as sent and served as one string of that text,
+// quotes included.
 pub(super) fn read_txt(content: &str) -> Option<Txt> {
-    if content.trim_start().starts_with('"') {
-        TxtDialect::Presentation.read(content)
-    } else if content.contains('\\') {
-        None
-    } else {
-        TxtDialect::Raw.read(content)
+    let octets = quoted_strings(content).unwrap_or_else(|| unquoted_text(content));
+    Txt::new(octets).ok()
+}
+
+/// The octets of `content` when it is a sequence of quoted strings, each closed by a quote and
+/// followed by spaces, the next string or the end; `None` otherwise.
+fn quoted_strings(content: &str) -> Option<Vec<u8>> {
+    let mut rest = content.trim().as_bytes();
+    if rest.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        rest = rest.strip_prefix(b"\"")?;
+        loop {
+            let (&byte, tail) = rest.split_first()?;
+            rest = tail;
+            match byte {
+                b'"' => break,
+                b'\\' => {
+                    let (octet, tail) = escaped(rest)?;
+                    out.push(octet);
+                    rest = tail;
+                }
+                other => out.push(other),
+            }
+        }
+        rest = rest.trim_ascii_start();
+    }
+    Some(out)
+}
+
+/// The octets of unquoted `content`: its text with each backslash escape read as the octet it
+/// names, and a backslash at the end dropped.
+fn unquoted_text(content: &str) -> Vec<u8> {
+    let mut rest = content.as_bytes();
+    let mut out = Vec::with_capacity(rest.len());
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        match escaped(rest) {
+            Some((octet, tail)) => {
+                out.push(octet);
+                rest = tail;
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// The octet a backslash escape names and the text after it: three digits are the octet's value
+/// (taken modulo 256, as the API stores `\999` as `\231`); any other character is itself.
+/// `None` at the end of the text.
+// Observed against the live API of Cloudflare on 2026-12-08: `"\999"` was stored as `"\231"`, and
+// `"a\qb"` as `"aqb"`.
+fn escaped(rest: &[u8]) -> Option<(u8, &[u8])> {
+    match rest {
+        [a, b, c, tail @ ..] if [a, b, c].iter().all(|d| d.is_ascii_digit()) => {
+            let value = u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0');
+            Some((u8::try_from(value % 256).ok()?, tail))
+        }
+        [first, tail @ ..] => Some((*first, tail)),
+        [] => None,
     }
 }
 
-/// Whether the client sends `value` (module documentation, "TXT content"): what was observed
-/// to be stored and served as sent, in quoted strings with escapes.
+/// Whether the client sends `value` (module documentation, "TXT content"): every value that is
+/// not empty (the API refuses an empty one), in quoted strings with escapes.
 pub(super) fn sendable_txt(value: &Txt) -> bool {
-    let bytes = value.as_bytes();
-    let no_control = bytes.iter().all(|&b| b >= 0x20 && b != 0x7f);
-    let text = bytes.is_ascii() || (value.as_str().is_some() && bytes.len() <= 255);
-    !bytes.is_empty() && no_control && text
+    !value.as_bytes().is_empty()
 }
 
 /// The refusal of a TXT value the client does not send.
 pub(super) fn unsendable_txt() -> Error {
     Error::InvalidInput {
-        detail: Detail::constant(
-            "the provider's handling of this TXT value was not observed: the client sends a \
-             non-empty value without control characters, and text outside ASCII only as UTF-8 \
-             of at most 255 octets",
-        ),
+        detail: Detail::constant("the provider refuses an empty TXT value"),
         code: None,
         maybe_applied: false,
     }
@@ -246,15 +323,26 @@ pub(super) fn read_value(rtype: RecordType, record: &Record) -> RecordData {
         RecordType::SRV => record.data.as_ref().and_then(read_srv),
         RecordType::CAA => record.data.as_ref().and_then(read_caa),
         RecordType::TLSA => record.data.as_ref().and_then(read_tlsa),
+        RecordType::SSHFP => record.data.as_ref().and_then(read_sshfp),
+        RecordType::HTTPS | RecordType::SVCB => {
+            record.data.as_ref().and_then(|data| read_svcb(rtype, data))
+        }
         _ => None,
     };
     match (parsed, record.content.as_deref()) {
         (Some(data), _) => data,
-        // MX, SRV, CAA and TLSA without usable fields: the formatted content, non-canonical.
+        // The types read from their fields, without usable fields: the formatted content,
+        // non-canonical.
         (None, Some(content))
             if matches!(
                 rtype,
-                RecordType::MX | RecordType::SRV | RecordType::CAA | RecordType::TLSA
+                RecordType::MX
+                    | RecordType::SRV
+                    | RecordType::CAA
+                    | RecordType::TLSA
+                    | RecordType::SSHFP
+                    | RecordType::HTTPS
+                    | RecordType::SVCB
             ) =>
         {
             RecordData::non_canonical(content)
@@ -302,11 +390,15 @@ fn read_srv(data: &Value) -> Option<RecordData> {
 // controlled by this record", `value` "Value of the record"); dns-update builds the value from
 // the same string. Tags compare case-insensitively (RFC 8659 section 4.1), so the tag is
 // lowercased as the canonical form writes it (design section 4.5).
+// Observed against the live API of Cloudflare on 2026-12-08 (a probe of plain requests): a
+// `value` with `é` was stored as `\195\169` escapes and served as the two octets, and a `value`
+// with a backslash was stored and served without it; the value is therefore read with its
+// escapes decoded.
 fn read_caa(data: &Value) -> Option<RecordData> {
     let caa = Caa {
         flags: number(data.get("flags"))?,
         tag: text_field(data, "tag")?.to_ascii_lowercase(),
-        value: text_field(data, "value")?.as_bytes().to_vec(),
+        value: unquoted_text(text_field(data, "value")?),
     };
     caa.to_data().ok()
 }
@@ -325,6 +417,36 @@ fn read_tlsa(data: &Value) -> Option<RecordData> {
         None,
     )
     .ok()
+}
+
+/// SSHFP: `algorithm`, `type` and the fingerprint in hex.
+// Source: the schema, `dns-records_SSHFPRecord.data`. Observed against the live API of Cloudflare
+// on 2026-12-08 (a probe of plain requests): `{"algorithm": 4, "type": 2, "fingerprint": <hex>}`
+// was stored with the fingerprint as sent, formatted as `4 2 <hex>` in `content`, and served.
+fn read_sshfp(data: &Value) -> Option<RecordData> {
+    let algorithm: u8 = number(data.get("algorithm"))?;
+    let fp_type: u8 = number(data.get("type"))?;
+    let fingerprint = text_field(data, "fingerprint")?;
+    RecordData::parse_provider(
+        RecordType::SSHFP,
+        &format!("{algorithm} {fp_type} {fingerprint}"),
+        None,
+    )
+    .ok()
+}
+
+/// HTTPS and SVCB: `priority`, `target` and the parameters in `value`.
+// Source: the schema, `dns-records_HTTPSRecord.data` and `dns-records_SVCBRecord.data`. Observed
+// against the live API of Cloudflare on 2026-12-08 (a probe of plain requests): HTTPS with target
+// `.` and `value` `alpn="h2"`, HTTPS with target `svc.example.net` and `value` `alpn="h2,h3"
+// port="8443"`, and SVCB with that target and `value` `port="8443"` were stored with the target
+// given a final dot and the `value` as sent, formatted as `<priority> <target> <value>` in
+// `content`, and served.
+fn read_svcb(rtype: RecordType, data: &Value) -> Option<RecordData> {
+    let priority: u16 = number(data.get("priority"))?;
+    let target = text_field(data, "target")?;
+    let value = text_field(data, "value")?;
+    RecordData::parse_provider(rtype, &format!("{priority} {target} {value}"), None).ok()
 }
 
 /// A record's TTL: `ProviderDefault` for automatic (`1`), `None` for an answer without a usable
@@ -381,13 +503,20 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
         RecordType::SRV => encode_srv(text),
         RecordType::CAA => encode_caa(data),
         RecordType::TLSA => encode_tlsa(data),
+        RecordType::SSHFP => encode_sshfp(text),
+        RecordType::HTTPS | RecordType::SVCB => encode_svcb(data),
         _ => None,
     }
 }
 
 /// MX: the canonical text is `<preference> <name>`.
 // Source: the schema, `dns-records_MXRecord`; dns-update sends `content` and `priority`.
+// Observed against the live API of Cloudflare on 2026-12-08 (a probe of plain requests): a null
+// MX, `content` `.` with `priority` 0, was stored as sent and served as `0 .`.
 fn encode_mx(text: &str) -> Option<Encoded> {
+    if text == "0 ." {
+        return Some(Encoded::WithPriority(".".to_owned(), 0));
+    }
     let (preference, exchange) = text.split_once(' ')?;
     Some(Encoded::WithPriority(
         write_name(exchange)?.to_owned(),
@@ -408,7 +537,17 @@ fn encode_txt(data: &RecordData) -> Option<Encoded> {
 
 /// SRV: the canonical text is `<priority> <weight> <port> <target>`.
 // Source: the schema, `dns-records_SRVRecord.data`; the type reference's create example.
+// Observed against the live API of Cloudflare on 2026-12-08 (a probe of plain requests): an SRV
+// "no service", `0 0 0` with the target `.`, was stored as sent and served as `0 0 0 .`.
 fn encode_srv(text: &str) -> Option<Encoded> {
+    if text == "0 0 0 ." {
+        return Some(Encoded::Data(json!({
+            "priority": 0,
+            "weight": 0,
+            "port": 0,
+            "target": ".",
+        })));
+    }
     let mut fields = text.splitn(4, ' ');
     let priority: u16 = fields.next()?.parse().ok()?;
     let weight: u16 = fields.next()?.parse().ok()?;
@@ -422,12 +561,14 @@ fn encode_srv(text: &str) -> Option<Encoded> {
     })))
 }
 
-/// CAA: the value as a string, printable ASCII only.
-// Source: the schema, `dns-records_CAARecord.data`; dns-update.
+/// CAA: the value as a string: UTF-8 text without a control character and without a backslash,
+/// which the API drops (see [`read_caa`]).
+// Source: the schema, `dns-records_CAARecord.data`; dns-update. The value outside ASCII and the
+// backslash: observed against the live API of Cloudflare on 2026-12-08 (`read_caa`).
 fn encode_caa(data: &RecordData) -> Option<Encoded> {
     let caa = Caa::from_data(data).ok()?;
     let value = std::str::from_utf8(&caa.value).ok()?;
-    if !value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+    if value.chars().any(|c| c.is_control() || c == '\\') {
         return None;
     }
     Some(Encoded::Data(json!({
@@ -447,6 +588,82 @@ fn encode_tlsa(data: &RecordData) -> Option<Encoded> {
         "selector": tlsa.selector,
         "matching_type": tlsa.matching_type,
         "certificate": certificate,
+    })))
+}
+
+/// SSHFP: the canonical text is `<algorithm> <type> <fingerprint in hex>` (see [`read_sshfp`]).
+fn encode_sshfp(text: &str) -> Option<Encoded> {
+    let mut fields = text.splitn(3, ' ');
+    let algorithm: u8 = fields.next()?.parse().ok()?;
+    let fp_type: u8 = fields.next()?.parse().ok()?;
+    let fingerprint = fields.next()?;
+    fingerprint.bytes().all(|b| b.is_ascii_hexdigit()).then(|| {
+        Encoded::Data(json!({
+            "algorithm": algorithm,
+            "type": fp_type,
+            "fingerprint": fingerprint,
+        }))
+    })
+}
+
+/// HTTPS and SVCB in the forms that were observed (see [`read_svcb`]): the target `.` or a name
+/// sent without its final dot, and only the parameters `mandatory` (one key), `alpn`,
+/// `no-default-alpn` (without a value), `port`, `ipv4hint` and `ipv6hint` (one address each),
+/// each value in double quotes. Other parameters, and lists the probes did not send, are not
+/// sent: their spelling in `value` was not observed.
+// Observed against the live API of Cloudflare on 2026-12-08 (a probe of plain requests): HTTPS
+// with `value` `alpn="h2" ipv4hint="192.0.2.1" ipv6hint="2001:db8::1"` and with
+// `mandatory="alpn" alpn="h2" no-default-alpn` were stored (the second as `no-default-alpn=""`)
+// and served as `alpn="h2" ipv4hint=192.0.2.1 ipv6hint=2001:db8::1` and `mandatory=alpn
+// alpn="h2" no-default-alpn`.
+fn encode_svcb(data: &RecordData) -> Option<Encoded> {
+    let svcb = Svcb::from_data(data).ok()?;
+    let target = svcb.target.as_str();
+    let target = if target == "." {
+        "."
+    } else {
+        write_name(target)?
+    };
+    let mut params = Vec::new();
+    for param in &svcb.params {
+        match param {
+            SvcParam::Alpn(ids) => {
+                let ids: Vec<&str> = ids
+                    .iter()
+                    .map(|id| std::str::from_utf8(id).ok())
+                    .collect::<Option<_>>()?;
+                let plain = |id: &&str| {
+                    !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b))
+                };
+                if !ids.iter().all(plain) {
+                    return None;
+                }
+                params.push(format!("alpn=\"{}\"", ids.join(",")));
+            }
+            SvcParam::Port(port) => params.push(format!("port=\"{port}\"")),
+            SvcParam::NoDefaultAlpn => params.push("no-default-alpn".to_owned()),
+            SvcParam::Ipv4Hint(addresses) => match addresses.as_slice() {
+                [address] => params.push(format!("ipv4hint=\"{address}\"")),
+                _ => return None,
+            },
+            SvcParam::Ipv6Hint(addresses) => match addresses.as_slice() {
+                [address] => params.push(format!("ipv6hint=\"{address}\"")),
+                _ => return None,
+            },
+            SvcParam::Mandatory(keys) => match keys.as_slice() {
+                [1] => params.push("mandatory=\"alpn\"".to_owned()),
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(Encoded::Data(json!({
+        "priority": svcb.priority,
+        "target": target,
+        "value": params.join(" "),
     })))
 }
 
@@ -620,9 +837,12 @@ impl PerRecord for Cloudflare {
                 self.zones.forget(zone);
                 Err(vanished())
             }
-            // The API documents no refusal for a record that exists already, and none was
-            // observed (`txt.rs`). So a refused create is followed by a new read (design
-            // section 3.5): the value found there now
+            // The API documents no refusal for a record that exists already. Observed against
+            // the live API of Cloudflare on 2026-12-08 (plain requests): a second create of an
+            // identical TXT record and of an identical A record was answered `400`, code 81058,
+            // "An identical record already exists.", and one record was left. The client does
+            // not read the code: a refused create is followed by a new read (design section
+            // 3.5), which tells this case from the others by what it finds: the value found there now
             // was created by another writer after this operation's read, nothing was written,
             // and the repeat of the operation finds it. Otherwise, or when the read fails, the
             // refusal is the error. A refusal is a 4xx answer or a 2xx one whose envelope says

@@ -21,7 +21,7 @@
 //! `content::write_txt`, the rules the record level uses too; `content.rs` gives them and their
 //! sources). Content in any other form, or a string those rules do not settle, is never a value
 //! of ours: an add puts the value next to it, a remove leaves it. Gcore's form (`Escaped`) writes
-//! any value but the empty one, one with a NUL octet and one that is not UTF-8, which are refused
+//! any value but one that is not UTF-8 or longer than 4000 characters, which are refused
 //! before any request ([`TxtBase::check_value`]); EdgeCenter's (`Plain`) takes only plain values
 //! (`Capabilities::txt_plain_only`), the form of an ACME value: no source says how its API treats
 //! a quote, a backslash or a non-ASCII byte inside the string, and the observations of Gcore's
@@ -247,8 +247,8 @@ fn same_records(now: &[Record], written: &[Record]) -> bool {
 fn unwritable() -> Error {
     Error::InvalidInput {
         detail: Detail::constant(
-            "the provider's encoding of this TXT value is not established (at Gcore: an empty \
-             value, a NUL octet or data that is not UTF-8)",
+            "the provider's encoding of this TXT value is not established (at Gcore: data that \
+             is not UTF-8, or more than 4000 characters)",
         ),
         code: None,
         maybe_applied: false,

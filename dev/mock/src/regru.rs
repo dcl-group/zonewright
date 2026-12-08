@@ -51,7 +51,8 @@
 //!   domain errors without a `service_id`);
 //! - the TXT alphabet: `zone/add_txt` accepted texts with `-`, `_`, a space, `=`, `:`, `.`, `~`,
 //!   `;`, `"` and `\`, and a text of 300 characters, and refused a text of Cyrillic letters. The
-//!   mock accepts ASCII other than DEL and refuses everything else;
+//!   mock accepts ASCII (0x7F and other control characters were stored on 2026-12-07) and refuses
+//!   everything else;
 //! - more of the TXT alphabet (2026-12-07): spaces at either end of a text were dropped (` lead`
 //!   was stored and served as `lead`), two spaces in a row and a `"` at one end only were stored
 //!   and served as written, a tab was dropped (`tab<TAB>here` became `tabhere`) and the control
@@ -75,7 +76,8 @@
 //!   with `INVALID_ZONE_RECORD_TYPE` (`error_params` `{"rectype": "SVCB"}`, in an entry without
 //!   `dname`). The HTTPS record was removed only by the `content` `<target> <value>`, the value
 //!   without the quotes of the listing, with `priority`; the listed content, with or without
-//!   `priority`, was `RR_NOT_FOUND`. The mock matches an HTTPS removal that way;
+//!   `priority`, was `RR_NOT_FOUND`. The same form removed two more records on 2026-12-08 (`priority`
+//!   2 and 1). The mock matches an HTTPS removal that way;
 //! - a text the API does not store: `zone/add_txt` of a text the name already holds, or of one
 //!   that equals a held text when the case of letters is ignored, is answered `success` and
 //!   stores nothing;
@@ -111,39 +113,46 @@
 //! rely on a lenient reading. A test that depends on one of them proves only how the client
 //! handles that answer, not that the provider gives it:
 //!
-//! - `add_alias` and `add_aaaa` of an address the name already holds append a second record
-//!   (what a repeated add of an address does was not observed); the address is stored as sent,
-//!   and [`Control::add_record`] can store another spelling;
-//! - the family check of `add_alias` and `add_aaaa`: an IPv6 address for the first and an IPv4
-//!   address for the second are `IP_INVALID` (observed only for text that is no address);
-//! - the exact limit behind `TEXT_TOOLONG`, 1024 characters (1024 were accepted and 2048
-//!   refused; the documentation names the code and no limit); which service and protocol labels
-//!   `zone/add_srv` takes (the mock takes any two labels that begin with `_`);
-//! - a missing parameter of any function is the error `PARAMETER_MISSING` of the whole call, and
-//!   an unknown `record_type` of a removal `INVALID_ZONE_RECORD_TYPE`;
-//! - `mail_server`, `dns_server` and the `target` of an SRV record without the trailing dot get
-//!   it like a `canonical_name` (observed for the CNAME only); the `target` of an HTTPS record is
-//!   stored as sent; any other function is `NO_SUCH_COMMAND`;
-//! - a backslash before any character is dropped from what is published, with the character kept
-//!   (observed for `\s` only); an HTTPS record is published as `<prio> <target> <value>` (what the
-//!   name servers serve for one was not observed);
-//! - the scope of the case-insensitive comparison of TXT texts is the records of one name;
-//! - the order of `rrs` is the zone's NS records, then the order of creation;
-//! - the `subdomain` of a removal is compared in lower case; the zone's own NS records cannot
-//!   be removed (`RR_NOT_FOUND`);
-//! - [`Control::set_quoted`] makes the listing answer TXT contents quoted, which was not
-//!   observed; [`Control::set_loose_removal`] makes a removal take records whose content only
-//!   begins with the given one or differs from it in letter case, which the API was observed not
-//!   to do for the first and not observed to do for the second;
-//! - a `domains` list of more than one entry is processed in order and each entry answered; an
-//!   entry without `dname` is the error `NO_DOMAIN`; a `dname` with a trailing dot is not found;
-//! - a call without `input_format=json` carries no domains: the error `NO_DOMAIN`;
-//! - `username` or `password` inside `input_data` is refused with `PARAMETER_INCORRECT` (the
-//!   documentation says they must not be there, not what happens);
-//! - the `Content-Type` of an answer is `text/plain` when `output_content_type` is `plain` and
-//!   `application/json` otherwise;
+//! - the exact limit behind `TEXT_TOOLONG`, 1024 characters (1024 were accepted and 1100
+//!   refused; the documentation names the code and no limit);
+//! - which names without the trailing dot inside a value are absolute: the mock takes those whose
+//!   last label is `com`, `net`, `org` or `ru` (observed: `target.example.net` and
+//!   `mx.example.net` absolute, `host` and `host.<label>` relative to the zone);
+//! - the published form of a backslash before a character other than `\` and a letter (`\\`
+//!   and `\q` were observed);
+//! - the order of `rrs` is the zone's NS records, then the order of creation (the live listing
+//!   was sorted by name); a `domains` list of several entries is answered in its order (the one
+//!   observed answer put an entry with an error first);
+//! - the zone's own NS records cannot be removed (`RR_NOT_FOUND`): a removal at the apex was not
+//!   tried, as it would touch the provider's records;
+//! - `username` or `password` inside `input_data` is answered `ACCESS_DENIED_FROM_IP`, as it was
+//!   for a user that does not exist; what the API answers for the account's own credentials
+//!   there was not tried;
+//! - [`Control::set_quoted`] makes the listing answer every TXT content between quotes, which
+//!   was not observed (a content with a quote at one end only, `"open quote`, was listed as
+//!   written on 2026-12-07; the API strips quotes around a whole text);
+//!   [`Control::set_loose_removal`] makes a removal take records whose content only begins with
+//!   the given one or differs from it in letter case, which the API was observed not to do;
+//! - the `Content-Type` of an answer is `application/json` when `output_content_type` is not
+//!   `plain` (with `plain` it was `text/plain; charset=utf-8`);
 //! - the rate limit is not modeled: a test injects `IP_EXCEEDED_ALLOWED_CONNECTION_RATE` as a
 //!   fault.
+//!
+//! Observed on 2026-12-07 and modeled (probes `addr`, `misc`, `publish`, `remove`, `caa`,
+//! `https`, `ttl2`): the same address added again is stored once; an IPv6 address to
+//! `add_alias` and an IPv4 address to `add_aaaa` are `IP_INVALID`; an AAAA record is listed with
+//! `prio` null; a missing parameter of an add is `NO_PARAM` in the domain's entry; an unknown
+//! function is `INVALID_ACTION` there; no `domains` is `PARAMETER_MISSING` for the whole call and
+//! an entry without `dname` `NO_DOMAIN` in that entry; a `dname` with a trailing dot is
+//! `INVALID_DOMAIN_NAME_FORMAT`; an unknown `record_type` of a removal is
+//! `INVALID_ZONE_RECORD_TYPE` in an entry without `dname`; a removal compares its `subdomain` as
+//! sent and its content with the case of letters and without spaces around it, and an empty
+//! content is no content; the case-insensitive comparison of TXT texts covers one name; a
+//! backslash in a TXT text escapes the character after it when it is served; CAA tags other than
+//! `issue`, `issuewild` and `iodef` are `TAG_INVALID`, flags other than 0 and 128
+//! `FLAGS_INVALID`, a value with a backslash `CAA_INVALID`, and a value with a `"` is stored and
+//! not served; an HTTPS `target` other than `.` is `HTTPS_TARGET_INVALID`, and an HTTPS record is
+//! served as `<prio> <target> <value>`.
 //!
 //! Error texts other than those quoted above are invented.
 //!
@@ -159,7 +168,7 @@
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`RegruMock::changes`], the records of one name and type grouped into one rrset, and a
-//! [`link`](crate::link::link) serves them over DNS. Published are the records of the domains
+//! `link::link` serves them over DNS. Published are the records of the domains
 //! whose zones the provider serves ([`Seed::zones`]), each at `<subname>.<domain>` (the domain
 //! itself for `@`), with the TTL 86400. The form of a value: TXT content, which the mock holds
 //! unquoted, as one quoted character-string (split every 255 bytes); CNAME and NS content with
@@ -294,9 +303,19 @@ impl Inner {
                 format!("{}.{}", record.sub, record.zone)
             };
             let host = |value: &str| format!("{}.", value.trim_end_matches('.'));
+            // A CAA record with a `"` in its value is not served (observed on 2026-12-07).
+            if record.rtype == "CAA"
+                && record
+                    .content
+                    .split_once(" \"")
+                    .is_some_and(|(_, value)| value.trim_end_matches('"').contains('"'))
+            {
+                continue;
+            }
             let value = match record.rtype.as_str() {
-                // The name servers drop a backslash.
-                "TXT" => quoted(&record.content.replace('\\', "")),
+                // A backslash escapes the character after it, as in a zone file: `\\` is served
+                // as `\` and `\q` as `q` (observed on 2026-12-06 and 2026-12-07).
+                "TXT" => quoted(&unescape(&record.content)),
                 "HTTPS" => match record.content.split_once(' ') {
                     Some((target, value)) => {
                         format!("{} {target} {}", record.prio, value.trim_matches('"'))
@@ -318,6 +337,23 @@ impl Inner {
     fn report(&self, before: &Published, origin: Origin) {
         self.changes.emit_diff(before, &self.published(), origin);
     }
+}
+
+/// `text` with each backslash taken as the escape of the character after it; a backslash at the
+/// end is dropped.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// `text` as quoted character-strings of at most 255 bytes, `"` and `\` escaped.
@@ -514,8 +550,8 @@ impl Control {
 
     /// Makes a removal match loosely: a record whose content equals the given one when the case
     /// of letters is ignored, or begins with it, is removed as well. The live API was observed
-    /// not to do the second and was not observed to do the first; the switch exists so that a
-    /// test can show what a client does if a removal takes more than it named.
+    /// to do neither (2026-12-06 and 2026-12-07); the switch exists so that a test can show what
+    /// a client does if a removal takes more than it named.
     pub fn set_loose_removal(&self, loose: bool) {
         lock(&self.state).loose_removal = loose;
     }
@@ -651,11 +687,21 @@ async fn handle(State(state): State<Shared>, method: Method, uri: Uri, body: Byt
     if get("username").is_none() {
         return respond(&error("NO_USERNAME", "No username given"), plain);
     }
+    // Observed on 2026-12-08 (probe `login`): a wrong password for the account's user name was
+    // `USER_AUTHENTICATION_FAILED` ("Login or password is incorrect."), and a user name that does
+    // not exist `ACCESS_DENIED_FROM_IP` ("Access to API from this IP denied"), each for the
+    // whole call.
     if !authenticated {
-        return respond(
-            &error("PASSWORD_AUTH_FAILED", "Username/password Incorrect"),
-            plain,
-        );
+        let known = get("username") == Some(s.seed.username.as_str());
+        let body = if known {
+            error(
+                "USER_AUTHENTICATION_FAILED",
+                "Login or password is incorrect.",
+            )
+        } else {
+            error("ACCESS_DENIED_FROM_IP", "Access to API from this IP denied")
+        };
+        return respond(&body, plain);
     }
     if function == "nop" {
         return respond(
@@ -664,14 +710,13 @@ async fn handle(State(state): State<Shared>, method: Method, uri: Uri, body: Byt
         );
     }
     let input = input.unwrap_or(Value::Null);
+    // Observed on 2026-12-07 (probe `misc`): `username` and `password` inside `input_data`, next
+    // to the right ones as form fields, were answered `ACCESS_DENIED_FROM_IP` for the whole call
+    // (the user named inside did not exist); the mock answers so for any.
     if input.get("username").is_some() || input.get("password").is_some() {
-        return respond(
-            &error(
-                "PARAMETER_INCORRECT",
-                "username, password must not be inside input_data",
-            ),
-            plain,
-        );
+        let mut body = error("ACCESS_DENIED_FROM_IP", "Access to API from this IP denied");
+        body["error_params"] = json!({"command_name": function});
+        return respond(&body, plain);
     }
     // A function that fails changes nothing, so the difference it reports is empty.
     let before = s.published();
@@ -689,15 +734,35 @@ fn number(input: &Value, key: &str) -> Option<u32> {
     }
 }
 
-/// A host name as the mock stores it: with the trailing dot.
-fn dotted(name: &str) -> String {
-    format!("{}.", name.trim_end_matches('.'))
+/// A host name in a value as the mock stores it: absolute with the trailing dot. Observed on
+/// 2026-12-06 and 2026-12-07 (probes `forms` and `targets`): a name with the dot is kept, `@` is
+/// the zone, `host` and `host.<label>` became `host.<zone>.` and `host.<label>.<zone>.`, and
+/// `target.example.net` and `mx.example.net` became absolute. The mock takes a name without the
+/// dot as absolute when its last label is `com`, `net`, `org` or `ru`, and relative to the zone
+/// otherwise (invented: the API's rule is not known).
+fn target(name: &str, zone: &str) -> String {
+    if name == "@" {
+        return format!("{zone}.");
+    }
+    if name.ends_with('.') {
+        return name.to_owned();
+    }
+    let absolute = name
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| matches!(tld, "com" | "net" | "org" | "ru"));
+    if absolute {
+        format!("{name}.")
+    } else {
+        format!("{name}.{zone}.")
+    }
 }
 
 /// A name the API answers `INVALID_DOMAIN_NAME_FORMAT` for: one with white space, one with an
 /// empty label, and one under the top-level domain `invalid`.
 fn unsupported_name(dname: &str) -> bool {
     dname.is_empty()
+        || dname.ends_with('.')
         || dname.chars().any(char::is_whitespace)
         || dname.starts_with('.')
         || dname.contains("..")
@@ -712,8 +777,8 @@ fn unsupported_name(dname: &str) -> bool {
 fn required(function: &str) -> Option<&'static [&'static str]> {
     Some(match function {
         "zone/nop" | "zone/get_resource_records" => &[],
-        "zone/add_alias" | "zone/add_aaaa" => &["subdomain"],
-        "zone/add_txt" => &["subdomain"],
+        "zone/add_alias" | "zone/add_aaaa" => &["subdomain", "ipaddr"],
+        "zone/add_txt" => &["subdomain", "text"],
         "zone/add_cname" => &["subdomain", "canonical_name"],
         "zone/add_mx" => &["subdomain", "mail_server"],
         "zone/add_ns" => &["subdomain", "dns_server", "record_number"],
@@ -728,17 +793,17 @@ fn required(function: &str) -> Option<&'static [&'static str]> {
 
 /// One `zone/...` function over the list of domains in `input`.
 fn zone_function(s: &mut Inner, function: &str, input: &Value) -> Value {
-    let Some(required) = required(function) else {
-        return error("NO_SUCH_COMMAND", "Command not found");
-    };
+    // An unknown function is answered in each domain's entry (`INVALID_ACTION`), and a missing
+    // parameter with `NO_PARAM` there (observed on 2026-12-07, probe `misc`, for
+    // `zone/zwprobe_nothing` and for `zone/add_alias` without `ipaddr`).
+    let known_function = required(function);
+    let required = known_function.unwrap_or(&[]);
     let present = |key: &str| match input.get(key) {
         Some(Value::String(text)) => !text.is_empty(),
         Some(Value::Number(_)) => true,
         _ => false,
     };
-    if let Some(missing) = required.iter().find(|key| !present(key)) {
-        return error("PARAMETER_MISSING", &format!("{missing} required"));
-    }
+    let missing = required.iter().any(|key| !present(key));
     if function == "zone/remove_record" {
         let known = [
             "A", "AAAA", "CNAME", "MX", "NS", "SRV", "CAA", "TXT", "HTTPS",
@@ -756,14 +821,23 @@ fn zone_function(s: &mut Inner, function: &str, input: &Value) -> Value {
         }]}));
     }
 
+    // Observed on 2026-12-07 (probe `misc`): no `domains`, or an empty list, is
+    // `PARAMETER_MISSING` for the whole call; an entry without `dname` is `NO_DOMAIN` in that
+    // entry.
     let entries = input.get("domains").and_then(Value::as_array);
     let Some(entries) = entries.filter(|e| !e.is_empty()) else {
-        return error("NO_DOMAIN", "domain_name not given or empty");
+        let mut body = error("PARAMETER_MISSING", "domain_name or service_id required");
+        body["error_params"] = json!({"param": "domain_name or service_id"});
+        return body;
     };
     let mut domains = Vec::new();
     for entry in entries {
         let Some(dname) = entry.get("dname").and_then(Value::as_str) else {
-            return error("NO_DOMAIN", "domain_name not given or empty");
+            domains.push(json!({
+                "error_code": "NO_DOMAIN", "error_text": "domain_name not given or empty",
+                "result": "error",
+            }));
+            continue;
         };
         let unknown = |code: &str, text: String| {
             json!({
@@ -792,7 +866,19 @@ fn zone_function(s: &mut Inner, function: &str, input: &Value) -> Value {
             ));
             continue;
         }
-        domains.push(match apply(s, function, dname, input) {
+        let applied = match known_function {
+            None => Err((
+                "INVALID_ACTION",
+                format!(
+                    "Action is invalid or not found: {}",
+                    function.trim_start_matches("zone/")
+                ),
+                json!({"action": function.trim_start_matches("zone/")}),
+            )),
+            Some(_) if missing => Err(("NO_PARAM", String::new(), json!({"data": null}))),
+            Some(_) => apply(s, function, dname, input),
+        };
+        domains.push(match applied {
             Ok(mut done) => {
                 done["dname"] = json!(dname);
                 done["result"] = json!("success");
@@ -838,7 +924,13 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
                     json!({"data": format!("{ipaddr}.{dname}.")}),
                 ));
             }
-            add(s, sub, rtype, ipaddr.to_owned(), 0);
+            // The same address added again is stored once (observed on 2026-12-07, probe `addr`).
+            let held = s.records.iter().any(|r| {
+                r.zone == dname && r.sub == sub && r.rtype == rtype && r.content == ipaddr
+            });
+            if !held {
+                add(s, sub, rtype, ipaddr.to_owned(), 0);
+            }
         }
         "zone/add_txt" => {
             let text = text_of("text");
@@ -852,7 +944,7 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
                 .and_then(|rest| rest.strip_suffix('"'))
                 .unwrap_or(text)
                 .trim_matches(' ')
-                .replace('\t', "");
+                .replace(['\t', '\n'], "");
             let text = text.as_str();
             if text.chars().count() > TEXT_MAX {
                 return Err((
@@ -861,7 +953,7 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
                     json!({"data": text}),
                 ));
             }
-            if !text.chars().all(|c| c.is_ascii() && c != '\x7f') {
+            if !text.is_ascii() {
                 return Err(refusal(
                     "TEXT_CONTAINS_INVALID_CHARACTERS",
                     "Text contains invalid characters",
@@ -879,7 +971,7 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
                 add(s, sub, "TXT", text.to_owned(), 0);
             }
         }
-        "zone/add_cname" => add(s, sub, "CNAME", dotted(text_of("canonical_name")), 0),
+        "zone/add_cname" => add(s, sub, "CNAME", target(text_of("canonical_name"), dname), 0),
         "zone/add_mx" => {
             if text_of("mail_server") == "." {
                 return Err((
@@ -889,11 +981,11 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
                 ));
             }
             let prio = number(input, "priority").unwrap_or(0);
-            add(s, sub, "MX", dotted(text_of("mail_server")), prio);
+            add(s, sub, "MX", target(text_of("mail_server"), dname), prio);
         }
         "zone/add_ns" => {
             let prio = number(input, "record_number").unwrap_or(0);
-            add(s, sub, "NS", dotted(text_of("dns_server")), prio);
+            add(s, sub, "NS", target(text_of("dns_server"), dname), prio);
         }
         "zone/add_srv" => {
             let service = text_of("service").to_ascii_lowercase();
@@ -916,7 +1008,7 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
                 "{} {} {}",
                 number(input, "weight").unwrap_or(0),
                 number(input, "port").unwrap_or(0),
-                dotted(text_of("target"))
+                target(text_of("target"), dname)
             );
             let prio = number(input, "priority").unwrap_or(0);
             add(
@@ -928,6 +1020,25 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
             );
         }
         "zone/add_caa" => {
+            // Observed on 2026-12-07 (probe `caa`): the tags `issuemail` and `contactemail` were
+            // `TAG_INVALID`, the flags 1, 64 and 255 `FLAGS_INVALID`, a value with a backslash
+            // `CAA_INVALID`; the texts were not printed. A value with a `"` was stored and
+            // listed with the quote as sent, and not served by the name servers.
+            let tag = text_of("tag");
+            if !matches!(tag, "issue" | "issuewild" | "iodef") {
+                return Err(("TAG_INVALID", String::new(), json!({"data": tag})));
+            }
+            let flags = number(input, "flags").unwrap_or(0);
+            if !matches!(flags, 0 | 128) {
+                return Err(("FLAGS_INVALID", String::new(), json!({"data": flags})));
+            }
+            if text_of("value").contains('\\') {
+                return Err((
+                    "CAA_INVALID",
+                    String::new(),
+                    json!({"data": text_of("value")}),
+                ));
+            }
             let content = format!(
                 "{} {} \"{}\"",
                 number(input, "flags").unwrap_or(0),
@@ -937,13 +1048,33 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
             add(s, sub, "CAA", content, 0);
         }
         "zone/add_https" => {
+            // Observed on 2026-12-07 (probe `https`): a target other than `.` was
+            // `HTTPS_TARGET_INVALID`.
+            if text_of("target") != "." {
+                return Err((
+                    "HTTPS_TARGET_INVALID",
+                    String::new(),
+                    json!({"data": text_of("target")}),
+                ));
+            }
             let content = format!("{} \"{}\"", text_of("target"), text_of("value"));
             let prio = number(input, "priority").unwrap_or(0);
             add(s, sub, "HTTPS", content, prio);
         }
         "zone/remove_record" => {
+            // The subdomain of a removal is compared as sent: one in upper case found nothing
+            // (observed on 2026-12-07, probe `publish`).
+            let sub = text_of("subdomain").to_owned();
             let rtype = text_of("record_type");
-            let content = input.get("content").and_then(Value::as_str);
+            // An empty content is no content; any other is compared without the spaces around
+            // it and with the case of its letters (observed on 2026-12-07, probe `remove`: `""`
+            // removed every TXT record of the name, `" "` and an upper-case content found
+            // nothing, a content with a trailing space removed the record).
+            let content = input
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(|c| c.trim_matches(' '));
             let priority = number(input, "priority").unwrap_or(0);
             let loose = s.loose_removal;
             // An HTTPS record is found by `<target> <value>`, without the quotes the listing
@@ -961,7 +1092,7 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
                     && r.prio == priority
                     && content.is_none_or(|c| {
                         let held = named(r);
-                        held == c
+                        (!c.is_empty() && held == c)
                             || (loose
                                 && held
                                     .to_ascii_lowercase()
@@ -993,8 +1124,14 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
                 } else {
                     r.content.clone()
                 };
+                // An AAAA record is listed with `prio` null (observed on 2026-12-07).
+                let prio = if r.rtype == "AAAA" {
+                    Value::Null
+                } else {
+                    json!(r.prio)
+                };
                 let mut rr = json!({
-                    "content": content, "prio": r.prio, "rectype": r.rtype,
+                    "content": content, "prio": prio, "rectype": r.rtype,
                     "state": "A", "subname": r.sub,
                 });
                 if r.rtype == "SRV" {
@@ -1027,7 +1164,39 @@ mod tests {
         apply(s, function, "example.org", &input).map_err(|(code, _, params)| (code, params))
     }
 
-    /// What the live API was observed to do on 2026-12-07 (probes `txt` and `forms`).
+    /// The answers of the whole call and of a domain's entry the probe `misc` of 2026-12-07 saw.
+    #[test]
+    fn small_answers_are_as_observed() {
+        let mut s = Inner::new(Seed::standard(), Changes::new());
+        let code = |body: &Value| body["error_code"].as_str().map(str::to_owned);
+        let entry = |body: &Value, i: usize| {
+            body["answer"]["domains"][i]["error_code"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        let body = super::zone_function(&mut s, "zone/nop", &json!({}));
+        assert_eq!(code(&body).as_deref(), Some("PARAMETER_MISSING"));
+        let body = super::zone_function(&mut s, "zone/nop", &json!({"domains": [{}]}));
+        assert_eq!(entry(&body, 0).as_deref(), Some("NO_DOMAIN"));
+        let body = super::zone_function(
+            &mut s,
+            "zone/nop",
+            &json!({"domains": [{"dname": "example.org."}]}),
+        );
+        assert_eq!(
+            entry(&body, 0).as_deref(),
+            Some("INVALID_DOMAIN_NAME_FORMAT")
+        );
+        let one = json!({"domains": [{"dname": "example.org"}]});
+        let body = super::zone_function(&mut s, "zone/zwprobe_nothing", &one);
+        assert_eq!(entry(&body, 0).as_deref(), Some("INVALID_ACTION"));
+        let mut no_ip = one.clone();
+        no_ip["subdomain"] = json!("m");
+        let body = super::zone_function(&mut s, "zone/add_alias", &no_ip);
+        assert_eq!(entry(&body, 0).as_deref(), Some("NO_PARAM"));
+    }
+
+    /// What the live API was observed to do on 2026-12-07 (probes of plain calls).
     #[test]
     fn add_functions_answer_as_observed() {
         let mut s = Inner::new(Seed::standard(), Changes::new());
@@ -1103,11 +1272,93 @@ mod tests {
             "SERVICE_INVALID"
         );
         call(&mut s, "zone/add_srv", srv("_s._tcp.x", "example.org.")).unwrap();
-        assert!(!s.records.iter().any(|r| r.sub == "e" || r.sub == "m"));
+        // Probes `srv`, `caa`, `https`, `addr`, `txt2` and `remove` of 2026-12-07.
+        assert_eq!(
+            refused(&mut s, "zone/add_srv", srv("_a.b.x", "sip.example.net.")),
+            "SERVICE_INVALID"
+        );
+        call(
+            &mut s,
+            "zone/add_srv",
+            srv("_a._b._c.x", "sip.example.net."),
+        )
+        .unwrap();
+        let caa = |tag: &str, flags: u32, value: &str| json!({"subdomain": "c", "flags": flags, "tag": tag, "value": value});
+        assert_eq!(
+            refused(
+                &mut s,
+                "zone/add_caa",
+                caa("issuemail", 0, "ca.example.net")
+            ),
+            "TAG_INVALID"
+        );
+        assert_eq!(
+            refused(&mut s, "zone/add_caa", caa("issue", 64, "ca.example.net")),
+            "FLAGS_INVALID"
+        );
+        assert_eq!(
+            refused(&mut s, "zone/add_caa", caa("issue", 0, "ca\\x")),
+            "CAA_INVALID"
+        );
+        assert_eq!(
+            refused(
+                &mut s,
+                "zone/add_https",
+                json!({"subdomain": "h", "priority": 1, "target": "host.example.org.", "value": "alpn=h2"})
+            ),
+            "HTTPS_TARGET_INVALID"
+        );
+        for _ in 0..2 {
+            call(
+                &mut s,
+                "zone/add_alias",
+                json!({"subdomain": "d", "ipaddr": "192.0.2.7"}),
+            )
+            .unwrap();
+        }
+        assert_eq!(s.records.iter().filter(|r| r.sub == "d").count(), 1);
+        assert_eq!(
+            refused(
+                &mut s,
+                "zone/add_alias",
+                json!({"subdomain": "d", "ipaddr": "2001:db8::1"})
+            ),
+            "IP_INVALID"
+        );
+        call(
+            &mut s,
+            "zone/add_txt",
+            json!({"subdomain": "lf", "text": "lf\nhere"}),
+        )
+        .unwrap();
+        assert!(
+            s.records
+                .iter()
+                .any(|r| r.sub == "lf" && r.content == "lfhere")
+        );
+        let remove = |s: &mut Inner, content: &str| {
+            call(
+                s,
+                "zone/remove_record",
+                json!({"subdomain": "lf", "record_type": "TXT", "content": content}),
+            )
+        };
+        assert_eq!(
+            remove(&mut s, "LFHERE").map(drop).unwrap_err().0,
+            "RR_NOT_FOUND"
+        );
+        assert_eq!(remove(&mut s, " ").map(drop).unwrap_err().0, "RR_NOT_FOUND");
+        remove(&mut s, "lfhere ").unwrap();
+        assert!(!s.records.iter().any(|r| r.sub == "lf"));
         assert!(
             !s.records
                 .iter()
-                .any(|r| r.sub.ends_with(".x") && r.sub != "_s._tcp.x")
+                .any(|r| r.sub == "e" || r.sub == "m" || r.sub == "c")
+        );
+        assert!(
+            !s.records
+                .iter()
+                .any(|r| r.sub.ends_with(".x") && r.sub != "_s._tcp.x" && r.sub != "_a._b._c.x")
         );
     }
 }

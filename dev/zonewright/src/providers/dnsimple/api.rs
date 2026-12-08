@@ -298,13 +298,17 @@ impl Api {
         if let Some(configured) = self.configured {
             return Ok(configured);
         }
-        let id = self
-            .discovered
-            .get_or_try_init(|| async {
+        // Another call may be discovering the account: waiting for it is a safe point of a
+        // stop (design section 3.9); a dropped discovery leaves the cell empty. Pinned here, so
+        // that the wait holds the discovery once (`tests/future_size.rs`).
+        let id = crate::stop::interruptible(
+            crate::stop::at::OTHER,
+            std::pin::pin!(self.discovered.get_or_try_init(|| async {
                 let identity = self.whoami().await?;
                 identity.account.ok_or_else(user_token)
-            })
-            .await?;
+            })),
+        )
+        .await??;
         Ok(*id)
     }
 

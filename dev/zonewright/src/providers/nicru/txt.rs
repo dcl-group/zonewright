@@ -38,15 +38,19 @@
 //! - delete: mark, `DELETE …/records/{id}` (sent once), commit;
 //! - a failed edit clears the mark at once when it was certainly refused, and otherwise lists
 //!   the zone again: no staged changes clears the mark, staged changes are this edit and are
-//!   committed (`Nicru::settle_failed_edit`).
+//!   committed (`Nicru::settle_failed_edit`);
+//! - under a [`StopSignal`](crate::StopSignal), everything from the mark to the end of the
+//!   commit is a settling section (design section 3.9): a stop is observed before the mark,
+//!   at the safe points of the value layer, and inside the section only once its grace period
+//!   has passed.
 //!
 //! TXT dialect (design sections 4.4 and 11.2): read `Raw`, write `Raw`. The API takes the text of
 //! each `string` element literally as one character-string (observed against the live API of
 //! nic.ru on 2026-12-07; `records.rs`, note 3, has the list). A value is written as the record
 //! level writes it (`records::txt_strings`): its text, XML-escaped, in strings of at most 255
 //! octets, so what one level writes reads back as the same value at both. A value that cannot be
-//! written so (empty, a space at either end, octets that are not valid UTF-8, control
-//! characters) is refused before any request ([`TxtBase::check_value`]), which is why
+//! written so (empty, longer than 32000 octets, a space at the end, two spaces in a row, octets
+//! that are not valid UTF-8, C0 control characters or DEL) is refused before any request ([`TxtBase::check_value`]), which is why
 //! `Capabilities::txt_plain_only` is false.
 //!
 //! TTL: the API stores a TTL on every record; one without `<ttl>` has the zone's default and
@@ -63,10 +67,11 @@ use crate::meta::Capabilities;
 use crate::name::DomainName;
 use crate::record::{Txt, TxtDialect};
 use crate::redact::Detail;
+use crate::stop;
 use crate::values::{PerRecord, PerRecordRead, TxtBase, TxtRecord, WriteTtl};
 
 use super::api::{Content, TXT};
-use super::client::{Commit, Nicru, rejected};
+use super::client::{Commit, Nicru, foreign};
 use super::records::{api_ttl, read_ttl, txt_strings, unwritable_txt};
 
 /// How TXT text is read.
@@ -95,16 +100,18 @@ impl<'a> Op<'a> {
         }
     }
 
-    /// Takes the zone lock unless this operation holds it already.
-    async fn lock_zone(&self, zone: &DomainName) {
+    /// Takes the zone lock unless this operation holds it already. The wait is a safe point
+    /// (design section 3.9).
+    async fn lock_zone(&self, zone: &DomainName) -> Result<(), Error> {
         if self.holds_zone() {
-            return;
+            return Ok(());
         }
-        let guard = self.client.state().zone_locks.lock(zone).await;
+        let guard = self.client.state().zone_locks.lock(zone).await?;
         *self
             .zone_guard
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(guard);
+        Ok(())
     }
 
     fn holds_zone(&self) -> bool {
@@ -154,7 +161,7 @@ impl PerRecord for Op<'_> {
         zone: &DomainName,
         name: &DomainName,
     ) -> Result<PerRecordRead<String>, Error> {
-        self.lock_zone(zone).await;
+        self.lock_zone(zone).await?;
         let target = self.client.resolve_zone(zone).await?;
         // Refuses foreign staged changes, and finishes (commits) or discards (rolls back) our
         // own from an earlier operation that failed or was dropped before its end (design
@@ -165,8 +172,9 @@ impl PerRecord for Op<'_> {
         if listing.has_changes == Some(true) {
             // Staged after the zone lookup: not by this process, which holds the zone lock and
             // has settled its own.
-            return Err(rejected(FOREIGN_CHANGES));
+            return Err(foreign(FOREIGN_CHANGES));
         }
+        super::client::remember_published(&listing);
         let records = listing
             .records
             .into_iter()
@@ -195,26 +203,31 @@ impl PerRecord for Op<'_> {
         };
         let ttl = api_ttl(ttl.resolve(self.client.ttl));
         let service = self.service()?;
-        // Recorded before the edit is sent (design section 3.2), so that an edit whose answer
-        // is lost is recognized as ours.
-        self.client.mark(zone);
-        match self
-            .client
-            .api
-            .add_record(&service, zone, owner, ttl, TXT, Content::Strings(&strings))
-            .await
-        {
-            Ok(()) => self.client.commit_own(zone, &service, Commit::Write).await,
-            Err(failed) => {
-                // Even when the staging turns out to have happened and is committed now, the
-                // operation reports the edit's error: the repeat reads the zone and reports
-                // what is there.
-                self.client
-                    .settle_failed_edit(zone, &service, failed.refused)
-                    .await?;
-                Err(failed.error)
+        // From the mark to the end of the commit, a settling section (design section 3.9): a
+        // stop after the mark would leave an unconfirmed mark, and the zone refused.
+        stop::settling(|| async {
+            // Recorded before the edit is sent (design section 3.2), so that an edit whose
+            // answer is lost is recognized as ours.
+            self.client.mark(zone);
+            match self
+                .client
+                .api
+                .add_record(&service, zone, owner, ttl, TXT, Content::Strings(&strings))
+                .await
+            {
+                Ok(()) => self.client.commit_own(zone, &service, Commit::Write).await,
+                Err(failed) => {
+                    // Even when the staging turns out to have happened and is committed now,
+                    // the operation reports the edit's error: the repeat reads the zone and
+                    // reports what is there.
+                    self.client
+                        .settle_failed_edit(zone, &service, failed.refused)
+                        .await?;
+                    Err(failed.error)
+                }
             }
-        }
+        })
+        .await
     }
 
     async fn delete(
@@ -224,22 +237,26 @@ impl PerRecord for Op<'_> {
         record: &TxtRecord<String>,
     ) -> Result<(), Error> {
         let service = self.service()?;
-        self.client.mark(zone);
-        match self
-            .client
-            .api
-            .delete_record(&service, zone, &record.handle)
-            .await
-        {
-            Ok(()) => self.client.commit_own(zone, &service, Commit::Write).await,
-            Err(failed) => {
-                // Even when the deletion turns out to have been staged and is committed now,
-                // the operation reports the edit's error; its repeat reads the zone.
-                self.client
-                    .settle_failed_edit(zone, &service, failed.refused)
-                    .await?;
-                Err(failed.error)
+        // A settling section, as for `create`.
+        stop::settling(|| async {
+            self.client.mark(zone);
+            match self
+                .client
+                .api
+                .delete_record(&service, zone, &record.handle)
+                .await
+            {
+                Ok(()) => self.client.commit_own(zone, &service, Commit::Write).await,
+                Err(failed) => {
+                    // Even when the deletion turns out to have been staged and is committed
+                    // now, the operation reports the edit's error; its repeat reads the zone.
+                    self.client
+                        .settle_failed_edit(zone, &service, failed.refused)
+                        .await?;
+                    Err(failed.error)
+                }
             }
-        }
+        })
+        .await
     }
 }

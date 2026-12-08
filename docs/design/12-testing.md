@@ -152,6 +152,28 @@ without a client certificate (`src/http/tests.rs`); a source scan for `bearer_au
 
 ### 12.3 Invariant tests
 
+A stop (section 3.9) is tested against the mocks with one harness (`tests/common/stop.rs`): the
+operation runs once without a stop and the requests are counted; then, for each request, the mock
+fires the stop while that request is in flight (`Fault::run` before it answers), and the result, the
+requests after it and the zone are judged: the normal result or `Error::Stopped`, no request after
+the one in flight outside a settling section, `maybe_applied` false only for an unchanged zone, the
+zone before, after or a documented prefix, and a repeat without the stop converges. `tests/stop.rs`
+covers a per-record, a whole-set and an asynchronous client; `tests/nicru_stop.rs` covers nic.ru's
+sections, rollback after a stop, the grace period with `unsettled` and the recovery with
+`settle_staged`. The explicit safe points are enumerated from the code: in a test build
+`stop::point` records where each call of it is and can fire the stop at the point with a given index
+(`stop::run_probed`), and a matrix stops each operation at every point it passes, in turn, for the
+value layer, the record layer, nic.ru, Timeweb Cloud and acme-dns
+(`every_explicit_point_of_the_layer_is_stopped_at`,
+`every_explicit_point_of_the_client_is_stopped_at`); each fails for a point of its files that no
+scenario stops at, and `stop::tests::every_explicit_point_is_on_the_list` fails when a point is
+added or removed anywhere. The per-client harness requires `Error::Stopped` for a stop with any
+request in flight before the one from which the call completes (`Allowed::completes_from`). The
+layers have the same matrix against their in-memory fakes, the transport its waits and attempts
+against loopback servers, and `src/stop.rs` the signal under a paused clock. The time bounds of
+section 3.7 are held to the code by a request-count test that forces the worst path of an operation
+against the mock (`src/providers/nicru/bounds.rs`).
+
 For every client, in its own test file, where the operation exists:
 
 - `<id>_name_outside_zone_sends_nothing`: for a name in another zone, a name that merely ends with
@@ -228,16 +250,18 @@ Section 12.4, on carrying over the tests of the earlier implementations, is in
 ### 12.5 Live tests
 
 Live tests are `#[ignore]` and are run only by the maintainer. The procedure by which a client is
-tested and judged verified is in [`TESTING_PROVIDERS.md`](../../TESTING_PROVIDERS.md). Most live in
-the provider's test file under `tests/`; two live inside the crate (below). Their names come in two
-forms, `live_<id>_<what>` (`live_hetzner_add_and_remove`) and `<id>_live_<what>`
-(`ovh_live_assumptions`); both exist, and nothing, neither the conformance scan of section 12.3 nor
-a filter in any script, depends on the form. The tests of Gcore and EdgeCenter are written once in
-`tests/common/gcore_shared.rs` and take their environment prefix from the provider, except four of
-Gcore's live tests: since 2026-12-07 `live_gcore_read_only`, `live_gcore_record_round_trip`,
-`live_gcore_probes` and `live_gcore_assumptions` are in `tests/gcore.rs`, in the form
-`TESTING_PROVIDERS.md` sets (the name servers asked after every write and removal, every writable
-type in the assumptions test), while EdgeCenter keeps the shared ones until its own run.
+tested and judged verified is [`TESTING_PROVIDERS.md`](../../TESTING_PROVIDERS.md): the five live
+tests (its section 4), the name-server checks (section 5), the assumptions test and its mock-backed
+twin (sections 6 and 2.1), the standard probes P1 to P6 (section 7), the procedure and the release
+rule (section 8), the criterion for "Verified" and the shape of a row (section 11), and
+re-verification (section 12). This section describes the live tests as they are in the tree.
+
+Most live tests are in the provider's test file under `tests/`; two are inside the crate (below).
+Every provider's tests have the names the standard sets, `live_<id>_<test>`. A runner selects one
+test by its exact name. The tests of Gcore and EdgeCenter share mock-backed tests in
+`tests/common/gcore_shared.rs`, with the environment prefix taken from the provider; of the live
+tests, `live_gcore_add_and_remove`, `live_gcore_paging` and `live_gcore_rate_probe` still call it,
+and the others are in each provider's own file.
 
 Every live test reads:
 
@@ -253,20 +277,27 @@ the credentials JSON of a second token whose policies restrict writes, and
 `ZONEWRIGHT_LIVE_DESEC_SCOPED_NAME`, the name that token's policy allows. A missing required
 variable fails the test with a message naming it. The inspector has no live test.
 
-Four kinds of live test come first; the read-only test, the probes, the paging test and the rate
-probe are described after the table below:
+The kinds of live test, in the order a series runs them (the standard's section 4 says what each
+must do):
 
-- **Add and remove**, `live_<id>_add_and_remove` (`live_acme_dns_add` for acme-dns): adds values
-  under a generated label with the value operations and removes exactly those.
-- **Record round trip**, `live_<id>_record_round_trip`: create, read, replace, unchanged repeat,
-  list and delete of an rrset of a generated name. The TXT value tests of Cloud.ru and reg.ru also
-  carry a record-level part, and those of Selectel v2 and Cloud.ru a probe of two concurrent
-  creates.
-- **Assumptions**, `<id>_live_assumptions` (`live_<id>_assumptions` for Gcore and EdgeCenter), for
-  the newer clients: it exercises what the provider's documentation leaves open and the client's
-  code marks as an assumption (answer forms of names and TXT values, bounds of the TTL, the apex,
-  filters, paging, the answer to a create that meets a concurrent one), reads each result back and
-  states in its documentation what it does not cover.
+- **Read only**, `live_<id>_read_only` (`common::live::read_only`): the connection check, the zone
+  listing and the record listing of the zone, with counts and requests. It writes nothing, and is
+  the first test to run against a new account.
+- **Add and remove**, `live_<id>_add_and_remove`: adds values under a generated label with the value
+  operations and removes exactly those.
+- **Record round trip**, `live_<id>_record_round_trip`: create, read, list, replace, unchanged
+  repeat, a change of the TTL alone and delete of an rrset of a generated name. The TXT value tests
+  of Cloud.ru and reg.ru also carry a record-level part, and those of Selectel v2 and Cloud.ru a
+  probe of two concurrent creates.
+- **Probes**, `live_<id>_probes` (`common::live::probes`): the check and a read of a zone the
+  account does not hold, with the statuses printed; an AAAA and an NS set written and read back; a
+  create with the smallest and with the largest TTL the client accepts, where a refusal is an
+  observation and not a failure. A client without record-level writes (Beget) runs the first part
+  alone. It asks no name server: what it writes is asked by the assumptions test.
+- **Assumptions**, `live_<id>_assumptions`: everything the standard's section 6 lists, every type
+  the client writes and every assumption its code marks, read back and asked at the name servers.
+  Its items are one function, which the mock-backed twin
+  `<id>_assumptions_steps_hold_against_the_mock` runs against the mock in the default test run.
 - **Conditions of a write**, in the crate rather than in `tests/` because they call the client's
   low-level operations, which the public API never lets a caller use with a wrong condition:
   `src/providers/google_cloud/live.rs` (`live_google_cloud_change_semantics`) sends changes whose
@@ -276,77 +307,51 @@ probe are described after the table below:
   the service enforces the `If-Match` and `If-None-Match` conditions every write of the client
   carries, including a stale ETag, which no public operation can produce since each reads first.
 
-The tests of Gcore and EdgeCenter were extended on 2026-12-05, before their first live run, and
-those of Timeweb Cloud, Yandex Cloud, Yandex 360, nic.ru, reg.ru and Beget on 2026-12-06. Each of
-the ten verified providers (Selectel v2, Gcore, Yandex Cloud, Yandex 360, nic.ru, reg.ru, Timeweb
-Cloud, Porkbun, Cloudflare, DigitalOcean) has the five tests of the standard procedure,
-`live_<id>_read_only`, `live_<id>_add_and_remove`, `live_<id>_record_round_trip`, `live_<id>_probes`
-and `live_<id>_assumptions`; Gcore also has `live_gcore_paging` and `live_gcore_rate_probe`. The
-tests of the other providers are not yet brought to it. The helpers are in `tests/common/live.rs`,
-where the read-only test and the probes are written once for any provider:
+Paging (P5) and the rate limit (P6) are standard probes, made by plain requests outside the client
+by a script kept outside the repository (the standard's section 7). Three live tests in the tree do
+part of that through the client and are kept as extras: `live_gcore_paging` creates 120 A sets
+(`ZONEWRIGHT_LIVE_PAGING_SETS` overrides the number), lists the zone, asserts that each set is in
+the listing once and prints the number of listing requests; `live_gcore_rate_probe` makes up to 100
+reads of an absent name in a row, stopped at the first refusal, prints the count, the time and the
+statuses, and writes nothing; `live_selectel_v2_paging` creates 1001 rrsets and checks that the
+listing holds each once and as written. Some verified providers have further live tests of their own
+for an observation their row records (foreign forms, zone states, nic.ru's recovery).
+
+Every provider has the five tests and the twin `<id>_assumptions_steps_hold_against_the_mock`,
+except that Selectel v2's twin, `selectel_v2_live_assumption_plan_holds_against_the_mock`, runs the
+sets of its plan against the mock rather than the plan's function. The tests of the fourteen
+providers that are not verified were brought to the standard on 2026-12-08 and have not run against
+the live API. The helpers are in `tests/common/live.rs`:
 
 - A live test prints the names it is about to write before it writes, and after its cleanup either
   that everything was removed or each entry that was not: the lines by which a person finds what a
   failed or killed run left in the zone.
+- Every write goes through `common::live::settle` (or `settle_set`, `settle_delete`,
+  `settle_value`): a write whose outcome is unknown is settled by a read and repeated once only when
+  it was not applied.
 - The crate's `tracing` events from `DEBUG` up go to standard error (method, path and status of
   every request), and the transport's events are also collected, so that a test can print or assert
   the statuses of a step. Events of the HTTP stack below the crate are left out.
-- With the `inspector` feature, the add-and-remove and round-trip tests ask every authoritative name
-  server of the zone after each write and wait until all serve exactly what was written, and after
-  the removal until none does; a timeout fails the test with each server's last answer. The wait is
-  the provider's default propagation timeout, or `ZONEWRIGHT_LIVE_DNS_TIMEOUT_SECS`.
-  `ZONEWRIGHT_LIVE_DNS=off` skips the step, for a zone that is not delegated to the provider;
-  without the feature it is skipped too, and either skip is printed.
-- **Read only**, `live_<id>_read_only`: the connection check, the zone listing and the record
-  listing of the zone. It writes nothing, and is the first test to run against a new account.
-- **Probes**, `live_<id>_probes`: the check and a read of a zone the account does not hold, with the
-  statuses printed; an AAAA and an NS set written and read back; a create with the smallest and with
-  the largest TTL the client accepts, where a refusal is an observation and not a failure. A client
-  without record-level writes (Beget) runs the first part alone.
-- **Paging**, `live_gcore_paging`, for Gcore alone: creates 120 A sets
-  (`ZONEWRIGHT_LIVE_PAGING_SETS` overrides the number), lists the zone, asserts that each set is in
-  the listing once and prints the number of listing requests.
-- **Rate probe**, `live_gcore_rate_probe`, for Gcore alone: up to 100 reads of an absent name in a
-  row, stopped at the first refusal; it prints the count, the time and the statuses, and writes
-  nothing.
-
-Which client has which of the four kinds above:
-
-| Provider        | Add and remove | Round trip | Assumptions | Conditions of a write |
-| --------------- | :------------: | :--------: | :---------: | :-------------------: |
-| `acme_dns`      |      yes       |     -      |      -      |           -           |
-| `azure_dns`     |       -        |     -      |     yes     |          yes          |
-| `beget`         |      yes       |     -      |      -      |           -           |
-| `cloud_ru`      |      yes       |    yes     |      -      |           -           |
-| `cloudflare`    |      yes       |    yes     |     yes     |           -           |
-| `desec`         |      yes       |    yes     |     yes     |           -           |
-| `digitalocean`  |      yes       |    yes     |     yes     |           -           |
-| `dnsimple`      |      yes       |     -      |     yes     |           -           |
-| `edgecenter`    |      yes       |    yes     |     yes     |           -           |
-| `gandi`         |      yes       |    yes     |     yes     |           -           |
-| `gcore`         |      yes       |    yes     |     yes     |           -           |
-| `google_cloud`  |      yes       |    yes     |     yes     |          yes          |
-| `hetzner`       |      yes       |    yes     |      -      |           -           |
-| `nicru`         |      yes       |    yes     |     yes     |           -           |
-| `ovh`           |      yes       |     -      |     yes     |           -           |
-| `porkbun`       |      yes       |    yes     |     yes     |           -           |
-| `regru`         |      yes       |    yes     |     yes     |           -           |
-| `rfc2136`       |      yes       |    yes     |      -      |           -           |
-| `route53`       |      yes       |    yes     |      -      |           -           |
-| `selectel_v2`   |      yes       |    yes     |     yes     |           -           |
-| `timeweb_cloud` |      yes       |    yes     |     yes     |           -           |
-| `vk_cloud`      |      yes       |    yes     |      -      |           -           |
-| `yandex_360`    |      yes       |    yes     |     yes     |           -           |
-| `yandex_cloud`  |      yes       |    yes     |     yes     |           -           |
+- With the `inspector` feature, every live test that writes, except `live_<id>_probes`, asks every
+  authoritative name server of the zone after each phase and waits until all serve exactly each set
+  it wrote, changed or removed (`Exact`; `Present` or `Absent` only where others share the set, with
+  the reason printed); an NS set below the zone, a delegation, is read through the API only. A
+  timeout fails the test with each server's last answer. The wait is the provider's default
+  propagation timeout (five minutes where it states none), or `ZONEWRIGHT_LIVE_DNS_TIMEOUT_SECS`; a
+  series compares the largest wait with the default and raises the default when the wait is above
+  half of it (the standard's section 5 and step 13). `ZONEWRIGHT_LIVE_DNS=off` skips the step, for a
+  zone that is not delegated to the provider; without the feature it is skipped too, and either skip
+  is printed, and a run with the step skipped does not count for a series.
 
 The rules that hold for all of them. A live test works only under names it generates
-(`_zw-live-<random>` or `zw-live-<random>` below the zone, or `<prefix>-<random>`). It runs its body
-as a separate task and afterwards, whether the body returned or panicked, cleans up: it removes
-exactly the values it added, with the value operations, and deletes only the rrsets of its own
-generated names, by name and type; what the cleanup could not remove is listed in the failure.
-Nothing is listed and deleted by pattern, and a test touches no record it did not create. acme-dns
-is the exception: it writes at the registration's own name and has no delete, so its test needs a
-registration set aside for testing.
+(`<prefix>-<16 hex digits>`, `zw-live-<16 hex digits>` or `_zw-live-<16 hex digits>` below the zone,
+the standard's section 4, rule 1) and never writes at the zone apex. It runs its body as a separate
+task and afterwards, whether the body returned or panicked, cleans up: it removes exactly the values
+it added, with the value operations, and deletes only the rrsets of its own generated names, by name
+and type; what the cleanup could not remove is listed in the failure. Nothing is listed and deleted
+by pattern, and a test touches no record it did not create. acme-dns is the exception: it writes at
+the registration's own name and has no delete, so its test needs a registration set aside for
+testing, and the standard's five tests apply to it only as far as that allows.
 
 Two clients need care with the zone. For OVHcloud every write refreshes the zone, which publishes
 whatever else is staged in it, so the zone given to the tests should have nothing staged. The deSEC
@@ -355,16 +360,18 @@ operation waited out, each cleanup with a budget of its own), so the assumptions
 and the three tests together stay under the limit of 100 writes per hour per domain only when run
 once an hour.
 
-Seven questions wait for an observation of the live API: on 2026-11-24 the maintainer decided that
-the code stays as it is until each has been answered (there were eleven; the one about Gcore's rate
-of requests was answered on 2026-12-05, item 31 of section 13.4, and on 2026-12-06 the ones about
-Timeweb Cloud's listings, item 18, and Selectel v2's long and equal TXT contents, item 44, as well
-as the Yandex Cloud parts of items 40 and 41, and reg.ru's removal matching, item 43). Section 13.4
-has every one in full, with the observation that answers it and the code the answer would change;
-this is the list of what a live run should establish beyond what the tests above assert. The tests
-do not ask these yet, and what items 37, 39 and 41 ask cannot be observed through the public API (a
+Open questions about a provider's live API are items of section 13.4; for a provider under
+verification they are answered by step 14 of the standard, by an observation or as NOT COVERED in
+its row. Seven questions recorded on 2026-11-24 remain, all about providers not yet verified: the
+maintainer decided then that the code stays as it is until each has been answered (there were
+eleven; the one about Gcore's rate of requests was answered on 2026-12-05, item 31, and on
+2026-12-06 the ones about Timeweb Cloud's listings, item 18, and Selectel v2's long and equal TXT
+contents, item 44, as well as the Yandex Cloud parts of items 40 and 41, and reg.ru's removal
+matching, item 43). Section 13.4 has every one in full, with the observation that answers it and the
+code the answer would change. The tests above do not ask these yet; each is asked when its
+provider's turn comes, and what items 37, 39 and 41 ask cannot be observed through the public API (a
 request no operation sends, or the body of an answer the client reads by its status), so they need a
-test inside the crate, like the two of the fourth kind above.
+test inside the crate, like the two that check the conditions of a write.
 
 | Question for the live API                                                                     | Provider                                      | Item of 13.4 |
 | --------------------------------------------------------------------------------------------- | --------------------------------------------- | :----------: |
@@ -377,7 +384,13 @@ test inside the crate, like the two of the fourth kind above.
 | How the `name` filter of the record listing matches (exactness, letter case, the apex)        | DNSimple                                      |      34      |
 
 A provider moves to "Verified against the live API" in `PROVIDERS.md`, and its `verified` flag turns
-true, only by the maintainer's commit after these tests passed.
+true, only by the maintainer's commit, when the criterion of the standard's section 11 holds: the
+final series of the five tests passed on one commit against a zone delegated to the provider, every
+name server asked, with the twin and the gates green; every step of its procedure passed or is
+stated as not applicable or not covered; the provider's items of section 13.4 are answered or not
+covered; the probes P1 to P6 are recorded; and nothing was left in the zone. A verified client is
+run again after a change as the standard's section 12 says, and before a release by its release rule
+(section 8).
 
 ### 12.6 Gates
 
@@ -385,19 +398,22 @@ true, only by the maintainer's commit after these tests passed.
 `cargo deny check`; `cargo test --all-features`; `cargo hack check --each-feature`,
 `cargo hack clippy --each-feature --all-targets -- -D warnings` and
 `cargo hack test --each-feature`, which take every feature by itself, the private ones included
-(section 9.2), plus the no-feature build; `cargo doc` with warnings denied; a build with the MSRV
-toolchain. The lints run with every feature alone as well as with all of them because a build with
-one feature is where shared code goes unused or an import is missing, which the build with all
-features cannot show; that run is part of the gates before every commit (`AGENTS.md`); `cargo doc`
-and the MSRV build are run before every release. Run from `dev/`, the `cargo hack` commands go
-through both crates of the workspace, so every feature of `zonewright-mock` (section 12.1) is built
-and tested by itself as well, and so is the mock crate with no feature, which then holds the change
-reports alone. Workspace lints: `unsafe_code = "deny"`, `missing_docs = "deny"`, and, for the
-`zonewright` crate, the clippy lints `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`,
-`unimplemented`, `indexing_slicing`, `dbg_macro`, `print_stdout` and `print_stderr` denied in
-library code (`zonewright-mock` does not inherit the workspace lints; it sets `unsafe_code` and
-`missing_docs` itself); `clippy.toml` allows unwrap, expect, panic, indexing, `dbg!` and printing in
-test code. The gates are run by hand from `dev/`; no CI configuration is part of the repository.
+(section 9.2), plus the no-feature build;
+`RUSTDOCFLAGS="-D warnings" cargo hack doc --no-deps --each-feature`, the documentation of every
+feature alone, of none and of all, with warnings denied; a build with the MSRV toolchain. The lints
+and the documentation run with every feature alone as well as with all of them because a build with
+one feature is where shared code goes unused, an import is missing or an intra-doc link points to an
+item of a feature that is off, which the build with all features cannot show; that run is part of
+the gates before every commit (`AGENTS.md`); the MSRV build is run before every release. Run from
+`dev/`, the `cargo hack` commands go through both crates of the workspace, so every feature of
+`zonewright-mock` (section 12.1) is built and tested by itself as well, and so is the mock crate
+with no feature, which then holds the change reports alone. Workspace lints: `unsafe_code = "deny"`,
+`missing_docs = "deny"`, and, for the `zonewright` crate, the clippy lints `unwrap_used`,
+`expect_used`, `panic`, `unreachable`, `todo`, `unimplemented`, `indexing_slicing`, `dbg_macro`,
+`print_stdout` and `print_stderr` denied in library code (`zonewright-mock` does not inherit the
+workspace lints; it sets `unsafe_code` and `missing_docs` itself); `clippy.toml` allows unwrap,
+expect, panic, indexing, `dbg!` and printing in test code. The gates are run by hand from `dev/`; no
+CI configuration is part of the repository.
 
 Release order, when the maintainer publishes: `zonewright-mock` first
 (`cargo publish -p zonewright-mock`), then, once the index serves that version, `zonewright`, whose

@@ -69,7 +69,7 @@
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`BegetMock::changes`], the records of one name and type grouped into one rrset, and a
-//! [`link`](crate::link::link) serves them over DNS. Published are the A, MX, TXT, NS and CNAME
+//! `link::link` serves them over DNS. Published are the A, MX, TXT, NS and CNAME
 //! records of the domains its name servers serve (`is_beget_dns`), each name in the domain that is
 //! the longest suffix of it; a TXT value as one quoted character-string (split every 255 bytes),
 //! MX as `<priority> <host>.`, NS and CNAME with the trailing dot added; the TTL of a set is the
@@ -136,6 +136,7 @@ impl Seed {
 
 /// The field that holds a TXT record's text in an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TxtField {
     /// `txtdata`, as lego reads it.
     Txtdata,

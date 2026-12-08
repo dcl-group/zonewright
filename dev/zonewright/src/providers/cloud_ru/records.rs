@@ -119,6 +119,7 @@ fn found(rtype: RecordType, record: Record) -> Found<String, Record> {
 /// operations refuse such a record in the same way (`txt.rs`).
 pub(super) fn not_plain() -> Error {
     Error::Rejected {
+        reason: None,
         status: None,
         detail: Detail::constant(
             "the record balances between GSLB links; it is not read or changed as an rrset",

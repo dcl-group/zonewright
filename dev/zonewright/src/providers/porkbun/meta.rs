@@ -57,13 +57,13 @@ const FIELDS: &[ConfigField] = &[
         secret: false,
         required: false,
         kind: FieldKind::Ttl {
-            min: 600,
+            min: 60,
             max: 86_400,
             provider_default: false,
         },
         default: Some("600"),
         label: "Record TTL, s",
-        help: "TTL of new records, in seconds; 600 to 86400.",
+        help: "TTL of new records, in seconds; 60 to 86400. An account whose minimum is higher raises a lower TTL.",
         advanced: true,
     },
     ConfigField {
@@ -102,9 +102,12 @@ const CAPABILITIES: Capabilities = Capabilities {
         RecordType::AAAA,
         RecordType::CAA,
         RecordType::CNAME,
+        RecordType::HTTPS,
         RecordType::MX,
         RecordType::NS,
         RecordType::SRV,
+        RecordType::SSHFP,
+        RecordType::SVCB,
         RecordType::TLSA,
         RecordType::TXT,
     ]),
@@ -121,9 +124,9 @@ const CAPABILITIES: Capabilities = Capabilities {
     // Individual records with identifiers: a replacement is several requests (creates, then
     // deletes), and no request carries a condition on the rrset as read.
     atomic_rrset_write: false,
-    // The minimum is documented; the maximum was observed on the live API (`config.rs`).
+    // Both bounds were observed on the live API (`config.rs`).
     ttl: TtlSupport::PerRecord {
-        min: 600,
+        min: 60,
         max: 86_400,
     },
     // Every record carries a TTL: one created without `ttl` gets the account's minimum, which
@@ -132,5 +135,7 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    check_and_list_zones_cancel_safe: true,
+    staged_changes: false,
     provider_added_records: &[],
 };

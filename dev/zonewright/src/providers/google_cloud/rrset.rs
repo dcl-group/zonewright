@@ -91,6 +91,7 @@ pub(super) fn is_plain(set: &Value) -> bool {
 /// decides it itself, so it carries no provider code.
 pub(super) fn not_plain() -> Error {
     Error::Rejected {
+        reason: None,
         status: None,
         detail: Detail::constant(
             "the rrset has a routing policy or DNSSEC signatures; it is not read or changed as \

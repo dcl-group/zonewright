@@ -101,7 +101,10 @@ impl Yandex360 {
         let http = Http::builder(ctx, ProviderId::Yandex360)
             .endpoint(&settings.api)
             // Source: https://yandex.ru/dev/api360/doc/ru/access.md: the token type "OAuth"
-            // precedes the token in `Authorization`; Bearer is not documented.
+            // precedes the token in `Authorization`; Bearer is not documented. Observed against
+            // the live API of Yandex 360 on 2026-12-07 (the `tails-api` probe of plain requests):
+            // the token with `Bearer` was accepted as well (`200`), and a token that is none was
+            // `401`, code 16, "Не авторизован.". The client keeps the documented word.
             .auth_header("oauth_token", AUTHORIZATION, "OAuth ", token)
             // The token as given is registered too, whether or not it was trimmed.
             .secret(raw)

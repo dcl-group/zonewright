@@ -357,11 +357,13 @@ impl Api {
     /// `Error::Auth`; 403, 429 and 5xx follow the shared mapping; anything else is a refusal.
     // Source: IamToken.create (200, `iamToken`, `expiresAt`). Observed against the live API of
     // Yandex Cloud on 2026-12-06 (a `POST /iam/v1/tokens` with `exp = iat + 3660`): a JWT valid
-    // for longer than an hour is answered `401` with code 16. Assumption (not documented, not
-    // observed): a JWT the service cannot accept for another reason (signature, `kid`, `iss`,
-    // `aud`) is answered `400` (`INVALID_ARGUMENT`) or `401` (`UNAUTHENTICATED`), both reported
-    // as an authentication error. A token request writes nothing, so a wrong classification
-    // changes only the kind of the error.
+    // for longer than an hour is answered `401` with code 16. Observed on 2026-12-07 (standard
+    // probe `jwt`, one property wrong at a time): an altered signature ("JWT signature validation
+    // fails"), an unknown `kid` ("Key '...' was not found"), an unknown `iss` ("Subject '...' was
+    // not found"), another `aud` ("JWT audience is invalid") and an `exp` an hour in the past
+    // ("JWT already expired") are each `401` with code 16, so `Error::Auth`; and a DNS request
+    // with an IAM token the service does not know is `401`, code 16, "UNAUTHENTICATED: The token
+    // is invalid", which the transport answers by renewing the token once.
     async fn fetch(&self) -> Result<Token, Error> {
         #[derive(Serialize)]
         struct Exchange<'a> {
@@ -598,7 +600,11 @@ impl Api {
     // three conditions, when it fails, is refused in the answer to this request with `400` and
     // code 9 (`rrset.rs` has the messages), and nothing is written; invalid data are `400` with
     // code 3. An accepted change is `200` with an operation that is already `done` and carries
-    // the applied diff in `response`.
+    // the applied diff in `response`. On 2026-12-07 (standard probe `page`): 1001 additions in
+    // one request are `400`, code 3, "Validation failed: additions: Number of elements must be
+    // less than or equal to 1000"; the client sends at most one deletion and one addition, the
+    // record set it changes. An addition over the account's quota of record sets is `429`
+    // (`quota_exceeded`).
     pub(super) async fn update_record_sets(
         &self,
         zone_id: &str,
@@ -686,6 +692,7 @@ impl Api {
             None => Written::Done,
             Some(status) => Written::Refused {
                 error: Error::Rejected {
+                    reason: None,
                     status: None,
                     detail: match status.message.filter(|m| !m.is_empty()) {
                         Some(message) => self.http.detail(&message),
@@ -701,14 +708,15 @@ impl Api {
         }
     }
 
-    /// An answer the client does not expect. 401, 403, 429 and 5xx were mapped by the transport
-    /// already. The refusals of the documented error mapping are `Rejected`; anything else is an
+    /// An answer the client does not expect. 401, 403, a rate-limit 429 and 5xx were mapped by
+    /// the transport already. The refusals of the documented error mapping are `Rejected`; anything else is an
     /// answer the client cannot interpret.
     // Source: Errors (400 `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `OUT_OF_RANGE`; 404
     // `NOT_FOUND`; 409 `ALREADY_EXISTS`, `ABORTED`).
     fn refusal(&self, response: &Response) -> Error {
         match response.status() {
-            400 | 404 | 409 => self.http.reject(response),
+            // 429: an exhausted quota (`quota_exceeded`); a rate limit never reaches here.
+            400 | 404 | 409 | 429 => self.http.reject(response),
             status => Error::Protocol {
                 detail: self.http.detail(&format!(
                     "status {status}: {}",
@@ -730,6 +738,34 @@ fn accepted_unreadable() -> Error {
         ),
         maybe_applied: true,
     }
+}
+
+/// A `429` that reports an exhausted resource quota: a permanent refusal (`Error::Rejected`,
+/// code 8), not a rate limit to wait out. The transport hands it to the client like any other
+/// `4xx` ([`refusal`](Api::refusal)), and a write refused so wrote nothing (`maybe_applied:
+/// false`).
+///
+/// Observed against the live API of Yandex Cloud on 2026-12-07 (standard probe `page`, plain
+/// requests): an `updateRecordSets` of 500 additions that would have brought the record sets of
+/// the account over 1000 was answered `429`, without `Retry-After`, with the gRPC code 8
+/// (`RESOURCE_EXHAUSTED`), "Quota limit dns.recordSets.count exceeded" and a
+/// `type.googleapis.com/yandex.cloud.quota.QuotaFailure` detail naming the metric, its limit
+/// (1000), the usage and the count required; the listing afterwards held none of the 500 sets,
+/// and an addition of one set right after it was accepted. A `429` without that detail (a rate
+/// of requests, never seen: 1600 reads in 22 seconds were all answered) stays a rate limit.
+// Source: the observation above; the gRPC code 8 is `RESOURCE_EXHAUSTED` in the table of codes
+// the Errors page uses.
+pub(super) fn quota_exceeded(response: &Response) -> bool {
+    response.status() == 429
+        && serde_json::from_str::<Value>(&response.text())
+            .ok()
+            .and_then(|body| body.get("details").and_then(Value::as_array).cloned())
+            .is_some_and(|details| {
+                details.iter().any(|detail| {
+                    detail.get("@type").and_then(Value::as_str)
+                        == Some("type.googleapis.com/yandex.cloud.quota.QuotaFailure")
+                })
+            })
 }
 
 /// The provider's error message: `message` of the error body.

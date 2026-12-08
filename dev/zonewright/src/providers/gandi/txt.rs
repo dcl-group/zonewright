@@ -38,7 +38,7 @@
 //! value to add only after a read that did not show it and a value to remove only after a read
 //! that did, so these cases arise only when another writer changed the rrset in between; then a
 //! refusal is returned as the provider's refusal, and an answer the client can check is checked
-//! as above. The live test `gandi_live_assumptions` exercises the documented cases.
+//! as above. The live test `live_gandi_assumptions` exercises the documented cases.
 //!
 //! TXT dialect: read and written by the rules of `content.rs`, which the record level follows
 //! too. A value is accepted exactly when `content::write_txt` can write it (one quoted string of

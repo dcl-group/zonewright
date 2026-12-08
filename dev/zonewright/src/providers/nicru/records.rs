@@ -80,6 +80,7 @@
 //! | TXT   | `<txt>(<string>text</string>)+` (4.6.9) (3)                           | yes     |
 //! | DNAME | `<dname><name>` (4.6.10) (1)                                          | yes     |
 //! | SOA   | `<soa>` `mname/name`, `rname/name` and five numbers (4.6.1) (1)       | no      |
+//! | CAA   | `<caa>` `flags`, `tag`, `value` → `flags tag "value"` (not documented) (5) | yes (5) |
 //! | HINFO, NAPTR, RP | 4.6.11 to 4.6.13                                           | no (4)  |
 //!
 //! (1) Domain names. Every example of the documentation writes them absolute with the trailing
@@ -108,8 +109,9 @@
 //! as non-canonical data instead, such a set could not be written back unchanged. Observed
 //! against the live API of nic.ru on 2026-12-07 (a probe of plain requests, and
 //! `live_nicru_assumptions`): a PTR and a DNAME target inside the zone were listed relative as
-//! well, so the rule is observed for PTR and DNAME too (SRV was not written, see below); the
-//! letter case of a name is kept as sent (`HOST.label` listed so; the client compares names
+//! well, so the rule is observed for PTR and DNAME too (for SRV only through the client: the
+//! live test's SRV sets with a target inside the zone read back equal on 2026-12-07, which the
+//! relative reading explains; the raw listing was not seen); the letter case of a name is kept as sent (`HOST.label` listed so; the client compares names
 //! without regard to case); and a CNAME, MX, PTR and DNAME target that is the zone itself,
 //! sent as the zone's absolute name, was listed as `@`, and a CNAME, MX and PTR so listed were
 //! served as the zone's name. `@` inside a value is therefore read as the zone itself, and the
@@ -121,18 +123,25 @@
 //! had no address record at its apex, was refused with `409`, code 4019, "Address record for
 //! host '@' not found in current zone"; a DNAME to a name with an A record was committed); an
 //! AAAA record at the target's name satisfies the check of an NS target; a wildcard that covers
-//! the name and a CNAME at it do not (both refused with code 4019); an MX target inside the zone
-//! at which nothing exists was committed. The client makes none of these checks itself (see
-//! below); the refusal at the commit is answered by a rollback.
+//! the name and a CNAME at it do not (both refused with code 4019); an MX and an SRV target
+//! inside the zone at which nothing exists were committed. The client makes none of these
+//! checks itself (see below); the refusal at the commit is answered by a rollback.
 //!
-//! SRV owner names: the API refuses an SRV record whose name, relative to the zone, is
-//! `_svc._tcp.label` (observed on 2026-12-07: `409`, code 4315, "Invalid label for service name
-//! and protocol '_svc._tcp.label' for SRV record. Use format 'Descriptive name'._service.
-//! _protocol or _service._protocol RFC 2782, 6763"). The client follows the two forms the
-//! message names: the relative name is `_service._protocol` or `name._service._protocol`, the
-//! last two labels each beginning with `_`. Another SRV name is refused before any write
-//! (`Error::InvalidInput`). Which service and protocol labels the API takes in those forms was
-//! not observed.
+//! SRV owner names, observed against the live API of nic.ru on 2026-12-07 (`live_nicru_assumptions`
+//! and a probe of plain requests, each name staged with `PUT …/records`, the accepted ones
+//! committed, listed and asked at every name server): the API took `label._sip._tcp` and
+//! `_sip._tcp.label` (stored as sent; the first served by every name server, the second listed),
+//! and refused at the `PUT`, with `409`, code 4315, "Invalid label for service name and protocol
+//! '…' for SRV record. Use format 'Descriptive name'._service._protocol or _service._protocol RFC
+//! 2782, 6763": `_svc._tcp.label`, `_x._tcp` and `label._x._udp` (`_svc` and `_x` a service no
+//! registry lists), `label._1._2`, `label.sip._tcp` (no underscore) and `a.label._sip._tcp` (two
+//! labels before the service). The client writes an SRV record whose relative name is
+//! `_service._protocol` followed by any labels, or one label and then `_service._protocol`, the two
+//! labels each beginning with `_`; any other SRV name is refused before any write
+//! (`Error::InvalidInput`). Which service labels the API takes is its own list (it took `_sip` and
+//! refused names no registry lists); the client does not keep a copy of it, and a name with a
+//! service the API does not take is refused by the API at the `PUT`, before anything is staged
+//! (`Error::Rejected`, code 4315).
 //!
 //! The same runs showed what the provider checks at the commit and not at the edit: an NS
 //! record whose target `ns.<label>` had no address record in the zone was accepted by `PUT
@@ -142,10 +151,12 @@
 //! zone is the same host to the provider. With an A record at `ns.<label>` staged in the same
 //! change, the NS record was committed (200). A CNAME record whose target is a name inside
 //! the zone at which nothing exists was staged and committed (200) as well, so the check is
-//! about NS as far as observed. The client does not make this check itself before it stages
-//! an NS record. Whether an AAAA record, a CNAME or a wildcard at the name satisfies it, and
-//! whether MX or SRV targets are checked, was not seen; a check of the client's own that is
-//! stricter than the provider's would refuse writes the provider accepts (the committed
+//! about NS (and DNAME, below) as far as observed. The client does not make this check itself
+//! before it stages an NS record. What satisfies it was observed on 2026-12-07 (below: an AAAA
+//! record does, a wildcard covering the name and a CNAME at it do not; MX and SRV targets are
+//! not checked: each committed with a target inside the zone at which nothing exists); a check
+//! of the client's own
+//! that is stricter than the provider's would refuse writes the provider accepts (the committed
 //! CNAME shows how easily a guess would be), and one that is looser changes nothing. The
 //! provider's refusal at the commit is exact, and the client answers it by rolling its
 //! staged edits back and returning the refusal (`Nicru::commit_own`), which costs a commit
@@ -190,18 +201,61 @@
 //! that is not well formed (`400`, code 4008, "Invalid structure XML."); a `txt` element without
 //! a `string` is stored as `_`; strings of 255 and 256 octets are taken.
 //!
-//! Refused before any request, as not established, not expressible, or changed by the API: an
-//! empty value (refused by the API); a value that ends with a space or holds two spaces in a row
+//! A third probe of plain requests on 2026-12-07 (each value staged with its own `PUT`, the
+//! accepted ones committed and listed): `a&amp;b`, `a&lt;b`, `a&gt;b` and `a&apos;b` were listed
+//! as `a&b`, `a<b`, `a>b` and `a'b`; ` leading space` and a second string ` second` after one of
+//! 255 octets kept their leading space; U+0080 and U+009F were kept; `&#2;`, `&#31;`, `&#xFFFE;`
+//! and `&#xFFFF;` were refused as XML that is not well formed (`400`, code 4008); one string of
+//! 1000 and one of 65535 octets were taken, one of 65536 refused (`409`, code 4305). The name
+//! servers served none of that probe's records within 15 minutes, its own leading-space record
+//! included, so how a leading space, U+0080 and U+009F are served was not seen.
+//!
+//! Probes of plain requests on 2026-12-08, with every record committed and asked at every name
+//! server: ` leading space` was served with its leading space; `a&b`, `a<b`, `a>b` and `a'b` as
+//! that text; U+0080 and U+009F as their UTF-8 octets (`\194\128`, `\194\159`); one string of
+//! 1000 octets as strings of 255, 255, 255 and 235; a string of exactly 255 octets followed by
+//! the string ` second` as three strings, the 255 octets, an empty string and ` second` (the
+//! value, all strings together, is unchanged; the record model compares it so). `&#2;`, `&#31;`,
+//! `&#xFFFE;` and `&#xFFFF;` were refused again (`400`, code 4008). A record holding one string
+//! of 65535 octets was taken and committed, and afterwards a record committed after it was not
+//! served by any name server within 15 minutes: the zone was no longer published until the
+//! record was deleted. The client therefore writes a value with a leading space and U+0080 to
+//! U+009F. Values of 2000, 4000, 8000, 16000 and 32000 octets, written in strings of 255 octets,
+//! were each committed and served in full by every name server (a further probe of 2026-12-08);
+//! nothing between 32000 and 65535 octets was tried. The client refuses before any write a value
+//! longer than 32000 octets, the longest seen published.
+//!
+//! Refused after the read and before any write (by the TXT value operations before any request),
+//! as not established, not expressible, or changed by the API: an empty value (refused by the
+//! API); a value that ends with a space or holds two spaces in a row
 //! (the API changes it, so it would not read back as written); a value that starts with a space,
 //! or that cannot be cut without a space at the edge of a string (not observed served); octets
 //! that are not valid UTF-8 (XML text carries characters, and the API takes `\DDD` literally,
 //! so no form for them is known); control characters (U+0000 to U+001F, U+007F to U+009F: tab,
-//! line feed and carriage return become a space, U+0001 is refused as XML, U+007F was kept but
-//! the others were not tried) and U+FFFE and U+FFFF, which are not XML characters. `&`, `<`,
-//! `>` and `'` go through the same XML escaping as `"` (`&amp;`, `&lt;`, `&gt;`, `&apos;`);
-//! only `&quot;` was observed.
+//! line feed and carriage return become a space, U+0001, U+0002 and U+001F are refused as XML,
+//! U+007F to U+009F were kept but their serving was not seen) and U+FFFE and U+FFFF, which are
+//! not XML characters and which the API refuses. `&`, `<`, `>` and `'` go through the same XML
+//! escaping as `"` (`&amp;`, `&lt;`, `&gt;`, `&apos;`), each observed to be stored as the
+//! character.
 //! (4) The crate has no canonical text for these types (design section 4.7); a listing carries
-//! them as non-canonical data and they are not among `record_types`.
+//! them as non-canonical data and they are not among `record_types`. Observed against the live API
+//! of nic.ru on 2026-12-07 (a probe of plain requests): HINFO, NAPTR and RP records in the shapes
+//! of 4.6.11 to 4.6.13 were each taken, committed, listed in those shapes and served by every
+//! name server (the NAPTR flags `S` served as `s`); a CAA record in the element
+//! `<caa><flags>0</flags><tag>issue</tag><value>…</value></caa>`, which no source documents, was
+//! taken by the `PUT` (it was rolled back, not committed). The client writes none of these
+//! three, for the reason above.
+//!
+//! (5) CAA has no element in the documentation. Observed against the live API of nic.ru on
+//! 2026-12-08 (a probe of plain requests): three CAA records at one name, `<caa>` with
+//! `<flags>0</flags><tag>issue</tag><value>ca.example.net</value>`, flags 0 with tag `issuewild`
+//! and value `;`, and flags 128 with tag `iodef` and value `mailto:security@example.net`, were
+//! taken by one `PUT`, committed, listed in that element and served by every name server as
+//! `0 issue "ca.example.net"`, `0 issuewild ";"` and `128 iodef "mailto:security@example.net"`.
+//! The client writes a CAA record in that element when its value is printable ASCII without a
+//! space, `"` or `\` (the forms seen); another value is not written, since how the API takes a
+//! value that would need quoting or escaping was not seen. A listed CAA record is read as
+//! `flags tag "value"` under the same condition, otherwise as non-canonical data.
 //!
 //! Owner names are written relative to the zone, `@` for the apex, as the TXT value operations
 //! do (lego fixtures and Docs 4.5.1), in Punycode. A TTL is written in seconds; one read in BIND
@@ -217,15 +271,18 @@ use crate::locks::{NameGuard, NameLocks};
 use crate::meta::Capabilities;
 use crate::name::{DomainName, TargetName};
 use crate::provider::{SkipReason, ZoneListing};
-use crate::record::{Mx, RecordData, RecordType, RrsetTtl, Srv, Ttl, Txt, TxtDialect, singleton};
+use crate::record::{
+    Caa, Mx, RecordData, RecordType, RrsetTtl, Srv, Ttl, Txt, TxtDialect, singleton,
+};
 use crate::redact::Detail;
 use crate::rrsets::{
     self, Listing, Neighbors, PerRecord, RecordUpdate, RecordsRead, RrsetBase, SetTtl, Stored,
 };
+use crate::stop;
 
 use super::Pending;
 use super::api::{Content, EditError, Rr, Shape, TXT, shape};
-use super::client::{Commit, Nicru, keep, rejected};
+use super::client::{Commit, Nicru, foreign, keep};
 use super::txt::FOREIGN_CHANGES;
 
 /// How TXT data is read: each `string` is the text itself (module documentation, note 3).
@@ -237,6 +294,18 @@ const TXT_WRITE: TxtDialect = TxtDialect::Raw;
 /// The most bytes one `string` of a TXT record holds.
 // Source: Docs 4.6.9 ("text — arbitrary binary data record, up to 255 bytes").
 const STRING_MAX: usize = 255;
+
+/// The longest TXT value the client writes, in octets: the longest seen published (module
+/// documentation, note 3).
+// Observed against the live API of nic.ru on 2026-12-08 (probes of plain requests): a value of
+// 1000 octets in one `string` was taken, committed and served by every name server; one `string`
+// of 65535 octets was taken and committed (`200`), after which no later commit of the zone was
+// served by the name servers within 15 minutes, until the record was deleted. The probe `txtlen`
+// of the same day wrote values of 2000, 4000, 8000, 16000 and 32000 octets, each as one record in
+// strings of 255 octets as the client writes them: each was taken, committed and served in full by
+// every name server within 50 to 150 s, and the zone stayed published. Lengths between 32000 and
+// 65535 were not tried; the bound is the longest seen published.
+const VALUE_MAX: usize = 32_000;
 
 /// Why a zone with staged changes is not read.
 pub(super) const STAGED_READ: &str = "the zone has staged changes that are not committed; its record \
@@ -257,6 +326,7 @@ pub(super) fn read_record(rtype: RecordType, rr: &Rr, zone: &DomainName) -> Reco
         RecordType::MX => read_mx(&rr.fields, zone),
         RecordType::SRV => read_srv(&rr.fields, zone),
         RecordType::SOA => read_soa(&rr.fields, zone),
+        RecordType::CAA => read_caa(&rr.fields),
         _ => read_other(&rr.fields),
     }
 }
@@ -357,6 +427,31 @@ fn read_soa(fields: &[Option<String>], zone: &DomainName) -> RecordData {
 /// HINFO, NAPTR, RP and any other type: the crate has no canonical text for them (design section
 /// 4.7), so their fields are carried as non-canonical data.
 // Source: Docs 4.6.11 to 4.6.13 for the fields of HINFO, NAPTR and RP.
+/// CAA: `flags`, `tag`, `value` as `flags tag "value"` (module documentation, note 5).
+// Observed against the live API of nic.ru on 2026-12-08; no source documents the element.
+fn read_caa(fields: &[Option<String>]) -> RecordData {
+    match fields {
+        [Some(flags), Some(tag), Some(value)] if caa_value_writable(value) => {
+            RecordData::from_provider(
+                RecordType::CAA,
+                &format!("{flags} {tag} \"{value}\""),
+                None,
+                TXT_READ,
+            )
+        }
+        _ => read_other(fields),
+    }
+}
+
+/// A CAA value of the forms seen taken and served (module documentation, note 5): printable
+/// ASCII without a space, `"` or `\`, not empty.
+fn caa_value_writable(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+}
+
 fn read_other(fields: &[Option<String>]) -> RecordData {
     RecordData::non_canonical(&composed(fields))
 }
@@ -404,6 +499,7 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
         RecordType::MX => write_mx(data),
         RecordType::SRV => write_srv(data),
         RecordType::TXT => write_txt(data),
+        RecordType::CAA => write_caa(data),
         _ => None,
     }
 }
@@ -453,6 +549,17 @@ fn write_srv(data: &RecordData) -> Option<Encoded> {
     )
 }
 
+/// CAA: flags, tag and value in the element observed (module documentation, note 5).
+// Observed against the live API of nic.ru on 2026-12-08; no source documents the element.
+fn write_caa(data: &RecordData) -> Option<Encoded> {
+    let caa = Caa::from_data(data).ok()?;
+    let value = String::from_utf8(caa.value).ok()?;
+    if !caa_value_writable(&value) {
+        return None;
+    }
+    fields(RecordType::CAA, vec![caa.flags.to_string(), caa.tag, value])
+}
+
 /// TXT: the value itself, cut into strings (module documentation, note 3).
 // Source: Docs 4.6.9.
 fn write_txt(data: &RecordData) -> Option<Encoded> {
@@ -461,9 +568,11 @@ fn write_txt(data: &RecordData) -> Option<Encoded> {
 }
 
 /// Whether `c` can be written in a `string` element (module documentation, note 3): not a
-/// control character, and an XML 1.0 character.
+/// C0 control character or DEL, and an XML 1.0 character. The C1 controls (U+0080 to U+009F)
+/// were taken and served as their UTF-8 octets (observed on 2026-12-08).
 fn writable_char(c: char) -> bool {
-    !c.is_control() && !matches!(c, '\u{FFFE}' | '\u{FFFF}')
+    !(c.is_control() && !('\u{80}'..='\u{9F}').contains(&c))
+        && !matches!(c, '\u{FFFE}' | '\u{FFFF}')
 }
 
 /// The strings of a TXT value, each the literal text of one character-string: at most
@@ -474,7 +583,7 @@ pub(super) fn txt_strings(txt: &Txt) -> Option<Vec<String>> {
     // The value itself, in the `Raw` dialect: `None` for octets that are not valid UTF-8.
     let text = TXT_WRITE.write(txt)?;
     if text.is_empty()
-        || text.starts_with(' ')
+        || text.len() > VALUE_MAX
         || text.ends_with(' ')
         || text.contains("  ")
         || !text.chars().all(writable_char)
@@ -503,16 +612,20 @@ fn host(name: &TargetName) -> Option<String> {
     (!text.contains('\\')).then(|| text.to_owned())
 }
 
-/// Whether `owner`, an owner name relative to the zone, is one the API takes for an SRV record:
-/// `_service._protocol` or `name._service._protocol` (module documentation, "SRV owner names").
-// Observed against the live API of nic.ru on 2026-12-07 (`live_nicru_assumptions` and a probe
-// of plain requests): `_svc._tcp.label` refused with code 4315, whose message names these two
-// forms.
+/// Whether `owner`, an owner name relative to the zone, has the form the API takes for an SRV
+/// record: `_service._protocol` followed by any labels, or `name._service._protocol` (module
+/// documentation, "SRV owner names").
+// Observed against the live API of nic.ru on 2026-12-07 (a probe of plain requests):
+// `_sip._tcp.label` and `label._sip._tcp` taken; `label.sip._tcp` and `a.label._sip._tcp` refused
+// with code 4315. Again on 2026-12-08: the same two forms taken, `label._xmpp-client._tcp` and
+// `label._sip._udp` taken, the same two refused, and a service label the API does not know
+// (`_<random>._tcp`, `label._<random>._udp`, `label._1._2`) refused with code 4315 (status 409):
+// the API keeps a list of services, which the client does not check.
 fn srv_owner(owner: &str) -> bool {
     let labels: Vec<&str> = owner.split('.').collect();
     let underscored = |label: &&str| label.len() > 1 && label.starts_with('_');
     match labels.as_slice() {
-        [service, protocol] => underscored(service) && underscored(protocol),
+        [service, protocol, ..] if underscored(service) && underscored(protocol) => true,
         [name, service, protocol] => {
             !name.is_empty() && underscored(service) && underscored(protocol)
         }
@@ -550,8 +663,8 @@ pub(super) fn unwritable_txt() -> Error {
     Error::InvalidInput {
         detail: Detail::constant(
             "the provider's encoding of this TXT value is not established: it must be valid \
-             UTF-8 text without control characters, not empty, with no space at either end and \
-             no two spaces in a row",
+             UTF-8 text of at most 32000 octets without C0 control characters or DEL, not empty, \
+             with no space at its end and no two spaces in a row",
         ),
         code: None,
         maybe_applied: false,
@@ -611,21 +724,23 @@ impl<'a> RecordOp<'a> {
         RecordOp::new(client, true)
     }
 
-    /// Takes the zone lock unless this operation holds it already.
-    async fn lock_zone(&self, zone: &DomainName) {
+    /// Takes the zone lock unless this operation holds it already. The wait is a safe point
+    /// (design section 3.9).
+    async fn lock_zone(&self, zone: &DomainName) -> Result<(), Error> {
         let held = self
             .zone_guard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_some();
         if held {
-            return;
+            return Ok(());
         }
-        let guard = self.client.state().zone_locks.lock(zone).await;
+        let guard = self.client.state().zone_locks.lock(zone).await?;
         *self
             .zone_guard
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(guard);
+        Ok(())
     }
 
     /// The zone's service, as this operation's read found it.
@@ -650,7 +765,8 @@ impl<'a> RecordOp<'a> {
 
     /// Sends one edit. The zone is marked for a rollback before the edit is sent (design
     /// section 3.2), so that an operation that fails or is dropped after it is never published
-    /// half-applied.
+    /// half-applied. The mark and the edit are one settling section (design section 3.9): a
+    /// stop between them would leave an unconfirmed mark.
     ///
     /// `edit` builds the request's future, after the mark is set; the future is held once,
     /// where it is awaited, rather than also as an argument of this future. `edit` only builds
@@ -659,22 +775,25 @@ impl<'a> RecordOp<'a> {
     where
         F: Future<Output = Result<(), EditError>>,
     {
-        self.client.mark_for(zone, Pending::Rollback);
-        self.update_progress(|p| p.attempted += 1);
-        match edit().await {
-            Ok(()) => {
-                self.update_progress(|p| p.staged += 1);
-                Ok(())
-            }
-            Err(failed) => {
-                if !failed.refused {
-                    self.update_progress(|p| p.unknown = true);
-                    // The edit may be applied whatever happens next.
-                    keep();
+        stop::settling(|| async {
+            self.client.mark_for(zone, Pending::Rollback);
+            self.update_progress(|p| p.attempted += 1);
+            match edit().await {
+                Ok(()) => {
+                    self.update_progress(|p| p.staged += 1);
+                    Ok(())
                 }
-                Err(failed.error)
+                Err(failed) => {
+                    if !failed.refused {
+                        self.update_progress(|p| p.unknown = true);
+                        // The edit may be applied whatever happens next.
+                        keep();
+                    }
+                    Err(failed.error)
+                }
             }
-        }
+        })
+        .await
     }
 
     /// Ends a writing operation after the record layer returned `result`, still under the zone
@@ -684,6 +803,11 @@ impl<'a> RecordOp<'a> {
     /// change). An error after edits that may have been staged: they are rolled back; if that
     /// fails, its error is the result and the zone stays marked for a rollback (confirmed or
     /// not, as for the commit). Nothing staged: the result as it is.
+    ///
+    /// The commit and the rollback are a settling section (design section 3.9): a call stopped
+    /// between its edits ends here with its edits rolled back, and returns `Error::Stopped`;
+    /// with every edit rolled back and nothing else of the call kept, its `maybe_applied` is
+    /// false (`Nicru::discard_own`).
     pub(super) async fn finish<T>(
         &self,
         zone: &DomainName,
@@ -697,26 +821,29 @@ impl<'a> RecordOp<'a> {
             Ok(service) => service,
             Err(e) => return Err(e),
         };
-        match result {
-            Ok(value) => {
-                // The layer stages every edit of its plan before it returns success: what is
-                // staged now is exactly this operation's complete change.
-                self.client.mark_for(zone, Pending::Commit);
-                self.client
-                    .commit_own(zone, &service, Commit::Write)
-                    .await?;
-                Ok(value)
+        stop::settling(|| async {
+            match result {
+                Ok(value) => {
+                    // The layer stages every edit of its plan before it returns success: what
+                    // is staged now is exactly this operation's complete change.
+                    self.client.mark_for(zone, Pending::Commit);
+                    self.client
+                        .commit_own(zone, &service, Commit::Write)
+                        .await?;
+                    Ok(value)
+                }
+                Err(error) if progress.staged == 0 && !progress.unknown => {
+                    // Every edit sent was refused by its answer: nothing is staged.
+                    self.client.unmark(zone);
+                    Err(error)
+                }
+                Err(error) => {
+                    self.client.discard_own(zone, &service).await?;
+                    Err(error)
+                }
             }
-            Err(error) if progress.staged == 0 && !progress.unknown => {
-                // Every edit sent was refused by its answer: nothing is staged.
-                self.client.unmark(zone);
-                Err(error)
-            }
-            Err(error) => {
-                self.client.discard_own(zone, &service).await?;
-                Err(error)
-            }
-        }
+        })
+        .await
     }
 }
 
@@ -751,7 +878,7 @@ impl PerRecord for RecordOp<'_> {
         name: &DomainName,
         rtype: RecordType,
     ) -> Result<RecordsRead<String, Neighbors>, Error> {
-        self.lock_zone(zone).await;
+        self.lock_zone(zone).await?;
         let target = self.client.resolve_zone(zone).await?;
         self.client
             .settle_leftovers(zone, &target, !self.writing)
@@ -761,12 +888,13 @@ impl PerRecord for RecordOp<'_> {
         if listing.has_changes == Some(true) {
             // Staged after the zone lookup: not by this process, which holds the zone lock and
             // has settled its own.
-            return Err(rejected(if self.writing {
+            return Err(foreign(if self.writing {
                 FOREIGN_CHANGES
             } else {
                 STAGED_READ
             }));
         }
+        super::client::remember_published(&listing);
         let (records, others): (Vec<_>, Vec<_>) = listing
             .records
             .into_iter()
@@ -808,8 +936,8 @@ impl PerRecord for RecordOp<'_> {
         if rtype == RecordType::SRV && !srv_owner(owner) {
             return Err(Error::InvalidInput {
                 detail: Detail::constant(
-                    "the provider takes an SRV record only at `_service._protocol` or \
-                     `name._service._protocol` below the zone",
+                    "the provider takes an SRV record only at `_service._protocol` (followed by \
+                     any labels) or `name._service._protocol` below the zone",
                 ),
                 code: None,
                 maybe_applied: false,
@@ -926,12 +1054,12 @@ impl Nicru {
     /// lock and only while the zone has no staged changes (module documentation).
     pub(super) async fn list_zone(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         rrsets::check_list(&RecordOp::reading(self), zone)?;
-        let _zone_guard = self.state().zone_locks.lock(zone).await;
+        let _zone_guard = self.state().zone_locks.lock(zone).await?;
         let target = self.resolve_zone(zone).await?;
         self.settle_leftovers(zone, &target, true).await?;
         let listing = self.api.records(&target.service, zone).await?;
         if listing.has_changes == Some(true) {
-            return Err(rejected(STAGED_READ));
+            return Err(foreign(STAGED_READ));
         }
         let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
         for rr in &listing.records {
@@ -1344,27 +1472,56 @@ mod tests {
     }
 
     #[test]
-    fn srv_owner_names_follow_the_providers_two_forms() {
-        for ok in ["_sip._tcp", "zw-live-1._sip._tcp", "_svc._udp"] {
+    fn srv_owner_names_follow_the_observed_forms() {
+        // `_svc._udp` and `_svc._tcp.label` have the form; the API refuses the service itself.
+        for ok in [
+            "_sip._tcp",
+            "zw-live-1._sip._tcp",
+            "_sip._tcp.label",
+            "_svc._udp",
+            "_svc._tcp.label",
+        ] {
             assert!(super::srv_owner(ok), "{ok}");
         }
-        for refused in [
-            "_svc._tcp.label",
-            "@",
-            "sip.tcp",
-            "a.b._sip._tcp",
-            "_._tcp",
-            "label",
-        ] {
+        for refused in ["@", "sip.tcp", "a.b._sip._tcp", "_._tcp", "label"] {
             assert!(!super::srv_owner(refused), "{refused}");
+        }
+    }
+
+    /// Forms observed taken and served on 2026-12-08 (module documentation, notes 3 and 5).
+    #[test]
+    fn values_observed_on_2026_12_08_are_written() {
+        for text in [" leading space", "ctl\u{80}eighty", "ctl\u{9f}ninety-nine"] {
+            let strings = txt_strings(&Txt::new(text.as_bytes()).unwrap()).unwrap();
+            assert_eq!(strings, [text]);
+        }
+        let longest = "x".repeat(32_000);
+        let strings = txt_strings(&Txt::new(longest.as_bytes()).unwrap()).unwrap();
+        assert_eq!(strings.concat(), longest);
+        for text in [
+            "0 issue \"ca.example.net\"",
+            "0 issuewild \";\"",
+            "128 iodef \"mailto:security@example.net\"",
+        ] {
+            let Some(Encoded::Fields(_, fields)) =
+                encode(RecordType::CAA, &data(RecordType::CAA, text))
+            else {
+                panic!("{text}");
+            };
+            let listed: Vec<Option<String>> = fields.into_iter().map(Some).collect();
+            assert_eq!(
+                super::read_caa(&listed),
+                data(RecordType::CAA, text),
+                "{text}"
+            );
         }
     }
 
     #[test]
     fn values_without_an_established_encoding_are_not_sent() {
+        let long = format!("\"{}\"", "x".repeat(32_001));
         for (rtype, text) in [
             (RecordType::CNAME, "a\\.b.example.net."),
-            (RecordType::TXT, "\" leading\""),
             (RecordType::TXT, "\"trailing \""),
             (RecordType::TXT, "\"\""),
             // Changed by the API: two spaces become one.
@@ -1376,12 +1533,15 @@ mod tests {
             (RecordType::TXT, "\"line\\010break\""),
             (RecordType::TXT, "\"nul\\000\""),
             (RecordType::TXT, "\"del\\127\""),
-            // U+0085, a C1 control character, in UTF-8.
-            (RecordType::TXT, "\"c1\\194\\133\""),
+            // Longer than 32000 octets.
+            (RecordType::TXT, long.as_str()),
             // U+FFFE, not an XML character.
             (RecordType::TXT, "\"x\\239\\191\\190\""),
             (RecordType::SOA, "a.example. b.example. 1 2 3 4 5"),
-            (RecordType::CAA, "0 issue \"ca.example.net\""),
+            // CAA values that need quoting or escaping, and one outside ASCII.
+            (RecordType::CAA, "0 issue \"a b\""),
+            (RecordType::CAA, "0 issue \"a\\\"b\""),
+            (RecordType::CAA, "0 issue \"\""),
             (RecordType::TLSA, "3 1 1 0a1b"),
         ] {
             assert!(

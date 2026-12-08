@@ -27,6 +27,11 @@
 
 pub(crate) mod meta;
 
+// The explicit safe points of the client, stopped at one by one (design section 3.9).
+#[cfg(test)]
+#[cfg(feature = "acme_dns")]
+mod stop_tests;
+
 #[cfg(feature = "acme_dns")]
 mod api;
 #[cfg(feature = "acme_dns")]

@@ -83,7 +83,7 @@
 //! Error texts are invented.
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
-//! [`GoogleCloudMock::changes`], and a [`link`](crate::link::link) serves them over DNS. A change
+//! [`GoogleCloudMock::changes`], and a `link::link` serves them over DNS. A change
 //! is published when the mock applies it, which is when it is accepted, or when it is `done`
 //! while pending changes are not visible; a change refused publishes nothing. The apex name
 //! servers and the SOA of every zone use names under `.test` (`ns-cloud-aN.googledomains.test.`,

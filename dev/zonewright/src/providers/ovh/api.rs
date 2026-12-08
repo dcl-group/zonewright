@@ -355,7 +355,10 @@ impl Relisting {
         id: u64,
         sent: Instant,
     ) -> Result<bool, Error> {
-        let mut latest = self.latest.lock().await;
+        // The listing another read of this call is making: a wait like any other, and a safe
+        // point of a stop (design section 3.9).
+        let mut latest =
+            crate::stop::interruptible(crate::stop::at::OTHER, self.latest.lock()).await?;
         if let Some((started, ids)) = latest.as_ref()
             && *started >= sent
         {
@@ -737,11 +740,12 @@ impl Api {
     }
 
     /// `GET /domain/zone/{zone}/record/{id}`, checked against the request. `None` when the read
-    /// answers `404` and a new listing with `filter` no longer holds the identifier (the record
-    /// was deleted after the listing). While the listing still holds it, the read is repeated
+    /// answers `404` and a new listing with `filter` no longer holds the identifier (the record was
+    /// deleted after the listing). While the listing still holds it, the read is repeated
     /// ([`READ_ATTEMPTS`], pauses of `read_pause` doubling); after the last attempt the result is
-    /// `Error::Transient`. The new listing is one that `relisting` started after the read was
-    /// sent, shared with the other reads of the same call.
+    /// `Error::Transient`. A pause is a safe point of a stop (design section 3.9). The new listing
+    /// is one that `relisting` started after the read was sent, shared with the other reads of the
+    /// same call.
     async fn record(
         &self,
         zone: &DomainName,
@@ -770,7 +774,8 @@ impl Api {
                 return Ok(None);
             }
             if attempt < READ_ATTEMPTS {
-                tokio::time::sleep(pause).await;
+                // A safe point (design section 3.9): a stop ends the read here.
+                crate::stop::pause(crate::stop::at::PAUSE, pause).await?;
                 pause = pause.saturating_mul(2);
             }
         }
@@ -941,11 +946,13 @@ impl Api {
                 detail,
                 code,
                 maybe_applied,
+                reason,
             } => Error::Rejected {
                 status,
                 detail: prefixed(&detail),
                 code,
                 maybe_applied,
+                reason,
             },
             Error::InvalidInput {
                 detail,

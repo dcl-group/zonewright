@@ -119,6 +119,7 @@ impl Cloudflare {
                 maybe_applied: false,
             }),
             Lookup::NotActive => Err(Error::Rejected {
+                reason: None,
                 status: None,
                 detail: Detail::constant(ZONE_NOT_ACTIVE),
                 code: None,

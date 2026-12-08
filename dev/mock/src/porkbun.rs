@@ -45,19 +45,17 @@
 //! cannot rely on a lenient reading. A test that depends on one of them proves only how the
 //! client handles that answer, not that the provider gives it:
 //!
-//! - a member of a request body that the operation's schema does not list is refused with
-//!   `INVALID_INPUT`;
-//! - a `ttl` below the account minimum (600) is refused with `INVALID_INPUT` (the documentation
-//!   does not say whether it is refused or raised; `/dns/import` raises it); `ttl` and `prio`
-//!   are taken as a JSON number or a string of digits (the spec's quickstart sends `"ttl":"600"`,
-//!   its schema an integer);
-//! - an A or AAAA `content` that is not an address is refused with `INVALID_INPUT`;
-//! - a `name` that includes the domain is refused with `INVALID_INPUT`;
-//! - a duplicate is the same name, type and `content`, compared exactly; `prio` plays no role;
-//! - `start` beyond the last domain answers an empty page; with [`Paging::IgnoreStart`] the
-//!   listing answers the first page for every `start`;
-//! - `name` in answers is lowercase; `content` is stored and answered exactly as sent;
-//! - the `X-RateLimit-*` headers are not sent; rate limits come only from faults.
+//! - a member of a request body that the schema of an edit or of `/domain/listAll` does not
+//!   list is refused with `INVALID_INPUT` (only a create was tried: it ignores them);
+//! - an edit with a `ttl` above 86400 is refused as a create with one is (only the create was
+//!   observed, see "Observed");
+//! - an AAAA `content` that is not an address is refused as such an A `content` is;
+//! - a duplicate of a type other than TXT and MX is refused like the MX one; a duplicate is the
+//!   same name, type and `content`, compared exactly; `prio` plays no role;
+//! - a `name` with a trailing dot is refused;
+//! - with [`Paging::IgnoreStart`] the listing answers the first page for every `start`;
+//! - the `X-RateLimit-*` headers of a `/ping` answer are the figures one answer carried; rate
+//!   limits come only from faults.
 //!
 //! Not modeled: the operations by name and type (`retrieveByNameType`, `editByNameType`,
 //! `deleteByNameType`), DNSSEC, history, import, `Idempotency-Key`, key scopes and IP or domain
@@ -77,7 +75,7 @@
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`PorkbunMock::changes`](ChangeSource::changes), the records of one name and type grouped
 //! into one rrset (the TTL of the set the smallest of its records), and a
-//! [`link`](crate::link::link) serves them over DNS. Published are the records of the account's
+//! `link::link` serves them over DNS. Published are the records of the account's
 //! domains, the default NS records of [`Control::insert_zone_defaults`] included, each at its
 //! absolute name. The form of a value: A and AAAA `content`; TXT `content` by the rules
 //! described under "TXT content" below; CNAME, ALIAS and NS `content` with the trailing dot
@@ -90,16 +88,47 @@
 //! Observed against the live API of Porkbun on 2026-12-07 (the live tests and a probe of plain
 //! requests), where it differs from the documentation or the documentation is silent:
 //!
-//! - a create of a record with the same name, type and `content` as one that exists is answered
+//! - a create of a TXT record with the same name and `content` as one that exists is answered
 //!   400 with the code `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD` and the message
-//!   "Create error: We were unable to create the DNS record.", not `DUPLICATE_RECORD` with
-//!   `existingId` as the spec describes; the mock answers the observed form;
+//!   "Create error: We were unable to create the DNS record."; one of an MX record with the
+//!   exchange of an existing one and another priority with `DUPLICATE_RECORD` and the existing
+//!   record's `existingId`; an edit of only the `prio` of that MX record is taken;
+//! - the same general create error answers: an A `content` that is not an address; an MX or NS
+//!   `content` that reads as an IPv4 address, with or without a final dot; a CNAME `content`
+//!   with a backslash escape (`a\.b.example.net`); a DS record at a name that is no delegation
+//!   (one at a delegation is taken, 2026-12-08); TXT `""` and `"abc\"`. An ALIAS next to an A
+//!   record is answered `RECORD_CONFLICT` (2026-12-08). An empty `content` is answered
+//!   `CREATE_ERROR_YOUR_DNS_RECORD_MUST_HAVE_AN_ANSWER`;
+//! - a member of a create's body that the schema does not list is ignored; `ttl` and `prio` are
+//!   taken as JSON numbers as well as strings of digits;
+//! - a `name` that includes the domain is taken as relative: the domain is in the record's name
+//!   twice; names are stated in lower case;
+//! - `/domain/listAll`: `start` is an offset, `count` the number of domains on the page, and a
+//!   `start` at or past the end gives `count` 0 and no domains;
+//! - a known key with a wrong secret is answered `INVALID_API_KEYS_002`, "Invalid API key.
+//!   (002)", on `/ping` and on `/dns/retrieve`;
+//! - a `/ping` answer carried `x-ratelimit-limit: 20`, `x-ratelimit-remaining: 19`,
+//!   `x-ratelimit-reset: 2`, `x-ratelimit-window: 2` and `x-ratelimit-mode: observe`;
+//! - an ALIAS record is served as a CNAME at its name; a CAA value with `\"` is served without
+//!   it; null MX `.` and SRV `0 0 .` are taken and served as the root; SSHFP, HTTPS and SVCB
+//!   records are stored as sent and served;
 //! - `content` of AAAA, CNAME, MX and TLSA is stored in lower case (an address is not
 //!   shortened); a trailing dot on a host name is kept;
-//! - `API_ACCESS_DISABLED` carries no `account` member; `INVALID_DOMAIN` does.
+//! - `API_ACCESS_DISABLED` carries no `account` member; `INVALID_DOMAIN` does;
+//! - `ttl` (2026-12-06, creates of single records): without one, or 0, a record gets 600
+//!   ([`MIN_TTL`]); 599, 300 and 60 are stored as sent; 1 is raised to 60 (that account's
+//!   minimum, [`ACCOUNT_MIN_TTL`], below the documented "typically 600"); 86400 is stored, and
+//!   86401 and more is refused with 400 and
+//!   `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`. A value from 2 to 59 was not tried;
+//!   the mock raises it like 1.
 //!
 //! The rate limit the live API showed (a 503 with the HTML page of its proxy after about 8
-//! requests in 2 seconds) is not modeled; tests reproduce it with a fault.
+//! requests in 2 seconds, over in less than 15 minutes) is not modeled; tests reproduce it with
+//! a fault. Accounts the live runs did not have are modeled by the control: more than 1000
+//! domains ([`Control::insert_domain`]), a domain not delegated to the provider
+//! ([`Control::set_not_local`]), a domain without API access ([`Control::set_api_access`]), an
+//! account minimum TTL other than 60 ([`Control::set_account_min_ttl`]); a revoked key is a key
+//! the mock does not hold.
 //!
 //! # TXT content
 //!
@@ -115,12 +144,16 @@
 //!   (`a"b`), a backslash an escape: `\DDD` an octet (`caf\195\169`), before any other
 //!   character that character (`a\b` served `ab`, `a\\b` served `a\b`).
 //!
-//! Not observed, and chosen by the mock: a backslash before another character than those tried
-//! is handled like `\b`; a backslash at the end of unquoted content, or a `\D` that is not
-//! three digits up to 255, is dropped; quoted content the zone-file rules do not read (an open
-//! quote, text between the strings) is served by the rule for unquoted content; a quoted string
-//! longer than 255 octets is split every 255 octets; only TXT content is trimmed. The control's
-//! [`Control::txt_values`] gives each record's value as served, not its `content`.
+//! Observed on 2026-12-07 as well (a probe of plain requests): `\001` and `\009` quoted, and a
+//! raw tab, are served as those octets, `\200` and `\255` alone as those octets; `\999` is the
+//! octet 231 (modulo 256), quoted and unquoted; a backslash before another character (`\q`, `\1`
+//! before a letter) is that character, and one at the end of unquoted content is dropped;
+//! content that starts with a quote that never closes (`"abc`) is served as its text, and
+//! `abc"` as its text; `"a" b "c"` is served as three strings, the bare word one of them; a
+//! quoted string of 256 octets is served as 255 and 1. Still chosen by the mock: a backslash
+//! before a character other than those tried is handled the same way; only TXT content is
+//! trimmed. The control's [`Control::txt_values`] gives each record's value as served, not its
+//! `content`.
 
 #![allow(clippy::result_large_err)]
 
@@ -131,7 +164,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Map, Value, json};
@@ -148,8 +181,15 @@ pub const PAGE_SIZE: usize = 1000;
 /// Most records one zone holds (`ZONE_RECORD_LIMIT`).
 pub const ZONE_RECORD_LIMIT: usize = 2500;
 
-/// The account's minimum TTL, which a record created without `ttl` gets.
+/// The TTL a record created without `ttl`, or with 0, gets (observed on 2026-12-06).
 pub const MIN_TTL: u32 = 600;
+
+/// The account's minimum TTL: a lower `ttl` is raised to it (observed on 2026-12-06: 1 was
+/// stored as 60).
+pub const ACCOUNT_MIN_TTL: u32 = 60;
+
+/// The largest TTL the API stores (observed on 2026-12-06).
+pub const MAX_TTL: u32 = 86_400;
 
 /// The documented record types (`CreateDnsRequest.type`).
 const TYPES: &[&str] = &[
@@ -248,6 +288,8 @@ struct Inner {
     next_id: u64,
     paging: Paging,
     write_auth: WriteAuth,
+    /// The account's minimum TTL ([`ACCOUNT_MIN_TTL`] unless a test sets another).
+    account_min_ttl: u32,
 }
 
 impl Inner {
@@ -270,6 +312,7 @@ impl Inner {
             next_id: 100_000,
             paging: Paging::Documented,
             write_auth: WriteAuth::Body,
+            account_min_ttl: ACCOUNT_MIN_TTL,
         }
     }
 
@@ -290,7 +333,11 @@ impl Inner {
             let prio = record.prio.unwrap_or(0);
             let value = match record.rtype.as_str() {
                 "TXT" => served_txt(&record.content),
-                "CNAME" | "ALIAS" | "NS" => host(&record.content),
+                "CNAME" | "NS" => host(&record.content),
+                // Observed on 2026-12-07: served as a CNAME at its name.
+                "ALIAS" => host(&record.content),
+                // Observed on 2026-12-07: `\"` inside the value was served as nothing.
+                "CAA" => record.content.replace("\\\"", ""),
                 "MX" => format!("{prio} {}", host(&record.content)),
                 "SRV" => match record.content.split_whitespace().collect::<Vec<_>>()[..] {
                     [weight, port, target] => format!("{prio} {weight} {port} {}", host(target)),
@@ -298,10 +345,15 @@ impl Inner {
                 },
                 _ => record.content.clone(),
             };
+            let rtype = if record.rtype == "ALIAS" {
+                "CNAME"
+            } else {
+                record.rtype.as_str()
+            };
             out.record(
                 &record.domain,
                 &absolute(&record.name, &record.domain),
-                &record.rtype,
+                rtype,
                 Some(record.ttl),
                 value,
             );
@@ -362,35 +414,35 @@ fn txt_strings(content: &str) -> Vec<Vec<u8>> {
     out
 }
 
-/// Quoted character-strings separated by spaces, by the rules of a zone file; `None` when
-/// `content` is not only that.
+/// Quoted strings and bare words separated by whitespace, each one character-string (module
+/// documentation, "TXT content"); `None` when a quoted string has no closing quote.
 fn quoted_strings(content: &str) -> Option<Vec<Vec<u8>>> {
     let mut rest = content.as_bytes();
     let mut out = Vec::new();
     loop {
-        let start = rest.iter().position(|b| !b.is_ascii_whitespace());
-        let Some(start) = start else {
-            return (!out.is_empty()).then_some(out);
+        let Some(start) = rest.iter().position(|b| !b.is_ascii_whitespace()) else {
+            return Some(out);
         };
-        let (&first, tail) = rest.get(start..)?.split_first()?;
-        if first != b'"' {
-            return None;
+        let token = rest.get(start..)?;
+        if let Some(quoted) = token.strip_prefix(b"\"") {
+            let (string, used) = unescape(quoted, Some(b'"'));
+            rest = quoted.get(used..)?.strip_prefix(b"\"")?;
+            out.push(string);
+        } else {
+            let end = token
+                .iter()
+                .position(u8::is_ascii_whitespace)
+                .unwrap_or(token.len());
+            let (word, after) = token.split_at(end);
+            out.push(unescape(word, None).0);
+            rest = after;
         }
-        let (string, used) = unescape(tail, Some(b'"'));
-        // The closing quote must be there and followed by a space or the end.
-        let after = tail.get(used..)?;
-        let (&close, after) = after.split_first()?;
-        if close != b'"' || after.first().is_some_and(|b| !b.is_ascii_whitespace()) {
-            return None;
-        }
-        out.push(string);
-        rest = after;
     }
 }
 
 /// Decodes `\DDD` and `\X` in `bytes` up to an unescaped `end` (or the end of `bytes`); returns
-/// the data and the number of octets read. A backslash at the end, or a `\D` that is not three
-/// digits up to 255, is dropped.
+/// the data and the number of octets read. `\DDD` is the octet DDD modulo 256; a backslash before
+/// any other octet is that octet; a backslash at the end is dropped (observed, "TXT content").
 fn unescape(bytes: &[u8], end: Option<u8>) -> (Vec<u8>, usize) {
     let mut out = Vec::with_capacity(bytes.len());
     let mut pos = 0usize;
@@ -414,7 +466,7 @@ fn unescape(bytes: &[u8], end: Option<u8>) -> (Vec<u8>, usize) {
                         .iter()
                         .fold(0u16, |acc, d| acc * 10 + u16::from(d - b'0'))
                 });
-                match value.and_then(|v| u8::try_from(v).ok()) {
+                match value.and_then(|v| u8::try_from(v % 256).ok()) {
                     Some(octet) => {
                         out.push(octet);
                         pos += 4;
@@ -753,6 +805,13 @@ impl Control {
     pub fn set_write_auth(&self, write_auth: WriteAuth) {
         lock(&self.state).write_auth = write_auth;
     }
+
+    /// Sets the account's minimum TTL: a lower `ttl` is raised to it. The live account of the
+    /// observations had 60 ([`ACCOUNT_MIN_TTL`]); the documentation calls 600 typical, and no
+    /// account with that minimum was available, so a test of one runs against the mock.
+    pub fn set_account_min_ttl(&self, min: u32) {
+        lock(&self.state).account_min_ttl = min;
+    }
 }
 
 // ---- Answers -----------------------------------------------------------------------------------
@@ -829,10 +888,16 @@ fn keys(state: &Shared, headers: &HeaderMap, body: &Map<String, Value>) -> Resul
         return Ok(false);
     }
     let inner = lock(state);
-    if key.as_deref() == Some(inner.seed.api_key.as_str())
-        && secret.as_deref() == Some(inner.seed.secret_api_key.as_str())
-    {
+    let key_known = key.as_deref() == Some(inner.seed.api_key.as_str());
+    if key_known && secret.as_deref() == Some(inner.seed.secret_api_key.as_str()) {
         Ok(true)
+    } else if key_known {
+        // Observed on 2026-12-07: a known key with a wrong secret.
+        Err(refusal(
+            "INVALID_API_KEYS_002",
+            "Invalid API key. (002)",
+            Value::Null,
+        ))
     } else {
         Err(refusal(
             "INVALID_API_KEYS_001",
@@ -920,16 +985,17 @@ fn string<'a>(body: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>
     }
 }
 
-/// A TTL member: the account minimum when absent or 0; below it is refused.
-fn ttl_member(body: &Map<String, Value>) -> Result<Option<u32>, Response> {
+/// A TTL member (module documentation, "Observed"): `None` when absent or 0; below the
+/// account's minimum raised to it; above 86400 refused.
+fn ttl_member(body: &Map<String, Value>, min: u32) -> Result<Option<u32>, Response> {
     match integer(body, "ttl")? {
         None | Some(0) => Ok(None),
-        Some(ttl) if ttl < u64::from(MIN_TTL) => Err(invalid_input(
-            "The TTL is below the minimum of the account.",
+        Some(ttl) if ttl > u64::from(MAX_TTL) => Err(refusal(
+            "CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD",
+            "Create error: We were unable to create the DNS record.",
+            Value::Null,
         )),
-        Some(ttl) => u32::try_from(ttl)
-            .map(Some)
-            .map_err(|_| invalid_input("The TTL is out of range.")),
+        Some(ttl) => Ok(Some(u32::try_from(ttl).unwrap_or(MAX_TTL).max(min))),
     }
 }
 
@@ -945,29 +1011,55 @@ fn validate(record: &Record) -> Result<(), Response> {
     }
     if record.content.is_empty() {
         return Err(refusal(
-            "MISSING_PARAMETER",
-            "content is required.",
+            "CREATE_ERROR_YOUR_DNS_RECORD_MUST_HAVE_AN_ANSWER",
+            "Create error: Your DNS record must have an answer.",
             Value::Null,
         ));
     }
-    match record.rtype.as_str() {
-        "A" if record.content.parse::<std::net::Ipv4Addr>().is_err() => {
-            Err(invalid_input("The content is not an IPv4 address."))
+    let content = record.content.as_str();
+    let like_address = || {
+        content
+            .strip_suffix('.')
+            .unwrap_or(content)
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok()
+    };
+    let refused = match record.rtype.as_str() {
+        "A" => content.parse::<std::net::Ipv4Addr>().is_err(),
+        // Not tried; treated like A.
+        "AAAA" => content.parse::<std::net::Ipv6Addr>().is_err(),
+        "MX" | "NS" => like_address(),
+        "CNAME" => content.contains('\\'),
+        // Observed on 2026-12-07: `""`, and `"abc\"` (a quote that never closes because its last
+        // quote is escaped), were refused; `"abc` (never closed) was taken.
+        "TXT" => {
+            let trimmed = content.trim();
+            trimmed == "\"\""
+                || (trimmed.starts_with('"')
+                    && trimmed.ends_with("\\\"")
+                    && quoted_strings(trimmed).is_none())
         }
-        "AAAA" if record.content.parse::<std::net::Ipv6Addr>().is_err() => {
-            Err(invalid_input("The content is not an IPv6 address."))
-        }
-        _ => Ok(()),
+        _ => false,
+    };
+    if refused {
+        return Err(refusal(
+            "CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD",
+            "Create error: We were unable to create the DNS record.",
+            Value::Null,
+        ));
     }
+    Ok(())
 }
 
-/// The relative name of a request's `name`: blank for the apex; a name that includes the domain
-/// is refused ("Do not include the domain name itself").
-fn request_name(name: &str, domain: &str) -> Result<String, Response> {
+/// The relative name of a request's `name`, in lower case: blank for the apex. A name that
+/// includes the domain is taken as relative, so the domain appears twice in the record's name
+/// (observed on 2026-12-07: `u5.<label>.<domain>` was stated as `u5.<label>.<domain>.<domain>`;
+/// "Do not include the domain name itself"); a name with a trailing dot is refused (not tried).
+fn request_name(name: &str, _domain: &str) -> Result<String, Response> {
     let name = name.trim().to_lowercase();
-    if name == domain || name.ends_with(&format!(".{domain}")) || name.ends_with('.') {
+    if name.ends_with('.') {
         return Err(invalid_input(
-            "The name must not include the domain name itself.",
+            "The name must be relative to the domain, without a trailing dot.",
         ));
     }
     Ok(name)
@@ -1022,12 +1114,26 @@ async fn ping(
         Ok(false) => success(json!({"yourIp": "127.0.0.1"})),
         Ok(true) => {
             let account = lock(&state).seed.account.clone();
-            success(json!({
+            let mut response = success(json!({
                 "yourIp": "127.0.0.1",
                 "credentialsValid": true,
                 "account": account,
                 "scopes": ["full"],
-            }))
+            }));
+            // Observed on 2026-12-07 on a `/ping` answer; the rate refusals do not follow these
+            // figures (module documentation, "Observed").
+            for (name, value) in [
+                ("x-ratelimit-limit", "20"),
+                ("x-ratelimit-remaining", "19"),
+                ("x-ratelimit-reset", "2"),
+                ("x-ratelimit-window", "2"),
+                ("x-ratelimit-mode", "observe"),
+            ] {
+                response
+                    .headers_mut()
+                    .insert(name, HeaderValue::from_static(value));
+            }
+            response
         }
     }
 }
@@ -1183,9 +1289,7 @@ async fn create(
         Ok(body) => body,
         Err(response) => return response,
     };
-    if let Err(response) = known_members(&body, CREATE_MEMBERS) {
-        return response;
-    }
+    // Members the schema does not list are ignored (observed on 2026-12-07).
     if let Err(response) = authorize_write(&state, &headers, &body) {
         return response;
     }
@@ -1194,13 +1298,14 @@ async fn create(
         Ok(domain) => domain,
         Err(response) => return response,
     };
+    let min_ttl = inner.account_min_ttl;
     let fields = (|| {
         let rtype = string(&body, "type")?
             .ok_or_else(|| refusal("MISSING_PARAMETER", "type is required.", Value::Null))?;
         let content = string(&body, "content")?
             .ok_or_else(|| refusal("MISSING_PARAMETER", "content is required.", Value::Null))?;
         let name = request_name(string(&body, "name")?.unwrap_or_default(), &domain.name)?;
-        let ttl = ttl_member(&body)?.unwrap_or(MIN_TTL);
+        let ttl = ttl_member(&body, min_ttl)?.unwrap_or(MIN_TTL);
         let prio = integer(&body, "prio")?
             .map(|p| u32::try_from(p).map_err(|_| invalid_input("prio is out of range.")))
             .transpose()?;
@@ -1238,20 +1343,41 @@ async fn create(
         .iter()
         .filter(|r| r.domain == record.domain && r.name == record.name)
         .collect();
-    if at_name
+    if let Some(existing) = at_name
         .iter()
-        .any(|r| r.rtype == record.rtype && r.content == record.content)
+        .find(|r| r.rtype == record.rtype && r.content == record.content)
     {
+        // Observed on 2026-12-07: a TXT duplicate is refused with the general create error, an
+        // MX duplicate (another priority) with `DUPLICATE_RECORD` and `existingId`.
+        return if record.rtype == "TXT" {
+            refusal(
+                "CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD",
+                "Create error: We were unable to create the DNS record.",
+                Value::Null,
+            )
+        } else {
+            refusal(
+                "DUPLICATE_RECORD",
+                "A DNS record with this name, type, and content already exists.",
+                json!({"existingId": existing.id.to_string()}),
+            )
+        };
+    }
+    // Observed: a DS record at a name without an NS set is refused (2026-12-07), at a delegation
+    // stored and served (2026-12-08).
+    if record.rtype == "DS" && !at_name.iter().any(|r| r.rtype == "NS") {
         return refusal(
             "CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD",
             "Create error: We were unable to create the DNS record.",
             Value::Null,
         );
     }
-    // A CNAME is exclusive of every other type at its name (`RECORD_CONFLICT`).
+    // A CNAME, and an ALIAS (observed on 2026-12-08 next to an A record), is exclusive of every
+    // other type at its name (`RECORD_CONFLICT`).
+    let exclusive = |rtype: &str| matches!(rtype, "CNAME" | "ALIAS");
     let blocking: Vec<Value> = at_name
         .iter()
-        .filter(|r| record.rtype == "CNAME" || r.rtype == "CNAME")
+        .filter(|r| exclusive(&record.rtype) || exclusive(&r.rtype))
         .map(|r| {
             json!({"id": r.id.to_string(), "name": fqdn(&r.name, &r.domain), "type": r.rtype,
                    "content": r.content})
@@ -1308,6 +1434,7 @@ async fn edit(
         Ok(domain) => domain,
         Err(response) => return response,
     };
+    let min_ttl = inner.account_min_ttl;
     let Some(index) = id.parse::<u64>().ok().and_then(|id| {
         inner
             .records
@@ -1339,7 +1466,7 @@ async fn edit(
             record.content = stored_content(&record.rtype, content);
         }
         if body.contains_key("ttl") {
-            record.ttl = ttl_member(&body)?.unwrap_or(MIN_TTL);
+            record.ttl = ttl_member(&body, min_ttl)?.unwrap_or(MIN_TTL);
         }
         if let Some(prio) = integer(&body, "prio")? {
             record.prio =
@@ -1423,6 +1550,66 @@ mod tests {
         stored_content,
     };
     use crate::changes::Changes;
+
+    /// The TTL of a create as the live API was observed to treat it (module documentation,
+    /// "Observed"): absent and 0 give 600, 1 is raised to 60, 60 and 599 are stored, 86400 is
+    /// stored and 86401 refused.
+    #[tokio::test]
+    async fn porkbun_ttl_of_a_create_is_as_observed() {
+        let seed = Seed::standard();
+        let state = Arc::new(Mutex::new(Inner::new(seed.clone(), Changes::new())));
+        for (index, (ttl, stored)) in [
+            (serde_json::Value::Null, Some(600)),
+            (serde_json::json!(0), Some(600)),
+            (serde_json::json!(1), Some(60)),
+            (serde_json::json!("60"), Some(60)),
+            (serde_json::json!(599), Some(599)),
+            (serde_json::json!(86_400), Some(86_400)),
+            (serde_json::json!(86_401), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut body = serde_json::json!({
+                "apikey": seed.api_key, "secretapikey": seed.secret_api_key,
+                "name": format!("t{index}"), "type": "TXT", "content": "a"
+            });
+            if !ttl.is_null() {
+                body["ttl"] = ttl.clone();
+            }
+            let response = create(
+                State(state.clone()),
+                HeaderMap::new(),
+                Path("example.org".to_owned()),
+                Bytes::from(body.to_string()),
+            )
+            .await;
+            let status = response.status();
+            let text = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let text = String::from_utf8(text.to_vec()).unwrap();
+            let record = lock(&state)
+                .records
+                .iter()
+                .find(|r| r.name == format!("t{index}"))
+                .map(|r| r.ttl);
+            match stored {
+                Some(stored) => {
+                    assert_eq!(status, StatusCode::OK, "{ttl}: {text}");
+                    assert_eq!(record, Some(stored), "{ttl}");
+                }
+                None => {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{ttl}");
+                    assert!(
+                        text.contains("CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD"),
+                        "{text}"
+                    );
+                    assert_eq!(record, None);
+                }
+            }
+        }
+    }
 
     /// A write that carries the keys only as headers is refused by default and taken under
     /// `WriteAuth::BodyOrHeaders`; one with the keys in the body is taken either way.
@@ -1590,6 +1777,18 @@ mod tests {
             ("\"café\"", "\"caf\\195\\169\""),
             ("\"  lead and trail  \"", "\"  lead and trail  \""),
             ("\"two  spaces\"", "\"two  spaces\""),
+            // 2026-12-07.
+            ("\"a\\001b\"", "\"a\\001b\""),
+            ("a\tb", "\"a\\009b\""),
+            ("\"\\200\"", "\"\\200\""),
+            ("a\\qb", "\"aqb\""),
+            ("a\\", "\"a\""),
+            ("a\\1b", "\"a1b\""),
+            ("a\\999b", "\"a\\231b\""),
+            ("\"abc", "\"\\\"abc\""),
+            ("abc\"", "\"abc\\\"\""),
+            ("\"a\" b \"c\"", "\"a\" \"b\" \"c\""),
+            ("\"a\\999b\"", "\"a\\231b\""),
         ] {
             assert_eq!(served_txt(content), served, "{content}");
         }

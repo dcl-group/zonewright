@@ -3,6 +3,8 @@
 //! The keys are those of the earlier TXT-only implementation, minus its propagation timeout (an
 //! application setting now). They are a compatibility surface: applications persist them.
 
+use std::time::Duration;
+
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +39,20 @@ pub(super) const TTL_MAX: u32 = 2_147_483_647;
 // without `ttl`, `records.rs`, "TTL"): such a record is answered and listed with TTL 600.
 pub(super) const DEFAULT_TTL: u32 = 600;
 
+/// The default of `min_request_interval_ms`: 60 ms, at most about 16 requests a second.
+// Observed against the live API of Timeweb Cloud on 2026-12-07: a probe of plain reads, eight at
+// a time, had 175 accepted within 4 s and the next refused (`429`, no `Retry-After`); 100 reads
+// at one a second were all accepted; the live tests of that day, one request at a time, had up to
+// 35 accepted in one second, 119 in 4 s, 254 in 10 s and 1073 in 60 s, none refused, with a
+// median of 42 ms a request (down to 19 ms). One read lists the zone and each of its subdomains,
+// so a zone of many subdomains at a fast connection can come near the refusal inside one
+// operation, and several operations of one client at once can pass it. 60 ms keeps every window
+// below what was seen to be accepted: 17 in one second, 67 in 4 s, 1000 in 60 s.
+pub(super) const DEFAULT_INTERVAL_MS: u64 = 60;
+
+/// The largest `min_request_interval_ms`.
+pub(super) const MAX_INTERVAL_MS: u64 = 60_000;
+
 /// Settings of the Timeweb Cloud client: the non-secret part of its configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -52,6 +68,15 @@ pub struct TimewebCloudConfig {
     /// requested TTL is checked against: the documentation states none.
     #[serde(deserialize_with = "ttl_or_default")]
     pub ttl: RrsetTtl,
+    /// Minimum time between two requests of this client, in milliseconds: 0 to 60000, default
+    /// 60; 0 turns the pacing off.
+    ///
+    /// The provider refuses requests that come faster than it allows, with `429` and no stated
+    /// wait (`Error::RateLimited`): 175 reads within 4 s were accepted and the next refused. One
+    /// read lists the zone and every subdomain, so it costs two requests more than the zone has
+    /// subdomains. The spacing applies to the requests of this client only: two clients of one
+    /// account, in one process or in several, are not spaced against each other.
+    pub min_request_interval_ms: u64,
 }
 
 impl Default for TimewebCloudConfig {
@@ -59,6 +84,7 @@ impl Default for TimewebCloudConfig {
         TimewebCloudConfig {
             base_url: DEFAULT_BASE_URL.to_owned(),
             ttl: default_ttl(),
+            min_request_interval_ms: DEFAULT_INTERVAL_MS,
         }
     }
 }
@@ -87,9 +113,15 @@ impl TimewebCloudConfig {
                 ));
             }
         }
+        if self.min_request_interval_ms > MAX_INTERVAL_MS {
+            return Err(config(
+                "min_request_interval_ms must be between 0 and 60000",
+            ));
+        }
         Ok(Settings {
             api: Endpoint::parse("base_url", &self.base_url, ctx)?,
             ttl: self.ttl,
+            interval: Duration::from_millis(self.min_request_interval_ms),
         })
     }
 }
@@ -101,6 +133,8 @@ pub(super) struct Settings {
     pub(super) api: Endpoint,
     /// TTL of a new record: always a number.
     pub(super) ttl: RrsetTtl,
+    /// Minimum time between two requests.
+    pub(super) interval: Duration,
 }
 
 /// Credentials of the Timeweb Cloud client: the secret part of its configuration.

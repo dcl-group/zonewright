@@ -1,5 +1,5 @@
 //! The core of the Gcore and EdgeCenter mocks: the DNS API v2 that Gcore serves and EdgeCenter
-//! serves in a fork of its own. Each public mock ([`crate::gcore`], [`crate::edgecenter`]) starts
+//! serves in a fork of its own. Each public mock (`crate::gcore`, `crate::edgecenter`) starts
 //! this core with the answers of its provider's specification ([`Flavor`]) and re-exports its
 //! types.
 //!
@@ -30,33 +30,45 @@
 //! - a request without the right authorization is `401` (documented by EdgeCenter; observed at
 //!   Gcore on 2026-12-06 for `Bearer` in place of `APIKey`).
 //!
-//! Answers the mock invents because the documentation is silent, each chosen so that a client
-//! cannot rely on a lenient reading:
+//! Answers observed at Gcore on 2026-12-07 (the probe `invented`) and, at EdgeCenter, still the
+//! mock's own: empty `resource_records` is `400` ("rrset must contain at least one record"), and
+//! so is content that does not have the form of its type (`MX [10]`, an A record that is no
+//! address), except content the rrset already holds: the provider's own data written back
+//! unchanged is accepted as it is. Gcore's further answers of that probe are those of
+//! [`Flavor::gcore_observed`].
 //!
-//! - a `PUT` of an rrset that does not exist is `404`: the specs call `PUT` "Update" (Gcore's
-//!   prose says "Create/update"), and neither client uses it to create;
-//! - an owner name in the path with a trailing dot, outside the zone, or in upper case is `400`;
-//!   so is a body with a member the input form does not have (an rrset `id`, a record `id`), an
-//!   empty `resource_records`, a TTL below the plan's minimum (`min_ttl` of the limits, 1 unless
-//!   set with [`Control::set_min_ttl`]), and content that does not have the form of its type
-//!   (below), except content the rrset already holds: the provider's own data written back
-//!   unchanged is accepted as it is;
-//! - a write to the SOA rrset or to the NS rrset at the apex is `400`;
-//! - the default page size is [`Seed::page_size`] (100 unless set), and `limit` is capped there;
+//! Answers the mock invents because neither the documentation nor an observation says them, each
+//! chosen so that a client cannot rely on a lenient reading:
+//!
+//! - at EdgeCenter: a `PUT` of an rrset that does not exist is `404`; an owner name in the path
+//!   with a trailing dot, outside the zone or in upper case is `400`; a body with a member the
+//!   input form does not have (an rrset `id`, a record `id`) is `400`;
+//! - at both: a write whose path name has a trailing dot, is in upper case or is outside the zone
+//!   is `400` (Gcore was seen answering only reads of such names);
+//! - a TTL below the plan's minimum (`min_ttl` of the limits, 1 unless set with
+//!   [`Control::set_min_ttl`]) is `400` (at Gcore observed as 120 on the Free plan, with its own
+//!   text);
+//! - a write to the SOA rrset or to the NS rrset at the apex is `400` (a test never writes at the
+//!   apex of a live zone, so this stays unobserved);
+//! - the default page size is [`Seed::page_size`] (100 unless set), and `limit` is capped there
+//!   (Gcore answered pages of 10 without `limit`, a `limit` of 1000 with every rrset of a small
+//!   zone, and an `offset` past the end with no rrsets and `total_amount` null);
 //!   `total_amount` is the total of the listing unless [`Control::set_paging`] says otherwise
-//!   ([`Paging`]: the count of the page, or a server that ignores `offset`), readings the Gcore
-//!   spec, which describes neither member, does not exclude;
-//! - `filter_set_id` is answered only when a test sets it ([`Rrset::filter_set_id`]).
+//!   ([`Paging`]: the count of the page, or a server that ignores `offset`): fault models;
+//! - `filter_set_id` is answered only when a test sets it ([`Rrset::filter_set_id`]) or, at
+//!   Gcore, when the rrset has pickers.
 //!
 //! Content per type, as dns-update and the EdgeCenter SDK write it: A and AAAA one address;
-//! CNAME and NS one name (DNAME and PTR alike, where a provider accepts the type); MX a priority (a number, 0 to 65535) and a name; SRV priority,
+//! CNAME and NS one name (DNAME and PTR alike, where a provider accepts the type); MX a priority
+//! (a number, 0 to 65535) and a name; HTTPS and SVCB a priority, a target and parameter arrays,
+//! and DS four elements (observed at Gcore on 2026-12-07, the probe `types`); SRV priority,
 //! weight and port (numbers) and a name; CAA flags (0 to 255), a tag and a value (strings); TXT
 //! one string (two strings in one array are refused with `400`, observed against the live API of
 //! Gcore on 2026-12-07). How a TXT string is stored and published differs per provider
 //! ([`Flavor::txt_escapes`]). A name has non-empty labels and may end with a dot. Any other type
 //! is checked only for being a non-empty array.
 //!
-//! Error texts are invented.
+//! Error texts are invented, except those of Gcore's observed answers.
 
 // Handlers return finished HTTP answers as their error values and hand them straight to axum;
 // boxing them would only add noise.
@@ -103,6 +115,14 @@ pub(crate) struct Flavor {
     pub(crate) zero_ttl_is_default: bool,
     /// The largest `ttl` the API takes.
     pub(crate) max_ttl: u32,
+    /// Gcore's answers as observed on 2026-12-07 (the probes `invented`, `foreign`, `txt2`,
+    /// `types` and `auth`; `crate::gcore` lists them): a `PUT` of a missing rrset creates it; a
+    /// read of a name with a trailing dot, in upper case or outside the zone is `404` "record is
+    /// not found"; an `id` member and `filter_set_id` in a write body are ignored; an rrset written
+    /// with pickers is answered with the same list as `filters` and a filter set; a TXT string of
+    /// more than 4000 characters is refused; an SVCB target is stored with the trailing dot; the
+    /// texts of `401` are Gcore's. Otherwise the mock's own answers (EdgeCenter's).
+    pub(crate) gcore_observed: bool,
 }
 
 /// The state the mock starts from.
@@ -544,7 +564,14 @@ fn not_found(text: &str) -> Response {
 
 /// Checks `Authorization: APIKey <token>`.
 fn authorize(app: &App, headers: &HeaderMap) -> Result<(), Response> {
-    let refused = || error(StatusCode::UNAUTHORIZED, "invalid or missing API token");
+    let refused = || {
+        let text = if app.flavor.gcore_observed {
+            "invalid or expired permanent token"
+        } else {
+            "invalid or missing API token"
+        };
+        error(StatusCode::UNAUTHORIZED, text)
+    };
     let header = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -666,7 +693,10 @@ fn rrset_json(rrset: &Rrset, flavor: &Flavor) -> Value {
         "updated_at": 1_767_225_600,
     });
     out[flavor.selection] = Value::Array(rrset.selection.clone());
-    if let Some(id) = rrset.filter_set_id {
+    if flavor.gcore_observed && !rrset.selection.is_empty() {
+        out["filters"] = Value::Array(rrset.selection.clone());
+        out["filter_set_id"] = json!(rrset.filter_set_id.unwrap_or(rrset.id));
+    } else if let Some(id) = rrset.filter_set_id {
         out["filter_set_id"] = json!(id);
     }
     out
@@ -753,6 +783,9 @@ async fn rrset_get(
     }
     let inner = lock(&app.state);
     if let Err(response) = address(&inner, &zone, &name) {
+        if app.flavor.gcore_observed && inner.zone(&zone).is_some() {
+            return not_found("record is not found");
+        }
         return response;
     }
     match inner
@@ -818,7 +851,16 @@ fn body(
     let Ok(Value::Object(request)) = serde_json::from_slice::<Value>(bytes) else {
         return Err(bad_request("malformed request body"));
     };
+    let ignored: &[&str] = if app.flavor.gcore_observed {
+        &["id", "filter_set_id"]
+    } else {
+        &[]
+    };
     let allowed = ["ttl", "resource_records", "meta", app.flavor.selection];
+    let request: Map<String, Value> = request
+        .into_iter()
+        .filter(|(k, _)| !ignored.contains(&k.as_str()))
+        .collect();
     if request.keys().any(|k| !allowed.contains(&k.as_str())) {
         return Err(bad_request("unexpected field in the rrset"));
     }
@@ -834,10 +876,9 @@ fn body(
         let Value::Object(item) = item else {
             return Err(bad_request("a resource record must be an object"));
         };
-        if item
-            .keys()
-            .any(|k| !matches!(k.as_str(), "content" | "enabled" | "meta"))
-        {
+        if item.keys().any(|k| {
+            !matches!(k.as_str(), "content" | "enabled" | "meta") && !ignored.contains(&k.as_str())
+        }) {
             return Err(bad_request("unexpected field in a resource record"));
         }
         let Some(Value::Array(content)) = item.get("content") else {
@@ -846,6 +887,28 @@ fn body(
         if !held.contains(content) && !content_valid(rtype, content) {
             return Err(bad_request("content does not match the record type"));
         }
+        if app.flavor.gcore_observed
+            && rtype == "TXT"
+            && matches!(content.as_slice(), [Value::String(text)] if text.chars().count() > 4000)
+        {
+            return Err(bad_request(
+                "TXT-record value must not contain more than 4,000 characters",
+            ));
+        }
+        let content = match content.as_slice() {
+            [priority, Value::String(target), rest @ ..]
+                if app.flavor.gcore_observed
+                    && rtype == "SVCB"
+                    && target != "."
+                    && !target.ends_with('.') =>
+            {
+                let mut stored = vec![priority.clone(), Value::String(format!("{target}."))];
+                stored.extend(rest.iter().cloned());
+                stored
+            }
+            _ => content.clone(),
+        };
+        let content = &content;
         let content = match content.as_slice() {
             [Value::String(text)]
                 if app.flavor.txt_escapes && rtype == "TXT" && !held.contains(content) =>
@@ -947,6 +1010,25 @@ async fn rrset_replace(
     if let Err(response) = authorize(&app, &headers) {
         return response;
     }
+    // At Gcore a `PUT` of a missing rrset creates it (observed on 2026-12-07, the probe
+    // `invented`).
+    let missing = {
+        let inner = lock(&app.state);
+        inner.zone(&zone).is_some()
+            && !inner
+                .rrsets
+                .iter()
+                .any(|r| r.zone == zone && r.name == name && r.rtype == rtype)
+    };
+    if missing && app.flavor.gcore_observed {
+        return Box::pin(rrset_create(
+            State(app),
+            headers,
+            Path((zone, name, rtype)),
+            bytes,
+        ))
+        .await;
+    }
     let mut inner = lock(&app.state);
     if let Err(response) = address(&inner, &zone, &name) {
         return response;
@@ -1029,9 +1111,29 @@ fn is_name(value: &Value) -> bool {
         return false;
     };
     let text = text.strip_suffix('.').unwrap_or(text);
+    // A backslash: observed against the live API of Gcore on 2026-12-07 (the probe `caa`),
+    // `we\.ird.example.net` and `we\046ird.example.net` as a CNAME target were refused.
     !text.is_empty()
-        && !text.chars().any(char::is_whitespace)
+        && !text.chars().any(|c| c.is_whitespace() || c == '\\')
         && text.split('.').all(|label| !label.is_empty())
+}
+
+/// A parameter of HTTPS or SVCB content: an array of a key and one or more values, numbers for
+/// `port`, strings otherwise. Observed against the live API of Gcore on 2026-12-07 (the probe
+/// `types`): `["alpn", "h2"]` taken; `"alpn=h2"` and `["port", "8443"]` refused.
+fn is_svc_param(value: &Value) -> bool {
+    let Some([Value::String(key), values @ ..]) = value.as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    !key.is_empty()
+        && !values.is_empty()
+        && values.iter().all(|v| {
+            if key == "port" {
+                is_number(v, 65_535)
+            } else {
+                v.as_str().is_some_and(|s| !s.is_empty())
+            }
+        })
 }
 
 fn is_number(value: &Value, max: u64) -> bool {
@@ -1059,9 +1161,27 @@ fn content_valid(rtype: &str, content: &[Value]) -> bool {
             is_number(flags, 255) && !tag.is_empty()
         }
         ("TXT", [Value::String(_)]) => true,
-        ("A" | "AAAA" | "CNAME" | "NS" | "DNAME" | "PTR" | "MX" | "SRV" | "CAA" | "TXT", _) => {
-            false
+        // Observed against the live API of Gcore on 2026-12-07 (the probe `types`): HTTPS and
+        // SVCB as a priority, a target and parameter arrays; DS as four elements; either as one
+        // string refused.
+        ("HTTPS" | "SVCB", [priority, target, params @ ..]) => {
+            is_number(priority, 65_535)
+                && (target.as_str() == Some(".") || is_name(target))
+                && params.iter().all(is_svc_param)
         }
+        ("DS", [tag, algorithm, digest_type, Value::String(digest)]) => {
+            is_number(tag, 65_535)
+                && is_number(algorithm, 255)
+                && is_number(digest_type, 255)
+                && !digest.is_empty()
+                && digest.len() % 2 == 0
+                && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        (
+            "A" | "AAAA" | "CNAME" | "NS" | "DNAME" | "PTR" | "MX" | "SRV" | "CAA" | "TXT"
+            | "HTTPS" | "SVCB" | "DS",
+            _,
+        ) => false,
         _ => !content.is_empty(),
     }
 }
@@ -1111,9 +1231,11 @@ fn unquoted(text: &str) -> String {
 /// The octets Gcore serves for a stored TXT string. Observed against the live API of Gcore on
 /// 2026-12-07: `\DDD` is that octet (`\065BC` served as `ABC`, `tab\009end` with a tab),
 /// `\` before any other character is that character (`a\b` served as `ab`, `a\\b` as `a\b`,
-/// `x\;y` as `x;y`), and everything else is served as it is, raw UTF-8 as its octets. Invented,
-/// as nothing was observed: a `\` at the end is served as itself, and `\` before digits that are
-/// not an octet in three digits stands for the first digit.
+/// `x\;y` as `x;y`, `a\é` as `a` and the octets of `é`), `\` before one or two digits not
+/// followed by a third is those digits (`a\12` served as `a12`), a `\` at the end is nothing (`a\`
+/// served as `a`), and everything else is served as it is, raw UTF-8 and a raw tab as their
+/// octets (the probes `txt` and `txt2`). Invented, as nothing was observed: `\` followed by three
+/// digits above 255 stands for the first digit.
 fn served(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1124,8 +1246,8 @@ fn served(text: &str) -> Vec<u8> {
             out.push(byte);
             continue;
         }
+        // A `\` at the end is nothing (observed on 2026-12-07, `a\` served as `a`).
         let Some(&next) = bytes.get(i) else {
-            out.push(byte);
             break;
         };
         let octet = bytes
@@ -1166,11 +1288,16 @@ fn zone_file_text(rtype: &str, content: &[Value], txt_escapes: bool) -> Option<S
                 chunks.join(" ")
             })
         }
-        ("CAA", [flags, Value::String(tag), Value::String(value)]) => Some(format!(
-            "{} {tag} {}",
-            number(flags)?,
-            quoted(value.as_bytes())
-        )),
+        // At Gcore the CAA value is served by the TXT rules (observed on 2026-12-07, the probe
+        // `caa`: `ca\\example.net` served as `caexample.net`).
+        ("CAA", [flags, Value::String(tag), Value::String(value)]) => {
+            let octets = if txt_escapes {
+                served(value)
+            } else {
+                value.as_bytes().to_vec()
+            };
+            Some(format!("{} {tag} {}", number(flags)?, quoted(&octets)))
+        }
         ("CNAME" | "NS" | "DNAME" | "PTR", [target]) => fqdn(target),
         ("MX", [priority, host]) => Some(format!("{} {}", number(priority)?, fqdn(host)?)),
         ("SRV", [priority, weight, port, target]) => Some(format!(
@@ -1181,6 +1308,24 @@ fn zone_file_text(rtype: &str, content: &[Value], txt_escapes: bool) -> Option<S
             fqdn(target)?
         )),
         ("A" | "AAAA", [Value::String(address)]) => Some(address.clone()),
+        ("HTTPS" | "SVCB", [priority, Value::String(target), params @ ..]) => {
+            let target = if target == "." {
+                ".".to_owned()
+            } else {
+                fqdn(&Value::String(target.clone()))?
+            };
+            let mut text = format!("{} {target}", number(priority)?);
+            for param in params {
+                let items = param.as_array()?;
+                let (key, values) = items.split_first()?;
+                let values: Vec<String> = values
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_owned).or_else(|| number(v)))
+                    .collect::<Option<_>>()?;
+                text.push_str(&format!(" {}={}", key.as_str()?, values.join(",")));
+            }
+            Some(text)
+        }
         _ => None,
     }
 }
@@ -1210,6 +1355,10 @@ mod tests {
             ("CAA", json!([0, "issue", "ca.example.net"])),
             ("TXT", json!(["anything at all"])),
             ("HTTPS", json!([1, ".", ["alpn", "h2"]])),
+            ("SVCB", json!([0, "svc.example.net"])),
+            ("HTTPS", json!([1, ".", ["port", 8443]])),
+            ("DS", json!([12345, 13, 2, "00ff"])),
+            ("PTR", json!(["host.example.org"])),
         ] {
             assert!(
                 content_valid(rtype, &items(content.clone())),
@@ -1226,6 +1375,11 @@ mod tests {
             ("TXT", json!(["a", "b"])),
             ("CNAME", json!(["a..b"])),
             ("HTTPS", json!([])),
+            ("HTTPS", json!(["1 . alpn=h2"])),
+            ("HTTPS", json!([1, ".", "alpn=h2"])),
+            ("HTTPS", json!([1, ".", ["port", "8443"]])),
+            ("DS", json!(["12345 13 2 00ff"])),
+            ("CNAME", json!(["we\\.ird.example.net"])),
         ] {
             assert!(
                 !content_valid(rtype, &items(content.clone())),
@@ -1307,6 +1461,11 @@ mod tests {
             ("caf\\195\\169", "caf\u{e9}".as_bytes()),
             ("caf\u{e9}", "caf\u{e9}".as_bytes()),
             ("tab\\009end", b"tab\tend"),
+            // The probe `txt2`.
+            ("a\\", b"a"),
+            ("a\\12", b"a12"),
+            ("a\\1234", b"a{4"),
+            ("a\\000b", b"a\0b"),
             ("a\"b", b"a\"b"),
         ] {
             assert_eq!(served(stored), octets, "{stored:?}");

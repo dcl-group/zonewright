@@ -55,9 +55,10 @@
 //! 2026-12-07): the provider's TXT record arrives with the subdomain, before the CNAME, and stays
 //! next to it. Observed against the live API of Timeweb Cloud on 2026-12-06 (a probe of plain
 //! requests): a CNAME was created (`201`) and then changed (`200`) at a subdomain that held the
-//! provider's record. The client refuses a later write of that CNAME set before any request (a
-//! CNAME next to other data, RFC 1034 section 3.6.2) until the TXT record is gone; the application
-//! removes it with `delete_rrset` of the TXT rrset at that name, or `remove_txt_value`.
+//! provider's record. The client refuses a later write of that CNAME set after its read and
+//! before any write (a CNAME next to other data, RFC 1034 section 3.6.2) until the TXT record is
+//! gone; the application removes it with `delete_rrset` of the TXT rrset at that name, or
+//! `remove_txt_value`.
 //!
 //! When the call that adds the subdomain ends without a usable answer (no answer, a `5xx`, a
 //! redirect, which the client does not follow), the operation ends with that error, which says
@@ -65,6 +66,15 @@
 //! repeat finds the subdomain in place (`409`, or a create that is no longer refused) and
 //! creates the record: nothing is left behind that a repeat does not settle, apart from the
 //! provider's record, which a completed call leaves as well.
+//!
+//! Under a [`Stoppable`](crate::Stoppable), the addition of the subdomain and the second create
+//! are one settling section (design section 3.9): a stop fired after the lookup of the domain
+//! does not come between the subdomain and the record it was added for. The lookup and the first
+//! create are outside it, and the stop is observed once more right before the section. Only the
+//! grace period of the stop ([`StopSignal::with_grace`](crate::StopSignal::with_grace)) ends the
+//! section: no request of it starts after the grace period has passed, one in flight is not
+//! abandoned. A subdomain left without its record then is the state of a failed second create,
+//! which a repeat settles.
 //!
 //! # What the name servers add on their own
 //!
@@ -82,6 +92,7 @@
 
 use crate::error::Error;
 use crate::name::DomainName;
+use crate::stop;
 
 use super::api::{Created, NewRecord, Subdomain};
 use super::client::TimewebCloud;
@@ -114,17 +125,23 @@ impl TimewebCloud {
         if relative.starts_with('_') {
             return Err(refusal);
         }
-        if self.api.add_subdomain(zone, relative).await? == Subdomain::Added {
-            tracing::info!(
-                target: "zonewright::timeweb_cloud",
-                provider = "timeweb_cloud",
-                "a subdomain was added for a create; the provider puts a TXT record with its SPF \
-                 text at a new subdomain, and the client leaves it there"
-            );
-        }
-        match self.api.create_record(at, record).await? {
-            Created::Done => Ok(()),
-            Created::NotFound(refusal) => Err(refusal),
-        }
+        // The last safe point before the section (design section 3.9): the subdomain exists to
+        // hold the record, so a stop does not come between the two.
+        stop::point(stop::at::STEP)?;
+        stop::settling(|| async {
+            if self.api.add_subdomain(zone, relative).await? == Subdomain::Added {
+                tracing::info!(
+                    target: "zonewright::timeweb_cloud",
+                    provider = "timeweb_cloud",
+                    "a subdomain was added for a create; the provider puts a TXT record with its \
+                     SPF text at a new subdomain, and the client leaves it there"
+                );
+            }
+            match self.api.create_record(at, record).await? {
+                Created::Done => Ok(()),
+                Created::NotFound(refusal) => Err(refusal),
+            }
+        })
+        .await
     }
 }

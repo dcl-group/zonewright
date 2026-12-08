@@ -56,6 +56,17 @@ const FIELDS: &[ConfigField] = &[
         help: "TTL of a new rrset, in seconds; the zone's minimum TTL, set by the provider, also applies.",
         advanced: true,
     },
+    // The limits: `config.rs`, `DEFAULT_WRITE_INTERVAL_MS`.
+    ConfigField {
+        key: "min_write_interval_ms",
+        secret: false,
+        required: false,
+        kind: FieldKind::Integer { min: 0, max: 60000 },
+        default: Some("5000"),
+        label: "Minimum write interval, ms",
+        help: "Minimum time between two writes of this client to one domain, in milliseconds; 0 turns the spacing off. The provider allows 15 writes a minute, 100 an hour and 300 a day per domain; the default keeps within the first only.",
+        advanced: true,
+    },
     ConfigField {
         key: "base_url",
         secret: false,
@@ -82,7 +93,7 @@ const CAPABILITIES: Capabilities = Capabilities {
     // MX, NS, TLSA and TXT; for CAA, DNAME, HTTPS, PTR, SRV, SSHFP and SVCB the only source is
     // that general rule, so that the API's canonical text of those types reads back equal to the
     // crate's (and a listed set written back is a no-op) is inferred, not observed, until the
-    // maintainer's live run (`desec_live_assumptions`). SOA cannot be read or written through the
+    // maintainer's live run (`live_desec_assumptions`). SOA cannot be read or written through the
     // API; the DNSSEC types are managed by the provider; the other listed types (AFSDB, HINFO,
     // LOC, …) have no canonical form in the crate beyond RFC 3597 and are listed, not read alone
     // or written.
@@ -127,5 +138,7 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    check_and_list_zones_cancel_safe: true,
+    staged_changes: false,
     provider_added_records: &[],
 };

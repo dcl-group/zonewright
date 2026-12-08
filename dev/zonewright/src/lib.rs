@@ -17,6 +17,8 @@
 //!   locks and the process-local memory of the providers that need one.
 //! - [`Error`] is the error of every provider operation; [`ErrorKind`] has stable identifiers.
 //! - [`dns01`] holds the DNS-01 helpers: the challenge name, CNAME chains and zone selection.
+//! - [`StopSignal`] and [`Stoppable`] end calls early at safe points: a shutdown, or a budget for
+//!   a job, with a typed result ([`Error::Stopped`]) instead of a dropped future.
 //!
 //! # Features
 //!
@@ -43,7 +45,8 @@
 //! - `zone`: the zone, for every operation that takes one.
 //! - `name` and `rtype`: the owner name and the record type, for the operations on one rrset
 //!   (`rtype` is `TXT` for the TXT value operations).
-//! - `outcome`: `ok`, the error's kind ([`ErrorKind::as_str`]), or `canceled`.
+//! - `outcome`: `ok`, the error's kind ([`ErrorKind::as_str`]; `stopped` for a call a
+//!   [`StopSignal`] ended), or `canceled`.
 //! - `elapsed_ms`: the wall time of the call in milliseconds.
 //!
 //! A failed operation is reported at `DEBUG` as well: the error goes to the caller, who decides
@@ -84,6 +87,8 @@ mod error;
 mod id;
 mod meta;
 mod provider;
+mod staged;
+mod stop;
 
 mod locks;
 mod redact;
@@ -117,6 +122,11 @@ mod rrsets;
 #[cfg(feature = "__http")]
 mod http;
 
+// The primitives of the time bounds of design section 3.7; the chains of a client live next to
+// it and are compiled for its tests.
+#[cfg(all(test, feature = "__http"))]
+mod bounds;
+
 #[cfg(feature = "__crypto")]
 mod crypto;
 
@@ -131,7 +141,7 @@ use rustls_platform_verifier as _;
 use roxmltree as _;
 
 pub use context::{Context, ContextOptions, HttpProxy, TrustRoots};
-pub use error::{Error, ErrorKind, Operation, ProviderCode};
+pub use error::{Error, ErrorKind, Operation, ProviderCode, StopCause};
 pub use id::{ProviderId, UnknownProviderId};
 pub use meta::{
     AddedWhen, Capabilities, ConfigField, FieldConstraint, FieldKind, JsonShape, Preconditions,
@@ -148,6 +158,10 @@ pub use record::{
     Txt,
 };
 pub use redact::Detail;
+pub use staged::{
+    PendingResolution, Rejection, Resolution, Settled, StagedChange, StagedMark, StagedState,
+};
+pub use stop::{StopSignal, Stoppable};
 
 /// Compiles the examples of the README as documentation tests when the features they use are on.
 #[cfg(all(doctest, feature = "cloudflare", feature = "inspector"))]

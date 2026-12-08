@@ -25,22 +25,23 @@ use crate::provider::{
 use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
-use crate::{rrsets, scoped, values};
+use crate::staged::{PendingResolution, Rejection, Resolution, Settled, StagedMark, StagedState};
+use crate::{rrsets, scoped, stop, values};
 
-use super::api::{self, Api, EditError, Zone};
+use super::api::{self, Api, EditError, RecordListing, Zone};
 use super::config::{self, NicruConfig, NicruCredentials};
 use super::records::{RecordOp, STAGED_READ};
 use super::txt::{FOREIGN_CHANGES, Op};
-use super::{Mark, Pending, State};
+use super::{Mark, Pending, State, staged};
 
 /// How many times a commit is tried before the operation gives up (design section 11.3). A
 /// rollback is tried as often.
-const COMMIT_ATTEMPTS: u32 = 3;
+pub(super) const COMMIT_ATTEMPTS: u32 = 3;
 
 /// Pause before commit attempt `n + 1`: `n` times this. The design fixes the number of
 /// attempts, not their spacing; the pause is the client's own, shorter than the transport's
 /// back-off because the commit is repeated by the operation, not by the transport.
-const COMMIT_BACKOFF: Duration = Duration::from_millis(200);
+pub(super) const COMMIT_BACKOFF: Duration = Duration::from_millis(200);
 
 /// Why a zone of a Secondary service cannot be used.
 // Source: "API of DNS hosting" section 3.2.2 (`has-primary="false"` – Secondary service) and
@@ -58,6 +59,10 @@ const ZONE_AMBIGUOUS: &str = "the zone is listed under more than one DNS-master 
 pub(super) const UNCONFIRMED_CHANGES: &str = "the zone has staged changes that this client \
      cannot show to be its own: an earlier edit, commit or rollback of this process ended without \
      a known outcome; nothing is read or changed until they are committed or rolled back by hand";
+
+/// Why a conditional commit was not sent.
+const NOT_AS_EXPECTED: &str = "the staged changes of the zone are not exactly the changes named, \
+     or the client could not read the staged or the published zone; nothing was committed";
 
 /// A warning about a usable zone with staged changes of this process.
 const OWN_CHANGES: &str = "the zone has staged changes of this process that are not committed \
@@ -111,30 +116,63 @@ enum Trace {
     Undone,
 }
 
-thread_local! {
-    /// The [`Trace`] of the call being polled ([`tracked`]).
-    static TRACE: Cell<Option<Trace>> = const { Cell::new(None) };
+/// What the call being polled did to the zone: its [`Trace`], and whether it set a mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Record {
+    trace: Trace,
+    /// The call set a mark of the zone (`Nicru::mark_for`).
+    marked: bool,
+    /// The fingerprint of the published zone as the call's record listing found it, before any
+    /// edit of the call ([`remember_published`]); `None` until then, or when the listing did not
+    /// state that the zone had no staged changes.
+    published: Option<u64>,
 }
 
-/// Runs the work of one `Provider` method that can change the zone's staged state, with a
-/// [`Trace`] and a record of applied requests (`crate::applied`) of its own, and passes that
-/// record on to the call unless the work ended with the error of a refused commit whose
-/// rollback certainly undid everything the call had done (`Trace::Undone`).
+thread_local! {
+    /// The [`Record`] of the call being polled ([`tracked`]).
+    static TRACE: Cell<Option<Record>> = const { Cell::new(None) };
+}
+
+/// Runs the work of one `Provider` method in `zone` that can change the zone's staged state,
+/// with a [`Trace`] and a record of applied requests (`crate::applied`) of its own, and passes
+/// that record on to the call unless the work ended with an error after a rollback that
+/// certainly undid everything the call had done (`Trace::Undone`): a refused commit rolled
+/// back, or the edits of a record-level operation that failed or was stopped part-way, rolled
+/// back.
 ///
 /// Without this the call would report `maybe_applied: true` for such an error, because the
 /// edits it staged were answered with success: true of each request and wrong of the call,
 /// whose edits the rollback discarded before anything was published.
 ///
-/// `work` only builds the future; it is held once, inside the innermost layer.
-async fn tracked<T, M, F>(work: M) -> Result<T, Error>
+/// A call that observed a stop (design section 3.9) reports whether it leaves changes of its
+/// own unsettled: a mark it set is still in the context, which happens only when the grace
+/// period cut its settling or the settling failed (`Error::Stopped::unsettled`).
+///
+/// `work` only builds the future; it is held once, inside the innermost layer, behind a box
+/// (`stop::boxed`): the client's layers above and below this one nest deeper than any other
+/// client's, and without the box an application's generic `async fn` that joined the reads and
+/// the writes of a nic.ru client called directly exceeded the compiler's default
+/// `recursion_limit` while its layout was computed, a hard error on stable compilers
+/// (`tests/future_depth.rs`). One allocation per call.
+async fn tracked<T, M, F>(client: &Nicru, zone: &DomainName, work: M) -> Result<T, Error>
 where
     M: FnOnce() -> F,
-    F: Future<Output = Result<T, Error>>,
+    F: Future<Output = Result<T, Error>> + Send,
 {
-    let ((result, applied), trace) =
-        scoped::run(&TRACE, Trace::Open, || crate::applied::track(work)).await;
-    if applied && !(result.is_err() && trace == Trace::Undone) {
+    let start = Record {
+        trace: Trace::Open,
+        marked: false,
+        published: None,
+    };
+    let ((result, applied), record) = scoped::run(&TRACE, start, || {
+        crate::applied::track(|| stop::boxed(work()))
+    })
+    .await;
+    if applied && !(result.is_err() && record.trace == Trace::Undone) {
         crate::applied::note();
+    }
+    if result.is_err() && stop::observed().is_some() {
+        stop::report_unsettled(record.marked && client.mark_of(zone).is_some());
     }
     result
 }
@@ -142,7 +180,55 @@ where
 /// Records that the call being polled may have changed something a later rollback does not
 /// undo (`Trace::Kept`).
 pub(super) fn keep() {
-    scoped::update(&TRACE, |_| Trace::Kept);
+    scoped::update(&TRACE, |record| Record {
+        trace: Trace::Kept,
+        ..record
+    });
+}
+
+/// The fingerprint of the zone a record listing shows: its record identifiers, which the API
+/// never reuses and never keeps for a changed record (it has no edit call).
+fn fingerprint(listing: &RecordListing) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut ids: Vec<&str> = listing.records.iter().map(|rr| rr.id.as_str()).collect();
+    ids.sort_unstable();
+    let mut hasher = std::hash::DefaultHasher::new();
+    ids.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Records the published zone the call being polled read, when the listing states that the
+/// zone has no staged changes: what [`Nicru::undone_if_unchanged`] compares with.
+pub(super) fn remember_published(listing: &RecordListing) {
+    if listing.has_changes == Some(false) {
+        let published = Some(fingerprint(listing));
+        scoped::update(&TRACE, |record| Record {
+            published,
+            ..record
+        });
+    }
+}
+
+/// The record of the call being polled, if there is one.
+fn current_record() -> Option<Record> {
+    let mut current = None;
+    scoped::update(&TRACE, |record| {
+        current = Some(record);
+        record
+    });
+    current
+}
+
+/// Records that a rollback of the call being polled discarded everything the call staged
+/// (`Trace::Undone`), unless something of the `Kept` kind happened before.
+fn undone() {
+    scoped::update(&TRACE, |record| match record.trace {
+        Trace::Open => Record {
+            trace: Trace::Undone,
+            ..record
+        },
+        _ => record,
+    });
 }
 
 /// The nic.ru (RU-CENTER) DNS hosting client.
@@ -154,29 +240,30 @@ pub(super) fn keep() {
 /// identifier, so a request never names a foreign value (`ValueGuarantee::PerValue`).
 ///
 /// Changes are staged until a commit, and a commit publishes every staged change of the zone,
-/// including changes staged by anyone else; a rollback discards every staged change of the zone
-/// in the same way. Changes that a writer outside this process stages between the client's check
-/// of the zone and its commit are therefore published with the client's own, or discarded by
-/// its rollback. The client refuses a zone that has staged changes it did not make
-/// (`Error::Rejected`), holds a lock per zone in the [`Context`] for the whole read, edit and
-/// commit, and remembers in the context which zones may hold its own staged changes. When a
-/// commit or a rollback fails and a listing made right after it still shows staged changes, the
-/// next operation in the zone commits or rolls them back. When the provider states that it does
-/// not commit what is staged (observed: an NS record whose target is a name inside the zone
-/// without an address record there, refused with `409`), the client does not repeat the commit:
-/// it rolls its staged changes back and returns the refusal as `Error::Rejected` with nothing
-/// applied, so the zone is not left with changes that make the provider refuse every later
-/// commit. It sends that rollback only when the staged changes are certainly its own; when they
-/// may be another writer's (an earlier attempt to commit them, in this operation or in the one
-/// that left them staged, ended without a known outcome), it rolls nothing back and returns an
-/// `Error::Rejected` that says so. For the same reason staged changes that were to be rolled
-/// back are left alone, and the zone refused, once a rollback attempt has ended without a known
-/// outcome. When the
-/// outcome of an edit, a commit or a rollback stays unknown (the operation was dropped while the request was in flight, or
-/// the listing that should settle it failed too), the client cannot tell its staged changes
-/// from someone else's and refuses the zone while it has staged changes. Such a zone, and a
-/// zone left with this process's staged changes when the process ends, has to be committed or
-/// rolled back by hand, in the provider's control panel or with its API.
+/// including changes staged by anyone else; a rollback discards every staged change of the zone in
+/// the same way. Changes that a writer outside this process stages between the client's check of
+/// the zone and its commit are therefore published with the client's own, or discarded by its
+/// rollback. The client refuses a zone that has staged changes it did not make (`Error::Rejected`),
+/// holds a lock per zone in the [`Context`] for the whole read, edit and commit, and remembers in
+/// the context which zones may hold its own staged changes. When a commit or a rollback fails and a
+/// listing made right after it still shows staged changes, the next operation in the zone commits
+/// or rolls them back. When the provider states that it does not commit what is staged (observed:
+/// an NS record whose target is a name inside the zone without an address record there, refused
+/// with `409`), the client does not repeat the commit: it rolls its staged changes back and returns
+/// the refusal as `Error::Rejected` with nothing applied, so the zone is not left with changes that
+/// make the provider refuse every later commit. It sends that rollback only when the staged changes
+/// are certainly its own; when they may be another writer's (an earlier attempt to commit them, in
+/// this operation or in the one that left them staged, ended without a known outcome), it rolls
+/// nothing back and returns an `Error::Rejected` that says so. For the same reason staged changes
+/// that were to be rolled back are left alone, and the zone refused, once a rollback attempt has
+/// ended without a known outcome. When the outcome of an edit, a commit or a rollback stays unknown
+/// (the operation was dropped while the request was in flight, or the listing that should settle it
+/// failed too), the client cannot tell its staged changes from someone else's and refuses the zone
+/// while it has staged changes (`Error::rejection` says which case it is). Such a zone, and a zone
+/// left with this process's staged changes when the process ends, is committed or rolled back by
+/// the application with [`Provider::settle_staged`], which can commit only the changes the
+/// application names, or by hand, in the provider's control panel or with its API.
+/// [`Provider::staged_state`] reads the state without changing it.
 ///
 /// The record-level operations stage every edit of one operation (records to create, the
 /// deletions of records to remove) and publish them with one commit, so the published rrset
@@ -272,9 +359,13 @@ impl Nicru {
     pub(super) fn mark_for(&self, zone: &DomainName, pending: Pending) {
         // A request that can change the staged state follows: a rollback this call made
         // before no longer covers everything the call did.
-        scoped::update(&TRACE, |trace| match trace {
-            Trace::Undone => Trace::Kept,
-            other => other,
+        scoped::update(&TRACE, |record| Record {
+            trace: match record.trace {
+                Trace::Undone => Trace::Kept,
+                other => other,
+            },
+            marked: true,
+            ..record
         });
         self.state()
             .staged
@@ -304,6 +395,71 @@ impl Nicru {
         {
             mark.confirmed = true;
             mark.unsure = unsure;
+        }
+    }
+
+    /// After a rollback of the call's own edits answered with success: the call is undone
+    /// (`Trace::Undone`, so its error says `maybe_applied: false`) only when the published zone
+    /// is as the call's listing found it before its first edit, by a record listing that shows
+    /// no staged changes. Otherwise, or when nothing of the `Kept` kind may be ruled out, the
+    /// flag stays as it is: another writer may have committed the call's edits between an edit
+    /// and the rollback (found by the review of 2026-12-08). One more listing, after a rollback
+    /// that succeeded; the bound counts it in place of the listing after a failed one.
+    async fn undone_if_unchanged(&self, zone: &DomainName, service: &str) {
+        let Some(Record {
+            trace: Trace::Open,
+            published: Some(before),
+            ..
+        }) = current_record()
+        else {
+            return;
+        };
+        if let Ok(listing) = self.api.records(service, zone).await
+            && listing.has_changes == Some(false)
+            && fingerprint(&listing) == before
+        {
+            undone();
+        }
+    }
+
+    /// Puts back the mark `previous` of `zone` that a commit or rollback replaced before its
+    /// attempts, when the grace period of a stop ended them and none can have been applied (the
+    /// review of 2026-12-08, N3): a confirmed mark of an earlier operation stays confirmed, and the
+    /// zone stays settleable. A confirmed mark is never one this call set (a call confirms a mark
+    /// only after its last request failed), so the call is not reported `unsettled` for it.
+    fn restore(&self, zone: &DomainName, previous: Option<Mark>) {
+        let mut marks = self
+            .state()
+            .staged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match previous {
+            Some(mark) => {
+                marks.insert(zone.clone(), mark);
+                if mark.confirmed {
+                    scoped::update(&TRACE, |record| Record {
+                        marked: false,
+                        ..record
+                    });
+                }
+            }
+            None => {
+                marks.remove(zone);
+            }
+        }
+    }
+
+    /// Makes the mark of `zone`, if there is one, unconfirmed: nothing is acted on under it, and
+    /// every operation refuses the zone while it has staged changes.
+    fn doubt(&self, zone: &DomainName) {
+        if let Some(mark) = self
+            .state()
+            .staged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(zone)
+        {
+            mark.confirmed = false;
         }
     }
 
@@ -350,9 +506,9 @@ impl Nicru {
             return Ok(());
         }
         match self.mark_of(zone) {
-            None if reading => Err(rejected(STAGED_READ)),
-            None => Err(rejected(FOREIGN_CHANGES)),
-            Some(mark) if !mark.confirmed => Err(rejected(UNCONFIRMED_CHANGES)),
+            None if reading => Err(foreign(STAGED_READ)),
+            None => Err(foreign(FOREIGN_CHANGES)),
+            Some(mark) if !mark.confirmed => Err(own_unknown(UNCONFIRMED_CHANGES)),
             Some(Mark {
                 pending: Pending::Commit,
                 unsure,
@@ -363,8 +519,10 @@ impl Nicru {
                 } else {
                     Commit::LeftoversOfWrite
                 };
-                self.commit_staged(zone, &target.service, commit, unsure)
-                    .await
+                // The last safe point before the settling, which is a section of its own: the
+                // commit sets a mark before its request (design section 3.9).
+                stop::point(stop::at::SETTLE)?;
+                stop::settling(|| self.commit_staged(zone, &target.service, commit, unsure)).await
             }
             // An earlier rollback attempt may have discarded this process's changes, and what
             // is staged now may be another writer's: nothing is rolled back (hard rule 2), and
@@ -373,11 +531,17 @@ impl Nicru {
                 pending: Pending::Rollback,
                 unsure: true,
                 ..
-            }) => Err(rejected(UNCONFIRMED_CHANGES)),
+            }) => Err(own_unknown(UNCONFIRMED_CHANGES)),
             Some(Mark {
                 pending: Pending::Rollback,
                 ..
-            }) => self.rollback_own(zone, &target.service, reading).await,
+            }) => {
+                stop::point(stop::at::SETTLE)?;
+                // The staged changes of an earlier operation: discarding them changes the zone's
+                // staged state, which no rollback of this call's own edits can undo.
+                keep();
+                stop::settling(|| self.rollback_own(zone, &target.service, reading)).await
+            }
         }
     }
 
@@ -464,6 +628,7 @@ impl Nicru {
         commit: Commit,
         unsure: bool,
     ) -> Result<(), Error> {
+        let previous = self.mark_of(zone);
         self.mark_for(zone, Pending::Commit);
         let failed = match self.attempts(|| self.api.commit(service, zone)).await {
             Ok(()) => {
@@ -477,7 +642,11 @@ impl Nicru {
         if failed.possibly {
             keep();
         }
-        if failed.stated {
+        if failed.cut && !failed.possibly {
+            // The grace period of a stop ended the attempts and none can have been applied:
+            // the staged state is as it was, and so is the mark that stood for it.
+            self.restore(zone, previous);
+        } else if failed.stated {
             match self
                 .settle_refused_commit(zone, service, commit, &failed, unsure)
                 .await
@@ -491,11 +660,11 @@ impl Nicru {
                 .await;
         }
         let cause = &failed.last;
+        let tried = failed.tried();
         Err(Error::Transient {
             detail: self.api.detail(&format!(
-                "the staged changes are not committed after three attempts; the next operation \
-                 in the zone commits them if the zone still shows staged changes of this process \
-                 ({cause})"
+                "the staged changes are not committed {tried}; the next operation in the zone \
+                 commits them if the zone still shows staged changes of this process ({cause})"
             )),
             // A commit whose answer was lost may have published the staged changes. A write
             // staged them itself, so its outcome is unknown whatever the commit's answers.
@@ -571,6 +740,7 @@ impl Nicru {
                 return None;
             }
             return Some(Error::Rejected {
+                reason: Some(Rejection::OwnStagedChangesUnknown),
                 status,
                 detail: self.api.detail(&format!(
                     "the zone holds staged changes that the provider refuses to commit \
@@ -591,10 +761,7 @@ impl Nicru {
             Ok(()) => {
                 self.unmark(zone);
                 if commit != Commit::Unsettled {
-                    scoped::update(&TRACE, |trace| match trace {
-                        Trace::Open => Trace::Undone,
-                        other => other,
-                    });
+                    self.undone_if_unchanged(zone, service).await;
                 }
                 Ok(())
             }
@@ -614,6 +781,7 @@ impl Nicru {
         };
         Some(match rolled_back {
             Ok(()) => Error::Rejected {
+                reason: None,
                 status,
                 detail: self.api.detail(&format!(
                     "the provider refuses to commit {whose}: {reason}; they were rolled back, \
@@ -667,6 +835,7 @@ impl Nicru {
         service: &str,
         reading: bool,
     ) -> Result<(), Error> {
+        let previous = self.mark_of(zone);
         self.mark_for(zone, Pending::Rollback);
         let failed = match self.attempts(|| self.api.rollback(service, zone)).await {
             Ok(()) => {
@@ -675,14 +844,20 @@ impl Nicru {
             }
             Err(failed) => failed,
         };
-        self.relist_after_failure(zone, failed.possibly).await;
+        if failed.cut && !failed.possibly {
+            // As in `commit_staged`: nothing can have been applied, the mark is as it was.
+            self.restore(zone, previous);
+        } else {
+            self.relist_after_failure(zone, failed.possibly).await;
+        }
         let cause = &failed.last;
+        let tried = failed.tried();
         Err(Error::Transient {
             detail: self.api.detail(&format!(
-                "the staged changes of an unfinished operation are not rolled back after three \
-                 attempts; the next operation in the zone rolls them back if the zone still \
-                 shows staged changes that are certainly this process's, and refuses the zone \
-                 otherwise ({cause})"
+                "the staged changes of an unfinished operation are not rolled back {tried}; the \
+                 next operation in the zone rolls them back if the zone still shows staged \
+                 changes that are certainly this process's, and refuses the zone otherwise \
+                 ({cause})"
             )),
             // A rollback whose answer was lost may have discarded the staged changes; the
             // staged changes of the unfinished operation may still be there.
@@ -707,16 +882,33 @@ impl Nicru {
             },
             possibly: false,
             stated: false,
+            cut: false,
         };
         for attempt in 0..COMMIT_ATTEMPTS {
-            if attempt > 0 {
-                tokio::time::sleep(COMMIT_BACKOFF * attempt).await;
+            // Inside a settling section the pause ends early only when the grace period of a
+            // stop has passed, and then no attempt follows (design section 3.9, rule 6).
+            if attempt > 0
+                && stop::pause(stop::at::PAUSE, COMMIT_BACKOFF * attempt)
+                    .await
+                    .is_err()
+            {
+                failed.cut = true;
+                break;
             }
             match request().await {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     failed.possibly |= !e.refused;
                     failed.stated = e.stated;
+                    if let Error::Stopped { .. } = e.error {
+                        // Not sent: the grace period had passed. The last real failure, if
+                        // there was one, stays the cause.
+                        failed.cut = true;
+                        if attempt == 0 {
+                            failed.last = e.error;
+                        }
+                        break;
+                    }
                     failed.last = e.error;
                     if e.stated {
                         break;
@@ -746,7 +938,16 @@ impl Nicru {
             self.unmark(zone);
             return Ok(());
         }
-        self.rollback_own(zone, service, false).await
+        self.rollback_own(zone, service, false).await?;
+        // The rollback answered with success: every edit of the call is discarded and nothing
+        // was published. Unless something of the `Kept` kind happened before (an edit of
+        // unknown outcome, a commit, a leftover settled), the call says so with
+        // `maybe_applied: false`, whatever its error (decided by the maintainer on 2026-12-08;
+        // in 0.4.0 only a refused commit that was rolled back said so). A zone found without
+        // staged changes is not taken for that: an edit answered with success that is no
+        // longer staged was committed or discarded by someone else.
+        self.undone_if_unchanged(zone, service).await;
+        Ok(())
     }
 
     /// After an edit failed, still under the zone lock: makes sure the mark of `zone` stays only
@@ -805,6 +1006,139 @@ impl Nicru {
         }
     }
 
+    /// The work of [`Provider::settle_staged`].
+    async fn settle_zone(
+        &self,
+        zone: &DomainName,
+        resolution: Resolution<'_>,
+    ) -> Result<Settled, Error> {
+        if let Resolution::CommitIf(changes) = resolution
+            && let Some(outside) = changes.iter().find(|c| !c.name().is_within(zone))
+        {
+            return Err(Error::name_outside_zone(
+                outside.name().clone(),
+                zone.clone(),
+            ));
+        }
+        let _zone_guard = self.state().zone_locks.lock(zone).await?;
+        // Safe point: nothing sent yet that changes the zone.
+        let target = self.resolve_zone(zone).await?;
+        if !target.has_changes {
+            self.unmark(zone);
+            return Ok(Settled::NothingStaged);
+        }
+        let commit = match resolution {
+            Resolution::Rollback => false,
+            Resolution::Commit => true,
+            Resolution::CommitIf(changes) => {
+                if !self
+                    .staged_as_expected(zone, &target.service, changes)
+                    .await?
+                {
+                    return Err(refusal(
+                        NOT_AS_EXPECTED,
+                        Some(Rejection::StagedChangesNotAsExpected),
+                    ));
+                }
+                true
+            }
+        };
+        // The last safe point (design section 3.9): the reads are done, the requests that
+        // change the zone follow, and they and the listing that settles their outcome are one
+        // settling section.
+        stop::point(stop::at::SETTLE)?;
+        stop::settling(|| self.resolve(zone, &target.service, commit)).await
+    }
+
+    /// The commit or rollback of [`Nicru::settle_zone`] and what settles its outcome.
+    async fn resolve(
+        &self,
+        zone: &DomainName,
+        service: &str,
+        commit: bool,
+    ) -> Result<Settled, Error> {
+        let failed = if commit {
+            self.attempts(|| self.api.commit(service, zone)).await
+        } else {
+            self.attempts(|| self.api.rollback(service, zone)).await
+        };
+        let done = if commit {
+            Settled::Committed
+        } else {
+            Settled::RolledBack
+        };
+        let failed = match failed {
+            Ok(()) => {
+                self.unmark(zone);
+                if commit {
+                    keep();
+                }
+                return Ok(done);
+            }
+            Err(failed) => failed,
+        };
+        if failed.possibly {
+            keep();
+        }
+        // An attempt whose answer was lost may have been applied: a zone found clean now is
+        // settled. A stated refusal is the provider's answer to what is staged; it is still
+        // listed, because an earlier attempt of unknown outcome may have emptied the zone.
+        if (failed.possibly || !failed.stated) && self.staged_now(zone).await == Some(false) {
+            self.unmark(zone);
+            return Ok(done);
+        }
+        if failed.possibly {
+            // An attempt may have been applied: what is staged now may be another writer's, and
+            // a mark of this context from before no longer stands for it. Left confirmed, it
+            // would let the next operation commit or roll back what it cannot show to be its own
+            // (found by the review of 2026-12-08): the mark becomes unconfirmed, and the zone is
+            // refused while it has staged changes.
+            self.doubt(zone);
+        }
+        if failed.stated {
+            return Err(failed.last.with_maybe_applied(failed.possibly));
+        }
+        let cause = &failed.last;
+        let tried = failed.tried();
+        Err(Error::Transient {
+            detail: self.api.detail(&format!(
+                "the staged changes are not settled {tried}; the zone still shows staged \
+                 changes, or could not be listed ({cause})"
+            )),
+            maybe_applied: failed.possibly,
+        })
+    }
+
+    /// Whether the staged zone differs from the published one by exactly `changes`
+    /// (`staged.rs`). `false` also when a view cannot be read.
+    async fn staged_as_expected(
+        &self,
+        zone: &DomainName,
+        service: &str,
+        changes: &[crate::staged::StagedChange],
+    ) -> Result<bool, Error> {
+        let listing = self.api.records(service, zone).await?;
+        if listing.has_changes != Some(true) {
+            // The zone emptied between the lookup and the listing: nothing to commit as named.
+            return Ok(false);
+        }
+        let Some(latest) = self.api.revisions(service, zone).await?.into_iter().max() else {
+            return Ok(false);
+        };
+        let file = self.api.revision(service, zone, latest).await?;
+        let Some((published, default_ttl)) = staged::zone_file_view(&file, zone) else {
+            return Ok(false);
+        };
+        let Some(staged_view) = staged::staged_view(&listing, zone, default_ttl) else {
+            return Ok(false);
+        };
+        Ok(staged::differs_by_exactly(
+            &published,
+            &staged_view,
+            changes,
+        ))
+    }
+
     fn check_zone(&self, zones: &[Zone], zone: &DomainName) -> ZoneCheck {
         match lookup(zones, zone) {
             Lookup::Found(found) if found.has_changes => {
@@ -847,6 +1181,20 @@ struct Failed {
     /// The last attempt was answered with a stated refusal (`EditError::stated`), which ended
     /// the attempts.
     stated: bool,
+    /// The grace period of a stop ended the attempts before all were made (design section
+    /// 3.9).
+    cut: bool,
+}
+
+impl Failed {
+    /// How the attempts ended, for the text of the error.
+    fn tried(&self) -> &'static str {
+        if self.cut {
+            "because the grace period of the stop ended the attempts"
+        } else {
+            "after three attempts"
+        }
+    }
 }
 
 /// What a lookup by name found.
@@ -880,12 +1228,30 @@ fn lookup(zones: &[Zone], zone: &DomainName) -> Lookup {
     }
 }
 
+/// The client's refusal with a fixed text and no typed reason (an ordinary refusal).
 pub(super) fn rejected(text: &'static str) -> Error {
+    refusal(text, None)
+}
+
+/// The refusal of a zone that holds staged changes this context holds no mark for
+/// ([`Rejection::ForeignStagedChanges`]).
+pub(super) fn foreign(text: &'static str) -> Error {
+    refusal(text, Some(Rejection::ForeignStagedChanges))
+}
+
+/// The refusal of a zone whose staged changes this context may have made but cannot show to
+/// be its own ([`Rejection::OwnStagedChangesUnknown`]).
+pub(super) fn own_unknown(text: &'static str) -> Error {
+    refusal(text, Some(Rejection::OwnStagedChangesUnknown))
+}
+
+fn refusal(text: &'static str, reason: Option<Rejection>) -> Error {
     Error::Rejected {
         status: None,
         detail: Detail::constant(text),
         code: None,
         maybe_applied: false,
+        reason,
     }
 }
 
@@ -943,7 +1309,9 @@ impl Provider for Nicru {
         let op = Op::new(self);
         Call::add_txt_value(zone, name)
             .observe(self, || {
-                tracked(|| values::add_per_record(&op, zone, name, value, ttl))
+                tracked(self, zone, || {
+                    values::add_per_record(&op, zone, name, value, ttl)
+                })
             })
             .await
     }
@@ -957,7 +1325,44 @@ impl Provider for Nicru {
         let op = Op::new(self);
         Call::remove_txt_value(zone, name)
             .observe(self, || {
-                tracked(|| values::remove_per_record(&op, zone, name, value))
+                tracked(self, zone, || {
+                    values::remove_per_record(&op, zone, name, value)
+                })
+            })
+            .await
+    }
+
+    /// Lists the zones once and reads the mark of the zone; takes no lock and sends nothing
+    /// that changes the zone.
+    async fn staged_state(&self, zone: &DomainName) -> Result<StagedState, Error> {
+        Call::staged_state(zone)
+            .observe(self, || async {
+                let found = self.resolve_zone(zone).await?;
+                let mark = self.mark_of(zone).map(|mark| StagedMark {
+                    pending: match mark.pending {
+                        Pending::Commit => PendingResolution::Commit,
+                        Pending::Rollback => PendingResolution::Rollback,
+                    },
+                    confirmed: mark.confirmed,
+                    unsure: mark.unsure,
+                });
+                Ok(StagedState::new(zone.clone(), found.has_changes, mark))
+            })
+            .await
+    }
+
+    /// Under the zone lock (design section 11.3): looks the zone up, and for
+    /// [`Resolution::CommitIf`] compares the staged zone with the published one
+    /// (`staged.rs`), then commits or rolls back, up to three attempts each. Sets no mark;
+    /// clears the mark of the zone once the zone is found clean.
+    async fn settle_staged(
+        &self,
+        zone: &DomainName,
+        resolution: Resolution<'_>,
+    ) -> Result<Settled, Error> {
+        Call::settle_staged(zone)
+            .observe(self, || {
+                tracked(self, zone, || self.settle_zone(zone, resolution))
             })
             .await
     }
@@ -967,7 +1372,7 @@ impl Provider for Nicru {
     /// other staged changes: the listing would show them as if they were published.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, || tracked(|| self.list_zone(zone)))
+            .observe(self, || tracked(self, zone, || self.list_zone(zone)))
             .await
     }
 
@@ -982,7 +1387,9 @@ impl Provider for Nicru {
         let op = RecordOp::reading(self);
         Call::get_rrset(zone, name, rtype)
             .observe(self, || {
-                tracked(|| rrsets::get_per_record(&op, zone, name, rtype))
+                tracked(self, zone, || {
+                    rrsets::get_per_record(&op, zone, name, rtype)
+                })
             })
             .await
     }
@@ -997,7 +1404,7 @@ impl Provider for Nicru {
     ) -> Result<SetOutcome, Error> {
         Call::set_rrset(zone, rrset)
             .observe(self, || {
-                tracked(|| async {
+                tracked(self, zone, || async {
                     let op = RecordOp::writing(self);
                     let result = rrsets::set_per_record(&op, zone, rrset, expect).await;
                     op.finish(zone, result).await
@@ -1017,7 +1424,7 @@ impl Provider for Nicru {
     ) -> Result<DeleteOutcome, Error> {
         Call::delete_rrset(zone, name, rtype)
             .observe(self, || {
-                tracked(|| async {
+                tracked(self, zone, || async {
                     let op = RecordOp::writing(self);
                     let result = rrsets::delete_per_record(&op, zone, name, rtype, expect).await;
                     op.finish(zone, result).await

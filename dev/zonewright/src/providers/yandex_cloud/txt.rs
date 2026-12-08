@@ -88,8 +88,14 @@
 //! every space: `live_yandex_cloud_assumptions` of the same day wrote a value with a space at
 //! each end and one with two spaces in a row, and both name servers served them as written.
 //!
-//! Not observed: a quoted string directly followed or preceded by an unquoted one (`"a"b`,
-//! `a"b"`), and an unterminated quote; such data stay non-canonical.
+//! The standard probe `values` of 2026-12-07 (plain requests, the listing, both name servers):
+//! a quoted string directly followed or preceded by an unquoted one (`"a"b`, `a"b"`) is
+//! accepted, listed as sent and served as two strings (`"a" "b"`), and is read so; an
+//! unterminated quote (`"abc`, `a"b`) is refused, `400`, code 3, "Incorrect format: EOF in
+//! quoted string"; and one quoted string of 563 octets holding the escapes `\"` and `\DDD` is
+//! refused, `400`, code 3, "Incorrect format: text string too long" (a quoted string of 300
+//! octets without escapes was split by the API on 2026-12-06). The client never sends a string
+//! of more than 255 octets: it writes 255-octet chunks.
 
 use serde_json::{Map, Value};
 
@@ -146,10 +152,16 @@ const SPECIAL: [char; 3] = [';', '(', ')'];
 ///   what was typed is not served are more useful to a caller shown as they are than as the
 ///   canonical value of the fragment that survived (the page: to use `;`, "enclose the string
 ///   containing it in double quotes");
-/// - a quoted string and an unquoted one with nothing between them (`"a"b`, `a"b"`; two quoted
-///   strings with nothing between them, `"a""b"`, are the two strings, as observed), an
-///   unterminated quote, data that hold no string, and data with a character outside ASCII (the page: "Resource records only
-///   support ASCII characters"; observed: the API refuses such data, so it lists none).
+/// - an unterminated quote (observed on 2026-12-07: the API refuses `"abc` and `a"b`, `400`,
+///   code 3, "Incorrect format: EOF in quoted string", so it lists none), data that hold no
+///   string, and data with a character outside ASCII (the page: "Resource records only support
+///   ASCII characters"; observed: the API refuses such data, so it lists none).
+///
+/// Strings with nothing between them are separate strings: two quoted ones (`"a""b"`, observed
+/// on 2026-12-06) and a quoted one next to an unquoted one. Observed against the live API of
+/// Yandex Cloud on 2026-12-07 (standard probe `values`, plain requests, the listing and both name
+/// servers): `"a"b` and `a"b"` are accepted, listed as sent and served as the two strings `"a"
+/// "b"`.
 // Source: https://yandex.cloud/en/docs/dns/concepts/resource-record, TXT, read 2026-11-15. The
 // page's ANAME section shows unquoted TXT examples with spaces and `;` (`v=spf1
 // redirect=_spf.example.com`, `v=DKIM1; k=rsa; t=s; p=`) that the TXT section's rule reads as
@@ -176,12 +188,9 @@ pub(super) fn read_txt(data: &str) -> Option<Txt> {
         if !token.starts_with('"') && token.contains(SPECIAL) {
             return None;
         }
-        // Whitespace separates strings; a quoted string may also be followed at once by
-        // another quoted one (observed: `"a""b"` is served as `"a" "b"`).
-        let glued_quotes = token.starts_with('"') && tail.starts_with('"');
-        if tail.chars().next().is_some_and(|c| !blank(c)) && !glued_quotes {
-            return None;
-        }
+        // Whitespace separates strings, and so does a quote: an unquoted string ends at a
+        // quote, and a quoted one may be followed at once by another string of either kind
+        // (observed: `"a""b"`, `"a"b` and `a"b"` are served as `"a" "b"`).
         let string = TxtDialect::Presentation.read(token)?;
         value.extend_from_slice(string.as_bytes());
         rest = tail.trim_start_matches(blank);

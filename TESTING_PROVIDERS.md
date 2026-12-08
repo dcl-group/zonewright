@@ -72,8 +72,12 @@ Before the operator's first write, committed, with the gates green (`AGENTS.md`,
   recorded, because plans change limits (a minimum TTL, a rate limit).
 - **A zone delegated to the provider.** The name-server lines of a log name the servers the
   inspector found; they must be the provider's. Delegation can change between runs and is checked
-  before every series. A zone that is not delegated allows only `read_only` and `probes`, which ask
-  no name server, and the provider cannot be promoted. The zone holds no record that matters.
+  before every series, the way the tests learn it: by the inspector's default discovery, which asks
+  public resolvers (a probe script does the same, not the host's resolver). A zone whose delegation
+  changed within the last hour is not ready: a resolver may hold the previous delegation for its TTL
+  (seen: a test asked the previous provider's servers and failed, and a probe through the local
+  resolver did the same). A zone that is not delegated allows only `read_only` and `probes`, which
+  ask no name server, and the provider cannot be promoted. The zone holds no record that matters.
 - **A token with the narrowest scope** that lets the client work: one zone where the provider can
   restrict it, DNS permissions only. A scope beyond that (an account read for the connection check)
   is stated in the provider's Notes.
@@ -101,8 +105,12 @@ from the private file; writes a header with the date, the provider, the test, th
 nothing); runs one test by its exact name from `dev/`
 (`cargo test --features <feature>,inspector --test <file> -- --ignored --exact --nocapture <name>`);
 sends standard output and standard error to the log; ends the log with the exit status and the date.
-One test per process matters: the helpers install a global `tracing` subscriber. While others edit
-the checkout, a series runs in a separate `git worktree` of the commit.
+One test per process matters: the helpers install a global `tracing` subscriber. The final series of
+a provider runs from a clean checkout of the release commit that nobody edits (a separate
+`git worktree` of it), so that work continuing in the main tree cannot make the series dirty. The
+first line of each log names the commit and says the tree is clean: the runner exports
+`ZONEWRIGHT_LIVE_COMMIT` and `ZONEWRIGHT_LIVE_TREE` (`clean` or `modified`), and
+`common::live::log()` prints them first as `live: run: commit <commit> tree <tree>`.
 
 ## 4. The five live tests
 
@@ -132,10 +140,13 @@ Rules for all five:
    removes it by hand.) The cleanup deletes by name and type, or removes the values the test added.
 5. **After a rate refusal** a test sends nothing more, not even the cleanup, and prints the
    announced names for removal once the refusal has ended.
-6. **Name servers.** Every test that writes asks them as section 5 says, except `live_<id>_probes`:
+6. **Unknown outcomes.** Every write goes through `common::live::settle` (or `settle_set`,
+   `settle_delete`, `settle_value`): an error with `maybe_applied` is settled by a read of the set,
+   printed as a `NOTE`, and the write is repeated once only when the read shows it was not applied.
+7. **Name servers.** Every test that writes asks them as section 5 says, except `live_<id>_probes`:
    it is about what the API accepts, and what it writes is asked at the name servers by the
    assumptions test.
-7. **Not applicable parts** are printed (section 1). A client without record-level writes runs what
+8. **Not applicable parts** are printed (section 1). A client without record-level writes runs what
    applies of `record_round_trip` and `assumptions` and passes. Where the TTL cannot be set, the
    round trip's TTL change must be refused before any request.
 
@@ -153,7 +164,8 @@ answers as expected, prints each one's time, and fails with each one's last answ
    A state the same phase replaces need not be asked.
 3. **Batching.** A provider whose `default_propagation_timeout` is above five minutes must ask the
    sets of one phase in one wait (the inspector takes up to 32 expectations per wait by default);
-   any provider may.
+   any provider may. After a batched wait fails, the log must tell "still served" from "the servers
+   disagree in each round": the test prints each server's result for the last round.
 4. **Not asked, with a printed NOT APPLICABLE line**: an NS rrset below the zone (a delegation is
    answered with a referral; it is read through the API only) and a type that is not a DNS type. No
    other set is skipped.
@@ -170,6 +182,10 @@ answers as expected, prints each one's time, and fails with each one's last answ
    an hour.)
 10. **After two failed waits in one test** every remaining question of it is printed as `NOT ASKED`:
     each failed wait lasts the whole timeout.
+
+11. **SERVFAIL.** Where a provider's name servers answer SERVFAIL to a share of the questions, a
+    test may set the inspector's `servfail_retries` for its own waits. The check stays the exact set
+    at every server in one round.
 
 ## 6. The assumptions test
 
@@ -217,9 +233,10 @@ It must contain:
    could send (a name outside the zone; a TTL below and above the bounds; each TXT class it refuses;
    each value rule, such as a null MX or a CAA value with parameters; a type it reads but does not
    write), through `set_rrset` and `add_txt_value` where both apply. Passed when the error is
-   `InvalidInput` or `UnsupportedRecordType` and the request log shows no write since the item began
-   (reads are allowed). A refusal is never NOT COVERED; only the API's answer to an input the client
-   never sends is.
+   `InvalidInput`, `UnsupportedRecordType` or, for a name outside the zone, `NameOutsideZone`
+   (`ErrorKind` in `error.rs`), and the request log shows no write since the item began (reads are
+   allowed). A refusal is never NOT COVERED; only the API's answer to an input the client never
+   sends is.
 8. **TXT value operations** on the TXT set the record level wrote (a value joins and leaves; the
    others stay), and two clients of different contexts adding one value at one name at once, with
    what each was answered and how many copies a read finds.
@@ -295,7 +312,7 @@ whenever it ran.
 | 3    | Operator   | `live_<id>_read_only`.                                                                                    | Exit 0; credentials verified; the zone found; counts printed.                                                                                                    | Its line "N rrsets (M records)" as the count before; the types met; skipped records.       | No record listing: the count is taken in the provider's panel. |
 | 4    | Operator   | Probes P1 to P5 (section 7).                                                                              | Each probe's "Recorded" column is filled.                                                                                                                        | The record; the observations handed to the programmer.                                     | Per probe, section 7.                                          |
 | 5    | Operator   | `live_<id>_add_and_remove`.                                                                               | Exit 0; the six outcomes; exact at every server after the adds and after the removals.                                                                           | The log; the times per server.                                                             | Never.                                                         |
-| 6    | Operator   | `live_<id>_record_round_trip`.                                                                            | Exit 0; exact at every server after the create, after the replacement and the TTL change, after the delete.                                                      | The log; the times.                                                                        | Its parts, section 4, rule 7.                                  |
+| 6    | Operator   | `live_<id>_record_round_trip`.                                                                            | Exit 0; exact at every server after the create, after the replacement and the TTL change, after the delete.                                                      | The log; the times.                                                                        | Its parts, section 4, rule 8.                                  |
 | 7    | Operator   | `live_<id>_probes`.                                                                                       | Exit 0; the missing zone not found; AAAA and NS read back equal; each TTL bound stored, or refused as `InvalidInput` or `Rejected`.                              | The statuses; the TTL results.                                                             | The parts the client cannot write: printed by the test.        |
 | 8    | Operator   | `live_<id>_assumptions`.                                                                                  | Exit 0: no `FAILED` line; the cleanup removed everything.                                                                                                        | The log; requests; waits.                                                                  | Its parts, section 6.                                          |
 | 9    | Both       | Every failing step decided (section 9) and fixed; the twin and the gates first; the reruns of section 12. | The failing step passes.                                                                                                                                         | Per failing step, the answer (environment, test, mock, client or standard), in the record. | No step failed.                                                |
@@ -350,7 +367,11 @@ the client always begins with the mock (questions 3 and 4 together):
 
 1. **The environment?** The delegation changed (the servers in the log are not the provider's), the
    token, the account's state, a rate refusal, an unreachable server. Fix it and run the test again;
-   no code changes.
+   no code changes. A failure is the environment when the log shows the request, the status, that
+   the client reported it correctly (a single gateway error on one request out of hundreds, say) and
+   that the same step passed in another run of the same code. Then that one test runs again on the
+   SAME commit and the series stands. When the fix is a change to the client, the series of that
+   provider runs again on the new commit, and by the release rule only that provider's.
 2. **The test's input?** Read the provider's documentation and, where it is silent, ask a probe. If
    the API refuses the input whatever a client does and a caller could send it, the client must
    refuse it before any request where the input alone shows it, and otherwise return the API's

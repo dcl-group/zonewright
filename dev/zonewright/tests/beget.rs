@@ -5,20 +5,24 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    // The live tests print what they observed: their output is the record of a run.
+    clippy::print_stderr
 )]
 
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use zonewright::providers::beget::{Beget, BegetConfig, BegetCredentials};
 use zonewright::{
-    AddOutcome, AnyProvider, Context, DomainName, Error, ErrorKind, Expect, Provider, ProviderId,
-    RecordType, RemoveOutcome, RrSet, RrsetTtl, Txt, ValueGuarantee,
+    AddOutcome, AnyProvider, Context, DomainName, Error, ErrorKind, Expect, Operation, Provider,
+    ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, TtlSupport, Txt,
+    ValueGuarantee,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum;
@@ -1782,137 +1786,1648 @@ fn beget_config_keys_match_metadata() {
 }
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
+//
+// The client writes TXT values only (`add_txt_value`, `remove_txt_value`), with the TXT set of a
+// name read and written whole (`ValueGuarantee::ReadThenWrite`); it offers no record read. So
+// `common::live::settle_value`, which settles an unknown outcome by `get_rrset`, cannot read the
+// set here: the helpers below settle it the same way through the value operation itself, which
+// reads the set before it decides and answers `AlreadyPresent` or `NotPresent` when the first
+// attempt was applied.
 
-/// The connection check and the listings; writes nothing (`common::live::read_only`).
+/// The provider of these tests.
+const ID: ProviderId = ProviderId::Beget;
+
+/// The variable of the generated labels' prefix (`TESTING_PROVIDERS.md`, section 3).
+const PREFIX_VAR: &str = "ZONEWRIGHT_LIVE_BEGET_PREFIX";
+
+/// Set when the provider refused the request rate: nothing more is sent, not even the cleanup
+/// (`TESTING_PROVIDERS.md`, section 4, rule 5). One live test runs per process.
+static RATE_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// The prefix of generated labels: `ZONEWRIGHT_LIVE_BEGET_PREFIX`, or `zw-live`.
+fn live_prefix() -> String {
+    std::env::var(PREFIX_VAR).unwrap_or_else(|_| "zw-live".to_owned())
+}
+
+/// A generated label below `zone`: `<prefix>-<16 hex digits>`.
+fn live_label(zone: &DomainName, prefix: &str) -> DomainName {
+    let label = zone
+        .prepend(&format!("{prefix}-{:016x}", common::live::random_u64()))
+        .unwrap();
+    assert_ne!(&label, zone);
+    label
+}
+
+/// Stops the test at a rate refusal: the flag keeps the cleanup from sending anything, and the
+/// panic ends the body.
+fn stop_at_rate_refusal<T: std::fmt::Debug>(test: &str, result: &Result<T, Error>) {
+    if let Err(e) = result
+        && e.kind() == ErrorKind::RateLimited
+    {
+        RATE_REFUSED.store(true, Ordering::SeqCst);
+        eprintln!(
+            "live: {test}: RATE REFUSED ({e}): nothing more is sent; the announced names are \
+             removed by hand once the refusal has ended"
+        );
+        panic!("the provider refused the request rate: {e}");
+    }
+}
+
+/// `add_txt_value`, with an unknown outcome settled (section 4, rule 6): an error with
+/// `maybe_applied` (a rate refusal excepted) is printed as a `NOTE` and the add is sent once
+/// more; its own read of the set settles it. `AlreadyPresent` then means the first attempt was
+/// applied, and `applied` is returned; any other answer is returned as it is.
+async fn add_settled(
+    test: &str,
+    client: &AnyProvider,
+    zone: &DomainName,
+    name: &DomainName,
+    value: &Txt,
+    ttl: Option<RrsetTtl>,
+    applied: AddOutcome,
+) -> Result<AddOutcome, Error> {
+    let first = client.add_txt_value(zone, name, value, ttl).await;
+    stop_at_rate_refusal(test, &first);
+    let e = match first {
+        Err(e) if e.maybe_applied() => e,
+        other => return other,
+    };
+    let kind = e.kind().as_str();
+    eprintln!(
+        "live: {test}: NOTE: the add of a value at {name} TXT ended in {kind} ({e}): an unknown \
+         outcome; the add is sent once more, and its read of the set settles it"
+    );
+    let again = client.add_txt_value(zone, name, value, ttl).await;
+    stop_at_rate_refusal(test, &again);
+    match again {
+        Ok(AddOutcome::AlreadyPresent) => {
+            eprintln!("live: {test}: NOTE: the add at {name} TXT ended in {kind} and was applied");
+            Ok(applied)
+        }
+        other => {
+            eprintln!(
+                "live: {test}: NOTE: the add at {name} TXT ended in {kind} and was not applied; \
+                 the repeat answered {other:?}"
+            );
+            other
+        }
+    }
+}
+
+/// `remove_txt_value`, settled as [`add_settled`] settles an add: `NotPresent` after an unknown
+/// outcome means the first attempt was applied, and `applied` is returned.
+async fn remove_settled(
+    test: &str,
+    client: &AnyProvider,
+    zone: &DomainName,
+    name: &DomainName,
+    value: &Txt,
+    applied: RemoveOutcome,
+) -> Result<RemoveOutcome, Error> {
+    let first = client.remove_txt_value(zone, name, value).await;
+    stop_at_rate_refusal(test, &first);
+    let e = match first {
+        Err(e) if e.maybe_applied() => e,
+        other => return other,
+    };
+    let kind = e.kind().as_str();
+    eprintln!(
+        "live: {test}: NOTE: the removal of a value at {name} TXT ended in {kind} ({e}): an \
+         unknown outcome; the removal is sent once more, and its read of the set settles it"
+    );
+    let again = client.remove_txt_value(zone, name, value).await;
+    stop_at_rate_refusal(test, &again);
+    match again {
+        Ok(RemoveOutcome::NotPresent) => {
+            eprintln!(
+                "live: {test}: NOTE: the removal at {name} TXT ended in {kind} and was applied"
+            );
+            Ok(applied)
+        }
+        other => {
+            eprintln!(
+                "live: {test}: NOTE: the removal at {name} TXT ended in {kind} and was not \
+                 applied; the repeat answered {other:?}"
+            );
+            other
+        }
+    }
+}
+
+/// Removes the values a test may have written, by name and value, and returns what it could not
+/// remove. After a rate refusal it sends nothing and lists every value for removal by hand.
+async fn live_cleanup(
+    test: &str,
+    client: &AnyProvider,
+    zone: &DomainName,
+    written: &[(DomainName, Txt)],
+) -> Vec<String> {
+    let mut left = Vec::new();
+    for (name, value) in written {
+        let text = String::from_utf8_lossy(value.as_bytes());
+        if RATE_REFUSED.load(Ordering::SeqCst) {
+            left.push(format!(
+                "{name} TXT {text:?}: not removed after a rate refusal; remove it once the \
+                 refusal has ended"
+            ));
+            continue;
+        }
+        match client.remove_txt_value(zone, name, value).await {
+            Ok(outcome) => eprintln!("live: {test}: cleanup: {name} TXT: {outcome:?}"),
+            Err(e) => {
+                if e.kind() == ErrorKind::RateLimited {
+                    RATE_REFUSED.store(true, Ordering::SeqCst);
+                }
+                left.push(format!("{name} TXT {text:?}: {e}"));
+            }
+        }
+    }
+    left
+}
+
+/// The records of TXT `values`, as the name servers serve them.
+fn txt_records(values: &[Txt]) -> Vec<RecordData> {
+    values.iter().map(|v| v.to_data().unwrap()).collect()
+}
+
+/// Prints a NOT APPLICABLE line (`TESTING_PROVIDERS.md`, section 1).
+fn not_applicable(test: &str, what: &str, reason: &str) {
+    eprintln!("live: {test}: NOT APPLICABLE: {what}: {reason}");
+}
+
+/// Prints a NOT COVERED line (`TESTING_PROVIDERS.md`, section 1).
+fn not_covered(test: &str, what: &str, reason: &str) {
+    eprintln!("live: {test}: NOT COVERED: {what}: {reason}");
+}
+
+/// `common::live::dns` with `Dns::Exact` for a TXT set, in a task of its own, so that a failed
+/// wait is a result and not the end of the test.
+async fn live_served(zone: &DomainName, name: &DomainName, records: Vec<RecordData>) -> bool {
+    let (zone, name) = (zone.clone(), name.clone());
+    tokio::spawn(async move {
+        common::live::dns(ID, &zone, &name, RecordType::TXT, Dns::Exact(records)).await;
+    })
+    .await
+    .is_ok()
+}
+
+/// Asks every authoritative name server of `zone` once for `name` and `rtype` and prints each
+/// answer. An observation: it fails nothing. `ZONEWRIGHT_LIVE_DNS=off` skips it.
+#[cfg(feature = "inspector")]
+async fn live_once(zone: &DomainName, name: &DomainName, rtype: RecordType) {
+    use zonewright::inspector::{Inspector, InspectorConfig, Question};
+
+    if std::env::var("ZONEWRIGHT_LIVE_DNS").is_ok_and(|v| v == "off") {
+        eprintln!("live: observe: SKIPPED for {name} {rtype} (ZONEWRIGHT_LIVE_DNS=off)");
+        return;
+    }
+    let inspector = match Inspector::new(InspectorConfig::default()) {
+        Ok(inspector) => inspector,
+        Err(e) => {
+            eprintln!("live: observe: {name} {rtype}: no inspector: {e:?}");
+            return;
+        }
+    };
+    match inspector
+        .observe(zone, &[Question::new(name.clone(), rtype)])
+        .await
+    {
+        Ok(rows) => {
+            for (server, answers) in rows {
+                eprintln!(
+                    "live: observe: {name} {rtype} at {:?} {:?}: {answers:?} not_asked={:?}",
+                    server.name, server.addr, server.not_asked
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("live: observe: {name} {rtype}: the name servers were not asked: {e:?}")
+        }
+    }
+}
+
+/// Without the `inspector` feature nothing is asked; the skip is printed.
+#[cfg(not(feature = "inspector"))]
+async fn live_once(_zone: &DomainName, name: &DomainName, rtype: RecordType) {
+    eprintln!("live: observe: SKIPPED for {name} {rtype} (built without the inspector feature)");
+}
+
+/// Asks every authoritative name server of `zone` for `name` TXT until each answers exactly
+/// `expected` or `timeout` has passed, and prints what each server answered last and when it
+/// first answered as expected. An observation: it fails nothing. `ZONEWRIGHT_LIVE_DNS=off` skips
+/// it.
+#[cfg(feature = "inspector")]
+async fn live_observe(
+    zone: &DomainName,
+    name: &DomainName,
+    expected: Vec<RecordData>,
+    timeout: Duration,
+) {
+    use zonewright::inspector::{
+        Condition, Expectation, Inspector, InspectorConfig, InspectorError, Question, Report,
+        WaitOptions,
+    };
+
+    if std::env::var("ZONEWRIGHT_LIVE_DNS").is_ok_and(|v| v == "off") {
+        eprintln!("live: observe: SKIPPED for {name} TXT (ZONEWRIGHT_LIVE_DNS=off)");
+        return;
+    }
+    let rows = |report: &Report| {
+        for row in &report.servers {
+            eprintln!(
+                "live: observe:   {:?} {:?}: satisfied={} first_satisfied_after={:?} last={:?}",
+                row.server.name,
+                row.server.addr,
+                row.satisfied,
+                row.first_satisfied_after,
+                row.answers
+            );
+        }
+    };
+    let inspector = match Inspector::new(InspectorConfig::default()) {
+        Ok(inspector) => inspector,
+        Err(e) => {
+            eprintln!("live: observe: {name} TXT: no inspector: {e:?}");
+            return;
+        }
+    };
+    let what = format!("{expected:?}");
+    let expectation = Expectation::new(
+        Question::new(name.clone(), RecordType::TXT),
+        Condition::Exact(expected),
+    );
+    match inspector
+        .wait(zone, &[expectation], &WaitOptions::new(timeout))
+        .await
+    {
+        Ok(report) => {
+            eprintln!(
+                "live: observe: {name} TXT is {what} at every name server after {:?} ({} rounds)",
+                report.elapsed, report.rounds
+            );
+            rows(&report);
+        }
+        Err(InspectorError::Timeout { report, .. }) => {
+            eprintln!(
+                "live: observe: {name} TXT is NOT {what} at every name server within {timeout:?}"
+            );
+            rows(&report);
+        }
+        Err(e) => eprintln!("live: observe: {name} TXT: the name servers were not asked: {e:?}"),
+    }
+}
+
+/// Without the `inspector` feature nothing is asked; the skip is printed.
+#[cfg(not(feature = "inspector"))]
+async fn live_observe(
+    _zone: &DomainName,
+    name: &DomainName,
+    _expected: Vec<RecordData>,
+    _timeout: Duration,
+) {
+    eprintln!("live: observe: SKIPPED for {name} TXT (built without the inspector feature)");
+}
+
+/// The wait for the name servers: the provider's propagation timeout, five minutes where it
+/// states none (`TESTING_PROVIDERS.md`, section 5, item 6).
+fn propagation_timeout() -> Duration {
+    ID.meta()
+        .default_propagation_timeout
+        .unwrap_or(Duration::from_secs(300))
+}
+
+/// The smallest and the largest TTL the client accepts.
+fn ttl_bounds() -> (u32, u32) {
+    match ID.meta().capabilities.ttl {
+        TtlSupport::PerRecord { min, max } | TtlSupport::PerRrset { min, max } => (min, max),
+        other => panic!("the client's TTL support changed: {other:?}"),
+    }
+}
+
+/// The connection check and the zone listing; writes nothing (`common::live::read_only`).
+///
+/// Requests: `domain/getList` and `dns/getData` for the check, `domain/getList` for the listing
+/// (about 3, spaced by `min_request_interval_ms`). No name-server wait. Expected duration under
+/// 10 s (estimate; no run has happened). Leaves nothing behind. NOT APPLICABLE: the record
+/// listing (the client offers none; the count of step 3 is taken in the provider's panel). NOT
+/// COVERED: nothing.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_beget_read_only() {
-    common::live::read_only(ProviderId::Beget).await;
+    common::live::read_only(ID).await;
 }
 
-/// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
-/// (`common::live::probes`).
+/// A zone the account does not hold (`common::live::probes`): its check, which must report it
+/// as not found (one `domain/getList`).
+///
+/// Writes nothing: the client has no record-level writes, so the AAAA and NS sets and the TTL
+/// bounds of `common::live::probes` are NOT APPLICABLE here (the test prints that it has no
+/// record-level writes); the read in the missing zone is NOT APPLICABLE (no record read). The
+/// TTL bounds are asked through the value operations by `live_beget_assumptions`. No name-server
+/// wait. Expected duration under 5 s (estimate; no run has happened). Leaves nothing behind. NOT
+/// COVERED: nothing.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_beget_probes() {
-    common::live::probes(ProviderId::Beget).await;
+    common::live::probes(ID).await;
 }
 
-fn live_env(key: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| panic!("set {key} to run the live test"))
-}
-
-/// A random 64-bit number without a dependency: the standard library seeds its hasher keys
-/// randomly per process.
-fn random_u64() -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-    );
-    hasher.finish()
-}
-
-/// Adds and removes two values under a generated label in the zone the maintainer names, and
-/// removes exactly the values it added afterwards, also when the body failed.
+/// Two TXT values at one generated name `<prefix>-<16 hex digits>` with the value operations:
+/// `check`; add a with the smallest TTL the client accepts (60) `Created`; add b `Appended`; add
+/// b again `AlreadyPresent`; the name servers serve exactly a and b; remove a `Removed`; remove a
+/// again `NotPresent`; remove b `RrsetDeleted`; the name servers serve no TXT set there.
 ///
-/// It also settles what no source does: that the API accepts `POST` with the login and the
-/// password in the form body, and what a write of the TXT set does to other records of the name
-/// (the generated label holds none).
+/// It also settles what no source does (`src/providers/beget/api.rs`): that the API takes `POST`
+/// with the login and the password in the form body, that a name below a domain is taken as
+/// `fqdn`, the answer of `getData` for a name without records, and that `"TXT": []` clears the
+/// set.
+///
+/// Requests: about 12 (`check` 2; each add and removal that writes 2, `dns/getData` and
+/// `dns/changeRecords`; each that does not 1), spaced by `min_request_interval_ms`. Two
+/// name-server waits, each of at most 300 s (the provider states no propagation timeout).
+/// Expected duration 1 to 11 minutes (estimate; no run has happened). Every write is settled
+/// through the value operations (`add_settled`, `remove_settled`). The cleanup removes exactly
+/// the two values, also when the body failed. Leaves nothing behind by design. NOT APPLICABLE:
+/// nothing; NOT COVERED: nothing.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_beget_add_and_remove() {
-    common::live::log();
-    let settings = live_env("ZONEWRIGHT_LIVE_BEGET_SETTINGS");
-    let credentials = live_env("ZONEWRIGHT_LIVE_BEGET_CREDENTIALS");
-    let zone = dn(&live_env("ZONEWRIGHT_LIVE_BEGET_ZONE"));
-    let ctx = Context::new(zonewright::ContextOptions::default()).unwrap();
-    let client = Arc::new(
-        AnyProvider::from_json(
-            ProviderId::Beget,
-            &settings,
-            &SecretString::from(credentials),
-            &ctx,
-        )
-        .unwrap(),
-    );
-    let tag = random_u64();
-    let name = zone.prepend(&format!("_zw-live-{tag:016x}")).unwrap();
+    const TEST: &str = "add_and_remove";
+    let (client, zone) = common::live::client(ID);
+    let name = live_label(&zone, &live_prefix());
+    let tag = common::live::random_u64();
     let values = [
         txt(&format!("zw-live-{tag:016x}-a")),
         txt(&format!("zw-live-{tag:016x}-b")),
     ];
+    let (min, _) = ttl_bounds();
+    let ttl = RrsetTtl::from_secs(min).unwrap();
+    let written: Vec<(DomainName, Txt)> =
+        values.iter().map(|v| (name.clone(), v.clone())).collect();
 
-    common::live::announce("add_and_remove", &[&name]);
+    common::live::announce(TEST, &[&name]);
     let body = {
         let (client, zone, name, values) =
             (client.clone(), zone.clone(), name.clone(), values.clone());
         tokio::spawn(async move {
-            let report = client.check([&zone]).await.unwrap();
+            let report = client.check([&zone]).await;
+            stop_at_rate_refusal(TEST, &report);
+            let report = report.unwrap();
+            eprintln!(
+                "live: {TEST}: check: credentials_verified={} zone found={}",
+                report.credentials_verified, report.zones[0].found
+            );
             assert!(report.credentials_verified);
             assert!(report.zones[0].found, "{report:?}");
             let [a, b] = &values;
+            let add = |value: &Txt, ttl: Option<RrsetTtl>, applied: AddOutcome| {
+                let (client, zone, name, value) =
+                    (client.clone(), zone.clone(), name.clone(), value.clone());
+                async move { add_settled(TEST, &client, &zone, &name, &value, ttl, applied).await }
+            };
+            let remove = |value: &Txt, applied: RemoveOutcome| {
+                let (client, zone, name, value) =
+                    (client.clone(), zone.clone(), name.clone(), value.clone());
+                async move { remove_settled(TEST, &client, &zone, &name, &value, applied).await }
+            };
             assert_eq!(
-                client.add_txt_value(&zone, &name, a, None).await.unwrap(),
+                add(a, Some(ttl), AddOutcome::Created).await.unwrap(),
                 AddOutcome::Created
             );
             assert_eq!(
-                client.add_txt_value(&zone, &name, b, None).await.unwrap(),
+                add(b, None, AddOutcome::Appended).await.unwrap(),
                 AddOutcome::Appended
             );
             assert_eq!(
-                client.add_txt_value(&zone, &name, b, None).await.unwrap(),
+                add(b, None, AddOutcome::AlreadyPresent).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
             // What the API accepted is what the name servers serve.
-            let served = values.iter().map(|v| v.to_data().unwrap()).collect();
             common::live::dns(
-                ProviderId::Beget,
+                ID,
                 &zone,
                 &name,
                 RecordType::TXT,
-                Dns::Exact(served),
+                Dns::Exact(txt_records(&values)),
             )
             .await;
             assert_eq!(
-                client.remove_txt_value(&zone, &name, a).await.unwrap(),
+                remove(a, RemoveOutcome::Removed).await.unwrap(),
                 RemoveOutcome::Removed
             );
             assert_eq!(
-                client.remove_txt_value(&zone, &name, a).await.unwrap(),
+                remove(a, RemoveOutcome::NotPresent).await.unwrap(),
                 RemoveOutcome::NotPresent
             );
             assert_eq!(
-                client.remove_txt_value(&zone, &name, b).await.unwrap(),
+                remove(b, RemoveOutcome::RrsetDeleted).await.unwrap(),
                 RemoveOutcome::RrsetDeleted
             );
-            common::live::dns(
-                ProviderId::Beget,
-                &zone,
-                &name,
-                RecordType::TXT,
-                Dns::Exact(vec![]),
-            )
-            .await;
+            common::live::dns(ID, &zone, &name, RecordType::TXT, Dns::Exact(vec![])).await;
         })
     };
     let outcome = body.await;
 
-    // Cleanup: exactly the values this test added, with the value operations.
-    let mut cleanup = Vec::new();
-    for value in &values {
-        if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
-            cleanup.push(format!("{e}"));
-        }
-    }
-    common::live::report_cleanup("add_and_remove", &cleanup);
+    // Cleanup: exactly the values this test may have added, with the value operations.
+    let left = live_cleanup(TEST, &client, &zone, &written).await;
+    common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
-    assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
+    assert!(left.is_empty(), "cleanup failed: {left:?}");
+}
+
+/// The record-level round trip (`TESTING_PROVIDERS.md`, section 4, rule 8): the client has no
+/// record-level operations, so it runs only what applies and passes. It prints NOT APPLICABLE
+/// for each part (create, read, list, replace, unchanged repeat, change of the TTL alone, delete)
+/// and checks that each record-level operation (`set_rrset`, `get_rrset`, `list_rrsets`,
+/// `delete_rrset`) is refused as `Unsupported` without a request.
+///
+/// Writes nothing; no request; no name-server wait. Expected duration under 1 s (estimate; no
+/// run has happened). Leaves nothing behind. NOT APPLICABLE: every part of the round trip (the
+/// client writes TXT values only, through the value operations; `live_beget_add_and_remove` and
+/// `live_beget_assumptions` cover them). NOT COVERED: nothing.
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_beget_record_round_trip() {
+    const TEST: &str = "record_round_trip";
+    let (client, zone) = common::live::client(ID);
+    let name = live_label(&zone, &live_prefix());
+    let body = {
+        let (client, zone) = (client.clone(), zone.clone());
+        tokio::spawn(async move {
+            let capabilities = ID.meta().capabilities;
+            for operation in [
+                Operation::SetRrset,
+                Operation::GetRrset,
+                Operation::ListRrsets,
+                Operation::DeleteRrset,
+            ] {
+                assert!(!capabilities.supports(operation), "{operation:?}");
+            }
+            let reason = "the client has no record-level writes or reads; it writes TXT values \
+                          only, through the value operations";
+            for part in [
+                "create",
+                "read",
+                "list",
+                "replace (one member kept, one lost)",
+                "an unchanged repeat",
+                "a change of the TTL alone",
+                "delete with Expect::Matches",
+                "the name-server checks of the round trip",
+            ] {
+                not_applicable(TEST, part, reason);
+            }
+            let set = RrSet::new(
+                name.clone(),
+                RecordType::TXT,
+                None,
+                [txt("zw-live-round-trip").to_data().unwrap()],
+            )
+            .unwrap();
+            let log = common::live::log();
+            let mark = log.mark();
+            let set_result = client.set_rrset(&zone, &set, Expect::Absent).await;
+            let get_result = client.get_rrset(&zone, &name, RecordType::TXT).await;
+            let list_result = client.list_rrsets(&zone).await;
+            let delete_result = client
+                .delete_rrset(&zone, &name, RecordType::TXT, Expect::Any)
+                .await;
+            let kinds = [
+                set_result.map(|_| ()).err().map(|e| e.kind()),
+                get_result.map(|_| ()).err().map(|e| e.kind()),
+                list_result.map(|_| ()).err().map(|e| e.kind()),
+                delete_result.map(|_| ()).err().map(|e| e.kind()),
+            ];
+            let sent = log.since(mark);
+            eprintln!(
+                "live: {TEST}: set_rrset, get_rrset, list_rrsets and delete_rrset gave {kinds:?} \
+                 and sent {} requests",
+                sent.len()
+            );
+            assert!(
+                kinds.iter().all(|k| *k == Some(ErrorKind::Unsupported)),
+                "{kinds:?}"
+            );
+            assert!(sent.is_empty(), "{sent:?}");
+        })
+    };
+    let outcome = body.await;
+    // Nothing was written: the cleanup list is empty.
+    common::live::report_cleanup(TEST, &[]);
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+/// Where the requests of a run of the assumptions are recorded: the live request record
+/// (`common::live::log`), or the request log and the state of the mock the twin runs against.
+#[derive(Clone)]
+enum Requests {
+    Live,
+    Mock {
+        log: zonewright_mock::RequestLog,
+        control: zonewright_mock::beget::Control,
+    },
+}
+
+impl Requests {
+    /// A position in the record, to read from later.
+    fn mark(&self) -> usize {
+        match self {
+            Requests::Live => common::live::log().mark(),
+            Requests::Mock { log, .. } => log.len(),
+        }
+    }
+
+    /// Path and status of every request since `mark`.
+    fn since(&self, mark: usize) -> Vec<(String, Option<u16>)> {
+        match self {
+            Requests::Live => common::live::log()
+                .since(mark)
+                .into_iter()
+                .map(|s| (s.path, s.status))
+                .collect(),
+            Requests::Mock { log, .. } => log
+                .entries()
+                .into_iter()
+                .skip(mark)
+                .map(|r| (r.path, r.status))
+                .collect(),
+        }
+    }
+
+    /// Every request since `mark`, as one line of the run's record. Every call of the API is a
+    /// `POST`; the path tells a read from a write.
+    fn sent(&self, mark: usize) -> String {
+        let sent: Vec<String> = self
+            .since(mark)
+            .into_iter()
+            .map(|(path, status)| match status {
+                Some(status) => format!("{path} {status}"),
+                None => format!("{path} no answer"),
+            })
+            .collect();
+        format!("[{}]", sent.join(", "))
+    }
+
+    /// True when a request since `mark` was a write: `dns/changeRecords` is the only function
+    /// of the client that changes anything.
+    fn wrote(&self, mark: usize) -> bool {
+        self.since(mark)
+            .iter()
+            .any(|(path, _)| path.ends_with("/dns/changeRecords"))
+    }
+
+    /// How many copies of `value` the name holds, where the record can tell: the mock's state.
+    /// `None` live: the client has no record read, and a name server serves a set, which holds
+    /// no duplicates.
+    fn copies(&self, name: &DomainName, value: &Txt) -> Option<usize> {
+        match self {
+            Requests::Live => None,
+            Requests::Mock { control, .. } => Some(
+                control
+                    .txt_values(&name.to_string())
+                    .iter()
+                    .filter(|v| v.as_bytes() == value.as_bytes())
+                    .count(),
+            ),
+        }
+    }
+}
+
+/// What a run of the assumptions writes, built once for the run and for its cleanup.
+#[derive(Clone)]
+struct Plan {
+    zone: DomainName,
+    /// The generated label; its TXT set holds the values of item 2.
+    base: DomainName,
+    /// The TXT values of item 2, in every class the client writes.
+    txt_values: Vec<Txt>,
+    /// The value that joins and leaves the set at `base` (item 8).
+    join: Txt,
+    /// A name that is filled to the client's limit of 10 TXT records (item 7).
+    limit: DomainName,
+    limit_values: Vec<Txt>,
+    /// The 11th value, refused (item 7). Never written: not in the cleanup list.
+    extra: Txt,
+    /// The name two clients of different contexts add one value at, at once (items 8 and 9).
+    race: DomainName,
+    race_value: Txt,
+    /// `_zw._tcp` below the label, with the smallest TTL the client accepts.
+    ttl_min: DomainName,
+    /// A name below the label, with the largest TTL the client accepts.
+    ttl_max: DomainName,
+    ttl_value: Txt,
+    /// A wildcard below the label.
+    wildcard: DomainName,
+    wildcard_value: Txt,
+    /// A name outside the zone (item 7).
+    outside: DomainName,
+    /// The TXT classes the client refuses before any request (item 7). Never written.
+    refused: Vec<(&'static str, Txt)>,
+    /// The experiment (item 11) under a second label: `asked-first` and a wildcard next to it.
+    experiment: [(DomainName, Txt); 2],
+}
+
+impl Plan {
+    /// The plan of a run in `zone` under labels that begin with `prefix`.
+    fn new(zone: &DomainName, prefix: &str) -> Plan {
+        let base = live_label(zone, prefix);
+        let experiment_base = live_label(zone, prefix);
+        assert_ne!(base, experiment_base);
+        let tag = common::live::random_u64();
+        let value = |what: &str| txt(&format!("zw-{tag:016x}-{what}"));
+        // Exactly 255 octets, the longest plain value.
+        let mut long = format!("zw-{tag:016x}-");
+        while long.len() < 255 {
+            long.push('y');
+        }
+        let txt_values = vec![
+            value("plain"),
+            txt(&format!("v=zw1;k={tag:016x};p=live")),
+            txt(&long),
+        ];
+        let refused = vec![
+            ("a space inside", txt("zw-live two words")),
+            ("spaces and `;` inside", txt("v=zw1; k=live")),
+            ("a double quote inside", txt("zw-live\"quote")),
+            ("wrapped in double quotes", txt("\"zw-live-quoted\"")),
+            ("a backslash", txt("zw-live\\back")),
+            ("text outside ASCII", txt("zw-live-café")),
+            ("a tab", txt("zw-live\ttab")),
+            ("the empty value", txt("")),
+            ("256 octets", txt(&"y".repeat(256))),
+        ];
+        Plan {
+            zone: zone.clone(),
+            limit: base.prepend("limit").unwrap(),
+            limit_values: (0..10).map(|i| value(&format!("limit-{i}"))).collect(),
+            extra: value("limit-10"),
+            race: base.prepend("_acme-challenge").unwrap(),
+            race_value: value("race"),
+            ttl_min: base.prepend("_tcp").unwrap().prepend("_zw").unwrap(),
+            ttl_max: base.prepend("ttl-max").unwrap(),
+            ttl_value: value("ttl"),
+            wildcard: base.prepend("*").unwrap(),
+            wildcard_value: value("wildcard"),
+            outside: dn(&format!("zw-live-{tag:016x}.invalid")),
+            join: value("join"),
+            txt_values,
+            refused,
+            experiment: [
+                (
+                    experiment_base.prepend("asked-first").unwrap(),
+                    value("asked-first"),
+                ),
+                (
+                    experiment_base.prepend("*").unwrap(),
+                    value("experiment-wildcard"),
+                ),
+            ],
+            base,
+        }
+    }
+
+    /// Every (name, value) the run may write, and nothing it must not: the refused inputs are
+    /// not here.
+    fn written(&self) -> Vec<(DomainName, Txt)> {
+        let mut out: Vec<(DomainName, Txt)> = self
+            .txt_values
+            .iter()
+            .chain([&self.join])
+            .map(|v| (self.base.clone(), v.clone()))
+            .collect();
+        out.extend(
+            self.limit_values
+                .iter()
+                .map(|v| (self.limit.clone(), v.clone())),
+        );
+        out.push((self.race.clone(), self.race_value.clone()));
+        out.push((self.ttl_min.clone(), self.ttl_value.clone()));
+        out.push((self.ttl_max.clone(), self.ttl_value.clone()));
+        out.push((self.wildcard.clone(), self.wildcard_value.clone()));
+        out.extend(self.experiment.iter().cloned());
+        out
+    }
+
+    /// Every name the run may write at, once each.
+    fn names(&self) -> Vec<DomainName> {
+        let mut names: Vec<DomainName> = Vec::new();
+        for (name, _) in self.written() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
+/// The record of one run of the assumptions: the failures, and the name-server waits.
+struct Run {
+    zone: DomainName,
+    dns: bool,
+    failed: Vec<String>,
+    failed_waits: usize,
+}
+
+impl Run {
+    const TEST: &'static str = "assumptions";
+
+    fn say(&self, what: &str) {
+        eprintln!("live: {}: {what}", Self::TEST);
+    }
+
+    /// Prints `what`, as `FAILED` when `ok` is false, and records it.
+    fn note(&mut self, ok: bool, what: String) -> bool {
+        if ok {
+            eprintln!("live: {}: {what}", Self::TEST);
+        } else {
+            eprintln!("live: {}: FAILED: {what}", Self::TEST);
+            self.failed.push(what);
+        }
+        ok
+    }
+
+    /// The name servers serve exactly `values` at `name` TXT (none: no TXT set). Not asked
+    /// against the mock, nor after two failed waits (section 5, item 10).
+    async fn served(&mut self, name: &DomainName, values: &[Txt]) -> bool {
+        if !self.dns {
+            eprintln!("live: dns: NOT ASKED for {name} TXT (a run against the mock)");
+            return true;
+        }
+        if self.failed_waits >= 2 {
+            eprintln!("live: dns: NOT ASKED for {name} TXT (two waits of this test failed)");
+            return true;
+        }
+        let ok = live_served(&self.zone, name, txt_records(values)).await;
+        if !ok {
+            self.failed_waits += 1;
+        }
+        self.note(
+            ok,
+            format!(
+                "the name servers serve exactly {} values at {name} TXT",
+                values.len()
+            ),
+        )
+    }
+
+    /// The state a failed write would have made is not waited for (section 5, item 9).
+    fn not_asked(&self, name: &DomainName, why: &str) {
+        eprintln!("live: dns: NOT ASKED for {name} TXT ({why})");
+    }
+}
+
+/// An `InvalidInput` or `UnsupportedRecordType` error: a refusal of the client's own.
+fn refused<T>(result: &Result<T, Error>) -> bool {
+    matches!(result, Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::UnsupportedRecordType))
+}
+
+/// Removes `held` from `name` one by one (the last one deletes the set), then reads at once
+/// through the value operation: `NotPresent` without a write. True when the set is gone.
+async fn remove_all(
+    run: &mut Run,
+    client: &AnyProvider,
+    requests: &Requests,
+    zone: &DomainName,
+    name: &DomainName,
+    held: &[Txt],
+) -> bool {
+    let test = Run::TEST;
+    let mut ok = true;
+    for (i, value) in held.iter().enumerate() {
+        let applied = if i + 1 == held.len() {
+            RemoveOutcome::RrsetDeleted
+        } else {
+            RemoveOutcome::Removed
+        };
+        let outcome = remove_settled(test, client, zone, name, value, applied).await;
+        ok &= run.note(
+            outcome.as_ref().is_ok_and(|o| *o == applied),
+            format!(
+                "delete: the removal of value {} of {} at {name}: {outcome:?}",
+                i + 1,
+                held.len()
+            ),
+        );
+    }
+    if let (true, Some(last)) = (ok, held.last()) {
+        let mark = requests.mark();
+        let again = client.remove_txt_value(zone, name, last).await;
+        stop_at_rate_refusal(test, &again);
+        run.note(
+            again
+                .as_ref()
+                .is_ok_and(|o| *o == RemoveOutcome::NotPresent)
+                && !requests.wrote(mark),
+            format!(
+                "delete: a read at once afterwards (the removal again) finds nothing at {name}: \
+                 {again:?}, sent {}",
+                requests.sent(mark)
+            ),
+        );
+    }
+    ok
+}
+
+/// Adds the values of item 2 one by one at `name`: each accepted one is added again and must be
+/// `AlreadyPresent` without a write. `strict` values must be accepted; the others are
+/// observations, where the API's refusal (`Rejected`) is printed and is not a failure. Returns
+/// the values the name holds.
+async fn add_forms(
+    run: &mut Run,
+    client: &AnyProvider,
+    requests: &Requests,
+    zone: &DomainName,
+    name: &DomainName,
+    values: &[(&str, Txt, bool)],
+    ttl: Option<RrsetTtl>,
+) -> Vec<Txt> {
+    let test = Run::TEST;
+    let mut held: Vec<Txt> = Vec::new();
+    for (class, value, strict) in values {
+        let (applied, ttl) = if held.is_empty() {
+            (AddOutcome::Created, ttl)
+        } else {
+            (AddOutcome::Appended, None)
+        };
+        let outcome = add_settled(test, client, zone, name, value, ttl, applied).await;
+        let accepted = outcome.as_ref().is_ok_and(|o| *o == applied);
+        let api_refused = !strict && matches!(&outcome, Err(e) if e.kind() == ErrorKind::Rejected);
+        if api_refused {
+            run.say(&format!(
+                "observation: the API refused a TXT value ({class}) at {name}: {outcome:?}"
+            ));
+            continue;
+        }
+        run.note(
+            accepted,
+            format!("a TXT value ({class}) at {name}: {outcome:?}"),
+        );
+        if !accepted {
+            continue;
+        }
+        held.push(value.clone());
+        let mark = requests.mark();
+        let again = client.add_txt_value(zone, name, value, None).await;
+        stop_at_rate_refusal(test, &again);
+        run.note(
+            again
+                .as_ref()
+                .is_ok_and(|o| *o == AddOutcome::AlreadyPresent)
+                && !requests.wrote(mark),
+            format!(
+                "the same value ({class}) again reads back as present, without a write: \
+                 {again:?}, sent {}",
+                requests.sent(mark)
+            ),
+        );
+    }
+    held
+}
+
+/// The items of `live_beget_assumptions` (`TESTING_PROVIDERS.md`, section 6), run live and by
+/// `beget_assumptions_steps_hold_against_the_mock`. Returns the checks that did not hold.
+///
+/// `client` does the work; `racers` are two clients of different contexts, which only take
+/// part in the races of items 8 and 9; `dns` turns the name-server questions on.
+#[allow(clippy::too_many_lines)]
+async fn assumptions_steps(
+    plan: Plan,
+    client: Arc<AnyProvider>,
+    racers: [Arc<AnyProvider>; 2],
+    requests: Requests,
+    dns: bool,
+) -> Vec<String> {
+    const TEST: &str = Run::TEST;
+    let zone = &plan.zone;
+    let mut run = Run {
+        zone: zone.clone(),
+        dns,
+        failed: Vec::new(),
+        failed_waits: 0,
+    };
+    let (min, max) = ttl_bounds();
+
+    // 1. The zone itself, read only.
+    run.say("item 1: the zone itself, read only");
+    let mark = requests.mark();
+    let report = client.check([zone]).await;
+    stop_at_rate_refusal(TEST, &report);
+    run.note(
+        matches!(&report, Ok(r) if r.credentials_verified
+            && r.zones.first().is_some_and(|z| z.found)),
+        format!(
+            "item 1: the check of the zone, the login and the API password in the form body of \
+             a POST (an assumption of api.rs): {report:?}, sent {}",
+            requests.sent(mark)
+        ),
+    );
+    not_applicable(
+        TEST,
+        "the zone's SOA and NS rrsets through get_rrset",
+        "the client has no record read",
+    );
+    if dns {
+        live_once(zone, zone, RecordType::NS).await;
+    } else {
+        eprintln!("live: observe: NOT ASKED for {zone} NS (a run against the mock)");
+    }
+
+    // 2. Every class of TXT value the client writes, at the names the standard asks for.
+    run.say("item 2: TXT values in every class the client writes");
+    not_applicable(
+        TEST,
+        "sets of every other type, CNAME, MX, NS and SRV targets, CAA",
+        "the client writes TXT values only",
+    );
+    not_applicable(
+        TEST,
+        "a read back with get_rrset, equal and canonical",
+        "the client has no record read; the value operation's own read (AlreadyPresent) and the \
+         name servers stand for it",
+    );
+    // The TTL bounds, which the client assumes (config.rs): written at names of their own, an
+    // observation each; a refusal by the API (`Rejected`) writes nothing.
+    let mut ttl = None;
+    let mut ttl_written: Vec<DomainName> = Vec::new();
+    for (name, secs) in [(&plan.ttl_min, min), (&plan.ttl_max, max)] {
+        let requested = RrsetTtl::from_secs(secs).unwrap();
+        let outcome = add_settled(
+            TEST,
+            &client,
+            zone,
+            name,
+            &plan.ttl_value,
+            Some(requested),
+            AddOutcome::Created,
+        )
+        .await;
+        match &outcome {
+            Ok(AddOutcome::Created) => {
+                run.say(&format!(
+                    "item 2: observation: a new TXT set at {name} with TTL {secs} (a bound the \
+                     client assumes) was taken"
+                ));
+                ttl_written.push(name.clone());
+                if secs == min {
+                    ttl = Some(requested);
+                }
+                run.served(name, std::slice::from_ref(&plan.ttl_value))
+                    .await;
+            }
+            Err(e) if e.kind() == ErrorKind::Rejected => {
+                run.say(&format!(
+                    "item 2: observation: the API refused a new TXT set at {name} with TTL \
+                     {secs}, a bound the client assumes: {e}"
+                ));
+                run.served(name, &[]).await;
+            }
+            _ => {
+                run.note(
+                    false,
+                    format!("item 2: a new TXT set at {name} with TTL {secs}: {outcome:?}"),
+                );
+                run.not_asked(name, "its write failed");
+            }
+        }
+    }
+    run.say(&format!(
+        "item 2: the sets that change are written with TTL {ttl:?} (None: the configured TTL, \
+         after the API refused {min})"
+    ));
+    let forms: Vec<(&str, Txt, bool)> = vec![
+        ("plain", plan.txt_values[0].clone(), true),
+        ("`;` and `=` inside", plan.txt_values[1].clone(), false),
+        ("exactly 255 octets", plan.txt_values[2].clone(), false),
+    ];
+    let held = add_forms(&mut run, &client, &requests, zone, &plan.base, &forms, ttl).await;
+    if held.is_empty() {
+        run.not_asked(&plan.base, "its writes failed");
+    } else {
+        run.served(&plan.base, &held).await;
+    }
+    // A wildcard below the label, asked by its own name; whether the API takes `*` in `fqdn` is
+    // not documented, so its refusal is an observation.
+    let wildcard = add_forms(
+        &mut run,
+        &client,
+        &requests,
+        zone,
+        &plan.wildcard,
+        &[("plain, at a wildcard", plan.wildcard_value.clone(), false)],
+        ttl,
+    )
+    .await;
+    if !wildcard.is_empty() {
+        run.served(&plan.wildcard, &wildcard).await;
+    }
+
+    // 3. to 6.
+    not_applicable(
+        TEST,
+        "item 3, list_rrsets",
+        "the client offers no record listing",
+    );
+    run.say("item 4: the name servers were asked after each write of item 2");
+    not_applicable(
+        TEST,
+        "item 5, replacements that keep the TTL",
+        "the client has no record-level writes; a TXT value changed is a removal and an add \
+         (item 8)",
+    );
+    not_applicable(
+        TEST,
+        "item 6, a change of the TTL alone",
+        "the client has no record-level writes, and a value that joins a set takes the set's \
+         TTL, so the value operations never change a TTL",
+    );
+
+    // 7. Refusals before any write.
+    run.say("item 7: what the client refuses before any write");
+    let mark = requests.mark();
+    for (class, value) in &plan.refused {
+        let outcome = client.add_txt_value(zone, &plan.base, value, None).await;
+        run.note(
+            refused(&outcome),
+            format!("item 7: add_txt_value of a TXT value ({class}): {outcome:?}"),
+        );
+    }
+    for (class, value) in plan.refused.iter().take(3) {
+        let outcome = client.remove_txt_value(zone, &plan.base, value).await;
+        run.note(
+            refused(&outcome),
+            format!("item 7: remove_txt_value of a TXT value ({class}): {outcome:?}"),
+        );
+    }
+    let outcome = client
+        .add_txt_value(zone, &plan.outside, &plan.join, None)
+        .await;
+    // The client's refusal of a name outside the zone is an error of its own kind.
+    run.note(
+        matches!(&outcome, Err(e) if e.kind() == ErrorKind::NameOutsideZone),
+        format!("item 7: a name outside the zone: {outcome:?}"),
+    );
+    for (what, requested) in [
+        (
+            format!("TTL {}, below the bounds", min - 1),
+            RrsetTtl::from_secs(min - 1).unwrap(),
+        ),
+        (
+            format!("TTL {}, above the bounds", max + 1),
+            RrsetTtl::from_secs(max + 1).unwrap(),
+        ),
+        (
+            "the provider's default TTL, which Beget does not offer".to_owned(),
+            RrsetTtl::ProviderDefault,
+        ),
+    ] {
+        let outcome = client
+            .add_txt_value(zone, &plan.base, &plan.join, Some(requested))
+            .await;
+        run.note(refused(&outcome), format!("item 7: {what}: {outcome:?}"));
+    }
+    // The record level, which the client does not offer: refused as `Unsupported`.
+    let set = RrSet::new(
+        plan.base.clone(),
+        RecordType::TXT,
+        None,
+        txt_records(&plan.txt_values[..1]),
+    )
+    .unwrap();
+    let outcome = client.set_rrset(zone, &set, Expect::Absent).await;
+    run.note(
+        matches!(&outcome, Err(e) if e.kind() == ErrorKind::Unsupported),
+        format!("item 7: set_rrset, which the client does not offer: {outcome:?}"),
+    );
+    let outcome = client
+        .delete_rrset(zone, &plan.base, RecordType::TXT, Expect::Any)
+        .await;
+    run.note(
+        matches!(&outcome, Err(e) if e.kind() == ErrorKind::Unsupported),
+        format!("item 7: delete_rrset, which the client does not offer: {outcome:?}"),
+    );
+    let since = requests.since(mark);
+    run.note(
+        since.is_empty(),
+        format!(
+            "item 7: no request since the refusals began: sent {}",
+            requests.sent(mark)
+        ),
+    );
+    not_applicable(
+        TEST,
+        "item 7, a type the client reads but does not write; null MX; CAA parameters",
+        "the client reads no type and writes TXT values only",
+    );
+    not_covered(
+        TEST,
+        "item 7, a name that holds records of another type (refused after the read)",
+        "the client cannot create such a name and the test touches no name it did not create; \
+         beget_refuses_names_with_unwritable_records covers it against the mock",
+    );
+    // The 10-per-name limit: the client refuses the 11th value after its read, before a write.
+    let limit_forms: Vec<(String, Txt)> = plan
+        .limit_values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (format!("plain, {} of 10", i + 1), v.clone()))
+        .collect();
+    let limit_forms: Vec<(&str, Txt, bool)> = limit_forms
+        .iter()
+        .map(|(class, v)| (class.as_str(), v.clone(), true))
+        .collect();
+    let limit_held = add_forms(
+        &mut run,
+        &client,
+        &requests,
+        zone,
+        &plan.limit,
+        &limit_forms,
+        ttl,
+    )
+    .await;
+    if limit_held.is_empty() {
+        run.not_asked(&plan.limit, "its writes failed");
+    } else {
+        run.served(&plan.limit, &limit_held).await;
+    }
+    if limit_held.len() == plan.limit_values.len() {
+        let mark = requests.mark();
+        let outcome = client
+            .add_txt_value(zone, &plan.limit, &plan.extra, None)
+            .await;
+        stop_at_rate_refusal(TEST, &outcome);
+        run.note(
+            matches!(&outcome, Err(e) if e.kind() == ErrorKind::InvalidInput)
+                && !requests.wrote(mark),
+            format!(
+                "item 7: an 11th value at a name that holds 10 is refused after the read, \
+                 before any write: {outcome:?}, sent {}",
+                requests.sent(mark)
+            ),
+        );
+    } else {
+        run.note(
+            false,
+            format!(
+                "item 7: the limit of 10 values was not reached ({} written)",
+                limit_held.len()
+            ),
+        );
+    }
+
+    // 8. TXT value operations.
+    run.say("item 8: TXT value operations");
+    if !held.is_empty() {
+        let outcome = add_settled(
+            TEST,
+            &client,
+            zone,
+            &plan.base,
+            &plan.join,
+            None,
+            AddOutcome::Appended,
+        )
+        .await;
+        let joined = run.note(
+            outcome.as_ref().is_ok_and(|o| *o == AddOutcome::Appended),
+            format!(
+                "item 8: a value joins the set at {}: {outcome:?}",
+                plan.base
+            ),
+        );
+        if joined {
+            let mut with = held.clone();
+            with.push(plan.join.clone());
+            run.served(&plan.base, &with).await;
+            let outcome = remove_settled(
+                TEST,
+                &client,
+                zone,
+                &plan.base,
+                &plan.join,
+                RemoveOutcome::Removed,
+            )
+            .await;
+            let left = run.note(
+                outcome.as_ref().is_ok_and(|o| *o == RemoveOutcome::Removed),
+                format!(
+                    "item 8: the value leaves the set at {}: {outcome:?}",
+                    plan.base
+                ),
+            );
+            // The others stay: the client's read finds the first one still there.
+            let mark = requests.mark();
+            let again = client.add_txt_value(zone, &plan.base, &held[0], None).await;
+            stop_at_rate_refusal(TEST, &again);
+            run.note(
+                again
+                    .as_ref()
+                    .is_ok_and(|o| *o == AddOutcome::AlreadyPresent)
+                    && !requests.wrote(mark),
+                format!("item 8: the other values stay: {again:?}"),
+            );
+            if left {
+                run.served(&plan.base, &held).await;
+            } else {
+                run.not_asked(&plan.base, "the removal failed");
+            }
+        } else {
+            run.not_asked(&plan.base, "the add failed");
+        }
+    } else {
+        run.note(
+            false,
+            "item 8: no value joins and leaves: the set of item 2 was not written".to_owned(),
+        );
+    }
+    // Two clients of different contexts add one value at one name at once. Each reads the set
+    // and writes it whole (`ReadThenWrite`): either may write after the other's read.
+    let [first, second] = &racers;
+    let (a, b) = tokio::join!(
+        add_settled(
+            TEST,
+            first,
+            zone,
+            &plan.race,
+            &plan.race_value,
+            ttl,
+            AddOutcome::Created
+        ),
+        add_settled(
+            TEST,
+            second,
+            zone,
+            &plan.race,
+            &plan.race_value,
+            ttl,
+            AddOutcome::Created
+        ),
+    );
+    let fine = |o: &Result<AddOutcome, Error>| {
+        matches!(o, Ok(AddOutcome::Created | AddOutcome::AlreadyPresent))
+    };
+    let raced = run.note(
+        fine(&a) && fine(&b),
+        format!(
+            "item 8: two clients of different contexts add one value at {} at once: {a:?} and \
+             {b:?}",
+            plan.race
+        ),
+    );
+    match requests.copies(&plan.race, &plan.race_value) {
+        Some(copies) => {
+            run.note(
+                copies == 1,
+                format!("item 8: a read finds {copies} copies of the value"),
+            );
+        }
+        None => not_covered(
+            TEST,
+            "item 8, how many copies a read finds",
+            "the client has no record read, the provider's answer is not printed, and a name \
+             server serves a set, which holds no duplicates",
+        ),
+    }
+    if raced {
+        run.served(&plan.race, std::slice::from_ref(&plan.race_value))
+            .await;
+    } else {
+        run.not_asked(&plan.race, "a write failed");
+    }
+
+    // 9. Deletes: the race's value by both clients at once, every other set by the removal of
+    // its values; then one wait each for the absence of every set whose delete succeeded.
+    run.say("item 9: deletes");
+    let mut gone: Vec<DomainName> = Vec::new();
+    let (a, b) = tokio::join!(
+        remove_settled(
+            TEST,
+            first,
+            zone,
+            &plan.race,
+            &plan.race_value,
+            RemoveOutcome::RrsetDeleted
+        ),
+        remove_settled(
+            TEST,
+            second,
+            zone,
+            &plan.race,
+            &plan.race_value,
+            RemoveOutcome::RrsetDeleted
+        ),
+    );
+    let fine = |o: &Result<RemoveOutcome, Error>| {
+        matches!(
+            o,
+            Ok(RemoveOutcome::RrsetDeleted | RemoveOutcome::NotPresent)
+        )
+    };
+    let deleted = |o: &Result<RemoveOutcome, Error>| matches!(o, Ok(RemoveOutcome::RrsetDeleted));
+    if run.note(
+        fine(&a) && fine(&b) && (deleted(&a) || deleted(&b)),
+        format!(
+            "delete: two clients of different contexts remove the value at {} at once: {a:?} and \
+             {b:?}",
+            plan.race
+        ),
+    ) {
+        let mark = requests.mark();
+        let again = client
+            .remove_txt_value(zone, &plan.race, &plan.race_value)
+            .await;
+        stop_at_rate_refusal(TEST, &again);
+        run.note(
+            again
+                .as_ref()
+                .is_ok_and(|o| *o == RemoveOutcome::NotPresent)
+                && !requests.wrote(mark),
+            format!(
+                "delete: a read at once afterwards finds nothing at {}: {again:?}, sent {}",
+                plan.race,
+                requests.sent(mark)
+            ),
+        );
+        gone.push(plan.race.clone());
+    }
+    for (name, values) in [
+        (&plan.base, held.as_slice()),
+        (&plan.limit, limit_held.as_slice()),
+        (&plan.wildcard, wildcard.as_slice()),
+    ] {
+        if !values.is_empty() && remove_all(&mut run, &client, &requests, zone, name, values).await
+        {
+            gone.push(name.clone());
+        }
+    }
+    for name in &ttl_written {
+        if remove_all(
+            &mut run,
+            &client,
+            &requests,
+            zone,
+            name,
+            std::slice::from_ref(&plan.ttl_value),
+        )
+        .await
+        {
+            gone.push(name.clone());
+        }
+    }
+
+    // 11. The experiment, an observation: TXT, since the client cannot write A. `asked-first`
+    // is asked for before it exists; it and a wildcard next to it are created and observed
+    // during the waits of item 9.
+    run.say("item 11: the experiment (an observation), with TXT values: the client cannot write A");
+    let [(asked_first, asked_value), (beside, beside_value)] = &plan.experiment;
+    if dns {
+        live_once(zone, asked_first, RecordType::TXT).await;
+    } else {
+        eprintln!("live: observe: NOT ASKED for {asked_first} TXT (a run against the mock)");
+    }
+    let mut observed: Vec<(DomainName, Txt)> = Vec::new();
+    for (name, value) in [(asked_first, asked_value), (beside, beside_value)] {
+        let outcome = add_settled(TEST, &client, zone, name, value, ttl, AddOutcome::Created).await;
+        match &outcome {
+            Ok(AddOutcome::Created) => {
+                run.say(&format!("experiment: a value at {name} was created"));
+                observed.push((name.clone(), value.clone()));
+            }
+            // Whether the API takes `*` in `fqdn` is not documented (item 2 asks it too).
+            Err(e) if name == beside && e.kind() == ErrorKind::Rejected => run.say(&format!(
+                "experiment: observation: the API refused a value at the wildcard {name}: {e}"
+            )),
+            _ => {
+                run.note(false, format!("experiment: a value at {name}: {outcome:?}"));
+            }
+        }
+    }
+    let timeout = propagation_timeout();
+    let observe = async {
+        if dns {
+            for (name, value) in &observed {
+                live_observe(
+                    zone,
+                    name,
+                    txt_records(std::slice::from_ref(value)),
+                    timeout,
+                )
+                .await;
+            }
+        } else {
+            for (name, _) in &observed {
+                eprintln!("live: observe: NOT ASKED for {name} TXT (a run against the mock)");
+            }
+        }
+    };
+    let waits = async {
+        for name in &gone {
+            run.served(name, &[]).await;
+        }
+    };
+    tokio::join!(waits, observe);
+    for (name, value) in &observed {
+        let outcome = remove_settled(
+            TEST,
+            &client,
+            zone,
+            name,
+            value,
+            RemoveOutcome::RrsetDeleted,
+        )
+        .await;
+        run.note(
+            outcome
+                .as_ref()
+                .is_ok_and(|o| *o == RemoveOutcome::RrsetDeleted),
+            format!("experiment: the value at {name} removed (not waited for): {outcome:?}"),
+        );
+    }
+
+    // 10. The client's assumptions: printed as what covered each.
+    run.say(
+        "item 10: POST with the credentials in the form body (item 1); a name below a domain \
+         as fqdn and the answer for a name without records (the first add at each fresh name, \
+         item 2); `TXT: []` clears the set (the removals of item 9 and the reads after them); \
+         the TTL bounds 60 and 86400 (item 2, an observation)",
+    );
+    run.failed
+}
+
+/// Exercises everything the client assumes (`TESTING_PROVIDERS.md`, section 6; design section
+/// 13.4) in the zone `ZONEWRIGHT_LIVE_BEGET_ZONE` under one generated label
+/// `<ZONEWRIGHT_LIVE_BEGET_PREFIX>-<16 hex digits>` (`zw-live` without the variable), the
+/// experiment under a second one; it writes nothing at the zone itself. Every item prints what
+/// it met (`live: assumptions: ...`); a check that does not hold is printed `FAILED` and the run
+/// goes on, and the test fails at its end with the list. Its items are `assumptions_steps`,
+/// which `beget_assumptions_steps_hold_against_the_mock` runs against the mock in the default
+/// test run.
+///
+/// The client writes TXT values only, with the TXT set of a name read and written whole
+/// (`ReadThenWrite`), plain values only, at most 10 per name, at names that hold nothing but TXT
+/// records. It offers no record read: an unknown outcome is settled by the value operation
+/// itself (`add_settled`, `remove_settled`), and "read back" is the operation's own read
+/// (`AlreadyPresent`, `NotPresent` without a `dns/changeRecords` request).
+///
+/// 1. `check` of the zone (credentials verified, the zone found and served by Beget). The zone's
+///    NS rrset at the name servers, one round, an observation.
+/// 2. TXT values in every class the client writes: plain (must be taken), `;` and `=` inside,
+///    exactly 255 octets (the API's refusal of either is printed, an observation), at the label
+///    itself; a value at a wildcard below it (an observation: `*` in `fqdn` is not documented);
+///    a value with the smallest TTL the client accepts (60) at `_zw._tcp` below the label and
+///    one with the largest (86400) at `ttl-max` (each an observation: the bounds are the
+///    client's assumption, and the API's refusal writes nothing, which the name servers then
+///    show). The sets that change take TTL 60 where it was taken, else the configured TTL. Each
+///    value taken is added again: `AlreadyPresent`, no write. Each set is asked at the name
+///    servers (item 4).
+/// 7. Refused before any request (`InvalidInput`, and no request since the item began): each
+///    TXT class the client refuses (a space inside; spaces and `;`; a double quote inside;
+///    wrapped in double quotes; a backslash; text outside ASCII; a tab; the empty value; 256
+///    octets) through `add_txt_value`, the first three also through `remove_txt_value`; a name
+///    outside the zone (`NameOutsideZone`); TTL 59 and 86401; the provider's default TTL; `set_rrset` and
+///    `delete_rrset` (`Unsupported`). Then 10 values at `limit` (asked at the name servers) and
+///    an 11th, refused after the read with no write.
+/// 8. A value joins the set of item 2 and leaves it, the others staying (asked at the name
+///    servers each time); two clients of different contexts (each with twice the configured
+///    request interval, so the two keep the client's pace together) add one value at
+///    `_acme-challenge` at once: each answered `Created` or `AlreadyPresent`.
+/// 9. Deletes: that value by the two clients at once (`RrsetDeleted` or `NotPresent`, at least
+///    one `RrsetDeleted`); every other set by the removal of its values, the last one answered
+///    `RrsetDeleted`; a read at once afterwards (the removal again) answers `NotPresent` without
+///    a write; then one wait each for the absence of every set whose delete succeeded.
+/// 10. The client's assumptions (the grep of section 2.1, item 4, over `src/providers/beget/`):
+///     `POST` with `login` and `passwd` in the form body (item 1 and every request); a name
+///     below a domain taken as `fqdn` (every write); an empty `records` list meaning no records
+///     (the first add at each fresh name, and the reads after the deletes); `"TXT": []` clearing
+///     the set (item 9: `RrsetDeleted`, `NotPresent` at once, and the name servers); the TTL
+///     bounds 60 and 86400 (item 2, observations).
+/// 11. The experiment, an observation, with TXT values (the client cannot write A): `asked-first`
+///     under the second label is asked once before it exists; it and a wildcard next to it
+///     (whose refusal is an observation) are created and observed for up to 300 s during the
+///     waits of item 9, each server's time printed; both are removed and not waited for.
+///
+/// NOT APPLICABLE: the zone's SOA and NS through `get_rrset` (no record read); every type but
+/// TXT, targets and CAA (the client writes TXT values only); a read back with `get_rrset` (no
+/// record read); item 3, `list_rrsets` (no record listing); item 5, replacements (no
+/// record-level writes); item 6, a change of the TTL alone (no record-level writes, and a value
+/// that joins a set takes the set's TTL); in item 7, a type read but not written, a null MX and
+/// CAA parameters (no type is read; only TXT is written).
+///
+/// NOT COVERED: in item 7, a name that holds records of another type (the test cannot create one
+/// and touches no name it did not create; `beget_refuses_names_with_unwritable_records` covers
+/// it against the mock); in item 8, how many copies a read finds (no record read, and the
+/// provider's answer is never printed); the TTL the API stored for a value (no record read; the
+/// probe P3 reads it); the A and MX shapes of a `getData` answer (lego's observed fixture;
+/// the test cannot write them).
+///
+/// Requests: about 110 (each add or removal that writes: `dns/getData` and `dns/changeRecords`;
+/// each that does not: `dns/getData`), spaced by `min_request_interval_ms` (1 s by default).
+/// About 14 name-server waits, each of at most 300 s (the provider states no propagation
+/// timeout); the experiment adds none of its own. Expected duration 3 to 10 minutes (estimate;
+/// no run has happened). The cleanup removes every value the run may have written, by name and
+/// value, also when a step failed; it touches nothing else. Leaves nothing behind by design.
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_beget_assumptions() {
+    const TEST: &str = Run::TEST;
+    let (client, zone) = common::live::client(ID);
+    let racers = [live_racer(), live_racer()];
+    let plan = Plan::new(&zone, &live_prefix());
+    let written = plan.written();
+    let names = plan.names();
+    common::live::announce(TEST, &names.iter().collect::<Vec<_>>());
+    let body = tokio::spawn(assumptions_steps(
+        plan,
+        client.clone(),
+        racers,
+        Requests::Live,
+        true,
+    ));
+    let outcome = body.await;
+
+    let left = live_cleanup(TEST, &client, &zone, &written).await;
+    common::live::report_cleanup(TEST, &left);
+    let failed = match outcome {
+        Ok(failed) => failed,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    };
+    assert!(left.is_empty(), "cleanup failed: {left:?}");
+    assert!(
+        failed.is_empty(),
+        "{} assumptions did not hold:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// A live client with a context of its own and twice the configured request interval (1000 ms
+/// when the settings give none): two of them at once keep the pace of one client.
+fn live_racer() -> Arc<AnyProvider> {
+    common::live::log();
+    let mut settings: Value =
+        serde_json::from_str(&common::live::env("ZONEWRIGHT_LIVE_BEGET_SETTINGS")).unwrap();
+    let interval = settings
+        .get("min_request_interval_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(1000);
+    settings["min_request_interval_ms"] = json!((interval * 2).min(60_000));
+    let credentials = common::live::env("ZONEWRIGHT_LIVE_BEGET_CREDENTIALS");
+    let ctx = Context::new(zonewright::ContextOptions::default()).unwrap();
+    Arc::new(
+        AnyProvider::from_json(
+            ID,
+            &settings.to_string(),
+            &SecretString::from(credentials),
+            &ctx,
+        )
+        .unwrap(),
+    )
+}
+
+/// The twin of `live_beget_assumptions` (`TESTING_PROVIDERS.md`, section 2.1, item 2): the same
+/// items against the mock, without the name servers. Every item holds, and after the cleanup no
+/// record is left at any name the run may write.
+#[tokio::test]
+async fn beget_assumptions_steps_hold_against_the_mock() {
+    let mock = BegetMock::start(Seed::standard()).await;
+    let build = |ctx: &Context| {
+        Arc::new(
+            AnyProvider::from_json(
+                ID,
+                &settings_json(&mock),
+                &SecretString::from(json!({ "password": PASSWORD }).to_string()),
+                ctx,
+            )
+            .unwrap(),
+        )
+    };
+    let ctx = context();
+    let client = build(&ctx);
+    let racers = [build(&context()), build(&context())];
+    let zone = zone();
+    let plan = Plan::new(&zone, "zwlive");
+    let failed = assumptions_steps(
+        plan.clone(),
+        client.clone(),
+        racers,
+        Requests::Mock {
+            log: mock.log().clone(),
+            control: mock.control().clone(),
+        },
+        false,
+    )
+    .await;
+    assert!(failed.is_empty(), "{failed:#?}");
+    let left = live_cleanup("assumptions", &client, &zone, &plan.written()).await;
+    assert!(left.is_empty(), "{left:?}");
+    for name in plan.names() {
+        let records = mock.control().records(&name.to_string());
+        assert!(records.is_empty(), "{name}: {records:?}");
+    }
 }
 
 // ---- Served over DNS ---------------------------------------------------------------------------

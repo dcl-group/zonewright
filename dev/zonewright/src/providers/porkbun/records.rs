@@ -23,11 +23,12 @@
 //!   carry, are left out and so kept. `INVALID_RECORD_ID` means the record went away after the
 //!   read: nothing was written, `Error::Conflict`, and the caller's repeat reads again;
 //! - plan: a requested set in which two values have the same `content` (an MX exchange or an
-//!   SRV weight, port and target at two priorities), and a create whose `content` a record of
-//!   the type at the name has already, are refused with `Error::InvalidInput` before any write.
-//!   The provider holds one record per name, type and content, and for MX and SRV the priority
-//!   is outside `content`: the first set cannot be written at all, and changing only the
-//!   priority of a value cannot be done by a create and a delete (delete the rrset first);
+//!   SRV weight, port and target at two priorities) is refused with `Error::InvalidInput`
+//!   before any write: the provider holds one record per name, type and content, and for MX
+//!   and SRV the priority is outside `content`. A create whose `content` a record read at the
+//!   name has, a change of only the priority of a value, is an edit of that record's `prio`
+//!   instead, and the plan's delete of it is then done without a request (observed, see
+//!   `PerRecord::create`);
 //! - delete: `POST /dns/delete/{domain}/{id}`, repeated by the transport (idempotent). An
 //!   `INVALID_RECORD_ID` counts as done only when a new read finds no record with the value at
 //!   the name.
@@ -75,6 +76,8 @@
 //! | SRV   | `<prio> <content>`, `content` "weight port target" (1) | kb, dns-update |
 //! | CAA   | `content`, `<flags> <tag> "<value>"` | dns-update            |
 //! | TLSA  | `content`, `<usage> <selector> <matching> <hex>` | dns-update |
+//! | SSHFP | `content`, `<algorithm> <type> <hex>` | observed |
+//! | HTTPS, SVCB | `content`, `<priority> <target> <params>` | observed |
 //! | TXT   | `content`, quoted character-strings with escapes (2) | observed |
 //!
 //! (1) Written without the trailing dot. (2) See "TXT content".
@@ -87,11 +90,21 @@
 //! Writing stays within what the sources show, and [`RrsetBase::can_send`] refuses everything
 //! else with `Error::InvalidInput` before any write:
 //!
-//! - host names: never the root (`.`: a null MX or an SRV "no service", which no source shows)
-//!   and never with a backslash escape;
+//! - host names: never with a backslash escape (refused by the API: `a\.b.example.net` as a
+//!   CNAME target, observed 2026-12-07); the root only as the exchange of a null MX and the
+//!   target of an SRV "no service", written `.` (observed 2026-12-07: `.` with priority 0 and
+//!   `0 0 .` were stored and served as the root); never an MX exchange or NS target that reads
+//!   as an IPv4 address (`192.0.2.1.`): the API refused `192.0.2.1` and `192.0.2.1.` as both
+//!   (observed 2026-12-07), although kb article 231 allows an IPv4 address there;
 //! - TXT: the values [`sendable_txt`] accepts (see "TXT content");
-//! - CAA: the tags `issue`, `issuewild` and `iodef` (the ones dns-update writes), flags 0 to 255,
-//!   and a value of printable ASCII without space, `"`, `\` and `;`.
+//! - CAA: any tag, flags 0 to 255, and a non-empty value without `"` and control octets (see
+//!   `write_caa`);
+//! - SSHFP: the canonical text, the fingerprint in lower case; HTTPS and SVCB: alias and service
+//!   mode with at most the parameters `mandatory`, `alpn`, `port` and `ipv4hint` (see
+//!   `write_svcb`). Observed in probes of plain requests: `1 1 <40 hex digits>`, `1 . alpn=h2`
+//!   and `1 svc.example.net. port=8443` (2026-12-07), `0 svc.example.net.`, `1 .
+//!   ipv4hint=192.0.2.1` and `1 svc.example.net. mandatory=port port=8443` (2026-12-08) were
+//!   stored as sent and served as those values.
 //!
 //! The API's only attribute the model does not carry is `notes`; edits leave it out and so keep
 //! it, and the layer never rewrites a record it does not change. Per-record TTLs are kept as the
@@ -100,8 +113,15 @@
 //!
 //! SOA and the provider's default NS records are not in the API's listing ("SOA records and
 //! Porkbun default NS records are excluded", `/dns/retrieve`); the record layer refuses writes to
-//! the NS rrset at the apex before any request. ALIAS, SSHFP, HTTPS, SVCB and DS records are
-//! listed but cannot be read alone or written: no source shows their `content` form.
+//! the NS rrset at the apex before any request. ALIAS and DS records are listed but cannot be
+//! read alone or written. Observed in probes of plain requests: an ALIAS record
+//! `target.example.net` was stored and served as a CNAME at its name (2026-12-07), and one next
+//! to an A record was refused with `RECORD_CONFLICT`, "A CNAME cannot coexist with any other
+//! record at the same name" (2026-12-08): to the provider an ALIAS is a CNAME, which the client
+//! writes as such, and the record layer's rules for a CNAME next to other data do not cover the
+//! pseudo-type. A DS record was refused at a name that is not a delegation (2026-12-07) and
+//! stored and served at one (2026-12-08); the record model has no text form of its own for DS
+//! (only the generic `\# <length> <hex>`), so the client cannot build its `content`.
 //!
 //! Observed against the live API of Porkbun on 2026-12-07 (`live_porkbun_assumptions`): in a
 //! zone delegated to the provider, `/dns/retrieve` listed an NS rrset at the apex of four
@@ -140,21 +160,33 @@
 //!   as `ab`, `a\\b` as `a\b`, `caf\195\169` as the octets. Spaces at either end are lost:
 //!   ` lead and trail ` was stated and served as `lead and trail`. 300 `x` were served as
 //!   strings of 255 and 45 octets.
+//! - A probe of 2026-12-07 tried the forms the client did not send before: quoted `\001` and
+//!   `\009`, and a raw tab, were served as those control octets; quoted `\200` and `\255`
+//!   alone, octets that are not UTF-8, were served as those octets; `\999` was served as the
+//!   octet 231 (999 modulo 256), quoted and unquoted; a backslash before another character (`\q`,
+//!   `\1` before a letter) was served as that character, and one at the end of unquoted content
+//!   was dropped; content that starts with a quote but does not close it (`"abc`) was served as
+//!   its text, quote included, and `abc"` as its text; `"a" b "c"` was served as three
+//!   character-strings, the bare word one of them; 255 octets unquoted were one string and 256
+//!   two, and a quoted string of 256 octets was served as 255 and 1. Refused by the API, with
+//!   400 and `CREATE_ERROR_YOUR_DNS_RECORD_MUST_HAVE_AN_ANSWER` or
+//!   `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`: empty content, `""`, and `"abc\"`.
 //!
 //! So the client writes every TXT value as its canonical text, quoted character-strings of at
 //! most 255 octets with `\"`, `\\` and `\DDD`, at both levels (`txt_plain_only` is false).
 //! Octets outside printable ASCII go as `\DDD`, not as raw UTF-8: both were observed to serve
 //! the same octets, and the escape keeps `content` ASCII and the value's text identical to what
-//! the record layer compares. It reads quoted content with the parser and unquoted content by
-//! the observed rules ([`read_txt`]), so a record another tool wrote in either form compares by
-//! its value. Records the client wrote in earlier versions, a plain value unquoted, read as the
+//! the record layer compares. It reads content by the observed rules ([`read_txt`]), so a
+//! record another tool wrote in any of the forms above compares by its value. Records the client wrote in earlier versions, a plain value unquoted, read as the
 //! same value: an operation that finds the value there writes nothing and leaves them unquoted.
 //!
-//! What was not observed is refused with `Error::InvalidInput` before any write
-//! ([`sendable_txt`]): an empty value, a value with a control octet (below 0x20, or 0x7F), and
-//! a value with octets above 0x7E that is not UTF-8 text.
+//! Refused with `Error::InvalidInput` before any write ([`sendable_txt`]): an empty value,
+//! which the API refuses. Every octet outside printable ASCII goes as `\DDD`, the form observed
+//! to be served as the octet (the octet 0 as well: `"a\000b"` was stored and served on
+//! 2026-12-08).
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::Error;
 use crate::id::ProviderId;
@@ -162,7 +194,9 @@ use crate::locks::NameLocks;
 use crate::meta::Capabilities;
 use crate::name::{DomainName, TargetName};
 use crate::provider::ZoneListing;
-use crate::record::{Caa, Mx, RecordData, RecordType, RrsetTtl, Srv, Tlsa, Ttl, Txt, TxtDialect};
+use crate::record::{
+    Caa, Mx, RecordData, RecordType, RrsetTtl, Srv, SvcParam, Svcb, Tlsa, Ttl, Txt, TxtDialect,
+};
 use crate::redact::Detail;
 use crate::rrsets::{
     self, Listing, Neighbors, PerRecord, RecordUpdate, RecordsRead, RrsetBase, SetTtl, Step, Stored,
@@ -171,66 +205,106 @@ use crate::rrsets::{
 use super::api::{Created, NewRecord, Record, RecordEdit, Written};
 use super::client::Porkbun;
 
-/// The value of TXT `content` (module documentation, "TXT content"): quoted content through
-/// the parser; unquoted content as one string without the spaces at its ends, `\DDD` an octet
-/// and a backslash before any other character that character. `None` for content the client
-/// cannot read: quoted content the parser refuses, and unquoted content with a backslash at its
-/// end or a `\D` escape that is not three digits up to 255.
-// Observed against the live API of Porkbun on 2026-12-07 (plain requests, see the module
-// documentation): unquoted `a\b` was served as `ab`, `a\\b` as `a\b`, `caf\195\169` as the
-// octets of `café`, and ` lead and trail ` was stored trimmed. The rule for a backslash before
-// another character, and the refusal of malformed `\D`, follow the zone-file escapes these
-// observations match; they were not tried one by one.
+/// The value of TXT `content` (module documentation, "TXT content"), read as the provider's name
+/// servers serve it. Content that starts with a double quote is a sequence of tokens separated
+/// by whitespace, each a quoted string or a bare word, each one character-string or more; a
+/// quoted string without its closing quote makes the whole content read as unquoted content.
+/// Unquoted content is one string without the spaces at its ends. In both, `\DDD` is the octet
+/// DDD modulo 256, a backslash before any other character is that character, and a backslash at
+/// the end is dropped. `None` only for data longer than a TXT value holds.
+// Observed against the live API of Porkbun on 2026-12-07 (probes of plain requests, the content
+// created, stated back and asked at the zone's name servers): unquoted `a\b` was served as `ab`,
+// `a\\b` as `a\b`, `a\qb` as `aqb`, `a\1b` as `a1b`, `a\999b` as the octets `a`, 231, `b`,
+// `a\` as `a`, `caf\195\169` as the octets of `café`, `"abc` (no closing quote) as `"abc`,
+// `abc"` as `abc"`, and ` lead and trail ` was stored trimmed; quoted `"a" b "c"` was served as
+// the three strings `a`, `b`, `c`, `"a\qb"` as `aqb`, `"a\999b"` as `a`, 231, `b`.
 pub(super) fn read_txt(content: &str) -> Option<Txt> {
-    if content.trim_start().starts_with('"') {
-        return TxtDialect::Presentation.read(content);
+    if content.trim_start().starts_with('"')
+        && let Some(data) = read_tokens(content.as_bytes())
+    {
+        return Txt::new(data).ok();
     }
-    let bytes = content.trim_matches(' ').as_bytes();
+    let (data, _) = unescape(content.trim_matches(' ').as_bytes(), None);
+    Txt::new(data).ok()
+}
+
+/// Quoted strings and bare words separated by whitespace, concatenated; `None` when a quoted
+/// string has no closing quote.
+fn read_tokens(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let Some(start) = rest.iter().position(|b| !b.is_ascii_whitespace()) else {
+            return Some(out);
+        };
+        let token = rest.get(start..)?;
+        if let Some(quoted) = token.strip_prefix(b"\"") {
+            let (data, used) = unescape(quoted, Some(b'"'));
+            // The closing quote must be there.
+            let after = quoted.get(used..)?;
+            let after = after.strip_prefix(b"\"")?;
+            out.extend(data);
+            rest = after;
+        } else {
+            let end = token
+                .iter()
+                .position(u8::is_ascii_whitespace)
+                .unwrap_or(token.len());
+            let (word, after) = token.split_at(end);
+            out.extend(unescape(word, None).0);
+            rest = after;
+        }
+    }
+}
+
+/// Decodes the escapes of `bytes` up to an unescaped `end` (or the end of `bytes`): `\DDD` is
+/// the octet DDD modulo 256, a backslash before any other octet is that octet, a backslash at the
+/// end is dropped. Returns the data and the number of octets read.
+fn unescape(bytes: &[u8], end: Option<u8>) -> (Vec<u8>, usize) {
     let mut out = Vec::with_capacity(bytes.len());
     let mut pos = 0usize;
     while let Some(&b) = bytes.get(pos) {
+        if Some(b) == end {
+            break;
+        }
         if b != b'\\' {
             out.push(b);
             pos += 1;
             continue;
         }
-        match bytes.get(pos + 1) {
-            None => return None,
-            Some(d) if d.is_ascii_digit() => {
-                let digits = bytes
-                    .get(pos + 1..pos + 4)
-                    .filter(|digits| digits.iter().all(u8::is_ascii_digit))?;
+        let three = bytes
+            .get(pos + 1..pos + 4)
+            .filter(|digits| digits.iter().all(u8::is_ascii_digit));
+        match (three, bytes.get(pos + 1)) {
+            (Some(digits), _) => {
                 let value = digits
                     .iter()
                     .fold(0u16, |acc, d| acc * 10 + u16::from(d - b'0'));
-                out.push(u8::try_from(value).ok()?);
+                out.push(u8::try_from(value % 256).unwrap_or_default());
                 pos += 4;
             }
             // The other octets of a multi-octet character follow as literals.
-            Some(&other) => {
+            (None, Some(&other)) => {
                 out.push(other);
                 pos += 2;
             }
+            (None, None) => pos += 1,
         }
     }
-    Txt::new(out).ok()
+    (out, pos)
 }
 
-/// Whether the client sends `value` (module documentation, "TXT content"): non-empty, no
-/// control octet, and octets above 0x7E only in UTF-8 text.
+/// Whether the client sends `value` (module documentation, "TXT content"): not empty, which
+/// the provider refuses.
+// Observed against the live API of Porkbun on 2026-12-08 (a probe of plain requests): `"a\000b"`
+// was stored as sent and served with the octet 0.
 pub(super) fn sendable_txt(value: &Txt) -> bool {
-    let bytes = value.as_bytes();
-    let no_control = bytes.iter().all(|&b| b >= 0x20 && b != 0x7f);
-    !bytes.is_empty() && no_control && (bytes.is_ascii() || value.as_str().is_some())
+    !value.as_bytes().is_empty()
 }
 
 /// The refusal of a TXT value the client does not send.
 pub(super) fn unsendable_txt() -> Error {
     Error::InvalidInput {
-        detail: Detail::constant(
-            "the provider's handling of this TXT value was not observed: the client sends a \
-             non-empty value without control characters, and text outside ASCII only as UTF-8",
-        ),
+        detail: Detail::constant("the provider refuses an empty TXT value"),
         code: None,
         maybe_applied: false,
     }
@@ -243,10 +317,6 @@ pub(super) fn write_txt(value: &Txt) -> Option<String> {
         .then(|| TxtDialect::Presentation.write(value))
         .flatten()
 }
-
-/// The CAA tags the client writes.
-// Source: dns-update `src/utils.rs` lines 133 to 172 (`issue`, `issuewild`, `iodef`).
-const CAA_TAGS: &[&str] = &["issue", "issuewild", "iodef"];
 
 // ---- Reading -------------------------------------------------------------------------------------
 
@@ -305,20 +375,30 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
         // `"content":"1.2.3.4"`); dns-update porkbun.rs lines 558 and 559.
         RecordType::A | RecordType::AAAA => Some(Encoded::content(data.as_str().to_owned())),
         // The target without its trailing dot. Source: dns-update porkbun.rs lines 560 to 565.
-        RecordType::CNAME | RecordType::NS => TargetName::parse(data.as_str())
+        RecordType::CNAME => TargetName::parse(data.as_str())
             .ok()
             .and_then(|target| host(&target))
             .map(Encoded::content),
+        RecordType::NS => TargetName::parse(data.as_str())
+            .ok()
+            .filter(|target| !like_address(target))
+            .and_then(|target| host(&target))
+            .map(Encoded::content),
         // Source: dns-update porkbun.rs lines 566 to 569; kb article 231 (an IPv4 address,
-        // which the article also allows, is not written: see the module documentation).
+        // which the article also allows, is not written: see the module documentation). The
+        // root, a null MX, as `.` (observed, module documentation).
         RecordType::MX => {
             let mx = Mx::from_data(data).ok()?;
+            if like_address(&mx.exchange) {
+                return None;
+            }
             Some(Encoded {
                 prio: Some(mx.preference),
-                ..Encoded::content(host(&mx.exchange)?)
+                ..Encoded::content(host_or_root(&mx.exchange)?)
             })
         }
-        // Source: kb article 109; dns-update porkbun.rs lines 571 to 579.
+        // Source: kb article 109; dns-update porkbun.rs lines 571 to 579. The root, "no
+        // service", as `.` (observed, module documentation).
         RecordType::SRV => {
             let srv = Srv::from_data(data).ok()?;
             Some(Encoded {
@@ -327,10 +407,13 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
                     "{} {} {}",
                     srv.weight,
                     srv.port,
-                    host(&srv.target)?
+                    host_or_root(&srv.target)?
                 ))
             })
         }
+        // The canonical text with the fingerprint in lower case, the form the probe sent.
+        RecordType::SSHFP => Some(Encoded::content(data.as_str().to_ascii_lowercase())),
+        RecordType::HTTPS | RecordType::SVCB => write_svcb(data),
         RecordType::CAA => write_caa(data),
         RecordType::TLSA => write_tlsa(data),
         // The canonical text. Observed against the live API of Porkbun on 2026-12-07 (module
@@ -347,20 +430,33 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
 /// CAA: `<flags> <tag> "<value>"` in `content`.
 // Source: dns-update porkbun.rs lines 583 to 585 (`caa.to_string()`) and `src/utils.rs` lines
 // 173 to 233 (the flags, the tag and the quoted value).
+// Observed against the live API of Porkbun on 2026-12-07 (a probe of plain requests): values
+// with `;`, with spaces and with a backslash written as `\\` were stored as sent and served as
+// the value; a double quote written as `\"` was stored as sent but served without it
+// (`ca\"example` as `caexample`), so a value with a double quote is not sent. Tags: `issue`,
+// `issuewild`, `iodef` (dns-update `src/utils.rs` lines 133 to 172), `issuemail` and
+// `contactemail` (2026-12-07) and `issuevmc` (2026-12-08) were all stored as sent and served;
+// no tag was refused, so the client sends any tag the record model holds. Observed on
+// 2026-12-08: `caf\195\169` and raw `café` in the value were served as the octets of `café`,
+// so octets above 0x7E go as `\DDD`. An empty value and control octets were not tried.
 fn write_caa(data: &RecordData) -> Option<Encoded> {
     let caa = Caa::from_data(data).ok()?;
-    if !CAA_TAGS.contains(&caa.tag.as_str()) {
-        return None;
-    }
-    let plain = !caa.value.is_empty()
+    let sendable = !caa.value.is_empty()
         && caa
             .value
             .iter()
-            .all(|&b| (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'\\' | b';'));
-    if !plain {
+            .all(|&b| b >= 0x20 && b != 0x7f && b != b'"');
+    if !sendable {
         return None;
     }
-    let value = String::from_utf8(caa.value).ok()?;
+    let mut value = String::with_capacity(caa.value.len());
+    for &b in &caa.value {
+        match b {
+            b'\\' => value.push_str("\\\\"),
+            0x20..=0x7e => value.push(char::from(b)),
+            _ => value.push_str(&format!("\\{b:03}")),
+        }
+    }
     Some(Encoded::content(format!(
         "{} {} \"{value}\"",
         caa.flags, caa.tag
@@ -380,6 +476,78 @@ fn write_tlsa(data: &RecordData) -> Option<Encoded> {
         "{} {} {} {hex}",
         tlsa.usage, tlsa.selector, tlsa.matching_type
     )))
+}
+
+/// HTTPS and SVCB in the form the probes sent and the provider stored and served (module
+/// documentation): `<priority> <target> [<param>...]`, the target as canonical text (`.` or a
+/// name with its trailing dot), alias mode included, with the parameters `mandatory`, `alpn`
+/// (identifiers of lower-case letters, digits and `-`, written without quotes), `port` and
+/// `ipv4hint`. `None` for any other value: the other parameters were not tried.
+fn write_svcb(data: &RecordData) -> Option<Encoded> {
+    let svcb = Svcb::from_data(data).ok()?;
+    if svcb.target.as_str().contains('\\') {
+        return None;
+    }
+    let mut content = format!("{} {}", svcb.priority, svcb.target);
+    for param in &svcb.params {
+        match param {
+            SvcParam::Alpn(ids) => {
+                let plain = |id: &Vec<u8>| {
+                    !id.is_empty()
+                        && id
+                            .iter()
+                            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                };
+                if ids.is_empty() || !ids.iter().all(plain) {
+                    return None;
+                }
+                let ids: Vec<String> = ids
+                    .iter()
+                    .map(|id| String::from_utf8_lossy(id).into_owned())
+                    .collect();
+                content.push_str(&format!(" alpn={}", ids.join(",")));
+            }
+            SvcParam::Port(port) => content.push_str(&format!(" port={port}")),
+            SvcParam::Ipv4Hint(addrs) if !addrs.is_empty() => {
+                let addrs: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+                content.push_str(&format!(" ipv4hint={}", addrs.join(",")));
+            }
+            SvcParam::Mandatory(keys) if !keys.is_empty() => {
+                let names = keys
+                    .iter()
+                    .map(|key| match key {
+                        1 => Some("alpn"),
+                        3 => Some("port"),
+                        4 => Some("ipv4hint"),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                content.push_str(&format!(" mandatory={}", names.join(",")));
+            }
+            _ => return None,
+        }
+    }
+    Some(Encoded::content(content))
+}
+
+/// True for a host name that reads as an IPv4 address without its trailing dot
+/// (`192.0.2.1.`): the provider refuses such an MX exchange or NS target (module
+/// documentation).
+fn like_address(name: &TargetName) -> bool {
+    let text = name.as_str();
+    text.strip_suffix('.')
+        .unwrap_or(text)
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok()
+}
+
+/// [`host`], and `.` for the root.
+fn host_or_root(name: &TargetName) -> Option<String> {
+    if name.is_root() {
+        Some(".".to_owned())
+    } else {
+        host(name)
+    }
 }
 
 /// A host name as `content`: without its trailing dot; `None` for the root and for a name whose
@@ -457,12 +625,17 @@ pub(crate) struct Handle {
     prio: Option<u16>,
 }
 
-/// What the read hands to every write: what else is at the name, and the `content` of every
-/// record of the operation's type there.
+/// What the read hands to every write: what else is at the name, the `content` of every record
+/// of the operation's type there and the record identified by each, and the records the
+/// operation changed in place (a priority change, see [`PerRecord::create`]).
 #[derive(Clone, Debug)]
 pub(crate) struct ReadContext {
     neighbors: Neighbors,
     contents: Vec<String>,
+    /// The identifier of the record read with each `content`.
+    ids: Vec<(String, Option<u64>)>,
+    /// Records an earlier create of this operation changed in place: their delete is done.
+    edited: Arc<Mutex<Vec<u64>>>,
 }
 
 /// The identifier of a record the layer wants to change or delete.
@@ -473,29 +646,16 @@ fn identifier(record: &Stored<Handle>) -> Result<u64, Error> {
         .ok_or_else(|| protocol("the provider lists the record without an identifier"))
 }
 
-/// The refusal of a plan that creates a record whose `content` another record of the type at
-/// the name has as read (a change of only the priority of an MX or SRV value).
-// Source: the spec, "Error codes", `DUPLICATE_RECORD`: "A record with this exact name, type and
-// content already exists, so nothing was created." Observed against the live API of Porkbun on
-// 2026-12-07: such a create was answered `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`
-// instead (`api::CREATE_ERROR`); either way it is refused. For MX and SRV the priority is not part of
-// `content` (`CreateDnsRequest.prio`), so a value that differs only in its priority would be
-// refused, and the record layer creates before it deletes: the plan could never complete.
-fn same_content() -> Error {
-    Error::InvalidInput {
-        detail: Detail::constant(
-            "the provider refuses a second record with the same name, type and content, and the \
-             priority of an MX or SRV value is not part of its content: delete the rrset first \
-             to change only the priority of a value",
-        ),
-        code: None,
-        maybe_applied: false,
-    }
-}
-
 /// The refusal of a requested set that holds two values with the same `content` (an MX
 /// exchange or an SRV weight, port and target at two priorities): the provider holds one record
 /// per name, type and content, so no order of requests writes it.
+// Source: the spec, "Error codes", `DUPLICATE_RECORD`: "A record with this exact name, type and
+// content already exists, so nothing was created." For MX and SRV the priority is not part of
+// `content` (`CreateDnsRequest.prio`). Observed against the live API of Porkbun on 2026-12-07
+// (a probe of plain requests): a second MX record with the exchange of the first and another
+// priority was refused with `DUPLICATE_RECORD` and the first record's `existingId`; a second
+// TXT record with the content of the first was refused with
+// `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD` (`api::CREATE_ERROR`).
 fn same_content_twice() -> Error {
     Error::InvalidInput {
         detail: Detail::constant(
@@ -549,6 +709,10 @@ impl PerRecord for Porkbun {
     ) -> Result<RecordsRead<Handle, ReadContext>, Error> {
         let (records, neighbors) = self.records_at(zone, name, rtype).await?;
         let contents = records.iter().filter_map(|r| r.content.clone()).collect();
+        let ids = records
+            .iter()
+            .filter_map(|r| r.content.clone().map(|content| (content, r.id())))
+            .collect();
         let records = records
             .iter()
             .map(|record| Stored {
@@ -568,6 +732,8 @@ impl PerRecord for Porkbun {
             context: ReadContext {
                 neighbors,
                 contents,
+                ids,
+                edited: Arc::new(Mutex::new(Vec::new())),
             },
             records,
         })
@@ -612,9 +778,9 @@ impl PerRecord for Porkbun {
         if requested.windows(2).any(|pair| pair.first() == pair.get(1)) {
             return Err(same_content_twice());
         }
-        if created.iter().any(|c| context.contents.contains(c)) {
-            return Err(same_content());
-        }
+        // A create whose `content` a record read has is a change of only the priority of an MX
+        // or SRV value: that record is deleted by the plan (it is not kept, or the set would hold
+        // the content twice), and `create` changes it in place instead.
         Ok(())
     }
 
@@ -623,20 +789,55 @@ impl PerRecord for Porkbun {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-        _context: &ReadContext,
+        context: &ReadContext,
         data: &RecordData,
         ttl: SetTtl,
     ) -> Result<(), Error> {
         let encoded = encode(rtype, data).ok_or_else(not_sendable)?;
         let type_name = rtype.to_string();
+        let ttl = create_ttl(
+            ttl.resolve(RrsetTtl::Explicit(Ttl::clamped(self.ttl))),
+            self.ttl,
+        );
+        // A record read with this `content`, which the plan deletes (`check_plan`): only the
+        // priority of an MX or SRV value changes. The provider holds one record per name, type
+        // and content, so a create would be refused; the record is edited in place, and its
+        // delete later in the plan is then done.
+        // Observed against the live API of Porkbun on 2026-12-07 (a probe of plain requests): a
+        // second MX record with the exchange of the first was refused with `DUPLICATE_RECORD`,
+        // and an edit of the first with only a new `prio` was taken and served with it.
+        if let Some((_, id)) = context.ids.iter().find(|(c, _)| *c == encoded.content) {
+            let id =
+                id.ok_or_else(|| protocol("the provider lists the record without an identifier"))?;
+            let edit = RecordEdit {
+                name: relative(name, zone)?,
+                rtype: &type_name,
+                content: &encoded.content,
+                ttl: Some(ttl),
+                prio: encoded.prio,
+            };
+            return match self.api.edit(zone, id, &edit).await? {
+                Written::Done => {
+                    context
+                        .edited
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(id);
+                    Ok(())
+                }
+                Written::Gone => Err(Error::Conflict {
+                    detail: Detail::constant(
+                        "the record was removed between the read and the change of its priority",
+                    ),
+                    maybe_applied: false,
+                }),
+            };
+        }
         let record = NewRecord {
             name: relative(name, zone)?,
             rtype: &type_name,
             content: &encoded.content,
-            ttl: create_ttl(
-                ttl.resolve(RrsetTtl::Explicit(Ttl::clamped(self.ttl))),
-                self.ttl,
-            ),
+            ttl,
             prio: encoded.prio,
         };
         match self.api.create(zone, &record).await? {
@@ -725,10 +926,21 @@ impl PerRecord for Porkbun {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-        _context: &ReadContext,
+        context: &ReadContext,
         record: &Stored<Handle>,
     ) -> Result<(), Error> {
-        match self.api.delete(zone, identifier(record)?).await? {
+        let id = identifier(record)?;
+        // Changed in place by a create of this operation (a priority change): it holds a
+        // requested value now.
+        if context
+            .edited
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&id)
+        {
+            return Ok(());
+        }
+        match self.api.delete(zone, id).await? {
             Written::Done => Ok(()),
             // The record is gone, or the domain is and was created again with the value under
             // a new identifier. Only a new read tells them apart (the record layer's rule for a
@@ -970,17 +1182,15 @@ mod tests {
     #[test]
     fn values_without_an_established_encoding_are_not_sent() {
         for (rtype, text) in [
-            (RecordType::MX, "0 ."),
-            (RecordType::SRV, "0 0 0 ."),
             (RecordType::CNAME, "a\\.b.example.net."),
+            (RecordType::MX, "10 192.0.2.1."),
+            (RecordType::NS, "192.0.2.1."),
             (RecordType::TXT, "\"\""),
-            (RecordType::TXT, "\"tab\\009\""),
-            (RecordType::TXT, "\"del\\127\""),
-            (RecordType::TXT, "\"latin1 \\233\""),
-            (RecordType::CAA, "0 issue \";\""),
-            (RecordType::CAA, "0 issue \"ca.example.net; account=1\""),
             (RecordType::CAA, "0 issue \"\""),
-            (RecordType::CAA, "0 contactemail \"a@example.org\""),
+            (RecordType::CAA, "0 issue \"say \\\"hi\\\"\""),
+            (RecordType::CAA, "0 issue \"tab\\009\""),
+            (RecordType::HTTPS, "1 . alpn=H2"),
+            (RecordType::SVCB, "1 . ipv6hint=2001:db8::1"),
             (RecordType::PTR, "host.example.net."),
         ] {
             assert!(
@@ -1024,10 +1234,126 @@ mod tests {
             assert!(got.is_canonical(), "{content}");
             assert_eq!(got.as_str(), canonical, "{content}");
         }
-        for content in ["trailing\\", "short\\19", "big\\256", "\"open"] {
+        // The forms the probe of 2026-12-07 tried (module documentation, "TXT content").
+        for (content, canonical) in [
+            ("a\\qb", "\"aqb\""),
+            ("a\\", "\"a\""),
+            ("a\\1b", "\"a1b\""),
+            ("a\\999b", "\"a\\231b\""),
+            ("\"abc", "\"\\\"abc\""),
+            ("abc\"", "\"abc\\\"\""),
+            ("\"a\" b \"c\"", "\"abc\""),
+            ("\"a\\qb\"", "\"aqb\""),
+            ("\"a\\999b\"", "\"a\\231b\""),
+            ("\"a\\001b\"", "\"a\\001b\""),
+            ("a\tb", "\"a\\009b\""),
+            ("\"\\200\"", "\"\\200\""),
+        ] {
             let got = read(RecordType::TXT, content, serde_json::Value::Null);
-            assert!(!got.is_canonical(), "{content}");
-            assert_eq!(got.as_str(), content);
+            assert!(got.is_canonical(), "{content}");
+            assert_eq!(got.as_str(), canonical, "{content}");
+        }
+    }
+
+    /// Values the probe of 2026-12-07 showed the provider to store and serve as written, in the
+    /// form the client sends.
+    #[test]
+    fn values_observed_on_2026_12_07_are_sent() {
+        for (rtype, text, content, prio) in [
+            (RecordType::MX, "0 .", ".", Some(0)),
+            (RecordType::SRV, "0 0 0 .", "0 0 .", Some(0)),
+            (RecordType::TXT, "\"a\\001b\"", "\"a\\001b\"", None),
+            (RecordType::TXT, "\"\\200\"", "\"\\200\"", None),
+            (
+                RecordType::CAA,
+                "0 issue \"ca.example.net; account=1\"",
+                "0 issue \"ca.example.net; account=1\"",
+                None,
+            ),
+            (
+                RecordType::CAA,
+                "0 issue \"ca example net\"",
+                "0 issue \"ca example net\"",
+                None,
+            ),
+            (
+                RecordType::CAA,
+                "0 issue \"ca\\\\example\"",
+                "0 issue \"ca\\\\example\"",
+                None,
+            ),
+            (
+                RecordType::CAA,
+                "0 issuemail \"ca.example.net\"",
+                "0 issuemail \"ca.example.net\"",
+                None,
+            ),
+            (
+                RecordType::CAA,
+                "0 contactemail \"security@example.net\"",
+                "0 contactemail \"security@example.net\"",
+                None,
+            ),
+            (
+                RecordType::SSHFP,
+                "1 1 0123456789ABCDEF0123456789ABCDEF01234567",
+                "1 1 0123456789abcdef0123456789abcdef01234567",
+                None,
+            ),
+            (RecordType::HTTPS, "1 . alpn=h2", "1 . alpn=h2", None),
+            // 2026-12-08.
+            (RecordType::TXT, "\"a\\000b\"", "\"a\\000b\"", None),
+            (
+                RecordType::CAA,
+                "0 issuevmc \"ca.example.net\"",
+                "0 issuevmc \"ca.example.net\"",
+                None,
+            ),
+            (
+                RecordType::CAA,
+                "0 issue \"caf\\195\\169\"",
+                "0 issue \"caf\\195\\169\"",
+                None,
+            ),
+            (
+                RecordType::HTTPS,
+                "0 svc.example.net.",
+                "0 svc.example.net.",
+                None,
+            ),
+            (
+                RecordType::HTTPS,
+                "1 . ipv4hint=192.0.2.1",
+                "1 . ipv4hint=192.0.2.1",
+                None,
+            ),
+            (
+                RecordType::SVCB,
+                "1 svc.example.net. mandatory=port port=8443",
+                "1 svc.example.net. mandatory=port port=8443",
+                None,
+            ),
+            (
+                RecordType::SVCB,
+                "1 svc.example.net. port=8443",
+                "1 svc.example.net. port=8443",
+                None,
+            ),
+        ] {
+            let encoded = encode(rtype, &data(rtype, text)).unwrap();
+            assert_eq!(
+                encoded,
+                Encoded {
+                    content: content.to_owned(),
+                    prio
+                },
+                "{rtype} {text}"
+            );
+            // Read back through the same fields, the value is the same.
+            let prio = prio.map_or(serde_json::Value::Null, |p| {
+                serde_json::json!(p.to_string())
+            });
+            assert_eq!(read(rtype, content, prio), data(rtype, text), "{rtype}");
         }
     }
 

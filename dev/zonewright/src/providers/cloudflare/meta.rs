@@ -75,28 +75,34 @@ const CAPABILITIES: Capabilities = Capabilities {
     delete_rrset: true,
     add_txt_value: true,
     remove_txt_value: true,
-    // The types whose fields the provider's documentation or dns-update establish for reading
-    // and writing (the client's `records.rs`). SSHFP, HTTPS, SVCB and the other types the API
-    // knows appear in a listing only. The API has no SOA record.
+    // The types whose fields the provider's documentation or dns-update establish, or that were
+    // observed against the live API, for reading and writing (the client's `records.rs`):
+    // SSHFP, HTTPS and SVCB since a probe of 2026-12-08. The other types the API knows (CERT,
+    // DNSKEY, DS, LOC, NAPTR, OPENPGPKEY, SMIMEA, URI) appear in a listing only: the record model
+    // holds them in the generic form, which the client cannot turn into the API's fields. The
+    // API has no SOA record.
     record_types: TypeSet::Listed(&[
         RecordType::A,
         RecordType::AAAA,
         RecordType::CAA,
         RecordType::CNAME,
+        RecordType::HTTPS,
         RecordType::MX,
         RecordType::NS,
         RecordType::PTR,
         RecordType::SRV,
+        RecordType::SSHFP,
+        RecordType::SVCB,
         RecordType::TLSA,
         RecordType::TXT,
     ]),
     // Every listed type can be written; the apex NS set is refused by the record layer.
     read_only_types: &[],
-    // Observed against the live API of Cloudflare on 2026-12-06 (the client's `records.rs`,
-    // "TXT content"): quoted content is read by zone-file rules, so a value with a space, a
-    // `"`, a `\` or UTF-8 text outside ASCII is written in quoted strings with escapes, at
-    // both levels. What was not observed (an empty value, control octets, octets above 0x7E
-    // that are not UTF-8 text or in a value of more than 255 octets) is refused.
+    // Observed against the live API of Cloudflare on 2026-12-06, 2026-12-07 and 2026-12-08 (the client's
+    // `records.rs`, "TXT content"): quoted content is read by zone-file rules, so every value is
+    // written in quoted strings with escapes, at both levels, control octets, octets that are
+    // not UTF-8, a zero octet and long text outside ASCII included. An empty value, which the
+    // API refuses, is refused.
     txt_plain_only: false,
     // Every value is a record of its own; requests name only our records (design section 3.5).
     txt_values: ValueGuarantee::PerValue,
@@ -116,5 +122,7 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    check_and_list_zones_cancel_safe: true,
+    staged_changes: false,
     provider_added_records: &[],
 };

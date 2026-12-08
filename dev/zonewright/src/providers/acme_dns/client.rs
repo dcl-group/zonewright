@@ -29,6 +29,7 @@ use crate::provider::{
 use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
+use crate::stop;
 
 use super::api::{self, Api};
 use super::config::{self, AcmeDnsConfig, AcmeDnsCredentials, Registration};
@@ -172,18 +173,37 @@ impl AcmeDns {
             ));
         };
 
-        let _guard = self.locks.lock(name).await;
+        let _guard = self.locks.lock(name).await?;
         let server = self.api.server();
         // Wait out the pace before anything is recorded: a future dropped while it waits leaves
         // no trace in the memory.
         if let Some(at) = self.state.pace(server, name) {
-            tokio::time::sleep_until(at).await;
+            stop::interruptible(stop::at::PACING, tokio::time::sleep_until(at)).await?;
         }
+        // The last safe point (design section 3.9): from `begin` to `finish` the memory records a
+        // send, and an outcome of `Unknown` must never stand for a stop. The store itself is a
+        // write, which is never abandoned in flight.
+        stop::point(stop::at::WRITE)?;
+        stop::settling(|| self.send(server, name, registration, text))
+            .await
+            .map(|()| AddOutcome::Accepted)
+            .map_err(SendError::into_error)
+    }
+
+    /// The send of [`Provider::add_txt_value`] once the pace is waited out: records it in the
+    /// memory, stores the value and records the outcome.
+    async fn send(
+        &self,
+        server: &str,
+        name: &DomainName,
+        registration: &Registration,
+        text: &str,
+    ) -> Result<(), SendError> {
         let begin = self.state.begin(server, name, text, Instant::now());
         if !begin.send {
             // This process sent the value recently (or an unconfirmed send is still pending next
             // to a live neighbor): a repeat would be written into the other slot.
-            return Ok(AddOutcome::Accepted);
+            return Ok(());
         }
         if begin.displaced.is_some() {
             // An explicit target, like every other event of the crate: without one the target
@@ -204,8 +224,6 @@ impl AcmeDns {
         self.state
             .finish(server, name, text, outcome, begin.displaced, Instant::now());
         result
-            .map(|()| AddOutcome::Accepted)
-            .map_err(SendError::into_error)
     }
 }
 
@@ -398,6 +416,7 @@ mod tests {
         });
         assert!(!refused(&transient));
         let rejected = SendError::answered(Error::Rejected {
+            reason: None,
             status: Some(400),
             detail: Detail::constant("bad value"),
             code: None,

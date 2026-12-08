@@ -1,7 +1,7 @@
 //! Mock of the EdgeCenter DNS API (DNS API v2, a fork of Gcore's).
 //!
 //! The API, its sources and the answers this mock invents where the documentation is silent are
-//! described in the shared core, which the Gcore mock ([`crate::gcore`]) runs too, with Gcore's
+//! described in the shared core, which the Gcore mock (`crate::gcore`) runs too, with Gcore's
 //! answers. EdgeCenter's own, from its Swagger document
 //! <https://api.edgecenter.ru/dns/docs/swagger-en.yaml> ("the EdgeCenter spec"):
 //!
@@ -45,7 +45,7 @@
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records (enabled
 //! records, in every zone) through [`EdgeCenterMock::changes`], and a
-//! [`link`](crate::link::link) serves them over DNS. The `enabled` flag of a zone does not change
+//! `link::link` serves them over DNS. The `enabled` flag of a zone does not change
 //! what is published. [`Control::reset`] returns the mock to its seed.
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -73,6 +73,7 @@ pub(crate) static FLAVOR: Flavor = Flavor {
     default_ttl: 300,
     zero_ttl_is_default: false,
     max_ttl: u32::MAX,
+    gcore_observed: false,
 };
 
 /// A running EdgeCenter mock. Dereferences to its [`MockServer`] for the request log and the

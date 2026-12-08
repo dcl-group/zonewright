@@ -57,6 +57,12 @@ still in flight at the provider: a client keeps no record of its calls, and noth
 (section 13.3, decision 114). An application waits for the call instead of dropping it, or reads the
 rrset and repeats the write.
 
+Stopping a call is the alternative to dropping it (section 3.9): under a `StopSignal` a call ends
+only at a safe point, never abandons a write in flight, finishes the settling sections it is in
+(nic.ru's edit and commit), and returns `Error::Stopped` with `maybe_applied` as for any error. It
+is the way to bound a call at nic.ru, where a drop is not safe, and at least as safe as a drop at
+the same point everywhere else.
+
 ### 3.3 Per-name serialization
 
 All mutating operations on one owner name are serialized inside a process (hard rule 2).
@@ -77,8 +83,10 @@ All mutating operations on one owner name are serialized inside a process (hard 
   edits between staging and commit, and refuse a zone with staged changes that are not under a
   confirmed mark of this process (section 11.3).
 - Waiting for the lock has no timeout of its own. Its length is bounded by the bounded duration of
-  the operations ahead (section 3.7). An application that wants a deadline wraps the call in its own
-  timeout; dropping the future is safe (section 3.2).
+  the operations ahead (section 3.7). The wait is a safe point (section 3.9): a call under a
+  `StopSignal` that is stopped while it queues returns `Error::Stopped` with `maybe_applied` false,
+  since the lock is taken before any request; the holder is not affected unless it shares the
+  signal. Dropping the waiting future is safe too (section 3.2).
 
 What this does and does not guarantee:
 
@@ -223,15 +231,15 @@ several records with the same value, removal removes all of them.
 How "never overwrite, never delete a foreign value" is achieved depends on the native unit, and with
 it what holds across processes:
 
-| Native unit                                                                                          | Add                                                               | Remove                                                      | Against a concurrent writer outside this process                                                                                                                                                                                                               |
-| ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Individual records with identifiers                                                                  | read the name's TXT records; create one record                    | read; delete the records with that value by identifier      | Foreign values are never part of a request, so they cannot be lost. A duplicate of our value is possible. A provider with a zone-wide commit and rollback (nic.ru) can still publish or discard edits another writer staged but did not commit (section 11.3). |
-| Rrset with value-level add/remove calls (Hetzner, Gandi)                                             | read; ask the provider to add the value                           | read; ask the provider to remove the value                  | Same as above                                                                                                                                                                                                                                                  |
-| Rrset replaced whole, with a conditional write (Route 53, Yandex Cloud, Azure DNS, Google Cloud DNS) | read; write old set + value, conditional on the old set           | read; write old set − value (or delete), conditional        | The provider rejects the write if the rrset changed; the client returns `Error::Conflict`                                                                                                                                                                      |
-| Rrset replaced whole, no conditional write (Selectel v2, Beget, deSEC, Gcore, EdgeCenter)            | read; write old set + value                                       | read; write old set − value (or delete)                     | A value another process adds between the read and the write is lost. Not detectable                                                                                                                                                                            |
-| Rrset replaced whole, no conditional write, re-read first (Cloud.ru)                                 | read; modify; read again and compare; write                       | same; a sole value is re-read immediately before the delete | The window shrinks to one request but does not close. A detected change is `Error::Conflict`                                                                                                                                                                   |
-| DNS UPDATE (RFC 2136)                                                                                | read by query; send "add this RR"                                 | read; send "delete this RR"                                 | The server applies the single-RR change; other RRs are not in the message                                                                                                                                                                                      |
-| Add-only slots (acme-dns)                                                                            | send the value unless this process already sent it (section 11.3) | not possible                                                | Not applicable                                                                                                                                                                                                                                                 |
+| Native unit                                                                                          | Add                                                                                           | Remove                                                      | Against a concurrent writer outside this process                                                                                                                                                                                                               |
+| ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Individual records with identifiers                                                                  | read the name's TXT records; create one record                                                | read; delete the records with that value by identifier      | Foreign values are never part of a request, so they cannot be lost. A duplicate of our value is possible. A provider with a zone-wide commit and rollback (nic.ru) can still publish or discard edits another writer staged but did not commit (section 11.3). |
+| Rrset with value-level add/remove calls (Hetzner, Gandi)                                             | read; ask the provider to add the value                                                       | read; ask the provider to remove the value                  | Same as above                                                                                                                                                                                                                                                  |
+| Rrset replaced whole, with a conditional write (Route 53, Yandex Cloud, Azure DNS, Google Cloud DNS) | read; write old set + value, conditional on the old set                                       | read; write old set − value (or delete), conditional        | The provider rejects the write if the rrset changed; the client returns `Error::Conflict`                                                                                                                                                                      |
+| Rrset replaced whole, no conditional write (Selectel v2, Beget, deSEC, Gcore, EdgeCenter)            | read; write old set + value                                                                   | read; write old set − value (or delete)                     | A value another process adds between the read and the write is lost. Not detectable                                                                                                                                                                            |
+| Rrset replaced whole, no conditional write, re-read first (Cloud.ru)                                 | read; modify; read again and compare; write                                                   | same; a sole value is re-read immediately before the delete | The window shrinks to one request but does not close. A detected change is `Error::Conflict`                                                                                                                                                                   |
+| DNS UPDATE (RFC 2136)                                                                                | read by query (records found: is the name in use, or a wildcard's answer); send "add this RR" | read; send "delete this RR"                                 | The server applies the single-RR change; other RRs are not in the message                                                                                                                                                                                      |
+| Add-only slots (acme-dns)                                                                            | send the value unless this process already sent it (section 11.3)                             | not possible                                                | Not applicable                                                                                                                                                                                                                                                 |
 
 Rules common to all of them:
 
@@ -421,15 +429,87 @@ Every network call has a timeout, retries are bounded (section 5.3), and polling
   provider's own name servers, and only those. The other four report that an action, a change or an
   operation is done, and their sources say nothing of name servers.
 
-The worst-case duration of one operation is therefore a sum of bounded terms: lock wait, at most
+The worst-case duration of one operation in isolation is therefore a sum of bounded terms: at most
 three attempts of each idempotent request at `request_timeout` each plus back-off (a token exchange
 made during a poll included), one attempt of each status request, pacing delays (section 5.7), and
 the waits between the polls: one fewer than the maximum number of polls, each the interval or, after
 a poll whose answer states a wait (a rate-limit answer or a 503), that wait of up to 30 s when it is
 longer. With the default intervals that is at most 59 or 119 waits of 30 s, 29.5 or 59.5 minutes,
-when every poll is told to wait; the rustdoc of the five settings states the figures. The crate does
-not impose a single deadline on top, because cutting an operation at an arbitrary point is exactly
-what the caller can already do by dropping the future.
+when every poll is told to wait; the rustdoc of the five settings states the figures. A call in a
+process with other calls is not bounded by that sum: the per-name lock, nic.ru's zone lock, the
+pacing gate and the token cache queue it behind any number of other calls, each with its own bound.
+
+What the crate guarantees is the bound a stop enforces (section 3.9; section 13.3, decision 26): a
+call under a `StopSignal` that fires a time `D` after the call started returns by `D + g + T`, `g`
+the grace period and `T` the longest single attempt (`request_timeout`;
+`connect_timeout + request_timeout` for RFC 2136). Lock queues, pacing, token waits, repeats and
+their waits, polling and paging are cut by the stop or happen before it. Without a grace period, `g`
+is replaced by the client's longest settling section, the tail below.
+
+The bounds in isolation and the tails after a stop without a grace period are computed by a private
+calculator from the constants the code uses (`src/bounds.rs`, nic.ru's chains in
+`src/providers/nicru/bounds.rs`), held to the code by a request-count test that forces the worst
+path of an operation against the mock and compares the requests per endpoint with the calculator's
+chain, and rendered into the table below, which a test compares with this document. Terms: `T`
+`request_timeout`; `P` the client's pacing interval; `a = P + T`, one attempt; `w` the two waits
+between three attempts, the longest back-off (0.625 s and 1.25 s, 1.875 s together) or, when the
+provider states waits, 30 s each; `A = 3a + w`, a request the transport repeats; `F = A`, a token
+exchange. nic.ru: `G` a listing and `N` a request sent once (an edit, a commit, a rollback); with
+the cached token valid `G = A` and `N = a`; strictly a token exchange can happen inside every send
+and a listing answered with error 4097 is sent once more with a new token, so `G = 2(F + A)` and
+`N = F + a`. Lock queues and pacing contention are excluded. Figures at the defaults (`T` 30 s, `P`
+500 ms):
+
+<!-- bounds:nicru:begin -->
+
+| Operation                              | Bound                                    | Cached token, back-off | Cached token, stated waits | Strict, back-off       | Strict, stated waits   |
+| -------------------------------------- | ---------------------------------------- | ---------------------- | -------------------------- | ---------------------- | ---------------------- |
+| `add_txt_value`                        | `4G + 10N + 1.8 s`                       | 680.3 s (11 min 20 s)  | 912.8 s (15 min 13 s)      | 2734.6 s (45 min 35 s) | 4245.8 s (70 min 46 s) |
+| `remove_txt_value`, one record         | `4G + 10N + 1.8 s`                       | 680.3 s (11 min 20 s)  | 912.8 s (15 min 13 s)      | 2734.6 s (45 min 35 s) | 4245.8 s (70 min 46 s) |
+| `remove_txt_value`, two records        | `4G + 14N + 2.4 s`                       | 802.9 s (13 min 23 s)  | 1035.4 s (17 min 15 s)     | 3230.7 s (53 min 51 s) | 4974.4 s (82 min 54 s) |
+| `set_rrset`, `delete_rrset`, one edit  | `max(4G + 7N + 1.2 s, 3G + 10N + 1.8 s)` | 588.2 s (9 min 48 s)   | 820.7 s (13 min 41 s)      | 2362.3 s (39 min 22 s) | 3699.2 s (61 min 39 s) |
+| `set_rrset`, `delete_rrset`, two edits | `max(4G + 8N + 1.2 s, 3G + 11N + 1.8 s)` | 618.7 s (10 min 19 s)  | 851.2 s (14 min 11 s)      | 2486.2 s (41 min 26 s) | 3881.2 s (64 min 41 s) |
+| `get_rrset`, `list_rrsets`             | `2G + 6N + 1.2 s`                        | 371.0 s (6 min 11 s)   | 487.2 s (8 min 7 s)        | 1491.5 s (24 min 52 s) | 2305.2 s (38 min 25 s) |
+| `list_zones`                           | `G`                                      | 93.4 s (1 min 33 s)    | 151.5 s (2 min 32 s)       | 373.5 s (6 min 14 s)   | 606.0 s (10 min 6 s)   |
+| `check`                                | `F + G`                                  | 186.8 s (3 min 7 s)    | 303.0 s (5 min 3 s)        | 466.9 s (7 min 47 s)   | 757.5 s (12 min 38 s)  |
+| Tail after a stop, TXT                 | `2G + 7N + 1.2 s`                        | 401.5 s (6 min 42 s)   | 517.7 s (8 min 38 s)       | 1615.3 s (26 min 55 s) | 2487.2 s (41 min 27 s) |
+| Tail after a stop, record level        | `max(2G + 4N + 0.6 s, G + 7N + 1.2 s)`   | 309.4 s (5 min 9 s)    | 425.6 s (7 min 6 s)        | 1243.1 s (20 min 43 s) | 1940.6 s (32 min 21 s) |
+
+<!-- bounds:nicru:end -->
+
+The other clients have one general formula and no table of their own (section 13.3, decision 137). A
+call of `s` steps, each a request with up to `n` attempts (three for a request the transport
+repeats, one for a request sent once), is bounded in isolation by
+`s × (n × (P + request_timeout) + w)`, with `w` the back-off between attempts (1.875 s for three
+attempts; up to 60 s when the provider states waits). The steps are the zone lookup (where it is not
+cached), the pages of the read, the writes, a token exchange where one is due (itself a request of
+three attempts), and, at an asynchronous provider, the looks at the provider-side operation with the
+waits between them (`max_polls` looks, `max_polls − 1` waits of at most `max(interval, 30 s)`). RFC
+2136 counts `connect_timeout + request_timeout` per attempt, and its read is two steps when it finds
+records: the query and the prerequisite-only UPDATE that tells records at the name from a wildcard's
+answer (section 13.4, item 23), a read that is cut in flight. After a stop without a grace period a
+call of these clients returns within the attempt in flight (`T`), except where a settling section
+follows: the replacement of a record of a single-record type by a delete and a create (reg.ru: the
+delete with its read-back and the create, `3(P + T)`), OVHcloud's closing refresh (the write in
+flight and the refresh, which the transport repeats: `T + 3(P + T) + w`), and Timeweb Cloud's create
+at a new subdomain (the subdomain and the create: `2(P + T)`). With a grace period the bound is
+`D + g + T`, except that the single-record replacement, once its delete has started, completes its
+create whatever the grace period (rule 6). These terms count the section's own requests. Inside a
+section the stop does not cut (any settling without a grace period, the single-record replacement
+past it), an attempt also waits, uncut, at the client's pacing gate (section 5.7) behind the
+requests of the client's other calls queued there, and for a token another call is exchanging (up to
+three attempts, paced the same way). A call sends one request at a time, so with at most `c` calls
+of one client at a time each such attempt waits up to `(c − 1) × I` more at the gate, `I` the
+client's `min_request_interval_ms` (deSEC: `min_write_interval_ms`, per domain; reg.ru 3 s by
+default: 27 s per attempt with ten calls at once), and, at a client that exchanges a token (nic.ru),
+for up to `c − 1` exchanges of other calls, each of up to three attempts paced the same way. The
+crate does not bound `c`: an application that needs a bounded tail limits the calls it makes at once
+through one client. Letting the uncut requests pass the queue was considered and not done: the token
+exchange such a request may wait for is another call's and queues at the same gate, so a priority
+lane would have to reach the token cache too, and cutting these waits would bring back the name left
+without its record that rule 6 exists to prevent. Every client but nic.ru is cancel-safe: an
+application may as well bound its calls from outside, by a timeout around the call, and repeat the
+call later.
 
 ### 3.8 Zone identifiers and stale caches
 
@@ -475,3 +555,124 @@ identifier can go stale when a zone is deleted and created again.
   name addresses the zone): an entry that a listing repeats, as a paged listing can while zones are
   created, is one zone. The rules that do decide, the setting that selects, and the clients this
   applies to are in section 11.3. Clients whose API addresses a zone by its name have no such case.
+
+### 3.9 Stopping a call at a safe point
+
+An application ends a call early without dropping it through a `StopSignal` (a signal, an optional
+deadline given as a `Duration`, an optional grace period) and the view `Stoppable<'_, P>`, which
+implements `Provider` and runs every call of the client under the signal (section 2.6; section 13.3,
+decisions 26 and 137). A call is its future and the crate hands no work to another task, so the stop
+reaches the code inside a call as the record of applied writes does: the view puts a scope in a
+thread-local slot around every poll of the call's future (`src/stop.rs`), and the code that waits,
+reads or is about to take a step looks at it. Without a view every check is a no-op.
+
+Terms. The signal has _fired_ once `stop()` was called or the deadline passed; the _fire instant_ is
+the earlier of the two. A _write_ is a request whose `Request::changes_state()` is true, or an RFC
+2136 UPDATE. A _settling section_ is a region a client enters where an interruption would leave a
+state it does not accept at its next call, or half done a change it has committed itself to; the
+list is closed (below). A _safe point_ is a place where a call checks the stop and may end: outside
+settling sections, the start of the call; every wait the crate makes (the per-name lock, nic.ru's
+zone lock, the pacing gate, the wait for a token, the back-off and stated waits before a repeat, the
+waits between two looks at a provider-side operation, a client's own pauses); every attempt in
+flight of a request that only reads, which is abandoned; the check before every attempt of a request
+in the transport; and the explicit points the layers place: after the read and before the write
+(before Cloud.ru's re-read and after it), before each delete of a per-record removal, before each
+step of a per-record replacement of a type other than a singleton, before the re-run after a
+conflict.
+
+Rules:
+
+1. An attempt in flight of a write is never abandoned.
+2. Outside settling sections, a fired stop ends the call at its next safe point with
+   `Error::Stopped { cause, unsettled: false, detail, maybe_applied }`; the detail is a constant
+   that names the point. A wait, or a read in flight, ends as soon as the signal fires: it is raced
+   against the signal and the deadline. A wait whose lock was free when the stop had already fired
+   is not taken (the stop wins a tie).
+3. The check before an attempt makes a write that was stopped before its first attempt certainly
+   unsent (`SendError::certainly_unsent`); a stop between two attempts of a write the transport
+   repeats keeps the flag of the attempt before.
+4. Inside a settling section the stop is not observed: explicit points are no-ops, and waits and
+   reads run to their end, except as rule 6 says.
+5. A call whose steps all completed returns what it would have returned without the stop, success or
+   error. A call that observed a stop returns `Error::Stopped`, whatever error the code between the
+   safe point and the end of the call made of it (`stop::conclude` in `Call::observe` holds every
+   client to that): its `maybe_applied` is the call's as for any error, its detail the text of the
+   error that ended the call when there is one (a settling that failed), else the safe point. A call
+   that failed for another reason and was settling that failure when the stop fired returns its own
+   error, unless rule 6 cut the settling.
+6. With a grace period, once the fire instant plus the grace has passed, code inside a settling
+   section starts no new attempt: the check before an attempt returns `Stopped`, a pacing or token
+   wait in progress ends, and a client's pauses and repeat loops take their "attempts used up" path
+   at once. An attempt in flight then is not abandoned, a read included. Without a grace period
+   settling runs to its end. One section is exempt: the replacement of a record of a single-record
+   type by a delete and a create (`stop::finishing`): its delete is not started once the grace
+   period has passed, but once started, the delete and the create run to their end, so that a stop
+   never leaves the name without its CNAME, DNAME or SOA, and their waits at the client's pacing
+   gate and for its token are not cut either: they include the client's other calls queued ahead
+   (section 3.7 bounds them by the number of calls of one client at a time: `(c − 1) × I` at the
+   gate per attempt and, at nic.ru, up to `c − 1` token exchanges of other calls). At nic.ru the
+   edits then stay staged and the commit is cut like any other, which `unsettled` reports; nothing
+   is published half done. A Timeweb Cloud section cut by the grace period can leave the subdomain
+   without its record, which a repeat creates. Every wait of the crate for another call (the name
+   and zone locks, the pacing gate, the token cache's slot, a lookup another call is making) goes
+   through `stop::interruptible`; a conformance scan (`every_wait_of_the_crate_is_a_safe_point`)
+   fails on one that does not.
+7. `unsettled` is true only when the call returns with changes of its own that the provider holds
+   unpublished and neither committed nor discarded: at nic.ru, a mark this call set is still in the
+   context; at OVHcloud, a write operation whose closing refresh was cut by the grace period or
+   failed, while the client still owes the zone a refresh (the client keeps that per zone, not per
+   call, so a refresh still owed for an earlier operation of the same client counts as well). Every
+   other client reports false.
+8. The cause is `Signal` when the signal was stopped before the deadline passed, else `Deadline`.
+9. At nic.ru, a record-level call whose edits were all rolled back with a rollback answered with
+   success, with nothing of the `Kept` kind before (a commit, an edit of unknown outcome, a leftover
+   settled), says `maybe_applied: false`, for a stop and for every other error (section 11.3), when
+   a record listing after the rollback shows the published zone as the call's listing found it
+   before its first edit (by the records' identifiers, which the API never reuses). Another writer
+   that committed between an edit and the rollback published the edit; the listing shows it, and the
+   call says `true`.
+10. A call whose first poll finds the stop fired returns `Stopped` and sends nothing; the view
+    checks this itself, so it holds for any `P`. Such a call emits no operation event, like a future
+    never polled; every other stopped call emits its event with the outcome `stopped`.
+11. A view polled inside another view's call observes both: either signal, the earlier deadline, the
+    shorter grace period.
+12. An implementation of `Provider` outside the crate observes only rule 10.
+
+Settling sections (the closed list):
+
+| Where                                    | Section                                                                              | Why                                                                                               |
+| ---------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| per-record replacement of a singleton    | the whole step list, after one safe point; from the delete on, past the grace period | a stop between the delete and the create would leave the name without its CNAME, DNAME or SOA     |
+| nic.ru TXT create and delete             | from the mark to the end: the edit, the commit or the settling of the edit           | a stop after the mark would leave an unconfirmed mark, and the zone refused                       |
+| nic.ru record-level edit                 | the mark and the edit                                                                | the same                                                                                          |
+| nic.ru end of a record-level write       | the commit of the complete change, or the rollback of an incomplete one              | settling: publish a complete change, discard an incomplete one                                    |
+| nic.ru leftovers of an earlier operation | the commit or rollback, after a safe point                                           | the settling sets a mark before its request                                                       |
+| nic.ru `settle_staged`                   | the commit or rollback attempts and the listing after them, after a point            | the error handling of the attempts assumes they ran                                               |
+| acme-dns `add_txt_value`                 | from recording the send to recording its outcome, after a safe point                 | the process memory records a send between the two; an unknown outcome must never stand for a stop |
+| OVHcloud, end of a write operation       | the closing refresh, on success and on the error path                                | the refresh publishes what the call stored, as it would without the stop                          |
+| Timeweb Cloud create at a new subdomain  | from the addition of the subdomain to the record's create, after a point             | the subdomain exists to hold the record                                                           |
+
+OVHcloud's pauses before a record that is not readable yet is read again are safe points; the
+refresh a read sends first, when one is owed, is not in a section (a read has no change of its own
+to publish). RFC 2136's own transport observes the stop as the HTTP transport does: before each
+attempt, in its back-off, and in flight for a query, a zone transfer and an UPDATE of prerequisites
+only (that of `check`, and the probe that tells records at a name from a wildcard's answer), which
+changes nothing and is cut as a read; an UPDATE that changes the zone is never cut, and as a single
+request it needs no section.
+
+What the application may assume after `Error::Stopped` is stated on `Stoppable`: no request of the
+call is in flight at the client; `maybe_applied` false means that nothing the call did changed the
+provider's state and nothing of it is staged; true means that a prefix of the call's steps was
+carried out (per shape: a TXT value may be present; some of the records that held a removed value
+deleted; a whole-set write the old set or the new one, at an asynchronous provider perhaps still
+being applied; a per-record replacement old values with some new ones or new values with some old
+ones, of a singleton the old record or the new one; at nic.ru a prefix of the TXT edits, each
+committed on its own); `unsettled` true means that the zone holds changes of this call that are not
+published: at nic.ru the next operation in the zone in this process settles them or refuses the zone
+(`Rejection::OwnStagedChangesUnknown`), and the application resolves them from its journal with
+`settle_staged` in any process; at OVHcloud the client's next operation in the zone refreshes it,
+and the next write operation in the zone of any client publishes them. Repeating the call converges
+(section 3.2).
+
+Cost without a view: one thread-local read per wait, per attempt and per explicit point. With a
+view: an allocation per call for its scope and per wait for the race.

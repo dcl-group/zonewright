@@ -64,29 +64,40 @@
 //!   listed and served with the 0x01;
 //! - an empty `text` was refused with `NO_PARAM`; texts of 255, 256, 512 and 1024 characters
 //!   were accepted and served (in strings of 255), texts of 2048 and 4096 were refused with
-//!   `TEXT_TOOLONG`. Where between 1025 and 2048 the limit lies was not tried.
+//!   `TEXT_TOOLONG`.
+//!
+//! A fourth probe, on 2026-12-07 (`txt2` and `publish`):
+//!
+//! - the control characters 0x02, 0x1F, 0x7F and a carriage return were listed and served as
+//!   sent; a line feed was dropped, like a tab;
+//! - `café`, a CJK text and a text with an emoji were refused with
+//!   `TEXT_CONTAINS_INVALID_CHARACTERS`;
+//! - 1100 characters were refused with `TEXT_TOOLONG`: the limit is between 1025 and 1099;
+//! - `back\qslash` was listed as sent and served as `backqslash`, `two\\back` was listed as sent
+//!   and served as `two\back`: the name servers read the stored text as a zone file does, a
+//!   backslash escaping the character after it.
 //!
 //! So a DNS-01 value, which has `-` and `_`, is added as it is. The client sends a value of at
-//! least one octet whose octets are all printable ASCII (0x20 to 0x7E) other than `\`, with no
-//! space at either end and not a `"` at both ends, of any length (`records::sendable_txt`); a `"`
-//! inside the value or at one end is sent, and the capabilities do not say `txt_plain_only`. It
-//! refuses before any request:
+//! least one octet whose octets are all printable ASCII (0x20 to 0x7E) or one of the control
+//! characters seen stored and served (0x01, 0x02, 0x0D, 0x1F, 0x7F), with no space at either end
+//! and not a `"` at both ends, of any length (`records::sendable_txt`), each `\` doubled
+//! (`records::txt_text`); a `"` inside the value or at one end is sent, and the capabilities do
+//! not say `txt_plain_only`. It refuses before any request:
 //!
-//! - a value with `\`: the name servers would serve another text than the one asked for;
-//! - a value that begins and ends with `"`, and a value with a space at either end: the API
-//!   stores another text;
-//! - a value with an octet outside printable ASCII: refused by the API for Cyrillic letters, a
-//!   tab is dropped, and of the other control characters only 0x01 was tried;
+//! - a value that begins and ends with `"`, a value with a space at either end, and a value with
+//!   a tab or a line feed: the API stores another text;
+//! - a value with text outside ASCII, which the API refuses, and with another control character,
+//!   which was not tried;
 //! - an empty value, which the API refuses.
 //!
 //! A text longer than the API takes is sent, and the API's refusal (`TEXT_TOOLONG`) is
 //! `Error::InvalidInput`.
 //!
-//! Reading follows from the same observation: listed content with a `\` is not decoded into a
-//! value, because the name servers serve another text than the listing states and the rule
-//! behind that was seen for one text. Such a record is a foreign value that never equals ours
-//! and is never removed by the TXT value operations; the record level carries it as
-//! non-canonical data.
+//! Reading follows the name servers: listed content is read with `\\` as `\` and `\` before a
+//! letter as the letter (`records::txt_unescape`), which is what they serve. Content with a
+//! backslash before anything else was not observed; it is not decoded into a value, so such a
+//! record is a foreign value that never equals ours and is never removed by the TXT value
+//! operations, and the record level carries it as non-canonical data.
 //!
 //! # A text the API does not store
 //!
@@ -121,7 +132,7 @@ use crate::id::ProviderId;
 use crate::locks::NameLocks;
 use crate::meta::Capabilities;
 use crate::name::DomainName;
-use crate::record::{RrsetTtl, Txt, TxtDialect};
+use crate::record::{RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::values::{PerRecord, PerRecordRead, TxtBase, TxtRecord, WriteTtl};
 
@@ -129,11 +140,8 @@ use super::api::TXT;
 use super::client::Regru;
 use super::records::{
     Kind, case_twin, check_removable, is_at, not_stored, removed_more, sendable_txt, shadows,
-    txt_read,
+    txt_read, txt_text, txt_unescape,
 };
-
-/// How a value being added is written.
-const WRITE: TxtDialect = TxtDialect::Raw;
 
 /// The name relative to the zone as the API spells it: `@` for the zone itself.
 // Source: the documentation, 9.11 (`subname`: "@ for the domain itself") and 9.18 (`subdomain`
@@ -167,7 +175,8 @@ impl TxtBase for Regru {
         Err(Error::InvalidInput {
             detail: Detail::constant(
                 "the client sends this provider only TXT values of printable ASCII characters \
-                 without a backslash and without a quote or a space at either end",
+                 and a few observed control characters, without a space at either end and not \
+                 between double quotes",
             ),
             code: None,
             maybe_applied: false,
@@ -218,11 +227,10 @@ impl PerRecord for Regru {
             .map(|rr| {
                 let content = rr.content.unwrap_or_default();
                 TxtRecord {
-                    // Content with a backslash is not the text the name servers serve (module
-                    // documentation): it is not decoded, so it never equals a value of ours.
-                    value: (!content.contains('\\'))
-                        .then(|| txt_read(&content).read(&content))
-                        .flatten(),
+                    // The text the name servers serve (`records::txt_unescape`); content with a
+                    // backslash before anything but a backslash or a letter is not decoded, so
+                    // it never equals a value of ours.
+                    value: txt_unescape(&content).and_then(|text| txt_read(&text).read(&text)),
                     // No TTL is stated or settable: the provider's.
                     ttl: Some(RrsetTtl::ProviderDefault),
                     handle: content,
@@ -241,7 +249,7 @@ impl PerRecord for Regru {
         _ttl: WriteTtl,
     ) -> Result<(), Error> {
         let sub = subdomain(zone, name)?;
-        let text = WRITE.write(value).ok_or(Error::InvalidInput {
+        let text = txt_text(value).ok_or(Error::InvalidInput {
             detail: Detail::constant("the TXT value cannot be written in this dialect"),
             code: None,
             maybe_applied: false,

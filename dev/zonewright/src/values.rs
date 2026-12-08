@@ -33,6 +33,11 @@
 //!   [`Error::Conflict`]; apart from the delete above, nothing else does.
 //!
 //! acme-dns does not use this layer: it has no read (design section 11.3).
+//!
+//! Under a [`StopSignal`](crate::StopSignal) the layer places the explicit safe points of design
+//! section 3.9: after the read and before the write (before the re-read of Cloud.ru and after
+//! it), before each delete of a per-record removal, and before the re-run after a conflict. The
+//! waits and reads inside the client's calls are safe points of the transport.
 
 // Design section 9.2: each client uses one of the three shapes, so builds without
 // `all-providers` allow the unused ones; the build with all providers does not, so that code no
@@ -49,6 +54,7 @@ use crate::name::DomainName;
 use crate::provider::{AddOutcome, RemoveOutcome};
 use crate::record::{RrsetTtl, Txt};
 use crate::redact::Detail;
+use crate::stop;
 
 /// One TXT record as the provider returned it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,9 +378,10 @@ pub(crate) async fn add_per_record<B: PerRecord>(
     ttl: Option<RrsetTtl>,
 ) -> Result<AddOutcome, Error> {
     precheck(backend, Operation::AddTxtValue, zone, name, value, ttl)?;
-    let _guard = backend.locks().lock(name).await;
+    let _guard = backend.locks().lock(name).await?;
     match backend.read(zone, name).await? {
         PerRecordRead::Unavailable => {
+            stop::point(stop::at::WRITE)?;
             backend
                 .create(zone, name, value, WriteTtl::New(ttl))
                 .await?;
@@ -397,6 +404,7 @@ pub(crate) async fn add_per_record<B: PerRecord>(
                     maybe_applied: false,
                 });
             }
+            stop::point(stop::at::WRITE)?;
             if records.is_empty() {
                 backend
                     .create(zone, name, value, WriteTtl::New(ttl))
@@ -419,9 +427,10 @@ pub(crate) async fn remove_per_record<B: PerRecord>(
     value: &Txt,
 ) -> Result<RemoveOutcome, Error> {
     precheck(backend, Operation::RemoveTxtValue, zone, name, value, None)?;
-    let _guard = backend.locks().lock(name).await;
+    let _guard = backend.locks().lock(name).await?;
     match backend.read(zone, name).await? {
         PerRecordRead::Unavailable => {
+            stop::point(stop::at::WRITE)?;
             backend.delete_blind(zone, name, value).await?;
             Ok(RemoveOutcome::Accepted)
         }
@@ -434,6 +443,8 @@ pub(crate) async fn remove_per_record<B: PerRecord>(
                 return Ok(RemoveOutcome::NotPresent);
             }
             for record in &ours {
+                // Before each delete: a stop between two leaves some of the records deleted.
+                stop::point(stop::at::STEP)?;
                 backend.delete(zone, name, record).await?;
             }
             Ok(if ours.len() == records.len() {
@@ -454,11 +465,12 @@ pub(crate) async fn add_value_calls<B: ValueCalls>(
     ttl: Option<RrsetTtl>,
 ) -> Result<AddOutcome, Error> {
     precheck(backend, Operation::AddTxtValue, zone, name, value, ttl)?;
-    let _guard = backend.locks().lock(name).await;
+    let _guard = backend.locks().lock(name).await?;
     let records = backend.read(zone, name).await?;
     if records.iter().any(|record| holds(record, value)) {
         return Ok(AddOutcome::AlreadyPresent);
     }
+    stop::point(stop::at::WRITE)?;
     if records.is_empty() {
         backend.add(zone, name, value, WriteTtl::New(ttl)).await?;
         Ok(AddOutcome::Created)
@@ -477,7 +489,7 @@ pub(crate) async fn remove_value_calls<B: ValueCalls>(
     value: &Txt,
 ) -> Result<RemoveOutcome, Error> {
     precheck(backend, Operation::RemoveTxtValue, zone, name, value, None)?;
-    let _guard = backend.locks().lock(name).await;
+    let _guard = backend.locks().lock(name).await?;
     let records = backend.read(zone, name).await?;
     let ours: Vec<&TxtRecord<B::Handle>> = records
         .iter()
@@ -486,6 +498,7 @@ pub(crate) async fn remove_value_calls<B: ValueCalls>(
     if ours.is_empty() {
         return Ok(RemoveOutcome::NotPresent);
     }
+    stop::point(stop::at::WRITE)?;
     backend.remove(zone, name, &ours).await?;
     Ok(if ours.len() == records.len() {
         RemoveOutcome::RrsetDeleted
@@ -503,11 +516,14 @@ pub(crate) async fn add_whole_set<B: WholeSet>(
     ttl: Option<RrsetTtl>,
 ) -> Result<AddOutcome, Error> {
     precheck(backend, Operation::AddTxtValue, zone, name, value, ttl)?;
-    let _guard = backend.locks().lock(name).await;
+    let _guard = backend.locks().lock(name).await?;
     let mut attempt = 1;
     loop {
         match add_whole_set_once(backend, zone, name, value, ttl).await {
-            Err(Error::Conflict { .. }) if repeat_after_conflict(backend, attempt) => attempt += 1,
+            Err(Error::Conflict { .. }) if repeat_after_conflict(backend, attempt) => {
+                stop::point(stop::at::RERUN)?;
+                attempt += 1;
+            }
             result => return result,
         }
     }
@@ -521,11 +537,14 @@ pub(crate) async fn remove_whole_set<B: WholeSet>(
     value: &Txt,
 ) -> Result<RemoveOutcome, Error> {
     precheck(backend, Operation::RemoveTxtValue, zone, name, value, None)?;
-    let _guard = backend.locks().lock(name).await;
+    let _guard = backend.locks().lock(name).await?;
     let mut attempt = 1;
     loop {
         match remove_whole_set_once(backend, zone, name, value).await {
-            Err(Error::Conflict { .. }) if repeat_after_conflict(backend, attempt) => attempt += 1,
+            Err(Error::Conflict { .. }) if repeat_after_conflict(backend, attempt) => {
+                stop::point(stop::at::RERUN)?;
+                attempt += 1;
+            }
             result => return result,
         }
     }
@@ -559,6 +578,7 @@ async fn reread_unchanged<B: WholeSet>(
     if !backend.reread_before_write() {
         return Ok(());
     }
+    stop::point(stop::at::WRITE)?;
     let again = non_empty(backend.read(zone, name).await?.set)?;
     if again.as_ref().map(|set| &set.snapshot) == prior {
         Ok(())
@@ -579,6 +599,7 @@ async fn add_whole_set_once<B: WholeSet>(
     match non_empty(state.set)? {
         None => {
             reread_unchanged(backend, zone, name, None).await?;
+            stop::point(stop::at::WRITE)?;
             let members = [Member::Added(value)];
             backend
                 .write(zone, name, context, None, &members, WriteTtl::New(ttl))
@@ -596,6 +617,7 @@ async fn add_whole_set_once<B: WholeSet>(
                 .chain(std::iter::once(Member::Added(value)))
                 .collect();
             reread_unchanged(backend, zone, name, Some(&set.snapshot)).await?;
+            stop::point(stop::at::WRITE)?;
             backend
                 .write(
                     zone,
@@ -632,6 +654,7 @@ async fn remove_whole_set_once<B: WholeSet>(
         .map(Member::Kept)
         .collect();
     reread_unchanged(backend, zone, name, Some(&set.snapshot)).await?;
+    stop::point(stop::at::WRITE)?;
     if rest.is_empty() {
         backend.delete(zone, name, context, &set.snapshot).await?;
         Ok(RemoveOutcome::RrsetDeleted)
@@ -708,6 +731,11 @@ mod tests {
         fail_next_write: bool,
         write_delay: Duration,
         unreadable: bool,
+        /// Reads and writes that reached the store.
+        requests: usize,
+        /// Fires the signal when the request with this number (1-based) arrives: a stop while
+        /// that request is in flight.
+        stop_on: Option<(usize, crate::StopSignal)>,
     }
 
     impl Store {
@@ -732,7 +760,18 @@ mod tests {
             texts
         }
 
+        /// Counts a request, and fires the stop when it is the one asked for.
+        fn arrive(&mut self) {
+            self.requests += 1;
+            if let Some((at, stop)) = &self.stop_on
+                && *at == self.requests
+            {
+                stop.stop();
+            }
+        }
+
         fn read(&mut self, name: &DomainName) -> Vec<Rec> {
+            self.arrive();
             self.reads += 1;
             self.log.push("read");
             if let Some((at, text)) = self.foreign_on_read.take() {
@@ -748,6 +787,7 @@ mod tests {
         /// What happens at the provider before any write is applied: a concurrent foreign
         /// change, then an injected failure.
         fn before_write(&mut self, name: &DomainName) -> Result<(), Error> {
+            self.arrive();
             if !self.foreign_before_write.is_empty() {
                 let text = self.foreign_before_write.remove(0);
                 self.insert(name, &text, 600);
@@ -1089,6 +1129,8 @@ mod tests {
             asynchronous: false,
             list_is_transfer: false,
             cancel_safe: true,
+            check_and_list_zones_cancel_safe: true,
+            staged_changes: false,
             provider_added_records: &[],
         }
     }
@@ -1620,6 +1662,190 @@ mod tests {
             assert_eq!(env.texts(), ["foreign"], "{shape:?}");
             assert_eq!(env.locks.len(), 0);
         }
+    }
+
+    /// A stop while each request of an operation is in flight, for every shape (design
+    /// section 3.9): the call returns its normal result or `Error::Stopped`, no request
+    /// follows the one in flight, the store holds the state before, after or a documented
+    /// prefix (some of the records that held a removed value deleted), and a repeat without the
+    /// stop converges. A stop fired before the call sends nothing.
+    #[tokio::test]
+    async fn a_stop_at_every_point_leaves_a_state_a_repeat_converges_from() {
+        #[derive(Clone, Copy, Debug)]
+        enum Op {
+            Add,
+            Remove,
+        }
+        async fn run(env: &Env, op: Op) -> Result<(), Error> {
+            match op {
+                Op::Add => env.add(&txt("ours"), None).await.map(|_| ()),
+                Op::Remove => env.remove(&txt("ours")).await.map(|_| ()),
+            }
+        }
+        for shape in SHAPES {
+            for op in [Op::Add, Op::Remove] {
+                let prepare = || {
+                    let env = Env::new(shape);
+                    env.seed("foreign", 600);
+                    if let Op::Remove = op {
+                        // Two records hold the value at a per-record provider: two deletes.
+                        env.seed("ours", 600);
+                        if shape == Shape::PerRecord {
+                            env.seed("ours", 600);
+                        }
+                    }
+                    env
+                };
+                // The requests of the operation without a stop.
+                let env = prepare();
+                let before = env.texts();
+                run(&env, op).await.unwrap();
+                let after = env.texts();
+                let n = env.store.lock().unwrap().requests;
+                for k in 0..=n {
+                    let env = prepare();
+                    let stop = crate::StopSignal::new();
+                    if k == 0 {
+                        stop.stop();
+                    } else {
+                        env.store.lock().unwrap().stop_on = Some((k, stop.clone()));
+                    }
+                    let result = crate::stop::run(&stop, || run(&env, op)).await;
+                    let made = env.store.lock().unwrap().requests;
+                    let texts = env.texts();
+                    let case = format!("{shape:?} {op:?} stopped at request {k} of {n}");
+                    match result {
+                        Ok(()) => {
+                            assert_eq!(k, n, "{case}");
+                            assert_eq!(texts, after, "{case}");
+                        }
+                        Err(e) => {
+                            assert_eq!(e.kind(), ErrorKind::Stopped, "{case}: {e:?}");
+                            assert_eq!(made, k, "{case}: a request after the stop");
+                            let prefix = texts == ["foreign", "ours"]
+                                && matches!(op, Op::Remove)
+                                && shape == Shape::PerRecord;
+                            assert!(
+                                texts == before || texts == after || prefix,
+                                "{case}: {texts:?}"
+                            );
+                        }
+                    }
+                    env.store.lock().unwrap().stop_on = None;
+                    run(&env, op).await.unwrap();
+                    assert_eq!(env.texts(), after, "{case}: the repeat");
+                    assert_eq!(env.locks.len(), 0, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The explicit safe points of the layer, from its own code: a call of every shape is
+    /// stopped at each point it passes, in turn, and the points stopped at cover every call of
+    /// `stop::point` in this file (a point no scenario reaches, or a point removed, fails the
+    /// test). At each: `Error::Stopped`, nothing after the point, the store before, after or a
+    /// documented prefix, and a repeat converges (design section 3.9).
+    #[tokio::test]
+    async fn every_explicit_point_of_the_layer_is_stopped_at() {
+        #[derive(Clone, Copy, Debug)]
+        enum Op {
+            Add,
+            Remove,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Twist {
+            /// As it is.
+            Plain,
+            /// The per-record read is refused: the blind write.
+            Unreadable,
+            /// Another writer changes the set before the first write: the conditional re-run.
+            Conflict,
+            /// No record at the name: the write creates the set.
+            Empty,
+        }
+        async fn run(env: &Env, op: Op) -> Result<(), Error> {
+            match op {
+                Op::Add => env.add(&txt("ours"), None).await.map(|_| ()),
+                Op::Remove => env.remove(&txt("ours")).await.map(|_| ()),
+            }
+        }
+        let prepare = |shape: Shape, op: Op, twist: Twist| {
+            let env = Env::new(shape);
+            if !matches!(twist, Twist::Empty) {
+                env.seed("foreign", 600);
+            }
+            if let Op::Remove = op {
+                env.seed("ours", 600);
+                if shape == Shape::PerRecord {
+                    env.seed("ours", 600);
+                }
+            }
+            match twist {
+                Twist::Plain | Twist::Empty => {}
+                Twist::Unreadable => env.store.lock().unwrap().unreadable = true,
+                Twist::Conflict => {
+                    env.store.lock().unwrap().foreign_before_write = vec!["late".into()];
+                }
+            }
+            env
+        };
+        let mut scenarios = Vec::new();
+        for shape in SHAPES {
+            for op in [Op::Add, Op::Remove] {
+                scenarios.push((shape, op, Twist::Plain));
+            }
+        }
+        for shape in SHAPES {
+            scenarios.push((shape, Op::Add, Twist::Empty));
+        }
+        for op in [Op::Add, Op::Remove] {
+            scenarios.push((Shape::PerRecord, op, Twist::Unreadable));
+            scenarios.push((Shape::WholeSetConditional, op, Twist::Conflict));
+        }
+        let mut stopped_at = std::collections::BTreeSet::new();
+        for (shape, op, twist) in scenarios {
+            let env = prepare(shape, op, twist);
+            let before = env.texts();
+            let (result, points) =
+                crate::stop::run_probed(&crate::StopSignal::new(), None, || run(&env, op)).await;
+            result.unwrap();
+            let after = env.texts();
+            for j in 0..points.len() {
+                let case = format!("{shape:?} {op:?} {twist:?}, stopped at point {j}");
+                let env = prepare(shape, op, twist);
+                let (result, seen) =
+                    crate::stop::run_probed(&crate::StopSignal::new(), Some(j), || run(&env, op))
+                        .await;
+                let e = result.unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::Stopped, "{case}: {e:?}");
+                assert_eq!(
+                    seen.len(),
+                    j + 1,
+                    "{case}: a point after the one stopped at"
+                );
+                assert_eq!(seen.last(), points.get(j), "{case}");
+                let texts = env.texts();
+                let prefix = texts == ["foreign", "ours"]
+                    && matches!(op, Op::Remove)
+                    && shape == Shape::PerRecord;
+                // The conditional scenario's other writer adds `late` before the first write.
+                let late = texts.iter().any(|t| t == "late");
+                assert!(
+                    texts == before || texts == after || prefix || late,
+                    "{case}: {texts:?}"
+                );
+                stopped_at.insert(seen[j]);
+                env.store.lock().unwrap().foreign_before_write.clear();
+                run(&env, op).await.unwrap();
+            }
+        }
+        let points = crate::stop::points_in(file!(), include_str!("values.rs"));
+        let missed: Vec<_> = points.difference(&stopped_at).collect();
+        assert!(
+            missed.is_empty(),
+            "points no scenario stopped at: {missed:?}"
+        );
+        assert_eq!(stopped_at, points);
     }
 
     #[tokio::test(start_paused = true)]

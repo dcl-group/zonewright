@@ -134,9 +134,10 @@ const CAPABILITIES: Capabilities = Capabilities {
     // enforce that; it stored and served texts with `-`, `_`, spaces, `=`, `:`, `~` and `;`, and
     // a text of 300 characters. A second probe: a `"` inside a text is stored and served as
     // written, a `\` is dropped by the name servers, and quotes around a text are stripped. The
-    // client sends printable ASCII, spaces and `"` inside the text or at one end included,
-    // without `\`, without a space at either end and not with a `"` at both ends (`txt.rs`,
-    // which also has the probe of 2026-12-07), which is more than plain values.
+    // client sends printable ASCII, spaces, `\` (doubled) and `"` inside the text or at one end
+    // included, and the control characters seen stored and served, without a space at either end
+    // and not with a `"` at both ends (`txt.rs`, with the probes of 2026-12-07), which is more
+    // than plain values.
     txt_plain_only: false,
     // Every value is a record of its own, identified by its content and removed by it (design
     // section 3.5).
@@ -150,13 +151,19 @@ const CAPABILITIES: Capabilities = Capabilities {
     // and probe): the add functions of the other types were called without one, a set written
     // without a TTL read back with `RrsetTtl::ProviderDefault`, and both name servers served
     // every record of the probe with a TTL of 86400.
-    // Observed on 2026-12-07 (probe `ttl`): `zone/add_alias` with an undocumented `ttl` field of
-    // 1, 60 or 2147483647 was accepted, the field ignored, and the record served with 86400.
+    // Observed on 2026-12-07 (probes `ttl` and `ttl2`): `zone/add_alias` with an undocumented
+    // `ttl` field of 1, 60 or 2147483647, and `zone/add_txt`, `add_cname`, `add_mx`, `add_ns`,
+    // `add_srv`, `add_caa` and `add_aaaa` with `ttl` 60, were accepted, the field ignored, and
+    // every record served with 86400. On 2026-12-08 (probe `soa`): `zone/update_soa` with `ttl`
+    // `1h` made both name servers serve every record of the zone, and the SOA, with 3600, and was
+    // set back to `1d`; that TTL is the zone's, not an rrset's, so the client does not use it.
     ttl: TtlSupport::NotSettable,
     // The provider's TTL is the only one: records read with it, and a write may ask for it.
     provider_default_ttl: ProviderDefaultTtl::Requestable,
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    check_and_list_zones_cancel_safe: true,
+    staged_changes: false,
     provider_added_records: &[],
 };

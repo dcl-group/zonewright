@@ -2,9 +2,10 @@
 //! cache, create it, replace it, delete it. `txt.rs` (the TXT value layer) and `records.rs` (the
 //! record layer) call these with the API's type name; the rules for each answer live here once.
 //!
-//! - read: `GET …/rrset?name=&rrset_types=`, exact name and type match (the filters match
-//!   substrings), under the zone-ID cache: a `404` with a cached zone ID resolves the zone afresh
-//!   and reads once more (design section 3.8).
+//! - read: `GET …/rrset`, the zone's listing without filters (a filtered read leaves out the
+//!   disabled records of an rrset that also holds enabled ones, observed on 2026-12-08), exact
+//!   name and type match, under the zone-ID cache: a `404` with a cached zone ID resolves the
+//!   zone afresh and reads once more (design section 3.8).
 //! - create: `POST …/rrset` in the zone the read used, sent once. The API answers a create of a
 //!   name and type that exists with `409` (`this_rrset_is_already_exists`; observed, see
 //!   `api.rs`), which the documentation does not list. The client does not rest on that status:
@@ -62,9 +63,14 @@ impl SelectelV2 {
         rtype: &str,
         id: ZoneId,
     ) -> Result<Attempt<Option<Rrset>>, Error> {
-        let unicode = name.to_unicode();
-        let filter = unicode.strip_suffix('.').unwrap_or(&unicode);
-        match self.api.rrsets(zone, &id.id, filter, rtype).await {
+        // Observed against the live API of Selectel on 2026-12-08 (a probe of plain requests,
+        // reads over 126 s): of an rrset with an enabled and a disabled record, a listing
+        // filtered by `name` and `rrset_types` and a `GET` by ID state only the enabled record,
+        // and so did the answer to the create; the listing without filters states both. A
+        // write built on the filtered read would drop the disabled record, which another writer
+        // keeps (design section 3.4), so the rrset is read from the zone's listing: one request
+        // for a zone of up to 1000 rrsets, as many pages as it has otherwise.
+        match self.api.all_rrsets(zone, &id.id).await {
             Ok(rrsets) => Ok(Attempt::Done(rrsets.into_iter().find(|r| {
                 r.rtype == rtype && DomainName::parse(&r.name).as_ref() == Ok(name)
             }))),

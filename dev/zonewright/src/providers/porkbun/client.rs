@@ -54,7 +54,10 @@ use super::config::{self, PorkbunConfig, PorkbunCredentials};
 ///
 /// A zone is read whole, in one answer, by every read of a name and by the record listing; a
 /// zone whose records do not fit the transport's 4 MiB limit cannot be used and fails with
-/// `Error::Protocol`.
+/// `Error::Protocol`. The provider holds at most 2,500 records a zone (the spec's error code
+/// `ZONE_RECORD_LIMIT`); a record of ordinary size took 110 to 160 octets in the answers
+/// observed on 2026-12-07, so such a zone stays near 400 KB, and only many long TXT values could
+/// come near the limit.
 ///
 /// Requests are spaced by `min_request_interval_ms`, 1000 by default: the provider refuses a
 /// faster rate with an answer that states no wait (`api.rs`, "Rate limit"), and a create or an

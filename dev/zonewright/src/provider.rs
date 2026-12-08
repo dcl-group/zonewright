@@ -8,6 +8,7 @@ use crate::meta::Capabilities;
 use crate::name::DomainName;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
+use crate::staged::{Resolution, Settled, StagedState};
 
 /// The operations of one provider client.
 ///
@@ -17,11 +18,13 @@ use crate::redact::Detail;
 /// declared futures are `Send` by contract. There is no `dyn Provider`: the set of providers is
 /// dispatched through [`AnyProvider`](crate::AnyProvider).
 ///
-/// A call through `AnyProvider` ends the type of its future at a box; a client called directly
-/// has a deep future type, which is `Send`, but an application that nests such a call in several
-/// `async fn` of its own and needs the whole future to be `Send` can reach the compiler's
-/// `recursion_limit` (today a warning on nightly compilers): call through `AnyProvider` there, or
-/// box the call at the application's own task boundary (see "Futures" at
+/// A call through `AnyProvider` or through [`Stoppable`](crate::Stoppable) ends the type of its
+/// future at a box; a client called directly has a deep future type, which is `Send`. The
+/// compiler's `recursion_limit` (128 by default) bounds two things an application's own future
+/// that holds such a call needs: its layout, where going past the limit is a hard error on
+/// stable compilers ("queries overflow the depth limit"), and the proof that it is `Send`, where
+/// it is today a warning on nightly compilers. Where an application meets either, it calls
+/// through `AnyProvider` or boxes the call at its own task boundary (see "Futures" at
 /// [`AnyProvider`](crate::AnyProvider)).
 ///
 /// # Dropped calls and writes in flight
@@ -33,6 +36,11 @@ use crate::redact::Detail;
 /// ([`Capabilities::asynchronous`]) that operation goes on without the client. Where
 /// [`Capabilities::cancel_safe`] is true, repeating the call converges; where it is false
 /// (nic.ru), a call must not be dropped at all.
+///
+/// A call can be stopped instead of dropped: [`Stoppable`](crate::Stoppable) runs the calls of a
+/// client under a [`StopSignal`](crate::StopSignal), and a stopped call ends at a safe point,
+/// never while a write is in flight, after it has settled what it staged, with
+/// [`Error::Stopped`]. That works at every provider, nic.ru included.
 ///
 /// The crate offers no way to ask whether a write that was dropped, or whose wait expired, is
 /// still in flight, and none is planned. A client keeps no record of its calls: the crate
@@ -202,6 +210,49 @@ pub trait Provider: Send + Sync {
         let _ = (zone, name, value);
         let provider = self.id();
         async move { Err(Error::unsupported(provider, Operation::RemoveTxtValue)) }
+    }
+
+    /// Whether `zone` holds staged, uncommitted changes, and the mark this context holds for
+    /// it ([`StagedState`]). Reads only: it settles nothing, takes no lock of the zone, and
+    /// may be dropped at any point. Where [`Capabilities::staged_changes`] is false,
+    /// [`Error::Unsupported`] before any request.
+    ///
+    /// For an application that persists its intent before a write: run it at start and
+    /// before a write. Staged changes without a mark of this context, after a restart, are
+    /// the application's own when its journal says a write in the zone did not finish; they
+    /// are resolved with [`Provider::settle_staged`].
+    fn staged_state(
+        &self,
+        zone: &DomainName,
+    ) -> impl Future<Output = Result<StagedState, Error>> + Send {
+        let _ = zone;
+        let provider = self.id();
+        async move { Err(Error::unsupported(provider, Operation::StagedState)) }
+    }
+
+    /// Declares the staged changes of `zone` the application's own and resolves them as
+    /// `resolution` says: rolls them back, commits them, or commits them only if they are
+    /// exactly the changes the application expects ([`Resolution`]). Clears this context's
+    /// mark of the zone when the zone is left without staged changes. A zone without staged
+    /// changes is [`Settled::NothingStaged`]. Where [`Capabilities::staged_changes`] is false,
+    /// [`Error::Unsupported`] before any request.
+    ///
+    /// The call sets no mark and leaves nothing of its own staged: dropped or stopped part-way
+    /// (a stop leaves the zone as it was, with `unsettled` false, since the staged changes are
+    /// not the call's), it can be repeated, and the repeat reads the zone afresh. A rollback or
+    /// commit refused by the provider is [`Error::Rejected`] with the provider's code, and the
+    /// staged changes stay. When an attempt ended without a known outcome and the zone still
+    /// holds staged changes, a mark this context held for the zone becomes unconfirmed: the
+    /// staged changes may now be another writer's, and every operation refuses the zone until
+    /// the application calls this again.
+    fn settle_staged(
+        &self,
+        zone: &DomainName,
+        resolution: Resolution<'_>,
+    ) -> impl Future<Output = Result<Settled, Error>> + Send {
+        let _ = (zone, resolution);
+        let provider = self.id();
+        async move { Err(Error::unsupported(provider, Operation::SettleStaged)) }
     }
 }
 

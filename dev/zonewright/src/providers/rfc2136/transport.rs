@@ -12,11 +12,13 @@
 //!   against the request MAC (RFC 8945 sections 5.1 and 5.4); its ID, QR bit, opcode and
 //!   question or zone section must match the request. An answer that does not verify is
 //!   `Error::Protocol` whatever its RCODE, so a forged answer can neither report success nor
-//!   turn a removal into "not present". The one exception is a NOTAUTH answer with TSIG error
+//!   turn a removal into "not present". The exceptions are a NOTAUTH answer with TSIG error
 //!   BADKEY or BADSIG and an empty MAC, which RFC 8945 (sections 5.2.1, 5.2.2, 5.3.2) requires to
-//!   be unsigned: it is `Error::Auth` unverified, so someone who can inject into the connection
-//!   can make an applied update look refused. The error of an update answered this way
-//!   therefore says that the update may have been applied (`Error::maybe_applied`); a TSIG
+//!   be unsigned, and a NOTAUTH or REFUSED answer without a TSIG record, which Knot DNS and
+//!   PowerDNS send for the requests they do not accept ([`verdict_error`]): they are
+//!   `Error::Auth` unverified, so someone who can inject into the
+//!   connection can make an applied update look refused. The error of an update answered this
+//!   way therefore says that the update may have been applied (`Error::maybe_applied`); a TSIG
 //!   error whose MAC verifies is the server's refusal. Other TSIG errors (BADTIME, BADTRUNC) are
 //!   `Error::Auth` only when their MAC verifies. The client does not wait for a further answer
 //!   after one that fails verification (section 5.4): the connection carries one exchange and is
@@ -31,6 +33,11 @@
 //!   else is not repeated. [`Transport::send_once`] is for the conditional updates of the
 //!   record-level operations: a repeat of one that was applied but whose answer was lost would
 //!   fail its own prerequisite and misreport the outcome, so they are sent exactly once.
+//! - Stop (design section 3.9): under a `Stoppable` a fired stop ends the exchange before each
+//!   attempt and during the back-off before a repeat. A message that changes nothing (a query,
+//!   the update of `check`, the probe of `Rfc2136::stored_at`) is a read and is abandoned in flight, the connect included; an
+//!   update that changes the zone is never abandoned once its attempt has started, and its
+//!   answer is read and decides the result.
 //! - Tracing: one `DEBUG` event per attempt, target `zonewright::rfc2136`, with the operation,
 //!   the attempt, the RCODE when an answer was read, and the duration. No message content, no
 //!   key, no MAC.
@@ -46,6 +53,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::context::Context;
 use crate::error::Error;
 use crate::redact::Detail;
+use crate::stop;
 
 use super::config::Server;
 use super::tsig::{self, Key, Verdict};
@@ -158,9 +166,30 @@ impl Transport {
     ) -> Result<Answer, Error> {
         let mut attempt = 1;
         loop {
+            // A safe point before every attempt (design section 3.9, rules 3 and 6). An update
+            // whose earlier attempt may have been applied has noted it (`crate::applied`), and
+            // the call's `maybe_applied` says so.
+            stop::before_request()?;
             let started = Instant::now();
             let mut sent = Sent::default();
-            let result = self.exchange_once(request, &mut sent).await;
+            // A message that changes nothing (a query, the update of `check` that holds only a
+            // prerequisite) is a read: outside a settling section it is abandoned, connect
+            // included, when the stop fires. An update that changes the zone is never abandoned
+            // in flight (rule 1).
+            let result = if !changes && stop::cuts_reads() {
+                let exchange = std::pin::pin!(self.exchange_once(request, &mut sent));
+                match stop::interruptible(stop::at::READ, exchange).await {
+                    Ok(result) => result,
+                    Err(stopped) => {
+                        let elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        tracing::debug!(target: TARGET, op, attempt, elapsed_ms, "provider request");
+                        return Err(stopped);
+                    }
+                }
+            } else {
+                self.exchange_once(request, &mut sent).await
+            };
             if changes && sent.connected && (sent.unverified || may_have_been_applied(&result)) {
                 crate::applied::note();
             }
@@ -178,6 +207,8 @@ impl Transport {
                     tracing::debug!(target: TARGET, op, attempt, elapsed_ms, "provider request")
                 }
             }
+            // Only a transient failure or SERVFAIL is repeated; any other error, `Stopped`
+            // included, is returned as it is.
             let repeat = match &result {
                 Err(Error::Transient { .. }) => true,
                 Ok(answer) => answer.rcode() == rcode::SERVFAIL,
@@ -186,7 +217,7 @@ impl Transport {
             if !repeat || attempt >= max_attempts {
                 return result;
             }
-            tokio::time::sleep(backoff(attempt)).await;
+            stop::pause(stop::at::REPEAT, backoff(attempt)).await?;
             attempt += 1;
         }
     }
@@ -203,7 +234,7 @@ impl Transport {
             return Err(protocol("the answer does not match the request"));
         }
         let verdict = tsig::verify(&buf, &response, &request_mac, &self.key, unix_now()?);
-        sent.unverified = matches!(verdict, Verdict::UnverifiedError(_));
+        sent.unverified = unverified_refusal(verdict, response.rcode());
         if let Some(error) = verdict_error(verdict, response.rcode()) {
             return Err(error);
         }
@@ -259,7 +290,12 @@ impl Transport {
     /// Connects, writes the framed message and reads the framed answer. `connected` becomes
     /// true once the connection stands.
     async fn round_trip(&self, message: &[u8], connected: &mut bool) -> Result<Vec<u8>, Error> {
-        let mut stream = self.open().await?;
+        // Nothing of the message is sent before the connection stands: the connect is a safe
+        // point of a stop for an update too (the review of 2026-12-08, N7), and the bound of
+        // an attempt in flight starts when it is made.
+        // Pinned here, so that the wait holds the connect once (`tests/future_size.rs`).
+        let open = std::pin::pin!(self.open());
+        let mut stream = stop::interruptible(stop::at::REQUEST, open).await??;
         *connected = true;
         let exchange = async {
             stream
@@ -363,9 +399,10 @@ where
 struct Sent {
     /// The connection stood: before that nothing of the request can have reached the server.
     connected: bool,
-    /// The answer reports BADKEY or BADSIG with an empty MAC ([`Verdict::UnverifiedError`]). It
-    /// is honored as `Error::Auth`, but it is no proof that the server refused the request:
-    /// whoever can write into the connection can send it in front of the server's answer.
+    /// The answer reports BADKEY or BADSIG with an empty MAC ([`Verdict::UnverifiedError`]), or
+    /// is an unsigned NOTAUTH or REFUSED ([`verdict_error`]). It is honored as `Error::Auth`,
+    /// but it is no proof that the server refused the request: whoever can
+    /// write into the connection can send it in front of the server's answer.
     unverified: bool,
 }
 
@@ -396,10 +433,60 @@ pub(super) fn framed(message: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(framed)
 }
 
+/// True when an answer with `verdict` and RCODE `code` is honored as the server's refusal
+/// although nothing shows that the server sent it: BADKEY or BADSIG with an empty MAC, or an
+/// unsigned NOTAUTH or REFUSED ([`verdict_error`]).
+fn unverified_refusal(verdict: Verdict, code: u8) -> bool {
+    match verdict {
+        Verdict::UnverifiedError(_) => true,
+        Verdict::Unsigned => matches!(code, rcode::NOTAUTH | rcode::REFUSED),
+        Verdict::Ok | Verdict::ServerError(_) | Verdict::Invalid(_) => false,
+    }
+}
+
+/// The error of an unsigned NOTAUTH answer to a signed request.
+pub(super) const UNSIGNED_NOTAUTH: &str = "the server refused the request without signing its answer \
+     (NOTAUTH, no TSIG record): it does not know the key name with this algorithm, the secret \
+     differs, the clocks of this host and the server differ by more than 300 s, the key may not \
+     use the zone, or the server does not serve the zone";
+
+/// The error of an unsigned REFUSED answer to a signed request.
+pub(super) const UNSIGNED_REFUSED: &str = "the server refused the request without signing its \
+     answer (REFUSED, no TSIG record): it does not accept the key (its name, algorithm or secret, \
+     or the clocks of this host and the server differ by more than 300 s), the key may not make \
+     the request, or the server does not serve the zone";
+
 /// The error for a TSIG verdict on an answer whose RCODE is `code`; `None` for `Verdict::Ok`.
+///
+/// An unsigned answer is refused (`Error::Protocol`, RFC 8945 section 5.4), except NOTAUTH and
+/// REFUSED. RFC 8945 sections 5.2.1 and 5.2.2 have a server answer an unknown key or a wrong
+/// MAC with a TSIG record that names the error, but servers answer a request they do not
+/// accept without one (observed on 2026-12-08, `tests/rfc2136_servers.rs`):
+///
+/// - Knot DNS 3.4.6: NOTAUTH for an unknown key name, a key of another algorithm, a key its ACL
+///   does not list for the zone, a transfer that key may not make and an update of a zone it
+///   does not serve; REFUSED for a query of a zone it does not serve, whatever the key.
+/// - PowerDNS 4.9.20: NOTAUTH for a query or a transfer whose TSIG fails (an unknown key name,
+///   another algorithm, a wrong secret, BADTIME) and for a transfer its metadata does not allow;
+///   REFUSED for an update whose TSIG fails.
+///
+/// Neither RCODE tells a key the server does not accept from a request it does not serve, so
+/// both are `Error::Auth`, with a text that names every cause. They are honored as the unsigned
+/// BADKEY and BADSIG answers are: they cannot be verified, so someone who can write into the
+/// connection can make a request look refused, and an update answered so says that it may have
+/// been applied (`Sent::unverified`). Neither can turn into a success or into "not present", and
+/// a refused read does not take the blind path, which only a signed REFUSED starts.
 pub(super) fn verdict_error(verdict: Verdict, code: u8) -> Option<Error> {
     match verdict {
         Verdict::Ok => None,
+        Verdict::Unsigned if code == rcode::NOTAUTH => Some(Error::Auth {
+            detail: Detail::constant(UNSIGNED_NOTAUTH),
+            maybe_applied: false,
+        }),
+        Verdict::Unsigned if code == rcode::REFUSED => Some(Error::Auth {
+            detail: Detail::constant(UNSIGNED_REFUSED),
+            maybe_applied: false,
+        }),
         Verdict::Unsigned => Some(protocol(
             "the answer to a signed request is not signed (RFC 8945 section 5.4)",
         )),

@@ -9,6 +9,7 @@ pub mod gcore_shared;
 #[cfg(feature = "inspector")]
 pub mod link;
 pub mod live;
+pub mod stop;
 
 use secrecy::SecretString;
 use zonewright::{AnyProvider, Context, ContextOptions, DomainName, Error, ProviderId};

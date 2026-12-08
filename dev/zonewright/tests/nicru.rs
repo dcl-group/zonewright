@@ -17,8 +17,8 @@ use secrecy::SecretString;
 use zonewright::providers::nicru::{Nicru, NicruConfig, NicruCredentials};
 use zonewright::{
     AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
-    Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome,
-    SkipReason, Txt,
+    Provider, ProviderId, RecordData, RecordType, Rejection, RemoveOutcome, Resolution, RrSet,
+    RrsetTtl, SetOutcome, Settled, SkipReason, StagedChange, Txt,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum::http::{Method, StatusCode};
@@ -785,14 +785,13 @@ async fn nicru_stale_zone_id() {
 
 /// Every operation is offered; what the client cannot do is refused before any request, token
 /// requests included: a type outside `record_types` (`UnsupportedRecordType`, for reads and
-/// writes), SOA and other read-only writes, the apex NS set, a TTL outside the range, an
+/// writes), SOA and other read-only writes, the apex NS set, an
 /// expectation about another rrset and `Expect::Absent` for a delete (`InvalidInput`).
 #[tokio::test]
 async fn nicru_unsupported_operations_send_nothing() {
     let (mock, client) = setup().await;
-    let caa: RecordType = "CAA".parse().unwrap();
     let hinfo: RecordType = "HINFO".parse().unwrap();
-    for rtype in [caa, hinfo, RecordType::TLSA, RecordType::SSHFP] {
+    for rtype in [hinfo, RecordType::TLSA, RecordType::SSHFP] {
         let e = client.get_rrset(&zone(), &name(), rtype).await.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::UnsupportedRecordType, "{rtype}: {e:?}");
         let e = client
@@ -801,11 +800,11 @@ async fn nicru_unsupported_operations_send_nothing() {
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::UnsupportedRecordType, "{rtype}: {e:?}");
     }
-    let caa_set = RrSet::new(
+    let tlsa_set = RrSet::new(
         name(),
-        caa,
+        RecordType::TLSA,
         None,
-        [RecordData::parse(caa, "0 issue \"ca.example.net\"").unwrap()],
+        [RecordData::parse(RecordType::TLSA, "3 1 1 0a1b").unwrap()],
     )
     .unwrap();
     let soa = rr(
@@ -814,7 +813,7 @@ async fn nicru_unsupported_operations_send_nothing() {
         None,
         &["ns1.example.net. admin.example.org. 1 7200 3600 1209600 300"],
     );
-    for set in [&caa_set, &soa] {
+    for set in [&tlsa_set, &soa] {
         let e = client
             .set_rrset(&zone(), set, Expect::Any)
             .await
@@ -831,20 +830,8 @@ async fn nicru_unsupported_operations_send_nothing() {
     let www = rr("www.example.org", RecordType::A, None, &["192.0.2.1"]);
     let other = rr("other.example.org", RecordType::A, None, &["192.0.2.1"]);
     for (set, expect) in [
+        // No TTL the record model holds is outside the range: 0 to 2147483647 (observed).
         (&apex_ns, Expect::Any),
-        (
-            &rr("www.example.org", RecordType::A, Some(29), &["192.0.2.1"]),
-            Expect::Any,
-        ),
-        (
-            &rr(
-                "www.example.org",
-                RecordType::A,
-                Some(86_401),
-                &["192.0.2.1"],
-            ),
-            Expect::Any,
-        ),
         (&www, Expect::Matches(&other)),
     ] {
         let e = client.set_rrset(&zone(), set, expect).await.unwrap_err();
@@ -1421,6 +1408,496 @@ async fn nicru_commit_attempts_are_spaced() {
     assert_eq!(commits(&mock), 3);
 }
 
+// ---- Recovery after a stop (design section 11.3) -----------------------------------------------
+
+/// Where the operation of [`kill`] is stopped: its future dropped while one request is in flight.
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    /// The edit is staged and its answer has not arrived: the commit was never sent.
+    AfterEdit,
+    /// The commit was sent and not applied; its answer has not arrived.
+    DuringCommit,
+    /// The commit was applied; its answer has not arrived, so the mark was never cleared.
+    AfterCommit,
+    /// The provider refused the commit and the rollback that followed is in flight, not
+    /// applied.
+    DuringRollback,
+}
+
+/// A request whose answer does not come before the operation is dropped: the connection
+/// stays silent for five seconds and is then closed.
+fn silent() -> Vec<(Duration, zonewright_mock::axum::body::Bytes)> {
+    vec![(
+        Duration::from_secs(5),
+        zonewright_mock::axum::body::Bytes::new(),
+    )]
+}
+
+/// Adds `AAA` at [`NAME`] with `client` and drops the operation at `stop`. The mock's state is
+/// then that of a process killed at that point.
+async fn kill(mock: &NicruMock, client: &Nicru, stop: Stop) {
+    let control = mock.control().clone();
+    match stop {
+        Stop::AfterEdit => mock.faults().push(
+            Fault::on("PUT", RECORDS)
+                .run(move || {
+                    control.stage_record("example.org", REL, "TXT", "AAA", None);
+                })
+                .raw(silent()),
+        ),
+        Stop::DuringCommit => mock.faults().push(Fault::on("POST", COMMIT).raw(silent())),
+        Stop::AfterCommit => mock.faults().push(
+            Fault::on("POST", COMMIT)
+                .run(move || control.commit("example.org"))
+                .raw(silent()),
+        ),
+        Stop::DuringRollback => {
+            mock.faults().push(Fault::on("POST", COMMIT).respond(
+                409,
+                fail_body("4019", "Address record for host not found in current zone"),
+            ));
+            mock.faults()
+                .push(Fault::on("POST", ROLLBACK).raw(silent()));
+        }
+    }
+    let dropped = tokio::time::timeout(Duration::from_millis(500), add(client, "AAA")).await;
+    assert!(dropped.is_err(), "{stop:?}: the operation was not dropped");
+    mock.faults().clear();
+}
+
+/// The staged change the killed operation was making.
+fn the_add() -> StagedChange {
+    StagedChange::add_txt_value(name(), &txt("AAA")).unwrap()
+}
+
+/// The kill matrix: an `add_txt_value` stopped after its edit, during its commit, after its
+/// commit and during the rollback of a refused commit. For each stop, on a fresh `Context` (a
+/// restarted process): `staged_state` reports the zone truthfully and no mark; an operation is
+/// refused with `Rejection::ForeignStagedChanges` while the zone holds staged changes (and in
+/// the stopped process's own context with `Rejection::OwnStagedChangesUnknown`, its mark being
+/// unconfirmed); `settle_staged` with `Rollback`, and in a second run with `CommitIf` naming the
+/// operation's change, leaves the zone without staged changes; `CommitIf` never commits a
+/// foreign staged edit.
+#[tokio::test]
+async fn nicru_recovery_kill_matrix() {
+    for stop in [
+        Stop::AfterEdit,
+        Stop::DuringCommit,
+        Stop::AfterCommit,
+        Stop::DuringRollback,
+    ] {
+        let staged = !matches!(stop, Stop::AfterCommit);
+
+        // Rollback.
+        let (mock, client) = setup().await;
+        let control = mock.control();
+        kill(&mock, &client, stop).await;
+        let restarted = client_with(&mock, &context());
+        let state = restarted.staged_state(&zone()).await.unwrap();
+        assert_eq!(state.staged, staged, "{stop:?}: {state:?}");
+        assert_eq!(state.mark, None, "{stop:?}");
+        let own = client.staged_state(&zone()).await.unwrap();
+        if staged {
+            let mark = own.mark.unwrap();
+            assert!(!mark.confirmed, "{stop:?}: {mark:?}");
+            let e = add(&restarted, "BBB").await.unwrap_err();
+            assert_eq!(
+                e.rejection(),
+                Some(Rejection::ForeignStagedChanges),
+                "{stop:?}: {e:?}"
+            );
+            let e = add(&client, "BBB").await.unwrap_err();
+            assert_eq!(
+                e.rejection(),
+                Some(Rejection::OwnStagedChangesUnknown),
+                "{stop:?}: {e:?}"
+            );
+            let e = restarted.list_rrsets(&zone()).await.unwrap_err();
+            assert_eq!(e.rejection(), Some(Rejection::ForeignStagedChanges));
+        }
+        let commits_before = commits(&mock);
+        let settled = restarted
+            .settle_staged(&zone(), Resolution::Rollback)
+            .await
+            .unwrap();
+        let expected = if staged {
+            Settled::RolledBack
+        } else {
+            Settled::NothingStaged
+        };
+        assert_eq!(settled, expected, "{stop:?}");
+        assert!(!control.has_changes("example.org"), "{stop:?}");
+        assert_eq!(commits(&mock), commits_before, "{stop:?}");
+        let published: &[&str] = if staged { &[] } else { &["AAA"] };
+        assert_eq!(control.published_txt(REL), published, "{stop:?}");
+        // The zone is usable again, in both contexts.
+        assert_eq!(
+            add(&restarted, "BBB").await.unwrap(),
+            if staged {
+                AddOutcome::Created
+            } else {
+                AddOutcome::Appended
+            }
+        );
+        add(&client, "CCC").await.unwrap();
+
+        // Conditional commit, first with a foreign edit staged beside the operation's.
+        let (mock, client) = setup().await;
+        let control = mock.control();
+        kill(&mock, &client, stop).await;
+        let foreign = control.stage_record("example.org", "foreign-edit", "TXT", "theirs", None);
+        let restarted = client_with(&mock, &context());
+        let e = restarted
+            .settle_staged(&zone(), Resolution::CommitIf(&[the_add()]))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Rejected, "{stop:?}: {e:?}");
+        assert_eq!(
+            e.rejection(),
+            Some(Rejection::StagedChangesNotAsExpected),
+            "{stop:?}"
+        );
+        assert!(!e.maybe_applied(), "{stop:?}");
+        assert!(control.published_txt("foreign-edit").is_empty(), "{stop:?}");
+        assert!(control.has_changes("example.org"), "{stop:?}");
+        // Without the foreign edit the expectation holds.
+        control.unstage(foreign);
+        if let Stop::DuringRollback = stop {
+            // The provider still refuses what is staged, as it did for the stopped operation.
+            mock.faults().push(Fault::on("POST", COMMIT).respond(
+                409,
+                fail_body("4019", "Address record for host not found in current zone"),
+            ));
+        }
+        let settled = restarted
+            .settle_staged(&zone(), Resolution::CommitIf(&[the_add()]))
+            .await;
+        match stop {
+            // An ordinary refusal with the provider's code; the staged edit stays, and a
+            // rollback settles the zone.
+            Stop::DuringRollback => {
+                let e = settled.unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+                assert_eq!(e.rejection(), None);
+                assert_eq!(e.provider_code().map(|c| c.as_str()), Some("4019"));
+                assert!(control.has_changes("example.org"));
+                assert_eq!(
+                    restarted
+                        .settle_staged(&zone(), Resolution::Rollback)
+                        .await
+                        .unwrap(),
+                    Settled::RolledBack
+                );
+                assert!(control.published_txt(REL).is_empty());
+            }
+            // The zone still shows `has-changes` after the foreign edit was taken away (the
+            // mock leaves it set), and the staged zone is the published one with the value:
+            // committed, also where the stopped commit had published it already.
+            _ => {
+                assert_eq!(settled.unwrap(), Settled::Committed, "{stop:?}");
+                assert_eq!(control.published_txt(REL), ["AAA"], "{stop:?}");
+            }
+        }
+        assert!(!control.has_changes("example.org"), "{stop:?}");
+        assert!(control.published_txt("foreign-edit").is_empty(), "{stop:?}");
+        let state = restarted.staged_state(&zone()).await.unwrap();
+        assert!(!state.staged && state.mark.is_none(), "{stop:?}: {state:?}");
+        // The stopped process's own context finds the zone clean and drops its mark.
+        add(&client, "CCC").await.unwrap();
+        assert_eq!(client.staged_state(&zone()).await.unwrap().mark, None);
+    }
+}
+
+/// `Resolution::Commit` publishes whatever is staged, a foreign edit included; a conditional
+/// commit that names a change not staged, or names a change twice, is refused with nothing
+/// changed; one that names a name outside the zone sends nothing.
+#[tokio::test]
+async fn nicru_settle_staged_commit_and_refusals() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    assert_eq!(
+        client
+            .settle_staged(&zone(), Resolution::Commit)
+            .await
+            .unwrap(),
+        Settled::NothingStaged
+    );
+    control.stage_record("example.org", REL, "TXT", "AAA", None);
+    control.stage_record("example.org", "foreign-edit", "TXT", "theirs", None);
+    let writes_before = writes(&mock);
+    let other = StagedChange::add_txt_value(name(), &txt("BBB")).unwrap();
+    for changes in [vec![other], vec![the_add(), the_add()], vec![]] {
+        let e = client
+            .settle_staged(&zone(), Resolution::CommitIf(&changes))
+            .await
+            .unwrap_err();
+        assert_eq!(e.rejection(), Some(Rejection::StagedChangesNotAsExpected));
+    }
+    let outside = StagedChange::add_txt_value(dn("x.example.net"), &txt("AAA")).unwrap();
+    let requests = mock.log().len();
+    let e = client
+        .settle_staged(&zone(), Resolution::CommitIf(&[outside]))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NameOutsideZone, "{e:?}");
+    assert_eq!(mock.log().len(), requests);
+    assert_eq!(writes(&mock), writes_before);
+    assert!(control.has_changes("example.org"));
+    assert_eq!(
+        client
+            .settle_staged(&zone(), Resolution::Commit)
+            .await
+            .unwrap(),
+        Settled::Committed
+    );
+    assert_eq!(control.published_txt(REL), ["AAA"]);
+    assert_eq!(control.published_txt("foreign-edit"), ["theirs"]);
+    assert!(!control.has_changes("example.org"));
+}
+
+/// A commit or rollback of `settle_staged` whose answer is lost but which was applied is
+/// settled by the listing after it; one that is not applied is `Transient` and leaves the
+/// staged changes as they are. `staged_state` reads only: a zone listing, nothing else.
+#[tokio::test]
+async fn nicru_settle_staged_attempts_and_probe() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    control.stage_record("example.org", REL, "TXT", "AAA", None);
+    let before = mock.log().len();
+    let state = client.staged_state(&zone()).await.unwrap();
+    assert!(state.staged && state.mark.is_none(), "{state:?}");
+    let sent: Vec<_> = mock.log().entries()[before..]
+        .iter()
+        .filter(|r| !r.matches(None, TOKEN))
+        .cloned()
+        .collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].matches(Some("GET"), ZONES), "{sent:?}");
+
+    // Every attempt unanswered, nothing applied.
+    mock.faults()
+        .push(Fault::on("POST", ROLLBACK).times(3).status(503));
+    let e = client
+        .settle_staged(&zone(), Resolution::Rollback)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert!(control.has_changes("example.org"));
+    // Applied with the answer lost: settled.
+    mock.lose_rollback_answers(1, 0);
+    assert_eq!(
+        client
+            .settle_staged(&zone(), Resolution::Rollback)
+            .await
+            .unwrap(),
+        Settled::RolledBack
+    );
+    assert!(!control.has_changes("example.org"));
+    control.stage_record("example.org", REL, "TXT", "AAA", None);
+    mock.lose_commit_answers(1, 0);
+    assert_eq!(
+        client
+            .settle_staged(&zone(), Resolution::Commit)
+            .await
+            .unwrap(),
+        Settled::Committed
+    );
+    assert_eq!(control.published_txt(REL), ["AAA"]);
+}
+
+/// The other providers have no staged state: both calls are `Unsupported` before any request.
+#[tokio::test]
+async fn staged_calls_are_unsupported_without_staged_changes() {
+    for id in ProviderId::ALL {
+        let caps = &id.meta().capabilities;
+        assert_eq!(caps.staged_changes, *id == ProviderId::Nicru, "{id}");
+        assert_eq!(
+            caps.supports(zonewright::Operation::SettleStaged),
+            caps.staged_changes
+        );
+        assert!(caps.check_and_list_zones_cancel_safe, "{id}");
+    }
+}
+
+/// The mock twin of `live_nicru_recovery`: the same steps against the mock, with a writer
+/// paced at 300 ms and a fresh `Context` for each restart.
+#[tokio::test]
+async fn nicru_recovery_steps_hold_against_the_mock() {
+    let mock = NicruMock::start(Seed::standard()).await;
+    let seed = Seed::standard();
+    let mut config = settings(&mock, &seed);
+    config.min_request_interval_ms = 300;
+    let writer = Nicru::new(
+        config,
+        credentials(&seed.password, &seed.client_id, &seed.client_secret),
+        &context(),
+    )
+    .unwrap();
+    let fresh = || AnyProvider::from(client_with(&mock, &context()));
+    nicru_recovery(RecoveryRun {
+        writer: Arc::new(AnyProvider::from(writer)),
+        fresh: &fresh,
+        zone: zone(),
+        name: dn("_zw-live-0000000000000001.example.org"),
+        tag: "0000000000000001".to_owned(),
+        poll: Duration::from_millis(20),
+    })
+    .await;
+    let control = mock.control();
+    assert!(!control.has_changes("example.org"));
+    assert!(
+        control
+            .published_all("example.org")
+            .iter()
+            .all(|r| !r.name.contains("zw-live")),
+        "{:?}",
+        control.published_all("example.org")
+    );
+}
+
+/// What [`nicru_recovery`] runs with.
+struct RecoveryRun<'a> {
+    /// The client whose operations are stopped: paced, so that its edit and its commit are
+    /// seconds apart.
+    writer: Arc<AnyProvider>,
+    /// A client on a fresh `Context`: a restarted process.
+    fresh: &'a (dyn Fn() -> AnyProvider + Sync),
+    zone: DomainName,
+    /// The name the run writes at, under the test label.
+    name: DomainName,
+    tag: String,
+    /// How often the observer asks for the staged state.
+    poll: Duration,
+}
+
+/// Runs `work` with `run.writer` in a task and aborts the task as soon as a client on a fresh
+/// context sees staged changes in the zone: after the edit, before the commit the writer's
+/// pacing holds back. Panics when the task ends first (the stop point was missed).
+async fn stop_when_staged<F>(run: &RecoveryRun<'_>, what: &str, work: F)
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let observer = (run.fresh)();
+    let task = tokio::spawn(work);
+    loop {
+        if task.is_finished() {
+            panic!("recovery: {what}: the operation ended before the stop point");
+        }
+        if observer.staged_state(&run.zone).await.unwrap().staged {
+            task.abort();
+            break;
+        }
+        tokio::time::sleep(run.poll).await;
+    }
+    let _ = task.await;
+}
+
+/// The steps of the recovery test: an add stopped after its edit, recovered on a fresh context
+/// by a conditional commit of exactly that change; a removal stopped the same way, where a
+/// conditional commit naming another change is refused and a rollback settles the zone. The
+/// zone must have no staged changes when the run starts.
+#[allow(clippy::print_stderr)]
+async fn nicru_recovery(run: RecoveryRun<'_>) {
+    let zone = &run.zone;
+    let name = &run.name;
+    let value = txt(&format!("zw-live-{}-a", run.tag));
+    let restarted = (run.fresh)();
+    let state = restarted.staged_state(zone).await.unwrap();
+    assert!(
+        !state.staged,
+        "the zone must have no staged changes: {state:?}"
+    );
+
+    // An add stopped after its edit.
+    let (writer, z, n, v) = (
+        run.writer.clone(),
+        zone.clone(),
+        name.clone(),
+        value.clone(),
+    );
+    stop_when_staged(&run, "add", async move {
+        writer.add_txt_value(&z, &n, &v, None).await
+    })
+    .await;
+    let restarted = (run.fresh)();
+    let state = restarted.staged_state(zone).await.unwrap();
+    eprintln!("live: recovery: after the stopped add: {state:?}");
+    assert!(state.staged && state.mark.is_none(), "{state:?}");
+    let e = restarted
+        .add_txt_value(zone, name, &txt(&format!("zw-live-{}-b", run.tag)), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.rejection(),
+        Some(Rejection::ForeignStagedChanges),
+        "{e:?}"
+    );
+    let add = StagedChange::add_txt_value(name.clone(), &value).unwrap();
+    assert_eq!(
+        restarted
+            .settle_staged(zone, Resolution::CommitIf(std::slice::from_ref(&add)))
+            .await
+            .unwrap(),
+        Settled::Committed
+    );
+    let published = restarted
+        .get_rrset(zone, name, RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        published.contains(&value.to_data().unwrap()),
+        "{published:?}"
+    );
+
+    // A removal stopped after its edit.
+    let (writer, z, n, v) = (
+        run.writer.clone(),
+        zone.clone(),
+        name.clone(),
+        value.clone(),
+    );
+    stop_when_staged(&run, "removal", async move {
+        writer.remove_txt_value(&z, &n, &v).await
+    })
+    .await;
+    let restarted = (run.fresh)();
+    let e = restarted
+        .settle_staged(zone, Resolution::CommitIf(std::slice::from_ref(&add)))
+        .await
+        .unwrap_err();
+    eprintln!("live: recovery: a conditional commit naming another change: {e}");
+    assert_eq!(e.rejection(), Some(Rejection::StagedChangesNotAsExpected));
+    assert!(restarted.staged_state(zone).await.unwrap().staged);
+    assert_eq!(
+        restarted
+            .settle_staged(zone, Resolution::Rollback)
+            .await
+            .unwrap(),
+        Settled::RolledBack
+    );
+    let state = restarted.staged_state(zone).await.unwrap();
+    assert!(!state.staged, "{state:?}");
+    let published = restarted
+        .get_rrset(zone, name, RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        published.contains(&value.to_data().unwrap()),
+        "{published:?}"
+    );
+    assert_eq!(
+        restarted
+            .remove_txt_value(zone, name, &value)
+            .await
+            .unwrap(),
+        RemoveOutcome::RrsetDeleted
+    );
+}
+
 // ---- Tokens ------------------------------------------------------------------------------------
 
 /// An expired token (error 4097 on a listing) is replaced and the listing repeated once; an
@@ -1639,8 +2116,8 @@ async fn nicru_requests_have_the_documented_shape() {
 }
 
 /// TTL: a new rrset gets the caller's TTL or the configured one; a value added to an existing
-/// set gets the set's smallest TTL, or none when the set states none; a TTL outside the range,
-/// like a value with a space at its edge, is refused before any request. The apex is written as
+/// set gets the set's smallest TTL, or none when the set states none; a TTL of 0 is sent as it
+/// is; a value with a space at its edge is refused before any request. The apex is written as
 /// `@`.
 #[tokio::test]
 async fn nicru_ttl_and_apex() {
@@ -1688,18 +2165,23 @@ async fn nicru_ttl_and_apex() {
         .unwrap();
     assert_eq!(control.published_txt("@"), ["apex"]);
 
-    let before = mock.log().len();
-    let e = client
+    // Any TTL the API takes is sent as it is (observed on 2026-12-07: 0 to 2147483647).
+    client
         .add_txt_value(
             &zone(),
-            &name(),
+            &dn("zero.example.org"),
             &txt("v9"),
-            Some(RrsetTtl::from_secs(10).unwrap()),
+            Some(RrsetTtl::from_secs(0).unwrap()),
         )
         .await
-        .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
-    let e = add(&client, " leading space").await.unwrap_err();
+        .unwrap();
+    assert_eq!(
+        control.published("zero", "TXT")[0].ttl.as_deref(),
+        Some("0")
+    );
+    let before = mock.log().len();
+    // Longer than the longest value seen published (32000 octets, observed on 2026-12-08).
+    let e = add(&client, &"x".repeat(32_001)).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
     assert_eq!(mock.log().len(), before);
 }
@@ -1750,7 +2232,7 @@ fn nicru_configuration() {
     assert!(e.to_string().contains("username"), "{e}");
     for bad in [
         r#"{"username":"u","base_url":"http://127.0.0.1:9","token_url":"http://127.0.0.1:9","unknown":"x-canary"}"#,
-        r#"{"username":"u","base_url":"http://127.0.0.1:9","token_url":"http://127.0.0.1:9","ttl":10}"#,
+        r#"{"username":"u","base_url":"http://127.0.0.1:9","token_url":"http://127.0.0.1:9","ttl":2147483648}"#,
         r#"{"username":"u","base_url":"http://127.0.0.1:9","token_url":"http://127.0.0.1:9","min_request_interval_ms":70000}"#,
         r#"{"username":"u","base_url":"http://127.0.0.1:9","token_url":"http://127.0.0.1:9","scope":""}"#,
         r#"{"username":"","base_url":"http://127.0.0.1:9","token_url":"http://127.0.0.1:9"}"#,
@@ -1803,12 +2285,13 @@ fn nicru_capabilities_match_the_client() {
         RecordType::PTR,
         RecordType::SRV,
         RecordType::TXT,
+        "CAA".parse().unwrap(),
     ] {
         assert!(caps.can_write(rtype), "{rtype}");
     }
     assert!(caps.can_read(RecordType::SOA));
     assert!(!caps.can_write(RecordType::SOA));
-    for rtype in ["CAA", "HINFO", "NAPTR", "RP", "TLSA"] {
+    for rtype in ["HINFO", "NAPTR", "RP", "TLSA"] {
         assert!(!caps.can_read(rtype.parse().unwrap()), "{rtype}");
     }
     assert_eq!(caps.preconditions, Preconditions::ReadThenWrite);
@@ -1816,8 +2299,8 @@ fn nicru_capabilities_match_the_client() {
     assert_eq!(
         caps.ttl,
         TtlSupport::PerRecord {
-            min: 30,
-            max: 86_400
+            min: 0,
+            max: 2_147_483_647
         }
     );
     assert_eq!(caps.txt_values, ValueGuarantee::PerValue);
@@ -2297,15 +2780,16 @@ async fn nicru_set_any_replaces_and_delete_converges() {
 }
 
 /// Values the client has no established encoding for are refused after the read, before any
-/// edit: TXT that is empty, has an outer space, octets that are not valid UTF-8 or a control
+/// edit: TXT that is empty, longer than 32000 octets, ends with a space, octets that are not valid UTF-8 or a control
 /// character, a name with an escaped dot. The TXT value operations refuse the same values
 /// before any request.
 #[tokio::test]
 async fn nicru_values_without_an_encoding_are_refused() {
     let (mock, client) = setup().await;
+    let long = format!("\"{}\"", "x".repeat(32_001));
     let unwritable = [
         "\"\"",
-        "\" lead\"",
+        long.as_str(),
         "\"trail \"",
         "\"caf\\233\"",
         "\"tab\\009here\"",
@@ -2536,7 +3020,10 @@ async fn nicru_listing_reports_skipped_sets() {
     let hw = find("hw.example.org", "HINFO");
     assert_eq!(hw.records()[0].as_str(), "PC-Intel RUEL");
     assert!(!hw.records()[0].is_canonical());
-    assert_eq!(listing.rrsets.len(), 5, "{:?}", listing.rrsets);
+    // A CAA element without its value: a CAA set of non-canonical data.
+    let caa = find("example.org", "CAA");
+    assert!(!caa.records()[0].is_canonical());
+    assert_eq!(listing.rrsets.len(), 6, "{:?}", listing.rrsets);
 
     let mut skipped: Vec<(String, String, SkipReason)> = listing
         .skipped
@@ -2551,11 +3038,6 @@ async fn nicru_listing_reports_skipped_sets() {
                 "example.org.".to_owned(),
                 "A".to_owned(),
                 SkipReason::UnsupportedName
-            ),
-            (
-                "example.org.".to_owned(),
-                "CAA".to_owned(),
-                SkipReason::NotPlainRecords
             ),
             (
                 "x.example.org.".to_owned(),
@@ -3917,20 +4399,43 @@ async fn nicru_the_zone_itself_as_a_target_reads_back_as_written() {
     assert!(settled(&mock));
 }
 
-/// An SRV record at a name the API refuses (`_svc._tcp.label`, observed on 2026-12-07 with code
-/// 4315) is refused after the read and before any edit; the mock refuses it as the API did.
+/// SRV names, as observed on 2026-12-07: a name outside the forms the API takes
+/// (`label.sip._tcp`, `a.label._sip._tcp`) is refused after the read and before any edit; a name
+/// of the form with a service the API does not take (`_svc._tcp.label`) is refused by the API at
+/// the `PUT` (`409`, code 4315), nothing staged; `_sip._tcp.label` and `label._sip._tcp` are
+/// written.
 #[tokio::test]
 async fn nicru_srv_names_outside_the_two_forms_are_refused() {
     let (mock, client) = setup().await;
-    for owner in ["_svc._tcp.label.example.org", "srv.label.example.org"] {
-        let set = rr(owner, RecordType::SRV, None, &["0 5 5060 sip.example.net."]);
+    let srv = |owner: &str| rr(owner, RecordType::SRV, None, &["0 5 5060 sip.example.net."]);
+    for owner in ["srv.label.example.org", "a.label._sip._tcp.example.org"] {
         let e = client
-            .set_rrset(&zone(), &set, Expect::Absent)
+            .set_rrset(&zone(), &srv(owner), Expect::Absent)
             .await
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{owner}: {e:?}");
     }
     assert_eq!(writes(&mock), 0);
+    let e = client
+        .set_rrset(&zone(), &srv("_svc._tcp.label.example.org"), Expect::Absent)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert_eq!(e.provider_code().map(|c| c.as_str()), Some("4315"));
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert_eq!((puts(&mock), commits(&mock)), (1, 0));
+    assert!(settled(&mock));
+    for owner in ["_sip._tcp.label.example.org", "label._sip._tcp.example.org"] {
+        assert_eq!(
+            client
+                .set_rrset(&zone(), &srv(owner), Expect::Absent)
+                .await
+                .unwrap(),
+            SetOutcome::Created,
+            "{owner}"
+        );
+    }
+    let before = writes(&mock);
     // A TXT value with two spaces in a row, which the API would change, likewise.
     let set = rr("t.example.org", RecordType::TXT, None, &["\"two  spaces\""]);
     let e = client
@@ -3940,7 +4445,7 @@ async fn nicru_srv_names_outside_the_two_forms_are_refused() {
     assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
     let e = add(&client, "two  spaces").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
-    assert_eq!(writes(&mock), 0);
+    assert_eq!(writes(&mock), before);
 }
 
 /// The commit's check is about NS as far as observed: a CNAME whose target is a name inside the
@@ -4164,7 +4669,9 @@ async fn nicru_refused_leftovers_are_rolled_back_by_the_next_operation() {
         };
         assert_eq!(e.kind(), ErrorKind::Rejected, "{read}: {e:?}");
         assert_eq!(e.provider_code().map(|c| c.as_str()), Some("4019"), "{e:?}");
-        assert!(!e.maybe_applied(), "{read}: {e:?}");
+        // The rollback of what an earlier operation left staged is a change this call made
+        // (decision 137; 0.4.0 said `false` here).
+        assert!(e.maybe_applied(), "{read}: {e:?}");
         assert!(
             e.to_string()
                 .contains("an earlier operation of this process"),
@@ -4341,6 +4848,24 @@ async fn nicru_redirect_to_a_write_is_an_unknown_outcome() {
     assert_eq!(mock.log().count(Some("GET"), ZONES), 2);
     assert_eq!((commits(&mock), rollbacks(&mock)), (0, 0));
     assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
+}
+
+/// A record listing larger than the transport's bound of one answer (4 MiB) is refused as
+/// `Error::Protocol`, for a read and before a write: the API returns the whole zone in one
+/// answer, so the bound is the size of a zone the client can work with.
+#[tokio::test]
+async fn nicru_listing_over_the_answer_bound_is_refused() {
+    let (mock, client) = setup().await;
+    mock.faults().push(
+        Fault::on("GET", RECORDS)
+            .always()
+            .oversized_body(200, 5 * 1024 * 1024),
+    );
+    let e = client.list_rrsets(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    let e = add(&client, "AAA").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert_eq!(writes(&mock), 0);
 }
 
 /// A record listing must say whether the zone has staged changes: one whose `zone` element
@@ -4637,12 +5162,36 @@ async fn live_nicru_add_and_remove() {
             };
             let ttl = live_secs(LIVE_TTL);
             assert_eq!(
-                client.add_txt_value(&zone, &name, a, ttl).await.unwrap(),
+                common::live::settle_value(
+                    TEST,
+                    "add",
+                    &client,
+                    &zone,
+                    &name,
+                    a,
+                    true,
+                    AddOutcome::Created,
+                    || { client.add_txt_value(&zone, &name, a, ttl) }
+                )
+                .await
+                .unwrap(),
                 AddOutcome::Created
             );
             served(&[a]).await;
             assert_eq!(
-                client.add_txt_value(&zone, &name, b, ttl).await.unwrap(),
+                common::live::settle_value(
+                    TEST,
+                    "add",
+                    &client,
+                    &zone,
+                    &name,
+                    b,
+                    true,
+                    AddOutcome::Appended,
+                    || { client.add_txt_value(&zone, &name, b, ttl) }
+                )
+                .await
+                .unwrap(),
                 AddOutcome::Appended
             );
             assert_eq!(
@@ -4651,7 +5200,19 @@ async fn live_nicru_add_and_remove() {
             );
             served(&[a, b]).await;
             assert_eq!(
-                client.remove_txt_value(&zone, &name, a).await.unwrap(),
+                common::live::settle_value(
+                    TEST,
+                    "removal",
+                    &client,
+                    &zone,
+                    &name,
+                    a,
+                    false,
+                    RemoveOutcome::Removed,
+                    || { client.remove_txt_value(&zone, &name, a) }
+                )
+                .await
+                .unwrap(),
                 RemoveOutcome::Removed
             );
             served(&[b]).await;
@@ -4660,7 +5221,19 @@ async fn live_nicru_add_and_remove() {
                 RemoveOutcome::NotPresent
             );
             assert_eq!(
-                client.remove_txt_value(&zone, &name, b).await.unwrap(),
+                common::live::settle_value(
+                    TEST,
+                    "removal",
+                    &client,
+                    &zone,
+                    &name,
+                    b,
+                    false,
+                    RemoveOutcome::RrsetDeleted,
+                    || { client.remove_txt_value(&zone, &name, b) }
+                )
+                .await
+                .unwrap(),
                 RemoveOutcome::RrsetDeleted
             );
             served(&[]).await;
@@ -4676,6 +5249,81 @@ async fn live_nicru_add_and_remove() {
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
             cleanup.push(format!("{name} TXT: {e}"));
         }
+    }
+    common::live::report_cleanup(TEST, &cleanup);
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+    assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
+}
+
+/// Recovery after a stop, against the live API: an add and then a removal of a TXT value under
+/// a generated label, each stopped after its edit and before its commit (a client on a fresh
+/// `Context` watches `staged_state` and the writer's task is aborted when the zone shows staged
+/// changes; the writer is paced at 5 s, so its commit is seconds away). A client on another fresh
+/// `Context`, a restarted process, then sees staged changes and no mark, is refused with
+/// `Rejection::ForeignStagedChanges`, commits the add with a conditional commit naming it,
+/// refuses a conditional commit of the removal that names another change, and rolls the
+/// removal back. Afterwards the value is removed, also when the body failed; staged changes
+/// left by a failed body are rolled back first. The zone must have no staged changes when the
+/// test starts; another writer's edit staged during the test is discarded by the rollbacks.
+/// About 40 requests: about two minutes.
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_nicru_recovery() {
+    const TEST: &str = "recovery";
+    let (client, zone) = common::live::client(ProviderId::Nicru);
+    let settings = common::live::env("ZONEWRIGHT_LIVE_NICRU_SETTINGS");
+    let credentials = common::live::env("ZONEWRIGHT_LIVE_NICRU_CREDENTIALS");
+    let build = move |interval_ms: Option<u64>| {
+        let mut settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+        if let Some(ms) = interval_ms {
+            settings["min_request_interval_ms"] = serde_json::json!(ms);
+        }
+        AnyProvider::from_json(
+            ProviderId::Nicru,
+            &settings.to_string(),
+            &SecretString::from(credentials.clone()),
+            &Context::new(zonewright::ContextOptions::default()).unwrap(),
+        )
+        .unwrap()
+    };
+    let tag = format!("{:016x}", common::live::random_u64());
+    let name = zone.prepend(&format!("_zw-live-{tag}")).unwrap();
+    let value = txt(&format!("zw-live-{tag}-a"));
+
+    common::live::announce(TEST, &[&name]);
+    let body = {
+        let (build, zone, name, tag) = (build.clone(), zone.clone(), name.clone(), tag.clone());
+        tokio::spawn(async move {
+            let fresh = || build(None);
+            nicru_recovery(RecoveryRun {
+                writer: Arc::new(build(Some(5000))),
+                fresh: &fresh,
+                zone,
+                name,
+                tag,
+                poll: Duration::from_secs(1),
+            })
+            .await;
+        })
+    };
+    let outcome = body.await;
+
+    // Cleanup: staged changes a failed body left are rolled back, then the value is removed.
+    let mut cleanup = Vec::new();
+    let restarted = build(None);
+    match restarted.staged_state(&zone).await {
+        Ok(state) if state.staged => {
+            if let Err(e) = restarted.settle_staged(&zone, Resolution::Rollback).await {
+                cleanup.push(format!("{zone}: staged changes not rolled back: {e}"));
+            }
+        }
+        Ok(_) => {}
+        Err(e) => cleanup.push(format!("{zone}: staged state not read: {e}")),
+    }
+    if let Err(e) = client.remove_txt_value(&zone, &name, &value).await {
+        cleanup.push(format!("{name} TXT: {e}"));
     }
     common::live::report_cleanup(TEST, &cleanup);
     if let Err(e) = outcome {
@@ -4742,10 +5390,17 @@ async fn live_nicru_record_round_trip() {
             };
 
             assert_eq!(
-                client
-                    .set_rrset(&zone, &first, Expect::Absent)
-                    .await
-                    .unwrap(),
+                common::live::settle_set(
+                    TEST,
+                    "create",
+                    &client,
+                    &zone,
+                    &first,
+                    SetOutcome::Created,
+                    || { client.set_rrset(&zone, &first, Expect::Absent) }
+                )
+                .await
+                .unwrap(),
                 SetOutcome::Created
             );
             assert_eq!(
@@ -4756,10 +5411,17 @@ async fn live_nicru_record_round_trip() {
             served(RecordType::A, first.records()).await;
 
             assert_eq!(
-                client
-                    .set_rrset(&zone, &second, Expect::Matches(&first))
-                    .await
-                    .unwrap(),
+                common::live::settle_set(
+                    TEST,
+                    "replacement",
+                    &client,
+                    &zone,
+                    &second,
+                    SetOutcome::Replaced,
+                    || { client.set_rrset(&zone, &second, Expect::Matches(&first)) }
+                )
+                .await
+                .unwrap(),
                 SetOutcome::Replaced
             );
             let log = common::live::log();
@@ -4781,7 +5443,19 @@ async fn live_nicru_record_round_trip() {
 
             // The TTL alone: the value is staged again with the new TTL, the old record deleted.
             assert_eq!(
-                client.set_rrset(&zone, &third, Expect::Any).await.unwrap(),
+                common::live::settle(
+                    TEST,
+                    "change of the TTL",
+                    &client,
+                    &zone,
+                    &name,
+                    RecordType::A,
+                    |read| read == Some(&third),
+                    SetOutcome::Replaced,
+                    || { client.set_rrset(&zone, &third, Expect::Any) }
+                )
+                .await
+                .unwrap(),
                 SetOutcome::Replaced
             );
             assert_eq!(
@@ -4791,10 +5465,17 @@ async fn live_nicru_record_round_trip() {
             served(RecordType::A, third.records()).await;
 
             assert_eq!(
-                client
-                    .set_rrset(&zone, &txt_set, Expect::Absent)
-                    .await
-                    .unwrap(),
+                common::live::settle_set(
+                    TEST,
+                    "create",
+                    &client,
+                    &zone,
+                    &txt_set,
+                    SetOutcome::Created,
+                    || { client.set_rrset(&zone, &txt_set, Expect::Absent) }
+                )
+                .await
+                .unwrap(),
                 SetOutcome::Created
             );
             assert_eq!(
@@ -4810,10 +5491,18 @@ async fn live_nicru_record_round_trip() {
             for set in [&third, &txt_set] {
                 let rtype = set.rtype();
                 assert_eq!(
-                    client
-                        .delete_rrset(&zone, &name, rtype, Expect::Matches(set))
-                        .await
-                        .unwrap(),
+                    common::live::settle_delete(
+                        TEST,
+                        "delete",
+                        &client,
+                        &zone,
+                        &name,
+                        rtype,
+                        DeleteOutcome::Deleted,
+                        || { client.delete_rrset(&zone, &name, rtype, Expect::Matches(set)) }
+                    )
+                    .await
+                    .unwrap(),
                     DeleteOutcome::Deleted
                 );
                 assert_eq!(client.get_rrset(&zone, &name, rtype).await.unwrap(), None);
@@ -4839,25 +5528,88 @@ async fn live_nicru_record_round_trip() {
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
 
-/// Method and status of every request attempt since `mark`, for the record of a live run.
-fn live_sent(mark: usize) -> String {
-    let sent: Vec<String> = common::live::log()
-        .since(mark)
-        .iter()
-        .map(|s| match s.status {
-            Some(status) => format!("{} {status}", s.method),
-            None => format!("{} no answer", s.method),
-        })
-        .collect();
-    format!("[{}]", sent.join(", "))
+/// The record of the requests a run of the assumptions sent: the live run's (the transport's
+/// events) or the mock's request log.
+#[derive(Clone)]
+enum Requests {
+    Live(&'static common::live::RequestLog),
+    Mock(zonewright_mock::RequestLog),
 }
 
-/// True when an attempt since `mark` was a write (anything but a `GET`).
-fn live_wrote(mark: usize) -> bool {
-    common::live::log()
-        .since(mark)
-        .iter()
-        .any(|s| s.method != "GET")
+impl Requests {
+    /// A position in the record, to read from later.
+    fn mark(&self) -> usize {
+        match self {
+            Requests::Live(log) => log.mark(),
+            Requests::Mock(log) => log.len(),
+        }
+    }
+
+    /// The method and the status of every request since `mark`.
+    fn since(&self, mark: usize) -> Vec<(String, Option<u16>)> {
+        match self {
+            Requests::Live(log) => log
+                .since(mark)
+                .into_iter()
+                .map(|s| (s.method, s.status))
+                .collect(),
+            Requests::Mock(log) => log
+                .entries()
+                .into_iter()
+                .skip(mark)
+                .map(|r| (r.method.to_string(), r.status))
+                .collect(),
+        }
+    }
+
+    /// The number of requests since `mark`.
+    fn count_since(&self, mark: usize) -> usize {
+        self.since(mark).len()
+    }
+
+    /// Method and status of every request since `mark`, for the record of a run.
+    fn sent(&self, mark: usize) -> String {
+        let sent: Vec<String> = self
+            .since(mark)
+            .iter()
+            .map(|(method, status)| match status {
+                Some(status) => format!("{method} {status}"),
+                None => format!("{method} no answer"),
+            })
+            .collect();
+        format!("[{}]", sent.join(", "))
+    }
+
+    /// True when a request since `mark` was a write (anything but a `GET`).
+    fn wrote(&self, mark: usize) -> bool {
+        self.since(mark).iter().any(|(method, _)| method != "GET")
+    }
+}
+
+/// Everything one run of the assumptions works with.
+struct NicruRun {
+    /// The client of every step but those of two writers at once.
+    client: Arc<AnyProvider>,
+    /// A second client with a context, and so name and zone locks, of its own.
+    other: Arc<AnyProvider>,
+    zone: DomainName,
+    /// The fixed test prefix: the label is `<prefix>-<tag>`.
+    prefix: String,
+    tag: String,
+    /// The 16 hex digits of the experiment's label.
+    experiment_tag: String,
+    requests: Requests,
+    /// False against the mock: the name servers are not asked.
+    dns: bool,
+}
+
+/// [`live_served_all`] when `dns` is set; nothing otherwise.
+async fn served_all(dns: bool, zone: &DomainName, checks: Vec<LiveCheck>) -> Vec<String> {
+    if dns {
+        live_served_all(zone, checks).await
+    } else {
+        Vec::new()
+    }
 }
 
 /// `labels` (one or more, dot-separated) below `base`: `prepend` takes one label.
@@ -5025,12 +5777,12 @@ async fn live_observe(
 /// 2. Staged state: an NS rrset whose target is a name inside the zone without an address record
 ///    is refused at the commit; the client returns the refusal (`Rejected`, nothing applied)
 ///    after rolling its staged record back, and the zone shows no staged changes afterwards.
-/// 3. One rrset or more of every type the capabilities call writable (A, AAAA, CNAME, DNAME, MX,
-///    NS, PTR, SRV, TXT), created with `Expect::Absent`, read back equal and canonical with
+/// 3. One rrset or more of every type the capabilities call writable (A, AAAA, CAA, CNAME, DNAME,
+///    MX, NS, PTR, SRV, TXT; CAA in the forms observed on 2026-12-08), created with `Expect::Absent`, read back equal and canonical with
 ///    `get_rrset`, and `Unchanged` without a write when set again: names at the label itself,
-///    below it, a wildcard (`*.wild`), and `<label>._sip._tcp` for SRV (the API takes an SRV
-///    record only at `_service._protocol` or `name._service._protocol` below the zone, observed
-///    on 2026-12-07, so these names begin with the label); sets of two members for A, AAAA, MX, NS,
+///    below it, a wildcard (`*.wild`), and for SRV `<label>._sip._tcp` and `_sip._tcp.<label>`
+///    (the API takes an SRV record only at `_service._protocol` followed by any labels or
+///    `name._service._protocol`, observed on 2026-12-07); sets of two members for A, AAAA, MX, NS,
 ///    PTR, SRV and TXT; targets outside the zone, inside it (`host`, which has an address record,
 ///    so that the NS delegation to it is committed) and the zone itself for CNAME, MX, PTR and
 ///    SRV (the API lists it as `@`, observed on 2026-12-07, which the client reads as the zone
@@ -5046,10 +5798,11 @@ async fn live_observe(
 ///    target, an MX priority only, an SRV port only, one TXT value; then a change of the TTL
 ///    alone (30 to 60) on one set of every type, and on the set with the provider's default to
 ///    30 and back. Each set is read back and asked at the name servers.
-/// 7. Refusals before any write: TXT values the client cannot write (empty, a space at either
-///    end, two spaces in a row, octets that are not UTF-8, a control character) through
-///    `set_rrset` (after its read) and through `add_txt_value` (before any request), a TTL below
-///    30, an SRV set at `_svc._tcp.<label>`, and a CAA set.
+/// 7. Refusals before any write: TXT values the client cannot write (empty, a space at the end,
+///    longer than 32000 octets, two spaces in a row, octets that are not UTF-8, a control
+///    character) through `set_rrset` (after its read) and through `add_txt_value` (before any
+///    request), an SRV set at `srv.<label>` (not a form the API takes), and a CAA set whose value
+///    needs quoting.
 /// 8. TXT value operations on the set the record level wrote (a value with a quote, a backslash
 ///    and text outside ASCII joins it and leaves it; the others stay), and two clients of
 ///    different contexts adding the same value at a name of its own at once; each asked at the
@@ -5059,7 +5812,8 @@ async fn live_observe(
 ///    rrset whose target is the zone itself, a name with only an AAAA record, a name a wildcard
 ///    covers and a CNAME; an MX and an SRV rrset whose target inside the zone does not exist; a
 ///    DNAME to the zone itself (refused with code 4019 on 2026-12-07, the zone having no address
-///    record at its apex).
+///    record at its apex); an SRV set at `_svc._tcp.<label>`, a service the API does not take
+///    (refused at the `PUT`, code 4315, on 2026-12-07).
 /// 10. Deletes: the TXT set by two clients of different contexts at once (the slower one may be
 ///     refused because the faster one's change is staged, or answered that a record is gone),
 ///     every other set by one with `Expect::Matches`; a read at once afterwards finds nothing,
@@ -5091,17 +5845,44 @@ async fn live_observe(
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_nicru_assumptions() {
+    let log = common::live::log();
+    let (client, zone) = common::live::client(ProviderId::Nicru);
+    // A second client with a context, and so with name and zone locks, of its own.
+    let (other, _) = common::live::client(ProviderId::Nicru);
+    nicru_assumptions(NicruRun {
+        client,
+        other,
+        zone,
+        prefix: common::live::env("ZONEWRIGHT_LIVE_NICRU_PREFIX"),
+        tag: format!("{:016x}", common::live::random_u64()),
+        experiment_tag: format!("{:016x}", common::live::random_u64()),
+        requests: Requests::Live(log),
+        dns: true,
+    })
+    .await;
+}
+
+/// The items of `live_nicru_assumptions`, for the live API or for the mock (`NicruRun`); fails
+/// at its end with every item that did not hold, after the cleanup.
+// The output of a run is its record.
+#[allow(clippy::print_stderr)]
+async fn nicru_assumptions(run: NicruRun) {
     const TEST: &str = "assumptions";
     /// The TTL the changes of the TTL alone ask for.
     const RAISED_TTL: u32 = 60;
 
+    let NicruRun {
+        client,
+        other,
+        zone,
+        prefix,
+        tag,
+        experiment_tag,
+        requests,
+        dns,
+    } = run;
     let id = ProviderId::Nicru;
-    let (client, zone) = common::live::client(id);
-    // A second client with a context, and so with name and zone locks, of its own.
-    let (other, _) = common::live::client(id);
     let capabilities = id.meta().capabilities;
-    let prefix = common::live::env("ZONEWRIGHT_LIVE_NICRU_PREFIX");
-    let tag = format!("{:016x}", common::live::random_u64());
     let base = zone.prepend(&format!("{prefix}-{tag}")).unwrap();
     assert_ne!(base, zone);
     let owner = |labels: &str| live_owner(&base, labels);
@@ -5167,6 +5948,17 @@ async fn live_nicru_assumptions() {
             std::slice::from_ref(&apex),
         ),
         set(owner("dname"), RecordType::DNAME, ttl, &[s("example.net.")]),
+        // CAA in the forms observed taken and served on 2026-12-08.
+        set(
+            owner("caa"),
+            "CAA".parse().unwrap(),
+            ttl,
+            &[
+                s("0 issue \"ca.example.net\""),
+                s("0 issuewild \";\""),
+                s("128 iodef \"mailto:security@example.net\""),
+            ],
+        ),
         set(
             owner("dname-in"),
             RecordType::DNAME,
@@ -5217,6 +6009,13 @@ async fn live_nicru_assumptions() {
             RecordType::SRV,
             ttl,
             &[format!("10 20 5060 {apex}")],
+        ),
+        // `_service._protocol` followed by labels: taken and listed on 2026-12-07.
+        set(
+            owner("_sip._tcp"),
+            RecordType::SRV,
+            ttl,
+            &[format!("10 20 5061 {host}")],
         ),
         live_txt_set(&txt_name, ttl, &literal),
     ];
@@ -5274,6 +6073,14 @@ async fn live_nicru_assumptions() {
             ttl,
             &[format!("10 20 5060 {}", owner("missing"))],
         ),
+        // An SRV set with a service the API does not take: refused at the `PUT` (observed on
+        // 2026-12-07, code 4315).
+        set(
+            owner("_svc._tcp"),
+            RecordType::SRV,
+            ttl,
+            &[s("10 20 5060 sip.example.net.")],
+        ),
         // A DNAME to the zone itself: refused at the commit where the zone has no address
         // record at its apex (observed on 2026-12-07, code 4019).
         set(
@@ -5284,12 +6091,9 @@ async fn live_nicru_assumptions() {
         ),
     ];
     let refused_txt = owner("txt-refused");
-    let refused_a = owner("ttl-refused");
     let race_name = owner("txt-race");
     // The experiment of step 11, under a label of its own.
-    let experiment_base = zone
-        .prepend(&format!("{prefix}-{:016x}", common::live::random_u64()))
-        .unwrap();
+    let experiment_base = zone.prepend(&format!("{prefix}-{experiment_tag}")).unwrap();
     assert_ne!(experiment_base, base);
     let experiment = [
         set(
@@ -5311,7 +6115,6 @@ async fn live_nicru_assumptions() {
     created.extend(observed.iter().map(|s| (s.name().clone(), s.rtype())));
     created.extend(sets.iter().rev().map(|s| (s.name().clone(), s.rtype())));
     created.push((refused_txt.clone(), RecordType::TXT));
-    created.push((refused_a.clone(), RecordType::A));
     created.push((race_name.clone(), RecordType::TXT));
     created.extend(experiment.iter().map(|s| (s.name().clone(), s.rtype())));
     common::live::announce(
@@ -5330,13 +6133,13 @@ async fn live_nicru_assumptions() {
         );
         let (refused, observed, experiment) =
             (refused.clone(), observed.clone(), experiment.clone());
-        let (txt_name, refused_txt, refused_a, race_name, tag) = (
+        let (txt_name, refused_txt, race_name, tag) = (
             txt_name.clone(),
             refused_txt.clone(),
-            refused_a.clone(),
             race_name.clone(),
             tag.clone(),
         );
+        let requests = requests.clone();
         async move {
             let owner = |labels: &str| live_owner(&base, labels);
             let label = base
@@ -5354,7 +6157,6 @@ async fn live_nicru_assumptions() {
                 |name: DomainName, rtype: RecordType, ttl: Option<RrsetTtl>, texts: &[String]| {
                     RrSet::new(name, rtype, ttl, texts.iter().map(|t| rdata(rtype, t))).unwrap()
                 };
-            let log = common::live::log();
             // What did not meet the client's assumption; the run goes on.
             let mut failed: Vec<String> = Vec::new();
             let mut note = |ok: bool, what: String| {
@@ -5410,12 +6212,21 @@ async fn live_nicru_assumptions() {
             }
 
             // 2. The refused delegation: the provider's refusal, and nothing left staged.
-            let mark = log.mark();
-            let outcome = client.set_rrset(&zone, &refused, Expect::Absent).await;
+            let mark = requests.mark();
+            let outcome = common::live::settle_set(
+                TEST,
+                "create",
+                &client,
+                &zone,
+                &refused,
+                SetOutcome::Created,
+                || client.set_rrset(&zone, &refused, Expect::Absent),
+            )
+            .await;
             eprintln!(
                 "live: {TEST}: an NS set with a target inside the zone without an address gave \
                  {outcome:?}, sent {}",
-                live_sent(mark)
+                requests.sent(mark)
             );
             note(
                 matches!(&outcome, Err(e) if e.kind() == ErrorKind::Rejected && !e.maybe_applied()),
@@ -5438,13 +6249,22 @@ async fn live_nicru_assumptions() {
             let mut written: Vec<RrSet> = Vec::new();
             for set in &sets {
                 let (name, rtype) = (set.name(), set.rtype());
-                let mark = log.mark();
-                let outcome = client.set_rrset(&zone, set, Expect::Absent).await;
+                let mark = requests.mark();
+                let outcome = common::live::settle_set(
+                    TEST,
+                    "create",
+                    &client,
+                    &zone,
+                    set,
+                    SetOutcome::Created,
+                    || client.set_rrset(&zone, set, Expect::Absent),
+                )
+                .await;
                 eprintln!(
                     "live: {TEST}: create {name} {rtype} {:?} TTL {:?}: {outcome:?}, sent {}",
                     set.records(),
                     set.ttl(),
-                    live_sent(mark)
+                    requests.sent(mark)
                 );
                 if !note(
                     matches!(outcome, Ok(SetOutcome::Created)),
@@ -5473,20 +6293,20 @@ async fn live_nicru_assumptions() {
                 if !equal {
                     continue;
                 }
-                let mark = log.mark();
+                let mark = requests.mark();
                 let repeat = client.set_rrset(&zone, set, Expect::Any).await;
                 eprintln!(
                     "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
-                    live_sent(mark)
+                    requests.sent(mark)
                 );
                 note(
-                    matches!(repeat, Ok(SetOutcome::Unchanged)) && !live_wrote(mark),
+                    matches!(repeat, Ok(SetOutcome::Unchanged)) && !requests.wrote(mark),
                     format!("a repeat of {name} {rtype} is not unchanged: {repeat:?}"),
                 );
             }
 
             // 4. The listing of the zone.
-            let mark = log.mark();
+            let mark = requests.mark();
             let listing = client.list_rrsets(&zone).await;
             eprintln!(
                 "live: {TEST}: the listing: {:?}, sent {}",
@@ -5494,7 +6314,7 @@ async fn live_nicru_assumptions() {
                     .as_ref()
                     .map(|l| (l.rrsets.len(), l.skipped.len()))
                     .map_err(ToString::to_string),
-                live_sent(mark)
+                requests.sent(mark)
             );
             match &listing {
                 Ok(listing) => {
@@ -5548,7 +6368,7 @@ async fn live_nicru_assumptions() {
                     .iter()
                     .map(|w| (w.name().clone(), w.rtype(), w.records().to_vec())),
             );
-            for what in live_served_all(&zone, checks).await {
+            for what in served_all(dns, &zone, checks).await {
                 note(false, what);
             }
 
@@ -5590,12 +6410,21 @@ async fn live_nicru_assumptions() {
                 else {
                     continue;
                 };
-                let mark = log.mark();
-                let outcome = client.set_rrset(&zone, &after, Expect::Any).await;
+                let mark = requests.mark();
+                let outcome = common::live::settle_set(
+                    TEST,
+                    "replacement",
+                    &client,
+                    &zone,
+                    &after,
+                    SetOutcome::Replaced,
+                    || client.set_rrset(&zone, &after, Expect::Any),
+                )
+                .await;
                 eprintln!(
                     "live: {TEST}: replace {name} {rtype} with {:?}: {outcome:?}, sent {}",
                     after.records(),
-                    live_sent(mark)
+                    requests.sent(mark)
                 );
                 let read = client.get_rrset(&zone, &name, rtype).await;
                 eprintln!("live: {TEST}: after the replacement {name} {rtype} reads {read:?}");
@@ -5615,6 +6444,7 @@ async fn live_nicru_assumptions() {
                 (base.clone(), RecordType::AAAA),
                 (owner("alias"), RecordType::CNAME),
                 (owner("dname"), RecordType::DNAME),
+                (owner("caa"), "CAA".parse().unwrap()),
                 (owner("mx"), RecordType::MX),
                 (owner("sub"), RecordType::NS),
                 (owner("ptr"), RecordType::PTR),
@@ -5643,11 +6473,23 @@ async fn live_nicru_assumptions() {
                     live_secs(RAISED_TTL)
                 };
                 let retuned = now.clone().with_ttl(new_ttl);
-                let mark = log.mark();
-                let outcome = client.set_rrset(&zone, &retuned, Expect::Any).await;
+                let mark = requests.mark();
+                // The records stay as they were: settled by the whole set, its TTL included.
+                let outcome = common::live::settle(
+                    TEST,
+                    "change of the TTL",
+                    &client,
+                    &zone,
+                    &name,
+                    rtype,
+                    |read| read == Some(&retuned),
+                    SetOutcome::Replaced,
+                    || client.set_rrset(&zone, &retuned, Expect::Any),
+                )
+                .await;
                 eprintln!(
                     "live: {TEST}: TTL alone on {name} {rtype} to {new_ttl:?}: {outcome:?}, sent {}",
-                    live_sent(mark)
+                    requests.sent(mark)
                 );
                 let read = client.get_rrset(&zone, &name, rtype).await;
                 eprintln!("live: {TEST}: after the TTL change {name} {rtype} reads {read:?}");
@@ -5678,14 +6520,17 @@ async fn live_nicru_assumptions() {
                     .filter(|w| !sets.contains(w))
                     .map(|w| (w.name().clone(), w.rtype(), w.records().to_vec())),
             );
-            for what in live_served_all(&zone, checks).await {
+            for what in served_all(dns, &zone, checks).await {
                 note(false, what);
             }
 
             // 7. Refusals before any write.
             for (value, what) in [
                 (Txt::new(Vec::new()).unwrap(), "an empty TXT value"),
-                (txt(" leading space"), "a TXT value with a leading space"),
+                (
+                    txt(&"x".repeat(32_001)),
+                    "a TXT value longer than 32000 octets",
+                ),
                 (txt("trailing space "), "a TXT value with a trailing space"),
                 (txt("two  spaces"), "a TXT value with two spaces in a row"),
                 (txt("two  spaces"), "a TXT value with two spaces in a row"),
@@ -5696,72 +6541,63 @@ async fn live_nicru_assumptions() {
                 (txt("tab\there"), "a TXT value with a control character"),
             ] {
                 let refused_set = live_txt_set(&refused_txt, ttl, std::slice::from_ref(&value));
-                let mark = log.mark();
+                let mark = requests.mark();
                 let outcome = client.set_rrset(&zone, &refused_set, Expect::Any).await;
                 eprintln!(
                     "live: {TEST}: {what} through set_rrset: {:?}, sent {}",
                     outcome.as_ref().map_err(Error::kind),
-                    live_sent(mark)
+                    requests.sent(mark)
                 );
                 note(
                     matches!(&outcome, Err(e) if e.kind() == ErrorKind::InvalidInput)
-                        && !live_wrote(mark),
+                        && !requests.wrote(mark),
                     format!("{what} was not refused by set_rrset before a write"),
                 );
-                let mark = log.mark();
+                let mark = requests.mark();
                 let outcome = client.add_txt_value(&zone, &refused_txt, &value, ttl).await;
                 eprintln!(
                     "live: {TEST}: {what} through add_txt_value: {:?}, sent {}",
                     outcome.as_ref().map_err(Error::kind),
-                    live_sent(mark)
+                    requests.sent(mark)
                 );
                 note(
                     matches!(&outcome, Err(e) if e.kind() == ErrorKind::InvalidInput)
-                        && log.since(mark).is_empty(),
+                        && requests.count_since(mark) == 0,
                     format!("{what} was not refused by add_txt_value before any request"),
                 );
             }
             for (refused_set, what) in [
                 (
                     set(
-                        refused_a.clone(),
-                        RecordType::A,
-                        live_secs(29),
-                        &[s("192.0.2.40")],
-                    ),
-                    "a TTL below 30",
-                ),
-                (
-                    set(
-                        owner("_svc._tcp"),
+                        owner("srv"),
                         RecordType::SRV,
                         ttl,
                         &[s("10 20 5060 sip.example.net.")],
                     ),
-                    "an SRV set at a name the API refuses",
+                    "an SRV set at a name outside the forms the API takes",
                 ),
                 (
                     set(
                         owner("caa-refused"),
                         "CAA".parse().unwrap(),
                         ttl,
-                        &[s("0 issue \"ca.example.net\"")],
+                        &[s("0 issue \"a b\"")],
                     ),
-                    "a CAA set",
+                    "a CAA set with a value that needs quoting",
                 ),
             ] {
-                let mark = log.mark();
+                let mark = requests.mark();
                 let outcome = client.set_rrset(&zone, &refused_set, Expect::Any).await;
                 eprintln!(
                     "live: {TEST}: {what} through set_rrset: {:?}, sent {}",
                     outcome.as_ref().map_err(Error::kind),
-                    live_sent(mark)
+                    requests.sent(mark)
                 );
                 note(
                     matches!(&outcome, Err(e) if matches!(
                         e.kind(),
                         ErrorKind::InvalidInput | ErrorKind::UnsupportedRecordType
-                    )) && !live_wrote(mark),
+                    )) && !requests.wrote(mark),
                     format!("{what} was not refused before a write"),
                 );
             }
@@ -5775,7 +6611,18 @@ async fn live_nicru_assumptions() {
                 .cloned();
             let joined = txt(&format!("added \"q\" \\ é {tag}"));
             if let Some(txt_now) = &txt_now {
-                let added = client.add_txt_value(&zone, &txt_name, &joined, None).await;
+                let added = common::live::settle_value(
+                    TEST,
+                    "add",
+                    &client,
+                    &zone,
+                    &txt_name,
+                    &joined,
+                    true,
+                    AddOutcome::Appended,
+                    || client.add_txt_value(&zone, &txt_name, &joined, None),
+                )
+                .await;
                 eprintln!("live: {TEST}: a value added to {txt_name} TXT: {added:?}");
                 note(
                     matches!(added, Ok(AddOutcome::Appended)),
@@ -5830,11 +6677,22 @@ async fn live_nicru_assumptions() {
                 RecordType::TXT,
                 vec![raced.to_data().unwrap()],
             ));
-            for what in live_served_all(&zone, checks).await {
+            for what in served_all(dns, &zone, checks).await {
                 note(false, what);
             }
             if let Some(txt_now) = &txt_now {
-                let removed = client.remove_txt_value(&zone, &txt_name, &joined).await;
+                let removed = common::live::settle_value(
+                    TEST,
+                    "removal",
+                    &client,
+                    &zone,
+                    &txt_name,
+                    &joined,
+                    false,
+                    RemoveOutcome::Removed,
+                    || client.remove_txt_value(&zone, &txt_name, &joined),
+                )
+                .await;
                 note(
                     matches!(removed, Ok(RemoveOutcome::Removed)),
                     format!("the value removed from the TXT set: {removed:?}"),
@@ -5845,7 +6703,18 @@ async fn live_nicru_assumptions() {
                     format!("after the removal the TXT set reads {read:?}"),
                 );
             }
-            let removed = client.remove_txt_value(&zone, &race_name, &raced).await;
+            let removed = common::live::settle_value(
+                TEST,
+                "removal",
+                &client,
+                &zone,
+                &race_name,
+                &raced,
+                false,
+                RemoveOutcome::RrsetDeleted,
+                || client.remove_txt_value(&zone, &race_name, &raced),
+            )
+            .await;
             note(
                 matches!(removed, Ok(RemoveOutcome::RrsetDeleted)),
                 format!("the value added twice, removed: {removed:?}"),
@@ -5858,24 +6727,43 @@ async fn live_nicru_assumptions() {
                     txt_now.records().to_vec(),
                 ));
             }
-            for what in live_served_all(&zone, checks).await {
+            for what in served_all(dns, &zone, checks).await {
                 note(false, what);
             }
 
             // 9. What the provider checks at the commit: observations, deleted at once.
             for probe in &observed {
                 let (name, rtype) = (probe.name(), probe.rtype());
-                let mark = log.mark();
-                let outcome = client.set_rrset(&zone, probe, Expect::Absent).await;
+                let mark = requests.mark();
+                let outcome = common::live::settle_set(
+                    TEST,
+                    "create",
+                    &client,
+                    &zone,
+                    probe,
+                    SetOutcome::Created,
+                    || client.set_rrset(&zone, probe, Expect::Absent),
+                )
+                .await;
                 eprintln!(
                     "live: {TEST}: observation: {name} {rtype} {:?}: {outcome:?}, sent {}",
                     probe.records(),
-                    live_sent(mark)
+                    requests.sent(mark)
                 );
                 if outcome.is_ok() {
                     let read = client.get_rrset(&zone, name, rtype).await;
                     eprintln!("live: {TEST}: observation: {name} {rtype} reads {read:?}");
-                    let deleted = client.delete_rrset(&zone, name, rtype, Expect::Any).await;
+                    let deleted = common::live::settle_delete(
+                        TEST,
+                        "delete",
+                        &client,
+                        &zone,
+                        name,
+                        rtype,
+                        DeleteOutcome::Deleted,
+                        || client.delete_rrset(&zone, name, rtype, Expect::Any),
+                    )
+                    .await;
                     note(
                         matches!(deleted, Ok(DeleteOutcome::Deleted)),
                         format!("observation: delete {name} {rtype}: {deleted:?}"),
@@ -5899,17 +6787,28 @@ async fn live_nicru_assumptions() {
                 "live: {TEST}: experiment: {} A asked for before it exists",
                 asked_first.name()
             );
-            live_observe(
-                &zone,
-                asked_first.name(),
-                RecordType::A,
-                Vec::new(),
-                Duration::from_secs(10),
-            )
-            .await;
+            if dns {
+                live_observe(
+                    &zone,
+                    asked_first.name(),
+                    RecordType::A,
+                    Vec::new(),
+                    Duration::from_secs(10),
+                )
+                .await;
+            }
             let mut observing = Vec::new();
             for probe in &experiment {
-                let outcome = client.set_rrset(&zone, probe, Expect::Absent).await;
+                let outcome = common::live::settle_set(
+                    TEST,
+                    "create",
+                    &client,
+                    &zone,
+                    probe,
+                    SetOutcome::Created,
+                    || client.set_rrset(&zone, probe, Expect::Absent),
+                )
+                .await;
                 eprintln!(
                     "live: {TEST}: experiment: create {} A: {outcome:?}",
                     probe.name()
@@ -5920,6 +6819,9 @@ async fn live_nicru_assumptions() {
                 );
                 let (zone, probe) = (zone.clone(), probe.clone());
                 observing.push(tokio::spawn(async move {
+                    if !dns {
+                        return;
+                    }
                     eprintln!(
                         "live: {TEST}: experiment: {} A observed for up to 300 s",
                         probe.name()
@@ -5942,7 +6844,7 @@ async fn live_nicru_assumptions() {
             let mut gone: Vec<RrSet> = Vec::new();
             for set in written.iter().rev() {
                 let (name, rtype) = (set.name(), set.rtype());
-                let mark = log.mark();
+                let mark = requests.mark();
                 if rtype == RecordType::TXT {
                     // Two clients that do not share a lock: both read the records, both delete
                     // them. The slower one may find the faster one's deletions staged (refused)
@@ -5954,7 +6856,7 @@ async fn live_nicru_assumptions() {
                     eprintln!(
                         "live: {TEST}: two deletes of {name} {rtype} at once: {a:?} and {b:?}, \
                          sent {}",
-                        live_sent(mark)
+                        requests.sent(mark)
                     );
                     let deleted =
                         |o: &Result<DeleteOutcome, Error>| matches!(o, Ok(DeleteOutcome::Deleted));
@@ -5971,12 +6873,20 @@ async fn live_nicru_assumptions() {
                 } else {
                     // Whatever TTL the steps above left: an expectation without one.
                     let expected = set.clone().with_ttl(None);
-                    let outcome = client
-                        .delete_rrset(&zone, name, rtype, Expect::Matches(&expected))
-                        .await;
+                    let outcome = common::live::settle_delete(
+                        TEST,
+                        "delete",
+                        &client,
+                        &zone,
+                        name,
+                        rtype,
+                        DeleteOutcome::Deleted,
+                        || client.delete_rrset(&zone, name, rtype, Expect::Matches(&expected)),
+                    )
+                    .await;
                     eprintln!(
                         "live: {TEST}: delete {name} {rtype}: {outcome:?}, sent {}",
-                        live_sent(mark)
+                        requests.sent(mark)
                     );
                     if note(
                         matches!(outcome, Ok(DeleteOutcome::Deleted)),
@@ -6000,22 +6910,30 @@ async fn live_nicru_assumptions() {
                 .iter()
                 .map(|w| (w.name().clone(), w.rtype(), Vec::new()))
                 .collect();
-            for what in live_served_all(&zone, checks).await {
+            for what in served_all(dns, &zone, checks).await {
                 note(false, what);
             }
             for observer in observing {
                 let _ = observer.await;
             }
             for probe in &experiment {
-                let outcome = client
-                    .delete_rrset(&zone, probe.name(), probe.rtype(), Expect::Any)
-                    .await;
+                let outcome = common::live::settle_delete(
+                    TEST,
+                    "delete",
+                    &client,
+                    &zone,
+                    probe.name(),
+                    probe.rtype(),
+                    DeleteOutcome::Deleted,
+                    || client.delete_rrset(&zone, probe.name(), probe.rtype(), Expect::Any),
+                )
+                .await;
                 note(
                     matches!(outcome, Ok(DeleteOutcome::Deleted)),
                     format!("experiment: delete {} A: {outcome:?}", probe.name()),
                 );
             }
-            eprintln!("live: {TEST}: {} requests sent", log.mark());
+            eprintln!("live: {TEST}: {} requests sent", requests.mark());
             failed
         }
     });
@@ -6064,6 +6982,68 @@ async fn live_nicru_assumptions() {
         failed.len(),
         failed.join("\n")
     );
+}
+
+/// The items of `live_nicru_assumptions` rehearsed against the mock, without the name servers:
+/// every item holds, the cleanup leaves nothing under the labels and nothing staged.
+#[tokio::test]
+async fn nicru_assumptions_steps_hold_against_the_mock() {
+    let mock = NicruMock::start(Seed::standard()).await;
+    // The zone's own records, which the first item reads: synthetic, in the provider's form.
+    let control = mock.control();
+    control.insert_record(
+        "example.org",
+        "@",
+        "SOA",
+        "ns3-l2.nic.ru. dns.nic.ru. 2011112002 1440 3600 2592000 600",
+        None,
+    );
+    control.insert_record("example.org", "@", "NS", "ns3-l2.nic.ru.", None);
+    control.insert_record("example.org", "@", "NS", "ns4-l2.nic.ru.", None);
+    let seed = Seed::standard();
+    let build = || {
+        let settings = serde_json::json!({
+            "username": seed.username,
+            "base_url": mock.base_url(),
+            "token_url": mock.token_url(),
+            "min_request_interval_ms": 0,
+        })
+        .to_string();
+        let credentials = serde_json::json!({
+            "password": seed.password,
+            "client_id": seed.client_id,
+            "client_secret": seed.client_secret,
+        })
+        .to_string();
+        Arc::new(
+            AnyProvider::from_json(
+                ProviderId::Nicru,
+                &settings,
+                &SecretString::from(credentials),
+                &context(),
+            )
+            .unwrap(),
+        )
+    };
+    nicru_assumptions(NicruRun {
+        client: build(),
+        other: build(),
+        zone: zone(),
+        prefix: "zw-live".to_owned(),
+        tag: "0123456789abcdef".to_owned(),
+        experiment_tag: "fedcba9876543210".to_owned(),
+        requests: Requests::Mock(mock.log().clone()),
+        dns: false,
+    })
+    .await;
+    let left: Vec<_> = control
+        .published_all("example.org")
+        .into_iter()
+        .chain(control.staged_all("example.org"))
+        .filter(|r| r.name.contains("zw-live-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(!control.has_changes("example.org"));
 }
 
 /// The zone's default TTL (design section 3.6): a record without `<ttl>`. A set staged without

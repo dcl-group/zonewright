@@ -30,7 +30,7 @@ use crate::provider::{
 };
 use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
-use crate::{rrsets, values};
+use crate::{rrsets, stop, values};
 
 use super::api::{self, Api};
 use super::config::{self, OvhConfig, OvhCredentials};
@@ -104,6 +104,16 @@ use super::records::Unstated;
 ///   operation in the zone refreshes once more. Its operation's error, when it fails, says
 ///   `maybe_applied`. A write the provider refused on its only attempt, and a write the
 ///   transport is certain it never sent, cost nothing extra.
+/// - Under a [`Stoppable`](crate::Stoppable), the closing refresh of a write operation is a
+///   settling section (design section 3.9): a stop observed by the operation does not keep it
+///   from being sent, and the call then returns `Error::Stopped`. Only the grace period of the
+///   stop ([`StopSignal::with_grace`](crate::StopSignal::with_grace)) ends it: no attempt of the
+///   refresh starts after the grace period has passed, one in flight is not abandoned. A stopped
+///   call whose stored record changes still owe a refresh, because the grace period cut the
+///   refresh or the refresh failed, says `unsettled` (`Error::Stopped`); the next operation of
+///   this client in the zone refreshes, and the next write operation in the zone of any client
+///   publishes them. A refresh owed by an earlier operation of this client counts as well. The
+///   refresh a read sends first is not a settling section: a stop before it ends the read.
 ///
 /// What is not guaranteed: the mark lives in the client and is lost with it or with the process.
 /// A change staged by a dropped future or a failed refresh and then forgotten that way is published
@@ -252,8 +262,10 @@ impl Ovh {
         F: Future<Output = Result<T, Error>>,
     {
         let before = self.api.contacts(zone);
-        match work().await {
-            Ok(outcome) => match self.api.refresh(zone).await {
+        // The closing refresh is a settling section (design section 3.9): a stop does not keep
+        // it from publishing what the operation stored, only the grace period of the stop does.
+        let result = match work().await {
+            Ok(outcome) => match stop::settling(|| self.api.refresh(zone)).await {
                 Ok(()) => Ok(outcome),
                 Err(e) => Err(self.api.unpublished(e)),
             },
@@ -261,11 +273,16 @@ impl Ovh {
                 if self.api.contacts(zone) != before || self.api.owed(zone) {
                     // The operation's error is the result; a failed refresh leaves the mark,
                     // and the next operation in the zone refreshes again.
-                    let _ = self.api.refresh(zone).await;
+                    let _ = stop::settling(|| self.api.refresh(zone)).await;
                 }
                 Err(e)
             }
+        };
+        if result.is_err() && stop::observed().is_some() {
+            // `Error::Stopped::unsettled`: stored record changes still owe a refresh.
+            stop::report_unsettled(self.api.owed(zone));
         }
+        result
     }
 
     /// Runs the read `work` in `zone`, after a refresh when one is owed.

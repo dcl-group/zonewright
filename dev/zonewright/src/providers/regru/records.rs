@@ -64,19 +64,23 @@
 //! had removed them by name and type alone, which this client never sends). The read after a
 //! removal reports a record that stayed.
 //!
-//! Names inside values. A `canonical_name` sent without the trailing dot was stored with it
-//! (`target.example.net`, 2026-12-06) or relative to the zone (`host.<label>` became
-//! `host.<label>.<zone>.`, 2026-12-07), and `@` became the zone's name; the rule is not known, so
-//! the client sends every name absolute, with the dot. A target inside the zone and the zone
+//! Names inside values. A name sent without the trailing dot was stored with it
+//! (`target.example.net` as a `canonical_name`, 2026-12-06; `mx.example.net` as a `mail_server`,
+//! `dns_server` and SRV `target`, 2026-12-07) or relative to the zone (`host` and `host.<label>`
+//! became `host.<zone>.` and `host.<label>.<zone>.` for all four functions, probes `forms` and
+//! `targets`, 2026-12-07), and `@` became the zone's name; which names are taken as absolute is
+//! not known (perhaps those that end in a top-level domain), so the client sends every name
+//! absolute, with the dot. A target inside the zone and the zone
 //! itself were stored, listed and served as sent (2026-12-07, probe `forms`). The root name is
 //! refused by the API (`zone/add_mx` with `mail_server` `.`: `MAILHOST_INVALID`; `zone/add_srv`
 //! with `target` `.`: `TARGET_INVALID`; probe `forms`, 2026-12-07), and the client refuses it
-//! before any request.
+//! after the read and before any write.
 //!
 //! NS. The record number of `zone/add_ns` is what the listing calls `prio`. The client gives a
 //! new record the smallest number from 1 up that no NS record at the name was listed with. The
-//! probe sent 1; the number 0, two records with one number, and what the number orders were not
-//! observed. The NS set at the zone's apex belongs to the provider (it is listed, with the
+//! probe sent 1; on 2026-12-07 the numbers 0, 2, 2 again and 5 were accepted and listed as sent
+//! (`api::Api::add_ns`). What the number orders at the name servers was not observed; the client
+//! needs no order. The NS set at the zone's apex belongs to the provider (it is listed, with the
 //! numbers 0 and 1) and the record layer refuses to write it.
 //!
 //! SRV. `service` is the whole owner name relative to the zone (`_sip._tcp.label`); the function
@@ -84,10 +88,13 @@
 //! does not begin with a service and a protocol label is refused by the API (`SERVICE_INVALID`)
 //! and by the client before any write ([`srv_owner`]).
 //!
-//! CAA. Only `0 issue "letsencrypt.org"` was observed. The client sends any flags and tag, and a
-//! value of printable ASCII without `"` and `\` (how the listing would spell either inside its
-//! quotes is not known); the read after the create fails the operation when the record is not
-//! listed with the value asked for.
+//! CAA. Observed: `0 issue "letsencrypt.org"` (probe, 2026-12-06), and through the client
+//! (`live_regru_assumptions`, 2026-12-07) `0 issue`, `128 issuewild`, `0 iodef` with a `mailto:`
+//! value, and `0 issue "ca.example.net; account=zw-live"` (a space and a `;` in the value): each
+//! stored, listed as `<flags> <tag> "<value>"` and served by every name server as written. The
+//! client sends any flags and tag, and a value of printable ASCII without `"` and `\` (how the
+//! listing would spell either inside its quotes is not known); the read after the create fails
+//! the operation when the record is not listed with the value asked for.
 //!
 //! # TXT
 //!
@@ -125,11 +132,20 @@
 //! the name servers serve for the record was not asked. `zone/add_svcb` was refused:
 //! `INVALID_ZONE_RECORD_TYPE`.
 //!
-//! That is one record in one form. The client reads an HTTPS record from the listing where the
-//! content has exactly that form and the result parses (`<prio> <target> <value>`); anything else
-//! is non-canonical data. It does not write or remove HTTPS records: the type is in
-//! `read_only_types`. Writing would rest on one observed parameter, a removal has to rebuild the
-//! content from the listed one by a rule seen once, and what is served is not known.
+//! A third probe, on 2026-12-07 (`https`): a `target` other than `.` (a host inside the zone) was
+//! refused with `HTTPS_TARGET_INVALID`, with and without a `value`; `priority` 2 with `alpn=h3`
+//! and `priority` 1 with `alpn=h2,h3 port=8443 ipv4hint=192.0.2.1` were stored, listed as
+//! `. "<value>"` and served by both name servers as `2 . alpn="h3"` and
+//! `1 . alpn="h2,h3" port=8443 ipv4hint=192.0.2.1`. A removal by the listed content with
+//! `priority`, and one by name and type alone, were answered `RR_NOT_FOUND`; on 2026-12-08 (probe
+//! `https-remove`) both were removed by the content `. <value>`, the value without the quotes,
+//! with `priority` equal to the listed `prio` (2 and 1), the form of 2026-12-06.
+//!
+//! The client reads an HTTPS record from the listing where the content has the listed form and
+//! the result parses (`<prio> <target> <value>`); anything else is non-canonical data. It does not
+//! write or remove HTTPS records: the type is in `read_only_types`. The API takes only the target
+//! `.` (an alias form is refused), and the one removal that worked (2026-12-06, `. alpn=h2` with
+//! `priority` 1) rebuilds the content by a rule seen once; two removals in other forms failed.
 //!
 //! # Other types
 //!
@@ -322,8 +338,10 @@ pub(super) fn read_content(kind: Kind, content: &str, prio: Option<u32>) -> Reco
         // its end is the text itself (observed, [`txt_read`]); content with a quote at both
         // ends, which the API was not seen to list (it strips such quotes), is read as
         // presentation format (design section 4.4).
-        Kind::Txt if content.contains('\\') => RecordData::non_canonical(content),
-        Kind::Txt => RecordData::from_provider(RecordType::TXT, content, None, txt_read(content)),
+        Kind::Txt => match txt_unescape(content) {
+            Some(text) => RecordData::from_provider(RecordType::TXT, &text, None, txt_read(&text)),
+            None => RecordData::non_canonical(content),
+        },
         // An absolute name with its trailing dot (observed).
         Kind::Cname => RecordData::from_provider(RecordType::CNAME, content, None, TXT_READ),
         Kind::Ns => RecordData::from_provider(RecordType::NS, content, None, TXT_READ),
@@ -500,6 +518,14 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
         Kind::Https => None,
         Kind::Caa => {
             let caa = Caa::from_data(data).ok()?;
+            // Observed against the live API of reg.ru on 2026-12-07 (probe `caa`): the tags
+            // `issuemail` and `contactemail` were refused (`TAG_INVALID`), the flags 1, 64 and 255
+            // (`FLAGS_INVALID`); `issue`, `issuewild`, `iodef` with flags 0 and 128 were stored.
+            if !matches!(caa.tag.as_str(), "issue" | "issuewild" | "iodef")
+                || !matches!(caa.flags, 0 | 128)
+            {
+                return None;
+            }
             // The listing puts the value between quotes; how it would spell a quote or a
             // backslash there was not observed, and neither was an empty value.
             let plain = !caa.value.is_empty()
@@ -538,17 +564,56 @@ pub(super) fn sendable_txt(value: &Txt) -> bool {
     !bytes.is_empty()
         && bytes
             .iter()
-            .all(|&b| (0x20..=0x7e).contains(&b) && b != b'\\')
+            .all(|&b| (0x20..=0x7e).contains(&b) || STORED_CONTROLS.contains(&b))
         && !at_an_end(b' ')
         && !at_both_ends(b'"')
 }
+
+/// The control characters `zone/add_txt` was seen to store and the name servers to serve as
+/// sent. Observed against the live API of reg.ru on 2026-12-07 (probes `txt` and `txt2`): 0x01,
+/// 0x02, 0x0D (carriage return), 0x1F and 0x7F were listed and served as sent; a tab and a line
+/// feed were dropped from the text, so they are not sent. The others were not tried.
+const STORED_CONTROLS: [u8; 5] = [0x01, 0x02, 0x0d, 0x1f, 0x7f];
 
 /// TXT: a value the client sends, itself, as `text`.
 // Source: the documentation, 9.9 (`zone/add_txt`: `subdomain`, `text`); lego regru.go lines 147
 // and 170 (the value unquoted).
 fn write_txt(data: &RecordData) -> Option<String> {
-    let txt = Txt::from_data(data).ok().filter(sendable_txt)?;
-    TXT_WRITE.write(&txt)
+    let txt = Txt::from_data(data).ok()?;
+    txt_text(&txt)
+}
+
+/// The `text` of `zone/add_txt` for `value`, or `None` when the client does not send it: the
+/// value itself, each `\` doubled. The API stores the text as sent and its name servers read it
+/// as a zone file does, a backslash escaping the character after it. Observed against the live
+/// API of reg.ru on 2026-12-07 (probe `publish`): `two\\back` was stored and listed as sent and
+/// served as `two\back`, and `back\qslash` was served as `backqslash`.
+pub(super) fn txt_text(value: &Txt) -> Option<String> {
+    if !sendable_txt(value) {
+        return None;
+    }
+    TXT_WRITE
+        .write(value)
+        .map(|text| text.replace('\\', "\\\\"))
+}
+
+/// The text a listed TXT content stands for, read as the name servers serve it: `\\` is `\`
+/// and `\` before an ASCII letter is the letter (observed, [`txt_text`]); `None` for content
+/// with a backslash before anything else, which was not observed.
+pub(super) fn txt_unescape(content: &str) -> Option<String> {
+    let mut out = String::with_capacity(content.len());
+    let mut chars = content.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(next) if next == '\\' || next.is_ascii_alphabetic() => out.push(next),
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// Whether `held`, a TXT content the name holds, keeps the API from storing `text`: the two are
@@ -560,6 +625,7 @@ pub(super) fn shadows(held: &str, text: &str) -> bool {
 /// The error of a TXT text the API does not store next to one that differs only in case.
 pub(super) fn case_twin() -> Error {
     Error::Rejected {
+        reason: None,
         status: None,
         detail: Detail::constant(
             "the provider does not store a TXT value that differs from a value of the same name \
@@ -615,6 +681,7 @@ pub(super) fn not_stored() -> Error {
 pub(super) fn check_removable(handle: &str) -> Result<(), Error> {
     if blank_content(handle) {
         return Err(Error::Rejected {
+            reason: None,
             status: None,
             detail: Detail::constant(
                 "the provider listed a record without a content, which its API cannot remove on \
@@ -633,7 +700,9 @@ pub(super) fn check_removable(handle: &str) -> Result<(), Error> {
 // with the `service` `srv-plain.<label>` was answered `SERVICE_INVALID` ("Service not found or
 // have incorrect data", in the domain's entry, status 200) and stored nothing, while
 // `_svc._tcp.<label>` and `_apex._tcp.<label>` were stored, and `_sip._tcp.<label>` on
-// 2026-12-06. Which service and protocol names the API takes beyond these was not tried.
+// 2026-12-06. On 2026-12-07 (probe `srv`): `_a._udp`, `_a._b`, `_x-y._tcp`, `_UP._TCP` (listed
+// in lower case) and `_a._b._c` were stored, `_a.b` and `a._tcp` refused with `SERVICE_INVALID`:
+// the first two labels must begin with `_`, which is this rule.
 pub(super) fn srv_owner(name: &DomainName) -> bool {
     let mut labels = name.as_str().split('.');
     let mut underscored = || {
@@ -649,6 +718,7 @@ pub(super) fn srv_owner(name: &DomainName) -> bool {
 fn check_priority(kind: Kind, handle: &Handle) -> Result<(), Error> {
     if kind.has_priority() && handle.prio.is_none() {
         return Err(Error::Rejected {
+            reason: None,
             status: None,
             detail: Detail::constant(
                 "the provider listed a record without its priority, which a removal has to name; \
@@ -1066,6 +1136,9 @@ mod tests {
             (Kind::Txt, "abc", Some(0), "\"abc\""),
             (Kind::Txt, "\"abc\"", Some(0), "\"abc\""),
             (Kind::Txt, "two words", Some(0), "\"two words\""),
+            // A backslash escapes the character after it, as the name servers serve it.
+            (Kind::Txt, "back\\slash", Some(0), "\"backslash\""),
+            (Kind::Txt, "two\\\\back", Some(0), "\"two\\\\back\""),
             (Kind::Txt, "quo\"te", Some(0), "\"quo\\\"te\""),
             // A quote at one end only is the text itself (observed 2026-12-07).
             (Kind::Txt, "\"open", Some(0), "\"\\\"open\""),
@@ -1118,8 +1191,8 @@ mod tests {
             (Kind::Mx, "mx.example.net.", Some(70_000)),
             (Kind::Srv, "sip.example.net.", Some(10)),
             (Kind::Caa, "issue letsencrypt.org", Some(0)),
-            // The name servers serve `backslash` for this text: not the value the listing states.
-            (Kind::Txt, "back\\slash", Some(0)),
+            // A backslash before anything but a backslash or a letter: not observed.
+            (Kind::Txt, "back\\1slash", Some(0)),
             // HTTPS in any form but the observed `<target> "<value>"` with a `prio`.
             (Kind::Https, ". \"alpn=h2\"", None),
             (Kind::Https, ". alpn=h2", Some(1)),
@@ -1225,8 +1298,7 @@ mod tests {
     #[test]
     fn values_without_an_established_encoding_are_not_sent() {
         for (rtype, text) in [
-            // The name servers drop a backslash, and the API strips quotes around a text.
-            (RecordType::TXT, "\"back\\\\slash\""),
+            // The API strips quotes around a text and drops a tab.
             (RecordType::TXT, "\"\\\"quoted\\\"\""),
             (RecordType::TXT, "\"\""),
             (RecordType::TXT, "\" leading\""),
@@ -1237,6 +1309,10 @@ mod tests {
             (RecordType::MX, "0 ."),
             (RecordType::SRV, "0 0 0 ."),
             (RecordType::CAA, "0 issue \"\""),
+            // Refused by the API (`TAG_INVALID`, `FLAGS_INVALID`; probe of 2026-12-07).
+            (RecordType::CAA, "0 issuemail \"ca.example.net\""),
+            (RecordType::CAA, "1 issue \"ca.example.net\""),
+            (RecordType::CAA, "255 issue \"ca.example.net\""),
             (RecordType::CAA, "0 issue \"quo\\\"te\""),
             // Read only: one form observed.
             (RecordType::HTTPS, "1 . alpn=\"h2\""),
@@ -1265,23 +1341,42 @@ mod tests {
             "\"open",
             "close\"",
             "two  spaces",
+            "back\\slash",
+            "c\u{1}\u{2}\r\u{1f}\u{7f}",
             &"a".repeat(300),
         ] {
             assert!(sendable_txt(&txt(text)), "{text}");
         }
         for text in [
-            "back\\slash",
             "\"quoted\"",
             "\"",
             "\"\"",
             " a",
             "a ",
             "a\tb",
+            "a\nb",
+            "a\u{3}b",
             "юникод",
         ] {
             assert!(!sendable_txt(&txt(text)), "{text}");
         }
         assert!(!sendable_txt(&Txt::new(b"").unwrap()));
+    }
+
+    /// A backslash goes out doubled, and the listed content reads back as the value.
+    #[test]
+    fn a_backslash_is_sent_doubled_and_read_back() {
+        let value = Txt::new("two\\back".as_bytes()).unwrap();
+        let text = super::txt_text(&value).unwrap();
+        assert_eq!(text, "two\\\\back");
+        let read = read_content(Kind::Txt, &text, Some(0));
+        assert_eq!(read, value.to_data().unwrap());
+        assert_eq!(
+            super::txt_unescape("back\\qslash").as_deref(),
+            Some("backqslash")
+        );
+        assert_eq!(super::txt_unescape("a\\1"), None);
+        assert_eq!(super::txt_unescape("a\\"), None);
     }
 
     #[test]

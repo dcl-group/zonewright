@@ -14,7 +14,14 @@
 //!   waited for. The TTL is the one the value layer chose: the rrset's as read when it exists
 //!   (the API refuses another one), else the caller's or the configured one;
 //! - remove: `remove_records` with the texts the API returned for the records that hold our
-//!   value, sent once, then the action is waited for. An answer "not found" says that the rrset,
+//!   value, each text once, sent once, then the action is waited for. The API identifies a
+//!   record by its value within an rrset (the published OpenAPI description,
+//!   <https://docs.hetzner.cloud/cloud.spec.json>, `Record`: "The `value` is used to identify the
+//!   record in an RRSet"), which suggests that an rrset holds each value once, but `add_records`
+//!   only says the records "are appended", so two writers adding one value at once might leave it
+//!   twice. Every copy holds our value and is ours to remove: the text is named once, which is how
+//!   the API identifies all of them, and a request never names one text twice, which the
+//!   reference does not say it accepts. An answer "not found" says that the rrset,
 //!   or the zone with it, is gone; the zone may have been deleted and created again with the
 //!   value in it, so it counts as done only after a new read under a freshly looked-up zone no
 //!   longer finds the value.
@@ -162,7 +169,13 @@ impl ValueCalls for Op<'_> {
     ) -> Result<(), Error> {
         let rr = rr_name(zone, name)?;
         // The values as the API returned them: it identifies a record by its value.
-        let values: Vec<&str> = records.iter().map(|r| r.handle.as_str()).collect();
+        // Each text once: copies of our value share it, and the value identifies them all.
+        let mut values: Vec<&str> = Vec::with_capacity(records.len());
+        for record in records {
+            if !values.contains(&record.handle.as_str()) {
+                values.push(record.handle.as_str());
+            }
+        }
         if values.len() > MAX_RECORDS_PER_CALL {
             return Err(Error::Protocol {
                 detail: Detail::constant(

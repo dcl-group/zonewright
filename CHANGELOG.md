@@ -6,7 +6,406 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
-Nothing yet.
+### Added
+
+- A cooperative stop for every call of every client: `StopSignal` (a signal, an optional deadline
+  given as a `Duration`, an optional grace period; `new`, `after`, `within`, `with_grace`, `stop`,
+  `is_stopped`, `remaining`, `grace`; clones share the signal) and the view `Stoppable<'_, P>`
+  (`Stoppable::new(&client, stop)`), which implements `Provider` and runs every call of the client
+  under the signal. A stopped call ends at its next safe point (a wait, a request that only reads,
+  the boundary between two steps), never abandons a write in flight, finishes its settling sections
+  (at nic.ru an edit and its commit, or the rollback of a record-level write stopped between its
+  edits; at a per-record provider the delete and the create that replace a CNAME or DNAME; at
+  OVHcloud the closing zone refresh; at Timeweb Cloud the subdomain and the create it was added for)
+  and returns the new error kind `Error::Stopped { cause, unsettled, detail, maybe_applied }`
+  (`ErrorKind::Stopped`, identifier `stopped`, retryable; `StopCause`; `Error::stop_cause()`;
+  `Error::stopped()` for test doubles). A call under a signal that fires a time `D` after it started
+  returns by `D + g + T` (`g` the grace period, `T` the longest attempt), apart from the requests
+  the stop does not cut (a CNAME or DNAME replacement past the grace period, settling without one),
+  whose waits at a client's request pacing also include the client's other calls queued ahead
+  (`(c − 1) × I` per attempt for `c` calls of one client at a time, `I` the interval) and, at
+  nic.ru, up to `c − 1` token exchanges of other calls of up to three attempts each (design section
+  3.7). With a grace period, a nic.ru call whose settling is cut leaves its edits staged and says
+  `unsettled`; `settle_staged` resolves them; a stopped OVHcloud write operation whose stored
+  changes still owe a zone refresh (its closing refresh cut by the grace period, or failed) says
+  `unsettled`, and the client's next operation in the zone refreshes. The operation event of a
+  stopped call has the outcome `stopped`.
+- The time bounds of nic.ru's operations in isolation and of the tail after a stop, at the default
+  settings, in design section 3.7: computed from the constants of the code and held to it by a
+  request-count test; the other clients by shape.
+
+- Recovery of staged changes after a stop (nic.ru). `Provider::staged_state(zone)` reads whether a
+  zone holds staged, uncommitted changes and the mark this `Context` holds for it (`StagedState`,
+  `StagedMark`, `PendingResolution`), without settling or writing anything.
+  `Provider::settle_staged(zone, resolution)` lets an application that keeps a journal of its intent
+  declare the staged changes its own after a restart and resolve them: `Resolution::Rollback`,
+  `Resolution::Commit` (publishes whatever is staged, another writer's edits included), or
+  `Resolution::CommitIf(&[StagedChange])`, which commits only when the staged zone differs from the
+  published one by exactly the named rrset changes and otherwise changes nothing; the result is
+  `Settled`. The capability `Capabilities::staged_changes` says which providers have staged state
+  (nic.ru only); for the others both calls are `Error::Unsupported` before any request. New
+  `Operation` variants `StagedState` and `SettleStaged`. The nic.ru client reads the published zone
+  from its latest version (documentation sections 4.3.2 and 4.3.3; observed on 2026-12-08 to hold
+  what was committed and not what was staged), and `live_nicru_recovery` covers the recovery against
+  the live API.
+- `Error::rejection()` and `Rejection`: a typed reason on `Error::Rejected` (a new field `reason`)
+  that tells staged changes without a mark of this context (`ForeignStagedChanges`), own staged
+  changes of unknown outcome (`OwnStagedChangesUnknown`) and a conditional commit whose expectation
+  did not hold (`StagedChangesNotAsExpected`) from an ordinary refusal (`None`).
+- `Capabilities::check_and_list_zones_cancel_safe`: `check` and `list_zones` may be dropped at any
+  point, true for every provider, nic.ru included (they exchange a token and list the zones, and
+  touch neither staged changes nor marks). `Capabilities::cancel_safe` keeps its meaning.
+- `zonewright-mock`: the nic.ru mock serves the zone's versions (`GET …/revisions` and the zone file
+  of the latest at `GET …/revisions/{n}`; the numbering and the file's layout are the mock's own)
+  and `Control::unstage` takes a staged record away.
+- `zonewright-mock`: the RFC 2136 mock's `Fault::run` runs a hook once a request has been read and
+  before it is answered, as the HTTP mocks' `Fault::run` does.
+- `zonewright-mock`: the RFC 2136 mock's `Fault::on_write` takes only an UPDATE with records in its
+  update section, not one of prerequisites only. The mock answers a query for a name that does not
+  exist from the wildcard of its closest encloser (RFC 4592), as BIND, Knot DNS and PowerDNS do; the
+  prerequisites of an update are not expanded.
+- RFC 2136: ignored tests that run the client against BIND 9, Knot DNS and the PowerDNS
+  Authoritative Server on loopback (`tests/rfc2136_servers.rs`; design section 13.4, item 23, now
+  settled with what the runs of 2026-12-08 observed).
+
+### Changed
+
+- nic.ru boxes the work of each call (one allocation per call). Without the box, an application's
+  `async fn` that awaited a nic.ru write through `Stoppable`, or joined the reads and writes of a
+  nic.ru client called directly, failed to compile on stable compilers with the default
+  `recursion_limit` ("queries overflow the depth limit"). Every method of `Stoppable` also boxes the
+  client's future, as `AnyProvider` does (one allocation per call), so that the view adds no size or
+  depth of its own whatever the client. The documentation of `Provider` and of `AnyProvider`
+  ("Futures") now says that this limit is a hard error on stable compilers for a future's layout,
+  besides the nightly warning for its `Send` proof.
+- Selectel v2: after probes of the live API on 2026-12-08, the client writes TTLs from 5, the bound
+  the API states and was seen to store and serve (5, 6, 30 and 58), instead of the documented 60:
+  the `ttl` setting and `Capabilities::ttl` take 5 to 604800; and it writes HTTPS and SVCB values
+  with an `alpn` identifier that holds `-` (`h3-29`), a `keyNNNNN` value with `-` or spaces, and a
+  `mandatory` list that names a `keyNNNNN`, and a CNAME target with an escaped dot (`a\.b.`), each
+  seen accepted and served; before, these were `Error::InvalidInput` before any request. Parameters
+  in alias mode stay refused (the API refuses them). `zonewright-mock`: the Selectel v2 mock answers
+  as observed that day: it takes these forms and `"\256"` in TXT content, gives the API's texts for
+  an unterminated or interrupted TXT or CAA string, an unknown or repeated HTTPS key, parameters in
+  alias mode, an invalid AAAA, a non-hexadecimal SSHFP fingerprint and an owner name with an escaped
+  label (`400` `contains_space`); an update without `comment` keeps the comment and an
+  `X-Managed-By` on an update no longer sets the managing resource; a `DELETE` with a body is
+  accepted, and one with an `X-Managed-By` that is not a UUID is `400` with `location`.
+- nic.ru: after probes of the live API on 2026-12-08, the client writes and reads CAA rrsets (an
+  element the documentation does not show; values of printable ASCII without a space, `"` or `\`,
+  the forms seen), writes TXT values that start with a space or hold U+0080 to U+009F (served as
+  written), and refuses a TXT value longer than 32000 octets before any write: a string of 65535
+  octets was taken and committed by the API and the zone was then no longer published, and 32000
+  octets is the longest value seen published (2000 to 32000 octets were; nothing between 32000 and
+  65535 was tried). `zonewright-mock`: the nic.ru mock takes, lists and publishes CAA, publishes an
+  empty string after a TXT string whose length is a multiple of 255 octets (as the name servers were
+  seen to serve it), and refuses an unknown zone version with `409`, code 4037.
+
+- Porkbun: the client follows what probes of plain requests showed on 2026-12-07 and 2026-12-08.
+  - `set_rrset` writes SSHFP, HTTPS and SVCB (alias and service mode, with the parameters
+    `mandatory`, `alpn`, `port` and `ipv4hint`), a null MX and an SRV "no service", and CAA with any
+    tag and values with `;`, spaces, backslashes and UTF-8 (sent as `\DDD`); until now each was
+    refused with `Error::InvalidInput`. A CAA value with a double quote is still refused: the name
+    servers served it without the quote.
+  - TXT values with control octets, the octet 0 included, and with octets that are not UTF-8 are
+    written, as `\DDD` escapes. An empty value, which the API refuses, is still refused before any
+    write.
+  - TXT content another writer stored is read as the name servers serve it in every form tried:
+    `\DDD` modulo 256, a backslash before another character that character, a backslash at the end
+    dropped, bare words between quoted strings strings of their own, and a quote that never closes
+    part of the text. Content that was non-canonical data before reads as a value now.
+  - A change of only the priority of an MX or SRV value is an edit of that record in place; it was
+    refused with `Error::InvalidInput` (delete the rrset, then set it).
+  - An MX exchange or NS target that reads as an IPv4 address (`192.0.2.1.`) is refused before any
+    write: the API refuses it. It was sent and refused by the API.
+  - The smallest TTL the client takes is 60 (it was 600), in the `ttl` setting, in a write and in
+    the metadata: the account of the live runs stored 60 to 599 as sent, and its name servers served
+    a set written with 60 with that TTL.
+  - A wrong secret, answered `INVALID_API_KEYS_002`, is `Error::Auth`; it was `Error::Rejected`.
+- `zonewright-mock`: the Porkbun mock follows the same observations: duplicates of TXT and of other
+  types answer as observed, the general create error answers the forms the API refused, a create
+  ignores members its schema does not list, a `name` that includes the domain is taken as relative,
+  a wrong secret is `INVALID_API_KEYS_002`, `/ping` carries the `x-ratelimit-*` headers observed,
+  ALIAS is published as a CNAME, and TXT content is published by the rules above. New:
+  `Control::set_account_min_ttl`.
+- reg.ru follows what probes of plain calls showed on 2026-12-07:
+  - TXT values with a backslash are written: the client sends each `\` doubled, as the name servers
+    read the stored text as a zone file does, and reads listed content the same way (`\\` as `\`,
+    `\` before a letter as the letter), so a foreign text with such a backslash is a value now
+    (before: non-canonical data). TXT values with the control characters 0x01, 0x02, 0x0D, 0x1F and
+    0x7F are written; a value with a line feed is refused before any request, as one with a tab
+    already was (the API drops both).
+  - A CAA rrset with a tag other than `issue`, `issuewild` and `iodef`, or flags other than 0 and
+    128, is refused with `Error::InvalidInput` before any write; the API refuses them
+    (`TAG_INVALID`, `FLAGS_INVALID`).
+  - `zonewright-mock`: the reg.ru mock answers as observed. The same address added twice is stored
+    once (was twice); an AAAA record is listed with `prio` null; a missing parameter is `NO_PARAM`
+    in the domain's entry (was `PARAMETER_MISSING` for the whole call); an unknown function is
+    `INVALID_ACTION` there (was `NO_SUCH_COMMAND`); no `domains` is `PARAMETER_MISSING` (was
+    `NO_DOMAIN`); a `dname` with a trailing dot is `INVALID_DOMAIN_NAME_FORMAT`; credentials inside
+    `input_data` are `ACCESS_DENIED_FROM_IP` (was `PARAMETER_INCORRECT`); a removal compares its
+    `subdomain` as sent (was in lower case) and its content without the spaces around it, and an
+    empty content is no content; a line feed is dropped from a TXT text and a TXT text of more than
+    1024 characters is refused; a backslash in a TXT text escapes the next character when served
+    (was dropped); CAA tags, flags and a backslash in a value are refused (`TAG_INVALID`,
+    `FLAGS_INVALID`, `CAA_INVALID`) and a CAA value with a `"` is not served; an HTTPS target other
+    than `.` is `HTTPS_TARGET_INVALID`; a name without the trailing dot in a value is absolute when
+    its last label is `com`, `net`, `org` or `ru` and relative to the zone otherwise, `@` is the
+    zone; a wrong password is `USER_AUTHENTICATION_FAILED` (was `PASSWORD_AUTH_FAILED`) and an
+    unknown user name `ACCESS_DENIED_FROM_IP` (observed on 2026-12-08). A test that relied on an
+    earlier answer has to change.
+- nic.ru: an error after a rollback that discarded every edit of the call (a record-level write that
+  failed part-way, a stop included) says `maybe_applied: false`, since nothing was published and
+  nothing of the call is staged; 0.4.0 said `true` there and `false` only after a refused commit
+  that was rolled back (decided by the maintainer on 2026-12-08). The `false` needs a record listing
+  after the rollback that shows the published zone as the call read it; another writer's commit in
+  between keeps `true`. A rollback or commit of what an earlier operation left staged counts as a
+  change of the call: an error after it says `true`, also after a refused leftover commit that was
+  rolled back, which 0.4.0 answered `false`.
+- nic.ru: a `settle_staged` that fails after an attempt of unknown outcome leaves the zone's mark
+  unconfirmed, so that the next operation refuses the zone instead of rolling back staged changes
+  that may be another writer's; a grace period that ends a leftover's commit or rollback before any
+  attempt was sent leaves the leftover's mark as it was. The published zone of a conditional commit
+  reads an owner named like a record type (`mx IN MX …`) correctly.
+- Every wait of a call for another call (the token cache, a lookup another call makes, the pacing
+  gate) ends at a stop; a CNAME or DNAME replaced by a delete and a create completes its create
+  after its delete whatever the grace period; the RFC 2136 connect is a safe point for updates too.
+- The per-name lock, nic.ru's zone lock, the transport's waits and attempts, the poller and the
+  layers check for a stop; without a `Stoppable` every check is a no-op and nothing changes. Design
+  decision 26 is rewritten (a call can be bounded from inside), 113 and 114 are amended.
+
+- Gcore: after probes of the live API on 2026-12-07, the client writes and reads PTR, HTTPS, SVCB
+  and DS rrsets (`Capabilities::record_types`; HTTPS and SVCB with the `alpn` parameter only, the
+  one seen accepted), CAA values with double quotes, spaces and text outside ASCII, and TXT values
+  that are empty or hold any control octet, NUL included; a TXT value of more than 4000 characters
+  is now refused before any write, as the API refuses it. A listed TXT or CAA string with a quote at
+  one end only, a `\` at its end, before a character outside ASCII or before one or two digits, or a
+  raw tab, is read as the name servers were seen to serve it, where it was non-canonical data.
+  EdgeCenter, which shares the code, is unchanged. `zonewright-mock`: the Gcore mock creates an
+  rrset on a `PUT` of a missing one, answers a read of a name with a trailing dot, in upper case or
+  outside the zone with `404`, ignores `id` and `filter_set_id` in a write, answers pickers as
+  `filters` too, refuses a TXT string of more than 4000 characters, takes PTR, HTTPS, SVCB and DS in
+  the forms seen, and serves a `\` at the end of a string as nothing, as the API was observed to.
+
+- `zonewright-mock`: the Porkbun mock treats `ttl` as the live API was observed to on 2026-12-06: a
+  create without one, or with 0, gets 600; a value below 60 is raised to 60 (`ACCOUNT_MIN_TTL`, the
+  minimum of the account observed); 60 to 86400 is stored as sent; a larger one is refused with
+  `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`. It refused anything below 600 with
+  `INVALID_INPUT`. The client is unchanged: it still sends no TTL below 600.
+
+- Yandex 360: what the client writes follows the probes of the live API of 2026-12-07. The root
+  (`.`) is written as an MX exchange (a null MX), an SRV target (no service) and a CNAME target; it
+  stays refused as an NS target, which was not tried. A TXT value may hold a tab, a newline and the
+  other control characters U+0001 to U+001F inside (the API stores and serves them); U+0000, U+007F
+  and U+0080 to U+009F stay refused. A CAA value may hold a double quote and a backslash, which the
+  API stores and lists escaped; a CAA value that ends with a double quote, or holds text outside
+  ASCII (stored as its A-label), is refused with `InvalidInput`. A CAA record listed with a quote or
+  a backslash in its value is now read as that value instead of non-canonical data, and its TTL can
+  be changed; a value listed between quotes without escapes, the form the documentation describes,
+  is non-canonical data.
+- Yandex 360: `ProviderMeta::default_propagation_timeout` is 1680 seconds (it was 1200). The longest
+  wait of a live run for the domain's name servers that ended took 828 seconds, more than half of
+  the old default.
+- Inspector: discovery from the root (`NsDiscovery::Iterative`) remembers the delegations it follows
+  below the top-level domains and starts later walks at the deepest one it may use, so a check of
+  many names or zones in one domain asks the servers of its top-level domain once instead of once
+  per discovery: twenty names of one zone through `discover_zone_of` take 44 questions instead
+  of 63. Every discovery still asks a root server first and judges that answer as before; while the
+  delegations do not change, the memory never adds a question to the root, and it leaves one out
+  only where every server at glue of a cut it lets the walk skip would have failed. A remembered
+  delegation is used only when that discovery's root gives, as glue for its top-level domain, the
+  address of the top-level server it was learned through, and only delegations reached from there
+  through glue alone are remembered: none below a name server whose address had to be looked up.
+  What an interceptor at the configured root hint addresses said is not used after it through the
+  memory (lists cached while it was there are kept for `ns_cache_ttl`, as in 0.4.0). A remembered
+  delegation is used for at most 30 s; a list found through it lives in the list cache as in 0.4.0,
+  no longer than `ns_cache_ttl` from when the oldest delegation behind it was learned; so what a
+  server answering at top-level or zone addresses said is bounded by `ns_cache_ttl` after it said
+  it, as without the memory. While the delegations do not change, the lists and errors are those of
+  a discovery without the memory, unless without it the discovery would run out of its 160 questions
+  or its `discovery_timeout`; only the questions change. When a remembered delegation's servers do
+  not answer usefully (silent, lame, refusing, or whose names no longer have an address), the
+  discovery asks the parent again and follows a delegation that changed, in the same call, after the
+  old servers' timeouts; a delegation that changed while its old servers still answer can be
+  followed for up to 30 s after it was learned, now also for a zone whose list was not cached, and a
+  list found through it is kept until `ns_cache_ttl` after the delegation was learned. A delegation
+  is remembered for at most 30 s, whatever `ns_cache_ttl` allows, and no longer than the smallest
+  TTL of its referral. At most 512 are kept; no failure is. One answer at a root address unlike a
+  root server's empties the memory under the top-level domains of that discovery, for every
+  discovery: a network that does that repeatedly loses the saving, never correctness. `ns_cache_ttl`
+  zero turns the memory off with the list cache. No public item is added or changed.
+
+- `zonewright-mock`: the public enums that will gain variants are now `#[non_exhaustive]`, as the
+  Timeweb Cloud mock's already were: `beget::TxtField`, `cloud_ru::NameStyle`,
+  `digitalocean::NameForm`, `yandex_cloud::StrictFailure`, `yandex_cloud::ListingNames`,
+  `dns::Data`, `dns::Action` and `dns::Change`. This is a breaking change for a test that matches
+  one of them exhaustively outside the crate: such a `match` needs a wildcard arm. Constructing a
+  variant and comparing values work as before.
+
+- nic.ru: the TTL a client accepts, in the `ttl` setting, in a write and in the provider's metadata
+  (`TtlSupport::PerRecord`, the `ttl` field), is 0 to 2147483647 instead of 30 to 86400. The live
+  API took and served every TTL between (observed on 2026-12-07); the narrower range was the
+  client's own and refused TTLs the API takes.
+- nic.ru: an SRV rrset at `_service._protocol` followed by further labels (`_sip._tcp.label`) is
+  written; the client refused it before. A name of the form with a service the API does not take
+  (`_svc._tcp.label`) is no longer refused by the client; the API refuses it at the `PUT`
+  (`Error::Rejected`, code 4315), before anything is staged. Observed on 2026-12-07.
+- `zonewright-mock`: the nic.ru mock answers a request that is not well-formed XML with `400`, code
+  4008, as the live API was observed to (it answered `200`, code 4004). It also answers as observed
+  on 2026-12-07: a token it never issued `401` (code 4097), an unknown service `404` (4009), an
+  unknown zone `409` (4028), an unknown record `409` (4035), an `rr` without its type's element
+  `400`; a commit with a CNAME next to other data or two CNAMEs at one name is refused (`409`, codes
+  4023 and 4025); spaces at the end of a field are removed, at its start kept; an SRV name is taken
+  only in the observed forms, with a service and a protocol from a list (`_sip` and `_tcp` observed,
+  the rest invented). A test that relied on the earlier answers has to change.
+- `zonewright-mock`: the Cloudflare mock takes host names (CNAME, MX, NS and PTR `content`, the SRV
+  `data.target`) in upper case or with a final dot and stores them in lower case without it, and an
+  AAAA address in its lower-case form, as the live API was observed to on 2026-12-07; it refused
+  such a host name with `400`, code 9000.
+- Cloudflare: after probes of the live API on 2026-12-08, the client writes and reads SSHFP, HTTPS
+  and SVCB rrsets (`Capabilities::record_types`; HTTPS and SVCB with the parameters `mandatory`,
+  `alpn`, `no-default-alpn`, `port`, `ipv4hint` and `ipv6hint` only, in the forms seen stored and
+  served), a null MX (`0 .`), an SRV "no service" (`0 0 0 .`), CAA values outside ASCII, and TXT
+  values with control octets, octets that are not UTF-8, and UTF-8 text of more than 255 octets; it
+  refused all of these with `InvalidInput` or `UnsupportedRecordType`, and TXT values with a zero
+  octet. A TXT value is still refused when it is empty (the API refuses it); a CAA value with a
+  backslash, which the API drops, is refused now as one with a control character was. TXT content
+  another writer stored without quotes and with a backslash, and quoted content that is not a
+  sequence of quoted strings, is read as the name servers were seen to serve it, where it was
+  non-canonical data; a CAA `value` the API states with `\DDD` escapes is read as the octets they
+  name.
+- `zonewright-mock`: the Cloudflare mock answers as the live API was observed to on 2026-12-08: a
+  wrong token `401` with code 1000 (it was 10000); a zone identifier that is not hex `404`, code
+  7003; a type it does not know code 9002, an A without an address 9005, `proxied` on another type
+  9004, an MX without `priority` 9100, a host-name target it refuses 9007, a CAA without `data`
+  9101, a CNAME next to an A or another CNAME 81053, a `per_page` out of range 9205 (each was code
+  9000); a proxied record with an explicit TTL is stored as automatic instead of refused; a name
+  outside the zone is taken as relative to it; a `PATCH` that names another type or name is applied;
+  TXT content that is not a sequence of quoted strings, an unknown escape and an escape above 255
+  are stored as observed instead of refused; SSHFP, HTTPS and SVCB records are taken by their
+  `data`, the root as an MX or SRV target, and a CAA value outside ASCII is stored as `\DDD` escapes
+  with a backslash dropped. A test that relied on the earlier answers has to change.
+- DigitalOcean: CAA `issue` and `issuewild` with the value `;` alone ("no CA may issue") and an SRV
+  "no service" (`0 0 0 .`) are written; the client refused both with `InvalidInput`. A probe of the
+  live API on 2026-12-08 saw both stored and served as sent. Other values with `;` and the root as
+  any other SRV target stay refused.
+- `zonewright-mock`: the DigitalOcean mock answers as the live API was observed to on 2026-12-08:
+  the refusal texts and statuses; the final-dot rules for MX, CNAME and NS; host names kept without
+  the final dot; `@` for a target equal to the domain; relative SRV targets; an exact `name` filter;
+  lenient paging (`per_page` 0 or 201 and `page` 0 answered `200`). A test that relied on the
+  earlier answers has to change.
+- `zonewright-mock`: the DigitalOcean mock's answers carry the `ratelimit-limit`,
+  `ratelimit-remaining` and `ratelimit-reset` headers the live API sends, and
+  `digitalocean::rate_refusal` builds the observed `429` refusal (body and headers) for the fault
+  queue.
+
+- deSEC: requests are paced by default. The client spaces its writes (create, change, delete of an
+  rrset) to one domain by the new setting `min_write_interval_ms`, 5000 ms by default (0 turns it
+  off; at most 60000), with one gate per domain; reads are not spaced. deSEC documents 15 rrset
+  writes a minute per domain (and 2 a second, 100 an hour, 300 a day), and before this change a
+  client sent writes as fast as they came, so a series of more than 15 a minute would be refused
+  part way with `Error::RateLimited`. The default keeps one client within the per-minute limit; the
+  hourly and daily limits are not paced, and a write refused for any of them still ends with
+  `Error::RateLimited` carrying the provider's wait, `maybe_applied` false. A stop ends a pacing
+  wait (`Error::Stopped`). `zonewright-mock`: `desec::Control::set_write_limit` with
+  `desec::WriteLimit` (`WriteLimit::documented()`, 15 a minute) enforces a per-domain write limit in
+  a sliding window, answering `429` with `Retry-After`; off by default.
+- Timeweb Cloud: the client spaces its requests by the new setting `min_request_interval_ms`, 60 ms
+  by default (0 turns it off; at most 60000). The provider refused reads after 175 within 4 s (`429`
+  without a stated wait, observed on 2026-12-07), and one read lists the zone and each of its
+  subdomains, so a zone with many subdomains, or several operations of one client at once, could
+  reach that rate. The default stays below every rate the live runs saw accepted.
+- `zonewright-mock`: the Timeweb Cloud mock answers the read of a domain the account does not have
+  with `404` `not_found` "Not found", and the delete of a subdomain that does not exist with `404`
+  `not_found` "Domain or subdomain not found", as observed on 2026-12-07.
+- Timeweb Cloud: documented, after the probes of 2026-12-07 and 2026-12-08, that an SRV record whose
+  service lacks its underscore (`sip`) is accepted by the API and stops the publication of the whole
+  zone until it is deleted, and that only the path of its owner name `sip._tcp.<name>` deletes it.
+  The client already refused such an SRV rrset before any request and deletes one another writer
+  made through that path; a test now covers both. The rate refusal can also be `503` with an HTML
+  page (311 reads in 9 s), which the client reports as `Transient`.
+- `zonewright-mock`: the Timeweb Cloud mock answers as the probes of 2026-12-07 and 2026-12-08 saw:
+  a TXT value above 2048 octets, the SRV service `_SIP`, the protocol `_xyz` and a type outside the
+  six it holds (NS) are `400` `validation_error`, a service of more than 24 characters is `400`
+  `bad_request`; the messages of the paging, `ttl`, `priority` and `port` checks are the observed
+  ones; an update with another `type` changes the record's type (`400` before); a record is not
+  found through the path of another name that begins with an underscore; an SRV record made with a
+  service without an underscore is deleted and updated through its owner name only.
+- Yandex Cloud: after probes of the live API on 2026-12-07, the client writes CAA records with any
+  tag (it wrote only the five tags of the provider's record types page) and SVCB and HTTPS records
+  with `ech` and with numbered keys `keyN` whose value needs no quotes (`Error::InvalidInput`
+  before). It reads as the canonical absolute name an NS, PTR or ANAME value without the trailing
+  dot, `@` as an SRV, SVCB or HTTPS target as the root `.`, an SVCB or HTTPS `echconfig` as `ech`,
+  and TXT data in which a quoted string touches an unquoted one (`"a"b`) as two strings, as the name
+  servers were seen to serve them; each of these was non-canonical data before.
+- `zonewright-mock`: the Yandex Cloud mock answers as the live API was observed to on 2026-12-07:
+  the texts of a refused JWT; more than 1000 additions refused; a quota of 1000 record sets
+  (`Control::set_record_set_quota`) answered `429` with code 8; the refusal texts of a CNAME next to
+  other data, a bad AAAA or TLSA value, a name with an escape, `@` as CNAME, ANAME, NS, PTR or MX
+  data, an unterminated TXT quote and a long quoted TXT string with escapes; `@` as an SRV or SVCB
+  target accepted and published as the root; any CAA tag, `ech`, `echconfig` and numbered SVCB keys
+  accepted; `"a"b` accepted; the listing ordered by name and type and filtered by `name="..."`; an
+  unknown method answered as an unknown zone. A test that relied on the earlier answers has to
+  change.
+
+### Fixed
+
+- RFC 2136: records a wildcard answers for a name that does not exist are no longer taken for
+  records at the name. An add of the wildcard's value there reported `AlreadyPresent` and stored
+  nothing, its removal `RrsetDeleted`, `get_rrset` returned the wildcard's set and `set_rrset` with
+  `Expect::Absent` failed `PreconditionFailed` (observed against BIND 9.20.30, Knot DNS 3.4.6 and
+  PowerDNS 4.9.20 on 2026-12-08). A read that finds records now sends one more request, an UPDATE of
+  the prerequisite "name is in use" alone, which changes nothing; NXDOMAIN means that the name holds
+  nothing. A read that finds records costs two requests instead of one.
+- RFC 2136: an unsigned NOTAUTH or REFUSED answer to a signed request, which Knot DNS and PowerDNS
+  send for a key they do not accept, a clock difference (PowerDNS) and a zone they do not serve
+  (Knot DNS), was `Error::Protocol`; it is `Error::Auth`, unverified, with a text that names every
+  cause, and a write answered so says `maybe_applied`. `check` reports a zone answered so as not
+  found, is `Error::Auth` when no zone got a signed answer, and without zones reports
+  `credentials_verified` false when the server answers its query so.
+- RFC 2136: the text of `Error::Forbidden` for a REFUSED update also names the server's checks of
+  the zone: BIND refuses an MX whose target inside the zone has no address record.
+- Selectel v2: a write could drop another writer's disabled record. The client read an rrset by a
+  listing filtered by name and type, and the live API leaves out of such a read (and of a read by
+  ID) the disabled records of an rrset that also holds an enabled one (observed on 2026-12-08); the
+  whole-set update built on that read then carried only the enabled records. The client now reads
+  the rrset from the zone's listing without filters, which states every record (one request for a
+  zone of up to 1000 rrsets). `zonewright-mock`: the Selectel v2 mock leaves disabled records out of
+  a filtered read, a read by ID and the answer to a create, as observed.
+- Inspector: discovery from the root and name servers without glue. When the address of a zone's
+  name server can only be found through a chain of other name servers without glue, 0.4.0 returned
+  the zone's own NS set for a chain of one or two lookups; for three it returned the parent's
+  delegation (`Discovery::from_delegation` true, not cached) although the zone's servers had not
+  been asked; for four or more it failed with `NoNameServers` ("the A address of name server ...
+  could not be established from the root"). Every such chain now gives the zone's own NS set, which
+  is cached, within the 160 questions and `discovery_timeout` of a discovery; such a discovery asks
+  more questions (4 + 2n for a chain of n lookups in the tests, up to seven tried), and a long
+  chain, hostile or not, can use the whole 160. A chain that can never be resolved (zones that name
+  each other's servers without glue) fails as before. A failed address lookup is not repeated within
+  a discovery: when the servers at the end of such a chain are silent, each is asked once (one query
+  timeout each) and the discovery ends with the error "the A address of name server ... could not be
+  established from the root". 0.4.0 asked them twice for a chain of one or two lookups (with one
+  silent server, 6 s and that error; with more than one, it ran into `discovery_timeout` and ended
+  in `TimedOut`), once for three, and not at all from four on, where it gave up at once with that
+  error.
+- Yandex Cloud: an addition over the account's quota of record sets is `Error::Rejected` with the
+  provider's code 8. The API answers it `429` without `Retry-After` (observed on 2026-12-07), and
+  the client reported `Error::RateLimited`, which invites a wait and a repeat that cannot succeed
+  while the quota is reached. Nothing is written in either case.
+
+- Documentation: where a refusal happens. A value that `set_rrset` does not write is refused after
+  the operation's read and before any write, not before any request; the TXT value operations refuse
+  it before any request. The rustdoc, `PROVIDERS.md`, the design document and the tests' comments
+  said "before any request" for the record level in places (DigitalOcean, Yandex 360, Timeweb Cloud,
+  reg.ru, nic.ru, Gcore, Porkbun, Yandex Cloud); the entries of earlier releases below that say so
+  for a `set_rrset` refusal of a value mean before any write. No behavior changed.
+- Documentation: Porkbun sends an MX or NS target whose labels are all digits (`192.0.2.1.`) as
+  `192.0.2.1`, which Porkbun documents as an IPv4 address answer; what its name servers serve for
+  such a record was not observed. The module documentation and `PROVIDERS.md` now say so.
+- Documentation: the docs of `zonewright-mock` build with warnings denied for every feature alone
+  and for none. A link to an item of a feature that is off leads to the crate's "Cargo features"
+  section, or is plain code text in a module's documentation. The gates in `README.md` and the
+  design document include `RUSTDOCFLAGS="-D warnings" cargo hack doc --no-deps --each-feature`.
 
 ## 0.4.0 - 2026-12-07
 

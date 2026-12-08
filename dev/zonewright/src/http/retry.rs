@@ -39,6 +39,11 @@
 //!   before it is sent, from exactly what that attempt sends.
 //! - [`Http::try_send`] reports with the error whether the request certainly never reached the
 //!   provider ([`SendError::certainly_unsent`]).
+//! - Under a [`StopSignal`](crate::StopSignal) (design section 3.9): the check before every
+//!   attempt, the wait for a token, the pacing wait and every wait before a repeat are safe
+//!   points, and an attempt of a request that only reads is abandoned in flight when the stop
+//!   fires. An attempt of a request that changes the provider's state is never abandoned. A
+//!   stop is `Error::Stopped`, with `maybe_applied` as for any error of the request.
 //! - A request that changes the provider's state ([`Request::changes_state`]) is reported to the
 //!   call it belongs to (`crate::applied::note`) as soon as an attempt may have been applied: it
 //!   may have been written, and the provider did not answer it with a 4xx status, which is a
@@ -63,6 +68,7 @@ use zeroize::Zeroizing;
 
 use crate::error::Error;
 use crate::redact::Detail;
+use crate::stop;
 
 use super::Http;
 use super::proxy::ProxyKind;
@@ -373,6 +379,10 @@ impl Http {
         let mut applied = false;
         loop {
             attempt += 1;
+            // A safe point before every attempt (design section 3.9, rules 3 and 6): outside a
+            // settling section a fired stop ends the request here, certainly unsent when no
+            // attempt went before; inside one, a grace period that has passed does.
+            stop::before_request().map_err(|e| e.with_maybe_applied(applied))?;
             let token_header = match &token {
                 Some(token) => {
                     // An error here ends a request whose earlier attempt may have been applied
@@ -385,9 +395,15 @@ impl Http {
                     let current = match lease.take() {
                         Some(current) => current,
                         // The wait a token endpoint states is not the status request's.
+                        // Pinned here, so that the wait holds the exchange once
+                        // (`tests/future_size.rs`).
                         None => {
-                            super::poll::beside_the_look(|| token.source.get(|| (token.fetch)()))
+                            let lease = std::pin::pin!(super::poll::beside_the_look(|| {
+                                token.source.get(|| (token.fetch)())
+                            }));
+                            stop::interruptible(stop::at::TOKEN, lease)
                                 .await
+                                .map_err(with_applied)?
                                 .map_err(with_applied)?
                         }
                     };
@@ -405,10 +421,27 @@ impl Http {
             };
 
             if let Some(gate) = &self.gate {
-                gate.wait().await;
+                gate.wait()
+                    .await
+                    .map_err(|e| e.with_maybe_applied(applied))?;
             }
             let started = Instant::now();
-            let mut result = self.attempt(request, token_header).await;
+            // A request that changes the provider's state is never abandoned in flight (design
+            // section 3.9, rule 1); one that only reads is, outside a settling section, when the
+            // stop fires. The abandoned attempt has its event, without a status.
+            let mut result = if !request.changes_state() && stop::cuts_reads() {
+                let read = std::pin::pin!(self.attempt(request, token_header));
+                match stop::interruptible(stop::at::READ, read).await {
+                    Ok(result) => result,
+                    Err(stopped) => {
+                        *sent = true;
+                        self.trace(request, None, attempt, started.elapsed());
+                        return Err(stopped.with_maybe_applied(applied));
+                    }
+                }
+            } else {
+                self.attempt(request, token_header).await
+            };
             if !matches!(&result, Err(failure) if failure.unsent()) {
                 *sent = true;
             }
@@ -440,7 +473,11 @@ impl Http {
                     if status == 401
                         && let (Some(token), Some(used)) = (&token, lease.take())
                     {
-                        token.source.invalidate(used.generation).await;
+                        token
+                            .source
+                            .invalidate(used.generation)
+                            .await
+                            .map_err(|e| e.with_maybe_applied(applied))?;
                     }
                     // The status says what the answer is although its body cannot be read. A
                     // status the request keeps is the client's to read, which it cannot; the
@@ -450,14 +487,18 @@ impl Http {
                         429 if !kept => {
                             let wait =
                                 self.rate_limit_wait(&headers, retry_left, attempt, applied)?;
-                            tokio::time::sleep(wait).await;
+                            stop::pause(stop::at::REPEAT, wait)
+                                .await
+                                .map_err(|e| e.with_maybe_applied(applied))?;
                             continue;
                         }
                         500..=599 if !kept => {
                             if let Some(wait) =
                                 server_error_wait(status, &headers, retry_left, attempt)
                             {
-                                tokio::time::sleep(wait).await;
+                                stop::pause(stop::at::REPEAT, wait)
+                                    .await
+                                    .map_err(|e| e.with_maybe_applied(applied))?;
                                 continue;
                             }
                             return Err(Error::Transient {
@@ -517,7 +558,9 @@ impl Http {
                 }
                 Err(Failure::Network { text, .. }) => {
                     if retry_left {
-                        tokio::time::sleep(backoff(attempt)).await;
+                        stop::pause(stop::at::REPEAT, backoff(attempt))
+                            .await
+                            .map_err(|e| e.with_maybe_applied(applied))?;
                         continue;
                     }
                     return Err(Error::Transient {
@@ -551,12 +594,15 @@ impl Http {
                     .is_some_and(|classify| classify(&response));
             if rate_limited {
                 let wait = self.rate_limit_wait(&response.headers, retry_left, attempt, applied)?;
-                tokio::time::sleep(wait).await;
+                stop::pause(stop::at::REPEAT, wait)
+                    .await
+                    .map_err(|e| e.with_maybe_applied(applied))?;
                 continue;
             }
             match status {
                 300..=399 => {
                     return Err(Error::Rejected {
+                        reason: None,
                         status: Some(status),
                         detail: Detail::constant(
                             "the provider answered with a redirect, which is not followed",
@@ -572,7 +618,11 @@ impl Http {
                             maybe_applied: applied,
                         });
                     };
-                    token.source.invalidate(used.generation).await;
+                    token
+                        .source
+                        .invalidate(used.generation)
+                        .await
+                        .map_err(|e| e.with_maybe_applied(applied))?;
                     if used.fresh || refreshed {
                         return Err(Error::Auth {
                             detail: self.body_detail(&response),
@@ -601,7 +651,9 @@ impl Http {
                     if let Some(wait) =
                         server_error_wait(status, &response.headers, retry_left, attempt)
                     {
-                        tokio::time::sleep(wait).await;
+                        stop::pause(stop::at::REPEAT, wait)
+                            .await
+                            .map_err(|e| e.with_maybe_applied(applied))?;
                         continue;
                     }
                     let message = self.body_detail(&response);
@@ -835,10 +887,21 @@ async fn read_body(
     Ok(super::encode::wiped(body))
 }
 
+/// The step of the back-off: the wait before attempt `n + 1` is `n` times this, plus jitter.
+const BACKOFF_STEP_MS: u64 = 500;
+
 /// The back-off before attempt `attempt + 1`: `500 ms × attempt` plus a random 0–25 %.
 pub(crate) fn backoff(attempt: u32) -> Duration {
-    let base = 500u64.saturating_mul(u64::from(attempt));
+    let base = BACKOFF_STEP_MS.saturating_mul(u64::from(attempt));
     Duration::from_millis(base.saturating_add(fastrand::u64(0..=base / 4)))
+}
+
+/// The longest back-off before attempt `attempt + 1`, jitter included: what the time bounds of
+/// design section 3.7 count (`crate::bounds`).
+#[cfg(test)]
+pub(crate) fn backoff_bound(attempt: u32) -> Duration {
+    let base = BACKOFF_STEP_MS.saturating_mul(u64::from(attempt));
+    Duration::from_millis(base.saturating_add(base / 4))
 }
 
 /// How long to sleep before the next attempt after a 5xx answer with `status` and `headers`,
@@ -1119,9 +1182,10 @@ mod tests {
     fn backoff_grows_with_jitter_of_a_quarter() {
         for attempt in 1..=2u32 {
             let base = Duration::from_millis(500 * u64::from(attempt));
+            assert_eq!(backoff_bound(attempt), base + base / 4);
             for _ in 0..200 {
                 let wait = backoff(attempt);
-                assert!(wait >= base && wait <= base + base / 4, "{wait:?}");
+                assert!(wait >= base && wait <= backoff_bound(attempt), "{wait:?}");
             }
         }
     }

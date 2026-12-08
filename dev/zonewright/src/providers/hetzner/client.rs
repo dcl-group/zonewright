@@ -140,6 +140,7 @@ impl Hetzner {
             // Source: the reference, Zone RRSets, "Operation specific errors": `422`
             // `incorrect_zone_mode`.
             Lookup::Secondary => Err(Error::Rejected {
+                reason: None,
                 status: Some(422),
                 detail: Detail::constant(NOT_PRIMARY),
                 code: None,

@@ -162,6 +162,7 @@ impl Handle {
 /// rrset (module documentation). The TXT value operations refuse it in the same way.
 pub(super) fn not_plain() -> Error {
     Error::Rejected {
+        reason: None,
         status: None,
         detail: Detail::constant(
             "a record of the name and type is published only in some regions; the name has no \

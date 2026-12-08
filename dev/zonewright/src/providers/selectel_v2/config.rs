@@ -28,7 +28,8 @@ pub(super) const DEFAULT_AUTH_URL: &str = "https://cloud.api.selcloud.ru/identit
 /// default (`SELECTELV2_TTL`, providers/dns/selectelv2/selectelv2.go).
 pub(super) const DEFAULT_TTL: u32 = 60;
 
-/// TTL range the client accepts, in seconds: the documented one.
+/// TTL range the client accepts, in seconds: the one the live API takes, from 5, below the
+/// documented minimum of 60.
 // Source: https://docs.selectel.ru/api/docs/cloud-services/dns_api/dns_api_actual/ (rrset
 // `ttl`: 60 to 604800).
 // Observed against the live API of Selectel on 2026-12-06 (creates with TTL 60 and 604800,
@@ -40,10 +41,12 @@ pub(super) const DEFAULT_TTL: u32 = 60;
 // with no `ttl`, 0, 1, 59, 60, 604800 and 604801): a create without `ttl` is refused with 400,
 // "Field required"; 0 and 1 with 400, "Input should be greater than or equal to 5"; 59 is
 // accepted by a create too, listed and served with TTL 59. So the API's own lower bound is the
-// 5 it states, below the documented 60; 5 to 58 were not sent. The client keeps to the
-// documented range for what it is asked to write, and reads and writes back a lower TTL
-// another writer gave an rrset as it is stated.
-pub(super) const TTL_MIN: u32 = 60;
+// 5 it states, below the documented 60.
+// Observed against the live API of Selectel on 2026-12-08 (a probe of plain requests: creates
+// with TTL 5, 6, 30 and 58): each is accepted, listed with the TTL sent and served by all four
+// name servers with it. So the client writes from 5, the bound the API states and keeps, not
+// from the documented 60.
+pub(super) const TTL_MIN: u32 = 5;
 pub(super) const TTL_MAX: u32 = 604_800;
 
 /// Longest user name the client accepts: a bound of the client's own, not of the API.
@@ -74,7 +77,7 @@ pub struct SelectelV2Config {
     /// The service user's Keystone domain; the account number when `None`.
     #[serde(default)]
     pub user_domain_name: Option<String>,
-    /// TTL of a new rrset, in seconds: 60 to 604800, default 60.
+    /// TTL of a new rrset, in seconds: 5 to 604800, default 60.
     #[serde(default = "default_ttl")]
     pub ttl: RrsetTtl,
     /// DNS API endpoint; default `https://api.selectel.ru/domains/v2`.

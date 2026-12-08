@@ -32,7 +32,7 @@
 //!
 //! The mock holds every record twice: as staged and as published (what the last refresh of its
 //! zone applied). Only the published records are reported as changes and served by a
-//! [`link`](crate::link::link).
+//! `link::link`.
 //!
 //! Answers this mock invents because the documentation is silent, each chosen so that a client
 //! cannot rely on a lenient reading. A test that depends on one of them proves only how the
@@ -84,7 +84,7 @@
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`OvhMock::changes`], the records of one name and type grouped into one rrset (the TTL of the
-//! set the smallest of its records), and a [`link`](crate::link::link) serves them over DNS. The
+//! set the smallest of its records), and a `link::link` serves them over DNS. The
 //! form of a value: TXT `target` when it starts with a quote, otherwise quoted strings of at most
 //! 255 bytes; CNAME and NS the host name with a trailing dot; MX and SRV `target` with a
 //! trailing dot on the host name; every other type `target` as it is. [`Control::reset`]

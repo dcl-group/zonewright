@@ -794,6 +794,7 @@ impl Api {
         {
             // The error's name is its code (API reference, `ChangeResourceRecordSets` errors).
             return Ok(Submitted::Invalid(Error::Rejected {
+                reason: None,
                 status: Some(400),
                 detail: messages,
                 code: self.http.scrubber().code("InvalidChangeBatch"),
@@ -947,6 +948,7 @@ impl Api {
             // The `Code` element is the documented error code (API reference, Common errors). It
             // was read from the scrubbed body and goes through the scrubber's check again.
             400 | 404 | 409 => Error::Rejected {
+                reason: None,
                 status: Some(status),
                 detail,
                 code: parsed
@@ -968,6 +970,7 @@ impl Api {
 /// code.
 pub(super) fn not_plain() -> Error {
     Error::Rejected {
+        reason: None,
         status: None,
         detail: Detail::constant(
             "the rrset is an alias, uses a routing policy, a health check or a traffic policy, or \

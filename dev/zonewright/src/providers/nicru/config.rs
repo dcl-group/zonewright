@@ -36,24 +36,27 @@ pub(super) const DEFAULT_SCOPE: &str = ".+:/dns-master/.+";
 /// (providers/dns/nicru/nicru.go:49, `NICRU_TTL` default 30).
 pub(super) const DEFAULT_TTL: u32 = 30;
 
-/// Range of the `ttl` setting, in seconds. The documentation states no limit (section 4.6:
-/// "ttl setting - optional setting"); the bounds are the client's own, with lego's default as
-/// the minimum, and match the capabilities.
+/// Range of the `ttl` setting, in seconds, and of a requested TTL: what the API was observed to
+/// take. The documentation states no limit (section 4.6: "ttl setting - optional setting"); the
+/// largest is the most RFC 2181 (section 8) allows, which the record model holds.
 // Observed against the live API of nic.ru on 2026-12-07 (a probe of plain requests): records
 // with the TTLs 0, 1, 29, 30, 86400, 86401 and 2147483647 were each staged, committed and listed
 // with the TTL as sent, and those the name servers had published by the time they were asked
 // (0, 1, 29, 30, 86400, 86401) were served with it; a record without `<ttl>` was listed without
-// one and served with the zone's default (3600 in that zone). The API therefore accepts a wider
-// range than the client; the client keeps its own bounds.
-pub(super) const TTL_MIN: u32 = 30;
-pub(super) const TTL_MAX: u32 = 86_400;
+// one and served with the zone's default (3600 in that zone). Until then the client's own bounds
+// were 30 to 86400; it refused TTLs the API takes, and follows the observation now. That
+// 2147483647 is served so was not seen (no name server had published it when asked).
+pub(super) const TTL_MIN: u32 = 0;
+pub(super) const TTL_MAX: u32 = 2_147_483_647;
 
 /// Default spacing of requests. The documentation states no rate limit; the spacing is the
 /// client's own precaution (design section 5.7).
 // Observed against the live API of nic.ru on 2026-12-07 (a probe of plain requests): 1000
 // `GET /zones` sent one after another without a pause, 157 s in all, were each answered 200
-// `success`; no refusal was seen. The spacing is kept as a precaution for writes, which were
-// not tried at that rate.
+// `success`; no refusal was seen. On 2026-12-08 400 writes, 200 pairs of a `PUT …/records` and a
+// `POST …/rollback` one after another without a pause, 94 s in all, were each answered 200
+// `success`; no refusal was seen. The spacing stays a precaution: no limit is known, and a
+// write burst of an application is not known to stay below what was tried.
 pub(super) const DEFAULT_MIN_REQUEST_INTERVAL_MS: u64 = 500;
 
 /// Largest `min_request_interval_ms`.
@@ -69,9 +72,10 @@ const TEXT_MAX: usize = 1024;
 pub struct NicruConfig {
     /// The contract number used as the user name, for example `123/NIC-REG`.
     pub username: String,
-    /// TTL of a new record: 30 to 86400 seconds, or `"provider_default"` for the zone's default
-    /// TTL (the record is staged without `<ttl>`). Default 30. The range is the client's own,
-    /// and the one a requested TTL is checked against: the documentation states no limit.
+    /// TTL of a new record: 0 to 2147483647 seconds, or `"provider_default"` for the zone's
+    /// default TTL (the record is staged without `<ttl>`). Default 30. The range is what the API
+    /// was observed to take, and the one a requested TTL is checked against: the documentation
+    /// states no limit.
     #[serde(default = "default_ttl")]
     pub ttl: RrsetTtl,
     /// The OAuth scope requested for the token; default `.+:/dns-master/.+` (full access to
@@ -144,7 +148,7 @@ impl NicruConfig {
             && !(TTL_MIN..=TTL_MAX).contains(&ttl.as_secs())
         {
             return Err(config(
-                "ttl must be between 30 and 86400, or provider_default",
+                "ttl must be between 0 and 2147483647, or provider_default",
             ));
         }
         if self.min_request_interval_ms > MIN_REQUEST_INTERVAL_MAX {

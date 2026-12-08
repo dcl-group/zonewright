@@ -40,6 +40,10 @@
 //!   `DELETE` of the same path is `204` and deletes the records of the subdomain with it. A name
 //!   that begins with an underscore cannot be made a subdomain: `400` `bad_subdomain_name`. For
 //!   a domain the account does not hold both calls are `404` `entity_not_found`.
+//! - A record of a type other than TXT at the domain itself (an MX record) and an SRV record
+//!   created through the domain's path are in the domain's `v1` and `v2` listings without
+//!   `data.subdomain` and with the domain in `fqdn`; the SRV record also in the listing of its
+//!   owner name (observed on 2026-12-08).
 //! - A delete or an update through the path of a name that does not exist (no subdomain, no
 //!   record of its own) is `404` `domain_not_found`. An SRV record created through an underscore
 //!   name that is no subdomain does not make that name exist: its listing is `404`, and the
@@ -53,8 +57,9 @@
 //!   stored as sent, a larger number as 2147483647 (observed on 2026-12-07).
 //! - A host name (CNAME, MX, SRV) with a trailing dot or of one label is `400`
 //!   `validation_error`; one in upper case is stored in lower case (observed on 2026-12-07).
-//! - A TXT value with a control character, or of 4096 octets, is `400` `validation_error`; 2048
-//!   octets are taken (observed on 2026-12-07). Runs of spaces inside a value are stored and
+//! - A TXT value with a control character, or of 2100 to 4096 octets, is `400`
+//!   `validation_error`; 2048 octets are taken (observed on 2026-12-07). The mock refuses
+//!   anything above 2048 octets. Runs of spaces inside a value are stored and
 //!   listed as sent; the name servers were seen to serve them as one space, which the mock
 //!   does not model (the client never writes such a value).
 //! - A create of a TXT record whose value is already at the name is `409` `dns_record_exists`
@@ -69,6 +74,12 @@
 //!   records at such names are published.
 //! - A wildcard name (`*.w`) is a name like any other: it needs its own subdomain, which the
 //!   call that adds a subdomain takes, and is listed by its own name.
+//! - A subdomain stays when its last record is deleted (the live tests of 2026-12-06 and
+//!   2026-12-07 left their subdomains, empty, after deleting every record in them).
+//! - For a domain the account does not have, the domain's answer is `404` `not_found` "Not
+//!   found" and its listing `404` `not_found` "Domain not found"; the delete of a subdomain that
+//!   does not exist is `404` `not_found` "Domain or subdomain not found" (observed on
+//!   2026-12-07).
 //! - A delete and an update of a record identifier that does not exist are `404`
 //!   `dns_record_not_found` "DNS record not found".
 //! - The answer to a create and to an update: `dns_record` with `id`, `type`, `fqdn` of the
@@ -99,35 +110,40 @@
 //!
 //! Answers the mock gives where nothing was observed and the description is silent:
 //!
-//! - in the observed listings: a record of a type other than TXT at the domain itself is in the
-//!   domain's listing, in the form of a name's listing (no `data.subdomain`, `fqdn` the
-//!   domain); an SRV record created through the domain's path likewise;
 //! - what an SRV record whose service belongs to an underscore name does to the zone: the live
 //!   name servers were observed to take no change of the zone while such a record exists; the
-//!   mock goes on publishing everything, that record included;
-//! - that an SRV record is deleted and updated through the path of its owner name as well as
-//!   through the path of the name it was created through, when that name exists (each was
-//!   observed for one kind of name only);
-//! - what a body key outside the type's object is answered with, for keys other than `weight`
-//!   of SRV: the same `400` with "property … should not exist";
+//!   mock goes on publishing everything, that record included. A known gap, kept on purpose: the
+//!   client refuses to write such a record, and a mock-backed test cannot wait for a stalled
+//!   publication. The same holds for an SRV record created with a service without an
+//!   underscore (`sip`): the live API accepted it (`201`, 2026-12-07), and the name servers of
+//!   the zone then took no change at all, for about 16 hours, until that record was deleted
+//!   (2026-12-08; the serial moved within 25 minutes of the delete). The mock accepts it and
+//!   goes on publishing; the client never writes it;
+//! - that the protocols `_udp` and `_tls` are taken like `_tcp` (only `_tcp` was observed
+//!   accepted and `_xyz` refused);
+//! - an SRV record is updated and deleted through the path of its owner name as well as through
+//!   the path of the name it was created through: observed for both paths for a record created
+//!   through a subdomain (2026-12-06 and 2026-12-07); a record made with a service without an
+//!   underscore only through its owner name (2026-12-08);
+//! - a body key outside the type's object: `400` `bad_request` "property … should not exist"
+//!   (observed on 2026-12-07 for `foo` in a TXT body, and earlier for `weight` of SRV);
 //! - an SRV record follows the rule of every type about subdomains, by the name of its path; a
 //!   service is stored as sent, a protocol in upper case;
 //! - an update checks its body like a create (the TXT validation included) and changes the
-//!   fields of the record's type; an update whose `type` differs from the record's is `400`;
-//! - a `limit` below 1, an `offset` below 0, and a `limit` or `offset` that is not an integer
-//!   are `400`;
-//! - a `ttl` that is not a non-negative integer and a `priority` or `port` that is not an
-//!   integer from 0 to 65535 are `400`;
-//! - a subdomain stays when its last record is deleted;
+//!   fields of the record's type; an update whose `type` differs from the record's changes the
+//!   type (observed on 2026-12-07: TXT into A, `200`);
+//! - observed on 2026-12-07 with these messages, all `400` `bad_request`: `limit=0`, `offset=-1`,
+//!   `limit=abc`, `ttl` `"abc"`, a `priority` or `port` of 70000. Invented: the message for an
+//!   `offset` that is not an integer, and for a `priority` or `port` that is not a number;
 //! - how a delete or an update addressed through the path of another name of the same domain is
-//!   answered. By default the record is found by its identifier within the domain whatever name
-//!   the path states, so a client that addresses the wrong name deletes or changes the record
+//!   answered, beyond what was observed on 2026-12-07 (through another underscore name: `404`;
+//!   through the subdomain above the record's name: `200`). By default the record is found by
+//!   its identifier within the domain whatever name other than an underscore name the path
+//!   states, so a client that addresses the wrong name deletes or changes the record
 //!   anyway (the destructive reading, [`Addressing::RecordId`]); [`Control::set_addressing`]
 //!   switches to `404` for a record that is not at the name of the path
 //!   ([`Addressing::OwnName`]);
-//! - `404` with `not_found` for a domain the account does not have in the listings and the
-//!   domain's answer (the create's `domain_not_found` and the subdomain calls'
-//!   `entity_not_found` were observed); the texts of the errors that were not observed;
+//! - the texts of the errors that were not observed;
 //! - what the name servers serve for a name without TXT records: nothing. The live name servers
 //!   were observed to serve the SPF text at the zone's own name although the API lists no such
 //!   record, and to answer NXDOMAIN below the zone (live run of 2026-12-06); the mock serves
@@ -166,7 +182,7 @@
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`TimewebCloudMock::changes`], the records of one name and type grouped into one rrset (the
 //! TTL of the set the smallest of its records, none when no record has one), and a
-//! [`link`](crate::link::link) serves them over DNS. Published are the records of the account's
+//! `link::link` serves them over DNS. Published are the records of the account's
 //! domains, each at its full name (the domain, or the name relative to it joined with the
 //! domain), whether or not its subdomain is listed: the listings are the API's view, a DNS server
 //! answers every record of the zone. The form of a value: A and AAAA `value`; TXT `value`, the
@@ -462,7 +478,25 @@ impl Inner {
     fn addressed(&self, r: &Record, domain: &str, rel: &str, id: u64) -> bool {
         r.id == id
             && r.domain == domain
-            && (self.addressing == Addressing::RecordId || r.subdomain == rel || r.owner() == rel)
+            && if r
+                .service
+                .as_deref()
+                .is_some_and(|service| !service.starts_with('_'))
+            {
+                // Observed on 2026-12-07 and 2026-12-08: an SRV record created with the service
+                // `sip` (no underscore) was answered `404` `dns_record_not_found` to a delete
+                // through the path of the name it was created through, and `204` through the
+                // path of its owner name `sip._tcp.<name>`.
+                r.owner() == rel
+            } else if rel.starts_with('_') {
+                // Observed on 2026-12-07 (probe of plain requests): a `PATCH` and a `DELETE` of
+                // a TXT record through the path of another underscore name that held a record of
+                // its own were `404` `dns_record_not_found`; the `PATCH` through the path of the
+                // subdomain above it was `200`.
+                r.subdomain == rel || r.owner() == rel
+            } else {
+                self.addressing == Addressing::RecordId || r.subdomain == rel || r.owner() == rel
+            }
     }
 
     /// The domain of the account that `fqdn` is, or is below, and the name relative to it
@@ -930,6 +964,11 @@ fn bad_request(message: &str) -> Response {
     error(StatusCode::BAD_REQUEST, "bad_request", json!([message]))
 }
 
+/// `400` `bad_request` with several messages, as the API states every check a value fails.
+fn bad_request_all(messages: &[&str]) -> Response {
+    error(StatusCode::BAD_REQUEST, "bad_request", json!(messages))
+}
+
 /// `400` `validation_error` "Validation error" (observed for a TXT value the API refuses).
 fn validation_error() -> Response {
     error(
@@ -976,12 +1015,27 @@ fn authorize(state: &Shared, headers: &HeaderMap) -> Result<(), Response> {
 
 /// `limit` and `offset` of a listing.
 fn paging(state: &Shared, pairs: &[(String, String)]) -> Result<(u64, u64), Response> {
+    // Observed on 2026-12-07 (probe of plain requests): `offset=-1` is `["offset must not be
+    // less than 0"]`; `limit=abc` is every check of `limit` at once, as below.
     let get = |key: &str, default: u64| -> Result<u64, Response> {
         match pairs.iter().find(|(k, _)| k == key) {
             None => Ok(default),
-            Some((_, v)) => v
-                .parse::<u64>()
-                .map_err(|_| bad_request(&format!("{key} must be a non-negative integer"))),
+            Some((_, v)) => v.parse::<u64>().map_err(|_| {
+                if v.parse::<i64>().is_ok() {
+                    bad_request(&format!("{key} must not be less than 0"))
+                } else if key == "limit" {
+                    bad_request_all(&[
+                        "limit must not be greater than 500",
+                        "limit must not be less than 1",
+                        "limit must be an integer number",
+                    ])
+                } else {
+                    bad_request_all(&[
+                        &format!("{key} must not be less than 0"),
+                        &format!("{key} must be an integer number"),
+                    ])
+                }
+            }),
         }
     };
     let limit = get("limit", DEFAULT_LIMIT)?;
@@ -1244,10 +1298,10 @@ fn create_fields(body: &[u8]) -> Result<Fields, Response> {
         return Err(bad_request("the body is not a JSON object"));
     };
     let rtype = body.get("type").and_then(Value::as_str).unwrap_or("");
+    // Observed on 2026-12-07: `NS` was `400` `validation_error`. `CAA` was taken (`201`); the
+    // mock does not hold it, the client never writing a type outside the six it documents.
     let Some((_, required, optional)) = SHAPES.iter().find(|(t, _, _)| *t == rtype) else {
-        return Err(bad_request(
-            "type is required and must be one of the record types",
-        ));
+        return Err(validation_error());
     };
     for key in *required {
         if body.get(*key).is_none_or(Value::is_null) {
@@ -1279,13 +1333,14 @@ fn create_fields(body: &[u8]) -> Result<Fields, Response> {
         return Err(bad_request("value is not valid for the record type"));
     }
     // Observed: a TXT value with `"`, with `\`, outside ASCII or with a control character (a
-    // tab, 0x01, 0x7f) is refused, and so is one of 4096 octets (2048 were taken; what lies
-    // between was not tried, and the mock takes it).
+    // tab, 0x01, 0x7f) is refused, and so are values of 2100, 3000, 4000, 4095 and 4096 octets
+    // (2048 were taken). The limit lies between 2049 and 2099 octets; the mock takes 2048 and
+    // refuses more (invented for 2049 to 2099).
     if rtype == "TXT"
         && (value.contains(['"', '\\'])
             || !value.is_ascii()
             || value.bytes().any(|b| b < 0x20 || b == 0x7f)
-            || value.len() >= 4096)
+            || value.len() > 2048)
     {
         return Err(validation_error());
     }
@@ -1305,11 +1360,16 @@ fn create_fields(body: &[u8]) -> Result<Fields, Response> {
     } else {
         value
     };
+    // Observed on 2026-12-07: a `priority` or `port` of 70000 is `["<key> must not be greater
+    // than 65535"]`. Other refusals of these keys are invented.
     let small = |key: &str| -> Result<Option<u64>, Response> {
         match body.get(key) {
             None | Some(Value::Null) => Ok(None),
-            Some(v) => match v.as_u64().filter(|n| *n <= 65_535) {
-                Some(number) => Ok(Some(number)),
+            Some(v) => match v.as_u64() {
+                Some(number) if number <= 65_535 => Ok(Some(number)),
+                Some(_) => Err(bad_request(&format!(
+                    "{key} must not be greater than 65535"
+                ))),
                 None => Err(bad_request(&format!(
                     "{key} must be an integer from 0 to 65535"
                 ))),
@@ -1318,12 +1378,18 @@ fn create_fields(body: &[u8]) -> Result<Fields, Response> {
     };
     let priority = small("priority")?;
     let port = small("port")?;
-    // Observed on 2026-12-07: `ttl` 0 is refused with this message; above 2147483647 it is
-    // stored as 2147483647.
+    // Observed on 2026-12-07: `ttl` 0 is refused with this message, `"abc"` with both
+    // messages; above 2147483647 it is stored as 2147483647.
     let ttl = match body.get("ttl") {
         None | Some(Value::Null) => None,
         Some(v) => match v.as_u64() {
-            Some(0) | None => return Err(bad_request("ttl must be a positive number")),
+            Some(0) => return Err(bad_request("ttl must be a positive number")),
+            None => {
+                return Err(bad_request_all(&[
+                    "ttl must be a positive number",
+                    "ttl must be an integer number",
+                ]));
+            }
             Some(ttl) => Some(ttl.min(2_147_483_647)),
         },
     };
@@ -1331,6 +1397,19 @@ fn create_fields(body: &[u8]) -> Result<Fields, Response> {
         let (Some(service), Some(protocol)) = (text("service"), text("protocol")) else {
             return Err(bad_request("service and protocol must be strings"));
         };
+        // Observed on 2026-12-07 (probe of plain requests): a service of more than 24 characters
+        // is `400` `bad_request` with this message; `_SIP` (upper case) and the protocol `_xyz`
+        // are `400` `validation_error`; the service `sip`, without an underscore, is `201`.
+        if service.chars().count() > 24 {
+            return Err(bad_request(
+                "service must be shorter than or equal to 24 characters",
+            ));
+        }
+        if service.chars().any(|c| c.is_ascii_uppercase())
+            || !matches!(protocol.to_lowercase().as_str(), "_tcp" | "_udp" | "_tls")
+        {
+            return Err(validation_error());
+        }
         // Observed: `_tcp` is stored and listed as `_TCP`, `_sip` as sent.
         (Some(service), Some(protocol.to_uppercase()))
     } else {
@@ -1489,7 +1568,8 @@ async fn subdomain_delete(
     };
     let rel = subdomain.trim_matches('.').to_lowercase();
     if !inner.subdomains.remove(&(domain.clone(), rel.clone())) {
-        return not_found("not_found", "Subdomain not found");
+        // Observed on 2026-12-07 for a subdomain that does not exist.
+        return not_found("not_found", "Domain or subdomain not found");
     }
     // Observed: the records of the subdomain are deleted with it.
     let before = inner.published();
@@ -1570,9 +1650,9 @@ async fn record_update(
     let Some(record) = inner.records.get_mut(index) else {
         return no_record();
     };
-    if record.rtype != fields.rtype {
-        return bad_request("the type of a record cannot be changed");
-    }
+    // Observed on 2026-12-07: a `PATCH` of a TXT record with `{"type": "A", ...}` was `200` and
+    // the record became an A record.
+    record.rtype = fields.rtype;
     record.value = fields.value;
     record.ttl = fields.ttl.or(default_ttl);
     record.priority = fields.priority;
@@ -1604,7 +1684,8 @@ async fn domain_get(
         .enumerate()
         .find(|(_, d)| d.to_lowercase() == fqdn)
     else {
-        return no_domain();
+        // Observed on 2026-12-07 for a domain the account does not have.
+        return not_found("not_found", "Not found");
     };
     let subdomains: Vec<Value> = inner
         .subdomains

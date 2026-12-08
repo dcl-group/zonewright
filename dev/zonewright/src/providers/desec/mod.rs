@@ -10,8 +10,9 @@
 //! the rrset and writes it back whole: a concurrent writer outside this process can lose its
 //! change (see [`Preconditions::ReadThenWrite`](crate::Preconditions::ReadThenWrite) and
 //! [`ValueGuarantee::ReadThenWrite`](crate::ValueGuarantee::ReadThenWrite)). The provider's rate
-//! limits are tight, especially for writes; a throttled write ends with
-//! [`Error::RateLimited`](crate::Error::RateLimited).
+//! limits are tight, especially for writes (15 a minute, 100 an hour, 300 a day per domain):
+//! writes to one domain are spaced by `min_write_interval_ms`, 5 s by default, and a throttled
+//! write ends with [`Error::RateLimited`](crate::Error::RateLimited) carrying the wait.
 
 pub(crate) mod meta;
 

@@ -39,9 +39,10 @@
 //!   with `remove_txt_value`. A DNS-01 challenge name needs no subdomain and gets no such record.
 //! - A CNAME at a name that needs a new subdomain is created as asked and leaves the provider's
 //!   TXT record next to it. The API accepts the pair; the client refuses a later write of that
-//!   CNAME set before any request until the TXT record is gone, which the application removes
-//!   with `delete_rrset` of the TXT rrset at that name (or `remove_txt_value`). A name that begins
-//!   with an underscore or already is a subdomain gets no such record (`subdomains.rs`).
+//!   CNAME set, after its read and before any write, until the TXT record is gone, which the
+//!   application removes with `delete_rrset` of the TXT rrset at that name (or
+//!   `remove_txt_value`). A name that begins with an underscore or already is a subdomain gets no
+//!   such record (`subdomains.rs`).
 //! - At the zone's own name the name servers were seen to serve that SPF text although the API
 //!   listed no TXT record there; after a TXT record at the zone was created and deleted, they
 //!   served none. At a name below the zone whose TXT values were removed they answered
@@ -56,7 +57,8 @@
 //!   (`subdomains.rs`).
 //! - A wildcard name needs its own subdomain, like any other name (`records.rs`).
 //! - The API trims spaces at the ends of a TXT value and refuses quotes, backslashes and text
-//!   outside ASCII; the client refuses such a value before any request (`txt.rs`).
+//!   outside ASCII; the client refuses such a value, by the TXT value operations before any
+//!   request and by `set_rrset` after its read and before any write (`txt.rs`).
 //! - An SRV record has no weight: 0 is served, and only 0 can be written (`records.rs`).
 //! - Every record has a TTL of its own: the provider gives 600 to one written without a TTL, so
 //!   there is no "provider's default" to ask for, and the `ttl` setting defaults to 600
@@ -81,6 +83,10 @@ mod records;
 mod subdomains;
 #[cfg(feature = "timeweb_cloud")]
 mod txt;
+// The explicit safe points of the client, stopped at one by one (design section 3.9).
+#[cfg(test)]
+#[cfg(feature = "timeweb_cloud")]
+mod stop_tests;
 
 #[cfg(feature = "timeweb_cloud")]
 pub use client::TimewebCloud;

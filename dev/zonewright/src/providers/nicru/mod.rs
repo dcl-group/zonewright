@@ -14,18 +14,29 @@
 //! provider refuses to commit, and refuses a zone whose staged
 //! changes it cannot show to be its own (an edit, commit or rollback whose outcome stayed
 //! unknown). A zone left with such staged changes, or with this process's staged changes when the
-//! process ends, has to be committed or rolled back by hand.
+//! process ends, is committed or rolled back by the application
+//! ([`Provider::settle_staged`](crate::Provider::settle_staged), which can commit only the changes
+//! the application names) or by hand.
 
 pub(crate) mod meta;
 
 #[cfg(feature = "nicru")]
 mod api;
+// The time bounds of design section 3.7, held to the code by tests.
+#[cfg(all(test, feature = "nicru"))]
+mod bounds;
+// The explicit safe points of the client, stopped at one by one (design section 3.9).
 #[cfg(feature = "nicru")]
 mod client;
 #[cfg(feature = "nicru")]
 mod config;
 #[cfg(feature = "nicru")]
 mod records;
+#[cfg(feature = "nicru")]
+mod staged;
+#[cfg(test)]
+#[cfg(feature = "nicru")]
+mod stop_tests;
 #[cfg(feature = "nicru")]
 mod txt;
 
@@ -41,7 +52,8 @@ pub use config::{NicruConfig, NicruCredentials};
 /// what is to become of them.
 ///
 /// Held by [`Context`](crate::Context), so it outlives any one client. It is lost with the
-/// process: a zone left with staged changes of this process then needs a commit by hand.
+/// process: a zone left with staged changes of this process is then settled by the application
+/// ([`Provider::settle_staged`](crate::Provider::settle_staged)) or by hand.
 #[cfg(feature = "nicru")]
 #[derive(Debug, Default)]
 pub(crate) struct State {

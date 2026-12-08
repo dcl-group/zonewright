@@ -1,7 +1,7 @@
 //! Mock of the Gcore Managed DNS API (DNS API v2).
 //!
 //! The API, its sources and the answers this mock invents where the documentation is silent are
-//! described in the shared core, which the EdgeCenter mock ([`crate::edgecenter`]) runs too, with
+//! described in the shared core, which the EdgeCenter mock (`crate::edgecenter`) runs too, with
 //! EdgeCenter's answers. Gcore's own:
 //!
 //! - the zone is answered as itself (`ItemZoneResponse`, the Gcore spec; lego decodes
@@ -22,10 +22,17 @@
 //!   on 2026-12-07, `{"error":"get zone by name: zone is not found"}`; the mock's texts differ);
 //! - the record types are those of `OutputRRSet.type`: A, AAAA, NS, CNAME, MX, TXT, SRV, SOA, PTR,
 //!   SVCB, HTTPS, CAA, DS;
+//! - the answers listed at the shared core's `Flavor::gcore_observed` (2026-12-07): a `PUT` of a
+//!   missing rrset creates it (`200`); a read of a name with a trailing dot, in upper case or
+//!   outside the zone is `404` ("record is not found"); `id` and `filter_set_id` members of a
+//!   write are ignored; pickers are answered as `filters` too, with a non-zero `filter_set_id`;
+//!   a TXT string of more than 4000 characters is `400`; an SVCB target is stored with the
+//!   trailing dot; `401` says "invalid or expired permanent token";
 //! - a TXT string carries backslash escapes and loses a surrounding pair of double quotes when
 //!   written, as observed against the live API of Gcore on 2026-12-07: the listing states the
 //!   string as stored, and what is published is the string with `\DDD` read as an octet and `\`
-//!   before any other character as that character (the shared core's `served`).
+//!   before any other character as that character, a `\` at the end as nothing (the shared core's
+//!   `served`); a CAA value is published by the same rules.
 //!
 //! Sources: <https://docs.gcore.com/api-reference/dns>, <https://api.gcore.com/dns/docs/swagger.yaml>,
 //! lego `providers/dns/internal/gcore` and dns-update `src/providers/gcore.rs`.
@@ -54,7 +61,7 @@
 //! ```
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records (enabled
-//! records, in every zone) through [`GcoreMock::changes`], and a [`link`](crate::link::link)
+//! records, in every zone) through [`GcoreMock::changes`], and a `link::link`
 //! serves them over DNS. The `enabled` flag of a zone does not change what is published.
 //! [`Control::reset`] returns the mock to its seed.
 
@@ -82,6 +89,7 @@ pub(crate) static FLAVOR: Flavor = Flavor {
     default_ttl: 600,
     zero_ttl_is_default: true,
     max_ttl: 2_147_483_647,
+    gcore_observed: true,
 };
 
 /// A running Gcore mock. Dereferences to its [`MockServer`] for the request log and the fault

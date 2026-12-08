@@ -80,6 +80,15 @@
 //! (it was `Error::Transient`). Like every write the transport sent that was not answered with
 //! a 4xx status, its error says `maybe_applied`; a repeat reads first and finds what is
 //! there.
+//!
+//! Observed on 2026-12-07 as well (probes of plain requests): a burst of pings sent five at a
+//! time was refused at the tenth after nine accepted in 2.3 s, and a ping 15 minutes later was
+//! accepted, so a refusal lasts less than 15 minutes (shorter waits were not tried); a `/ping`
+//! answer carried `x-ratelimit-limit: 20`, `x-ratelimit-remaining: 19`, `x-ratelimit-reset: 2`,
+//! `x-ratelimit-window: 2` and `x-ratelimit-mode: observe`, figures the refusals do not follow
+//! (nine requests in 2.3 s were enough), so the client does not read them; 240 zone reads one
+//! after another, as the client sends them, about one a second for four minutes, were all
+//! accepted.
 
 use std::fmt;
 use std::sync::Mutex;
@@ -337,10 +346,15 @@ pub(super) enum Class {
 // `DOMAIN_NOT_FOUND` ("The domain is not in this account"); `INVALID_RECORD_ID`;
 // `DUPLICATE_RECORD`; `INVALID_TYPE` ("DNS record type is not supported"), `INVALID_INPUT` ("A
 // parameter is missing, the wrong type, or out of range") and `MISSING_PARAMETER`. A code that
-// is not listed here is a refusal like any other.
+// is not listed here is a refusal like any other. Observed against the live API of Porkbun on
+// 2026-12-07 (a probe of plain requests): a valid API key with a wrong secret was answered 400
+// `INVALID_API_KEYS_002` "Invalid API key. (002)", on `/ping` and on `/dns/retrieve`, a code
+// the spec does not list; it is a refusal of the keys like `INVALID_API_KEYS_001`.
 pub(super) fn classify(code: &str) -> Class {
     match code {
-        "API_KEY_REQUIRED" | "INVALID_API_KEYS_001" | "INVALID_USER" => Class::Auth,
+        "API_KEY_REQUIRED" | "INVALID_API_KEYS_001" | "INVALID_API_KEYS_002" | "INVALID_USER" => {
+            Class::Auth
+        }
         "IP_NOT_ALLOWED" | "DOMAIN_NOT_ALLOWED" | "INSUFFICIENT_SCOPE" | "API_ACCESS_DISABLED" => {
             Class::Forbidden
         }
@@ -500,10 +514,14 @@ impl Api {
     /// `count` that differs from the domains on the page, is `Error::Protocol`; the number of
     /// pages is bounded by the shared pager.
     // Source: the spec, `/domain/listAll`: "chunks of up to 1000 domains. Use `start` to
-    // paginate"; `count`: "Number of domains returned in this page." Assumption (not
-    // documented): that only the last page holds fewer than 1000 domains, which is how "chunks
-    // of up to 1000" reads. Being wrong makes a listing shorter, never longer; no write depends
-    // on this listing.
+    // paginate"; `count`: "Number of domains returned in this page." Observed against the live
+    // API of Porkbun on 2026-12-07 (a probe of plain requests, an account of five domains):
+    // `start` is an offset (2 gave the last three domains, 4 the last one), `count` is the
+    // number of domains on the page, and a `start` at or past the end gives `count` 0 and no
+    // domains. That only the last page holds fewer than 1000 domains is how "chunks of up to
+    // 1000" reads; an account of more than 1000 domains was not available, and the mock's
+    // paging (`porkbun_list_zones_pages_by_offset`) is the test. Being wrong makes a listing
+    // shorter, never longer; no write depends on this listing.
     pub(super) async fn domains(&self) -> Result<Vec<Domain>, Error> {
         let previous: Mutex<Option<String>> = Mutex::new(None);
         pager::collect(0usize, |start| {
@@ -843,6 +861,7 @@ mod tests {
     fn codes_are_classified() {
         for (code, class) in [
             ("INVALID_API_KEYS_001", Class::Auth),
+            ("INVALID_API_KEYS_002", Class::Auth),
             ("API_KEY_REQUIRED", Class::Auth),
             ("API_ACCESS_DISABLED", Class::Forbidden),
             ("INSUFFICIENT_SCOPE", Class::Forbidden),

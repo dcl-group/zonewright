@@ -131,6 +131,22 @@ impl<'a> Call<'a> {
         }
     }
 
+    /// `staged_state` of `zone`.
+    pub(crate) fn staged_state(zone: &'a DomainName) -> Call<'a> {
+        Call {
+            operation: Operation::StagedState,
+            subject: Subject::Zone(zone),
+        }
+    }
+
+    /// `settle_staged` of `zone`; the resolution is not part of the call.
+    pub(crate) fn settle_staged(zone: &'a DomainName) -> Call<'a> {
+        Call {
+            operation: Operation::SettleStaged,
+            subject: Subject::Zone(zone),
+        }
+    }
+
     /// Runs the future `work` builds, the body of this method of `client`, and emits the
     /// operation event when it completes. A success is returned unchanged; an error is returned
     /// with what the whole call knows about its writes ([`Call::settle`]).
@@ -166,6 +182,8 @@ impl<'a> Call<'a> {
         let (result, applied) = crate::applied::track(work).await;
         unfinished.armed = false;
         let result = result.map_err(|error| Call::settle(error, applied));
+        // A call that observed a stop ends with `Error::Stopped` (design section 3.9).
+        let result = crate::stop::conclude(result);
         if tracing::enabled!(target: TARGET, tracing::Level::DEBUG) {
             let outcome = match &result {
                 Ok(_) => "ok",
@@ -342,6 +360,7 @@ mod tests {
             Error::unsupported_record_type(ProviderId::Cloudflare, RecordType::TXT),
             transient(false),
             protocol(false),
+            Error::stopped(crate::error::StopCause::Signal, false, "stopped"),
         ];
         // One of each kind but `NotCompiled`.
         let mut kinds: Vec<ErrorKind> = errors.iter().map(Error::kind).collect();
@@ -596,6 +615,34 @@ mod tests {
             called <= alone + LAYERS,
             "{called} bytes for a call whose work is {alone} bytes"
         );
+    }
+
+    /// A call that a stop ended reports the outcome `stopped`, also when the code after the
+    /// safe point made another error of the stop.
+    #[cfg(feature = "__http")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_call_reports_the_outcome_stopped() {
+        let (capture, _guard) = crate::http::testing::echo::LogCapture::install();
+        let zone = DomainName::parse("example.org").unwrap();
+        let name = DomainName::parse("_acme-challenge.example.org").unwrap();
+        let stop = crate::StopSignal::new();
+        let e = crate::stop::run(&stop, || {
+            Call::add_txt_value(&zone, &name).observe(&Double, || async {
+                stop.stop();
+                crate::stop::point(crate::stop::at::WRITE)
+                    .map_err(|_| transient(true))
+                    .map(|()| 0)
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Stopped);
+        assert!(e.maybe_applied());
+        let outcomes: Vec<String> = events(&capture)
+            .iter()
+            .map(|e| e.field("outcome").unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(outcomes, ["stopped"]);
     }
 
     /// With no subscriber interested in the event, dropping a call does nothing.

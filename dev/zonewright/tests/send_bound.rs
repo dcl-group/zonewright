@@ -44,7 +44,7 @@ use std::sync::Arc;
 use zonewright::providers::selectel_v2::SelectelV2;
 use zonewright::{
     AnyProvider, DomainName, Error, Expect, Provider, ProviderId, RecordData, RecordType, RrSet,
-    Txt,
+    StopSignal, Stoppable, Txt,
 };
 
 fn assert_send<T: Send>(value: T) -> T {
@@ -118,6 +118,23 @@ macro_rules! each_operation {
 
 fn each_operation_of_any(client: &AnyProvider, n: &Names) {
     each_operation!(client, n);
+}
+
+/// The same operations through the view of a stop (design section 3.9).
+fn each_operation_of_a_view(client: &Stoppable<'_, AnyProvider>, n: &Names) {
+    each_operation!(client, n);
+}
+
+/// A task that owns the client, the names and a stop, and stops its call through the view.
+async fn stoppable_task(
+    client: Arc<AnyProvider>,
+    n: Arc<Names>,
+    stop: StopSignal,
+) -> Result<(), Error> {
+    let view = Stoppable::new(&*client, stop);
+    view.add_txt_value(&n.zone, &n.name, &n.value, None)
+        .await
+        .map(drop)
 }
 
 /// The eight operations of a client called directly, in sequence, inside the caller's own
@@ -246,8 +263,15 @@ fn operation_futures_are_send() {
             Err(e) => panic!("{id}: {e}"),
         };
         each_operation_of_any(&client, &names);
+        each_operation_of_a_view(&Stoppable::new(&client, StopSignal::new()), &names);
         drop(assert_send(layer_one(&client, &names)));
-        drop(assert_spawnable(task(Arc::new(client), names.clone())));
+        let client = Arc::new(client);
+        drop(assert_spawnable(stoppable_task(
+            client.clone(),
+            names.clone(),
+            StopSignal::new(),
+        )));
+        drop(assert_spawnable(task(client, names.clone())));
     }
     #[cfg(feature = "selectel_v2")]
     {

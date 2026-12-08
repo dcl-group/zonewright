@@ -86,7 +86,7 @@
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`DnsimpleMock::changes`], the records of one name and type grouped into one rrset (the TTL
-//! of the set the smallest of its records), and a [`link`](crate::link::link) serves them over
+//! of the set the smallest of its records), and a `link::link` serves them over
 //! DNS. Published are the records of the account's zones that are published in every region
 //! (`regions` empty or `global`), each at its absolute name. The form of a value: A and AAAA
 //! `content`; CNAME and NS `content` with a trailing dot added; MX as `<priority> <content>.`;

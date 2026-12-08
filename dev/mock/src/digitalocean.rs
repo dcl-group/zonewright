@@ -28,86 +28,88 @@
 //! - Account: <https://docs.digitalocean.com/reference/api/reference/account/>: `GET /v2/account`
 //!   answers `{"account": {...}}`, `401` for a token that is not accepted.
 //!
-//! Answers this mock invents because the documentation is silent, each chosen so that a client
-//! cannot rely on a lenient reading. A test that depends on one of them proves only how the
-//! client handles that answer, not that the provider gives it:
+//! Observed against the live API of DigitalOcean (plain requests of 2026-12-06 to 2026-12-08 and
+//! the client's live tests; the client's `api.rs`, `config.rs` and `records.rs` have them in
+//! full), and mocked as observed:
+//!
+//! - a token that is not accepted: `401`, `{"id":"Unauthorized","message":"Unable to
+//!   authenticate you"}`;
+//! - the `name` filter of the record listing is the record's absolute name without the final
+//!   dot, in any letter case; with the final dot, as a relative name or as a part of a name it
+//!   matches nothing; `type` narrows it further; `meta.total` counts the records under the
+//!   filters; `links.pages.next` is present on every page but the last and absent when one page
+//!   holds everything (the mock's `next` points at a foreign host, which a client must not
+//!   request; the API also gives `first`, `prev` and `last`, which the mock leaves out);
+//! - `per_page` 0 and 201 and `page` 0 are answered `200` (the mock reads 0 as the default
+//!   page size, a larger size as 200, page 0 as page 1); a page past the end is empty, with the
+//!   total;
+//! - names: a name with a final dot inside the domain is absolute; outside it `422`, "record
+//!   name is not equal to or a subdomain of the domain name"; a name with a space `422`, "Only
+//!   valid hostname characters are allowed. (a-z, A-Z, 0-9, ., _ and -) Or a single record of
+//!   '@'."; a TXT record without `name` `422`, "Name is not a valid TXT record name"; names are
+//!   stated relative to the domain, in lower case;
+//! - types: no `type`, and a type outside A, AAAA, CAA, CNAME, MX, NS, SOA, SRV, TXT (TLSA, DS,
+//!   HTTPS, SSHFP and ALIAS were tried), `422`, "Record type is not included in the list"; a
+//!   create of SOA `422`, "record type is invalid"; the SOA as listed: `name` `@`, `data`
+//!   `1800`, `ttl` 1800;
+//! - `data`: an A or AAAA `data` that is no address `422`, "IP address did not match IPv4 format
+//!   (e.g. 127.0.0.1)." (IPv6 likewise); empty `data` `422`, "Data can't be blank" (for A also
+//!   the address text); MX, CNAME and NS `data` without the final dot `422`, "Data needs to end
+//!   with a dot (.)", on a create and on an update, and an update of such a record without `data`
+//!   is refused the same way, so the API keeps that `data` without the dot, as the mock does;
+//!   MX `.` `422`, "record hostname is missing"; an SRV target without the final dot is relative
+//!   to the domain, and the root `.` is taken; host names are stated in lower case without the
+//!   final dot, a target equal to the domain as `@` (switched off by
+//!   [`Control::set_apex_target_as_at`]);
+//! - fields: `priority` missing `422`, "Priority can't be empty"; SRV `port` missing "Port can't
+//!   be empty"; `priority` or `weight` above 65535 "Priority must be an integer between 0 and
+//!   65535" ("Weight ..."); `flags` above 255 "Flags must be an integer between 0 and 255"
+//!   (1, 64 and 255 are taken); a CAA tag outside `issue`, `issuewild`, `iodef` "Tag must be
+//!   issue, issuewild, or iodef"; a `ttl` that is a string `400`, `{"id":"bad_request",
+//!   "message":"field could not be unmarshalled"}`, on a create and an update; a `ttl` of 29, 1
+//!   or 0 `422`, "record ttl must be greater than 30", also in an update; a create without
+//!   `ttl` gets 1800; 86401, 604800 and 2147483647 are stored as sent;
+//! - CAA `issue` and `issuewild`: `data` must end with a dot, else `422`, "Data needs to be a
+//!   FQDN with issue or issuewild" (a value with parameters, `ca.example.net; account=1`, is
+//!   refused so); `ca.example.net..` "must be a fully qualified domain name"; `;` alone and an
+//!   address with a final dot are taken; the `data` is kept and answered without the final dot
+//!   ([`Control::set_caa_domain_without_dot`] with `false` keeps it as sent, which was not
+//!   observed, so that a test can exercise a client's reading of both forms), and an update
+//!   without `data` is refused; a CAA `iodef` update without `data` is taken;
+//! - TXT `data` is the value itself, stated back as sent and served as its octets, quotes
+//!   included, spaces at either end and in a row kept, a value of 300 octets as strings of 255
+//!   and 45; `data` with a backslash or a line feed `422`, "Data does not support newlines";
+//!   a carriage return, a tab and other control characters are stored as sent and served
+//!   without them (`a<TAB>b` as `atb`, `\r` as `r`, `0x07` as `a`), which the mock does not
+//!   imitate: it publishes the octets as stored;
+//! - an update and a delete of a record identifier the domain does not have: `404`, "Resource
+//!   not found" and "The resource you were accessing could not be found.";
+//! - every answer carries `ratelimit-limit: 5000`, `ratelimit-remaining` (counting down per
+//!   answer) and `ratelimit-reset` (a Unix time; the value is the mock's); the mock refuses
+//!   nothing for its rate: [`rate_refusal`] builds the observed `429` (the body
+//!   `{"id": "Too Many Requests", "message": "Too many requests" }`, the same headers with
+//!   `ratelimit-remaining: 0`, and `retry-after`) for the fault queue.
+//!
+//! Answers this mock still invents, because nothing observed settles them. A test that depends
+//! on one of them proves only how the client handles that answer, not that the provider gives
+//! it:
 //!
 //! - the `name` of a record in an answer can be switched to the absolute form with a trailing
-//!   dot ([`NameForm::Absolute`]); the default, [`NameForm::Relative`], is the documented one;
-//! - the `name` of a created record is read as in a zone file: `@` is the apex, a name with a
-//!   trailing dot is absolute and must lie within the domain, any other name is relative (lego
-//!   sends the absolute form; the reference's example the relative one);
-//! - the `name` filter of the record listing compares the record's absolute name with the filter
-//!   exactly, ignoring case and a trailing dot; with [`Control::set_loose_filter`] it matches by
-//!   substring instead, so that a listing returns "noisy" neighbors the client must skip;
-//! - `meta.total` counts the records under the filters; `links.pages.next` is present on every
-//!   page but the last and points at a foreign host, which a client must not request;
-//! - the status of a refused create, update or delete: `422` for a record without `type`, a
-//!   type outside the documented list, a missing required field, an A or AAAA `data` that is not
-//!   an address, a CAA field outside the documented values, a `priority`, `port` or `weight`
-//!   outside 0 to 65535, a create of SOA, a delete of an SOA record, an update that changes the
-//!   type or anything of an SOA record but its `ttl`;
-//! - observed against the live API on 2026-12-06 (a probe of plain requests): a create with a
-//!   `ttl` of 29, 1 or 0 is answered `422` `unprocessable_entity`, "record ttl must be greater
-//!   than 30" (30 itself is accepted); a `ttl` of 86401, 604800 or 2147483647 is stored as
-//!   sent; a record created without `ttl` gets 1800. The mock gives the same answers, and the
-//!   same refusal for a `ttl` that is not an integer and in an update, which were not observed;
-//! - observed the same day (a probe of plain requests): TXT `data` is the value itself, stated
-//!   back as sent and served as its octets, quotes included, a value of 300 octets as strings
-//!   of 255 and 45; every `data` with a backslash is answered `422` `unprocessable_entity`,
-//!   "Data does not support newlines". The mock gives that answer for the TXT `data` of a
-//!   create or an update that holds a backslash, and for one that holds a line feed or a
-//!   carriage return, which the message names and no request showed;
-//! - observed on 2026-12-07 (a probe of plain requests): a TXT `data` with a space at the start
-//!   or at the end is stated back and served as sent; an empty `data` is answered `422`
-//!   `unprocessable_entity`, "Data can't be blank", which the mock gives for any record type;
-//!   a `data` with a tab is stated back as sent but served without it (`a<TAB>b` as `atb`),
-//!   which the mock does not imitate: it publishes the octets as stored;
+//!   dot ([`NameForm::Absolute`]); the default, [`NameForm::Relative`], is the observed one;
+//! - with [`Control::set_loose_filter`] the `name` filter matches by substring, so that a
+//!   listing returns "noisy" neighbors the client must skip;
+//! - `name` is not required for MX (its schema does not list it) and defaults to `@`: a create
+//!   without it would write at the zone apex, which no probe does;
+//! - an update that changes the type is refused with `422` (observed; the text is the mock's),
+//!   and so is a change of an SOA record but its `ttl`, and a delete of an SOA record;
+//! - the texts of the refusals not quoted above, the `request_id` of an error body, and
+//!   `per_page` or `page` that is not a number (`422`);
+//! - the three NS records [`Control::insert_zone_defaults`] seeds at the apex next to the SOA
+//!   (in the observed form): `ns1.digitalocean.test` to `ns3.digitalocean.test`, names under
+//!   `.test`, never the provider's real hosts;
 //! - leniency where the documentation is stricter than observed use: the OpenAPI lists `flags`
 //!   and `tag` as required (nullable) for NS, SRV and TXT too, but lego creates TXT records
-//!   without them; the mock does not require them for any type but CAA, and a test that relies
-//!   on this proves nothing about the provider;
-//! - `name` is not required for MX (its schema does not list it) and defaults to `@`;
-//! - `data` is stored and answered exactly as sent (host names keep or lack their trailing dot),
-//!   except where the live API was observed to do otherwise (next section); with [`Control::set_apex_target_as_at`], the `data` of a CNAME, MX, NS or SRV record that
-//!   names the domain itself (with or without a trailing dot) is answered as `@`, the form
-//!   DigitalOcean's Terraform provider expects (`digitalocean/domain/resource_record.go`, the
-//!   read, at commit `5c5eea1`); the reference shows no example of it;
-//! - [`Control::insert_zone_defaults`] seeds an SOA record whose `data` is `1800` and three NS
-//!   records at the apex (`ns1.digitalocean.test` to `ns3.digitalocean.test`, names under
-//!   `.test`, never the provider's real hosts); the SOA's `data` form is not documented;
-//! - a `per_page` outside 1 to 200 or a `page` below 1 is refused with `422`;
-//! - the `ratelimit-*` headers are not sent.
-//!
-//! Error texts are invented, except the two observed ones below.
-//!
-//! Observed against the live API of DigitalOcean on 2026-12-06 (the client's live test
-//! `live_digitalocean_assumptions`), and what the mock does about each:
-//!
-//! - A `PATCH` of an MX record with the type and a new `ttl` and no `data` was answered `422`
-//!   `unprocessable_entity`, "Data needs to end with a dot (.)", for a record whose create had
-//!   stated `data` with the final dot and had been accepted. The mock checks the `data` of an
-//!   MX record as it would be stored, on a create and on an update: it must end with a dot (or
-//!   be `@`), else that answer. It keeps the `data` of an MX record without the final dot, so
-//!   that an update without `data` is refused as observed. Observed is only the refused update;
-//!   that a create without the final dot is refused with the same answer, and that the final
-//!   dot is what the API drops, are the mock's reading of the message.
-//! - The same `PATCH` (type and `ttl`) was answered `200` for A and SRV records, and a `PATCH`
-//!   of a CNAME record with a new `data` ending with a dot was answered `200`. The mock checks
-//!   no final dot for CNAME, NS and SRV: no refusal was observed for them.
-//! - A create of a CAA record with the tag `issue` and the `data` `letsencrypt.org`, and one
-//!   with the flags 128, was answered `422` `unprocessable_entity`, "Data needs to be a FQDN
-//!   with issue or issuewild"; a create with the tag `iodef` and a `mailto:` value was accepted.
-//!   The mock refuses, with that answer, a create or an update that leaves a CAA record with the
-//!   tag `issue` or `issuewild` and a `data` that does not end with a dot. A create with
-//!   the dot was accepted the same day, and the value was served without it. A probe of plain
-//!   requests the same day saw such a record stated without the dot (the client's `records.rs`).
-//!   The mock keeps and answers it without the final dot, that observed form (and the form
-//!   DigitalOcean's Terraform provider implies, which appends a dot to the CAA `data` it reads);
-//!   [`Control::set_caa_domain_without_dot`] with `false` keeps it as sent, with the dot, which
-//!   was not observed, so that a test can exercise a client's reading of both forms. An update
-//!   without `data` is not refused for such a record in either form: that refusal was observed
-//!   for MX only. What is published over DNS is the value without that dot.
+//!   without them; the mock does not require them for any type but CAA.
 //!
 //! A test holds a [`DigitalOceanMock`]. It dereferences to the [`MockServer`], so the request log
 //! and the fault queue of the shared harness work as usual:
@@ -121,7 +123,7 @@
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`DigitalOceanMock::changes`], the records of one name and type grouped into one rrset (the
-//! TTL of the set the smallest of its records), and a [`link`](crate::link::link) serves them
+//! TTL of the set the smallest of its records), and a `link::link` serves them
 //! over DNS. Published are the records of the account's domains, each at its absolute name. The
 //! form of a value: A and AAAA `data`; TXT `data`, the value itself, as one quoted
 //! character-string (split every 255 bytes); CNAME and NS `data` with the trailing dot added (a
@@ -178,6 +180,7 @@ impl Seed {
 
 /// The form in which an answer states a record's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NameForm {
     /// Relative to the domain, `@` for the apex.
     Relative,
@@ -234,6 +237,8 @@ struct Inner {
     loose_filter: bool,
     apex_target_as_at: bool,
     caa_domain_without_dot: bool,
+    /// Answers given so far, for `ratelimit-remaining`.
+    answered: u64,
 }
 
 impl Inner {
@@ -249,8 +254,9 @@ impl Inner {
             page_cap: None,
             name_form: NameForm::Relative,
             loose_filter: false,
-            apex_target_as_at: false,
+            apex_target_as_at: true,
             caa_domain_without_dot: true,
+            answered: 0,
         }
     }
 
@@ -401,6 +407,10 @@ impl DigitalOceanMock {
                 "/v2/domains/{domain}/records/{id}",
                 axum::routing::delete(record_delete).patch(record_update),
             )
+            .layer(axum::middleware::map_response_with_state(
+                state.clone(),
+                ratelimit_headers,
+            ))
             .with_state(state.clone());
         let server = MockServer::start_on(addr, router).await;
         let control = Control {
@@ -576,7 +586,8 @@ impl Control {
         lock(&self.state).name_form = form;
     }
 
-    /// Answers a CNAME, MX, NS or SRV `data` that names the domain itself as `@`.
+    /// Whether a CNAME, MX, NS or SRV `data` that names the domain itself is answered as `@`, as
+    /// observed on 2026-12-08 (the default), or as stored (module documentation).
     pub fn set_apex_target_as_at(&self, at: bool) {
         lock(&self.state).apex_target_as_at = at;
     }
@@ -584,8 +595,8 @@ impl Control {
     /// Whether the `data` of a CAA record with the tag `issue` or `issuewild` is kept and
     /// answered without its final dot, the form a probe of 2026-12-06 observed (the default), or
     /// as sent, with the dot, which was not observed and lets a test exercise a client's reading
-    /// of both forms (module documentation). An update that carries no `data` is not refused
-    /// for such a record in either form: that refusal was observed for MX only.
+    /// of both forms (module documentation). Kept without the dot, the record refuses an update
+    /// that carries no `data`, as observed on 2026-12-08.
     pub fn set_caa_domain_without_dot(&self, without: bool) {
         lock(&self.state).caa_domain_without_dot = without;
     }
@@ -664,16 +675,44 @@ fn not_found() -> Response {
     )
 }
 
+/// The `404` of an update of a record identifier the domain does not have, as observed on
+/// 2026-12-08 (module documentation).
+fn update_not_found() -> Response {
+    error(StatusCode::NOT_FOUND, "not_found", "Resource not found")
+}
+
+/// The `404` of a delete of a record identifier the domain does not have, as observed on
+/// 2026-12-08 (module documentation).
+fn delete_not_found() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "The resource you were accessing could not be found.",
+    )
+}
+
+/// The `400` of a body whose field has the wrong JSON type (a `ttl` that is a string), as
+/// observed on 2026-12-08 (module documentation).
+fn not_unmarshalled() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+        "field could not be unmarshalled",
+    )
+}
+
 /// `Ok` when the request carries the token of the seed.
 fn authorize(state: &Shared, headers: &HeaderMap) -> Result<(), Response> {
     let want = format!("Bearer {}", lock(state).token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) == Some(want.as_str()) {
         Ok(())
     } else {
+        // Observed on 2026-12-08: a well-formed token that is not the account's, at
+        // `GET /v2/account` (module documentation).
         Err(error(
             StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Unable to authenticate you.",
+            "Unauthorized",
+            "Unable to authenticate you",
         ))
     }
 }
@@ -693,15 +732,17 @@ fn paginate(
     pairs: &[(String, String)],
     link: &str,
 ) -> Response {
+    // Observed on 2026-12-08: `per_page` 0 and 201 and `page` 0 are answered `200`, not
+    // refused; the mock reads 0 as the default, a larger number as 200, page 0 as page 1.
     let per_page = match query(pairs, "per_page").map(str::parse::<usize>) {
-        None => DEFAULT_PER_PAGE,
-        Some(Ok(n)) if (1..=MAX_PER_PAGE).contains(&n) => n,
-        Some(_) => return unprocessable("per_page must be between 1 and 200"),
+        None | Some(Ok(0)) => DEFAULT_PER_PAGE,
+        Some(Ok(n)) => n.min(MAX_PER_PAGE),
+        Some(Err(_)) => return unprocessable("per_page must be a number"),
     };
     let page = match query(pairs, "page").map(str::parse::<usize>) {
-        None => 1,
-        Some(Ok(n)) if n >= 1 => n,
-        Some(_) => return unprocessable("page must be at least 1"),
+        None | Some(Ok(0)) => 1,
+        Some(Ok(n)) => n,
+        Some(Err(_)) => return unprocessable("page must be a number"),
     };
     let per_page = lock(state)
         .page_cap
@@ -722,6 +763,47 @@ fn paginate(
     body[key] = Value::Array(shown);
     axum::Json(body).into_response()
 }
+
+/// The `ratelimit-*` headers every answer of the API carries (module documentation).
+async fn ratelimit_headers(State(state): State<Shared>, mut response: Response) -> Response {
+    let answered = {
+        let mut inner = lock(&state);
+        inner.answered = inner.answered.saturating_add(1);
+        inner.answered
+    };
+    let remaining = RATE_LIMIT.saturating_sub(answered % RATE_LIMIT);
+    let headers = response.headers_mut();
+    for (name, value) in [
+        ("ratelimit-limit", RATE_LIMIT.to_string()),
+        ("ratelimit-remaining", remaining.to_string()),
+        ("ratelimit-reset", RATE_RESET.to_string()),
+    ] {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&value) {
+            headers.insert(name, value);
+        }
+    }
+    response
+}
+
+/// The `429` refusal of the live API, as observed on 2026-12-06 (module documentation), for
+/// the fault queue: `Fault::on(method, path)` answered so.
+pub fn rate_refusal(method: &str, path: &str, retry_after: u32) -> crate::Fault {
+    crate::Fault::on(method, path)
+        .respond(
+            429,
+            r#"{"id": "Too Many Requests", "message": "Too many requests" }"#,
+        )
+        .header("content-type", "application/json")
+        .header("ratelimit-limit", &RATE_LIMIT.to_string())
+        .header("ratelimit-remaining", "0")
+        .header("ratelimit-reset", &RATE_RESET.to_string())
+        .header("retry-after", &retry_after.to_string())
+}
+
+/// `ratelimit-limit` as observed.
+const RATE_LIMIT: u64 = 5000;
+/// `ratelimit-reset`: a Unix time, as observed; the value is the mock's.
+const RATE_RESET: u64 = 1_796_600_000;
 
 async fn account(State(state): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(response) = authorize(&state, &headers) {
@@ -790,13 +872,24 @@ const TYPES: &[&str] = &["A", "AAAA", "CAA", "CNAME", "MX", "NS", "SOA", "SRV", 
 /// The documented CAA tags.
 const CAA_TAGS: &[&str] = &["issue", "issuewild", "iodef"];
 
-/// An optional integer field of a request body: `Ok(None)` when absent or `null`.
+/// An optional integer field of a request body: `Ok(None)` when absent or `null`. A number
+/// out of range is refused as observed on 2026-12-08 ("Priority must be an integer between 0
+/// and 65535", "Weight ...", "Flags must be an integer between 0 and 255").
 fn integer(body: &Value, key: &str, max: u64) -> Result<Option<u64>, Response> {
     match body.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => match value.as_u64().filter(|&n| n <= max) {
             Some(n) => Ok(Some(n)),
-            None => Err(unprocessable(&format!("{key} is out of range"))),
+            None if value.is_number() => {
+                let mut field = key.to_owned();
+                if let Some(first) = field.get_mut(0..1) {
+                    first.make_ascii_uppercase();
+                }
+                Err(unprocessable(&format!(
+                    "{field} must be an integer between 0 and {max}"
+                )))
+            }
+            None => Err(not_unmarshalled()),
         },
     }
 }
@@ -806,6 +899,8 @@ fn integer(body: &Value, key: &str, max: u64) -> Result<Option<u64>, Response> {
 fn ttl_field(body: &Value) -> Result<Option<u32>, Response> {
     match body.get("ttl") {
         None | Some(Value::Null) => Ok(None),
+        // Observed on 2026-12-08: a `ttl` that is a string, in a create and in an update.
+        Some(value) if !value.is_number() => Err(not_unmarshalled()),
         Some(value) => match value
             .as_u64()
             .filter(|&t| t >= 30)
@@ -847,62 +942,101 @@ fn caa_names_a_domain(record: &Record) -> bool {
     record.rtype == "CAA" && matches!(record.fields.tag.as_deref(), Some("issue" | "issuewild"))
 }
 
-/// The record as the mock keeps it once it passed [`validate`]: the `data` of an MX record, and
-/// unless switched off, that of a CAA record naming a domain, without the final dot (module
-/// documentation, the observations of 2026-12-06).
+/// The record as the mock keeps it once it passed [`validate`]: the `data` of a CNAME, MX, NS
+/// or SRV record in lower case and, like that of a CAA record naming a domain unless switched
+/// off, without the final dot; the root `.` of an SRV record as it is (module documentation,
+/// the observations of 2026-12-06 to 2026-12-08).
 fn kept(mut record: Record, inner: &Inner) -> Record {
-    let strip =
-        record.rtype == "MX" || (inner.caa_domain_without_dot && caa_names_a_domain(&record));
-    if strip && let Some(bare) = record.data.strip_suffix('.') {
+    let host = matches!(record.rtype.as_str(), "CNAME" | "MX" | "NS" | "SRV");
+    if host {
+        record.data = record.data.to_lowercase();
+    }
+    let strip = host || (inner.caa_domain_without_dot && caa_names_a_domain(&record));
+    if strip
+        && record.data != "."
+        && let Some(bare) = record.data.strip_suffix('.')
+    {
         record.data = bare.to_owned();
     }
     record
 }
 
-/// The per-type rules of the documentation, and the two refusals observed against the live API
-/// on 2026-12-06, for a record as a request leaves it.
+/// The per-type rules of the documentation, and the refusals observed against the live API on
+/// 2026-12-06 to 2026-12-08, for a record as a request leaves it (module documentation).
 fn validate(record: &Record) -> Result<(), Response> {
     let f = &record.fields;
-    // Observed against the live API on 2026-12-07: an empty TXT `data`, "Data can't be blank".
     if record.data.is_empty() {
-        return Err(unprocessable("Data can't be blank"));
+        return Err(unprocessable(match record.rtype.as_str() {
+            "A" => {
+                "Data can't be empty, Data can't be blank and IP address did not match IPv4 \
+                 format (e.g. 127.0.0.1)."
+            }
+            "CAA" if caa_names_a_domain(record) => {
+                "Data can't be blank and Data needs to be a FQDN with issue or issuewild"
+            }
+            _ => "Data can't be blank",
+        }));
     }
+    let needs_dot = |data: &str| data != "@" && !data.ends_with('.');
     match record.rtype.as_str() {
-        "A" if record.data.parse::<std::net::Ipv4Addr>().is_err() => {
-            Err(unprocessable("data must be an IPv4 address"))
-        }
-        "AAAA" if record.data.parse::<std::net::Ipv6Addr>().is_err() => {
-            Err(unprocessable("data must be an IPv6 address"))
-        }
-        "TXT" if record.data.contains(['\\', '\n', '\r']) => {
+        "A" if record.data.parse::<std::net::Ipv4Addr>().is_err() => Err(unprocessable(
+            "IP address did not match IPv4 format (e.g. 127.0.0.1).",
+        )),
+        "AAAA" if record.data.parse::<std::net::Ipv6Addr>().is_err() => Err(unprocessable(
+            "IP address did not match IPv6 format (e.g. 2001:db8::ff00:42:8329).",
+        )),
+        // A carriage return and other control characters are taken (observed on 2026-12-08).
+        "TXT" if record.data.contains(['\\', '\n']) => {
             Err(unprocessable("Data does not support newlines"))
         }
-        "MX" if f.priority.is_none() => Err(unprocessable("priority is required")),
-        "MX" if record.data != "@" && !record.data.ends_with('.') => {
+        "MX" if f.priority.is_none() => Err(unprocessable("Priority can't be empty")),
+        "MX" if record.data == "." => Err(unprocessable("record hostname is missing")),
+        "MX" | "CNAME" | "NS" if needs_dot(&record.data) => {
             Err(unprocessable("Data needs to end with a dot (.)"))
         }
-        "SRV" if f.priority.is_none() || f.port.is_none() => {
-            Err(unprocessable("priority and port are required"))
-        }
+        "SRV" if f.priority.is_none() => Err(unprocessable("Priority can't be empty")),
+        "SRV" if f.port.is_none() => Err(unprocessable("Port can't be empty")),
         "CAA" => {
             if f.flags.is_none() {
                 return Err(unprocessable("flags is required"));
             }
             if !f.tag.as_deref().is_some_and(|t| CAA_TAGS.contains(&t)) {
-                return Err(unprocessable("tag must be issue, issuewild or iodef"));
+                return Err(unprocessable("Tag must be issue, issuewild, or iodef"));
             }
-            if record.data.contains(';') {
-                return Err(unprocessable("CAA values with ';' are not supported"));
-            }
-            if caa_names_a_domain(record) && !record.data.ends_with('.') {
-                return Err(unprocessable(
-                    "Data needs to be a FQDN with issue or issuewild",
-                ));
+            if caa_names_a_domain(record) && record.data != ";" {
+                if !record.data.ends_with('.') {
+                    return Err(unprocessable(
+                        "Data needs to be a FQDN with issue or issuewild",
+                    ));
+                }
+                if record.data.ends_with("..") {
+                    return Err(unprocessable("must be a fully qualified domain name"));
+                }
             }
             Ok(())
         }
         _ => Ok(()),
     }
+}
+
+/// The `data` of a request as the mock reads it: an SRV target without the final dot is
+/// relative to the domain, as observed on 2026-12-08 (`sip.example.net` was stated
+/// `sip.example.net.<domain>`); the root `.` and `@` stay as they are.
+fn srv_target(rtype: &str, data: &str, domain: &str) -> String {
+    if rtype == "SRV" && !data.is_empty() && data != "." && data != "@" && !data.ends_with('.') {
+        format!("{data}.{domain}.")
+    } else {
+        data.to_owned()
+    }
+}
+
+/// A record name as a create states it: host-name characters, `*` and `@` only (observed on
+/// 2026-12-08: a name with spaces is refused with this answer).
+fn valid_name(name: &str) -> bool {
+    name == "@"
+        || name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-*".contains(&b))
 }
 
 async fn records_list(
@@ -919,8 +1053,11 @@ async fn records_list(
         if !inner.domains.contains(&domain) {
             return not_found();
         }
+        // Observed on 2026-12-08: the filter is the record's absolute name without the final
+        // dot, in any letter case; with the final dot, a relative name or a part of a name it
+        // matches nothing.
         let filter = query(&pairs, "name").map(str::to_lowercase);
-        let filter = filter.as_deref().map(|f| f.strip_suffix('.').unwrap_or(f));
+        let filter = filter.as_deref();
         let items: Vec<Value> = inner
             .records
             .iter()
@@ -960,24 +1097,37 @@ async fn record_create(
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
         return unprocessable("the body is not JSON");
     };
-    let Some(rtype) = body["type"].as_str() else {
-        return unprocessable("type is required");
+    // Observed on 2026-12-08: no type, a type outside the list (TLSA, DS, HTTPS, SSHFP, ALIAS
+    // among them) and SOA are refused with these answers.
+    let Some(rtype) = body["type"].as_str().filter(|t| TYPES.contains(t)) else {
+        return unprocessable("Record type is not included in the list");
     };
-    if !TYPES.contains(&rtype) {
-        return unprocessable("unsupported record type");
-    }
     if rtype == "SOA" {
-        return unprocessable("SOA records cannot be created");
+        return unprocessable("record type is invalid");
     }
     // `name` is required for every documented type but MX (OpenAPI `domain_record_types.yml`).
     let name = match body["name"].as_str().filter(|n| !n.is_empty()) {
         Some(name) => name,
+        // Observed on 2026-12-08 for TXT; the text for the other types is the mock's.
+        None if rtype == "TXT" => return unprocessable("Name is not a valid TXT record name"),
         None if rtype != "MX" => return unprocessable("name is required"),
         None => "@",
     };
-    let Some(data) = body["data"].as_str().filter(|d| !d.is_empty()) else {
-        return unprocessable("Data can't be blank");
+    if !valid_name(name) {
+        return unprocessable(
+            "Only valid hostname characters are allowed. (a-z, A-Z, 0-9, ., _ and -) Or a single \
+             record of '@'.",
+        );
+    }
+    let Some(data) = body["data"].as_str() else {
+        return unprocessable(if rtype == "A" {
+            "Data can't be empty, Data can't be blank and IP address did not match IPv4 format \
+             (e.g. 127.0.0.1)."
+        } else {
+            "Data can't be blank"
+        });
     };
+    let data = srv_target(rtype, data, &domain);
     let ttl = match ttl_field(&body) {
         Ok(ttl) => ttl.unwrap_or(1800),
         Err(response) => return response,
@@ -990,7 +1140,7 @@ async fn record_create(
         let absolute_name = name.to_lowercase();
         let domain_dot = format!("{}.", domain.to_lowercase());
         if absolute_name != domain_dot && !absolute_name.ends_with(&format!(".{domain_dot}")) {
-            return unprocessable("name is outside the domain");
+            return unprocessable("record name is not equal to or a subdomain of the domain name");
         }
     }
     let record = Record {
@@ -998,7 +1148,7 @@ async fn record_create(
         domain: domain.clone(),
         name: relative(&absolute(name, &domain), &domain),
         rtype: rtype.to_owned(),
-        data: data.to_owned(),
+        data,
         ttl,
         fields,
     };
@@ -1034,13 +1184,13 @@ async fn record_update(
             .iter()
             .position(|r| r.domain == domain && r.id == id)
     }) else {
-        return not_found();
+        return update_not_found();
     };
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
         return unprocessable("the body is not JSON");
     };
     let Some(current) = inner.records.get(index).cloned() else {
-        return not_found();
+        return update_not_found();
     };
     // `type` is the one required field of the update's schema.
     let Some(rtype) = body["type"].as_str() else {
@@ -1069,14 +1219,14 @@ async fn record_update(
         Some(name) => relative(&absolute(name, &domain), &domain),
         None => current.name.clone(),
     };
-    // A CAA record naming a domain is kept without the final dot the API asks for; an update
-    // without `data` keeps that value, and is not refused for it (observed for MX only).
-    let restored = if caa_names_a_domain(&current) && !current.data.ends_with('.') {
-        format!("{}.", current.data)
-    } else {
-        current.data.clone()
-    };
-    let data = body["data"].as_str().map_or(restored, str::to_owned);
+    // The stored `data` of a CNAME, MX, NS or CAA record naming a domain lacks the final dot
+    // the API asks for, so an update without `data` is refused, as observed on 2026-12-06 (MX)
+    // and 2026-12-08 (NS, CNAME, CAA `issue`); an SRV and a CAA `iodef` update without it is
+    // taken.
+    let data = body["data"].as_str().map_or_else(
+        || current.data.clone(),
+        |data| srv_target(rtype, data, &domain),
+    );
     let updated = Record {
         name,
         data,
@@ -1106,7 +1256,7 @@ async fn record_delete(
         return response;
     }
     let Ok(id) = id.parse::<u64>() else {
-        return not_found();
+        return delete_not_found();
     };
     let mut inner = lock(&state);
     let published = inner.published();
@@ -1115,7 +1265,7 @@ async fn record_delete(
         .iter()
         .find(|r| r.domain == domain && r.id == id)
     else {
-        return not_found();
+        return delete_not_found();
     };
     // The API's record type table: SOA "Can only have ttl changed, cannot be deleted". The
     // status is the mock's choice, as for the other refusals of an SOA record.
@@ -1133,49 +1283,248 @@ async fn record_delete(
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use axum::extract::{Path, State};
+    use axum::extract::{Path, Query, State};
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use serde_json::json;
 
-    use super::{Fields, Inner, Record, Seed, paginate, record_delete, record_update};
+    use super::{
+        Fields, Inner, Record, Seed, paginate, record_create, record_delete, record_update,
+        records_list,
+    };
     use crate::changes::Changes;
 
-    /// A CAA `issue` record is kept without its final dot, as observed; an update that changes
-    /// only its TTL is not refused for that (the refusal of an update without `data` was
-    /// observed for MX only), and the value stays as it was.
-    #[tokio::test]
-    async fn a_caa_ttl_update_without_data_is_not_refused() {
-        let seed = Seed::standard();
+    /// The headers of the seed's token.
+    fn auth(seed: &Seed) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
             "authorization",
             HeaderValue::from_str(&format!("Bearer {}", seed.token)).unwrap(),
         );
-        let mut inner = Inner::new(seed, Changes::new());
-        inner.records.push(Record {
-            id: 1,
-            domain: "example.org".into(),
-            name: "@".into(),
-            rtype: "CAA".into(),
-            data: "letsencrypt.org".into(),
-            ttl: 1800,
-            fields: Fields {
-                flags: Some(0),
-                tag: Some("issue".into()),
-                ..Fields::default()
-            },
-        });
-        let state = Arc::new(Mutex::new(inner));
-        let response = record_update(
+        headers
+    }
+
+    /// A create of `body` in `example.org`: the status and the answer's `domain_record`.
+    async fn create(
+        state: &Arc<Mutex<Inner>>,
+        headers: &HeaderMap,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = record_create(
             State(state.clone()),
-            headers,
-            Path(("example.org".to_owned(), "1".to_owned())),
-            axum::body::Bytes::from_static(br#"{"type":"CAA","ttl":600}"#),
+            headers.clone(),
+            Path("example.org".to_owned()),
+            axum::body::Bytes::from(body.to_string()),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let inner = state.lock().unwrap();
-        assert_eq!(inner.records[0].ttl, 600);
-        assert_eq!(inner.records[0].data, "letsencrypt.org");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (status, answer)
+    }
+
+    /// The creates of the probe of 2026-12-08, each with the observed status and, where taken,
+    /// the stated `data`.
+    #[tokio::test]
+    async fn creates_are_answered_as_observed() {
+        let seed = Seed::standard();
+        let headers = auth(&seed);
+        let state = Arc::new(Mutex::new(Inner::new(seed, Changes::new())));
+        let caa = |data: &str, flags: u64, tag: &str| {
+            json!({"type": "CAA", "name": "c.zw", "data": data, "flags": flags, "tag": tag,
+                   "ttl": 30})
+        };
+        for (body, status, stated) in [
+            (caa("ca.example.net; account=1", 0, "issue"), 422, None),
+            (caa(";", 0, "issue"), 201, Some(";")),
+            (caa("", 0, "issue"), 422, None),
+            (caa("ca.example.net..", 0, "issue"), 422, None),
+            (caa("192.0.2.1.", 0, "issue"), 201, Some("192.0.2.1")),
+            (caa("ca.example.net", 0, "issue"), 422, None),
+            (caa("ca.example.net.", 0, "issuemail"), 422, None),
+            (
+                caa("ca.example.net.", 255, "issue"),
+                201,
+                Some("ca.example.net"),
+            ),
+            (caa("ca.example.net.", 256, "issue"), 422, None),
+            (
+                json!({"type": "MX", "name": "m.zw", "data": "mail.example.net",
+                       "priority": 10, "ttl": 30}),
+                422,
+                None,
+            ),
+            (
+                json!({"type": "CNAME", "name": "n.zw", "data": "target.example.net",
+                       "ttl": 30}),
+                422,
+                None,
+            ),
+            (
+                json!({"type": "NS", "name": "s.zw", "data": "ns1.example.net", "ttl": 30}),
+                422,
+                None,
+            ),
+            (
+                json!({"type": "SRV", "name": "_a._tcp.zw", "data": "SIP.example.net",
+                       "priority": 1, "weight": 2, "port": 3, "ttl": 30}),
+                201,
+                Some("sip.example.net.example.org"),
+            ),
+            (
+                json!({"type": "MX", "name": "m2.zw", "data": ".", "priority": 0, "ttl": 30}),
+                422,
+                None,
+            ),
+            (
+                json!({"type": "SRV", "name": "_b._tcp.zw", "data": ".", "priority": 0,
+                       "weight": 0, "port": 0, "ttl": 30}),
+                201,
+                Some("."),
+            ),
+            (
+                json!({"type": "CNAME", "name": "apex.zw", "data": "EXAMPLE.ORG.", "ttl": 30}),
+                201,
+                Some("@"),
+            ),
+            (
+                json!({"type": "TLSA", "name": "_443._tcp.zw", "data": "3 1 1 abab"}),
+                422,
+                None,
+            ),
+            (json!({"name": "f.zw", "data": "192.0.2.1"}), 422, None),
+            (
+                json!({"type": "SOA", "name": "f.zw", "data": "x"}),
+                422,
+                None,
+            ),
+            (
+                json!({"type": "A", "name": "f.zw", "data": "192.0.2.1", "ttl": "abc"}),
+                400,
+                None,
+            ),
+            (
+                json!({"type": "A", "name": " F.zw ", "data": "192.0.2.1"}),
+                422,
+                None,
+            ),
+            (json!({"type": "TXT", "data": "zw"}), 422, None),
+            (
+                json!({"type": "TXT", "name": "t.zw", "data": "a\rb"}),
+                201,
+                Some("a\rb"),
+            ),
+            (
+                json!({"type": "TXT", "name": "t.zw", "data": "a\nb"}),
+                422,
+                None,
+            ),
+        ] {
+            let (got, answer) = create(&state, &headers, body.clone()).await;
+            assert_eq!(got.as_u16(), status, "{body}: {answer}");
+            if let Some(stated) = stated {
+                assert_eq!(answer["domain_record"]["data"], stated, "{body}");
+            }
+        }
+    }
+
+    /// Edits with the type and `ttl` only, as the probe of 2026-12-08 sent them: refused for NS,
+    /// CNAME and a CAA `issue` record, whose `data` is kept without the final dot the API asks
+    /// for; taken for a CAA `iodef` and an SRV record. An update of an identifier the domain does
+    /// not have is `404`.
+    #[tokio::test]
+    async fn edits_without_data_are_answered_as_observed() {
+        let seed = Seed::standard();
+        let headers = auth(&seed);
+        let state = Arc::new(Mutex::new(Inner::new(seed, Changes::new())));
+        for (body, status) in [
+            (
+                json!({"type": "NS", "name": "s.zw", "data": "ns1.example.net.", "ttl": 30}),
+                422,
+            ),
+            (
+                json!({"type": "CNAME", "name": "n.zw", "data": "target.example.net.",
+                       "ttl": 30}),
+                422,
+            ),
+            (
+                json!({"type": "CAA", "name": "c.zw", "data": "letsencrypt.org.", "flags": 0,
+                       "tag": "issue", "ttl": 30}),
+                422,
+            ),
+            (
+                json!({"type": "CAA", "name": "i.zw", "data": "mailto:a@example.net",
+                       "flags": 0, "tag": "iodef", "ttl": 30}),
+                200,
+            ),
+            (
+                json!({"type": "SRV", "name": "_a._tcp.zw", "data": "sip.example.net.",
+                       "priority": 1, "weight": 2, "port": 3, "ttl": 30}),
+                200,
+            ),
+        ] {
+            let (created, answer) = create(&state, &headers, body.clone()).await;
+            assert_eq!(created, StatusCode::CREATED, "{body}");
+            let id = answer["domain_record"]["id"].to_string();
+            let rtype = body["type"].as_str().unwrap();
+            let response = record_update(
+                State(state.clone()),
+                headers.clone(),
+                Path(("example.org".to_owned(), id)),
+                axum::body::Bytes::from(json!({"type": rtype, "ttl": 60}).to_string()),
+            )
+            .await;
+            assert_eq!(response.status().as_u16(), status, "{body}");
+        }
+        let response = record_update(
+            State(state.clone()),
+            headers.clone(),
+            Path(("example.org".to_owned(), "1".to_owned())),
+            axum::body::Bytes::from_static(br#"{"type":"A","ttl":60}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// The `name` filter of the probe of 2026-12-08: the absolute name without the final dot in
+    /// any case; with the final dot, relative or partial, nothing; `meta.total` under the filter.
+    #[tokio::test]
+    async fn the_name_filter_is_as_observed() {
+        let seed = Seed::standard();
+        let headers = auth(&seed);
+        let state = Arc::new(Mutex::new(Inner::new(seed, Changes::new())));
+        for (name, rtype, data) in [
+            ("pre.zw", "A", "192.0.2.1"),
+            ("pre.zw", "A", "192.0.2.2"),
+            ("pre.zw", "TXT", "zw"),
+            ("prefix.zw", "A", "192.0.2.3"),
+            ("a.pre.zw", "A", "192.0.2.4"),
+        ] {
+            let body = json!({"type": rtype, "name": name, "data": data, "ttl": 30});
+            assert_eq!(create(&state, &headers, body).await.0, StatusCode::CREATED);
+        }
+        for (filter, total) in [
+            ("pre.zw.example.org", 3),
+            ("PRE.ZW.EXAMPLE.ORG", 3),
+            ("pre.zw.example.org.", 0),
+            ("pre.zw", 0),
+            ("pre", 0),
+        ] {
+            let pairs = vec![("name".to_owned(), filter.to_owned())];
+            let response = records_list(
+                State(state.clone()),
+                headers.clone(),
+                Path("example.org".to_owned()),
+                Query(pairs),
+            )
+            .await;
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(answer["meta"]["total"], total, "{filter}");
+        }
     }
 
     /// A page number far past the end, as large as the query can carry, is an empty page and

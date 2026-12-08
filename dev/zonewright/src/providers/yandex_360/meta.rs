@@ -48,7 +48,11 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     // A third run that day waited 585 s (as written) and 828 s (as changed), and the deleted
     // records were served until about 13 minutes after their deletes; the wait of 1200 s then
     // failed on SERVFAIL answers alone, which the live test now repeats within a round.
-    default_propagation_timeout: Some(Duration::from_secs(1200)),
+    // The two passing runs of `live_yandex_360_assumptions` that followed waited at most 656 s
+    // and 666 s (the final series of 2026-12-07). The largest wait seen to end, 828 s, is more
+    // than half of 1200 s; by the rule of `TESTING_PROVIDERS.md` (step 13) the default is at
+    // least twice it in whole minutes: 1680 s.
+    default_propagation_timeout: Some(Duration::from_secs(1680)),
     fields: FIELDS,
     constraints: &[],
     capabilities: CAPABILITIES,
@@ -148,5 +152,7 @@ const CAPABILITIES: Capabilities = Capabilities {
     asynchronous: false,
     list_is_transfer: false,
     cancel_safe: true,
+    check_and_list_zones_cancel_safe: true,
+    staged_changes: false,
     provider_added_records: &[],
 };

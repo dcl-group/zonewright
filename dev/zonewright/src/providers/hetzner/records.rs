@@ -178,6 +178,7 @@ fn found(
 fn refuse_protected(prior: &Rrset) -> Result<(), Error> {
     if prior.is_protected() {
         return Err(Error::Rejected {
+            reason: None,
             status: None,
             detail: Detail::constant(
                 "the rrset has change protection enabled at the provider and cannot be changed \

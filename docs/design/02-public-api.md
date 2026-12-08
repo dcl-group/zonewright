@@ -272,6 +272,13 @@ with a default body is not a breaking change; adding a required method is (secti
 
 - `Expect`, `SetOutcome`, `DeleteOutcome`, `AddOutcome`, `RemoveOutcome`, `CheckReport`,
   `ZoneCheck`, `ZoneInfo`, `ZoneListing`, `SkippedRrset`, `SkipReason` — `src/provider.rs`.
+- `StopSignal`, `Stoppable` — `src/stop.rs` (section 3.9; decision 137). `StopSignal::new`,
+  `StopSignal::after(Duration)`, `within(&self, Duration)`, `with_grace(&self, Duration)`,
+  `stop(&self)`, `is_stopped`, `remaining`, `grace`; `Stoppable::new(&P, StopSignal)`, `client`,
+  `stop_signal`, and `impl Provider for Stoppable<'_, P>`, which forwards all ten methods inside the
+  stop's scope. A free constructor rather than a provided method of `Provider`, so that no name can
+  collide with a method of another trait an application has in scope. Only `std::time::Duration`
+  appears in the signatures; the deadline is kept on `tokio`'s clock.
 
 ### 2.7 Dispatch
 
@@ -398,7 +405,10 @@ Rules that hold for every provider module:
 
 ### 2.9 Errors
 
-- `Error`, `ErrorKind`, `Operation`, `ProviderCode` — `src/error.rs`.
+- `Error`, `ErrorKind`, `Operation`, `ProviderCode`, `StopCause` — `src/error.rs`. A call ended by
+  its `StopSignal` is `Error::Stopped { cause, unsettled, detail, maybe_applied }`, kind `stopped`,
+  retryable; `Error::stop_cause()` and the constructor `Error::stopped(cause, unsettled, detail)`
+  (section 3.9).
 - `Detail` — `src/redact.rs`.
 
 Properties:

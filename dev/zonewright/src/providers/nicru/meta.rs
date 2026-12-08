@@ -75,8 +75,8 @@ const FIELDS: &[ConfigField] = &[
         secret: false,
         required: false,
         kind: FieldKind::Ttl {
-            min: 30,
-            max: 86400,
+            min: 0,
+            max: 2_147_483_647,
             provider_default: true,
         },
         default: Some("30"),
@@ -127,12 +127,13 @@ const FIELDS: &[ConfigField] = &[
 ];
 
 /// The types of the record-level operations: those whose record element the provider's
-/// documentation shows (section 4.6) and that have a canonical text form (design section 4.3).
-/// HINFO, NAPTR and RP are shown too but have no canonical form; listings carry them as
-/// non-canonical data.
+/// documentation shows (section 4.6) and that have a canonical text form (design section 4.3),
+/// and CAA, whose element was observed (`records.rs`, note 5). HINFO, NAPTR and RP are shown too
+/// but have no canonical form; listings carry them as non-canonical data.
 const RECORD_TYPES: &[RecordType] = &[
     RecordType::A,
     RecordType::AAAA,
+    RecordType::CAA,
     RecordType::CNAME,
     RecordType::DNAME,
     RecordType::MX,
@@ -167,15 +168,18 @@ const CAPABILITIES: Capabilities = Capabilities {
     read_only_types: &[RecordType::SOA],
     // Each `string` element is taken literally (observed on 2026-12-07; the client's `records.rs`,
     // note 3): values with spaces, quotes, backslashes and text outside ASCII are written at both
-    // levels. Values the client still refuses (empty, a space at either end, octets that are not
-    // valid UTF-8, control characters) are refused before any request.
+    // levels. Values the client still refuses (empty, longer than 32000 octets, a space at the
+    // end, two spaces in a row, octets that are not valid UTF-8, C0 control characters or DEL;
+    // observed on 2026-12-07 and 2026-12-08) are refused, by the TXT value operations before any
+    // request and by `set_rrset` after its read and before any write.
     txt_plain_only: false,
     txt_values: ValueGuarantee::PerValue,
     preconditions: Preconditions::ReadThenWrite,
     atomic_rrset_write: false,
+    // What the API was observed to take on 2026-12-07 (the client's `config.rs`).
     ttl: TtlSupport::PerRecord {
-        min: 30,
-        max: 86_400,
+        min: 0,
+        max: 2_147_483_647,
     },
     // A record's `ttl` is optional and a record without one takes the zone's default (Docs 4.6):
     // such a record reads as the provider's default, and a write that keeps or requests it
@@ -189,5 +193,7 @@ const CAPABILITIES: Capabilities = Capabilities {
     // refuses the zone until the staged changes are committed or rolled back by hand (the
     // client's documentation; design sections 3.2 and 11.3).
     cancel_safe: false,
+    check_and_list_zones_cancel_safe: true,
+    staged_changes: true,
     provider_added_records: &[],
 };

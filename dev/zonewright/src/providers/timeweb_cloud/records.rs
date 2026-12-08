@@ -60,8 +60,8 @@
 //! `sip.example.net.`; a name relative to the domain was not seen. Observed on 2026-12-07 (a
 //! probe of plain requests): CNAME, MX and SRV targets inside the zone and equal to the zone
 //! were stored, listed and served as absolute names; a target with a trailing dot or of one
-//! label was refused with `400` `validation_error`, so a target of one label is refused before
-//! any request; a target in upper case was stored in lower case, the form the client sends. (3) TXT dialect `Raw` on
+//! label was refused with `400` `validation_error`, so a target of one label is refused after
+//! the read and before any write; a target in upper case was stored in lower case, the form the client sends. (3) TXT dialect `Raw` on
 //! write, `Auto` on read (design section 11.2). Written is a value the API was observed to
 //! store as it is sent: printable ASCII without `"` and `\`, with no space at either end and
 //! no two spaces in a row, of any length (`txt.rs` has the rule and the observations). A value
@@ -126,7 +126,18 @@
 //!   minutes, while records were created and deleted, and moved on within five minutes of that
 //!   record being deleted; the second time the waiting TXT record was served 360 s after the
 //!   SRV record was deleted. A CNAME and an AAAA record at underscore names, tried alone the same
-//!   way, did not do this.
+//!   way, did not do this;
+//! - SRV created with a service label without an underscore: observed on 2026-12-07 and
+//!   2026-12-08 (plain requests of a probe, then queries of the four name servers). `{"service":
+//!   "sip", "protocol": "_tcp", ...}` through the path of a subdomain was `201` and listed with
+//!   `data.service` `sip`. The zone's SOA serial stood still at all four name servers from then
+//!   on, for about 16 hours, while records were created and deleted; it moved within 25 minutes
+//!   of that record being deleted. A delete of it through the path of the name it was created
+//!   through was `404` (`dns_record_not_found` while that name was a subdomain,
+//!   `domain_not_found` after the subdomain was deleted, which left the record in place); the
+//!   delete through the path of its owner name `sip._tcp.<name>` was `204`. `_SIP` and the
+//!   protocol `_xyz` were refused (`400` `validation_error`), and so was a service of more than
+//!   24 characters (`400` `bad_request`).
 //!
 //! So `set_rrset` refuses, with `Error::InvalidInput` and before any request:
 //!
@@ -134,7 +145,10 @@
 //!   would report success for a record that never appears;
 //! - an SRV rrset whose service belongs to such a name (`_sip._tcp._p-label.<zone>`): the write
 //!   would stop the publication of the whole zone. An SRV rrset whose service belongs to the zone
-//!   or to an ordinary name is written.
+//!   or to an ordinary name is written;
+//! - an SRV rrset whose name does not begin with two labels that each begin with an underscore
+//!   (`sip._tcp.label.<zone>`, `_sip.tcp.label.<zone>`): it has no service and protocol the API
+//!   takes, and the form without the underscore would stop the publication of the whole zone.
 //!
 //! The refusals go by the name, since that is what was observed. A record of these kinds that
 //! another writer made is still read by `get_rrset` of its name and removed by `delete_rrset`,
@@ -489,7 +503,11 @@ fn underscore_name(name: &DomainName) -> bool {
 // `DELETE` through that path and `204` through the path of its owner name (plain requests of
 // two later probes). The other path was tried in neither case, hence the second name: a delete
 // answered "not found" through the first is sent through the other before it counts as an
-// answer.
+// answer. An SRV record another writer made with a service without an underscore (`sip`) is
+// read at its owner name `sip._tcp.<name>` and has no `srv_place`, so it is addressed by that
+// owner name: observed on 2026-12-08 to be the one path its delete takes (`204`; the path of
+// the name it was created through was `404`), and the delete that lets the zone be published
+// again (module documentation).
 fn path_of(
     zone: &DomainName,
     name: &DomainName,
@@ -1378,11 +1396,22 @@ mod tests {
             )),
             Err(ErrorKind::InvalidInput)
         );
-        // A name without the service and protocol labels.
-        assert_eq!(
-            kind(&set("voice.example.org", &["10 0 5060 sip.example.net."])),
-            Err(ErrorKind::InvalidInput)
-        );
+        // A name without the service and protocol labels, or with one of them without its
+        // underscore: the service `sip` stopped the zone's publication (observed against the
+        // live API on 2026-12-07 and 2026-12-08).
+        for name in [
+            "voice.example.org",
+            "sip._tcp.voice.example.org",
+            "_sip.tcp.voice.example.org",
+            "sip.tcp.voice.example.org",
+            "sip._tcp.example.org",
+        ] {
+            assert_eq!(
+                kind(&set(name, &["10 0 5060 sip.example.net."])),
+                Err(ErrorKind::InvalidInput),
+                "{name}"
+            );
+        }
         // A service that belongs to a name beginning with an underscore: the record would stop
         // the zone's publication (observed against the live API on 2026-12-06).
         for name in ["_sip._tcp._p.example.org", "_sip._tcp._p.voice.example.org"] {

@@ -71,6 +71,20 @@ const TOKEN_REJECTED: &str = "4097";
 // with a body); Docs section 1 (XML in requests and responses).
 const TEXT_XML: &str = "text/xml";
 
+/// The media type of a zone file (Docs 4.1.1 and 4.3.3: `Content-Type: text/plain`).
+const TEXT_PLAIN: &str = "text/plain";
+
+/// What a successful answer's body is expected to be ([`Api::answer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Body {
+    /// A response document with a status.
+    Document,
+    /// A response document, or nothing.
+    DocumentOrEmpty,
+    /// A zone file (plain text), or on failure a response document.
+    ZoneFile,
+}
+
 /// The TXT record type, whose element holds one or more `string` elements.
 pub(super) const TXT: &str = "TXT";
 
@@ -155,6 +169,13 @@ pub(super) const SHAPES: &[Shape] = &[
             &["expire"],
             &["minimum"],
         ],
+    },
+    // Not documented: observed against the live API of nic.ru on 2026-12-08 (`records.rs`,
+    // note 5).
+    Shape {
+        rtype: "CAA",
+        element: "caa",
+        fields: &[&["flags"], &["tag"], &["value"]],
     },
     Shape {
         rtype: "HINFO",
@@ -285,7 +306,15 @@ pub(super) struct EditError {
     // shape of the answer, not the one code observed: the codes of other refusals of a commit
     // are not documented. A `fail` with status 200, which the documentation describes for one
     // call, is not counted: no commit was seen answered so, and nothing says such an answer is
-    // final.
+    // final. Observed against the live API of nic.ru on 2026-12-07 (a probe of plain requests,
+    // each conflicting change staged and committed): the commit was refused with `409` and a
+    // `fail` document for a CNAME next to an A record (code 4023, "Found CNAME record and A
+    // record for host '…'"), a CNAME next to an NS record (4023), two CNAME records at one name
+    // (4025, "Two CNAME records named '…'") and an NS record whose target inside the zone has no
+    // address record (4019); a CNAME to a CNAME, a CNAME loop, an MX record whose exchange is a
+    // CNAME and a CNAME at a name a wildcard covers were committed (200). Every refusal of an
+    // edit and of a commit seen in the runs of 2026-12-06 and 2026-12-07 had a 4xx status (400,
+    // 401, 404, 409); none had 200.
     pub(super) stated: bool,
 }
 
@@ -338,7 +367,15 @@ impl Api {
     /// The password grant. A `400` or `401` is `Error::Auth`.
     // Source: Docs 2.2; RFC 6749 section 5.2 (a refused grant is `400` with `error`). The answer
     // is read as lego's fixture shows it; a token without `expires_in` is assumed to live an
-    // hour (design section 5.7).
+    // hour (design section 5.7). Observed against the live API of nic.ru on 2026-12-07 (a probe
+    // of plain requests): the answer to the grant carried `access_token`, `expires_in` (14400)
+    // and `token_type` (`Bearer`), and no `refresh_token`; a wrong password was answered `400`
+    // with `{"error":"invalid_grant","error_description":"user password authentication
+    // failed"}`; a bearer the provider never issued was answered `401` with a `fail` document,
+    // code 4097, "Access token expired or not found", which the transport treats as a rejected
+    // token. A token kept from 2026-12-07 and used once 14460 s after it was issued (60 s past
+    // its `expires_in`) was answered the same way: `401`, code 4097 (the probe's run ended on
+    // 2026-12-08). The client renews a token well before that (design section 5.7).
     async fn fetch(&self) -> Result<Token, Error> {
         let request = Request::new(Method::POST, self.token_url.clone())
             .idempotent()
@@ -386,9 +423,9 @@ impl Api {
         &self,
         build: impl Fn() -> Result<Request, Error>,
         idempotent: bool,
-        empty_ok: bool,
+        body: Body,
     ) -> Result<String, Error> {
-        self.call_edit(build, idempotent, empty_ok)
+        self.call_edit(build, idempotent, body)
             .await
             .map_err(|e| e.error)
     }
@@ -400,7 +437,7 @@ impl Api {
         &self,
         build: impl Fn() -> Result<Request, Error>,
         idempotent: bool,
-        empty_ok: bool,
+        body: Body,
     ) -> Result<String, EditError> {
         let mut renewed = false;
         loop {
@@ -432,7 +469,7 @@ impl Api {
                     return Err(EditError::new(e, refused));
                 }
             };
-            match self.answer(&response, empty_ok) {
+            match self.answer(&response, body) {
                 Ok(Answer::Success(text)) => return Ok(text),
                 Ok(Answer::Fail(error, stated)) => {
                     // A `fail` answer is a certain refusal of a request that was sent once.
@@ -445,7 +482,11 @@ impl Api {
                 Ok(Answer::TokenRejected) => {
                     // Discards exactly the token this request carried; one that another call
                     // has fetched meanwhile is kept.
-                    self.tokens.discard_rejected(&response).await;
+                    // A stop while another call holds the token cache: the request was
+                    // answered with a refusal, so it was not applied.
+                    if let Err(e) = self.tokens.discard_rejected(&response).await {
+                        return Err(EditError::new(e, !idempotent));
+                    }
                     if renewed {
                         let error = Error::Auth {
                             detail: Detail::constant(
@@ -481,15 +522,18 @@ impl Api {
 
     /// Reads an answer the transport passed on (2xx, and 4xx other than 401, 403 and 429): the
     /// `status` element decides. A body without one is the transport's default refusal for a
-    /// non-2xx status and `Error::Protocol` for a 2xx one, except that `empty_ok` accepts an
-    /// empty 2xx body (the documentation shows no body for a successful delete). A `fail` with
-    /// an error other than `4097` is [`Answer::Fail`], with the HTTP status when it is not a
-    /// 2xx one.
-    fn answer(&self, response: &Response, empty_ok: bool) -> Result<Answer, Error> {
+    /// non-2xx status and `Error::Protocol` for a 2xx one, except that [`Body::DocumentOrEmpty`]
+    /// accepts an empty 2xx body (the documentation shows no body for a successful delete) and
+    /// [`Body::ZoneFile`] a 2xx body that is not XML. A `fail` with an error other than `4097`
+    /// is [`Answer::Fail`], with the HTTP status when it is not a 2xx one.
+    fn answer(&self, response: &Response, body: Body) -> Result<Answer, Error> {
         let text = response.text();
         let success = response.is_success();
-        if success && empty_ok && text.trim().is_empty() {
+        if success && body == Body::DocumentOrEmpty && text.trim().is_empty() {
             return Ok(Answer::Success(String::new()));
+        }
+        if success && body == Body::ZoneFile && !text.trim_start().starts_with('<') {
+            return Ok(Answer::Success(text.into_owned()));
         }
         let parsed = roxmltree::Document::parse(&text).ok();
         let status = parsed
@@ -530,6 +574,7 @@ impl Api {
         let stated = (400..500).contains(&response.status()) && code.is_some();
         Ok(Answer::Fail(
             Error::Rejected {
+                reason: None,
                 status: (!success).then_some(response.status()),
                 detail,
                 code,
@@ -549,7 +594,7 @@ impl Api {
             .call(
                 || Ok(Request::get(url.clone()).accept(TEXT_XML)),
                 true,
-                false,
+                Body::Document,
             )
             .await?;
         let doc = parse(&text)?;
@@ -578,7 +623,9 @@ impl Api {
                     service: service.trim().to_owned(),
                     has_changes,
                     // Assumption (not documented): a zone without the attribute is treated as
-                    // one of a DNS-master service; its record calls would then fail.
+                    // one of a DNS-master service; its record calls would then fail. Every zone
+                    // listed in the runs of 2026-12-06 and 2026-12-07 carried the attribute
+                    // (`has-primary="true"`); a zone without it, or with `false`, was not seen.
                     primary: node.attribute("has-primary") != Some("false"),
                 })
             })
@@ -605,6 +652,57 @@ impl Api {
             .path(tail)
     }
 
+    /// The numbers of the zone's versions, as the API lists them.
+    // Source: Docs 4.3.2 (`GET …/zones/<zone>/revisions`, `<data>` with one
+    // `<revision date=… ip=… number=…/>` per version). Observed against the live API of nic.ru
+    // on 2026-12-08: a commit adds the next number and staging or a rollback adds none, so the
+    // highest number is the published zone (`staged.rs`).
+    pub(super) async fn revisions(
+        &self,
+        service: &str,
+        zone: &DomainName,
+    ) -> Result<Vec<u64>, Error> {
+        let url = self.zone_url(service, zone, "/revisions").build()?;
+        let text = self
+            .call(
+                || Ok(Request::get(url.clone()).accept(TEXT_XML)),
+                true,
+                Body::Document,
+            )
+            .await?;
+        let doc = parse(&text)?;
+        let data = child(doc.root_element(), "data")
+            .ok_or_else(|| protocol("the list of zone versions has no data element"))?;
+        children(data, "revision")
+            .map(|node| {
+                node.attribute("number")
+                    .and_then(|n| n.trim().parse::<u64>().ok())
+                    .ok_or_else(|| protocol("a listed zone version has no number"))
+            })
+            .collect()
+    }
+
+    /// The zone file of version `number` of the zone.
+    // Source: Docs 4.3.3 (`GET …/zones/<zone>/revisions/<revision>`; the body "contains zone
+    // file", `Content-Type: text/plain`, IDN names in Punycode).
+    pub(super) async fn revision(
+        &self,
+        service: &str,
+        zone: &DomainName,
+        number: u64,
+    ) -> Result<String, Error> {
+        let url = self
+            .zone_url(service, zone, "/revisions")
+            .id(&number.to_string())
+            .build()?;
+        self.call(
+            || Ok(Request::get(url.clone()).accept(TEXT_PLAIN)),
+            true,
+            Body::ZoneFile,
+        )
+        .await
+    }
+
     /// Every record of the zone, and whether the answer says the zone has staged changes. The
     /// answer holds the whole zone in one document, bounded by the transport's 4 MiB limit
     /// (design section 5.4). An answer without the zone element, with a record without an
@@ -622,7 +720,7 @@ impl Api {
             .call(
                 || Ok(Request::get(url.clone()).accept(TEXT_XML)),
                 true,
-                false,
+                Body::Document,
             )
             .await?;
         let doc = parse(&text)?;
@@ -723,7 +821,7 @@ impl Api {
                     .body(TEXT_XML, body.clone()))
             },
             false,
-            false,
+            Body::Document,
         )
         .await?;
         Ok(())
@@ -752,7 +850,7 @@ impl Api {
         self.call_edit(
             || Ok(Request::new(Method::DELETE, url.clone()).accept(TEXT_XML)),
             false,
-            true,
+            Body::DocumentOrEmpty,
         )
         .await?;
         Ok(())
@@ -772,7 +870,7 @@ impl Api {
         self.call_edit(
             || Ok(Request::new(Method::POST, url.clone()).accept(TEXT_XML)),
             false,
-            false,
+            Body::Document,
         )
         .await?;
         Ok(())
@@ -790,7 +888,7 @@ impl Api {
         self.call_edit(
             || Ok(Request::new(Method::POST, url.clone()).accept(TEXT_XML)),
             false,
-            false,
+            Body::Document,
         )
         .await?;
         Ok(())

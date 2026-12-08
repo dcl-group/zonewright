@@ -21,19 +21,20 @@
 //!   another writer under a relative name that ends with the domain's own name (`www.example.org`
 //!   inside `example.org`) is read as the name below the domain (`www.example.org.example.org.`).
 //! - A TXT value is sent as it is and may hold spaces, semicolons, quotes, backslashes and text
-//!   outside ASCII. Refused with [`Error::InvalidInput`](crate::Error::InvalidInput) before any
-//!   request, for the TXT value operations and for `set_rrset` alike: a value with white space at
-//!   its start or end (the API removes it), a value that ends with a double quote (the API's
-//!   listing does not state it back whole), an empty value, a value longer than 255 octets (the
-//!   API refused 300 characters), a control character, and octets that are not UTF-8.
+//!   outside ASCII. Refused with [`Error::InvalidInput`](crate::Error::InvalidInput), by the TXT
+//!   value operations before any request and by `set_rrset` after its read and before any write:
+//!   a value with white space at its start or end (the API removes it), a value that ends with a
+//!   double quote (the API's listing does not state it back whole), an empty value, a value
+//!   longer than 255 octets (the API refused 300 characters), a control character, and octets
+//!   that are not UTF-8.
 //! - CAA: the tags `issue`, `issuewild` and `iodef`; a value of printable ASCII without a space,
 //!   `"` or `\`. Anything else is refused with
-//!   [`Error::InvalidInput`](crate::Error::InvalidInput) before any request (the API refuses
-//!   other tags and values with a space). A TTL change of an existing CAA set edits its records,
-//!   their fields restated; its values are replaced by creates and deletes.
+//!   [`Error::InvalidInput`](crate::Error::InvalidInput) after the read and before any write (the
+//!   API refuses other tags and values with a space). A TTL change of an existing CAA set edits
+//!   its records, their fields restated; its values are replaced by creates and deletes.
 //! - A TTL is 0 to 2147483647 seconds; the API has no default of its own.
 //! - The domain's name servers take minutes to serve a change, hence the default propagation
-//!   timeout of 1200 seconds in the metadata.
+//!   timeout of 1680 seconds in the metadata.
 //!
 //! The record level writes the zone's own name as `@`, as the API lists it; the TXT value
 //! operations refuse to add a value there.

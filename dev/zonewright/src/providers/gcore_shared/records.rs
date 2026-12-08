@@ -13,6 +13,9 @@
 //!   of the rrset as read, a write keeps it disabled and in place, a requested value that a
 //!   disabled record holds enables that record, and a delete of an rrset with disabled records
 //!   writes them back alone instead of deleting the rrset.
+//!   Observed against the live API of Gcore on 2026-12-07 (`live_gcore_foreign_sets`): the
+//!   name servers served the enabled records alone, and after an add, a replacement and a
+//!   removal the disabled record and a record's `meta` were still there as they had been.
 //! - Per-record metadata (`meta`) travels back unchanged on every replacement; a new record has
 //!   none.
 //! - An rrset with pickers (Gcore), filters (EdgeCenter), a filter set or rrset metadata selects

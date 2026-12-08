@@ -73,7 +73,7 @@
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`VkCloudMock::changes`], the records of one name and type grouped into one rrset, and a
-//! [`link`](crate::link::link) serves them over DNS. Every zone is published, whichever project
+//! `link::link` serves them over DNS. Every zone is published, whichever project
 //! owns it. A record's name is read relative to its zone (`@` or an empty name is the apex; a
 //! name ending in a dot is taken as absolute). The published form of a value: A and AAAA as
 //! stored; CNAME and NS as `<content>.`; MX as `<priority> <content>.`; SRV as

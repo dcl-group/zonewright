@@ -4,7 +4,7 @@
 //! change of its published records there, as a [`Change`]: the complete rrset of one name and
 //! type as a DNS server would answer it after the change, or its removal. A test subscribes
 //! ([`Changes::subscribe`]) to see what was written, or links the mock to a
-//! [`DnsMock`](crate::dns::DnsMock) ([`link`](crate::link::link)) so that what the provider holds
+//! `dns::DnsMock` (`link::link`) so that what the provider holds
 //! is answered over DNS.
 //!
 //! How a mock reports its changes is described in the crate documentation, section "Reporting

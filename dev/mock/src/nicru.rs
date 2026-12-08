@@ -69,6 +69,8 @@
 //! Observed on 2026-12-07 as well (probes of plain requests and the client's live tests), and
 //! followed by the mock:
 //!
+//! - a request that is not well-formed XML is refused with `400`, code 4008, "Invalid structure
+//!   XML.";
 //! - TXT white space: a tab, a line feed and a carriage return become a space, a run of spaces
 //!   becomes one, spaces at the end of a string are removed, a space at the start is kept; an
 //!   empty `string` is refused with `409`, code 4305; a `txt` element without a `string` is
@@ -79,43 +81,66 @@
 //!   address record at the apex was refused with code 4019, one to a name with an A record was
 //!   committed); an AAAA record at the name satisfies it, a wildcard covering the name and a
 //!   CNAME at it do not; an MX target inside the zone at which nothing exists is not checked;
-//! - an SRV record whose name relative to the zone is not `_service._protocol` or
-//!   `name._service._protocol` is refused at the `PUT` with `409`, code 4315 and the message
-//!   the mock repeats (`_svc._tcp.label` was refused; that every name of the two forms is taken
-//!   is inferred from the message);
-//! - a TTL of 0, 1, 29, 86401 and 2147483647 is stored as sent; a record without a TTL is listed
-//!   without one;
+//! - an SRV record is refused at the `PUT` with `409`, code 4315 and the message the mock repeats,
+//!   unless its name relative to the zone is `_service._protocol` followed by any labels or one
+//!   label and then `_service._protocol`, with a service and a protocol the API takes
+//!   (`_sip._tcp.label` and `label._sip._tcp` were taken; `_svc._tcp.label`, `_x._tcp`,
+//!   `label._x._udp`, `label._1._2`, `label.sip._tcp` and `a.label._sip._tcp` refused; on
+//!   2026-12-08 `label._xmpp-client._tcp` and `label._sip._udp` taken, a random service with
+//!   `_tcp` or `_udp` refused);
+//! - an absolute record name in a request is stored relative to the zone; the SRV target of a
+//!   name inside the zone is listed relative, the zone itself as `@`;
+//! - HINFO, NAPTR and RP records in the shapes of documentation sections 4.6.11 to 4.6.13 are
+//!   taken and served (the mock refuses them: the client does not send them); a CAA record in
+//!   the element `<caa>` with `flags`, `tag` and `value` (not documented) is taken, committed,
+//!   listed in that element and served as `flags tag "value"` (observed on 2026-12-08);
+//! - a TXT string whose length is a multiple of 255 octets is served with an empty string after
+//!   its last piece (observed on 2026-12-08: 255 octets and ` second` served as the 255 octets,
+//!   `""` and ` second`; 1000 octets as 255, 255, 255 and 235);
+//! - a TTL of 0, 1, 29, 86401 and 2147483647 is stored as sent and served so; a record without a
+//!   TTL is listed without one;
+//! - a commit is refused with `409` for a CNAME record next to other data at its name (code 4023)
+//!   and for two CNAME records at one name (code 4025); a CNAME to a CNAME, a CNAME loop, an MX
+//!   whose exchange is a CNAME and a CNAME under a wildcard are committed;
+//! - a bearer the provider never issued is answered `401`, code 4097; an unknown service `404`,
+//!   code 4009; an unknown zone of a known service `409`, code 4028; an unknown record id `409`,
+//!   code 4035; an `rr` without its type's element `400` with the code "Invalid structure XML.";
+//! - spaces at the end of a field are removed and kept at its start;
 //! - letter case in names is kept as sent; the mock lowercases the names it stores, which a
 //!   client that compares names without regard to case does not see.
+//!
+//! Observed on 2026-12-08 (a probe of plain requests): staging a record and a rollback add no
+//! zone version, a commit adds the next number, and the latest version's zone file holds what
+//! was committed and not what is staged; a number above the latest is refused with `409`, code
+//! 4037. The mock lists one version from the zone's creation and one more per commit, and serves
+//! the latest as a zone file of the published records with `$TTL 3600`. The current zone file of
+//! documentation section 4.1.1 showed the staged state; the mock does not serve it.
 //!
 //! Answers this mock invents because the documentation is silent and no run has shown them. A
 //! test that depends on one of them proves only how the client handles that answer, not that the
 //! provider gives it:
 //!
-//! - every `fail` answer other than the refused commit above has HTTP status 200 (the
-//!   documentation says "HTTP with the error code" for most calls and "HTTP with the error code
-//!   200" for one; lego's tests serve its error fixture with 200);
 //! - the mock checks every staged NS and DNAME record whatever was staged since the last
 //!   commit, and names the first one that fails. A commit applied through the [`Control`] or by
 //!   a fault hook is not checked;
-//! - the targets of SRV records inside the zone are stored relative as those of the other types
-//!   are (not seen for SRV);
-//! - an unknown service or zone answers code `4026` "zone not found"; an unknown record `4030`
-//!   "record not found"; a malformed or unsupported record `4004`;
-//! - a refused token request answers `400` with `{"error":"invalid_grant"}` or
-//!   `{"error":"invalid_scope"}` (the form of RFC 6749 section 5.2);
-//! - an absolute record name in a request is stored relative to the zone;
-//! - the mock accepts A, AAAA, CNAME, NS, PTR, DNAME, MX, SRV and TXT records in a `PUT`
-//!   (section 4.6 also shows SOA, HINFO, NAPTR and RP; the client does not send them); any other
-//!   type is refused with `4004`; other types exist only through the control;
-//! - the text of each field is stored as sent, trimmed, and listed as stored (a name keeps or
-//!   lacks its trailing dot as sent), except a name inside the zone, described above.
+//! - which SRV services and protocols the mock takes beyond `_sip`, `_xmpp-client`, `_tcp` and
+//!   `_udp` (a short list of names from the IANA service name registry, and `_tls`);
+//! - a TXT string of 65535 octets: the API takes and commits it and the zone is then no longer
+//!   published (observed on 2026-12-08); the mock publishes it, and the client never sends one;
+//! - a malformed record other than one without its type's element, and a type other than those
+//!   the client writes, answer `200` with code `4004`;
+//! - a refused token request with a bad scope answers `400` with `{"error":"invalid_scope"}` (the
+//!   form of RFC 6749 section 5.2; `invalid_grant` for a wrong password was observed).
 //!
-//! Error texts are invented, except that of the refused commit.
+//! - the zone's versions: the numbering from 1, and a refusal of an older version than the
+//!   latest, which the mock does not keep; the layout of the zone file beyond `$TTL`, `$ORIGIN`,
+//!   the SOA record and one line per record.
+//!
+//! Error texts are invented, except those named above as observed.
 //!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`NicruMock::changes`], the records of one name and type grouped into one rrset, and a
-//! [`link`](crate::link::link) serves them over DNS. Only the committed state is published:
+//! `link::link` serves them over DNS. Only the committed state is published:
 //! staging a record, deleting one and a rollback change nothing published and report nothing;
 //! a commit reports the whole difference the zone's staged changes make. Every zone is
 //! published. An owner name is read as a zone file reads it: `@` is the apex, a name with the
@@ -249,6 +274,9 @@ struct Inner {
     next_id: u64,
     /// How many of the next zone listings fail (see [`Control::fail_zone_listings`]).
     failing_listings: u32,
+    /// The number of the latest version of each zone, by zone identifier: 1 when the zone is
+    /// created, one more for every commit (module documentation).
+    revisions: HashMap<u64, u64>,
 }
 
 impl Inner {
@@ -264,6 +292,7 @@ impl Inner {
             tokens_issued: 0,
             next_id: 227_000,
             failing_listings: 0,
+            revisions: HashMap::new(),
             seed: seed.clone(),
         };
         for name in &seed.zones {
@@ -321,6 +350,7 @@ impl Inner {
             .collect();
         self.published.retain(|r| r.zone_id != zone);
         self.published.extend(staged);
+        *self.revisions.entry(zone).or_insert(1) += 1;
         for z in self.zones.iter_mut().filter(|z| z.id == zone) {
             z.has_changes = false;
         }
@@ -347,6 +377,38 @@ impl Inner {
                     })
             })
             .cloned()
+    }
+
+    /// The refusal of a commit of `zone` for a CNAME record next to other data at its name, or
+    /// for two CNAME records at one name (observed on 2026-12-07: `409`, codes 4023 and 4025, with
+    /// these texts); `None` when the staged records have neither.
+    fn cname_conflict(&self, zone: &Zone) -> Option<(&'static str, String)> {
+        let staged: Vec<&Record> = self
+            .staged
+            .iter()
+            .filter(|r| r.zone_id == zone.id && r.raw.is_none())
+            .collect();
+        for record in staged.iter().filter(|r| r.rtype == "CNAME") {
+            let at = |r: &&&Record| r.name == record.name;
+            let cnames = staged
+                .iter()
+                .filter(at)
+                .filter(|r| r.rtype == "CNAME")
+                .count();
+            if cnames > 1 {
+                return Some(("4025", format!("Two CNAME records named '{}'", record.name)));
+            }
+            if let Some(other) = staged.iter().filter(at).find(|r| r.rtype != "CNAME") {
+                return Some((
+                    "4023",
+                    format!(
+                        "Found CNAME record and {} record for host '{}'",
+                        other.rtype, record.name
+                    ),
+                ));
+            }
+        }
+        None
     }
 
     /// Stages a record of zone `zone_id` (see [`Control::stage_record`]); returns its identifier.
@@ -483,6 +545,14 @@ impl NicruMock {
             .route(
                 "/dns-master/services/{service}/zones/{zone}/rollback",
                 post(rollback),
+            )
+            .route(
+                "/dns-master/services/{service}/zones/{zone}/revisions",
+                get(revisions),
+            )
+            .route(
+                "/dns-master/services/{service}/zones/{zone}/revisions/{number}",
+                get(revision),
             )
             .with_state(state.clone());
         let server = MockServer::start_on(addr, router).await;
@@ -703,6 +773,12 @@ impl Control {
         })
     }
 
+    /// Takes the staged record `id` (from [`Control::stage_record`]) out of the staged state,
+    /// as if the writer that staged it had deleted it again. `has-changes` is left as it is.
+    pub fn unstage(&self, id: u64) {
+        self.change(|inner| inner.staged.retain(|r| r.id != id));
+    }
+
     /// Adds a published record of `rtype` at `name` (relative, as listed) whose type element is
     /// `element`, listed verbatim: content the documentation does not describe. Returns the
     /// record's identifier.
@@ -912,13 +988,21 @@ fn published_value(record: &Record, zone: &str) -> String {
                     if s.is_empty() {
                         return vec![quote(b"")];
                     }
-                    s.as_bytes().chunks(255).map(quote).collect::<Vec<_>>()
+                    let mut pieces: Vec<String> = s.as_bytes().chunks(255).map(quote).collect();
+                    // Observed on 2026-12-08: a string whose length is a multiple of 255
+                    // octets is served with an empty string after it.
+                    if s.len() % 255 == 0 {
+                        pieces.push(quote(b""));
+                    }
+                    pieces
                 })
                 .collect();
             quoted.join(" ")
         }
         "CNAME" | "NS" | "PTR" | "DNAME" => absolute(field(0), zone),
         "MX" => format!("{} {}", field(0), absolute(field(1), zone)),
+        // Observed on 2026-12-08: served as `flags tag "value"`.
+        "CAA" => format!("{} {} {}", field(0), field(1), quote(field(2).as_bytes())),
         "SRV" => format!(
             "{} {} {} {}",
             field(0),
@@ -1049,6 +1133,8 @@ fn fail_with(status: StatusCode, code: &str, text: &str) -> Response {
 /// The code of a commit refused for an NS target without an address record (module
 /// documentation, observed).
 const NO_ADDRESS_RECORD: &str = "4019";
+/// Why an `rr` is refused that lacks the element of its type.
+const MISSING_ELEMENT: &str = "the rr lacks the element of its type";
 /// The code of the refusal of an empty TXT string (observed on 2026-12-07).
 const EMPTY_TXT_STRING: &str = "4305";
 /// The code of the refusal of an SRV name outside the two forms (observed on 2026-12-07).
@@ -1160,7 +1246,12 @@ fn authorize(inner: &Inner, headers: &HeaderMap) -> Result<(), Response> {
         .and_then(|v| v.strip_prefix("Bearer "));
     match token {
         Some(t) if inner.tokens.iter().any(|known| known == t) => Ok(()),
-        _ => Err(fail("4097", "Access token expired or not found")),
+        // Observed on 2026-12-07 for a bearer the provider never issued: `401`, this code.
+        _ => Err(fail_with(
+            StatusCode::UNAUTHORIZED,
+            "4097",
+            "Access token expired or not found",
+        )),
     }
 }
 
@@ -1200,12 +1291,31 @@ async fn zones(State(state): State<Shared>, headers: HeaderMap) -> Response {
 /// write zone names in upper case).
 fn find_zone(inner: &Inner, service: &str, zone: &str) -> Result<Zone, Response> {
     let name = normalize(zone);
+    // Observed on 2026-12-07: an unknown service is `404`, code 4009; an unknown zone of a known
+    // service `409`, code 4028.
+    if !inner
+        .zones
+        .iter()
+        .any(|z| z.service.eq_ignore_ascii_case(service))
+    {
+        return Err(fail_with(
+            StatusCode::NOT_FOUND,
+            "4009",
+            "Service not found",
+        ));
+    }
     inner
         .zones
         .iter()
         .find(|z| z.name == name && z.service.eq_ignore_ascii_case(service))
         .cloned()
-        .ok_or_else(|| fail("4026", "zone not found"))
+        .ok_or_else(|| {
+            fail_with(
+                StatusCode::CONFLICT,
+                "4028",
+                &format!("DNS zone for domain {zone} not found"),
+            )
+        })
 }
 
 /// The element of each record type of documentation section 4.6 other than TXT, and the path
@@ -1236,6 +1346,7 @@ const SHAPES: &[(&str, &str, &[&[&str]])] = &[
             &["minimum"],
         ],
     ),
+    ("CAA", "caa", &[&["flags"], &["tag"], &["value"]]),
     ("HINFO", "hinfo", &[&["hardware"], &["os"]]),
     (
         "NAPTR",
@@ -1266,7 +1377,7 @@ fn shape(rtype: &str) -> Option<(&'static str, &'static [&'static [&'static str]
 
 /// The types a `PUT` accepts.
 const WRITABLE: &[&str] = &[
-    "A", "AAAA", "CNAME", "NS", "PTR", "DNAME", "MX", "SRV", "TXT",
+    "A", "AAAA", "CNAME", "NS", "PTR", "DNAME", "MX", "SRV", "TXT", "CAA",
 ];
 
 fn rr_element(record: &Record) -> String {
@@ -1363,7 +1474,8 @@ async fn add_records(
         Err(r) => return r,
     };
     let Ok(doc) = roxmltree::Document::parse(&body) else {
-        return fail("4004", "the request is not XML");
+        // Observed on 2026-12-07 (`&#1;` in a string): `400`, code 4008.
+        return fail_with(StatusCode::BAD_REQUEST, "4008", "Invalid structure XML.");
     };
     let root = doc.root_element();
     if root.tag_name().name() != "request" {
@@ -1393,6 +1505,15 @@ async fn add_records(
         }
         let strings = match record_fields(rr, &rtype) {
             Ok(strings) => strings,
+            // Observed on 2026-12-07: an `rr` without its type's element is `400` with this
+            // text as its code as well as its text.
+            Err(MISSING_ELEMENT) => {
+                return fail_with(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid structure XML.",
+                    "Invalid structure XML.",
+                );
+            }
             Err(text) => return fail("4004", text),
         };
         let ttl = child_text(rr, "ttl").filter(|t| !t.is_empty());
@@ -1481,14 +1602,16 @@ fn record_fields(rr: roxmltree::Node<'_, '_>, rtype: &str) -> Result<Vec<String>
         return Ok(strings);
     }
     let (element, paths) = shape(rtype).ok_or("unsupported record type")?;
-    let node = child(rr, element).ok_or("the rr lacks the element of its type")?;
+    let node = child(rr, element).ok_or(MISSING_ELEMENT)?;
     let mut fields = Vec::new();
     for path in paths {
         let mut at = node;
         for tag in *path {
             at = child(at, tag).ok_or("a field of the record is missing")?;
         }
-        fields.push(at.text().unwrap_or("").trim().to_owned());
+        // Observed on 2026-12-07: `<a> 192.0.2.5 </a>` was listed as ` 192.0.2.5`; spaces at the
+        // end of a field are removed, at the start kept.
+        fields.push(at.text().unwrap_or("").trim_end().to_owned());
     }
     let number = |i: usize| fields.get(i).is_some_and(|f| f.parse::<u16>().is_ok());
     let name = |i: usize| {
@@ -1567,21 +1690,46 @@ fn relative_target(name: &str, zone: &str) -> String {
     }
 }
 
-/// Whether `name`, an owner name relative to the zone, is one the API takes for an SRV record:
-/// `_service._protocol` or `name._service._protocol`, the two forms the refusal names (observed
-/// on 2026-12-07: `_svc._tcp.label` refused with code 4315). That the API takes every name of
-/// these forms is inferred from the message, not observed.
+/// Whether `name`, an owner name relative to the zone, is one the API takes for an SRV record.
+/// Observed on 2026-12-07: `_sip._tcp.label` and `label._sip._tcp` taken; `_svc._tcp.label`,
+/// `_x._tcp`, `label._x._udp`, `label._1._2`, `label.sip._tcp` and `a.label._sip._tcp` refused.
+/// The form follows the observations: `_service._protocol` followed by any labels, or one label
+/// and then `_service._protocol`. The services and protocols the mock takes are
+/// `SRV_SERVICES` and `SRV_PROTOCOLS`.
 fn srv_owner_ok(name: &str) -> bool {
     let labels: Vec<&str> = name.split('.').collect();
-    let underscored = |label: &&str| label.len() > 1 && label.starts_with('_');
+    let known = |service: &&str, protocol: &&str| {
+        SRV_SERVICES.contains(&service.to_ascii_lowercase().as_str())
+            && SRV_PROTOCOLS.contains(&protocol.to_ascii_lowercase().as_str())
+    };
     match labels.as_slice() {
-        [service, protocol] => underscored(service) && underscored(protocol),
-        [first, service, protocol] => {
-            !first.is_empty() && underscored(service) && underscored(protocol)
-        }
+        [service, protocol, ..] if known(service, protocol) => true,
+        [first, service, protocol] => !first.is_empty() && known(service, protocol),
         _ => false,
     }
 }
+
+/// The SRV service labels the mock takes: `_sip` and `_xmpp-client` were observed taken (with
+/// `_tcp`, and `_sip` with `_udp`), `_svc`, `_1` and a random label refused; the others are invented, from the IANA service name registry, so that tests can
+/// name other services.
+const SRV_SERVICES: &[&str] = &[
+    "_sip",
+    "_sips",
+    "_xmpp-client",
+    "_xmpp-server",
+    "_ldap",
+    "_kerberos",
+    "_imap",
+    "_imaps",
+    "_submission",
+    "_caldav",
+    "_carddav",
+    "_autodiscover",
+];
+
+/// The SRV protocol labels the mock takes: `_tcp` was observed taken; `_udp` and `_tls` are
+/// invented.
+const SRV_PROTOCOLS: &[&str] = &["_tcp", "_udp", "_tls"];
 
 /// A TXT string as the API stores it (observed on 2026-12-07): a tab, a line feed and a carriage
 /// return become a space, a run of spaces becomes one, and spaces at the end are removed; a space
@@ -1621,7 +1769,8 @@ async fn delete_record(
         .staged
         .retain(|r| !(r.zone_id == zone.id && r.id.to_string() == id));
     if inner.staged.len() == before {
-        return fail("4030", "record not found");
+        // Observed on 2026-12-07: `409`, code 4035.
+        return fail_with(StatusCode::CONFLICT, "4035", "Resource record not found");
     }
     for z in inner.zones.iter_mut().filter(|z| z.id == zone.id) {
         z.has_changes = true;
@@ -1642,6 +1791,9 @@ async fn commit(
         Ok(zone) => zone,
         Err(r) => return r,
     };
+    if let Some((code, text)) = inner.cname_conflict(&zone) {
+        return fail_with(StatusCode::CONFLICT, code, &text);
+    }
     if let Some(host) = inner.ns_without_address(&zone) {
         // Observed: status 409, this code and this text; nothing is published and the staged
         // records stay.
@@ -1685,6 +1837,86 @@ async fn rollback(
         z.has_changes = false;
     }
     success(None)
+}
+
+/// `GET …/revisions`: every version of the zone, the latest first (documentation section
+/// 4.3.2; the mock's numbering is its own, module documentation).
+async fn revisions(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((service, zone)): Path<(String, String)>,
+) -> Response {
+    let inner = lock(&state);
+    if let Err(r) = authorize(&inner, &headers) {
+        return r;
+    }
+    let zone = match find_zone(&inner, &service, &zone) {
+        Ok(zone) => zone,
+        Err(r) => return r,
+    };
+    let latest = inner.revisions.get(&zone.id).copied().unwrap_or(1);
+    let mut data = String::new();
+    for number in (1..=latest).rev() {
+        let _ = write!(
+            data,
+            "<revision date=\"2026-12-08 12:00:00\" ip=\"192.0.2.1\" number=\"{number}\"/>"
+        );
+    }
+    success(Some(&data))
+}
+
+/// `GET …/revisions/{number}`: the zone file of the latest version, as `text/plain`
+/// (documentation section 4.3.3).
+async fn revision(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((service, zone, number)): Path<(String, String, String)>,
+) -> Response {
+    let inner = lock(&state);
+    if let Err(r) = authorize(&inner, &headers) {
+        return r;
+    }
+    let zone = match find_zone(&inner, &service, &zone) {
+        Ok(zone) => zone,
+        Err(r) => return r,
+    };
+    let latest = inner.revisions.get(&zone.id).copied().unwrap_or(1);
+    if number.parse::<u64>().ok() != Some(latest) {
+        // Observed on 2026-12-08 for a number above the latest: `409`, code 4037.
+        return fail_with(
+            StatusCode::CONFLICT,
+            "4037",
+            &format!("Revision '{number}' not found"),
+        );
+    }
+    let name = &zone.name;
+    let mut file = format!(
+        "$TTL 3600\n$ORIGIN {name}.\n\n{name}.    3600    IN    SOA    ns3-l2.nic.ru.    \
+         admin.{name}. (\n        {latest}    ; serial\n        14400    ; refresh\n        \
+         3600    ; retry\n        2592000    ; expire\n        600)\n\n"
+    );
+    for record in inner.published.iter().filter(|r| r.zone_id == zone.id) {
+        if record.rtype == "SOA" {
+            continue;
+        }
+        let ttl = record
+            .ttl
+            .as_deref()
+            .and_then(ttl_seconds)
+            .map(|t| format!("{t} "))
+            .unwrap_or_default();
+        let value = record
+            .raw
+            .clone()
+            .unwrap_or_else(|| published_value(record, name));
+        let _ = writeln!(
+            file,
+            "{}    {ttl}IN    {}    {value}",
+            absolute(&record.name, name),
+            record.rtype
+        );
+    }
+    ([("content-type", "text/plain; charset=UTF-8")], file).into_response()
 }
 
 #[cfg(test)]
@@ -1733,11 +1965,42 @@ mod tests {
         assert_eq!(stored_string("tab\there\nand\r"), "tab here and");
     }
 
+    /// The commit's refusals observed on 2026-12-07 for CNAME records.
+    #[test]
+    fn cname_conflicts_are_refused_at_the_commit() {
+        let mut inner = Inner::new(Seed::standard(), Changes::new());
+        let zone = inner.zones[0].clone();
+        inner.stage(zone.id, "both", "A", "192.0.2.1", None);
+        inner.stage(zone.id, "both", "CNAME", "target.example.net.", None);
+        assert_eq!(
+            inner.cname_conflict(&zone),
+            Some((
+                "4023",
+                "Found CNAME record and A record for host 'both'".to_owned()
+            ))
+        );
+        let mut inner = Inner::new(Seed::standard(), Changes::new());
+        inner.stage(zone.id, "two", "CNAME", "a.example.net.", None);
+        inner.stage(zone.id, "two", "CNAME", "b.example.net.", None);
+        assert_eq!(
+            inner.cname_conflict(&zone),
+            Some(("4025", "Two CNAME records named 'two'".to_owned()))
+        );
+        let mut inner = Inner::new(Seed::standard(), Changes::new());
+        inner.stage(zone.id, "chain", "CNAME", "alias", None);
+        inner.stage(zone.id, "alias", "CNAME", "target.example.net.", None);
+        assert_eq!(inner.cname_conflict(&zone), None);
+    }
+
     #[test]
     fn srv_names_take_the_two_forms() {
         assert!(srv_owner_ok("_sip._tcp"));
         assert!(srv_owner_ok("label._sip._tcp"));
+        assert!(srv_owner_ok("_sip._tcp.label"));
         assert!(!srv_owner_ok("_svc._tcp.label"));
+        assert!(!srv_owner_ok("label._1._2"));
+        assert!(!srv_owner_ok("a.label._sip._tcp"));
+        assert!(!srv_owner_ok("label.sip._tcp"));
         assert!(!srv_owner_ok("@"));
     }
 

@@ -33,18 +33,22 @@ pub(super) const DEFAULT_BASE_URL: &str = "https://api.porkbun.com/api/json/v3";
 pub(super) const DEFAULT_TTL: u32 = 600;
 
 /// TTL range the client accepts, in seconds.
-// Source for the minimum: as for `DEFAULT_TTL`. An account whose minimum is lower than the
-// documented "typical" 600 cannot use the lower values through this client.
+// The documentation states the minimum "is determined by account settings (typically 600)".
 // Observed against the live API of Porkbun on 2026-12-06 (creates of single TXT records with
 // one TTL each, read back and deleted): a create without `ttl`, and one with 0, is listed with
 // 600; 599, 300 and 60 are stored as sent; 1 is stored as 60, raised and not refused. So that
-// account's minimum is 60, below the documented 600, and a TTL below an account's minimum
-// would read back different from what was written: the client keeps the documented 600.
+// account's minimum is 60, and the client follows what was observed: it accepts 60 and
+// refuses a lower TTL, which would be raised and read back different from what was written
+// (until 0.4.1 it kept the documented 600). Observed against the live API of Porkbun on
+// 2026-12-08 (`live_porkbun_assumptions`): an A set written through the client with the TTL 60
+// read back with 60 and was served with 60 by all four of the zone's name servers. On an account whose minimum is higher, the API
+// would raise a lower TTL in the same way, and the set reads back with that minimum (the
+// mock's `Control::set_account_min_ttl`; no such account was available).
 // No maximum is documented (`ttl` is an integer). Observed in the same probe: 86400 is stored
 // as sent, and 86401 and every larger value tried, up to 2147483647, is refused with 400 and
 // the code `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`, which names no reason. The
 // client refuses such a TTL itself, so that the caller learns what is wrong.
-pub(super) const TTL_MIN: u32 = 600;
+pub(super) const TTL_MIN: u32 = 60;
 pub(super) const TTL_MAX: u32 = 86_400;
 
 /// Default minimum time between two requests of one client, in milliseconds (design section
@@ -55,9 +59,14 @@ pub(super) const TTL_MAX: u32 = 86_400;
 // `api.rs`, "Rate limit"); the client without pacing, one request at a time, each `/dns/*` call
 // answered in about 0.45 s (roughly two requests a second), was refused about once every three
 // minutes during the live tests; three series of 60 `POST /ping` sent one after another, each
-// taking about a second, so about one request a second for a minute each, were all accepted.
-// One request a second is the only rate observed to hold; faster rates were not shown
-// sustainable, so it is the default, without a further margin. 0 turns the pacing off.
+// taking about a second, so about one request a second for a minute each, were all accepted
+// (that is `/ping`). On the endpoint the client reads before every write: 240 `GET
+// /dns/retrieve/{domain}` sent one after another at slots of 1000 and then 500 ms were all
+// accepted, at about 0.9 a second, since each answer took about a second (probe of the same
+// day); the live tests with this default sent 323 requests in 433 s and 349 in 476 s, each
+// without a refusal. One request a second is the only rate observed to hold on both
+// endpoints; faster rates were not shown sustainable, so it is the default, without a further
+// margin. 0 turns the pacing off.
 pub(super) const DEFAULT_INTERVAL_MS: u64 = 1000;
 
 /// Largest interval the setting accepts, in milliseconds.
@@ -70,7 +79,8 @@ pub(super) const MAX_INTERVAL_MS: u64 = 60_000;
 pub struct PorkbunConfig {
     /// API endpoint; default `https://api.porkbun.com/api/json/v3`.
     pub base_url: String,
-    /// TTL of a new record, in seconds: 600 to 86400, default 600.
+    /// TTL of a new record, in seconds: 60 to 86400, default 600. An account whose minimum TTL
+    /// is above 60 raises a lower one to its minimum.
     pub ttl: RrsetTtl,
     /// Minimum time between two requests of this client, in milliseconds: 0 to 60000, default
     /// 1000; 0 turns the pacing off.
@@ -101,7 +111,7 @@ impl PorkbunConfig {
             RrsetTtl::Explicit(ttl) if (TTL_MIN..=TTL_MAX).contains(&ttl.as_secs()) => {
                 ttl.as_secs()
             }
-            RrsetTtl::Explicit(_) => return Err(config("ttl must be between 600 and 86400")),
+            RrsetTtl::Explicit(_) => return Err(config("ttl must be between 60 and 86400")),
             RrsetTtl::ProviderDefault => {
                 return Err(config(
                     "ttl cannot be provider_default: every record at the provider has a TTL of \

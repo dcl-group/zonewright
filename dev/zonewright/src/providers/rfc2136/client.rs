@@ -31,7 +31,7 @@ use crate::values;
 
 use super::axfr::Limits;
 use super::config::{self, Rfc2136Config, Rfc2136Credentials};
-use super::transport::Transport;
+use super::transport::{Transport, UNSIGNED_NOTAUTH, UNSIGNED_REFUSED};
 use super::txt::{rcode_error, rcode_text};
 use super::wire::{Builder, TYPE_SOA, rcode};
 
@@ -68,6 +68,21 @@ use super::wire::{Builder, TYPE_SOA, rcode};
 /// to an RRset that changed in between (`Preconditions::Atomic`). They need a key that may
 /// query the zone: a refused query is `Error::Forbidden`, since the record model has no outcome
 /// for a write whose prior state was not seen.
+///
+/// A query for a name that does not exist is answered from a wildcard that covers it (RFC
+/// 4592), with nothing in the answer to tell. When a read finds records, the client therefore
+/// sends one more request, an UPDATE that holds only the prerequisite "name is in use" and
+/// changes nothing; the server evaluates it against the names it stores, so records answered
+/// from a wildcard are not taken for records at the name. A read that finds nothing costs one
+/// request, one that finds records two. A server that refuses that UPDATE (a key that may query
+/// but not update) leaves the read as it was, and with such a key a wildcard's answer cannot be
+/// told from records at the name.
+///
+/// Servers answer some refusals without a TSIG record: Knot DNS an unknown key name, a key of
+/// another algorithm, a key its ACL does not list for the zone and a zone it does not serve;
+/// PowerDNS every TSIG failure, a clock difference included. Such an answer cannot be verified.
+/// An unsigned NOTAUTH or REFUSED is reported as `Error::Auth` naming every cause, and a write
+/// answered so says that it may have been applied.
 pub struct Rfc2136 {
     config: Rfc2136Config,
     pub(super) transport: Transport,
@@ -110,19 +125,34 @@ impl Rfc2136 {
     /// apex name is in use" (RFC 2136 section 2.4.4). It changes nothing and tells whether the
     /// key is accepted, the server is authoritative for the zone and the zone accepts updates
     /// from this key.
-    async fn check_zone(&self, zone: &DomainName) -> Result<ZoneCheck, Error> {
+    ///
+    /// An unsigned NOTAUTH or REFUSED answer (Knot DNS sends NOTAUTH for a zone it does not
+    /// serve and for a key it does not accept, PowerDNS REFUSED for an update whose TSIG fails;
+    /// observed on 2026-12-08) is `Unverified`: the zone is reported not found with
+    /// the error's text, and the answer proves nothing about the key.
+    async fn check_zone(&self, zone: &DomainName) -> Result<Checked, Error> {
         let mut update = Builder::update(zone);
         update.prereq_name_in_use(zone)?;
-        let answer = self.transport.exchange(&update.finish()?, "check").await?;
+        let answer = match self.transport.exchange(&update.finish()?, "check").await {
+            Ok(answer) => answer,
+            Err(Error::Auth { detail, .. }) if unsigned_refusal(&detail) => {
+                return Ok(Checked::Unverified(ZoneCheck::new(
+                    zone.clone(),
+                    false,
+                    Some(detail),
+                )));
+            }
+            Err(e) => return Err(e),
+        };
         let not_found = |text: &'static str| {
-            Ok(ZoneCheck::new(
+            Ok(Checked::Verified(ZoneCheck::new(
                 zone.clone(),
                 false,
                 Some(Detail::constant(text)),
-            ))
+            )))
         };
         match answer.rcode() {
-            rcode::NOERROR => Ok(ZoneCheck::new(zone.clone(), true, None)),
+            rcode::NOERROR => Ok(Checked::Verified(ZoneCheck::new(zone.clone(), true, None))),
             rcode::SERVFAIL => Err(rcode_error(rcode::SERVFAIL)),
             rcode::REFUSED => not_found(
                 "the server refused an update of the zone (REFUSED): its allow-update or \
@@ -131,6 +161,60 @@ impl Rfc2136 {
             other => not_found(rcode_text(other)),
         }
     }
+
+    /// Whether records a query found owned by `name` are stored there, or were synthesized from
+    /// a wildcard (RFC 4592): an UPDATE of `zone` whose only content is the prerequisite "name
+    /// is in use" (RFC 2136 section 2.4.4) for `name`. It changes nothing.
+    ///
+    /// A query for a name that does not exist is answered from the wildcard of its closest
+    /// encloser with the owner rewritten to the name, and without DNSSEC nothing in the answer
+    /// tells the two apart. A prerequisite is evaluated against the names the zone holds, never
+    /// expanded: BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS 4.9.20 answer NXDOMAIN for a name
+    /// below a wildcard and NOERROR for a stored one (observed on 2026-12-08,
+    /// `tests/rfc2136_servers.rs`). An answered name cannot be an empty non-terminal, so "in
+    /// use" is exactly "not synthesized".
+    ///
+    /// `true`: the records are stored at the name. `false` (NXDOMAIN): they were synthesized,
+    /// and the name holds nothing. A server that does not answer the question leaves the answer
+    /// as it was read, `true`: a signed REFUSED (BIND and PowerDNS, for a key that may query but
+    /// not update), an unsigned NOTAUTH or REFUSED (Knot DNS 3.4.6 answers NOTAUTH without a
+    /// TSIG record for a key its ACL lets query and transfer but not update; observed on
+    /// 2026-12-08), and NOTIMP (a server without UPDATE). With such a key a wildcard's answer
+    /// cannot be told from records at the name. Any other RCODE is an error.
+    pub(super) async fn stored_at(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+    ) -> Result<bool, Error> {
+        let mut update = Builder::update(zone);
+        update.prereq_name_in_use(name)?;
+        let answer = match self.transport.exchange(&update.finish()?, "probe").await {
+            Ok(answer) => answer,
+            Err(Error::Auth { detail, .. }) if unsigned_refusal(&detail) => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        match answer.rcode() {
+            rcode::NOERROR | rcode::REFUSED | rcode::NOTIMP => Ok(true),
+            rcode::NXDOMAIN => Ok(false),
+            rcode::NOTAUTH => Err(Error::zone_not_found(zone.clone())),
+            rcode::NOTZONE => Err(Error::name_outside_zone(name.clone(), zone.clone())),
+            other => Err(rcode_error(other)),
+        }
+    }
+}
+
+/// True when `detail` is the text of an unsigned NOTAUTH or REFUSED (`transport::verdict_error`).
+fn unsigned_refusal(detail: &Detail) -> bool {
+    detail.as_str() == UNSIGNED_NOTAUTH || detail.as_str() == UNSIGNED_REFUSED
+}
+
+/// The result of `check_zone`: whether the answer was verified.
+enum Checked {
+    /// A signed answer, which proves the key.
+    Verified(ZoneCheck),
+    /// An unsigned NOTAUTH or REFUSED answer: the zone is not usable, and the key is not
+    /// proven.
+    Unverified(ZoneCheck),
 }
 
 impl Provider for Rfc2136 {
@@ -141,8 +225,17 @@ impl Provider for Rfc2136 {
     /// For each zone, sends a signed UPDATE that changes nothing (see `check_zone`); a verified
     /// answer proves the key. Without zones, sends a signed QUERY for the SOA of the root: the
     /// server signs its answer, whatever it is, only when it accepted the request's signature
-    /// (RFC 8945 section 5.3), so that tests the key without naming a zone. A TSIG error is
-    /// `Error::Auth`.
+    /// (RFC 8945 section 5.3), so that tests the key without naming a zone. A server that
+    /// answers it without a TSIG record (Knot DNS does, whatever the key) proves nothing, and
+    /// the report says `credentials_verified` false. A TSIG error is
+    /// `Error::Auth`. A zone answered with an unsigned NOTAUTH or REFUSED is reported not found;
+    /// when no zone got a signed answer, the result is `Error::Auth`, since nothing proved the
+    /// key.
+    ///
+    /// The update changes nothing, and a server that checks its update policy per record of
+    /// the update section has nothing to check: BIND 9.20.30 answers NOERROR to a key that may
+    /// change nothing in the zone (observed on 2026-12-08). `found` therefore says that the
+    /// server serves the zone and accepts the key for it, not which names the key may change.
     async fn check<'a>(
         &self,
         zones: impl IntoIterator<Item = &'a DomainName> + Send,
@@ -153,15 +246,42 @@ impl Provider for Rfc2136 {
                 let zones = zones.as_slice();
                 if zones.is_empty() {
                     let query = Builder::query(&DomainName::root(), TYPE_SOA).finish()?;
-                    let answer = self.transport.exchange(&query, "check").await?;
+                    let answer = match self.transport.exchange(&query, "check").await {
+                        Ok(answer) => answer,
+                        // Knot DNS 3.4.6 answers a query for a zone it does not serve REFUSED
+                        // without a TSIG record, also with a key it accepts (observed on
+                        // 2026-12-08): the answer proves nothing about the key either way.
+                        Err(Error::Auth { detail, .. }) if unsigned_refusal(&detail) => {
+                            return Ok(CheckReport::new(false, Vec::new()));
+                        }
+                        Err(e) => return Err(e),
+                    };
                     if answer.rcode() == rcode::SERVFAIL {
                         return Err(rcode_error(rcode::SERVFAIL));
                     }
                     return Ok(CheckReport::new(true, Vec::new()));
                 }
                 let mut checks = Vec::with_capacity(zones.len());
+                let mut verified = false;
                 for zone in zones {
-                    checks.push(self.check_zone(zone).await?);
+                    match self.check_zone(zone).await? {
+                        Checked::Verified(check) => {
+                            verified = true;
+                            checks.push(check);
+                        }
+                        Checked::Unverified(check) => checks.push(check),
+                    }
+                }
+                // No signed answer: nothing shows that the server accepted the key, and an
+                // unsigned refusal is what servers send for a key they do not accept.
+                if !verified && let Some(first) = checks.first() {
+                    return Err(Error::Auth {
+                        detail: first
+                            .detail
+                            .clone()
+                            .unwrap_or_else(|| Detail::constant(UNSIGNED_NOTAUTH)),
+                        maybe_applied: false,
+                    });
                 }
                 Ok(CheckReport::new(true, checks))
             })
@@ -242,8 +362,8 @@ impl Provider for Rfc2136 {
     /// message of the answer is verified (RFC 8945 section 5.3.1) before any record counts.
     /// A server that refuses the transfer with a signed REFUSED (BIND does) gives
     /// `Error::Forbidden`; a server that answers a denied transfer without a signature (Knot
-    /// DNS answers NOTAUTH without TSIG) gives `Error::Protocol`, since an unsigned error is not
-    /// believed.
+    /// DNS and PowerDNS answer NOTAUTH without TSIG, observed on 2026-12-08) gives
+    /// `Error::Auth`, unverified, with a text that names every cause.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
             .observe(self, || self.list_zone(zone))

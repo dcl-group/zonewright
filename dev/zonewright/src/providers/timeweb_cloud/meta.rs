@@ -73,6 +73,16 @@ const FIELDS: &[ConfigField] = &[
         advanced: true,
     },
     ConfigField {
+        key: "min_request_interval_ms",
+        secret: false,
+        required: false,
+        kind: FieldKind::Integer { min: 0, max: 60000 },
+        default: Some("60"),
+        label: "Minimum request interval, ms",
+        help: "Minimum time between two requests to the provider, in milliseconds; 0 turns the spacing off.",
+        advanced: true,
+    },
+    ConfigField {
         key: "base_url",
         secret: false,
         required: false,
@@ -153,6 +163,8 @@ const CAPABILITIES: Capabilities = Capabilities {
     // well, since the client deletes nothing it did not write (decided by the maintainer on
     // 2026-12-07, `subdomains.rs`); it was the one reason this flag was false.
     cancel_safe: true,
+    check_and_list_zones_cancel_safe: true,
+    staged_changes: false,
     // Observed against the live API of Timeweb Cloud on 2026-12-06 (`subdomains.rs`, "The
     // provider's TXT record at a new subdomain"): right after `POST
     // /v1/domains/{zone}/subdomains/label` the zone's listing showed a TXT record

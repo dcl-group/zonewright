@@ -150,6 +150,7 @@ impl RecordSet {
             !known || foreign_records
         });
         unknown.then(|| Error::Rejected {
+            reason: None,
             status: None,
             detail: Detail::constant(
                 "the record set carries a property the client does not know; it is not \
@@ -416,6 +417,7 @@ pub(super) fn write(rtype: RecordType, data: &RecordData) -> Option<Value> {
 /// An alias record set: refused by every operation on its name and type (design section 3.4).
 pub(super) fn not_plain() -> Error {
     Error::Rejected {
+        reason: None,
         status: None,
         detail: Detail::constant(
             "the record set is an alias to an Azure resource; it is not read or changed as an \

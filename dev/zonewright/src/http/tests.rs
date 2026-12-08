@@ -2201,14 +2201,14 @@ async fn a_token_rejected_in_an_answer_is_discarded_exactly() {
     // Another call renews the token meanwhile: the late rejection of the first one keeps it.
     tokens.renew(fetch).await.unwrap();
     assert_eq!(issued.load(Ordering::SeqCst), 2);
-    tokens.discard_rejected(&first).await;
+    tokens.discard_rejected(&first).await.unwrap();
     let second = token_call(&http, &tokens, &server, get(&server, "/api"))
         .await
         .unwrap();
     assert_eq!(second.token_generation, Some(2));
     assert_eq!(issued.load(Ordering::SeqCst), 2);
     // The rejection of the current token discards it: the next call fetches a new one.
-    tokens.discard_rejected(&second).await;
+    tokens.discard_rejected(&second).await.unwrap();
     let third = token_call(&http, &tokens, &server, get(&server, "/api"))
         .await
         .unwrap();
@@ -2224,7 +2224,7 @@ async fn a_token_rejected_in_an_answer_is_discarded_exactly() {
     // An answer to a request without a token names none and discards nothing.
     let plain = http.send(&get(&server, "/api")).await.unwrap();
     assert_eq!(plain.token_generation, None);
-    tokens.discard_rejected(&plain).await;
+    tokens.discard_rejected(&plain).await.unwrap();
     token_call(&http, &tokens, &server, get(&server, "/api"))
         .await
         .unwrap();
@@ -2701,4 +2701,178 @@ async fn a_declared_unix_reset_header_gives_the_wait() {
         "{e:?}"
     );
     assert_eq!(server.log().len(), 3);
+}
+
+// --- a cooperative stop (design section 3.9) ---
+
+/// Fires `stop` after `after`, on the real clock.
+async fn fire_after(stop: &crate::StopSignal, after: Duration) {
+    tokio::time::sleep(after).await;
+    stop.stop();
+}
+
+/// The detail of a `Stopped` error.
+fn stopped_at(e: &Error) -> &str {
+    assert_eq!(e.kind(), ErrorKind::Stopped, "{e:?}");
+    e.detail().unwrap().as_str()
+}
+
+/// A read is abandoned in flight, and its waits (a stated wait, the back-off, the pacing gate)
+/// end when the stop fires, long before they would have ended; nothing more is sent.
+#[tokio::test]
+async fn a_stop_ends_a_read_in_flight_and_every_wait_before_it() {
+    let quick = Duration::from_millis(300);
+    // In flight: the answer would take an hour.
+    let server = ok_server().await;
+    server.faults().push(Fault::any().delay(STALL));
+    let http = long_timeout_http();
+    let stop = crate::StopSignal::new();
+    let started = Instant::now();
+    let request = get(&server, "/x");
+    let (result, ()) = tokio::join!(
+        crate::stop::run(&stop, || http.send(&request)),
+        fire_after(&stop, quick)
+    );
+    let e = result.unwrap_err();
+    assert_eq!(stopped_at(&e), crate::stop::at::READ);
+    assert!(!e.maybe_applied());
+    assert!(started.elapsed() < GENEROUS, "{:?}", started.elapsed());
+
+    // A stated wait of 20 s before the repeat.
+    let server = ok_server().await;
+    server.faults().push(Fault::any().rate_limited("20"));
+    let stop = crate::StopSignal::new();
+    let started = Instant::now();
+    let (http, request) = (default_http(), get(&server, "/x"));
+    // Fired once the 429 has been answered and the client has had time to read it, so that the
+    // stop lands in the stated wait and not in the request (a fixed timer raced the request on a
+    // loaded machine).
+    let fire_in_the_wait = async {
+        while server.log().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fire_after(&stop, quick).await;
+    };
+    let (result, ()) = tokio::join!(
+        crate::stop::run(&stop, || http.send(&request)),
+        fire_in_the_wait
+    );
+    assert_eq!(stopped_at(&result.unwrap_err()), crate::stop::at::REPEAT);
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(server.log().len(), 1);
+
+    // The pacing gate: the second request would wait 30 s.
+    let server = ok_server().await;
+    let ctx = testing::context(testing::options());
+    let http = testing::http(&ctx, |b| b.pacing(Duration::from_secs(30)));
+    http.send(&get(&server, "/x")).await.unwrap();
+    let stop = crate::StopSignal::new();
+    let started = Instant::now();
+    let request = get(&server, "/x");
+    let (result, ()) = tokio::join!(
+        crate::stop::run(&stop, || http.send(&request)),
+        fire_after(&stop, quick)
+    );
+    let e = result.unwrap_err();
+    assert_eq!(stopped_at(&e), crate::stop::at::PACING);
+    assert!(started.elapsed() < Duration::from_secs(25));
+    assert_eq!(server.log().len(), 1);
+
+    // A deadline that has passed before the request: certainly unsent.
+    let stop = crate::StopSignal::new();
+    let sent = crate::stop::run(&stop, || async {
+        stop.stop();
+        Ok::<_, Error>(default_http().try_send(&get(&server, "/x")).await)
+    })
+    .await;
+    let e = sent.unwrap().unwrap_err();
+    assert!(e.certainly_unsent());
+    assert_eq!(stopped_at(e.error()), crate::stop::at::REQUEST);
+    assert_eq!(server.log().len(), 1);
+}
+
+/// A write in flight is never abandoned: its answer is read and returned. A write the transport
+/// repeats is stopped in the wait between two attempts, and the error says that the first
+/// attempt may have been applied.
+#[tokio::test]
+async fn a_write_in_flight_is_never_abandoned() {
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().delay(Duration::from_secs(2)));
+    let http = long_timeout_http();
+    let stop = crate::StopSignal::new();
+    let request = post(&server, "/x");
+    let (result, ()) = tokio::join!(
+        crate::stop::run(&stop, || http.send(&request)),
+        fire_after(&stop, Duration::from_millis(200))
+    );
+    assert_eq!(result.unwrap().status(), 200);
+    assert!(stop.is_stopped());
+
+    // A delete the client repeats: 503 with a stated wait, then the stop.
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().header("retry-after", "20").status(503));
+    let delete = Request::new(Method::DELETE, url(&server.url("/x"))).idempotent();
+    let stop = crate::StopSignal::new();
+    let started = Instant::now();
+    let http = default_http();
+    let (result, ()) = tokio::join!(
+        crate::stop::run(&stop, || http.send(&delete)),
+        fire_after(&stop, Duration::from_millis(300))
+    );
+    let e = result.unwrap_err();
+    assert_eq!(stopped_at(&e), crate::stop::at::REPEAT);
+    assert!(e.maybe_applied(), "{e:?}");
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(server.log().len(), 1);
+}
+
+/// Inside a settling section a fired stop ends nothing; with a grace period, a wait ends when
+/// the grace period has passed and no attempt starts after it, while an attempt in flight then
+/// is not abandoned, a read included.
+#[tokio::test]
+async fn inside_a_settling_section_only_the_grace_period_ends_a_request() {
+    // No grace period: the read waits out the stated wait and succeeds.
+    let server = ok_server().await;
+    server.faults().push(Fault::any().rate_limited("1"));
+    let stop = crate::StopSignal::new();
+    let result = crate::stop::run(&stop, || async {
+        stop.stop();
+        crate::stop::settling(|| async { default_http().send(&get(&server, "/x")).await }).await
+    })
+    .await;
+    assert_eq!(result.unwrap().status(), 200);
+    assert_eq!(server.log().len(), 2);
+
+    // A grace period of 300 ms against a stated wait of 20 s.
+    let server = ok_server().await;
+    server.faults().push(Fault::any().rate_limited("20"));
+    let stop = crate::StopSignal::new().with_grace(Duration::from_millis(300));
+    let started = Instant::now();
+    let result = crate::stop::run(&stop, || async {
+        stop.stop();
+        crate::stop::settling(|| async { default_http().send(&get(&server, "/x")).await }).await
+    })
+    .await;
+    assert_eq!(stopped_at(&result.unwrap_err()), crate::stop::at::GRACE);
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(server.log().len(), 1);
+
+    // A read in flight when the grace period passes is not abandoned.
+    let server = ok_server().await;
+    server
+        .faults()
+        .push(Fault::any().delay(Duration::from_secs(1)));
+    let stop = crate::StopSignal::new().with_grace(Duration::from_millis(100));
+    let http = long_timeout_http();
+    let result = crate::stop::run(&stop, || async {
+        stop.stop();
+        crate::stop::settling(|| async { http.send(&get(&server, "/x")).await }).await
+    })
+    .await;
+    assert_eq!(result.unwrap().status(), 200);
 }
