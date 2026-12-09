@@ -215,8 +215,57 @@ impl tracing::Subscriber for Subscriber {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// A subscriber interested in every call site, that keeps nothing.
+struct AlwaysInterested;
+
+impl tracing::Subscriber for AlwaysInterested {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::always()
+    }
+
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, _: &tracing::Event<'_>) {}
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The test's subscriber, with the cached interest of every call site kept from "never" for
+/// the rest of the process, as `tests/common/echo.rs` (`pin_interest`) does and for its reason:
+/// `tracing-core` caches in each call site the interest of the dispatchers registered when it
+/// is computed, and while at most one live dispatcher is registered it computes it without a
+/// lock from the default of whichever thread registers the call site, the no-op dispatcher on a
+/// test thread without a subscriber. Under load such a "never" was stored after this test's
+/// dispatcher had been registered, and the test missed the event that was to fire its stop (the
+/// stop then never fired, or fired late). Two dispatchers registered for the whole process keep
+/// every interest computed under the lock from every live dispatcher, and the rebuild below
+/// corrects a "never" that landed before them.
 fn dispatch(events: &Arc<Events>) -> tracing::Dispatch {
-    tracing::Dispatch::new(Subscriber(Arc::clone(events)))
+    static PINNED: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+    PINNED.get_or_init(|| {
+        [
+            tracing::Dispatch::new(AlwaysInterested),
+            tracing::Dispatch::new(AlwaysInterested),
+        ]
+    });
+    let dispatch = tracing::Dispatch::new(Subscriber(Arc::clone(events)));
+    tracing::callsite::rebuild_interest_cache();
+    dispatch
 }
 
 // ---------------------------------------------------------------------------------------------
