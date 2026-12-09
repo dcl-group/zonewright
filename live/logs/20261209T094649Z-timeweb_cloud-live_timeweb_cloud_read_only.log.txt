@@ -1,0 +1,52 @@
+# date:     2026-12-09T09:46:49Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: timeweb_cloud
+# test:     live_timeweb_cloud_read_only
+# command:  cargo test -p zonewright --features timeweb_cloud,inspector --test timeweb_cloud -- --ignored --exact live_timeweb_cloud_read_only --nocapture --test-threads=1
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 21.31s
+     Running tests/timeweb_cloud.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/0d407468d2c47cc5/out/timeweb_cloud-0d407468d2c47cc5)
+
+running 1 test
+test live_timeweb_cloud_read_only ... live: run: commit c8025ce7e358 tree clean
+2026-12-09T09:47:11.280403Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains" status=200 attempt=1 elapsed_ms=146
+2026-12-09T09:47:11.338516Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<zone>/dns-records" status=200 attempt=1 elapsed_ms=57
+2026-12-09T09:47:11.338636Z DEBUG zonewright::operation: provider operation provider="timeweb_cloud" operation="check" zones=1 outcome="ok" elapsed_ms=205
+live: read_only: the check sent 2 requests
+live: read_only: check: credentials_verified=true zone found=true detail=None
+2026-12-09T09:47:11.434493Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains" status=200 attempt=1 elapsed_ms=92
+2026-12-09T09:47:11.434779Z DEBUG zonewright::operation: provider operation provider="timeweb_cloud" operation="list_zones" outcome="ok" elapsed_ms=96
+live: read_only: the zone listing holds 1 zones, 1 requests
+2026-12-09T09:47:11.492568Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<zone>" status=200 attempt=1 elapsed_ms=57
+2026-12-09T09:47:11.529216Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<zone>/dns-records" status=200 attempt=1 elapsed_ms=33
+2026-12-09T09:47:11.594325Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-18>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=37
+2026-12-09T09:47:11.683129Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/v6.zwlive-4cffeca060ddc8c6.<zone>/dns-records" status=200 attempt=1 elapsed_ms=65
+2026-12-09T09:47:11.756651Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-17>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=73
+2026-12-09T09:47:11.808025Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/ttl-min.zwlive-4cffeca060ddc8c6.<zone>/dns-records" status=200 attempt=1 elapsed_ms=51
+2026-12-09T09:47:11.859067Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/ttl-max.zwlive-4cffeca060ddc8c6.<zone>/dns-records" status=200 attempt=1 elapsed_ms=41
+2026-12-09T09:47:11.939195Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-15>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=60
+2026-12-09T09:47:12.003895Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-14>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=64
+2026-12-09T09:47:12.056349Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-16>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=52
+2026-12-09T09:47:12.126503Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-13>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=61
+2026-12-09T09:47:12.177888Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-12>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=51
+2026-12-09T09:47:12.249470Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-10>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=61
+2026-12-09T09:47:12.294082Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-9>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=44
+2026-12-09T09:47:12.373208Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-8>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=62
+2026-12-09T09:47:12.463493Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-7>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=90
+2026-12-09T09:47:12.532422Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-11>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=68
+2026-12-09T09:47:12.576216Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-5>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=43
+2026-12-09T09:47:12.668624Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-6>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=75
+2026-12-09T09:47:12.708821Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-3>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=39
+2026-12-09T09:47:12.805152Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-2>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=74
+2026-12-09T09:47:12.845646Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-1>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=40
+2026-12-09T09:47:13.170527Z DEBUG zonewright::http: provider request provider="timeweb_cloud" method="GET" path="/api/v1/domains/<host-4>.<zone>/dns-records" status=200 attempt=1 elapsed_ms=303
+2026-12-09T09:47:13.172029Z DEBUG zonewright::operation: provider operation provider="timeweb_cloud" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=1737
+live: read_only: the record listing holds 32 rrsets (32 records), 0 skipped, 23 requests
+live: read_only: rrsets by type: {"A": 15, "AAAA": 13, "TXT": 4}
+live: read_only: 26 requests in all
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 100 filtered out; finished in 2.04s
+
+# exit:     0

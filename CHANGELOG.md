@@ -650,6 +650,12 @@ another writer's disabled record.
   accepted; `"a"b` accepted; the listing ordered by name and type and filtered by `name="..."`; an
   unknown method answered as an unknown zone. A test that relied on the earlier answers has to
   change.
+- Both crates require `serde` 1.0.230; version 1.0.229, the earlier minimum, was yanked. The test
+  certificates are made with `rcgen` 0.14.12.
+- The ten verified clients were run again against their live APIs on 2026-12-09, from the release
+  commit `c8025ce7e358`: the five standard live tests of each, and for Gcore, Selectel v2 and nic.ru
+  their paging, rate and recovery tests; all passed. `PROVIDERS.md` records the series, and the
+  sanitized logs are in `live/logs/`.
 
 ### Fixed
 

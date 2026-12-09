@@ -1,0 +1,29 @@
+# date:     2026-12-09T09:43:53Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: cloudflare
+# test:     live_cloudflare_read_only
+# command:  cargo test -p zonewright --features cloudflare,inspector --test cloudflare -- --ignored --exact live_cloudflare_read_only --nocapture --test-threads=1
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 27.36s
+     Running tests/cloudflare.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/6b3288309279fe3a/out/cloudflare-6b3288309279fe3a)
+
+running 1 test
+test live_cloudflare_read_only ... live: run: commit c8025ce7e358 tree clean
+2026-12-09T09:44:21.599227Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones" status=200 attempt=1 elapsed_ms=603
+2026-12-09T09:44:21.937009Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones" status=200 attempt=1 elapsed_ms=337
+2026-12-09T09:44:21.937271Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="check" zones=1 outcome="ok" elapsed_ms=941
+live: read_only: the check sent 2 requests
+live: read_only: check: credentials_verified=true zone found=true detail=None
+2026-12-09T09:44:22.619939Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones" status=200 attempt=1 elapsed_ms=682
+2026-12-09T09:44:22.623599Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="list_zones" outcome="ok" elapsed_ms=686
+live: read_only: the zone listing holds 1 zones, 1 requests
+2026-12-09T09:44:22.939246Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=315
+2026-12-09T09:44:22.940873Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=317
+live: read_only: the record listing holds 3 rrsets (4 records), 0 skipped, 1 requests
+live: read_only: rrsets by type: {"MX": 1, "TXT": 2}
+live: read_only: 4 requests in all
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 79 filtered out; finished in 1.95s
+
+# exit:     0

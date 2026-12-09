@@ -1,0 +1,83 @@
+# date:     2026-12-09T09:44:24Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: porkbun
+# test:     live_porkbun_probes
+# command:  cargo test -p zonewright --features porkbun,inspector --test porkbun -- --ignored --exact live_porkbun_probes --nocapture --test-threads=1
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 01s
+     Running tests/porkbun.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/a7024cd87f835550/out/porkbun-a7024cd87f835550)
+
+running 1 test
+test live_porkbun_probes ... live: run: commit c8025ce7e358 tree clean
+live: probes: writes at v6.zwlive-d75031fececf6769.<zone>.
+live: probes: writes at sub.zwlive-d75031fececf6769.<zone>.
+live: probes: writes at ttl-min.zwlive-d75031fececf6769.<zone>.
+live: probes: writes at ttl-max.zwlive-d75031fececf6769.<zone>.
+2026-12-09T09:46:27.759411Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/ping" status=200 attempt=1 elapsed_ms=1066
+2026-12-09T09:46:28.193905Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/domain/listAll" status=200 attempt=1 elapsed_ms=434
+2026-12-09T09:46:28.194001Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="check" zones=1 outcome="ok" elapsed_ms=1501
+live: probes: check of a zone the account does not hold: Ok(CheckReport { credentials_verified: true, zones: [ZoneCheck { zone: DomainName("zw-live-87f72f3797016e6b.invalid."), found: false, detail: None }] })
+live: probes: missing zone sent Sent { method: "GET", path: "/api/json/v3/ping", status: Some(200) }
+live: probes: missing zone sent Sent { method: "GET", path: "/api/json/v3/domain/listAll", status: Some(200) }
+2026-12-09T09:46:29.197350Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/zw-live-87f72f3797016e6b.invalid" status=400 attempt=1 elapsed_ms=436
+2026-12-09T09:46:29.197497Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="get_rrset" zone="zw-live-87f72f3797016e6b.invalid." name="zw-live-87f72f3797016e6b.invalid." rtype=A outcome="zone_not_found" elapsed_ms=1003
+live: probes: read in a zone the account does not hold: Err(ZoneNotFound { zone: DomainName("zw-live-87f72f3797016e6b.invalid."), maybe_applied: false })
+live: probes: missing zone read sent Sent { method: "GET", path: "/api/json/v3/dns/retrieve/zw-live-87f72f3797016e6b.invalid", status: Some(400) }
+2026-12-09T09:46:30.221690Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=460
+2026-12-09T09:46:32.569201Z DEBUG zonewright::http: provider request provider="porkbun" method="POST" path="/api/json/v3/dns/create/<zone>" status=200 attempt=1 elapsed_ms=1806
+2026-12-09T09:46:32.569325Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="set_rrset" zone="<zone>." name="v6.zwlive-d75031fececf6769.<zone>." rtype=AAAA outcome="ok" elapsed_ms=3371
+live: probes: a create of AAAA gave Ok(Created)
+live: probes: AAAA sent Sent { method: "GET", path: "/api/json/v3/dns/retrieve/<zone>", status: Some(200) }
+live: probes: AAAA sent Sent { method: "POST", path: "/api/json/v3/dns/create/<zone>", status: Some(200) }
+2026-12-09T09:46:33.015854Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=446
+2026-12-09T09:46:33.016086Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="get_rrset" zone="<zone>." name="v6.zwlive-d75031fececf6769.<zone>." rtype=AAAA outcome="ok" elapsed_ms=446
+live: probes: AAAA reads back as Some(RrSet { name: DomainName("v6.zwlive-d75031fececf6769.<zone>."), rtype: RecordType(AAAA), ttl: Some(Explicit(Ttl(600))), records: [RecordData("2001:db8::10")] })
+2026-12-09T09:46:34.020237Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=449
+2026-12-09T09:46:36.247648Z DEBUG zonewright::http: provider request provider="porkbun" method="POST" path="/api/json/v3/dns/create/<zone>" status=200 attempt=1 elapsed_ms=1676
+2026-12-09T09:46:36.247751Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="set_rrset" zone="<zone>." name="sub.zwlive-d75031fececf6769.<zone>." rtype=NS outcome="ok" elapsed_ms=3231
+live: probes: a create of NS gave Ok(Created)
+live: probes: NS sent Sent { method: "GET", path: "/api/json/v3/dns/retrieve/<zone>", status: Some(200) }
+live: probes: NS sent Sent { method: "POST", path: "/api/json/v3/dns/create/<zone>", status: Some(200) }
+2026-12-09T09:46:36.692120Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=444
+2026-12-09T09:46:36.692387Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="get_rrset" zone="<zone>." name="sub.zwlive-d75031fececf6769.<zone>." rtype=NS outcome="ok" elapsed_ms=444
+live: probes: NS reads back as Some(RrSet { name: DomainName("sub.zwlive-d75031fececf6769.<zone>."), rtype: RecordType(NS), ttl: Some(Explicit(Ttl(600))), records: [RecordData("ns.zw-live.example.net.")] })
+2026-12-09T09:46:37.716286Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=467
+2026-12-09T09:46:39.879246Z DEBUG zonewright::http: provider request provider="porkbun" method="POST" path="/api/json/v3/dns/create/<zone>" status=200 attempt=1 elapsed_ms=1629
+2026-12-09T09:46:39.879351Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="set_rrset" zone="<zone>." name="ttl-min.zwlive-d75031fececf6769.<zone>." rtype=A outcome="ok" elapsed_ms=3186
+live: probes: a create with TTL 60 gave Ok(Created)
+live: probes: TTL 60 sent Sent { method: "GET", path: "/api/json/v3/dns/retrieve/<zone>", status: Some(200) }
+live: probes: TTL 60 sent Sent { method: "POST", path: "/api/json/v3/dns/create/<zone>", status: Some(200) }
+2026-12-09T09:46:40.333837Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=454
+2026-12-09T09:46:40.334091Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="get_rrset" zone="<zone>." name="ttl-min.zwlive-d75031fececf6769.<zone>." rtype=A outcome="ok" elapsed_ms=454
+live: probes: written with TTL 60, read back with TTL Some(Some(Explicit(Ttl(60))))
+2026-12-09T09:46:41.341767Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=460
+2026-12-09T09:46:43.523167Z DEBUG zonewright::http: provider request provider="porkbun" method="POST" path="/api/json/v3/dns/create/<zone>" status=200 attempt=1 elapsed_ms=1641
+2026-12-09T09:46:43.523292Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="set_rrset" zone="<zone>." name="ttl-max.zwlive-d75031fececf6769.<zone>." rtype=A outcome="ok" elapsed_ms=3189
+live: probes: a create with TTL 86400 gave Ok(Created)
+live: probes: TTL 86400 sent Sent { method: "GET", path: "/api/json/v3/dns/retrieve/<zone>", status: Some(200) }
+live: probes: TTL 86400 sent Sent { method: "POST", path: "/api/json/v3/dns/create/<zone>", status: Some(200) }
+2026-12-09T09:46:43.962923Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=439
+2026-12-09T09:46:43.963204Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="get_rrset" zone="<zone>." name="ttl-max.zwlive-d75031fececf6769.<zone>." rtype=A outcome="ok" elapsed_ms=439
+live: probes: written with TTL 86400, read back with TTL Some(Some(Explicit(Ttl(86400))))
+2026-12-09T09:46:44.977056Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=451
+2026-12-09T09:46:46.157889Z DEBUG zonewright::http: provider request provider="porkbun" method="POST" path="/api/json/v3/dns/delete/<zone>/<id>" status=200 attempt=1 elapsed_ms=632
+2026-12-09T09:46:46.158016Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="delete_rrset" zone="<zone>." name="v6.zwlive-d75031fececf6769.<zone>." rtype=AAAA outcome="ok" elapsed_ms=2194
+2026-12-09T09:46:46.983132Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=456
+2026-12-09T09:46:48.091068Z DEBUG zonewright::http: provider request provider="porkbun" method="POST" path="/api/json/v3/dns/delete/<zone>/<id>" status=200 attempt=1 elapsed_ms=563
+2026-12-09T09:46:48.091197Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="delete_rrset" zone="<zone>." name="sub.zwlive-d75031fececf6769.<zone>." rtype=NS outcome="ok" elapsed_ms=1933
+2026-12-09T09:46:48.984036Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=454
+2026-12-09T09:46:50.109310Z DEBUG zonewright::http: provider request provider="porkbun" method="POST" path="/api/json/v3/dns/delete/<zone>/<id>" status=200 attempt=1 elapsed_ms=579
+2026-12-09T09:46:50.109412Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="delete_rrset" zone="<zone>." name="ttl-min.zwlive-d75031fececf6769.<zone>." rtype=A outcome="ok" elapsed_ms=2018
+2026-12-09T09:46:50.988835Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=457
+2026-12-09T09:46:52.188889Z DEBUG zonewright::http: provider request provider="porkbun" method="POST" path="/api/json/v3/dns/delete/<zone>/<id>" status=200 attempt=1 elapsed_ms=656
+2026-12-09T09:46:52.188997Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="delete_rrset" zone="<zone>." name="ttl-max.zwlive-d75031fececf6769.<zone>." rtype=A outcome="ok" elapsed_ms=2079
+live: probes: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 59 filtered out; finished in 25.50s
+
+# exit:     0
