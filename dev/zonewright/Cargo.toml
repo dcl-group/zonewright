@@ -1,6 +1,6 @@
 [package]
 name = "zonewright"
-version = "0.4.0"
+version = "0.4.1"
 description = "Manage DNS zones at DNS hosting providers: provider clients, record operations, DNS-01 helpers and a propagation inspector."
 edition.workspace = true
 rust-version.workspace = true
@@ -80,7 +80,7 @@ __txt_dialect = []
 __record_text = ["__txt_dialect"]
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 secrecy = { version = "0.10.3", features = ["serde"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
 thiserror = "2.0.21"
@@ -131,10 +131,10 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 [dev-dependencies]
 serde_json = "1.0.157"
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-zonewright-mock = { version = "0.4.0", path = "../mock" }
+zonewright-mock = { version = "0.4.1", path = "../mock" }
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "test-util", "net", "io-util"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt"] }
-rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 
 [lints]
 workspace = true

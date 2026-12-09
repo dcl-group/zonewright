@@ -6,6 +6,24 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.4.1 - 2026-12-09
+
+Compatible with 0.4.0, for `zonewright` and `zonewright-mock` alike: no public item is removed or
+changed, and the additions (the cooperative stop, the recovery of staged changes, new error kinds,
+operations and capabilities) are on enums and structs that are `#[non_exhaustive]` or on trait
+methods with a default. Some behavior changes; an application may have to act on these (each is
+described below): deSEC writes and Timeweb Cloud requests are paced by default, and a deSEC write
+that waited reads its rrset again and can end with `Conflict`; some errors have another kind
+(Porkbun's wrong secret `Auth`, was `Rejected`; a Yandex Cloud quota refusal `Rejected`, was
+`RateLimited`; an RFC 2136 server's unsigned refusal `Auth`, was `Protocol`); nic.ru says
+`maybe_applied` differently after a rollback; several clients now write values they refused, or
+refuse values they sent; the inspector's discovery from the root gives other results for name
+servers without glue; and several mocks answer as the live APIs were observed to, so a test that
+relied on an earlier answer has to change. Selectel v2 fixes a defect of 0.4.0 that could drop
+another writer's disabled record.
+
 ### Added
 
 - A cooperative stop for every call of every client: `StopSignal` (a signal, an optional deadline
@@ -59,16 +77,31 @@ All notable changes to this crate are recorded in this file. The format follows
   of the latest at `GET …/revisions/{n}`; the numbering and the file's layout are the mock's own)
   and `Control::unstage` takes a staged record away.
 - `zonewright-mock`: the RFC 2136 mock's `Fault::run` runs a hook once a request has been read and
-  before it is answered, as the HTTP mocks' `Fault::run` does.
-- `zonewright-mock`: the RFC 2136 mock's `Fault::on_write` takes only an UPDATE with records in its
-  update section, not one of prerequisites only. The mock answers a query for a name that does not
-  exist from the wildcard of its closest encloser (RFC 4592), as BIND, Knot DNS and PowerDNS do; the
-  prerequisites of an update are not expanded.
+  before it is answered, as the HTTP mocks' `Fault::run` does, and `Fault::on_write` is a fault for
+  the next UPDATE with records in its update section, not one of prerequisites only.
 - RFC 2136: ignored tests that run the client against BIND 9, Knot DNS and the PowerDNS
   Authoritative Server on loopback (`tests/rfc2136_servers.rs`; design section 13.4, item 23, now
   settled with what the runs of 2026-12-08 observed).
+- The fourteen clients not yet verified against the live API have the five ignored live tests of
+  `TESTING_PROVIDERS.md` and the mock-backed twin of their assumptions test.
+- The live tests send nothing after a rate refusal, the cleanup and the standard probes included,
+  and print the announced names (`common::live::body_ended`), and a conformance scan holds every
+  live test's cleanup to it (`live_tests_send_nothing_after_a_rate_refusal`); the unverified
+  clients' live tests send every write through the `settle` helpers and print `NOT ASKED` after a
+  failed write. Under the mock the helpers no longer settle an unknown outcome by a read, the twins
+  give each of the two clients a context of its own, and a refusal the live run prints as an
+  observation is a failure there.
 
 ### Changed
+
+- `zonewright-mock`: the RFC 2136 mock answers a query for a name that does not exist from the
+  wildcard of its closest encloser (RFC 4592), as BIND, Knot DNS and PowerDNS do; the prerequisites
+  of an update are not expanded.
+- Hetzner: the removal of a TXT value names each text once in its request, also when the rrset holds
+  the value more than once (two writers adding one value at once might leave it twice); it named the
+  text once per copy, which the reference does not say the API accepts. The API identifies a record
+  by its value within an rrset (its OpenAPI description), so the one text names every copy.
+  `zonewright-mock`: the Hetzner mock stores a value added twice to one rrset once.
 
 - nic.ru boxes the work of each call (one allocation per call). Without the box, an application's
   `async fn` that awaited a nic.ru write through `Stoppable`, or joined the reads and writes of a
@@ -93,20 +126,22 @@ All notable changes to this crate are recorded in this file. The format follows
   accepted, and one with an `X-Managed-By` that is not a UUID is `400` with `location`.
 - nic.ru: after probes of the live API on 2026-12-08, the client writes and reads CAA rrsets (an
   element the documentation does not show; values of printable ASCII without a space, `"` or `\`,
-  the forms seen), writes TXT values that start with a space or hold U+0080 to U+009F (served as
-  written), and refuses a TXT value longer than 32000 octets before any write: a string of 65535
-  octets was taken and committed by the API and the zone was then no longer published, and 32000
-  octets is the longest value seen published (2000 to 32000 octets were; nothing between 32000 and
-  65535 was tried). `zonewright-mock`: the nic.ru mock takes, lists and publishes CAA, publishes an
-  empty string after a TXT string whose length is a multiple of 255 octets (as the name servers were
-  seen to serve it), and refuses an unknown zone version with `409`, code 4037.
+  the forms seen; a listed value with a space at an end is non-canonical data), writes TXT values
+  that start with a space or hold U+0080 to U+009F (served as written), and refuses a TXT value
+  longer than 32000 octets before any write: a string of 65535 octets was taken and committed by the
+  API and the zone was then no longer published, and 32000 octets is the longest value seen
+  published (2000 to 32000 octets were; nothing between 32000 and 65535 was tried).
+  `zonewright-mock`: the nic.ru mock takes, lists and publishes CAA, publishes an empty string after
+  a TXT string whose length is a multiple of 255 octets (as the name servers were seen to serve it),
+  and refuses an unknown zone version with `409`, code 4037.
 
 - Porkbun: the client follows what probes of plain requests showed on 2026-12-07 and 2026-12-08.
   - `set_rrset` writes SSHFP, HTTPS and SVCB (alias and service mode, with the parameters
-    `mandatory`, `alpn`, `port` and `ipv4hint`), a null MX and an SRV "no service", and CAA with any
-    tag and values with `;`, spaces, backslashes and UTF-8 (sent as `\DDD`); until now each was
-    refused with `Error::InvalidInput`. A CAA value with a double quote is still refused: the name
-    servers served it without the quote.
+    `mandatory`, `alpn`, `port` and `ipv4hint`), a null MX (`0 .`) and an SRV "no service"
+    (`0 0 0 .`; the root with other numbers, not tried, stays refused), and CAA with any tag and
+    values with `;`, spaces, backslashes and UTF-8 (sent as `\DDD`); until now each was refused with
+    `Error::InvalidInput`. A CAA value with a double quote is still refused: the name servers served
+    it without the quote.
   - TXT values with control octets, the octet 0 included, and with octets that are not UTF-8 are
     written, as `\DDD` escapes. An empty value, which the API refuses, is still refused before any
     write.
@@ -132,9 +167,11 @@ All notable changes to this crate are recorded in this file. The format follows
   - TXT values with a backslash are written: the client sends each `\` doubled, as the name servers
     read the stored text as a zone file does, and reads listed content the same way (`\\` as `\`,
     `\` before a letter as the letter), so a foreign text with such a backslash is a value now
-    (before: non-canonical data). TXT values with the control characters 0x01, 0x02, 0x0D, 0x1F and
-    0x7F are written; a value with a line feed is refused before any request, as one with a tab
-    already was (the API drops both).
+    (before: non-canonical data). Content with a backslash and a `"` at both ends, which was not
+    observed, stays non-canonical data, so it is never decoded twice. TXT values with the control
+    characters 0x01, 0x02, 0x0D, 0x1F and 0x7F inside are written; a value that begins or ends with
+    a control character, where none was tried, is refused before any request, and so is a value with
+    a line feed, as one with a tab already was (the API drops both).
   - A CAA rrset with a tag other than `issue`, `issuewild` and `iodef`, or flags other than 0 and
     128, is refused with `Error::InvalidInput` before any write; the API refuses them
     (`TAG_INVALID`, `FLAGS_INVALID`).
@@ -176,33 +213,35 @@ All notable changes to this crate are recorded in this file. The format follows
 
 - Gcore: after probes of the live API on 2026-12-07, the client writes and reads PTR, HTTPS, SVCB
   and DS rrsets (`Capabilities::record_types`; HTTPS and SVCB with the `alpn` parameter only, the
-  one seen accepted), CAA values with double quotes, spaces and text outside ASCII, and TXT values
-  that are empty or hold any control octet, NUL included; a TXT value of more than 4000 characters
-  is now refused before any write, as the API refuses it. A listed TXT or CAA string with a quote at
-  one end only, a `\` at its end, before a character outside ASCII or before one or two digits, or a
-  raw tab, is read as the name servers were seen to serve it, where it was non-canonical data.
-  EdgeCenter, which shares the code, is unchanged. `zonewright-mock`: the Gcore mock creates an
-  rrset on a `PUT` of a missing one, answers a read of a name with a trailing dot, in upper case or
-  outside the zone with `404`, ignores `id` and `filter_set_id` in a write, answers pickers as
-  `filters` too, refuses a TXT string of more than 4000 characters, takes PTR, HTTPS, SVCB and DS in
-  the forms seen, and serves a `\` at the end of a string as nothing, as the API was observed to.
+  one seen accepted), CAA values with double quotes, spaces and text outside ASCII (not a value that
+  begins and ends with `"`, a lone `"` included), and TXT values that are empty or hold any control
+  octet, NUL included; a TXT value of more than 4000 characters is now refused before any write, as
+  the API refuses it. A listed TXT or CAA string with a quote at one end only, a `\` at its end,
+  before a character outside ASCII or before one or two digits, or a raw tab, is read as the name
+  servers were seen to serve it, where it was non-canonical data. EdgeCenter, which shares the code,
+  is unchanged. `zonewright-mock`: the Gcore mock creates an rrset on a `PUT` of a missing one,
+  answers a read of a name with a trailing dot, in upper case or outside the zone with `404`,
+  ignores `id` and `filter_set_id` in a write, answers pickers as `filters` too, refuses a TXT
+  string of more than 4000 characters, takes PTR, HTTPS, SVCB and DS in the forms seen, and serves a
+  `\` at the end of a string as nothing, as the API was observed to.
 
 - `zonewright-mock`: the Porkbun mock treats `ttl` as the live API was observed to on 2026-12-06: a
   create without one, or with 0, gets 600; a value below 60 is raised to 60 (`ACCOUNT_MIN_TTL`, the
   minimum of the account observed); 60 to 86400 is stored as sent; a larger one is refused with
   `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`. It refused anything below 600 with
-  `INVALID_INPUT`. The client is unchanged: it still sends no TTL below 600.
+  `INVALID_INPUT`. The client's smallest TTL is 60 (see the Porkbun entry above).
 
 - Yandex 360: what the client writes follows the probes of the live API of 2026-12-07. The root
-  (`.`) is written as an MX exchange (a null MX), an SRV target (no service) and a CNAME target; it
-  stays refused as an NS target, which was not tried. A TXT value may hold a tab, a newline and the
-  other control characters U+0001 to U+001F inside (the API stores and serves them); U+0000, U+007F
-  and U+0080 to U+009F stay refused. A CAA value may hold a double quote and a backslash, which the
-  API stores and lists escaped; a CAA value that ends with a double quote, or holds text outside
-  ASCII (stored as its A-label), is refused with `InvalidInput`. A CAA record listed with a quote or
-  a backslash in its value is now read as that value instead of non-canonical data, and its TTL can
-  be changed; a value listed between quotes without escapes, the form the documentation describes,
-  is non-canonical data.
+  (`.`) is written as the exchange of a null MX (`0 .`), the target of an SRV "no service"
+  (`0 0 0 .`) and a CNAME target; it stays refused with other MX or SRV numbers and as an NS target,
+  which were not tried. A TXT value may hold a tab, a newline and the other control characters
+  U+0001 to U+001F inside (the API stores and serves them); a value that begins or ends with a
+  control character, U+0000, U+007F and U+0080 to U+009F stay refused. A CAA value may hold a double
+  quote and a backslash, which the API stores and lists escaped; a CAA value that ends with a double
+  quote, or holds text outside ASCII (stored as its A-label), is refused with `InvalidInput`. A CAA
+  record listed with a quote or a backslash in its value is now read as that value instead of
+  non-canonical data, and its TTL can be changed; a value listed between quotes without escapes, the
+  form the documentation describes, is non-canonical data.
 - Yandex 360: `ProviderMeta::default_propagation_timeout` is 1680 seconds (it was 1200). The longest
   wait of a live run for the domain's name servers that ended took 828 seconds, more than half of
   the old default.
@@ -235,13 +274,6 @@ All notable changes to this crate are recorded in this file. The format follows
   discovery: a network that does that repeatedly loses the saving, never correctness. `ns_cache_ttl`
   zero turns the memory off with the list cache. No public item is added or changed.
 
-- `zonewright-mock`: the public enums that will gain variants are now `#[non_exhaustive]`, as the
-  Timeweb Cloud mock's already were: `beget::TxtField`, `cloud_ru::NameStyle`,
-  `digitalocean::NameForm`, `yandex_cloud::StrictFailure`, `yandex_cloud::ListingNames`,
-  `dns::Data`, `dns::Action` and `dns::Change`. This is a breaking change for a test that matches
-  one of them exhaustively outside the crate: such a `match` needs a wildcard arm. Constructing a
-  variant and comparing values work as before.
-
 - nic.ru: the TTL a client accepts, in the `ttl` setting, in a write and in the provider's metadata
   (`TtlSupport::PerRecord`, the `ttl` field), is 0 to 2147483647 instead of 30 to 86400. The live
   API took and served every TTL between (observed on 2026-12-07); the narrower range was the
@@ -265,15 +297,15 @@ All notable changes to this crate are recorded in this file. The format follows
 - Cloudflare: after probes of the live API on 2026-12-08, the client writes and reads SSHFP, HTTPS
   and SVCB rrsets (`Capabilities::record_types`; HTTPS and SVCB with the parameters `mandatory`,
   `alpn`, `no-default-alpn`, `port`, `ipv4hint` and `ipv6hint` only, in the forms seen stored and
-  served), a null MX (`0 .`), an SRV "no service" (`0 0 0 .`), CAA values outside ASCII, and TXT
-  values with control octets, octets that are not UTF-8, and UTF-8 text of more than 255 octets; it
-  refused all of these with `InvalidInput` or `UnsupportedRecordType`, and TXT values with a zero
-  octet. A TXT value is still refused when it is empty (the API refuses it); a CAA value with a
-  backslash, which the API drops, is refused now as one with a control character was. TXT content
-  another writer stored without quotes and with a backslash, and quoted content that is not a
-  sequence of quoted strings, is read as the name servers were seen to serve it, where it was
-  non-canonical data; a CAA `value` the API states with `\DDD` escapes is read as the octets they
-  name.
+  served: service mode with at least one parameter, not alias mode), a null MX (`0 .`), an SRV "no
+  service" (`0 0 0 .`), CAA values outside ASCII, and TXT values with control octets, octets that
+  are not UTF-8, and UTF-8 text of more than 255 octets; it refused all of these with `InvalidInput`
+  or `UnsupportedRecordType`, and TXT values with a zero octet. A TXT value is still refused when it
+  is empty (the API refuses it); a CAA value with a backslash, which the API drops, is refused now
+  as one with a control character was. TXT content another writer stored without quotes and with a
+  backslash, and quoted content that is not a sequence of quoted strings, is read as the name
+  servers were seen to serve it, where it was non-canonical data; a CAA `value` the API states with
+  `\DDD` escapes is read as the octets they name.
 - `zonewright-mock`: the Cloudflare mock answers as the live API was observed to on 2026-12-08: a
   wrong token `401` with code 1000 (it was 10000); a zone identifier that is not hex `404`, code
   7003; a type it does not know code 9002, an A without an address 9005, `proxied` on another type
@@ -283,8 +315,9 @@ All notable changes to this crate are recorded in this file. The format follows
   outside the zone is taken as relative to it; a `PATCH` that names another type or name is applied;
   TXT content that is not a sequence of quoted strings, an unknown escape and an escape above 255
   are stored as observed instead of refused; SSHFP, HTTPS and SVCB records are taken by their
-  `data`, the root as an MX or SRV target, and a CAA value outside ASCII is stored as `\DDD` escapes
-  with a backslash dropped. A test that relied on the earlier answers has to change.
+  `data`, the root as an MX or SRV target, a bare `no-default-alpn` in an HTTPS or SVCB `value` is
+  stored as `no-default-alpn=""`, and a CAA value outside ASCII is stored as `\DDD` escapes with a
+  backslash dropped. A test that relied on the earlier answers has to change.
 - DigitalOcean: CAA `issue` and `issuewild` with the value `;` alone ("no CA may issue") and an SRV
   "no service" (`0 0 0 .`) are written; the client refused both with `InvalidInput`. A probe of the
   live API on 2026-12-08 saw both stored and served as sent. Other values with `;` and the root as
@@ -307,9 +340,12 @@ All notable changes to this crate are recorded in this file. The format follows
   part way with `Error::RateLimited`. The default keeps one client within the per-minute limit; the
   hourly and daily limits are not paced, and a write refused for any of them still ends with
   `Error::RateLimited` carrying the provider's wait, `maybe_applied` false. A stop ends a pacing
-  wait (`Error::Stopped`). `zonewright-mock`: `desec::Control::set_write_limit` with
-  `desec::WriteLimit` (`WriteLimit::documented()`, 15 a minute) enforces a per-domain write limit in
-  a sliding window, answering `429` with `Retry-After`; off by default.
+  wait (`Error::Stopped`). A write that waited at the pacing reads its rrset again after the wait
+  and is sent only when the rrset is as the operation read it, else `Error::Conflict` with nothing
+  written, so the wait does not widen the window in which another process loses its change.
+  `zonewright-mock`: `desec::Control::set_write_limit` with `desec::WriteLimit`
+  (`WriteLimit::documented()`, 15 a minute) enforces a per-domain write limit in a sliding window,
+  answering `429` with `Retry-After`; off by default.
 - Timeweb Cloud: the client spaces its requests by the new setting `min_request_interval_ms`, 60 ms
   by default (0 turns it off; at most 60000). The provider refused reads after 175 within 4 s (`429`
   without a stated wait, observed on 2026-12-07), and one read lists the zone and each of its
@@ -365,13 +401,13 @@ All notable changes to this crate are recorded in this file. The format follows
   `credentials_verified` false when the server answers its query so.
 - RFC 2136: the text of `Error::Forbidden` for a REFUSED update also names the server's checks of
   the zone: BIND refuses an MX whose target inside the zone has no address record.
-- Selectel v2: a write could drop another writer's disabled record. The client read an rrset by a
-  listing filtered by name and type, and the live API leaves out of such a read (and of a read by
-  ID) the disabled records of an rrset that also holds an enabled one (observed on 2026-12-08); the
-  whole-set update built on that read then carried only the enabled records. The client now reads
-  the rrset from the zone's listing without filters, which states every record (one request for a
-  zone of up to 1000 rrsets). `zonewright-mock`: the Selectel v2 mock leaves disabled records out of
-  a filtered read, a read by ID and the answer to a create, as observed.
+- Selectel v2: a write could drop another writer's disabled record (present in 0.4.0). The client
+  read an rrset by a listing filtered by name and type, and the live API leaves out of such a read
+  (and of a read by ID) the disabled records of an rrset that also holds an enabled one (observed on
+  2026-12-08); the whole-set update built on that read then carried only the enabled records. The
+  client now reads the rrset from the zone's listing without filters, which states every record (one
+  request for a zone of up to 1000 rrsets). `zonewright-mock`: the Selectel v2 mock leaves disabled
+  records out of a filtered read, a read by ID and the answer to a create, as observed.
 - Inspector: discovery from the root and name servers without glue. When the address of a zone's
   name server can only be found through a chain of other name servers without glue, 0.4.0 returned
   the zone's own NS set for a chain of one or two lookups; for three it returned the parent's
@@ -392,6 +428,10 @@ All notable changes to this crate are recorded in this file. The format follows
   provider's code 8. The API answers it `429` without `Retry-After` (observed on 2026-12-07), and
   the client reported `Error::RateLimited`, which invites a wait and a repeat that cannot succeed
   while the quota is reached. Nothing is written in either case.
+- Yandex Cloud: a CAA value with a backslash other than that of `\"` that another writer stored is
+  read as non-canonical data. The API lists it as sent but the name servers serve it with the
+  backslash dropped (observed on 2026-12-07), and 0.4.0 read it as a canonical value no name server
+  serves.
 
 - Documentation: where a refusal happens. A value that `set_rrset` does not write is refused after
   the operation's read and before any write, not before any request; the TXT value operations refuse
@@ -399,9 +439,9 @@ All notable changes to this crate are recorded in this file. The format follows
   said "before any request" for the record level in places (DigitalOcean, Yandex 360, Timeweb Cloud,
   reg.ru, nic.ru, Gcore, Porkbun, Yandex Cloud); the entries of earlier releases below that say so
   for a `set_rrset` refusal of a value mean before any write. No behavior changed.
-- Documentation: Porkbun sends an MX or NS target whose labels are all digits (`192.0.2.1.`) as
-  `192.0.2.1`, which Porkbun documents as an IPv4 address answer; what its name servers serve for
-  such a record was not observed. The module documentation and `PROVIDERS.md` now say so.
+- Documentation: Porkbun's module documentation and `PROVIDERS.md` say that an MX or NS target that
+  reads as an IPv4 address (`192.0.2.1.`) is refused before any write, as the API refused it,
+  although Porkbun documents an IPv4 address as allowed there.
 - Documentation: the docs of `zonewright-mock` build with warnings denied for every feature alone
   and for none. A link to an item of a feature that is off leads to the crate's "Cargo features"
   section, or is plain code text in a module's documentation. The gates in `README.md` and the
