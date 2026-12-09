@@ -10,7 +10,9 @@
 //! value operations. The TXT value operations accept plain values only; the API's unit is the
 //! individual record, so they create and delete single records and never touch a foreign value
 //! (see [`ValueGuarantee::PerValue`](crate::ValueGuarantee::PerValue)); replacing an rrset is
-//! several requests, and the TTL of an existing record cannot be changed.
+//! several requests, and the TTL of an existing record cannot be changed. `get_soa` reads the SOA
+//! fields the zone carries; `update_soa` changes RNAME, the administrator's e-mail address, the
+//! one field the API's update takes.
 
 pub(crate) mod meta;
 
@@ -22,6 +24,8 @@ mod client;
 mod config;
 #[cfg(feature = "vk_cloud")]
 mod records;
+#[cfg(feature = "vk_cloud")]
+mod soa;
 #[cfg(feature = "vk_cloud")]
 mod txt;
 

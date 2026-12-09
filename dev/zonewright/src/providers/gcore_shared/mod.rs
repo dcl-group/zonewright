@@ -20,7 +20,8 @@
 //!
 //! The layout follows the provider modules (described in the Selectel v2 client): `api.rs` (the
 //! HTTP API), `content.rs` (record content per type), `records.rs` (the record layer's
-//! `WholeSet` shape and the listing), `txt.rs` (the value layer's `WholeSet` shape) and this file
+//! `WholeSet` shape and the listing), `txt.rs` (the value layer's `WholeSet` shape), `soa.rs`
+//! (the SOA layer's backend over the zone's settings) and this file
 //! (the shared client core, [`Core`]: zone checks, the rrset primitives both layers use). The
 //! provider modules hold the metadata, the configuration types, the client type and its
 //! `impl Provider`, which calls into [`Core`].
@@ -31,6 +32,7 @@
 mod api;
 mod content;
 mod records;
+mod soa;
 mod txt;
 
 use std::collections::BTreeSet;
@@ -56,6 +58,9 @@ pub(super) struct Flavor {
     pub(super) capabilities: &'static Capabilities,
     /// How the client writes and reads the string of TXT `content` (`content.rs`).
     pub(super) txt: TxtForm,
+    /// The members of the provider's `InputZone`: what an update of the zone's settings sends
+    /// back as read (`soa.rs`).
+    pub(super) zone_input: &'static [&'static str],
 }
 
 /// How a provider's API is known to treat the one string of TXT `content` (`content.rs` gives

@@ -306,6 +306,35 @@ mod dns_link {
 
 // ---- EdgeCenter's own --------------------------------------------------------------------------
 
+// The SOA as the zone's settings (design section 3.10: offered from the EdgeCenter spec), through
+// the shared cases of `common/gcore_shared.rs`.
+
+#[tokio::test]
+async fn edgecenter_get_soa() {
+    gcore_shared::get_soa::<Family>().await;
+}
+
+#[tokio::test]
+async fn edgecenter_update_soa_fields() {
+    gcore_shared::update_soa_fields::<Family>().await;
+}
+
+#[tokio::test]
+async fn edgecenter_update_soa_refusals() {
+    gcore_shared::update_soa_refusals::<Family>().await;
+}
+
+#[tokio::test]
+async fn edgecenter_update_soa_read_back() {
+    gcore_shared::update_soa_read_back::<Family>().await;
+}
+
+/// The twin of `live_edgecenter_apex`.
+#[tokio::test]
+async fn edgecenter_apex_steps_hold_against_the_mock() {
+    gcore_shared::apex_steps_hold_against_the_mock::<Family>().await;
+}
+
 /// Requests are spaced by `min_request_interval_ms`, 250 ms by default: the API allows 4
 /// requests per second.
 #[tokio::test]
@@ -1996,7 +2025,7 @@ async fn assumptions_steps(
             "a DS set",
             live_set(
                 &refused_name,
-                RecordType::from_code(43),
+                RecordType::DS,
                 ttl,
                 &[
                     "\\# 36 3039 0d 02 2bb183af5f22588179a53b0a98631fad1a292118bd0b6e4c3e3ac58e0f2c42b0"
@@ -2709,4 +2738,23 @@ async fn edgecenter_twin(mock: &EdgeCenterMock) -> Vec<String> {
         .collect();
     assert!(left.is_empty(), "{left:?}");
     failed
+}
+
+/// The apex test in the throwaway zone the maintainer names in
+/// `ZONEWRIGHT_LIVE_EDGECENTER_APEX_ZONE` (`common::live::apex`): refused when it equals, contains
+/// or lies within the zone of the series, or when the public DNS delegates it; the steps of
+/// `common::apex::apex_steps`; everything they changed put back afterwards, also when the body
+/// failed. The SOA fields MNAME (which the account's plan decides: a refusal is recorded, not a
+/// failure), the serial, REFRESH, RETRY, EXPIRE and MINIMUM; RNAME, the TTL and the apex NS rrset
+/// are refused before any request (NOT APPLICABLE). No throwaway zone at EdgeCenter is known yet
+/// (creation documented, ownership and payment not stated), and no run exists: about 25 requests,
+/// spaced by 250 ms, under a minute (an estimate). NOT COVERED: the SOA as the name servers serve
+/// it.
+///
+/// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`, section
+/// 4, rule 5).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_edgecenter_apex() {
+    common::live::apex(ProviderId::EdgeCenter).await;
 }

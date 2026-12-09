@@ -3016,6 +3016,44 @@ async fn digitalocean_secret_echo_record_level() {
     }
 }
 
+// ---- SOA (design section 3.10) ------------------------------------------------------------------
+
+/// The SOA and the apex NS rrset wait for the probe in a throwaway zone: `get_soa` and
+/// `update_soa` are `Unsupported`, and a write of the apex NS rrset is `Unsupported` with the part
+/// `ApexNs`, each before any request.
+#[tokio::test]
+async fn digitalocean_soa_waits_for_the_probe() {
+    let (mock, client) = setup().await;
+    let caps = ProviderId::DigitalOcean.meta().capabilities;
+    assert!(!caps.get_soa && !caps.update_soa && caps.soa_fields.is_empty());
+    assert!(!caps.apex_ns.is_writable());
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    let update = zonewright::SoaFields {
+        ttl: Some(RrsetTtl::from_secs(3600).unwrap()),
+        ..zonewright::SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    let ns = RrSet::new(
+        zone(),
+        RecordType::NS,
+        None,
+        [RecordData::parse(RecordType::NS, "ns1.example.net.").unwrap()],
+    )
+    .unwrap();
+    let e = client
+        .set_rrset(&zone(), &ns, Expect::Matches(&ns))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::ApexNs),
+        "{e:?}"
+    );
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+}
+
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
 /// The connection check and the listings; writes nothing (`common::live::read_only`).

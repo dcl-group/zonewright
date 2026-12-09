@@ -90,7 +90,7 @@ const CAPABILITIES: Capabilities = Capabilities {
         RecordType::AAAA,
         RecordType::CAA,
         RecordType::CNAME,
-        RecordType::from_code(43),
+        RecordType::DS,
         RecordType::HTTPS,
         RecordType::MX,
         RecordType::NS,
@@ -144,7 +144,11 @@ const CAPABILITIES: Capabilities = Capabilities {
     staged_changes: false,
     provider_added_records: &[],
     // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // provider): TXT records in the kept reading (two strings in one `content` were refused with
+    // `400` and quotes are text, observed against the live API of Gcore on 2026-12-07); the SOA,
+    // which the shared code reads and writes as the zone's settings (`PUT /v2/zones/{name}`,
+    // "Update DNS zone and SOA record.", the Gcore spec) but which waits for a probe in a
+    // throwaway zone; writes of the apex NS rrset, which wait for the same probe.
     txt_boundaries: TxtBoundarySupport::NotKept,
     get_soa: false,
     update_soa: false,

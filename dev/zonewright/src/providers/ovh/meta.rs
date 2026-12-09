@@ -5,9 +5,9 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations for the types whose content form a source establishes (the client's
-//! `records.rs` gives the sources), and the TXT value operations on plain values. Every write
-//! ends with a refresh of the zone, which publishes the staged record changes (see the client's
-//! documentation).
+//! `records.rs` gives the sources), the TXT value operations on plain values, and the SOA through
+//! its own endpoint (the client's `soa.rs`). Every write ends with a refresh of the zone, which
+//! publishes the staged record changes (see the client's documentation).
 
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use crate::meta::{
     ApexNs, Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
     SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet, ValueGuarantee,
 };
-use crate::record::RecordType;
+use crate::record::{RecordType, SoaField};
 
 /// The metadata of OVHcloud.
 pub(crate) static META: ProviderMeta = ProviderMeta {
@@ -129,7 +129,8 @@ const CAPABILITIES: Capabilities = Capabilities {
         RecordType::TLSA,
         RecordType::TXT,
     ]),
-    // The SOA has its own endpoint and is not a record of the record API.
+    // The SOA has its own endpoint and is not a record of the record API (`get_soa` and
+    // `update_soa` use that endpoint).
     read_only_types: &[],
     // How the API treats values with spaces, quotes or backslashes is not established: it
     // quotes and splits TXT values itself (design section 4.4).
@@ -157,13 +158,30 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // TXT records in the kept reading are not offered (design section 4.4): the API carries a
+    // value as one `target`, and the provider's Terraform provider "quotes TXT fields, and
+    // splits long ones in 255 chars strings" itself.
     txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
-    update_soa: false,
-    soa_fields: &[],
+    // The SOA through its own endpoint (design section 3.10, from documentation; the client's
+    // `soa.rs` gives the sources): `GET` and `PUT /domain/zone/{zone}/soa`, model
+    // `domain.zone.Soa`. Not observed against the live API.
+    get_soa: true,
+    update_soa: true,
+    // `server`, `serial`, `refresh`, `expire` and `nxDomainTtl`. Not RETRY (no member), not
+    // RNAME (`email`, whose mapping to a name is not established), not the TTL (`ttl`, "Time To
+    // Live in seconds", which does not say of what).
+    soa_fields: &[
+        SoaField::Mname,
+        SoaField::Serial,
+        SoaField::Refresh,
+        SoaField::Expire,
+        SoaField::Minimum,
+    ],
     soa_fields_by_plan: &[],
+    // The schema says the editor "must increment" the serial when editing zone files, which
+    // does not say whether the provider moves it on a record change.
     soa_serial: SoaSerial::Unknown,
+    // Not writable: the record API lists no NS record at the apex, and the
+    // provider's guides say the zone "works only with OVHcloud DNS servers".
     apex_ns: ApexNs::NotWritable,
 };

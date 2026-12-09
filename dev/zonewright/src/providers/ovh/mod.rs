@@ -6,8 +6,10 @@
 //!
 //! This version offers `check`, `list_zones`, the record-level operations (`list_rrsets`,
 //! `get_rrset`, `set_rrset`, `delete_rrset`) for A, AAAA, CAA, CNAME, MX, NS, SRV, TLSA and TXT,
-//! and the TXT value operations on plain values. The API's unit is the individual record: the
-//! TXT value operations create and delete single records and never write a foreign value (see
+//! the TXT value operations on plain values, and the SOA through its own endpoint (`get_soa`;
+//! `update_soa` of MNAME, the serial, REFRESH, EXPIRE and MINIMUM). The API's unit is the
+//! individual record: the TXT value operations create and delete single records and never write
+//! a foreign value (see
 //! [`ValueGuarantee::PerValue`](crate::ValueGuarantee::PerValue)); replacing an rrset is several
 //! requests, creates before deletes, without a condition the provider checks (see
 //! [`Preconditions::ReadThenWrite`](crate::Preconditions::ReadThenWrite)). Record changes are
@@ -32,6 +34,8 @@ mod client;
 mod config;
 #[cfg(feature = "ovh")]
 mod records;
+#[cfg(feature = "ovh")]
+mod soa;
 #[cfg(feature = "ovh")]
 mod txt;
 

@@ -24,6 +24,8 @@
 //! | Call          | Request                          | Success                 |
 //! | ------------- | -------------------------------- | ----------------------- |
 //! | list zones    | `GET /`                          | 200, array of zones     |
+//! | read zone     | `GET /{zone}`                    | 200, the zone and SOA   |
+//! | update zone   | `PUT /{zone}`                    | 200, the zone and SOA   |
 //! | list records  | `GET /{zone}/{type}/`            | 200, array of records   |
 //! | create record | `POST /{zone}/{type}/`           | 201, the new record     |
 //! | update CNAME  | `PUT /{zone}/cname/{record}`     | 200, the changed record |
@@ -47,7 +49,7 @@ use std::fmt;
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::Error;
 use crate::http::keystone::X_AUTH_TOKEN;
@@ -357,6 +359,50 @@ impl Api {
             return Err(self.refusal(&response));
         }
         response.json("the provider's zone listing is not in the expected form")
+    }
+
+    /// The zone `zone_id` with its SOA fields (`Dns_Get`), every member kept, or `None` for a
+    /// `404` (a zone that does not exist, or an identifier that went stale).
+    // Source: the OpenAPI, `GET /v2/dns/{DnsUuid}` ("Получить DNS-зону"): 200 with `Dns_Get`
+    // (`DnsUuid`, `tenant`, `soa_primary_dns`, `soa_admin_email`, `soa_serial`, `soa_refresh`,
+    // `soa_retry`, `soa_expire`, `soa_ttl`, `zone`, `status`); 400, 401, 404 ("record not
+    // found").
+    pub(super) async fn zone(&self, zone_id: &str) -> Result<Option<Map<String, Value>>, Error> {
+        let url = self.base.url().id(zone_id).build()?;
+        let response = self.send(&Request::get(url)).await?;
+        if response.status() == 404 {
+            return Ok(None);
+        }
+        if !response.is_success() {
+            return Err(self.refusal(&response));
+        }
+        response
+            .json("the provider's zone is not in the expected form")
+            .map(Some)
+    }
+
+    /// Changes the administrator's address of the zone `zone_id`, the one member of
+    /// `Dns_Update`. Sent once: a write other than the delete of one record is never repeated
+    /// (design section 5.3).
+    // Source: the OpenAPI, `PUT /v2/dns/{DnsUuid}` ("Изменить DNS-зону"): the body `Dns_Update`
+    // has the single property `soa_admin_email`; 200 with `Dns_Update_Response`; 400, 401, 404,
+    // 409 ("conflict of parameters, duplication or unavailability of the operation").
+    pub(super) async fn update_admin_email(
+        &self,
+        zone_id: &str,
+        email: &str,
+    ) -> Result<Written, Error> {
+        #[derive(Serialize)]
+        struct DnsUpdate<'a> {
+            soa_admin_email: &'a str,
+        }
+        let url = self.base.url().id(zone_id).build()?;
+        let response = self
+            .send(&Request::new(Method::PUT, url).json(&DnsUpdate {
+                soa_admin_email: email,
+            })?)
+            .await?;
+        Ok(self.written(&response))
     }
 
     /// Every TXT record of zone `zone_id`, or `None` for a `404`, which can mean an empty

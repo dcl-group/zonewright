@@ -283,6 +283,36 @@ async fn gcore_concurrent_sets_are_serialized() {
 
 // ---- Gcore's own cases -------------------------------------------------------------------------
 
+/// The SOA is not offered at Gcore yet: the shared code reads and writes the zone's settings as
+/// at EdgeCenter, but the capability waits for the probe in a throwaway zone. Both operations
+/// are `Unsupported` before any request.
+#[tokio::test]
+async fn gcore_soa_waits_for_the_probe() {
+    let mock = GcoreMock::start(Seed::standard()).await;
+    let client = <Family as gcore_shared::Family>::client(
+        mock.base_url(),
+        "test-only-token",
+        &common::context(),
+    );
+    let caps = ProviderId::Gcore.meta().capabilities;
+    assert!(!caps.get_soa && !caps.update_soa && caps.soa_fields.is_empty());
+    let e = client
+        .get_soa(&common::dn("example.org"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    let update = zonewright::SoaFields {
+        refresh: Some(7200),
+        ..zonewright::SoaFields::default()
+    };
+    let e = client
+        .update_soa(&common::dn("example.org"), &update)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+}
+
 /// SOA is not a type of the Gcore client: observed against the live API of Gcore on 2026-12-07
 /// (`live_gcore_assumptions`), a read of the apex SOA was answered `404` and the listing held
 /// none. A read of it is `UnsupportedRecordType` before any request.
@@ -1158,10 +1188,10 @@ impl Plan {
         ));
         sets.push(live_set(
             &owner("ds"),
-            RecordType::from_code(43),
+            RecordType::DS,
             ttl,
             &[
-                "\\# 36 3039 0d 02 2bb183af5f22588179a53b0a98631fad1a292118bd0b6e4c3e3ac58e0f2c42b0"
+                "12345 13 2 2bb183af5f22588179a53b0a98631fad1a292118bd0b6e4c3e3ac58e0f2c42b0"
                     .to_owned(),
             ],
         ));
@@ -1610,7 +1640,7 @@ async fn assumptions_steps(
         (owner("ptr"), RecordType::PTR),
         (owner("https"), RecordType::HTTPS),
         (owner("svcb"), RecordType::SVCB),
-        (owner("ds"), RecordType::from_code(43)),
+        (owner("ds"), RecordType::DS),
     ] {
         let Some(position) = written
             .iter()

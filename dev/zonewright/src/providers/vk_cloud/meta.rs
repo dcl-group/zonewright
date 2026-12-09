@@ -5,15 +5,16 @@
 //! references to the provider's documentation (hard rule 3).
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
-//! record-level operations for the seven types the provider's API documents, and the TXT value
-//! operations on plain values.
+//! record-level operations for the seven types the provider's API documents, the TXT value
+//! operations on plain values, and the SOA as fields of the zone (`get_soa`; `update_soa` of
+//! RNAME, the one field the API's update carries).
 
 use crate::id::ProviderId;
 use crate::meta::{
     ApexNs, Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
     SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet, ValueGuarantee,
 };
-use crate::record::RecordType;
+use crate::record::{RecordType, SoaField};
 
 /// The metadata of VK Cloud.
 pub(crate) static META: ProviderMeta = ProviderMeta {
@@ -147,13 +148,21 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // TXT records in the kept reading are not offered (design section 4.4): the API carries a
+    // record's value as one `content` string, and nothing was observed.
     txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
-    update_soa: false,
-    soa_fields: &[],
+    // The SOA as fields of the zone (design section 3.10, from documentation; the client's
+    // `soa.rs` gives the sources): `GET /v2/dns/{DnsUuid}` (`Dns_Get`) reads every field but
+    // the TTL; `PUT` of the same path (`Dns_Update`) carries `soa_admin_email` alone. Not
+    // observed against the live API.
+    get_soa: true,
+    update_soa: true,
+    soa_fields: &[SoaField::Rname],
     soa_fields_by_plan: &[],
+    // The OpenAPI does not say who moves `soa_serial` ("Номер версии DNS-зоны") after the zone's
+    // creation.
     soa_serial: SoaSerial::Unknown,
+    // Not writable: the OpenAPI states no rule for the zone's NS records at
+    // the apex.
     apex_ns: ApexNs::NotWritable,
 };

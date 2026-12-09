@@ -5,7 +5,7 @@
 //! `config.rs` (settings and credentials), `api.rs` (the HTTP API, the signature and the server
 //! clock), `txt.rs` (the TXT value operations over one shape of the value layer), `records.rs`
 //! (the record-level operations over one shape of the record layer, and the mapping of each
-//! record type) and this file.
+//! record type), `soa.rs` (the SOA layer's backend over the `soa` endpoint) and this file.
 //!
 //! The zone's name is the key of every path, so there are no zone identifiers to cache and none
 //! to go stale.
@@ -481,17 +481,33 @@ impl Provider for Ovh {
             .await
     }
 
+    /// The SOA from its own endpoint (`GET /domain/zone/{zone}/soa`, `soa.rs`): MNAME
+    /// (`server`), SERIAL, REFRESH, EXPIRE and MINIMUM (`nxDomainTtl`). RETRY (no member), RNAME
+    /// (`email`, whose mapping is not established) and the TTL (`ttl`, whose meaning is not
+    /// established) are `None`. A refresh this client owes the zone is sent first.
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        Call::get_soa(zone)
+            .observe(self, || {
+                self.settled(zone, || crate::soa::get_soa(self, zone))
+            })
+            .await
     }
 
+    /// Changes MNAME, SERIAL, REFRESH, EXPIRE or MINIMUM (`PUT /domain/zone/{zone}/soa` with
+    /// every member as read and the named fields changed; the serial only when named), refreshes
+    /// the zone before the SOA is read again, and ends with the refresh every write operation
+    /// ends with. The refreshes publish everything staged in the zone, changes of other writers
+    /// included (see "Staged changes and the refresh" above).
     async fn update_soa(
         &self,
         zone: &DomainName,
         update: &crate::record::SoaFields,
     ) -> Result<SetOutcome, Error> {
-        let _ = update;
-        Call::update_soa(zone).unsupported(self).await
+        Call::update_soa(zone)
+            .observe(self, || {
+                self.published(zone, || crate::soa::update_soa(self, zone, update))
+            })
+            .await
     }
 }
 

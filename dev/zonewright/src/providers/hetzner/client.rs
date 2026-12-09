@@ -341,10 +341,15 @@ impl Provider for Hetzner {
             .await
     }
 
+    /// The SOA rrset of the zone (`@`, type `SOA`, `soa.rs`): every field of its record, and its
+    /// TTL (`RrsetTtl::ProviderDefault` where the rrset states none).
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        Call::get_soa(zone)
+            .observe(self, || crate::soa::get_soa(self, zone))
+            .await
     }
 
+    /// Not offered: no source says that the API takes a change of the SOA (`soa.rs`).
     async fn update_soa(
         &self,
         zone: &DomainName,

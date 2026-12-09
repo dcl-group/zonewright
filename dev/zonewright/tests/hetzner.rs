@@ -20,7 +20,7 @@ use zonewright::providers::hetzner::{Hetzner, HetznerConfig, HetznerCredentials}
 use zonewright::{
     AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
     Preconditions, Provider, ProviderDefaultTtl, ProviderId, RecordData, RecordType, RemoveOutcome,
-    RrSet, RrsetTtl, SetOutcome, SkipReason, TtlSupport, Txt, TypeSet,
+    RrSet, RrsetTtl, SetOutcome, SkipReason, SoaFields, TargetName, TtlSupport, Txt, TypeSet,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum;
@@ -2788,6 +2788,74 @@ async fn hetzner_delete_rrset_expectations() {
         DeleteOutcome::Deleted
     );
     assert!(mock.control().rrset(REC, "A").is_none());
+}
+
+/// `get_soa` reads the SOA rrset (`@`, type `SOA`) with one request under a cached zone
+/// identifier: every field, and the rrset's TTL, `ProviderDefault` where it states none. A zone
+/// without an SOA rrset, an rrset of two records and a record that is not an SOA are `Protocol`;
+/// a missing zone is `ZoneNotFound`.
+#[tokio::test]
+async fn hetzner_get_soa() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let soa_text = "hydrogen.ns.hetzner.com. dns.hetzner.com. 2026111401 86400 10800 3600000 3600";
+    control.insert_rrset("example.org", "@", "SOA", Some(3600), &[soa_text]);
+    let expected = SoaFields {
+        mname: Some(TargetName::parse("hydrogen.ns.hetzner.com.").unwrap()),
+        rname: Some(TargetName::parse("dns.hetzner.com.").unwrap()),
+        serial: Some(2_026_111_401),
+        refresh: Some(86_400),
+        retry: Some(10_800),
+        expire: Some(3_600_000),
+        minimum: Some(3600),
+        ttl: Some(RrsetTtl::from_secs(3600).unwrap()),
+    };
+    assert_eq!(client.get_soa(&zone()).await.unwrap(), expected);
+    mock.log().clear();
+    assert_eq!(client.get_soa(&zone()).await.unwrap(), expected);
+    assert_eq!(mock.log().len(), 1, "{:?}", mock.log().entries());
+    assert_eq!(mock.log().count(Some("GET"), "/v1/zones/*/rrsets/@/SOA"), 1);
+
+    control.delete_rrset("example.org", "@", "SOA");
+    control.insert_rrset("example.org", "@", "SOA", None, &[soa_text]);
+    assert_eq!(
+        client.get_soa(&zone()).await.unwrap().ttl,
+        Some(RrsetTtl::ProviderDefault)
+    );
+
+    for records in [
+        vec![
+            soa_text,
+            "ns2.example.net. dns.hetzner.com. 1 86400 10800 3600000 3600",
+        ],
+        vec!["not an soa"],
+    ] {
+        control.delete_rrset("example.org", "@", "SOA");
+        control.insert_rrset("example.org", "@", "SOA", Some(3600), &records);
+        let e = client.get_soa(&zone()).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Protocol, "{records:?}: {e:?}");
+    }
+    control.delete_rrset("example.org", "@", "SOA");
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    let e = client.get_soa(&dn("missing.example")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+}
+
+/// `update_soa` is not offered (no source says that the API takes a change of the SOA): every
+/// update is `Unsupported` before any request.
+#[tokio::test]
+async fn hetzner_update_soa_is_not_offered() {
+    let (mock, client) = setup().await;
+    let caps = ProviderId::Hetzner.meta().capabilities;
+    assert!(caps.get_soa && !caps.update_soa && caps.soa_fields.is_empty());
+    let update = SoaFields {
+        refresh: Some(7200),
+        ..SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 }
 
 /// SOA is read-only and the apex NS set belongs to the provider: writes are refused before any

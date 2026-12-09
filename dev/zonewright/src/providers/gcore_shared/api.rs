@@ -22,6 +22,7 @@
 //! | --------------------- | ----------------------------------------- | --------------------- |
 //! | list zones            | `GET /v2/zones?offset[&limit]`            | 200, page             |
 //! | one zone              | `GET /v2/zones/{zone}`                    | 200, the zone         |
+//! | update zone (SOA)     | `PUT /v2/zones/{zone}`                    | 200                   |
 //! | list rrsets           | `GET /v2/zones/{zone}/rrsets?offset`      | 200, page             |
 //! | one rrset             | `GET /v2/zones/{zone}/{name}/{type}`      | 200, the rrset        |
 //! | create rrset          | `POST /v2/zones/{zone}/{name}/{type}`     | 200, the rrset        |
@@ -281,13 +282,22 @@ impl Api {
     // status, and the EdgeCenter spec documents `404`. Observed against the live API of Gcore
     // on 2026-12-05 (`live_gcore_probes`): a zone the account does not hold answers `404`.
     pub(super) async fn zone(&self, zone: &DomainName) -> Result<Option<Zone>, Error> {
-        let url = self
-            .base
-            .url()
-            .path("/v2/zones")
-            .segment(path_name(zone))
-            .build()?;
-        let response = self.http.send(&Request::get(url)).await?;
+        let Some(object) = self.zone_object(zone).await? else {
+            return Ok(None);
+        };
+        let found: Zone =
+            serde_json::from_value(Value::Object(object)).map_err(|_| zone_malformed())?;
+        Ok(Some(found))
+    }
+
+    /// The zone `zone` as the API returns it, every member kept (the zone settings an update
+    /// sends back), or `None` for a `404`. Read in either form and checked as [`Api::zone`]
+    /// says.
+    pub(super) async fn zone_object(
+        &self,
+        zone: &DomainName,
+    ) -> Result<Option<Map<String, Value>>, Error> {
+        let response = self.http.send(&Request::get(self.zone_url(zone)?)).await?;
         if response.status() == 404 {
             return Ok(None);
         }
@@ -295,23 +305,58 @@ impl Api {
             return Err(self.refusal(&response));
         }
         let body: Value = response.json("the provider's zone is not in the expected form")?;
-        let object = match body.get("zone") {
-            Some(inner) if inner.is_object() => inner.clone(),
-            _ => body,
+        let object = match body {
+            Value::Object(mut outer) => match outer.remove("zone") {
+                Some(Value::Object(inner)) => inner,
+                Some(other) => {
+                    outer.insert("zone".to_owned(), other);
+                    outer
+                }
+                None => outer,
+            },
+            _ => return Err(zone_malformed()),
         };
-        let found: Zone = serde_json::from_value(object).map_err(|_| Error::Protocol {
-            detail: Detail::constant("the provider's zone is not in the expected form"),
-            maybe_applied: false,
-        })?;
-        if DomainName::parse(&found.name).as_ref() != Ok(zone) {
-            return Err(Error::Protocol {
+        let named = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(DomainName::parse);
+        match named {
+            Some(Ok(name)) if name == *zone => Ok(Some(object)),
+            Some(Ok(_)) => Err(Error::Protocol {
                 detail: Detail::constant(
                     "the provider answered with a zone other than the one asked for",
                 ),
                 maybe_applied: false,
-            });
+            }),
+            _ => Err(zone_malformed()),
         }
-        Ok(Some(found))
+    }
+
+    /// Replaces the settings of the zone `zone` with `body` (the SOA fields among them). Sent
+    /// once, like every write of this client.
+    // Source: the Gcore spec, `PUT /v2/zones/{name}` (operationId `UpdateZone`, "Update DNS zone
+    // and SOA record.", body `InputZone`); the EdgeCenter spec, `PUT /v2/zones/{name}`
+    // (`UpdateZone`, "Changes the details of your DNS zone.", body `InputZone` with `name` and
+    // `idn_name` required; `200`, `400`, `401`, `403`, `404`).
+    pub(super) async fn update_zone(
+        &self,
+        zone: &DomainName,
+        body: &Map<String, Value>,
+    ) -> Result<Written, Error> {
+        let response = self
+            .http
+            .send(&Request::new(Method::PUT, self.zone_url(zone)?).json(body)?)
+            .await?;
+        Ok(self.written(&response))
+    }
+
+    /// The path of one zone.
+    fn zone_url(&self, zone: &DomainName) -> Result<Url, Error> {
+        self.base
+            .url()
+            .path("/v2/zones")
+            .segment(path_name(zone))
+            .build()
     }
 
     /// Every rrset of `zone`, of every type, all pages. A `404` is `Error::ZoneNotFound`.
@@ -560,6 +605,13 @@ impl Api {
 /// Appends `offset`.
 fn page_query(url: UrlBuilder, offset: u64) -> UrlBuilder {
     url.query("offset", &offset.to_string())
+}
+
+fn zone_malformed() -> Error {
+    Error::Protocol {
+        detail: Detail::constant("the provider's zone is not in the expected form"),
+        maybe_applied: false,
+    }
 }
 
 fn malformed() -> Error {

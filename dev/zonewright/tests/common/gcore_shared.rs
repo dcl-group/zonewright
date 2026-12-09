@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use zonewright::{
     AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
     Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome,
-    SkipReason, Txt,
+    SkipReason, SoaField, SoaFields, TargetName, Txt,
 };
 use zonewright_mock::axum;
 use zonewright_mock::axum::http::{Method, StatusCode};
@@ -2404,6 +2404,309 @@ pub async fn gcore_listed_strings_read_as_served<F: Family>() {
             RemoveOutcome::NotPresent
         );
     }
+}
+
+// ---- SOA as the zone's settings (design section 3.10) -------------------------------------------
+
+/// The fault pattern of the zone's own path (`GET` and `PUT /v2/zones/{name}`).
+const ZONE_PATH: &str = "/dns/v2/zones/example.org";
+
+/// Requests of the zone's settings the mock received: (reads, writes).
+fn zone_requests<F: Family>(mock: &F::Mock) -> (usize, usize) {
+    let log = mock.log();
+    (
+        log.count(Some("GET"), ZONE_PATH),
+        log.count(Some("PUT"), ZONE_PATH),
+    )
+}
+
+/// Sets the SOA of the standard seed's zone to known values: MNAME `ns1.example.net.`, serial 7,
+/// refresh 5400, retry 3600, expire 1209600, minimum 600.
+fn seed_soa<F: Family>(mock: &F::Mock) {
+    F::control(mock).edit_soa("example.org", |soa| {
+        soa.mname = "ns1.example.net.".into();
+        soa.rname = "hostmaster.example.org.".into();
+        soa.serial = 7;
+        soa.refresh = 5400;
+        soa.retry = 3600;
+        soa.expire = 1_209_600;
+        soa.minimum = 600;
+    });
+}
+
+/// The fields `get_soa` reports for [`seed_soa`]: no RNAME and no TTL (the shared `soa.rs`).
+fn seeded_fields() -> SoaFields {
+    SoaFields {
+        mname: Some(TargetName::parse("ns1.example.net.").unwrap()),
+        rname: None,
+        serial: Some(7),
+        refresh: Some(5400),
+        retry: Some(3600),
+        expire: Some(1_209_600),
+        minimum: Some(600),
+        ttl: None,
+    }
+}
+
+/// An update naming `field` alone, with a value other than the one read in `read`.
+fn other_value(field: SoaField, read: &SoaFields, zone: &DomainName, tag: u64) -> SoaFields {
+    let mut update = SoaFields::default();
+    let plus = |n: Option<u32>| Some(n.unwrap_or(3600).wrapping_add(1));
+    match field {
+        SoaField::Mname => {
+            update.mname = Some(zone.prepend(&format!("ns-zw-{tag:016x}")).unwrap().into());
+        }
+        SoaField::Serial => update.serial = plus(read.serial),
+        SoaField::Refresh => update.refresh = plus(read.refresh),
+        SoaField::Retry => update.retry = plus(read.retry),
+        SoaField::Expire => update.expire = plus(read.expire),
+        SoaField::Minimum => update.minimum = plus(read.minimum),
+        SoaField::Rname | SoaField::Ttl => panic!("{field} is not offered"),
+    }
+    update
+}
+
+/// Whether every field `update` names has its value in `read`.
+fn holds(read: &SoaFields, update: &SoaFields) -> bool {
+    update.named().all(|field| match field {
+        SoaField::Mname => read.mname == update.mname,
+        SoaField::Rname => read.rname == update.rname,
+        SoaField::Serial => read.serial == update.serial,
+        SoaField::Refresh => read.refresh == update.refresh,
+        SoaField::Retry => read.retry == update.retry,
+        SoaField::Expire => read.expire == update.expire,
+        SoaField::Minimum => read.minimum == update.minimum,
+        SoaField::Ttl => read.ttl == update.ttl,
+    })
+}
+
+/// `get_soa` reads the zone's settings once: MNAME, the serial and the timers, no RNAME and no
+/// TTL. A missing zone is `ZoneNotFound`; a zone object without any SOA member is `Protocol`.
+pub async fn get_soa<F: Family>() {
+    let (mock, client) = setup::<F>().await;
+    seed_soa::<F>(&mock);
+    assert_eq!(client.get_soa(&zone()).await.unwrap(), seeded_fields());
+    assert_eq!(zone_requests::<F>(&mock), (1, 0));
+    assert_eq!(mock.log().len(), 1);
+
+    let e = client.get_soa(&dn("missing.example")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+
+    let bare = json!({"name": "example.org", "enabled": true});
+    let bare = if F::ZONE_WRAPPED {
+        json!({ "zone": bare })
+    } else {
+        bare
+    };
+    mock.faults()
+        .push(Fault::on("GET", ZONE_PATH).respond(200, bare.to_string()));
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+}
+
+/// Each offered field is changed alone and read back; the `PUT` carries the zone's input
+/// members as read (a disabled zone stays disabled) with the field changed, and the serial only
+/// where the update names it; a repeat is `Unchanged` with one read and no write; several fields
+/// change in one request.
+pub async fn update_soa_fields<F: Family>() {
+    let (mock, client) = setup::<F>().await;
+    seed_soa::<F>(&mock);
+    F::control(&mock).set_zone_enabled("example.org", false);
+    let caps = F::ID.meta().capabilities;
+    for &field in caps.soa_fields {
+        let read = client.get_soa(&zone()).await.unwrap();
+        let update = other_value(field, &read, &zone(), 0x5eed);
+        mock.log().clear();
+        assert_eq!(
+            client.update_soa(&zone(), &update).await.unwrap(),
+            SetOutcome::Replaced,
+            "{field}"
+        );
+        // A read, the write, the read after it.
+        assert_eq!(zone_requests::<F>(&mock), (2, 1), "{field}");
+        let put = mock.log().matching(Some("PUT"), ZONE_PATH).remove(0);
+        let body = put.body_json().unwrap();
+        assert_eq!(body["name"], json!("example.org"), "{field}");
+        assert_eq!(body["enabled"], json!(false), "{field}");
+        assert_eq!(body["meta"], json!({}), "{field}");
+        assert_eq!(
+            body.get("idn_name").is_some(),
+            F::ID == ProviderId::EdgeCenter,
+            "{field}: {body}"
+        );
+        assert_eq!(
+            body.get("serial").is_some(),
+            field == SoaField::Serial,
+            "{field}: {body}"
+        );
+        assert_eq!(body["contact"], json!("hostmaster.example.org."), "{field}");
+        let after = client.get_soa(&zone()).await.unwrap();
+        assert!(holds(&after, &update), "{field}: {after:?}");
+        // Only the named field changed.
+        let mut expected = read.clone();
+        match field {
+            SoaField::Mname => expected.mname = update.mname.clone(),
+            SoaField::Serial => expected.serial = update.serial,
+            SoaField::Refresh => expected.refresh = update.refresh,
+            SoaField::Retry => expected.retry = update.retry,
+            SoaField::Expire => expected.expire = update.expire,
+            SoaField::Minimum => expected.minimum = update.minimum,
+            SoaField::Rname | SoaField::Ttl => panic!("{field} is not offered"),
+        }
+        assert_eq!(after, expected, "{field}");
+        mock.log().clear();
+        assert_eq!(
+            client.update_soa(&zone(), &update).await.unwrap(),
+            SetOutcome::Unchanged,
+            "{field}"
+        );
+        assert_eq!(zone_requests::<F>(&mock), (1, 0), "{field}");
+    }
+    // Three fields at once: one write.
+    let update = SoaFields {
+        refresh: Some(7200),
+        retry: Some(1800),
+        minimum: Some(300),
+        ..SoaFields::default()
+    };
+    mock.log().clear();
+    assert_eq!(
+        client.update_soa(&zone(), &update).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(zone_requests::<F>(&mock), (2, 1));
+    let soa = F::control(&mock).soa("example.org").unwrap();
+    assert_eq!((soa.refresh, soa.retry, soa.minimum), (7200, 1800, 300));
+    // The zone was resent as it was read: still disabled.
+    assert!(!F::control(&mock).zones()[0].enabled);
+}
+
+/// Refused before any request: RNAME and the TTL (not offered), an empty update, the root or a
+/// name with an escaped octet as MNAME. After the read and before any write: a serial that does
+/// not follow the one read. A refusal of the write is `Rejected` with the provider's message, a
+/// `404` is `ZoneNotFound`, and a failed write is sent once.
+pub async fn update_soa_refusals<F: Family>() {
+    let (mock, client) = setup::<F>().await;
+    seed_soa::<F>(&mock);
+    let not_offered = [
+        SoaFields {
+            rname: Some(TargetName::parse("admin.example.org.").unwrap()),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            ttl: Some(RrsetTtl::from_secs(3600).unwrap()),
+            ..SoaFields::default()
+        },
+    ];
+    for (update, field) in not_offered.iter().zip([SoaField::Rname, SoaField::Ttl]) {
+        let e = client.update_soa(&zone(), update).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+        assert_eq!(
+            e.unsupported_part(),
+            Some(zonewright::OperationPart::SoaField(field))
+        );
+    }
+    for update in [
+        SoaFields::default(),
+        SoaFields {
+            mname: Some(TargetName::root()),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            mname: Some(TargetName::parse("we\\.ird.example.net.").unwrap()),
+            ..SoaFields::default()
+        },
+    ] {
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{update:?}: {e:?}");
+    }
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+
+    // A serial below the one read (7), and one 2^31 away: read, nothing written.
+    for serial in [6, 7 + (1 << 31)] {
+        mock.log().clear();
+        let update = SoaFields {
+            serial: Some(serial),
+            ..SoaFields::default()
+        };
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{serial}: {e:?}");
+        assert_eq!(zone_requests::<F>(&mock), (1, 0));
+    }
+    // The serial read is no change.
+    let update = SoaFields {
+        serial: Some(7),
+        ..SoaFields::default()
+    };
+    assert_eq!(
+        client.update_soa(&zone(), &update).await.unwrap(),
+        SetOutcome::Unchanged
+    );
+
+    let update = SoaFields {
+        refresh: Some(7200),
+        ..SoaFields::default()
+    };
+    mock.faults()
+        .push(Fault::on("PUT", ZONE_PATH).respond(400, r#"{"error":"refresh is out of range"}"#));
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.to_string().contains("refresh is out of range"), "{e}");
+    mock.faults()
+        .push(Fault::on("PUT", ZONE_PATH).respond(404, r#"{"error":"zone not found"}"#));
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+    mock.log().clear();
+    mock.faults()
+        .push(Fault::on("PUT", ZONE_PATH).respond(500, r#"{"error":"internal"}"#));
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(zone_requests::<F>(&mock).1, 1, "a write is sent once");
+    assert_eq!(F::control(&mock).soa("example.org").unwrap().refresh, 5400);
+    let e = client
+        .update_soa(&dn("missing.example"), &update)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+}
+
+/// A provider that answers the write with success and keeps another value (a plan that does not
+/// let the primary name server be edited, in the mock's reading) is found by the read after the
+/// write: `Rejected`, `maybe_applied`.
+pub async fn update_soa_read_back<F: Family>() {
+    let (mock, client) = setup::<F>().await;
+    seed_soa::<F>(&mock);
+    F::control(&mock).set_can_edit_primary_ns(false);
+    let update = SoaFields {
+        mname: Some(TargetName::parse("ns2.example.net.").unwrap()),
+        ..SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(zone_requests::<F>(&mock), (2, 1));
+    assert_eq!(
+        F::control(&mock).soa("example.org").unwrap().mname,
+        "ns1.example.net."
+    );
+    // A read after the write that fails: the write may have been applied.
+    F::control(&mock).set_can_edit_primary_ns(true);
+    mock.faults().push(
+        Fault::on("GET", ZONE_PATH)
+            .skip(1)
+            .respond(400, r#"{"error":"try later"}"#),
+    );
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert!(e.maybe_applied(), "{e:?}");
+}
+
+/// The apex steps against the mock (`common::apex::twin`), and the restore of the live test
+/// after a body that stopped half-way.
+pub async fn apex_steps_hold_against_the_mock<F: Family>() {
+    let (mock, client) = setup::<F>().await;
+    seed_soa::<F>(&mock);
+    let log = mock.log().clone();
+    super::apex::twin(&client, &zone(), move || log.len()).await;
 }
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------

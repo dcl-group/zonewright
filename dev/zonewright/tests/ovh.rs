@@ -19,7 +19,7 @@ use zonewright::providers::ovh::{Ovh, OvhConfig, OvhCredentials};
 use zonewright::{
     AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
     Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome,
-    SkipReason, Txt,
+    SkipReason, SoaField, SoaFields, TargetName, Txt,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum;
@@ -3039,6 +3039,293 @@ async fn ovh_never_grows_a_set_past_what_it_reads_back() {
     assert_eq!(add(&client, "new").await.unwrap(), AddOutcome::Appended);
 }
 
+// ---- SOA (design section 3.10) ------------------------------------------------------------------
+
+/// The fault pattern of the SOA endpoint.
+const SOA: &str = "/1.0/domain/zone/*/soa";
+
+/// Requests of the SOA endpoint the mock received: (reads, writes).
+fn soa_requests(mock: &OvhMock) -> (usize, usize) {
+    (
+        mock.log().count(Some("GET"), SOA),
+        mock.log().count(Some("PUT"), SOA),
+    )
+}
+
+/// Sets the SOA of the standard seed's zone, staged and published: primary server
+/// `dns1.example.net.`, serial 7, refresh 86400, retry 3600, expire 3600000, minimum 86400, TTL
+/// 3600.
+fn seed_soa(mock: &OvhMock) {
+    mock.control().edit_soa("example.org", |soa| {
+        soa.mname = "dns1.example.net.".into();
+        soa.rname = "hostmaster.example.org.".into();
+        soa.serial = 7;
+        soa.refresh = 86_400;
+        soa.retry = 3600;
+        soa.expire = 3_600_000;
+        soa.minimum = 86_400;
+        soa.ttl = 3600;
+    });
+}
+
+/// What `get_soa` reports for [`seed_soa`]: no RETRY, RNAME or TTL (`src/providers/ovh/soa.rs`).
+fn seeded_soa() -> SoaFields {
+    SoaFields {
+        mname: Some(TargetName::parse("dns1.example.net.").unwrap()),
+        serial: Some(7),
+        refresh: Some(86_400),
+        expire: Some(3_600_000),
+        minimum: Some(86_400),
+        ..SoaFields::default()
+    }
+}
+
+/// An update naming `field` alone, with a value other than the one in `read`.
+fn other_soa_value(field: SoaField, read: &SoaFields, zone: &DomainName, tag: u64) -> SoaFields {
+    let plus = |n: Option<u32>| Some(n.unwrap_or(3600).wrapping_add(1));
+    let mut update = SoaFields::default();
+    match field {
+        SoaField::Mname => {
+            update.mname = Some(zone.prepend(&format!("ns-zw-{tag:016x}")).unwrap().into());
+        }
+        SoaField::Serial => update.serial = plus(read.serial),
+        SoaField::Refresh => update.refresh = plus(read.refresh),
+        SoaField::Expire => update.expire = plus(read.expire),
+        SoaField::Minimum => update.minimum = plus(read.minimum),
+        SoaField::Retry => update.retry = plus(read.retry),
+        SoaField::Rname => update.rname = Some(zone.prepend("hostmaster").unwrap().into()),
+        SoaField::Ttl => update.ttl = Some(RrsetTtl::from_secs(3600).unwrap()),
+    }
+    update
+}
+
+/// `read` with the fields `update` names set to its values.
+fn with_named(read: &SoaFields, update: &SoaFields) -> SoaFields {
+    let mut out = read.clone();
+    for field in update.named() {
+        match field {
+            SoaField::Mname => out.mname = update.mname.clone(),
+            SoaField::Rname => out.rname = update.rname.clone(),
+            SoaField::Serial => out.serial = update.serial,
+            SoaField::Refresh => out.refresh = update.refresh,
+            SoaField::Retry => out.retry = update.retry,
+            SoaField::Expire => out.expire = update.expire,
+            SoaField::Minimum => out.minimum = update.minimum,
+            SoaField::Ttl => out.ttl = update.ttl,
+        }
+    }
+    out
+}
+
+/// `get_soa` reads the `soa` endpoint once: the primary server (answered without the trailing
+/// dot, read as absolute), the serial, REFRESH, EXPIRE and MINIMUM; no RETRY (the API has none),
+/// RNAME or TTL. A missing zone is `ZoneNotFound`; an answer without any SOA member is
+/// `Protocol`.
+#[tokio::test]
+async fn ovh_get_soa() {
+    let (mock, client) = setup().await;
+    seed_soa(&mock);
+    assert_eq!(client.get_soa(&zone()).await.unwrap(), seeded_soa());
+    assert_eq!(soa_requests(&mock), (1, 0));
+    assert_eq!(writes(&mock) + refreshes(&mock), 0);
+
+    let e = client.get_soa(&dn("missing.example")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+
+    mock.faults()
+        .push(Fault::on("GET", SOA).respond(200, r#"{"email":"admin@example.org","ttl":3600}"#));
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+}
+
+/// Each offered field is changed alone and read back. The `PUT` carries every member as read
+/// (`email` and `ttl` included, the server in the spelling read) with the field changed, and the
+/// serial only where the update names it; the zone is refreshed before the read after the write
+/// and once more at the end, so the change is published. A repeat is `Unchanged` without a
+/// write.
+#[tokio::test]
+async fn ovh_update_soa_fields() {
+    let (mock, client) = setup().await;
+    seed_soa(&mock);
+    let caps = ProviderId::Ovh.meta().capabilities;
+    for &field in caps.soa_fields {
+        let read = client.get_soa(&zone()).await.unwrap();
+        let update = other_soa_value(field, &read, &zone(), 0x5eed);
+        mock.log().clear();
+        assert_eq!(
+            client.update_soa(&zone(), &update).await.unwrap(),
+            SetOutcome::Replaced,
+            "{field}"
+        );
+        assert_eq!(soa_requests(&mock), (2, 1), "{field}");
+        let order: Vec<String> = mock
+            .log()
+            .entries()
+            .into_iter()
+            .filter(|r| r.path != TIME)
+            .map(|r| format!("{} {}", r.method, r.path.rsplit('/').next().unwrap()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "GET soa",
+                "PUT soa",
+                "POST refresh",
+                "GET soa",
+                "POST refresh"
+            ],
+            "{field}"
+        );
+        let body = mock
+            .log()
+            .matching(Some("PUT"), SOA)
+            .remove(0)
+            .body_json()
+            .unwrap();
+        assert_eq!(body["email"], serde_json::json!("hostmaster@example.org"));
+        assert_eq!(body["ttl"], serde_json::json!(3600));
+        assert_eq!(
+            body.get("serial").is_some(),
+            field == SoaField::Serial,
+            "{field}: {body}"
+        );
+        // The server in the spelling read: without the trailing dot.
+        let server = with_named(&read, &update).mname.unwrap();
+        assert_eq!(
+            body["server"],
+            serde_json::json!(server.as_str().trim_end_matches('.')),
+            "{field}"
+        );
+        let after = client.get_soa(&zone()).await.unwrap();
+        assert_eq!(after, with_named(&read, &update), "{field}");
+        assert_eq!(
+            mock.control().published_soa("example.org"),
+            mock.control().soa("example.org"),
+            "{field}: published"
+        );
+        mock.log().clear();
+        assert_eq!(
+            client.update_soa(&zone(), &update).await.unwrap(),
+            SetOutcome::Unchanged,
+            "{field}"
+        );
+        assert_eq!(soa_requests(&mock), (1, 0), "{field}");
+    }
+    // The members the client does not change are as they were.
+    let soa = mock.control().soa("example.org").unwrap();
+    assert_eq!(
+        (soa.rname.as_str(), soa.retry, soa.ttl),
+        ("hostmaster.example.org.", 3600, 3600)
+    );
+}
+
+/// Refused before any request: RETRY, RNAME and the TTL (not offered), an empty update, the root
+/// or a name with an escaped octet as the primary server. After the read and before any write: a
+/// serial that does not follow the one read. A refusal of the write is `Rejected` with the
+/// provider's class; a failed write is sent once and may have been applied.
+#[tokio::test]
+async fn ovh_update_soa_refusals() {
+    let (mock, client) = setup().await;
+    seed_soa(&mock);
+    for field in [SoaField::Retry, SoaField::Rname, SoaField::Ttl] {
+        let update = other_soa_value(field, &seeded_soa(), &zone(), 1);
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(
+            e.unsupported_part(),
+            Some(zonewright::OperationPart::SoaField(field)),
+            "{e:?}"
+        );
+    }
+    for update in [
+        SoaFields::default(),
+        SoaFields {
+            mname: Some(TargetName::root()),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            mname: Some(TargetName::parse("we\\.ird.example.net.").unwrap()),
+            ..SoaFields::default()
+        },
+    ] {
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{update:?}: {e:?}");
+    }
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+
+    for serial in [6, 7 + (1 << 31)] {
+        mock.log().clear();
+        let update = SoaFields {
+            serial: Some(serial),
+            ..SoaFields::default()
+        };
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{serial}: {e:?}");
+        assert_eq!(soa_requests(&mock), (1, 0));
+    }
+
+    let update = SoaFields {
+        refresh: Some(7200),
+        ..SoaFields::default()
+    };
+    mock.faults().push(Fault::on("PUT", SOA).respond(
+        400,
+        r#"{"class":"Client::BadRequest","message":"Invalid value for refresh"}"#,
+    ));
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert_eq!(
+        e.provider_code().map(|c| c.as_str()),
+        Some("Client::BadRequest"),
+        "{e:?}"
+    );
+    mock.log().clear();
+    mock.faults()
+        .push(Fault::on("PUT", SOA).respond(500, r#"{"class":"Server::InternalServerError"}"#));
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(soa_requests(&mock).1, 1, "a write is sent once");
+    assert_eq!(mock.control().soa("example.org").unwrap().refresh, 86_400);
+    let e = client
+        .update_soa(&dn("missing.example"), &update)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+}
+
+/// A provider that answers the write with success and keeps another value is found by the read
+/// after the write: `Rejected`, `maybe_applied`.
+#[tokio::test]
+async fn ovh_update_soa_read_back() {
+    let (mock, client) = setup().await;
+    seed_soa(&mock);
+    mock.control().keep_soa_member(Some("refresh"));
+    let update = SoaFields {
+        refresh: Some(7200),
+        ..SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(soa_requests(&mock), (2, 1));
+    assert_eq!(mock.control().soa("example.org").unwrap().refresh, 86_400);
+}
+
+/// The SOA steps of the apex test through `client` at `zone`: the fields
+/// read; each field of `soa_fields` changed alone, read back, and repeated as `Unchanged` with
+/// one read of the SOA and no write; the fields outside `soa_fields` and an apex NS write refused
+/// without a request (`NOT APPLICABLE`). `soa_requests` counts the reads and writes of the SOA
+/// endpoint so far, `requests` every request.
+// The output of a live run is its record.
+/// The steps of the apex test against the mock (`common::apex::twin`), and the restore of the
+/// live test after a body that stopped half-way.
+#[tokio::test]
+async fn ovh_apex_steps_hold_against_the_mock() {
+    let (mock, client) = setup().await;
+    seed_soa(&mock);
+    let log = mock.log().clone();
+    common::apex::twin(&client, &zone(), move || log.len()).await;
+}
+
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 //
 // The five live tests of `TESTING_PROVIDERS.md`, section 4. Every write operation of this client
@@ -5305,4 +5592,23 @@ async fn ovh_assumptions_steps_hold_against_the_mock() {
     let left = under(mock.control().published_records());
     assert!(left.is_empty(), "published: {left:?}");
     assert!(!mock.control().pending("example.org"));
+}
+
+/// The apex test in the throwaway zone the maintainer names in `ZONEWRIGHT_LIVE_OVH_APEX_ZONE`
+/// (`common::live::apex`): refused when it equals, contains or lies within the zone of the series,
+/// or when the public DNS delegates it; the steps of `common::apex::apex_steps`; everything they
+/// changed put back afterwards, also when the body failed. The SOA fields MNAME (`server`), the
+/// serial, REFRESH, EXPIRE and MINIMUM (`nxDomainTtl`); RETRY, RNAME, the TTL and the apex NS rrset
+/// are refused before any request (NOT APPLICABLE). OVHcloud has no throwaway zone (a zone is an
+/// order with a payment method, its deletion needs a token sent by e-mail), so the test runs only
+/// in a zone the maintainer gives for it; every write ends with a refresh of the zone, which
+/// publishes whatever else is staged in it. No run exists: about 40 requests, under a minute (an
+/// estimate). NOT COVERED: the SOA as the name servers serve it.
+///
+/// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`, section
+/// 4, rule 5).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_ovh_apex() {
+    common::live::apex(ProviderId::Ovh).await;
 }

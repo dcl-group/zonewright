@@ -34,6 +34,22 @@ static FLAVOR: Flavor = Flavor {
     // Gcore's escapes (observed on 2026-12-07) are not assumed to hold here: EdgeCenter's API was
     // not observed, and only plain strings are written (the shared `content.rs`).
     txt: TxtForm::Plain,
+    // Source: the EdgeCenter spec, `InputZone` (`contact`, `enabled`, `expiry`, `idn_name`,
+    // `meta`, `name`, `nx_ttl`, `primary_server`, `refresh`, `retry`, `serial`; `name` and
+    // `idn_name` required).
+    zone_input: &[
+        "contact",
+        "enabled",
+        "expiry",
+        "idn_name",
+        "meta",
+        "name",
+        "nx_ttl",
+        "primary_server",
+        "refresh",
+        "retry",
+        "serial",
+    ],
 };
 
 /// The EdgeCenter DNS client (DNS API v2).
@@ -247,17 +263,29 @@ impl Provider for EdgeCenter {
             .await
     }
 
+    /// The SOA fields of the zone's settings (`GET /v2/zones/{name}`): MNAME
+    /// (`primary_server`), SERIAL, REFRESH, RETRY, EXPIRE (`expiry`) and MINIMUM (`nx_ttl`).
+    /// RNAME (`contact`, whose form is not established) and the TTL of the SOA rrset (no such
+    /// member) are `None`.
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        Call::get_soa(zone)
+            .observe(self, || crate::soa::get_soa(&self.core, zone))
+            .await
     }
 
+    /// Changes MNAME, SERIAL, REFRESH, RETRY, EXPIRE or MINIMUM through the zone's settings
+    /// (`PUT /v2/zones/{name}` with every input member as read and the named fields changed;
+    /// the serial only when named). Whether the plan lets the primary name server be edited is
+    /// the provider's (`can_edit_primary_ns`): a refusal is `Error::Rejected`, a value the
+    /// provider kept is found by the read after the write.
     async fn update_soa(
         &self,
         zone: &DomainName,
         update: &crate::record::SoaFields,
     ) -> Result<SetOutcome, Error> {
-        let _ = update;
-        Call::update_soa(zone).unsupported(self).await
+        Call::update_soa(zone)
+            .observe(self, || crate::soa::update_soa(&self.core, zone, update))
+            .await
     }
 }
 

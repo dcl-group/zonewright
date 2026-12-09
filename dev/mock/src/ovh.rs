@@ -34,6 +34,18 @@
 //! zone applied). Only the published records are reported as changes and served by a
 //! `link::link`.
 //!
+//! The zone's SOA (`crate::soa::ZoneSoa`) has its own endpoint in the schema (read on
+//! 2026-12-09): `GET /domain/zone/{zone}/soa` "Returns the SOA of the zone" and `PUT` "Updates
+//! the SOA values of the zone", both in the model `domain.zone.Soa` (`server`, `email`,
+//! `serial`, `refresh`, `expire`, `ttl`, `nxDomainTtl`; no `retry`). Invented, because the
+//! schema does not say it: the SOA is staged like the records and published by the refresh
+//! (the `GET` reads the staged SOA); `server` is answered without the trailing dot; `email` is
+//! RNAME with its first dot as `@`, and a `PUT` maps it back; `ttl` is the TTL the SOA is
+//! published with; a member outside the model is `400`, as is a number no SOA field holds; the
+//! serial changes only when a request names it; a new zone's SOA is that of `new_soa`; a `PUT`
+//! answers `200` with `null`. [`Control::keep_soa_member`] makes a `PUT` keep one member as it
+//! was (a fault model).
+//!
 //! Answers this mock invents because the documentation is silent, each chosen so that a client
 //! cannot rely on a lenient reading. A test that depends on one of them proves only how the
 //! client handles that answer, not that the provider gives it:
@@ -113,6 +125,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::changes::{ChangeSource, Changes, Origin, Published};
+use crate::soa::{SerialPolicy, ZoneSoa};
 use crate::{Faults, MockServer, RequestLog};
 
 /// Path of the API below the server's base URL.
@@ -194,12 +207,27 @@ struct Inner {
     write_hold: Option<Arc<Gate>>,
     /// The hold of refreshes, if any ([`Control::hold_refreshes`]).
     refresh_hold: Option<Arc<Gate>>,
+    /// The SOA of each zone as the `soa` endpoint reads and changes it.
+    soa_staged: HashMap<String, ZoneSoa>,
+    /// The SOA of each zone as the last refresh applied it.
+    soa_live: HashMap<String, ZoneSoa>,
+    /// A member of the SOA that a `PUT` answers with success and leaves as it was
+    /// ([`Control::keep_soa_member`]).
+    soa_kept: Option<&'static str>,
 }
 
 impl Inner {
     /// The state of a mock started with `seed`.
     fn new(seed: Seed, changes: Changes) -> Inner {
+        let soas: HashMap<String, ZoneSoa> = seed
+            .zones
+            .iter()
+            .map(|zone| (zone.clone(), new_soa(zone)))
+            .collect();
         Inner {
+            soa_staged: soas.clone(),
+            soa_live: soas,
+            soa_kept: None,
             zones: seed.zones.clone(),
             seed,
             changes,
@@ -235,6 +263,9 @@ impl Inner {
         let mut out = Published::new();
         for zone in &self.zones {
             out.zone(zone);
+            if let Some(soa) = self.soa_live.get(zone) {
+                soa.publish(&mut out, zone);
+            }
         }
         for record in &self.live {
             if !self.has_zone(&record.zone) {
@@ -262,8 +293,11 @@ impl Inner {
         self.changes.emit_diff(before, &self.published(), origin);
     }
 
-    /// Publishes the staged records of `zone`.
+    /// Publishes the staged records and the staged SOA of `zone`.
     fn refresh(&mut self, zone: &str) {
+        if let Some(soa) = self.soa_staged.get(zone) {
+            self.soa_live.insert(zone.to_owned(), soa.clone());
+        }
         self.live.retain(|r| r.zone != zone);
         let staged: Vec<Record> = self
             .staged
@@ -519,6 +553,7 @@ impl OvhMock {
                 get(record_get).put(record_update).delete(record_delete),
             )
             .route("/1.0/domain/zone/{zone}/refresh", post(zone_refresh))
+            .route("/1.0/domain/zone/{zone}/soa", get(soa_get).put(soa_update))
             .with_state(state.clone());
         let server = MockServer::start_on(addr, router).await;
         let control = Control {
@@ -572,6 +607,41 @@ impl Control {
             *inner = Inner::new(seed, inner.changes.clone());
         });
         self.log.clear();
+    }
+
+    /// The SOA of `zone` as the `soa` endpoint reads it (staged).
+    pub fn soa(&self, zone: &str) -> Option<ZoneSoa> {
+        lock(&self.state).soa_staged.get(zone).cloned()
+    }
+
+    /// The SOA of `zone` as the last refresh published it.
+    pub fn published_soa(&self, zone: &str) -> Option<ZoneSoa> {
+        lock(&self.state).soa_live.get(zone).cloned()
+    }
+
+    /// Changes the SOA of `zone` with `f`, staged and published, as another writer that
+    /// refreshed the zone would.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such zone.
+    pub fn edit_soa(&self, zone: &str, f: impl FnOnce(&mut ZoneSoa)) {
+        self.change(|inner| {
+            let soa = inner
+                .soa_staged
+                .get_mut(zone)
+                .unwrap_or_else(|| panic!("no zone {zone}"));
+            f(soa);
+            let soa = soa.clone();
+            inner.soa_live.insert(zone.to_owned(), soa);
+        });
+    }
+
+    /// From now on a `PUT` of the SOA answers success and leaves `member` (`server`, `serial`,
+    /// `refresh`, `expire`, `nxDomainTtl`, `email` or `ttl`) as it was: a fault model of a
+    /// provider that keeps another value. `None` turns it off.
+    pub fn keep_soa_member(&self, member: Option<&'static str>) {
+        lock(&self.state).soa_kept = member;
     }
 
     /// Every staged record, in creation order.
@@ -1238,6 +1308,130 @@ async fn zone_refresh(
     let before = inner.published();
     inner.refresh(&zone);
     inner.report(&before, Origin::Api);
+    void()
+}
+
+/// The SOA of a new zone (invented: the documentation gives no default): primary server
+/// `dns10.ovh.test.`, `hostmaster` of the zone, serial 1, refresh 86400, retry 3600 (served, not
+/// in the API's model), expire 3600000, minimum 86400, TTL 3600; the serial changes only when a
+/// request names it.
+fn new_soa(zone: &str) -> ZoneSoa {
+    let mut soa = ZoneSoa::new(
+        "dns10.ovh.test",
+        &format!("hostmaster.{zone}"),
+        SerialPolicy::SetByRequest,
+    );
+    soa.refresh = 86_400;
+    soa.expire = 3_600_000;
+    soa.minimum = 86_400;
+    soa
+}
+
+/// The members of `domain.zone.Soa`.
+const SOA_MODEL: &[&str] = &[
+    "email",
+    "expire",
+    "nxDomainTtl",
+    "refresh",
+    "serial",
+    "server",
+    "ttl",
+];
+
+/// The SOA in the form of `domain.zone.Soa` (module documentation).
+fn soa_json(soa: &ZoneSoa) -> Value {
+    let server = soa.mname.strip_suffix('.').unwrap_or(&soa.mname);
+    let rname = soa.rname.strip_suffix('.').unwrap_or(&soa.rname);
+    let email = rname.replacen('.', "@", 1);
+    json!({
+        "server": server, "email": email, "serial": soa.serial, "refresh": soa.refresh,
+        "expire": soa.expire, "nxDomainTtl": soa.minimum, "ttl": soa.ttl
+    })
+}
+
+async fn soa_get(
+    State(state): State<Shared>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path(zone): Path<String>,
+) -> Response {
+    if let Err(response) = authorize(&state, &method, &uri, &headers, b"") {
+        return response;
+    }
+    match lock(&state).soa_staged.get(&zone) {
+        Some(soa) => axum::Json(soa_json(soa)).into_response(),
+        None => not_found("This service does not exist"),
+    }
+}
+
+/// A `long` member of the SOA that an SOA field holds.
+fn soa_number(map: &Map<String, Value>, member: &str) -> Result<Option<u32>, Response> {
+    match map.get(member) {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| bad_request(&format!("Invalid value for {member}"))),
+    }
+}
+
+/// Sets the members of `map` in `soa`, checked: numbers an SOA field holds, a non-empty name as
+/// `server` (taken as absolute), an address with `@` as `email` (its local part becomes the first
+/// label of RNAME: the mock's own mapping).
+fn apply_soa(soa: &mut ZoneSoa, map: &Map<String, Value>) -> Result<(), Response> {
+    let serial = soa_number(map, "serial")?;
+    soa.refresh = soa_number(map, "refresh")?.unwrap_or(soa.refresh);
+    soa.expire = soa_number(map, "expire")?.unwrap_or(soa.expire);
+    soa.minimum = soa_number(map, "nxDomainTtl")?.unwrap_or(soa.minimum);
+    soa.ttl = soa_number(map, "ttl")?.unwrap_or(soa.ttl);
+    match map.get("server") {
+        None => {}
+        Some(Value::String(server)) if !server.is_empty() && !server.contains(' ') => {
+            soa.mname = format!("{}.", server.trim_end_matches('.').to_lowercase());
+        }
+        Some(_) => return Err(bad_request("Invalid value for server")),
+    }
+    match map.get("email") {
+        None => {}
+        Some(Value::String(email)) if email.contains('@') => {
+            soa.rname = format!("{}.", email.replacen('@', ".", 1));
+        }
+        Some(_) => return Err(bad_request("Invalid value for email")),
+    }
+    soa.updated(serial);
+    Ok(())
+}
+
+async fn soa_update(
+    State(state): State<Shared>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path(zone): Path<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = authorize(&state, &method, &uri, &headers, &body) {
+        return response;
+    }
+    let mut inner = lock(&state);
+    let kept = inner.soa_kept;
+    let Some(mut soa) = inner.soa_staged.get(&zone).cloned() else {
+        return not_found("This service does not exist");
+    };
+    let map = match members(&body, SOA_MODEL) {
+        Ok(map) => map,
+        Err(response) => return response,
+    };
+    let map: Map<String, Value> = map
+        .into_iter()
+        .filter(|(k, _)| Some(k.as_str()) != kept)
+        .collect();
+    if let Err(response) = apply_soa(&mut soa, &map) {
+        return response;
+    }
+    inner.soa_staged.insert(zone, soa);
     void()
 }
 

@@ -18,7 +18,7 @@ use zonewright::providers::vk_cloud::{VkCloud, VkCloudConfig, VkCloudCredentials
 use zonewright::{
     AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
     Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome,
-    SkipReason, Txt,
+    SkipReason, SoaField, SoaFields, TargetName, Txt,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum;
@@ -3499,6 +3499,238 @@ async fn vk_cloud_secret_echo_record_level() {
     }
 }
 
+// ---- SOA (design section 3.10) ------------------------------------------------------------------
+
+/// Requests of one zone's own path (`GET` and `PUT /v2/dns/{DnsUuid}`) the mock received:
+/// (reads, writes). The zone listing (`/v2/dns/`) is not one.
+fn zone_requests(mock: &VkCloudMock) -> (usize, usize) {
+    let own = |method: &str| {
+        mock.log()
+            .entries()
+            .into_iter()
+            .filter(|r| r.method.as_str() == method)
+            .filter(|r| {
+                r.path
+                    .strip_prefix(ZONES)
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+            })
+            .count()
+    };
+    (own("GET"), own("PUT"))
+}
+
+/// What `get_soa` reports for the mock's new zone (`zonewright_mock::vk_cloud`): every field but
+/// the TTL.
+fn seeded_soa() -> SoaFields {
+    SoaFields {
+        mname: Some(TargetName::parse("ns1.example.test.").unwrap()),
+        rname: Some(TargetName::parse("admin.example.test.").unwrap()),
+        serial: Some(1),
+        refresh: Some(86_400),
+        retry: Some(7200),
+        expire: Some(3_600_000),
+        minimum: Some(86_400),
+        ttl: None,
+    }
+}
+
+fn rname_update(text: &str) -> SoaFields {
+    SoaFields {
+        rname: Some(TargetName::parse(text).unwrap()),
+        ..SoaFields::default()
+    }
+}
+
+/// `get_soa` reads the zone (`Dns_Get`): every field but the TTL, RNAME from the address. The
+/// zone's identifier is resolved once and cached; a stale one is resolved again; a missing zone
+/// is `ZoneNotFound`; a zone without any SOA member is `Protocol`.
+#[tokio::test]
+async fn vk_cloud_get_soa() {
+    let (mock, client) = setup().await;
+    assert_eq!(client.get_soa(&zone()).await.unwrap(), seeded_soa());
+    assert_eq!(mock.log().count(Some("GET"), ZONES), 1, "the zone resolved");
+    assert_eq!(zone_requests(&mock), (1, 0));
+    mock.log().clear();
+    mock.control().edit_soa(ZONE, |soa| {
+        soa.rname = "first\\.last.example.org.".into();
+        soa.minimum = 300;
+    });
+    let read = client.get_soa(&zone()).await.unwrap();
+    assert_eq!(
+        read.rname,
+        Some(TargetName::parse("first\\.last.example.org.").unwrap())
+    );
+    assert_eq!(read.minimum, Some(300));
+    assert_eq!(zone_requests(&mock), (1, 0));
+    assert_eq!(
+        mock.log().count(Some("GET"), ZONES),
+        0,
+        "the identifier cached"
+    );
+
+    // The zone created again under another identifier: the cached one answers 404.
+    mock.control().recreate_zone(ZONE);
+    mock.log().clear();
+    assert_eq!(client.get_soa(&zone()).await.unwrap().minimum, Some(300));
+    assert_eq!(zone_requests(&mock), (2, 0));
+
+    let e = client.get_soa(&dn("missing.example")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+
+    mock.faults().push(
+        Fault::on("GET", "/public-dns/v2/dns/*")
+            .when(|r| r.path != ZONES)
+            .respond(200, r#"{"zone":"example.org","status":"active"}"#),
+    );
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+}
+
+/// RNAME, the one offered field, is written as the address alone (`Dns_Update`) and read back;
+/// a dot inside the local part travels as an escaped dot of the label; a repeat is `Unchanged`
+/// with one read and no write. Nothing else of the SOA changes.
+#[tokio::test]
+async fn vk_cloud_update_soa_fields() {
+    let (mock, client) = setup().await;
+    let caps = ProviderId::VkCloud.meta().capabilities;
+    assert_eq!(caps.soa_fields, [SoaField::Rname]);
+    for (rname, address) in [
+        ("hostmaster.example.org.", "hostmaster@example.org"),
+        ("first\\.last.example.org.", "first.last@example.org"),
+    ] {
+        let update = rname_update(rname);
+        mock.log().clear();
+        assert_eq!(
+            client.update_soa(&zone(), &update).await.unwrap(),
+            SetOutcome::Replaced,
+            "{rname}"
+        );
+        assert_eq!(zone_requests(&mock), (2, 1), "{rname}");
+        let put = mock
+            .log()
+            .entries()
+            .into_iter()
+            .find(|r| r.method == Method::PUT)
+            .unwrap();
+        assert_eq!(
+            put.body_json().unwrap(),
+            serde_json::json!({ "soa_admin_email": address })
+        );
+        let read = client.get_soa(&zone()).await.unwrap();
+        assert_eq!(
+            read,
+            SoaFields {
+                rname: update.rname.clone(),
+                ..seeded_soa()
+            }
+        );
+        mock.log().clear();
+        assert_eq!(
+            client.update_soa(&zone(), &update).await.unwrap(),
+            SetOutcome::Unchanged
+        );
+        assert_eq!(zone_requests(&mock), (1, 0));
+    }
+}
+
+/// Refused before any request: every field but RNAME, an empty update, an RNAME without a
+/// domain or with an octet outside the mapped set, an address shorter than 5 characters. A
+/// refusal of the write is `Rejected`, a `404` `ZoneNotFound`; a failed write is sent once.
+#[tokio::test]
+async fn vk_cloud_update_soa_refusals() {
+    let (mock, client) = setup().await;
+    for field in SoaField::ALL.into_iter().filter(|f| *f != SoaField::Rname) {
+        let mut update = SoaFields::default();
+        match field {
+            SoaField::Mname => update.mname = Some(TargetName::parse("ns.example.net.").unwrap()),
+            SoaField::Serial => update.serial = Some(2),
+            SoaField::Refresh => update.refresh = Some(3600),
+            SoaField::Retry => update.retry = Some(600),
+            SoaField::Expire => update.expire = Some(604_800),
+            SoaField::Minimum => update.minimum = Some(300),
+            SoaField::Ttl => update.ttl = Some(RrsetTtl::from_secs(3600).unwrap()),
+            SoaField::Rname => panic!("RNAME is offered"),
+        }
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(
+            e.unsupported_part(),
+            Some(zonewright::OperationPart::SoaField(field)),
+            "{e:?}"
+        );
+    }
+    let e = client
+        .update_soa(&zone(), &SoaFields::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    for rname in [
+        "hostmaster.",
+        "we\\032ird.example.org.",
+        "a\\@b.example.org.",
+        "a.b.",
+    ] {
+        let e = client
+            .update_soa(&zone(), &rname_update(rname))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{rname}: {e:?}");
+    }
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+
+    let update = rname_update("hostmaster.example.org.");
+    for (status, kind) in [(400, ErrorKind::Rejected), (409, ErrorKind::Rejected)] {
+        mock.faults().push(
+            Fault::on("PUT", "/public-dns/v2/dns/*").respond(status, r#"{"error":"refused"}"#),
+        );
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(e.kind(), kind, "{status}: {e:?}");
+    }
+    mock.faults()
+        .push(Fault::on("PUT", "/public-dns/v2/dns/*").respond(404, r#"{"error":"not found"}"#));
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+    mock.log().clear();
+    mock.faults()
+        .push(Fault::on("PUT", "/public-dns/v2/dns/*").respond(500, r#"{"error":"internal"}"#));
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(zone_requests(&mock).1, 1, "a write is sent once");
+    assert_eq!(
+        mock.control().soa(ZONE).unwrap().rname,
+        "admin.example.test."
+    );
+}
+
+/// A provider that answers the write with success and keeps the old address is found by the
+/// read after the write: `Rejected`, `maybe_applied`.
+#[tokio::test]
+async fn vk_cloud_update_soa_read_back() {
+    let (mock, client) = setup().await;
+    mock.control().keep_admin_email(true);
+    let e = client
+        .update_soa(&zone(), &rname_update("hostmaster.example.org."))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(zone_requests(&mock), (2, 1));
+}
+
+/// The SOA steps of the apex test through `client` at `zone`: the fields
+/// read; RNAME changed to `hostmaster-zw-<tag>` of the zone, read back, and repeated as
+/// `Unchanged` with one read of the zone and no write; the other fields and an apex NS write
+/// refused without a request (`NOT APPLICABLE`). `requests` counts every request so far;
+/// `zone_requests` the reads and writes of the zone's own path.
+// The output of a live run is its record.
+/// The steps of the apex test against the mock (`common::apex::twin`), and the restore of the
+/// live test after a body that stopped half-way.
+#[tokio::test]
+async fn vk_cloud_apex_steps_hold_against_the_mock() {
+    let (mock, client) = setup().await;
+    let log = mock.log().clone();
+    common::apex::twin(&client, &zone(), move || log.len()).await;
+}
+
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
 /// The connection check, the zone listing and the record listing (`common::live::read_only`);
@@ -5560,6 +5792,23 @@ async fn vk_cloud_assumptions_steps_hold_against_the_mock() {
         })
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// The apex test in the throwaway zone the maintainer names in `ZONEWRIGHT_LIVE_VK_CLOUD_APEX_ZONE`
+/// (`common::live::apex`): refused when it equals, contains or lies within the zone of the series,
+/// or when the public DNS delegates it; the steps of `common::apex::apex_steps`; everything they
+/// changed put back afterwards, also when the body failed. RNAME, the one offered field
+/// (`soa_admin_email`); every other field and the apex NS rrset are refused before any request (NOT
+/// APPLICABLE). No throwaway zone at VK Cloud is known yet (creation documented, payment and
+/// delegation not stated), and no run exists: about 10 requests, a few seconds (an estimate). NOT
+/// COVERED: the SOA as the name servers serve it.
+///
+/// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`, section
+/// 4, rule 5).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_vk_cloud_apex() {
+    common::live::apex(ProviderId::VkCloud).await;
 }
 
 // ---- Served over DNS ---------------------------------------------------------------------------

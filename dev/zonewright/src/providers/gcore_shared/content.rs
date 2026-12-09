@@ -144,11 +144,7 @@ use serde_json::Value;
 
 use super::TxtForm;
 use crate::name::TargetName;
-use crate::record::{Caa, Mx, RecordData, RecordType, Srv, SvcParam, Svcb, Txt};
-
-/// DS, which has no constant of its own: the crate holds it as RFC 3597 data (design section
-/// 4.7).
-const DS: RecordType = RecordType::from_code(43);
+use crate::record::{Caa, Ds, Mx, RecordData, RecordType, Srv, SvcParam, Svcb, Txt};
 
 /// Most octets of a TXT string the client writes: one character-string (RFC 1035 section 3.3).
 const MAX_STRING: usize = 255;
@@ -309,7 +305,7 @@ pub(super) fn read(form: TxtForm, rtype: RecordType, content: &[Value]) -> Recor
             _ => None,
         },
         RecordType::HTTPS | RecordType::SVCB => read_svcb(rtype, content),
-        rtype if rtype == DS => read_ds(content),
+        RecordType::DS => read_ds(content),
         _ => content
             .iter()
             .map(element)
@@ -394,42 +390,41 @@ fn caa_value(value: &[u8]) -> Option<String> {
 }
 
 /// DS content (module documentation): the key tag, the algorithm, the digest type and the digest
-/// in hexadecimal, as RFC 4034 section 5 data.
+/// in hexadecimal, as the core's DS data (RFC 4034 section 5).
 fn read_ds(content: &[Value]) -> Option<RecordData> {
     let [tag, algorithm, digest_type, Value::String(digest)] = content else {
         return None;
     };
-    let mut wire = Vec::new();
-    wire.extend_from_slice(&u16::try_from(number(tag)?).ok()?.to_be_bytes());
-    wire.push(u8::try_from(number(algorithm)?).ok()?);
-    wire.push(u8::try_from(number(digest_type)?).ok()?);
-    if digest.is_empty() || digest.len() % 2 != 0 {
+    if digest.is_empty() || digest.len() % 2 != 0 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
-    for pair in digest.as_bytes().chunks(2) {
-        let pair = std::str::from_utf8(pair).ok()?;
-        wire.push(u8::from_str_radix(pair, 16).ok()?);
+    let digest = digest
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    Ds {
+        key_tag: u16::try_from(number(tag)?).ok()?,
+        algorithm: u8::try_from(number(algorithm)?).ok()?,
+        digest_type: u8::try_from(number(digest_type)?).ok()?,
+        digest,
     }
-    RecordData::from_wire(DS, &wire).ok()
+    .to_data()
+    .ok()
 }
 
 /// DS data as content: four elements, the digest in lower-case hexadecimal.
 fn write_ds(data: &RecordData) -> Option<Vec<Value>> {
-    let wire = data.to_wire(DS).ok()?;
-    let [tag_hi, tag_lo, algorithm, digest_type, digest @ ..] = wire.as_slice() else {
-        return None;
-    };
-    if digest.is_empty() {
-        return None;
-    }
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
+    let ds = Ds::from_data(data).ok()?;
+    let mut hex = String::with_capacity(ds.digest.len() * 2);
+    for byte in &ds.digest {
         let _ = write!(hex, "{byte:02x}");
     }
     Some(vec![
-        Value::from(u16::from_be_bytes([*tag_hi, *tag_lo])),
-        Value::from(*algorithm),
-        Value::from(*digest_type),
+        Value::from(ds.key_tag),
+        Value::from(ds.algorithm),
+        Value::from(ds.digest_type),
         Value::String(hex),
     ])
 }
@@ -502,7 +497,7 @@ pub(super) fn write(form: TxtForm, rtype: RecordType, data: &RecordData) -> Opti
             Some(vec![Value::String(write_txt(form, &txt)?)])
         }
         RecordType::HTTPS | RecordType::SVCB => write_svcb(data),
-        rtype if rtype == DS => write_ds(data),
+        RecordType::DS => write_ds(data),
         _ => None,
     }
 }
@@ -512,7 +507,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{TxtForm, read, read_txt, write, write_txt};
-    use crate::record::{RecordData, RecordType, Txt};
+    use crate::record::{Ds, RecordData, RecordType, Txt};
 
     fn content(value: Value) -> Vec<Value> {
         match value {
@@ -806,7 +801,7 @@ mod tests {
             RecordData::parse(RecordType::SVCB, "1 svc.example.net. alpn=h2").unwrap()
         );
         // DS: four elements; the digest in either case reads the same.
-        let ds = super::DS;
+        let ds = RecordType::DS;
         let digest = "2bb183af5f22588179a53b0a98631fad1a292118bd0b6e4c3e3ac58e0f2c42b0";
         let lower = read(
             TxtForm::Escaped,
@@ -820,6 +815,16 @@ mod tests {
         );
         assert!(lower.is_canonical(), "{lower:?}");
         assert_eq!(lower, upper);
+        // The core's DS data (decision 146): its text and its typed view.
+        assert_eq!(
+            lower,
+            RecordData::parse(RecordType::DS, &format!("12345 13 2 {digest}")).unwrap()
+        );
+        assert_eq!(Ds::from_data(&lower).unwrap().key_tag, 12345);
+        // A digest with a sign or an odd length is not DS content.
+        for bad in [json!([1, 13, 2, "+a"]), json!([1, 13, 2, "abc"])] {
+            assert!(!read(TxtForm::Escaped, ds, &content(bad)).is_canonical());
+        }
         assert_eq!(
             write(TxtForm::Escaped, ds, &lower).map(Value::Array),
             Some(json!([12345, 13, 2, digest]))

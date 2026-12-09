@@ -135,13 +135,21 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // Not offered (design section 4.4): TXT records in the kept reading, which no run has
+    // observed (a first live run decides).
     txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
+    // The SOA is the rrset `@` of type `SOA`, read like any rrset (design section 3.10; the
+    // client's `soa.rs`). No source says that a change of it is taken, so it is not written.
+    get_soa: true,
     update_soa: false,
     soa_fields: &[],
     soa_fields_by_plan: &[],
-    soa_serial: SoaSerial::Unknown,
+    // "For zones in primary mode, Hetzner automatically increases the `SOA` record serial
+    // number. As convention, a `YYYYMMDDnn` format with incrementing `nn` is used." (the
+    // reference, <https://docs.hetzner.cloud/cloud.spec.json>, tag Zones, section "SOA
+    // Serial").
+    soa_serial: SoaSerial::Provider,
+    // Not writable: no source says whether the API accepts a change of the
+    // NS rrset at the apex, which it creates with the zone.
     apex_ns: ApexNs::NotWritable,
 };

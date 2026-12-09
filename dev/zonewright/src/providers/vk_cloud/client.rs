@@ -360,17 +360,25 @@ impl Provider for VkCloud {
             .await
     }
 
+    /// The SOA fields of the zone (`GET /v2/dns/{DnsUuid}`, `soa.rs`): MNAME
+    /// (`soa_primary_dns`), RNAME (`soa_admin_email` as a name), SERIAL, REFRESH, RETRY, EXPIRE
+    /// and MINIMUM (`soa_ttl`). The TTL of the SOA rrset (no member) is `None`.
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        Call::get_soa(zone)
+            .observe(self, || crate::soa::get_soa(self, zone))
+            .await
     }
 
+    /// Changes RNAME, the one SOA field the API's update carries (`PUT /v2/dns/{DnsUuid}` with
+    /// `soa_admin_email`), as an e-mail address: the first label is the local part.
     async fn update_soa(
         &self,
         zone: &DomainName,
         update: &crate::record::SoaFields,
     ) -> Result<SetOutcome, Error> {
-        let _ = update;
-        Call::update_soa(zone).unsupported(self).await
+        Call::update_soa(zone)
+            .observe(self, || crate::soa::update_soa(self, zone, update))
+            .await
     }
 }
 

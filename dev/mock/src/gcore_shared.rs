@@ -68,12 +68,28 @@
 //! ([`Flavor::txt_escapes`]). A name has non-empty labels and may end with a dot. Any other type
 //! is checked only for being a non-empty array.
 //!
+//! The zone's settings (`GET` and `PUT /v2/zones/{name}`, `OutputZone` and `InputZone` in both
+//! specs) carry the zone's SOA (`crate::soa::ZoneSoa`): `primary_server`, `contact` (answered
+//! in the name form of EdgeCenter's example, `support.edgecenter.online.`), `serial`, `refresh`,
+//! `retry`, `expiry` and `nx_ttl`. A `PUT` sets each of them it carries and `enabled` and `meta`,
+//! and answers `200` with `{}` (both specs list `200`; the body is invented). Invented, because
+//! neither spec says it: a member outside the flavor's `InputZone` is `400`, as is a body without
+//! `name` (and, at EdgeCenter, `idn_name`, which its spec marks required) or with another zone's
+//! name; a member the request leaves out keeps its value; the serial changes only when a request
+//! names it ([`SerialPolicy::SetByRequest`]); a new zone's timers are the EdgeCenter spec's
+//! examples. A changed `primary_server` on a plan that does not allow it
+//! ([`Control::set_can_edit_primary_ns`]) is answered `200` and the server kept: an assumption
+//! from the warning "Your primary server has been set to default.", which Gcore's Terraform guide
+//! quotes as an answer of the API; not observed. The SOA is published at the zone's name, so a
+//! `link` serves it.
+//!
 //! Error texts are invented, except those of Gcore's observed answers.
 
 // Handlers return finished HTTP answers as their error values and hand them straight to axum;
 // boxing them would only add noise.
 #![allow(clippy::result_large_err)]
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -86,6 +102,7 @@ use axum::routing::get;
 use serde_json::{Map, Value, json};
 
 use crate::changes::{Changes, Origin, Published};
+use crate::soa::{SerialPolicy, ZoneSoa};
 use crate::{Faults, MockServer, RequestLog};
 
 /// Path of the DNS API below the server's base URL.
@@ -123,6 +140,14 @@ pub(crate) struct Flavor {
     /// more than 4000 characters is refused; an SVCB target is stored with the trailing dot; the
     /// texts of `401` are Gcore's. Otherwise the mock's own answers (EdgeCenter's).
     pub(crate) gcore_observed: bool,
+    /// The members of `InputZone`, the body of a zone's `PUT`: anything else is `400`.
+    pub(crate) zone_input: &'static [&'static str],
+    /// `InputZone` members a `PUT` must carry.
+    pub(crate) zone_required: &'static [&'static str],
+    /// The zone's answer carries `idn_name` (EdgeCenter's `OutputZone`).
+    pub(crate) idn_name: bool,
+    /// The primary name server of a new zone's SOA.
+    pub(crate) primary_server: &'static str,
 }
 
 /// The state the mock starts from.
@@ -203,12 +228,25 @@ struct Inner {
     paging: Paging,
     next_id: u64,
     changes: Changes,
-    txt_escapes: bool,
+    flavor: &'static Flavor,
+    /// The SOA of each zone, by zone name, kept as the zone's settings.
+    soas: BTreeMap<String, ZoneSoa>,
+    /// The `meta` member of each zone that a `PUT` set.
+    metas: BTreeMap<String, Value>,
+    /// The plan lets the primary name server be edited (`can_edit_primary_ns`).
+    can_edit_primary_ns: bool,
 }
 
 impl Inner {
-    fn new(seed: Seed, changes: Changes, txt_escapes: bool) -> Inner {
+    fn new(seed: Seed, changes: Changes, flavor: &'static Flavor) -> Inner {
         Inner {
+            soas: seed
+                .zones
+                .iter()
+                .map(|name| (plain(name), new_soa(flavor, &plain(name))))
+                .collect(),
+            metas: BTreeMap::new(),
+            can_edit_primary_ns: true,
             original: seed.clone(),
             zones: seed
                 .zones
@@ -224,7 +262,7 @@ impl Inner {
             paging: Paging::Total,
             next_id: 0,
             changes,
-            txt_escapes,
+            flavor,
         }
     }
 
@@ -238,13 +276,16 @@ impl Inner {
         let mut out = Published::new();
         for zone in &self.zones {
             out.zone(&zone.name);
+            if let Some(soa) = self.soas.get(&zone.name) {
+                soa.publish(&mut out, &zone.name);
+            }
         }
         for rrset in &self.rrsets {
             let values = rrset
                 .records
                 .iter()
                 .filter(|r| r.enabled)
-                .filter_map(|r| zone_file_text(&rrset.rtype, &r.content, self.txt_escapes))
+                .filter_map(|r| zone_file_text(&rrset.rtype, &r.content, self.flavor.txt_escapes))
                 .collect();
             out.rrset(
                 &rrset.zone,
@@ -257,7 +298,23 @@ impl Inner {
         out
     }
 
-    fn report(&self, before: &Published, origin: Origin) {
+    /// Reports what changed since `before`. A zone whose records changed is a changed zone to
+    /// its SOA's serial policy ([`ZoneSoa::zone_changed`]).
+    fn report(&mut self, before: &Published, origin: Origin) {
+        let after = self.published();
+        let records = |published: &Published, zone: &str| -> Vec<String> {
+            published
+                .rrsets
+                .iter()
+                .filter(|change| change.zone == zone && change.rtype != "SOA")
+                .map(|change| format!("{} {} {:?}", change.name, change.rtype, change.rrset))
+                .collect()
+        };
+        for (zone, soa) in &mut self.soas {
+            if records(before, zone) != records(&after, zone) {
+                soa.zone_changed();
+            }
+        }
         self.changes.emit_diff(before, &self.published(), origin);
     }
 
@@ -302,18 +359,14 @@ pub(crate) async fn start(
     flavor: &'static Flavor,
 ) -> (MockServer, Control) {
     let changes = Changes::new();
-    let state = Arc::new(Mutex::new(Inner::new(
-        seed,
-        changes.clone(),
-        flavor.txt_escapes,
-    )));
+    let state = Arc::new(Mutex::new(Inner::new(seed, changes.clone(), flavor)));
     let app = App {
         state: state.clone(),
         flavor,
     };
     let router = Router::new()
         .route("/dns/v2/zones", get(zones_list))
-        .route("/dns/v2/zones/{zone}", get(zone_get))
+        .route("/dns/v2/zones/{zone}", get(zone_get).put(zone_update))
         .route("/dns/v2/zones/{zone}/rrsets", get(rrsets_list))
         .route(
             "/dns/v2/zones/{zone}/{name}/{rtype}",
@@ -355,7 +408,7 @@ impl Control {
         self.faults.clear();
         self.change(|inner| {
             let seed = inner.original.clone();
-            *inner = Inner::new(seed, inner.changes.clone(), inner.txt_escapes);
+            *inner = Inner::new(seed, inner.changes.clone(), inner.flavor);
         });
         self.log.clear();
     }
@@ -368,8 +421,11 @@ impl Control {
     /// Adds an empty zone.
     pub fn insert_zone(&self, name: &str) {
         self.change(|inner| {
+            let name = plain(name);
+            let soa = new_soa(inner.flavor, &name);
+            inner.soas.insert(name.clone(), soa);
             inner.zones.push(Zone {
-                name: plain(name),
+                name,
                 enabled: true,
             });
         });
@@ -381,6 +437,8 @@ impl Control {
         self.change(|inner| {
             inner.zones.retain(|z| z.name != name);
             inner.rrsets.retain(|r| r.zone != name);
+            inner.soas.remove(&name);
+            inner.metas.remove(&name);
         });
     }
 
@@ -409,6 +467,35 @@ impl Control {
     /// The default and largest page of a listing from now on.
     pub fn set_page_size(&self, size: usize) {
         lock(&self.state).seed.page_size = size;
+    }
+
+    /// The SOA of zone `name`, kept as the zone's settings.
+    pub fn soa(&self, name: &str) -> Option<ZoneSoa> {
+        lock(&self.state).soas.get(&plain(name)).cloned()
+    }
+
+    /// Changes the SOA of zone `name` with `f`, as the provider or another writer would; the
+    /// change is published.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such zone.
+    pub fn edit_soa(&self, name: &str, f: impl FnOnce(&mut ZoneSoa)) {
+        let name = plain(name);
+        self.change(|inner| {
+            let soa = inner
+                .soas
+                .get_mut(&name)
+                .unwrap_or_else(|| panic!("no zone {name}"));
+            f(soa);
+        });
+    }
+
+    /// Whether the plan lets the primary name server be edited from now on
+    /// (`can_edit_primary_ns`, true unless set). When it does not, a zone's `PUT` that changes
+    /// `primary_server` is answered `200` and the server is kept (module documentation).
+    pub fn set_can_edit_primary_ns(&self, allowed: bool) {
+        lock(&self.state).can_edit_primary_ns = allowed;
     }
 
     /// Every rrset.
@@ -659,15 +746,43 @@ fn page<T>(
     Ok(items.into_iter().skip(offset).take(limit).collect())
 }
 
-fn zone_json(zone: &Zone) -> Value {
-    json!({
+/// The SOA of a new zone: the flavor's primary name server, `hostmaster` at the zone, the timers
+/// of the EdgeCenter spec's examples (`refresh` 5400, `retry` 3600, `expiry` 1209600, `nx_ttl`
+/// 600; `OutputZone`), and a serial set only by a request that names it (invented: neither spec
+/// says who moves it).
+fn new_soa(flavor: &Flavor, zone: &str) -> ZoneSoa {
+    let mut soa = ZoneSoa::new(
+        flavor.primary_server,
+        &format!("hostmaster.{zone}."),
+        SerialPolicy::SetByRequest,
+    );
+    soa.refresh = 5400;
+    soa.retry = 3600;
+    soa.expire = 1_209_600;
+    soa.minimum = 600;
+    soa
+}
+
+fn zone_json(inner: &Inner, zone: &Zone) -> Value {
+    let mut out = json!({
         "name": zone.name,
         "enabled": zone.enabled,
-        "contact": "hostmaster@example.org",
-        "serial": 1,
-        "nx_ttl": 300,
-        "meta": {}
-    })
+        "meta": inner.metas.get(&zone.name).cloned().unwrap_or_else(|| json!({})),
+    });
+    if inner.flavor.idn_name {
+        out["idn_name"] = json!(zone.name);
+    }
+    if let Some(soa) = inner.soas.get(&zone.name) {
+        // `contact` in the form of EdgeCenter's example (`support.edgecenter.online.`).
+        out["primary_server"] = json!(soa.mname);
+        out["contact"] = json!(soa.rname);
+        out["serial"] = json!(soa.serial);
+        out["refresh"] = json!(soa.refresh);
+        out["retry"] = json!(soa.retry);
+        out["expiry"] = json!(soa.expire);
+        out["nx_ttl"] = json!(soa.minimum);
+    }
+    out
 }
 
 fn rrset_json(rrset: &Rrset, flavor: &Flavor) -> Value {
@@ -711,7 +826,7 @@ async fn zones_list(
         return response;
     }
     let inner = lock(&app.state);
-    let all: Vec<Value> = inner.zones.iter().map(zone_json).collect();
+    let all: Vec<Value> = inner.zones.iter().map(|z| zone_json(&inner, z)).collect();
     let (page_size, paging) = (inner.seed.page_size, inner.paging);
     drop(inner);
     listing("zones", all, &pairs, page_size, paging)
@@ -725,14 +840,137 @@ async fn zone_get(
     if let Err(response) = authorize(&app, &headers) {
         return response;
     }
-    let found = lock(&app.state).zone(&zone).cloned();
-    match found {
-        None => not_found("zone not found"),
-        Some(zone) if app.flavor.zone_wrapped => {
-            axum::Json(json!({ "zone": zone_json(&zone) })).into_response()
-        }
-        Some(zone) => axum::Json(zone_json(&zone)).into_response(),
+    let inner = lock(&app.state);
+    let Some(zone) = inner.zone(&zone) else {
+        return not_found("zone not found");
+    };
+    let answer = zone_json(&inner, zone);
+    if app.flavor.zone_wrapped {
+        axum::Json(json!({ "zone": answer })).into_response()
+    } else {
+        axum::Json(answer).into_response()
     }
+}
+
+/// The members of a zone's `PUT` that the mock keeps.
+struct ZoneUpdate {
+    enabled: Option<bool>,
+    primary_server: Option<String>,
+    contact: Option<String>,
+    serial: Option<u32>,
+    refresh: Option<u32>,
+    retry: Option<u32>,
+    expiry: Option<u32>,
+    nx_ttl: Option<u32>,
+}
+
+impl ZoneUpdate {
+    /// The members of `request`, checked: numbers that an SOA field holds, names as non-empty
+    /// strings, `enabled` a boolean.
+    fn parse(request: &Map<String, Value>) -> Result<ZoneUpdate, Response> {
+        let number = |key: &str| -> Result<Option<u32>, Response> {
+            match request.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .map(Some)
+                    .ok_or_else(|| bad_request("an SOA field must be an unsigned integer")),
+            }
+        };
+        let text = |key: &str| -> Result<Option<String>, Response> {
+            match request.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) if !text.is_empty() => Ok(Some(text.clone())),
+                Some(_) => Err(bad_request("a name field of the zone must be a string")),
+            }
+        };
+        Ok(ZoneUpdate {
+            enabled: match request.get("enabled") {
+                None => None,
+                Some(Value::Bool(flag)) => Some(*flag),
+                Some(_) => return Err(bad_request("enabled must be a boolean")),
+            },
+            primary_server: text("primary_server")?,
+            contact: text("contact")?,
+            serial: number("serial")?,
+            refresh: number("refresh")?,
+            retry: number("retry")?,
+            expiry: number("expiry")?,
+            nx_ttl: number("nx_ttl")?,
+        })
+    }
+}
+
+/// `PUT /v2/zones/{name}`: the zone's settings, the SOA among them (module documentation).
+async fn zone_update(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(zone): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    if let Err(response) = authorize(&app, &headers) {
+        return response;
+    }
+    let mut inner = lock(&app.state);
+    if inner.zone(&zone).is_none() {
+        return not_found("zone not found");
+    }
+    let Ok(Value::Object(request)) = serde_json::from_slice::<Value>(&bytes) else {
+        return bad_request("malformed request body");
+    };
+    if request
+        .keys()
+        .any(|k| !app.flavor.zone_input.contains(&k.as_str()))
+    {
+        return bad_request("unexpected field in the zone");
+    }
+    if app
+        .flavor
+        .zone_required
+        .iter()
+        .any(|k| !request.contains_key(*k))
+    {
+        return bad_request("a required field of the zone is missing");
+    }
+    if request.get("name").and_then(Value::as_str).map(plain) != Some(zone.clone()) {
+        return bad_request("the zone name does not match the path");
+    }
+    let update = match ZoneUpdate::parse(&request) {
+        Ok(update) => update,
+        Err(response) => return response,
+    };
+    let before = inner.published();
+    let can_edit_primary_ns = inner.can_edit_primary_ns;
+    if let Some(soa) = inner.soas.get_mut(&zone) {
+        if let Some(primary) = update.primary_server
+            && can_edit_primary_ns
+        {
+            soa.mname = if primary.ends_with('.') {
+                primary
+            } else {
+                format!("{primary}.")
+            };
+        }
+        if let Some(contact) = update.contact {
+            soa.rname = contact;
+        }
+        soa.refresh = update.refresh.unwrap_or(soa.refresh);
+        soa.retry = update.retry.unwrap_or(soa.retry);
+        soa.expire = update.expiry.unwrap_or(soa.expire);
+        soa.minimum = update.nx_ttl.unwrap_or(soa.minimum);
+        soa.updated(update.serial);
+    }
+    if let Some(meta) = request.get("meta") {
+        inner.metas.insert(zone.clone(), meta.clone());
+    }
+    if let Some(enabled) = update.enabled {
+        for z in inner.zones.iter_mut().filter(|z| z.name == zone) {
+            z.enabled = enabled;
+        }
+    }
+    inner.report(&before, Origin::Api);
+    (StatusCode::OK, axum::Json(json!({}))).into_response()
 }
 
 async fn rrsets_list(

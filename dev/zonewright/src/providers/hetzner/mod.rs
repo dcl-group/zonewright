@@ -5,10 +5,10 @@
 //! `HetznerConfig` and credentials `HetznerCredentials`, is compiled with the cargo feature
 //! `hetzner`.
 //!
-//! This version offers `check`, `list_zones`, the TXT value operations and the record-level
-//! operations. The TXT value operations accept plain values only. They use the API's
-//! value-level actions, so they add one value and remove only the values that equal ours and
-//! never write a foreign one (see
+//! This version offers `check`, `list_zones`, the TXT value operations, the record-level
+//! operations and `get_soa`, which reads the zone's SOA rrset (the SOA is not written). The TXT
+//! value operations accept plain values only. They use the API's value-level actions, so they add
+//! one value and remove only the values that equal ours and never write a foreign one (see
 //! [`ValueGuarantee::PerValue`](crate::ValueGuarantee::PerValue)). The record-level operations
 //! read an rrset and then create it or replace its records in one request; the API checks no
 //! condition, so a change made by another process in between is overwritten (see
@@ -29,6 +29,8 @@ mod config;
 mod records;
 #[cfg(feature = "hetzner")]
 mod rrset;
+#[cfg(feature = "hetzner")]
+mod soa;
 #[cfg(feature = "hetzner")]
 mod txt;
 

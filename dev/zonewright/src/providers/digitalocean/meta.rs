@@ -169,7 +169,11 @@ const CAPABILITIES: Capabilities = Capabilities {
     staged_changes: false,
     provider_added_records: &[],
     // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // provider): TXT records in the kept reading (the API carries a value as one string,
+    // observed 2026-12-06/07); the SOA, which the API's type table says "Can only have ttl
+    // changed" and whose listed form (`data` 1800, observed on 2026-12-08) does not say which
+    // TTL that is; and writes of the apex NS rrset, whose rules no source states. Both wait for
+    // the probe in a throwaway zone.
     txt_boundaries: TxtBoundarySupport::NotKept,
     get_soa: false,
     update_soa: false,

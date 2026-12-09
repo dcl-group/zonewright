@@ -5,7 +5,8 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations for the types whose content form a source establishes (the shared
-//! `content.rs` gives the sources), and the TXT value operations on plain values.
+//! `content.rs` gives the sources), the TXT value operations on plain values, and the SOA as the
+//! zone's settings (the shared `soa.rs`).
 
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use crate::meta::{
     ApexNs, Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
     SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet, ValueGuarantee,
 };
-use crate::record::RecordType;
+use crate::record::{RecordType, SoaField};
 
 /// The metadata of EdgeCenter.
 pub(crate) static META: ProviderMeta = ProviderMeta {
@@ -130,13 +131,32 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // TXT records in the kept reading are not offered (design section 4.4): the API carries one
+    // string per record (`content`, the EdgeCenter spec), and nothing was observed.
     txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
-    update_soa: false,
-    soa_fields: &[],
-    soa_fields_by_plan: &[],
+    // The SOA as the zone's settings (design section 3.10, from documentation; the shared
+    // `soa.rs` gives the sources): `GET` and `PUT /v2/zones/{name}` (the EdgeCenter spec,
+    // `OutputZone` and `InputZone`). Not observed against the live API.
+    get_soa: true,
+    update_soa: true,
+    // `primary_server`, `serial`, `refresh`, `retry`, `expiry` and `nx_ttl` (`InputZone`).
+    // Not RNAME: `contact` is described as an e-mail address with a name as its example, and
+    // its form is not established. Not the TTL: the zone has no member for it.
+    soa_fields: &[
+        SoaField::Mname,
+        SoaField::Serial,
+        SoaField::Refresh,
+        SoaField::Retry,
+        SoaField::Expire,
+        SoaField::Minimum,
+    ],
+    // `can_edit_primary_ns` of `GET /v2/tarifflimits` ("Indicates whether the primary name
+    // server can be edited", the EdgeCenter spec, `RemainingLimitsForClientResponse`).
+    soa_fields_by_plan: &[SoaField::Mname],
+    // Neither the spec nor the knowledge base says whether the provider moves the serial
+    // (`serial`: "Zone serial number or a zone update timestamp").
     soa_serial: SoaSerial::Unknown,
+    // Not writable: no source says whether the zone's NS rrset at the
+    // apex can be replaced.
     apex_ns: ApexNs::NotWritable,
 };

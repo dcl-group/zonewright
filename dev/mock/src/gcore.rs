@@ -90,6 +90,26 @@ pub(crate) static FLAVOR: Flavor = Flavor {
     zero_ttl_is_default: true,
     max_ttl: 2_147_483_647,
     gcore_observed: true,
+    // `InputZone` of the Gcore spec; `name` is its one required member.
+    zone_input: &[
+        "contact",
+        "enabled",
+        "expiry",
+        "meta",
+        "name",
+        "nx_ttl",
+        "primary_server",
+        "refresh",
+        "retry",
+        "serial",
+    ],
+    zone_required: &["name"],
+    idn_name: false,
+    // The default NS of a new zone: "Gcore automatically adds the default NS records for
+    // `ns1.gcorelabs.net` and `ns2.gcdn.services`"
+    // (<https://docs.gcore.com/dns/manage-a-dns-zone>); its SOA's primary server is not
+    // documented, and the first is taken.
+    primary_server: "ns1.gcorelabs.net.",
 };
 
 /// A running Gcore mock. Dereferences to its [`MockServer`] for the request log and the fault

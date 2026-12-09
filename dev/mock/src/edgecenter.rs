@@ -74,6 +74,24 @@ pub(crate) static FLAVOR: Flavor = Flavor {
     zero_ttl_is_default: false,
     max_ttl: u32::MAX,
     gcore_observed: false,
+    // `InputZone` of the EdgeCenter spec, with `name` and `idn_name` required.
+    zone_input: &[
+        "contact",
+        "enabled",
+        "expiry",
+        "idn_name",
+        "meta",
+        "name",
+        "nx_ttl",
+        "primary_server",
+        "refresh",
+        "retry",
+        "serial",
+    ],
+    zone_required: &["name", "idn_name"],
+    idn_name: true,
+    // `OutputZone.primary_server`, the example of the EdgeCenter spec.
+    primary_server: "ns1.edgedns.online.",
 };
 
 /// A running EdgeCenter mock. Dereferences to its [`MockServer`] for the request log and the

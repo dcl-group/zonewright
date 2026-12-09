@@ -55,6 +55,19 @@
 //!   extra ones); its values are checked as a create's are;
 //! - error bodies are `{"error": {"code", "message"}}`; error texts are invented.
 //!
+//! The zone's SOA (`crate::soa::ZoneSoa`), from the OpenAPI (read on 2026-12-09): `GET
+//! /v2/dns/{DnsUuid}` answers the zone (`Dns_Get`) with `soa_primary_dns`, `soa_admin_email`,
+//! `soa_serial`, `soa_refresh`, `soa_retry`, `soa_expire` and `soa_ttl` (the negative-caching
+//! TTL, MINIMUM), and `404` for a zone that is not found; `PUT` of the same path takes
+//! `Dns_Update`, whose one member is `soa_admin_email`, and answers `200` with the zone. The
+//! listing carries the same members. Invented: a `PUT` member other than `soa_admin_email` is
+//! `400`, as is an address without `@`, with a space or outside 5 to 255 characters (the bounds
+//! the OpenAPI gives the listing's filter); the address is RNAME with its first label as the
+//! local part (an escaped dot in it a dot), answered without the trailing dot and lowercased; a
+//! new zone's SOA is that of `new_soa`; the serial never changes (the update cannot name it);
+//! [`Control::keep_admin_email`] makes a `PUT` keep the address (a fault model). The SOA is
+//! published at the zone's name.
+//!
 //! One documented rule is deliberately not enforced: the OpenAPI describes record names and the
 //! content of CNAME, MX, NS and TXT as "only digits, Latin letters, hyphen and dot", which would
 //! refuse every ACME challenge name (`_acme-challenge`), every wildcard and SRV name and many
@@ -104,6 +117,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::changes::{ChangeSource, Changes, Origin, Published};
+use crate::soa::{SerialPolicy, ZoneSoa};
 use crate::{Faults, MockServer, RequestLog};
 
 /// Path of the DNS API below the server's base URL.
@@ -300,6 +314,11 @@ struct Inner {
     tokens: HashMap<String, IssuedToken>,
     issued: Vec<String>,
     next_id: u64,
+    /// The SOA of each zone, by zone identifier, kept as fields of the zone.
+    soas: HashMap<String, ZoneSoa>,
+    /// A `PUT` of a zone answers success and keeps the administrator's address
+    /// ([`Control::keep_admin_email`]).
+    keep_admin_email: bool,
 }
 
 impl Inner {
@@ -314,9 +333,12 @@ impl Inner {
             tokens: HashMap::new(),
             issued: Vec::new(),
             next_id: 0,
+            soas: HashMap::new(),
+            keep_admin_email: false,
         };
         for zone in &seed.zones {
             let id = inner.new_id();
+            inner.soas.insert(id.clone(), new_soa());
             inner.zones.push(Zone {
                 id,
                 name: bare(&zone.name),
@@ -331,6 +353,9 @@ impl Inner {
         let mut out = Published::new();
         for zone in &self.zones {
             out.zone(&zone.name);
+            if let Some(soa) = self.soas.get(&zone.id) {
+                soa.publish(&mut out, &zone.name);
+            }
         }
         for record in &self.records {
             let Some(zone) = self.zones.iter().find(|z| z.id == record.zone_id) else {
@@ -416,6 +441,7 @@ impl VkCloudMock {
         let router = Router::new()
             .route("/identity/v3/auth/tokens", post(keystone))
             .route("/public-dns/v2/dns/", get(zones_list))
+            .route("/public-dns/v2/dns/{zone}", get(zone_get).put(zone_update))
             .route(
                 "/public-dns/v2/dns/{zone}/{kind}/",
                 get(record_list).post(record_create),
@@ -507,6 +533,7 @@ impl Control {
     pub fn insert_zone(&self, name: &str, project_id: &str) -> String {
         self.change(|inner| {
             let id = inner.new_id();
+            inner.soas.insert(id.clone(), new_soa());
             inner.zones.push(Zone {
                 id: id.clone(),
                 name: bare(name),
@@ -529,6 +556,9 @@ impl Control {
             for zone in inner.zones.iter_mut().filter(|z| z.id == old_id) {
                 zone.id = new_id.clone();
             }
+            if let Some(soa) = inner.soas.remove(&old_id) {
+                inner.soas.insert(new_id.clone(), soa);
+            }
             let moved: Vec<usize> = (0..inner.records.len())
                 .filter(|&i| inner.records[i].zone_id == old_id)
                 .collect();
@@ -540,6 +570,33 @@ impl Control {
             }
             new_id
         })
+    }
+
+    /// The SOA of zone `name`, kept as fields of the zone.
+    pub fn soa(&self, name: &str) -> Option<ZoneSoa> {
+        let id = self.zone_id(name);
+        lock(&self.state).soas.get(&id).cloned()
+    }
+
+    /// Changes the SOA of zone `name` with `f`, as the provider or another writer would; the
+    /// change is published.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such zone.
+    pub fn edit_soa(&self, name: &str, f: impl FnOnce(&mut ZoneSoa)) {
+        let id = self.zone_id(name);
+        self.change(|inner| {
+            if let Some(soa) = inner.soas.get_mut(&id) {
+                f(soa);
+            }
+        });
+    }
+
+    /// From now on a `PUT` of a zone answers success and keeps the administrator's address as
+    /// it was (`true`): a fault model of a provider that keeps another value.
+    pub fn keep_admin_email(&self, keep: bool) {
+        lock(&self.state).keep_admin_email = keep;
     }
 
     /// Every TXT record, in creation order.
@@ -831,25 +888,139 @@ async fn zones_list(State(state): State<Shared>, headers: HeaderMap) -> Response
         .zones
         .iter()
         .filter(|z| z.project_id == project)
-        .map(|z| {
-            let mut value = json!({
-                "tenant": z.project_id,
-                "zone": z.name,
-                "soa_primary_dns": "ns1.example.test",
-                "soa_admin_email": "admin@example.test.",
-                "soa_serial": 1,
-                "soa_refresh": 86400,
-                "soa_retry": 7200,
-                "soa_expire": 3_600_000,
-                "soa_ttl": 86400,
-                "status": "active",
-            });
-            value[key] = json!(z.id);
-            value
-        })
+        .map(|z| zone_json(&inner, z, key))
         .collect();
     drop(inner);
     listing(&state, zones)
+}
+
+/// The SOA of a new zone (invented, from the OpenAPI's examples: `soa_primary_dns`
+/// `ns1.mcs.mail.ru` in the provider's own domain is replaced by a name under `.test`): primary
+/// DNS `ns1.example.test.`, administrator `admin@example.test`, serial 1, refresh 86400, retry
+/// 7200, expire 3600000, `soa_ttl` (MINIMUM) 86400. Its serial changes only when a request names
+/// it, which the API's update cannot.
+fn new_soa() -> ZoneSoa {
+    let mut soa = ZoneSoa::new(
+        "ns1.example.test",
+        "admin.example.test",
+        SerialPolicy::SetByRequest,
+    );
+    soa.refresh = 86_400;
+    soa.retry = 7200;
+    soa.expire = 3_600_000;
+    soa.minimum = 86_400;
+    soa
+}
+
+/// A zone in the form of `Dns_Get` and `Dns_Filter`, the identifier under `key`. The address is
+/// RNAME with its first dot as `@`, without the trailing dot, as the schema's example spells it.
+fn zone_json(inner: &Inner, zone: &Zone, key: &str) -> Value {
+    let mut value = json!({
+        "tenant": zone.project_id,
+        "zone": zone.name,
+        "status": "active",
+    });
+    if let Some(soa) = inner.soas.get(&zone.id) {
+        value["soa_primary_dns"] = json!(soa.mname.strip_suffix('.').unwrap_or(&soa.mname));
+        value["soa_admin_email"] = json!(email_of(&soa.rname));
+        value["soa_serial"] = json!(soa.serial);
+        value["soa_refresh"] = json!(soa.refresh);
+        value["soa_retry"] = json!(soa.retry);
+        value["soa_expire"] = json!(soa.expire);
+        value["soa_ttl"] = json!(soa.minimum);
+    }
+    value[key] = json!(zone.id);
+    value
+}
+
+/// The address of an RNAME in zone-file text: the first label (a `\.` in it a dot) as the
+/// local part, the rest as the domain, without the trailing dot (the mock's mapping, after RFC
+/// 1035 section 8).
+fn email_of(rname: &str) -> String {
+    let rname = rname.strip_suffix('.').unwrap_or(rname);
+    let mut local = String::new();
+    let mut chars = rname.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some((_, escaped)) = chars.next() {
+                    local.push(escaped);
+                }
+            }
+            '.' => return format!("{local}@{}", &rname[at + 1..]),
+            other => local.push(other),
+        }
+    }
+    local
+}
+
+/// The RNAME of an address: the local part as the first label, its dots escaped.
+fn rname_of(email: &str) -> String {
+    let (local, domain) = email.rsplit_once('@').unwrap_or((email, ""));
+    format!("{}.{domain}.", local.replace('.', "\\."))
+}
+
+/// `GET /v2/dns/{DnsUuid}`: the zone (`Dns_Get`), or `404`.
+async fn zone_get(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(zone_id): Path<String>,
+) -> Response {
+    let project = match authorize(&state, &headers) {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let zone = match own_zone(&state, &zone_id, &project) {
+        Ok(zone) => zone,
+        Err(response) => return response,
+    };
+    let inner = lock(&state);
+    axum::Json(zone_json(&inner, &zone, "DnsUuid")).into_response()
+}
+
+/// `PUT /v2/dns/{DnsUuid}`: the administrator's address, the one member of `Dns_Update`; any
+/// other member is `400` (invented), and so is an address without `@` or outside 5 to 255
+/// characters (the OpenAPI's bounds of the listing's filter). Answers `200` with the zone
+/// (`Dns_Update_Response`).
+async fn zone_update(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(zone_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let project = match authorize(&state, &headers) {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let zone = match own_zone(&state, &zone_id, &project) {
+        Ok(zone) => zone,
+        Err(response) => return response,
+    };
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "the body is not a JSON object");
+    };
+    if map.keys().any(|k| k != "soa_admin_email") {
+        return error(StatusCode::BAD_REQUEST, "unknown field");
+    }
+    let email = match map.get("soa_admin_email") {
+        None => None,
+        Some(Value::String(email))
+            if email.contains('@') && (5..=255).contains(&email.len()) && !email.contains(' ') =>
+        {
+            Some(email.trim_end_matches('.').to_lowercase())
+        }
+        Some(_) => return error(StatusCode::BAD_REQUEST, "invalid soa_admin_email"),
+    };
+    let mut inner = lock(&state);
+    let before = inner.published();
+    let keep = inner.keep_admin_email;
+    if let (Some(email), Some(soa), false) = (email, inner.soas.get_mut(&zone.id), keep) {
+        soa.rname = rname_of(&email);
+        soa.updated(None);
+    }
+    inner.report(&before, Origin::Api);
+    let answer = zone_json(&inner, &zone, "DnsUuid");
+    axum::Json(answer).into_response()
 }
 
 /// The type of a path segment, or the `404` answer.

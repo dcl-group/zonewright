@@ -33,6 +33,20 @@ static FLAVOR: Flavor = Flavor {
     capabilities: &super::meta::META.capabilities,
     // Escapes as observed against the live API on 2026-12-07 (the shared `content.rs`).
     txt: TxtForm::Escaped,
+    // Source: the Gcore spec, `InputZone` (`contact`, `enabled`, `expiry`, `meta`, `name`,
+    // `nx_ttl`, `primary_server`, `refresh`, `retry`, `serial`; `name` required).
+    zone_input: &[
+        "contact",
+        "enabled",
+        "expiry",
+        "meta",
+        "name",
+        "nx_ttl",
+        "primary_server",
+        "refresh",
+        "retry",
+        "serial",
+    ],
 };
 
 /// The Gcore Managed DNS client (DNS API v2).
@@ -251,17 +265,25 @@ impl Provider for Gcore {
             .await
     }
 
+    /// Not offered yet: the zone's settings carry the SOA (`PUT /v2/zones/{name}`, "Update DNS
+    /// zone and SOA record.", the Gcore spec), and the shared code reads and writes them as it
+    /// does for EdgeCenter, but the capability waits for the probe in a throwaway zone; until
+    /// then the SOA layer answers `Error::Unsupported` before any request.
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        Call::get_soa(zone)
+            .observe(self, || crate::soa::get_soa(&self.core, zone))
+            .await
     }
 
+    /// Not offered yet, as `get_soa` says.
     async fn update_soa(
         &self,
         zone: &DomainName,
         update: &crate::record::SoaFields,
     ) -> Result<SetOutcome, Error> {
-        let _ = update;
-        Call::update_soa(zone).unsupported(self).await
+        Call::update_soa(zone)
+            .observe(self, || crate::soa::update_soa(&self.core, zone, update))
+            .await
     }
 }
 

@@ -52,9 +52,12 @@
 //! | update record | `PUT /domain/zone/{zone}/record/{id}`          | nothing                |
 //! | delete record | `DELETE /domain/zone/{zone}/record/{id}`       | nothing                |
 //! | refresh zone  | `POST /domain/zone/{zone}/refresh`             | nothing                |
+//! | read SOA      | `GET /domain/zone/{zone}/soa`                  | the SOA                |
+//! | update SOA    | `PUT /domain/zone/{zone}/soa`                  | nothing                |
 //!
-//! `import`, `reset` and the `soa` endpoint are never used: the first two replace the zone's
-//! content.
+//! `import` and `reset` are never used: they replace the zone's content. The `soa` endpoint
+//! (Schema, `getDomainZoneSoa`, `editDomainZoneSoa`, model `domain.zone.Soa`; read 2026-12-09)
+//! serves `get_soa` and `update_soa` (`soa.rs`).
 //!
 //! [Schema]: https://eu.api.ovh.com/1.0/domain.json
 //! [Auth schema]: https://eu.api.ovh.com/1.0/auth.json
@@ -75,7 +78,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Method, Url};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 use crate::crypto::{hex_lower, sha1};
@@ -834,6 +837,41 @@ impl Api {
         let response = self
             .send_write(zone, Request::new(Method::DELETE, url), true)
             .await?;
+        self.written(&response)
+    }
+
+    /// `GET /domain/zone/{zone}/soa`: the zone's SOA as the API returns it, every member kept
+    /// (what an update sends back). A `404` is `Error::ZoneNotFound` when the zone is not listed,
+    /// else the refusal.
+    // Source: Schema, `getDomainZoneSoa` ("Returns the SOA of the zone: primary server,
+    // administrator email, serial, refresh, expire, TTL and negative-response TTL.", 200,
+    // `domain.zone.Soa`).
+    pub(super) async fn soa(&self, zone: &DomainName) -> Result<Map<String, Value>, Error> {
+        let url = self.zone_url(zone).path("/soa").build()?;
+        let response = self.send_in(zone, Request::get(url)).await?;
+        if response.status() == 404 {
+            let refusal = self.refusal(&response);
+            return Err(self.zone_missing_or(zone, refusal).await);
+        }
+        if !response.is_success() {
+            return Err(self.refusal(&response));
+        }
+        response.json("the provider's SOA is not in the expected form")
+    }
+
+    /// `PUT /domain/zone/{zone}/soa` with `body`. Sent once, like every write that is not a
+    /// delete by identifier (design section 5.3), and counted as a write of the zone, which a
+    /// refresh publishes.
+    // Source: Schema, `editDomainZoneSoa` ("Updates the SOA values of the zone.", body
+    // `domain.zone.Soa`, 200, void).
+    pub(super) async fn update_soa(
+        &self,
+        zone: &DomainName,
+        body: &Map<String, Value>,
+    ) -> Result<Written, Error> {
+        let url = self.zone_url(zone).path("/soa").build()?;
+        let request = Request::new(Method::PUT, url).json(body)?;
+        let response = self.send_write(zone, request, false).await?;
         self.written(&response)
     }
 
