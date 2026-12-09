@@ -19,8 +19,22 @@
 //! written without one is not documented, so the client always sends one: the requested TTL,
 //! else the rrset's as read, else (an rrset read without one, or a new rrset) the `ttl` setting.
 //!
-//! The NS rrset at the apex is refused by the record layer before any request; whether the API
-//! lists SOA or apex NS rrsets, or refuses writes to them, is not documented.
+//! # The NS rrset at the apex
+//!
+//! NS records at `@` are the zone's own: "Either there are no NS records on @ and the 3 hashed
+//! nameservers are returned (ns-{123}-{abc}.gandi.net) Or some NS records exist on @ and it will
+//! return those" ("Retrieve this domain's nameservers", `GET /domains/{fqdn}/nameservers`), and
+//! the replacement of a whole zone keeps or removes them ("Note that having no NS record is a
+//! valid configuration, the default ones will be used by the current nameservers", "Replace the
+//! whole zone", `remove_apex_ns`). The read of the NS rrset at `@` is the rrset when there is
+//! one, else the name servers that route answers: the three default servers, which serve the
+//! zone without records of their own (design section 3.7). It is written under
+//! `Expect::Matches` (`ApexNs::Writable`; the record layer refuses `Any` and `Absent`) as the
+//! NS rrset at `@`: a replacement (`PUT`) of the records there, or a create (`POST`) when the
+//! set read was the default servers. The listing holds the records only: a zone that relies on
+//! the default servers lists no NS rrset at `@`, and `get_rrset` reads them.
+//!
+//! Whether the API lists the SOA rrset, or refuses writes to it, is not documented.
 
 use crate::error::Error;
 use crate::id::ProviderId;
@@ -79,10 +93,46 @@ fn found(rtype: RecordType, rrset: Rrset) -> Found<String, Rrset> {
     }
 }
 
+/// An rrset as read.
+// `pub(crate)`: the `Snapshot` of the client's `WholeSet` implementation, a crate-wide trait.
+#[derive(Clone, Debug)]
+pub(crate) enum Prior {
+    /// The rrset the API returned.
+    Records(Rrset),
+    /// No NS records at `@`: the default name servers serve the zone (module documentation).
+    DefaultServers,
+}
+
+/// The default name servers as the apex NS rrset reads them: each name absolute, the handle the
+/// value a create sends (`ns1.example.net.`, `content.rs`).
+fn default_servers(names: Vec<String>) -> Found<String, Prior> {
+    let records = names
+        .into_iter()
+        .map(|name| {
+            let value = if name.ends_with('.') {
+                name
+            } else {
+                format!("{name}.")
+            };
+            Stored {
+                data: content::read(RecordType::NS, &value),
+                enabled: true,
+                ttl: None,
+                handle: value,
+            }
+        })
+        .collect();
+    Found {
+        records,
+        ttl: None,
+        snapshot: Prior::DefaultServers,
+    }
+}
+
 impl WholeSet for Gandi {
     /// The value exactly as the API returned it.
     type Handle = String;
-    type Snapshot = Rrset;
+    type Snapshot = Prior;
     /// The owner name relative to the zone.
     type Context = String;
 
@@ -91,13 +141,29 @@ impl WholeSet for Gandi {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-    ) -> Result<Current<String, Rrset, String>, Error> {
+    ) -> Result<Current<String, Prior, String>, Error> {
         let rr = rr_name(zone, name)?;
-        let rrset = self.read_rrset(zone, &rr, &rtype.to_string()).await?;
-        Ok(Current {
-            context: rr,
-            found: rrset.map(|rrset| found(rtype, rrset)),
-        })
+        let found = match self.read_rrset(zone, &rr, &rtype.to_string()).await? {
+            Some(rrset) => {
+                let found = found(rtype, rrset);
+                Some(Found {
+                    records: found.records,
+                    ttl: found.ttl,
+                    snapshot: Prior::Records(found.snapshot),
+                })
+            }
+            // No NS records at `@`: the default name servers serve the zone.
+            None if rtype == RecordType::NS && name == zone => {
+                let names = self
+                    .api
+                    .name_servers(zone)
+                    .await?
+                    .ok_or_else(|| Error::zone_not_found(zone.clone()))?;
+                (!names.is_empty()).then(|| default_servers(names))
+            }
+            None => None,
+        };
+        Ok(Current { context: rr, found })
     }
 
     async fn write(
@@ -106,7 +172,7 @@ impl WholeSet for Gandi {
         _name: &DomainName,
         rtype: RecordType,
         rr: &String,
-        prior: Option<&Rrset>,
+        prior: Option<&Prior>,
         members: &[Member<'_, String>],
         ttl: SetTtl,
     ) -> Result<(), Error> {
@@ -130,7 +196,10 @@ impl WholeSet for Gandi {
             | SetTtl::Existing(Some(RrsetTtl::Explicit(ttl))) => ttl.as_secs(),
             // An rrset read without a TTL (or with one the model cannot hold) keeps the number
             // the API returned where there is one, else gets the setting.
-            SetTtl::Existing(None) => prior.and_then(|prior| prior.ttl).unwrap_or(self.ttl),
+            SetTtl::Existing(None) => match prior {
+                Some(Prior::Records(rrset)) => rrset.ttl.unwrap_or(self.ttl),
+                _ => self.ttl,
+            },
             // No default TTL of the provider's own: the layer never passes it (the capabilities
             // refuse it), and the setting stands in.
             SetTtl::Existing(Some(RrsetTtl::ProviderDefault))
@@ -139,8 +208,10 @@ impl WholeSet for Gandi {
         };
         let rtype = rtype.to_string();
         match prior {
-            None => self.create_rrset(zone, rr, &rtype, &values, ttl).await,
-            Some(_) => self.replace_rrset(zone, rr, &rtype, &values, ttl).await,
+            None | Some(Prior::DefaultServers) => {
+                self.create_rrset(zone, rr, &rtype, &values, ttl).await
+            }
+            Some(Prior::Records(_)) => self.replace_rrset(zone, rr, &rtype, &values, ttl).await,
         }
     }
 
@@ -150,7 +221,7 @@ impl WholeSet for Gandi {
         _name: &DomainName,
         rtype: RecordType,
         rr: &String,
-        _prior: &Rrset,
+        _prior: &Prior,
     ) -> Result<(), Error> {
         self.delete_rrset(zone, rr, &rtype.to_string()).await
     }

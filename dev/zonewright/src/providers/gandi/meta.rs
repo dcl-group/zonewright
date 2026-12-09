@@ -128,13 +128,16 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // Whether the API keeps the strings as written was never observed (design section 2.6).
     txt_boundaries: TxtBoundarySupport::NotKept,
+    // The SOA: whether the API lists it or takes a write of it is not documented (design
+    // section 3.6).
     get_soa: false,
     update_soa: false,
     soa_fields: &[],
     soa_fields_by_plan: &[],
     soa_serial: SoaSerial::Unknown,
-    apex_ns: ApexNs::NotWritable,
+    // NS records at `@` are the zone's, "Or some NS records exist on @ and it will return those"
+    // ("Retrieve this domain's nameservers"); the client's `records.rs`.
+    apex_ns: ApexNs::Writable,
 };

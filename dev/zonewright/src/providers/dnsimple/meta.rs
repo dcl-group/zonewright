@@ -104,7 +104,7 @@ const CAPABILITIES: Capabilities = Capabilities {
         RecordType::TXT,
     ]),
     // A system record "is not modifiable" (OpenAPI `ZoneRecord.system_record`); the SOA record of
-    // the documented listing is one. Design section 3.4: SOA is never writable.
+    // the documented listing is one. Design section 3.4: `set_rrset` never writes SOA.
     read_only_types: &[RecordType::SOA],
     // How the API treats values with spaces, quotes, backslashes or non-ASCII bytes is not
     // established for the API (design section 4.4).
@@ -129,13 +129,18 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // One string per record (design section 2.6).
     txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
+    // The SOA is a system record of the listing, read; no write is documented (support article
+    // "SOA records": it "cannot be edited or deleted"; the client's `soa.rs`).
+    get_soa: true,
     update_soa: false,
     soa_fields: &[],
     soa_fields_by_plan: &[],
-    soa_serial: SoaSerial::Unknown,
-    apex_ns: ApexNs::NotWritable,
+    // "DNSimple starts the serial at the zone's creation time … and adds one each time you
+    // change a record" (support article "SOA records").
+    soa_serial: SoaSerial::Provider,
+    // `PUT /:account/zones/:zone/ns_records` replaces the zone's NS records (Zone NS Records API,
+    // Public Beta; the client's `records.rs`).
+    apex_ns: ApexNs::Writable,
 };

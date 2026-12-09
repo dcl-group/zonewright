@@ -28,7 +28,9 @@
 //!   character-string boundaries is matched too (the server compares RDATA, section 3.4.2.4).
 //!   The deletion of a whole RRset (class ANY, section 2.5.2) is never sent.
 //! - delete without a read: the same, with the value's canonical encoding (255-octet
-//!   character-strings).
+//!   character-strings). It cannot match a record that holds the same value in other
+//!   character-strings (another writer's, or one written in the kept reading), which the server
+//!   then keeps; the outcome is `RemoveOutcome::Accepted` all the same, since nothing was read.
 //!
 //! No message carries a prerequisite about TXT records: a single-RR change cannot lose a foreign
 //! value, hence `ValueGuarantee::PerValue`. The only prerequisite is the CNAME guard of create.

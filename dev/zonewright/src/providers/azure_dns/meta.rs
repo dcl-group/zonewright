@@ -5,7 +5,8 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations for the ten record types of the stable API version `2018-05-01`
-//! (SOA read-only), and the TXT value operations. Every write is a `PUT` or `DELETE` of the whole
+//! (SOA through `get_soa` and `update_soa`, the apex NS record set keeping the zone's name
+//! servers), and the TXT value operations. Every write is a `PUT` or `DELETE` of the whole
 //! record set conditional on the etag the client read (`If-Match`) or on its absence
 //! (`If-None-Match: *`), which the service checks.
 
@@ -16,7 +17,7 @@ use crate::meta::{
     ApexNs, Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
     SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet, ValueGuarantee,
 };
-use crate::record::RecordType;
+use crate::record::{RecordType, SoaField};
 
 /// The metadata of Azure DNS.
 pub(crate) static META: ProviderMeta = ProviderMeta {
@@ -154,8 +155,8 @@ const CAPABILITIES: Capabilities = Capabilities {
     add_txt_value: true,
     remove_txt_value: true,
     record_types: TypeSet::Listed(RECORD_TYPES),
-    // The SOA record set is created with the zone and only updated by the service's owner; the
-    // crate never writes SOA (design section 3.4).
+    // The SOA record set is created with the zone; `set_rrset` never writes SOA (design section
+    // 3.4), `update_soa` does.
     read_only_types: &[RecordType::SOA],
     // TXT strings are sent and read as printable ASCII without `"` and `\`, which need the
     // service's escape rules; any value of such characters is accepted, also with spaces and
@@ -181,13 +182,26 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // Whether the service keeps the strings as written was never observed (design section 2.6).
     txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
-    update_soa: false,
-    soa_fields: &[],
+    // The SOA record set at `@`: "You can modify all properties of the SOA record except for the
+    // `host` property" (dns-zones-records, SOA records; the client's `soa.rs`).
+    get_soa: true,
+    update_soa: true,
+    soa_fields: &[
+        SoaField::Rname,
+        SoaField::Serial,
+        SoaField::Refresh,
+        SoaField::Retry,
+        SoaField::Expire,
+        SoaField::Minimum,
+        SoaField::Ttl,
+    ],
     soa_fields_by_plan: &[],
-    soa_serial: SoaSerial::Unknown,
-    apex_ns: ApexNs::NotWritable,
+    // "The zone serial number in the SOA record isn't updated automatically when changes are
+    // made to the records in the zone" (dns-zones-records, SOA records).
+    soa_serial: SoaSerial::Application,
+    // "You can add more name servers to this NS record set … removing or modifying the
+    // prepopulated Azure DNS name servers isn't allowed" (dns-zones-records, NS records).
+    apex_ns: ApexNs::WritableKeepingProviderServers,
 };

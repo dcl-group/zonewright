@@ -103,6 +103,10 @@ pub(super) struct Zone {
 struct ZoneProperties {
     #[serde(default, rename = "zoneType")]
     zone_type: Option<String>,
+    /// "The name servers for this DNS zone. This is a read-only property and any value provided
+    /// for this property will be ignored." (Zones Get, definition `ZoneProperties`).
+    #[serde(default, rename = "nameServers")]
+    name_servers: Option<Vec<String>>,
 }
 
 impl Zone {
@@ -114,6 +118,15 @@ impl Zone {
             .as_ref()
             .and_then(|p| p.zone_type.as_deref())
             .is_none_or(|t| t.eq_ignore_ascii_case("Public"))
+    }
+
+    /// The name servers Azure DNS assigned to the zone (`properties.nameServers`), as returned;
+    /// empty when the answer has none.
+    pub(super) fn name_servers(&self) -> &[String] {
+        self.properties
+            .as_ref()
+            .and_then(|p| p.name_servers.as_deref())
+            .unwrap_or_default()
     }
 }
 
@@ -331,10 +344,17 @@ impl Api {
     // Source: Zones Get (`200` with the zone). A `404` for a zone that does not exist is an
     // assumption (module documentation), checked by `live_azure_dns_assumptions`.
     pub(super) async fn zone_exists(&self, zone: &DomainName) -> Result<bool, Error> {
+        Ok(self.zone(zone).await?.is_some())
+    }
+
+    /// The public zone `zone` of the resource group, or `None`.
+    // Source: Zones Get (`200` with the zone, its `properties.nameServers` included). A `404` as
+    // in `zone_exists`.
+    pub(super) async fn zone(&self, zone: &DomainName) -> Result<Option<Zone>, Error> {
         let url = self.zone_url(zone).build()?;
         let response = self.send(&Request::get(api_version(url))).await?;
         if response.status() == 404 {
-            return Ok(false);
+            return Ok(None);
         }
         if !response.is_success() {
             return Err(self.refusal(&response));
@@ -345,7 +365,7 @@ impl Api {
                 "the provider answered with a zone other than the one asked for",
             ));
         }
-        Ok(found.is_public())
+        Ok(found.is_public().then_some(found))
     }
 
     /// Every record set of `zone`, all pages. A `404` is `None`: the caller finds out whether

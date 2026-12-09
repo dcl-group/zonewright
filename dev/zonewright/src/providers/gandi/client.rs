@@ -36,6 +36,11 @@ use super::config::{self, GandiConfig, GandiCredentials};
 /// so a writer outside this process that changes the same rrset between that read and that write
 /// can lose its change (`Preconditions::ReadThenWrite`).
 ///
+/// The NS rrset at the zone apex reads as the name servers LiveDNS uses for the zone: the NS
+/// records at `@`, or the three default servers when there are none. It is written under
+/// `Expect::Matches` only, as the NS rrset at `@`. The crate does not compare the set with the
+/// parent zone's delegation: a wrong set can make the zone unreachable.
+///
 /// The zone name is the key of every path, so there are no zone identifiers to cache.
 pub struct Gandi {
     /// The client's place under the context's cap on calls at a time (`crate::admission`).

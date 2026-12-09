@@ -6,8 +6,9 @@
 //! `dnsimple`.
 //!
 //! This version offers `check`, `list_zones`, the record-level operations (`list_rrsets`,
-//! `get_rrset`, `set_rrset`, `delete_rrset`) for A, AAAA, CAA, CNAME, MX, NS, SRV and TXT, with
-//! SOA read-only, and the TXT value operations on plain values. The API's unit is the individual
+//! `get_rrset`, `set_rrset`, `delete_rrset`) for A, AAAA, CAA, CNAME, MX, NS, SRV and TXT (the NS
+//! records at the apex under `Expect::Matches`, through the zone NS records endpoint),
+//! `get_soa`, and the TXT value operations on plain values. The API's unit is the individual
 //! record: the TXT value operations create and delete single records and never write a foreign
 //! value (see [`ValueGuarantee::PerValue`](crate::ValueGuarantee::PerValue)); replacing an rrset
 //! is several requests, creates before deletes, without a condition the provider checks (see
@@ -23,6 +24,8 @@ mod client;
 mod config;
 #[cfg(feature = "dnsimple")]
 mod records;
+#[cfg(feature = "dnsimple")]
+mod soa;
 #[cfg(feature = "dnsimple")]
 mod txt;
 

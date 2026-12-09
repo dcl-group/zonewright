@@ -7,15 +7,16 @@
 //! Capabilities describe what this version of the crate implements: `check`, the TXT value
 //! operations for any TXT value (they travel as wire-format RDATA, one RR per message), and the
 //! record-level `get`, `set` and `delete` for every type with a type code and a wire form
-//! (design sections 2.5 and 11.2), SOA read-only, and the listing of a zone's records by zone
-//! transfer (AXFR, RFC 5936). The protocol has no listing of zones, so `list_zones` is false.
+//! (design sections 2.5 and 11.2), TXT also in the kept reading, the apex NS rrset under
+//! `Expect::Matches`, the SOA through `get_soa` and `update_soa`, and the listing of a zone's
+//! records by zone transfer (AXFR, RFC 5936). The protocol has no listing of zones, so `list_zones` is false.
 
 use crate::id::ProviderId;
 use crate::meta::{
     ApexNs, Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
     SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet, ValueGuarantee,
 };
-use crate::record::RecordType;
+use crate::record::{RecordType, SoaField};
 
 /// The metadata of RFC 2136.
 pub(crate) static META: ProviderMeta = ProviderMeta {
@@ -109,8 +110,7 @@ const CAPABILITIES: Capabilities = Capabilities {
     // Every type with a code and a wire form; query and meta types are refused by every
     // operation (design section 2.2).
     record_types: TypeSet::AnyWithCode,
-    // SOA is never writable (design section 3.4); the apex NS RRset is refused by the record
-    // layer.
+    // SOA is never written by `set_rrset` (design section 3.4); `update_soa` writes it.
     read_only_types: &[RecordType::SOA],
     txt_plain_only: false,
     txt_values: ValueGuarantee::PerValue,
@@ -136,13 +136,23 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
-    txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
-    update_soa: false,
-    soa_fields: &[],
+    // TXT RDATA is a list of character-strings (RFC 1035 section 3.3.14), and the client reads
+    // and writes the RDATA itself, so the strings are the writer's by protocol (design section
+    // 2.6). Offered before the runs of `tests/rfc2136_servers.rs` against local BIND, Knot DNS
+    // and PowerDNS (design section 6.2), which are to confirm it, and the SOA and apex NS writes
+    // below, before the release; what a server contradicts is corrected then.
+    txt_boundaries: TxtBoundarySupport::Kept,
+    // A signed query of the zone's SOA RR (RFC 1035 section 3.3.13), and an UPDATE that adds a
+    // new SOA RR, which replaces the zone's when its serial is greater (RFC 2136 section
+    // 3.4.2.2); every field of the RR and its TTL travel in the RR (design section 3.6).
+    get_soa: true,
+    update_soa: true,
+    soa_fields: &SoaField::ALL,
     soa_fields_by_plan: &[],
+    // The server's own: RFC 2136 leaves it to the server whether it advances the serial of a
+    // zone it changes (design section 3.6).
     soa_serial: SoaSerial::Unknown,
-    apex_ns: ApexNs::NotWritable,
+    // Added RRs before deleted ones in one UPDATE (RFC 2136 sections 3.4.2.3 and 3.4.2.4;
+    // design section 3.7).
+    apex_ns: ApexNs::Writable,
 };

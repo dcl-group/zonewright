@@ -28,11 +28,21 @@
 //!
 //! # Types
 //!
-//! The ten types of the `RecordType` enumeration of version `2018-05-01`. SOA is read-only
-//! ("Record sets of type SOA can be updated but not created", Create Or Update; the crate never
-//! writes SOA, design section 3.4). The NS record set at the apex is created with the zone and
-//! its Azure name servers cannot be removed (Records); the record layer refuses writes to it
-//! before any request.
+//! The ten types of the `RecordType` enumeration of version `2018-05-01`. SOA is written by
+//! `update_soa` only (`soa.rs`; "Record sets of type SOA can be updated but not created",
+//! Create Or Update), never by `set_rrset` (design section 3.4).
+//!
+//! # The NS record set at the apex
+//!
+//! "The NS record set at the zone apex (name '@') gets created automatically with each DNS zone
+//! … You can add more name servers to this NS record set … You can also modify the TTL and
+//! metadata for this record set. However, removing or modifying the prepopulated Azure DNS name
+//! servers isn't allowed." (Records, <https://learn.microsoft.com/en-us/azure/dns/dns-zones-records>;
+//! design section 3.6, `ApexNs::WritableKeepingProviderServers`). The read of that set also reads
+//! the zone (`GET …/dnsZones/{zone}`, its `properties.nameServers`, Zones Get), and a write of a
+//! set without every one of those servers is refused after the read and before any write
+//! (`Error::InvalidInput`). The record layer accepts the write only under `Expect::Matches`; the
+//! write is the conditional `PUT` of every record set (`If-Match`).
 //!
 //! # Limits left to the service
 //!
@@ -52,6 +62,7 @@ use crate::meta::Capabilities;
 use crate::name::DomainName;
 use crate::provider::{SkipReason, ZoneListing};
 use crate::record::{RecordData, RecordType, RrsetTtl};
+use crate::redact::Detail;
 use crate::rrsets::{
     self, Current, Found, Listing, Member, RrsetBase, SetTtl, Stored, WholeChange, WholeSet,
 };
@@ -97,26 +108,73 @@ fn found(rtype: RecordType, set: RecordSet) -> Result<Found<Value, RecordSet>, E
     })
 }
 
+/// What a read hands to the write. The zone name is the key of every path; for the NS record
+/// set at the apex the read also holds the name servers Azure DNS assigned to the zone.
+// `pub(crate)`: the `Context` of the client's `WholeSet` implementation, a crate-wide trait.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReadContext {
+    /// The zone's `properties.nameServers` as NS data; `None` for every other record set.
+    assigned: Option<Vec<RecordData>>,
+}
+
+impl AzureDns {
+    /// The name servers Azure DNS assigned to `zone` (Zones Get, `properties.nameServers`), as
+    /// NS data. A zone the answer reports without them is an answer the client cannot use: the
+    /// apex NS record set is not written without them.
+    async fn assigned_servers(&self, zone: &DomainName) -> Result<Vec<RecordData>, Error> {
+        let found = self
+            .api
+            .zone(zone)
+            .await?
+            .ok_or_else(|| Error::zone_not_found(zone.clone()))?;
+        let servers: Option<Vec<RecordData>> = found
+            .name_servers()
+            .iter()
+            .map(|server| {
+                let dotted = if server.ends_with('.') {
+                    server.clone()
+                } else {
+                    format!("{server}.")
+                };
+                RecordData::parse_provider(RecordType::NS, &dotted, None).ok()
+            })
+            .collect();
+        match servers {
+            Some(servers) if !servers.is_empty() => Ok(servers),
+            _ => Err(protocol(
+                "the provider reported the zone without name servers the client can read",
+            )),
+        }
+    }
+}
+
 impl WholeSet for AzureDns {
     /// The record object as the API returned it.
     type Handle = Value;
     type Snapshot = RecordSet;
-    /// Nothing: the zone name is the key of every path.
-    type Context = ();
+    type Context = ReadContext;
 
     async fn read(
         &self,
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-    ) -> Result<Current<Value, RecordSet, ()>, Error> {
+    ) -> Result<Current<Value, RecordSet, ReadContext>, Error> {
         let set = self.read_record_set(zone, name, &rtype.to_string()).await?;
         let found = match set {
             Some(set) if set.is_alias() => return Err(not_plain()),
             Some(set) => Some(found(rtype, set)?),
             None => None,
         };
-        Ok(Current { context: (), found })
+        let assigned = if rtype == RecordType::NS && name == zone {
+            Some(self.assigned_servers(zone).await?)
+        } else {
+            None
+        };
+        Ok(Current {
+            context: ReadContext { assigned },
+            found,
+        })
     }
 
     async fn write(
@@ -124,7 +182,7 @@ impl WholeSet for AzureDns {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-        _: &(),
+        _: &ReadContext,
         prior: Option<&RecordSet>,
         members: &[Member<'_, Value>],
         ttl: SetTtl,
@@ -162,28 +220,50 @@ impl WholeSet for AzureDns {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-        _: &(),
+        _: &ReadContext,
         prior: &RecordSet,
     ) -> Result<(), Error> {
         self.delete_record_set(zone, name, &rtype.to_string(), prior)
             .await
     }
 
-    /// A record set the client cannot write back whole is refused before the write.
+    /// A record set the client cannot write back whole is refused before the write, and so is
+    /// an apex NS record set without the name servers Azure DNS assigned to the zone (module
+    /// documentation).
     fn check_write(
         &self,
         _: &DomainName,
         _: &DomainName,
         _: RecordType,
-        _: &(),
+        context: &ReadContext,
         change: &WholeChange<'_, Value, RecordSet>,
     ) -> Result<(), Error> {
-        match change {
-            WholeChange::Write {
-                prior: Some(prior), ..
-            } => prior.unwritable().map_or(Ok(()), Err),
-            WholeChange::Write { prior: None, .. } | WholeChange::Delete { .. } => Ok(()),
+        if let WholeChange::Write {
+            prior: Some(prior), ..
+        } = change
+            && let Some(e) = prior.unwritable()
+        {
+            return Err(e);
         }
+        if let (Some(assigned), WholeChange::Write { members, .. }) = (&context.assigned, change) {
+            let kept = |server: &RecordData| {
+                members.iter().any(|member| match member {
+                    Member::Kept(record) | Member::Enabled(record) => &record.data == server,
+                    Member::Added(data) => *data == server,
+                })
+            };
+            if !assigned.iter().all(kept) {
+                return Err(Error::InvalidInput {
+                    detail: Detail::constant(
+                        "the NS rrset at the zone apex must keep the name servers Azure DNS \
+                         assigned to the zone: removing or modifying them isn't allowed",
+                    ),
+                    code: None,
+                    maybe_applied: false,
+                });
+            }
+        }
+        Ok(())
     }
 }
 

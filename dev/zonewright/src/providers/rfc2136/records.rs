@@ -59,9 +59,26 @@
 //! once the RRs read are included in its prerequisite is refused after the read, before the
 //! update is sent (`Error::InvalidInput`).
 //!
-//! SOA is read-only and the apex NS RRset is not writable (design section 3.4); the layer refuses
-//! both before any request, so the special rules of RFC 2136 sections 3.4.2.2 to 3.4.2.4 for
-//! them never apply to a message of this client.
+//! The NS RRset at the zone apex (`ApexNs::Writable`; the layer accepts its write only under
+//! `Expect::Matches`, design section 3.4): a server ignores the deletion of the apex NS RRset
+//! (RFC 2136 section 3.4.2.3) and the deletion of the last NS RR there (section 3.4.2.4), so the
+//! replacement is one UPDATE with the prerequisite "RRset exists (value dependent)" with every RR
+//! as read, then "add to an RRset" for every member, then "delete an RR from an RRset" (section
+//! 2.5.4) for each RR read that is not a member (design section 3.7). The adds come first, so the
+//! apex never holds no NS RR and no deletion of the update is the last one. The SOA is written by
+//! `update_soa` (`soa.rs`), never by `set_rrset`, which the layer refuses for it.
+//!
+//! TXT in the kept reading ([`TxtBoundaries::Kept`], design section 4.4): RDATA carries the
+//! character-strings themselves (RFC 1035 section 3.3.14), so a kept read takes each RR's
+//! strings as the server sent them, and a kept write encodes each member string by string
+//! (`RecordData::to_wire` of kept text). Records that stay are written back with their RDATA as
+//! read in both readings.
+//!
+//! DS (RFC 4034 section 5) is data of the parent side of a zone cut: a server answers a query for
+//! DS at the name of a delegation from the parent zone, with the AA bit (RFC 4035 section
+//! 3.1.4.1), so the read and the write of a DS RRset at a delegation are those of any other
+//! type. Its values go through `RecordData::from_wire`, whose canonical DS text is
+//! `<key tag> <algorithm> <digest type> <hex>` (design section 4.10).
 
 use std::borrow::Cow;
 
@@ -71,14 +88,18 @@ use crate::locks::NameLocks;
 use crate::meta::Capabilities;
 use crate::name::{DomainName, TargetName};
 use crate::provider::Expect;
-use crate::record::{RecordData, RecordType, RrSet, RrsetTtl, Ttl};
+use crate::record::{
+    CharacterStrings, RecordData, RecordType, RrSet, RrsetTtl, Ttl, TxtBoundaries,
+};
 use crate::redact::Detail;
 use crate::rrsets::{Current, Found, Member, RrsetBase, SetTtl, Stored, WholeRead, WholeSet};
 
 use super::client::Rfc2136;
 use super::transport::Answer;
 use super::txt::{rcode_code, rcode_error};
-use super::wire::{self, Builder, CLASS_IN, HEADER_LEN, MAX_MESSAGE, TYPE_CNAME, TYPE_NS, rcode};
+use super::wire::{
+    self, Builder, CLASS_IN, HEADER_LEN, MAX_MESSAGE, TYPE_CNAME, TYPE_NS, TYPE_TXT, rcode,
+};
 
 /// The most a TSIG record adds to a message (RFC 8945 section 4.2): the key name (at most 255
 /// octets) and the fixed RR fields (10), the algorithm name (13 octets for each of `hmac-sha256.`,
@@ -156,17 +177,14 @@ fn name_len(name: &DomainName) -> usize {
     TargetName::from(name).wire().len()
 }
 
-impl WholeSet for Rfc2136 {
-    /// The RDATA as the server sent it, uncompressed.
-    type Handle = Vec<u8>;
-    type Snapshot = Prior;
-    type Context = ReadContext;
-
-    async fn read(
+impl Rfc2136 {
+    /// The read of the record layer in the TXT reading `txt` (module documentation).
+    async fn read_in(
         &self,
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
+        txt: TxtBoundaries,
     ) -> WholeRead<Self> {
         let code = code(rtype)?;
         let request = Builder::query(name, code).finish()?;
@@ -208,7 +226,7 @@ impl WholeSet for Rfc2136 {
         let stored: Vec<Stored<Vec<u8>>> = records
             .into_iter()
             .map(|(rdata, _)| Stored {
-                data: data_of(rtype, &rdata),
+                data: data_in(rtype, &rdata, txt),
                 enabled: true,
                 ttl: None,
                 handle: rdata,
@@ -226,6 +244,32 @@ impl WholeSet for Rfc2136 {
             context: ReadContext { cname },
             found,
         })
+    }
+}
+
+impl WholeSet for Rfc2136 {
+    /// The RDATA as the server sent it, uncompressed.
+    type Handle = Vec<u8>;
+    type Snapshot = Prior;
+    type Context = ReadContext;
+
+    async fn read(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+    ) -> WholeRead<Self> {
+        self.read_in(zone, name, rtype, TxtBoundaries::Joined).await
+    }
+
+    async fn read_with(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> WholeRead<Self> {
+        self.read_in(zone, name, rtype, txt).await
     }
 
     async fn write(
@@ -247,6 +291,14 @@ impl WholeSet for Rfc2136 {
             | SetTtl::Requested(RrsetTtl::ProviderDefault) => self.ttl,
         };
         let mut update = Builder::update(zone);
+        if code == TYPE_NS
+            && name == zone
+            && let Some(Prior(rdatas)) = prior
+        {
+            return self
+                .replace_apex_ns(zone, update, rdatas, members, ttl)
+                .await;
+        }
         // RRSIG (46) and NSEC (47) may share a name with a CNAME (RFC 4035 section 2.5).
         let beside_cname = matches!(code, 46 | 47);
         // Whether a YXRRSET answer can only mean that the name holds a CNAME.
@@ -285,14 +337,7 @@ impl WholeSet for Rfc2136 {
             }
         }
         for member in members {
-            let rdata = match member {
-                Member::Kept(record) | Member::Enabled(record) => Cow::Borrowed(&record.handle),
-                Member::Added(data) => Cow::Owned(
-                    data.to_wire(rtype)
-                        .map_err(|_| invalid("the record data has no wire form"))?,
-                ),
-            };
-            update.add(name, code, ttl, &rdata)?;
+            update.add(name, code, ttl, &member_rdata(member, rtype)?)?;
         }
         self.send_update(zone, name, update, cname_guard_only).await
     }
@@ -315,11 +360,57 @@ impl WholeSet for Rfc2136 {
     }
 }
 
+/// The RDATA a member of a write is sent with: a record that stays as the server sent it, a new
+/// value in its wire form (TXT of the kept reading string by string).
+fn member_rdata<'m>(
+    member: &'m Member<'_, Vec<u8>>,
+    rtype: RecordType,
+) -> Result<Cow<'m, [u8]>, Error> {
+    Ok(match member {
+        Member::Kept(record) | Member::Enabled(record) => Cow::Borrowed(record.handle.as_slice()),
+        Member::Added(data) => Cow::Owned(
+            data.to_wire(rtype)
+                .map_err(|_| invalid("the record data has no wire form"))?,
+        ),
+    })
+}
+
 impl Rfc2136 {
+    /// The replacement of the NS RRset at the zone apex (module documentation; design section
+    /// 3.7): "RRset exists (value dependent)" with every RR as read (RFC 2136 section 2.4.2),
+    /// "add to an RRset" for every member (2.5.1), then "delete an RR from an RRset" (2.5.4) for
+    /// each RR read that is not a member. A server ignores the deletion of the apex NS RRset
+    /// (section 3.4.2.3) and of the last NS RR there (3.4.2.4); with the adds first, no deletion
+    /// of this update is the last, and the apex holds an NS RR throughout.
+    async fn replace_apex_ns(
+        &self,
+        zone: &DomainName,
+        mut update: Builder,
+        prior: &[Vec<u8>],
+        members: &[Member<'_, Vec<u8>>],
+        ttl: u32,
+    ) -> Result<(), Error> {
+        for rdata in prior {
+            update.prereq_rr(zone, TYPE_NS, rdata)?;
+        }
+        let mut sent: Vec<Cow<'_, [u8]>> = Vec::with_capacity(members.len());
+        for member in members {
+            let rdata = member_rdata(member, RecordType::NS)?;
+            update.add(zone, TYPE_NS, ttl, &rdata)?;
+            sent.push(rdata);
+        }
+        for rdata in prior {
+            if !sent.iter().any(|kept| kept.as_ref() == rdata.as_slice()) {
+                update.delete_rr(zone, TYPE_NS, rdata)?;
+            }
+        }
+        self.send_update(zone, zone, update, false).await
+    }
+
     /// Sends a record-level UPDATE once and maps its RCODE (RFC 2136 section 2.2; design
     /// sections 3.4 and 11.3). `cname_guard_only`: the only prerequisite that can fail with
     /// YXRRSET is "no CNAME RRset", so YXRRSET says that the name holds a CNAME.
-    async fn send_update(
+    pub(super) async fn send_update(
         &self,
         zone: &DomainName,
         name: &DomainName,
@@ -403,6 +494,11 @@ impl Rfc2136 {
         let mut len = HEADER_LEN + name_len(zone) + 4 + 3 * owner + records(rrset) + TSIG_RESERVE;
         if let Expect::Matches(prev) = expect {
             len += records(prev);
+            // The apex NS replacement also deletes each RR read that is not a member, one RR at a
+            // time (`replace_apex_ns`).
+            if rtype == RecordType::NS && rrset.name() == zone {
+                len += records(prev);
+            }
         }
         if len > MAX_MESSAGE {
             return Err(too_large());
@@ -426,7 +522,7 @@ impl Rfc2136 {
 
 /// The records of `section` owned by exactly `name`, of type `code` and class IN, with their
 /// uncompressed RDATA and TTL.
-fn owned(
+pub(super) fn owned(
     answer: &Answer,
     section: &[wire::Record],
     name: &DomainName,
@@ -489,12 +585,27 @@ fn referral(
     })
 }
 
+/// The value of RDATA of type `rtype` in the TXT reading `txt`: in the kept reading, a TXT
+/// value is its character-strings as sent (RFC 1035 section 3.3.14), RDATA that is not a list of
+/// them kept as non-canonical data in the generic form; every other value as [`data_of`].
+pub(super) fn data_in(rtype: RecordType, rdata: &[u8], txt: TxtBoundaries) -> RecordData {
+    if rtype.code() != Some(TYPE_TXT) || txt.for_type(rtype) == TxtBoundaries::Joined {
+        return data_of(rtype, rdata);
+    }
+    CharacterStrings::decode(rdata)
+        .and_then(|strings| strings.to_data())
+        .unwrap_or_else(|_| generic(rdata))
+}
+
+/// The RFC 3597 generic form of `rdata`, as non-canonical data.
+fn generic(rdata: &[u8]) -> RecordData {
+    let hex: String = rdata.iter().map(|b| format!("{b:02x}")).collect();
+    RecordData::non_canonical(&format!("\\# {} {hex}", rdata.len()))
+}
+
 /// The value of RDATA of type `rtype`: canonical through `RecordData::from_wire`, or the RFC 3597
 /// generic form kept as non-canonical data when the RDATA is not valid for its type (design
 /// section 4.9).
 pub(super) fn data_of(rtype: RecordType, rdata: &[u8]) -> RecordData {
-    RecordData::from_wire(rtype, rdata).unwrap_or_else(|_| {
-        let hex: String = rdata.iter().map(|b| format!("{b:02x}")).collect();
-        RecordData::non_canonical(&format!("\\# {} {hex}", rdata.len()))
-    })
+    RecordData::from_wire(rtype, rdata).unwrap_or_else(|_| generic(rdata))
 }

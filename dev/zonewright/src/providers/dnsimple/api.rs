@@ -48,11 +48,16 @@
 //! | create record | `POST /{account}/zones/{zone}/records`                   | 201       |
 //! | update record | `PATCH /{account}/zones/{zone}/records/{id}`             | 200       |
 //! | delete record | `DELETE /{account}/zones/{zone}/records/{id}`            | 204       |
+//! | NS records    | `PUT /{account}/zones/{zone}/ns_records`                 | 200       |
 //!
 //! The batch endpoint (`POST .../batch`) is not used: it is a Public Preview, limited to some
 //! plans, and its behavior when one of its operations fails is not documented.
 //!
+//! The zone NS records endpoint is in Public Beta ("During the beta period, changes to the
+//! individual endpoints may occur at any time", [NS records]).
+//!
 //! [Overview]: https://developer.dnsimple.com/v2/
+//! [NS records]: https://developer.dnsimple.com/v2/zones/ns-records/
 //! [Identity]: https://developer.dnsimple.com/v2/identity/
 //! [Zones]: https://developer.dnsimple.com/v2/zones/
 //! [Records]: https://developer.dnsimple.com/v2/zones/records/
@@ -468,6 +473,43 @@ impl Api {
             return Err(self.refusal(&response));
         }
         Ok(Written::Done)
+    }
+
+    /// Replaces the zone's NS records with one per name of `names` (host names without the
+    /// trailing dot). Sent once, as every write but a delete by identifier (design section 5.3).
+    /// A refusal is an error with the provider's message: `400` "if the NS records cannot be set
+    /// for the zone", `402` "if the account has outstanding payments", `404` "if the zone or name
+    /// server sets are not in the account", `412` "if the account doesn't have access to the name
+    /// server sets feature".
+    // Source: NS records, "Update zone NS records": `PUT /:account/zones/:zone/ns_records`, input
+    // `ns_names` ("A list of name server names as strings") and `ns_set_ids` (not sent: the
+    // client names the servers); "Responds with HTTP 200, including the zone's NS records".
+    pub(super) async fn set_ns_records(
+        &self,
+        zone: &DomainName,
+        names: &[String],
+    ) -> Result<(), Error> {
+        #[derive(Serialize)]
+        struct NsNames<'a> {
+            ns_names: &'a [String],
+        }
+        #[derive(Deserialize)]
+        struct Updated {
+            // Only the presence of the record list is checked.
+            #[serde(rename = "data")]
+            _records: Vec<serde::de::IgnoredAny>,
+        }
+        let url = self.zone_url(zone).await?.path("/ns_records").build()?;
+        let response = self
+            .http
+            .send(&Request::new(Method::PUT, url).json(&NsNames { ns_names: names })?)
+            .await?;
+        if !response.is_success() {
+            return Err(self.refusal(&response));
+        }
+        let _: Updated = response
+            .json("the provider's answer to the NS records update is not in the expected form")?;
+        Ok(())
     }
 
     /// `/{account}/zones/{zone}` with the zone name without its trailing dot (Zones, `:zone`

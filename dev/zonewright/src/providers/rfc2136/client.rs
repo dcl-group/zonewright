@@ -24,9 +24,10 @@ use crate::provider::{
     ZoneInfo, ZoneListing,
 };
 use crate::providers::stored;
-use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
+use crate::record::{RecordType, RrSet, RrsetTtl, SoaFields, Txt, TxtBoundaries};
 use crate::redact::Detail;
 use crate::rrsets;
+use crate::soa;
 use crate::values;
 
 use super::axfr::Limits;
@@ -44,9 +45,9 @@ use super::wire::{Builder, TYPE_SOA, rcode};
 ///
 /// `list_rrsets` transfers the zone (AXFR, RFC 5936) with the same key, so the key needs the
 /// server's permission to transfer the zone. The listing holds every rrset in the form
-/// `get_rrset` reads it. Sets below a delegation other than its NS set (glue, occluded records)
-/// are listed too, but the record-level operations cannot address them (`Error::Rejected`), and
-/// SOA and the apex NS set are listed but not writable. The records a DNSSEC signer keeps
+/// `get_rrset` reads it. Sets at or below a delegation other than its NS and DS sets (glue,
+/// occluded records) are listed too, but the record-level operations cannot address them
+/// (`Error::Rejected`); the SOA is listed and written by `update_soa` only. The records a DNSSEC signer keeps
 /// (DNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM) are reported in `ZoneListing::skipped`; CDS,
 /// CDNSKEY, ZONEMD and private types are listed as plain sets, even where a signer maintains
 /// them. One attempt of a transfer is bounded at the setting
@@ -60,14 +61,27 @@ use super::wire::{Builder, TYPE_SOA, rcode};
 ///
 /// When the server lets the key update but refuses its queries, the TXT value operations send
 /// their change without reading first and report `AddOutcome::Accepted` or
-/// `RemoveOutcome::Accepted`.
+/// `RemoveOutcome::Accepted`. Such a removal sends the value in 255-octet character-strings, so
+/// it cannot match a record that holds the same value cut elsewhere, and still reports
+/// `Accepted`.
 ///
 /// The record-level operations `get_rrset`, `set_rrset` and `delete_rrset` accept every type
-/// with a type code (SOA read-only, the apex NS RRset not writable). They read by query and
+/// with a type code (SOA through `get_soa` and `update_soa` only). They read by query and
 /// write one UPDATE whose prerequisites name the RRset as read, so the server refuses a write
 /// to an RRset that changed in between (`Preconditions::Atomic`). They need a key that may
 /// query the zone: a refused query is `Error::Forbidden`, since the record model has no outcome
 /// for a write whose prior state was not seen.
+///
+/// The NS RRset at the zone apex is written by `set_rrset` under `Expect::Matches` only, as one
+/// UPDATE that adds the new RRs before it deletes the old ones one by one, since a server
+/// ignores the deletion of the whole apex NS RRset and of its last RR (RFC 2136 sections 3.4.2.3
+/// and 3.4.2.4). The crate does not compare the set with the parent zone's delegation: a wrong
+/// set can make the zone unreachable. A DS RRset is read and written at the name of a
+/// delegation, where a server answers for it from the parent side (RFC 4035 section 3.1.4.1).
+///
+/// TXT records can be read and written in the kept reading (`TxtBoundaries::Kept`): RDATA carries
+/// the character-strings themselves (RFC 1035 section 3.3.14), and the client sends and reads
+/// them as they are.
 ///
 /// A query for a name that does not exist is answered from a wildcard that covers it (RFC
 /// 4592), with nothing in the answer to tell. When a read finds records, the client therefore
@@ -388,43 +402,54 @@ impl Provider for Rfc2136 {
     /// `Error::Auth`, unverified, with a text that names every cause.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, || self.list_zone(zone))
+            .observe(self, || self.list_zone(zone, TxtBoundaries::Joined))
             .await
     }
 
+    /// `list_rrsets` in the TXT reading `txt`: in the kept reading each TXT value is the
+    /// character-strings of its RDATA as the transfer delivered them.
     async fn list_rrsets_with(
         &self,
         zone: &DomainName,
-        txt: crate::record::TxtBoundaries,
+        txt: TxtBoundaries,
     ) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .joined(self, txt, || Provider::list_rrsets(self, zone))
+            .observe(self, || self.list_zone(zone, txt))
             .await
     }
 
+    /// `get_rrset` in the TXT reading `txt`: in the kept reading each TXT value is the
+    /// character-strings of its RDATA as the server sent them.
     async fn get_rrset_with(
         &self,
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-        txt: crate::record::TxtBoundaries,
+        txt: TxtBoundaries,
     ) -> Result<Option<RrSet>, Error> {
         Call::get_rrset(zone, name, rtype)
-            .joined(self, txt, || Provider::get_rrset(self, zone, name, rtype))
+            .observe(self, || {
+                rrsets::get_whole_set_with(self, zone, name, rtype, txt)
+            })
             .await
     }
 
-    async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+    /// The SOA of `zone` by a signed query (`soa.rs`): every field, and the TTL of the SOA RR.
+    async fn get_soa(&self, zone: &DomainName) -> Result<SoaFields, Error> {
+        Call::get_soa(zone)
+            .observe(self, || soa::get_soa(self, zone))
+            .await
     }
 
-    async fn update_soa(
-        &self,
-        zone: &DomainName,
-        update: &crate::record::SoaFields,
-    ) -> Result<SetOutcome, Error> {
-        let _ = update;
-        Call::update_soa(zone).unsupported(self).await
+    /// One UPDATE that adds the new SOA RR under the prerequisite of the SOA RR as read (RFC 2136
+    /// sections 2.4.2 and 3.4.2.2; `soa.rs`). Every field can be named. Where the update names no
+    /// serial, the new RR carries the serial as read plus one, since a server ignores an SOA
+    /// whose serial is not greater; what the server does with the serial afterwards is its own
+    /// (`SoaSerial::Unknown`).
+    async fn update_soa(&self, zone: &DomainName, update: &SoaFields) -> Result<SetOutcome, Error> {
+        Call::update_soa(zone)
+            .observe(self, || soa::update_soa(self, zone, update))
+            .await
     }
 }
 

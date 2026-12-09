@@ -8,7 +8,9 @@
 //!
 //! This version offers `check`, `list_zones` (the zones of the configured resource group), the
 //! record-level operations (`list_rrsets`, `get_rrset`, `set_rrset`, `delete_rrset`) for A, AAAA,
-//! CAA, CNAME, MX, NS, PTR, SRV and TXT (SOA read-only), and the TXT value operations. Every
+//! CAA, CNAME, MX, NS, PTR, SRV and TXT (the apex NS record set under `Expect::Matches`, keeping
+//! the name servers Azure DNS assigned), `get_soa` and `update_soa` (every SOA field but the
+//! primary name server), and the TXT value operations. Every
 //! write is conditional on the record set's etag, which the service checks (see
 //! [`Preconditions::Atomic`](crate::Preconditions::Atomic) and
 //! [`ValueGuarantee::Conditional`](crate::ValueGuarantee::Conditional)).
@@ -33,6 +35,8 @@ mod live;
 mod records;
 #[cfg(feature = "azure_dns")]
 mod rrset;
+#[cfg(feature = "azure_dns")]
+mod soa;
 #[cfg(feature = "azure_dns")]
 mod txt;
 

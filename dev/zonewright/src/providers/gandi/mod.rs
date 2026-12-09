@@ -5,7 +5,8 @@
 //! and credentials `GandiCredentials`, is compiled with the cargo feature `gandi`.
 //!
 //! This version offers `check`, `list_zones`, the record-level operations (`list_rrsets`,
-//! `get_rrset`, `set_rrset`, `delete_rrset`) for A, AAAA, CNAME, MX, NS, SRV and TXT, and the
+//! `get_rrset`, `set_rrset`, `delete_rrset`) for A, AAAA, CNAME, MX, NS, SRV and TXT (the NS
+//! rrset at the apex under `Expect::Matches`), and the
 //! TXT value operations (values of 1 to 255 printable ASCII characters without quotes or
 //! backslashes). The TXT value operations use the API's value-level call, so they add one
 //! value and remove only the values that equal ours and never write a foreign one (see [`ValueGuarantee::PerValue`](crate::ValueGuarantee::PerValue)). The

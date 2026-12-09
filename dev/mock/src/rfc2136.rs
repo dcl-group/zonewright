@@ -44,7 +44,11 @@
 //!   delete of an RR or RRset that does not exist are silently ignored (2.5.1, 2.5.2, 2.5.4).
 //! - Queries (RFC 1034 section 4.3.2): an NS RRset at a name below the apex is a zone cut; a
 //!   query at or below it is answered with a referral (step 3b: no AA, an empty answer section,
-//!   the NS RRset of the cut in the authority section). A CNAME at the name answers a query of
+//!   the NS RRset of the cut in the authority section). A DS question is answered from the parent
+//!   side of a cut (RFC 4035 section 3.1.4.1): at the name of a delegation, with AA from the
+//!   zone that holds the delegation, instead of a referral; the zone that answers a DS question is
+//!   the most specific served zone that holds the name's parent, as `dns::DnsMock` answers it.
+//!   A CNAME at the name answers a query of
 //!   any type (step 3a), without following the chain. Names inside the RDATA of the RFC 1035
 //!   types NS, CNAME, PTR, MX and SOA are compressed against the question name where a suffix
 //!   matches (RFC 1035 section 4.1.4; RFC 3597 section 4 allows it for these types only).
@@ -159,6 +163,8 @@ pub const TYPE_SOA: u16 = 6;
 pub const TYPE_MX: u16 = 15;
 /// Type code of PTR (RFC 1035 section 3.2.2).
 const TYPE_PTR: u16 = 12;
+/// Type code of DS (RFC 4034 section 5).
+pub const TYPE_DS: u16 = 43;
 /// Type code of AAAA (RFC 3596 section 2.1).
 const TYPE_AAAA: u16 = 28;
 /// Type code of CAA (RFC 8659 section 4).
@@ -1963,12 +1969,24 @@ fn process(req: &Request, control: &Control, refuse_queries: bool) -> Outcome {
     let mut state = lock(&control.state);
     match req.opcode {
         0 => {
-            // The most specific zone served that holds the name.
-            let Some(zone) = zones
-                .iter()
-                .filter(|z| in_zone(&req.qname, z))
-                .max_by_key(|z| z.len())
-            else {
+            // The most specific zone served that holds the name; for DS, the one that holds its
+            // parent when there is one, since a DS rrset is data of the parent side of a cut
+            // (RFC 4035 section 3.1.4.1), as `dns::DnsMock` answers it.
+            let deepest = |name: &str| {
+                zones
+                    .iter()
+                    .filter(|z| in_zone(name, z))
+                    .max_by_key(|z| z.len())
+            };
+            let parent = req
+                .qname
+                .split_once('.')
+                .map(|(_, rest)| if rest.is_empty() { "." } else { rest });
+            let by_parent = (req.qtype == TYPE_DS)
+                .then_some(parent)
+                .flatten()
+                .and_then(deepest);
+            let Some(zone) = by_parent.or_else(|| deepest(&req.qname)) else {
                 return Outcome::rcode(REFUSED);
             };
             if refuse_queries {
@@ -1982,7 +2000,9 @@ fn process(req: &Request, control: &Control, refuse_queries: bool) -> Outcome {
             };
             // A zone cut: NS records at a name below the apex of the zone and at or above the
             // name. Walking down from the apex the first cut met is the highest one, and what
-            // lies under it is occluded (RFC 1034 section 4.3.2, step 3b).
+            // lies under it is occluded (RFC 1034 section 4.3.2, step 3b). A DS question at the
+            // name of the cut itself is answered from this side, with AA, not referred (RFC 4035
+            // section 3.1.4.1).
             let cut = state
                 .records
                 .iter()
@@ -1991,6 +2011,7 @@ fn process(req: &Request, control: &Control, refuse_queries: bool) -> Outcome {
                         && &r.name != zone
                         && in_zone(&r.name, zone)
                         && in_zone(&req.qname, &r.name)
+                        && !(req.qtype == TYPE_DS && r.name == req.qname)
                 })
                 .map(|r| r.name.clone())
                 .min_by_key(|name| name.len());

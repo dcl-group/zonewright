@@ -28,7 +28,7 @@ use zonewright_mock::axum;
 use zonewright_mock::axum::http::{Method, StatusCode};
 use zonewright_mock::axum::response::IntoResponse as _;
 use zonewright_mock::echo::{EchoServer, Echoed, Render};
-use zonewright_mock::gandi::{GandiMock, Paging, PatchReading, Seed};
+use zonewright_mock::gandi::{DEFAULT_NAME_SERVERS, GandiMock, Paging, PatchReading, Seed};
 use zonewright_mock::{Fault, MockServer};
 
 use common::echo::{CANARY_KEY, CANARY_TOKEN, LogCapture, REDACTED, assert_clean, dialects};
@@ -621,7 +621,8 @@ async fn gandi_invalid_input_sends_nothing() {
             "{rtype}: {e:?}"
         );
     }
-    // The NS set at the apex is the provider's.
+    // The NS set at the apex is written only under `Expect::Matches` (since 0.5, design
+    // section 3.4).
     let e = client
         .set_rrset(
             &zone(),
@@ -630,12 +631,7 @@ async fn gandi_invalid_input_sends_nothing() {
         )
         .await
         .unwrap_err();
-    // Unsupported since 0.5 (design section 3.4), `InvalidInput` before.
-    assert_eq!(
-        e.unsupported_part(),
-        Some(zonewright::OperationPart::ApexNs),
-        "{e:?}"
-    );
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 }
 
@@ -2555,6 +2551,22 @@ async fn live_gandi_read_only() {
     common::live::read_only(ID).await;
 }
 
+/// The apex test in the throwaway zone the maintainer names in `ZONEWRIGHT_LIVE_GANDI_APEX_ZONE`
+/// (`common::live::apex`): refused when it equals, contains or lies within the zone of the series,
+/// or when the public DNS delegates it; the steps of `common::apex::apex_steps`; everything they
+/// changed put back afterwards, also when the body failed. The apex NS rrset widened by a name
+/// server outside the zone and put back; where the zone has no NS records at `@`, the set read is
+/// the three default servers (`GET …/nameservers`) and the test leaves them as NS records at `@`.
+/// The SOA is not offered (NOT APPLICABLE). No run exists: about 15 requests (an estimate).
+///
+/// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`, section
+/// 4, rule 5).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_gandi_apex() {
+    common::live::apex(ProviderId::Gandi).await;
+}
+
 /// Two TXT values at one generated name `_zw-live-<16 hex digits>` with the value operations:
 /// `Created` (a `POST`), `Appended` (a `PATCH` with `add_rrset_values`), `AlreadyPresent` (no
 /// write), then `Removed` (a `PATCH` with `remove_rrset_values`), `NotPresent` (no write) and
@@ -4396,8 +4408,8 @@ async fn assumptions_steps(
 ///    value at a name outside the zone and with TTL 299 through `add_txt_value`. Each must be
 ///    `InvalidInput`, `UnsupportedRecordType` or (a name outside the zone) `NameOutsideZone`,
 ///    with no write in the request record. The NS
-///    rrset at the zone and the SOA are refused too, but a test never writes at the apex: the
-///    mock tests cover them.
+///    rrset at the zone under `Expect::Any` and the SOA are refused too, but a test never writes
+///    at the apex: the mock tests cover them.
 /// 8. TXT value operations, in two phases with one wait each. The adds: a value joins the TXT
 ///    set the record level wrote (`PATCH`, which carries the TTL read; the TTL must stay 600);
 ///    the values of item 2 added one by one at a name of their own (`POST`, then `PATCH`), read
@@ -4640,4 +4652,116 @@ mod dns_link {
             [txt("after-reset")]
         );
     }
+}
+
+// ---- The NS rrset at the apex (design sections 3.6 and 3.7) ------------------------------------
+
+const NAME_SERVERS: &str = "/v5/livedns/domains/*/nameservers";
+const APEX_NS: &str = "/v5/livedns/domains/*/records/*/NS";
+
+/// The NS rrset at the apex under `Expect::Matches`. A domain without NS records at `@` reads
+/// as the default name servers (`GET …/nameservers`), and the first write creates the rrset
+/// (`POST`); once it exists it is read and replaced (`PUT`) as any rrset. `Any`, `Absent` and a
+/// delete are refused before any request; an expectation that does not hold is
+/// `PreconditionFailed` with no write.
+#[tokio::test]
+async fn gandi_apex_ns_replace() {
+    let (mock, client) = setup().await;
+    let defaults: Vec<String> = DEFAULT_NAME_SERVERS
+        .iter()
+        .map(|name| format!("{name}."))
+        .collect();
+    let read = client
+        .get_rrset(&zone(), &zone(), RecordType::NS)
+        .await
+        .unwrap()
+        .unwrap();
+    let texts: Vec<&str> = defaults.iter().map(String::as_str).collect();
+    assert!(read.same_records(&rrset(ZONE, RecordType::NS, None, &texts)));
+    assert_eq!(read.ttl(), None);
+    assert_eq!(mock.log().count(Some("GET"), NAME_SERVERS), 1);
+
+    let mut wider = texts.clone();
+    wider.push("ns.other.example.net.");
+    let wider = rrset(ZONE, RecordType::NS, Some(3600), &wider);
+    mock.log().clear();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wider, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(mock.log().count(Some("POST"), APEX_NS), 1);
+    assert_eq!(writes(&mock), 1);
+    let mut stored = mock.control().values(ZONE, "@", "NS");
+    stored.sort();
+    let mut expected: Vec<String> = defaults.clone();
+    expected.push("ns.other.example.net.".to_owned());
+    expected.sort();
+    assert_eq!(stored, expected);
+
+    // Back to the default servers: the rrset holds them now, replaced with `PUT`.
+    let now = client
+        .get_rrset(&zone(), &zone(), RecordType::NS)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(now.same_records(&wider));
+    mock.log().clear();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &read, Expect::Matches(&now))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(mock.log().count(Some("PUT"), APEX_NS), 1);
+    assert_eq!(mock.log().count(Some("GET"), NAME_SERVERS), 0);
+    let mut stored = mock.control().values(ZONE, "@", "NS");
+    stored.sort();
+    let mut expected = defaults.clone();
+    expected.sort();
+    assert_eq!(stored, expected);
+
+    // An expectation that no longer holds.
+    mock.log().clear();
+    let err = client
+        .set_rrset(&zone(), &read, Expect::Matches(&wider))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PreconditionFailed, "{err:?}");
+    assert_eq!(writes(&mock), 0);
+    // `Any`, `Absent` and a delete: before any request.
+    mock.log().clear();
+    for expect in [Expect::Any, Expect::Absent] {
+        let err = client.set_rrset(&zone(), &wider, expect).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    }
+    let err = client
+        .delete_rrset(&zone(), &zone(), RecordType::NS, Expect::Matches(&read))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+}
+
+/// The apex steps of `tests/common/apex.rs` hold against the mock (`common::apex::twin`): the
+/// SOA is not offered (`Unsupported`), the apex NS rrset is widened and put back, and the restore
+/// of the live test puts back what a body that stopped half-way changed.
+#[tokio::test]
+async fn gandi_apex_steps_hold_against_the_mock() {
+    let (mock, client) = setup().await;
+    mock.control().insert_rrset(
+        ZONE,
+        "@",
+        "NS",
+        Some(10_800),
+        &["ns1.example.net.", "ns2.example.net."],
+    );
+    let log = mock.log().clone();
+    common::apex::twin(&client, &zone(), move || log.len()).await;
+    let mut stored = mock.control().values(ZONE, "@", "NS");
+    stored.sort();
+    assert_eq!(stored, ["ns1.example.net.", "ns2.example.net."]);
 }

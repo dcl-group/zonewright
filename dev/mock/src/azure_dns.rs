@@ -300,6 +300,7 @@ struct Inner {
     locked: Option<u32>,
     failed_condition: (u16, String),
     link_base: Option<String>,
+    ignore_soa_writes: bool,
     changes: Changes,
 }
 
@@ -318,6 +319,7 @@ impl Inner {
             locked: None,
             failed_condition: (412, "PreconditionFailed".into()),
             link_base: None,
+            ignore_soa_writes: false,
             changes,
         };
         for zone in &seed.zones {
@@ -607,6 +609,14 @@ impl Control {
             "invalid status code {status}"
         );
         lock(&self.state).failed_condition = (status, code.to_owned());
+    }
+
+    /// While on, a `PUT` of an SOA record set that passes every check is answered as written
+    /// (`200` with the record set as stored, a new etag) and its records and TTL are left as
+    /// they were: a service that answers success and keeps another value (invented, for the
+    /// tests of a client's read after the write; design section 3.10).
+    pub fn ignore_soa_writes(&self, on: bool) {
+        lock(&self.state).ignore_soa_writes = on;
     }
 
     /// With `Some(origin)` (such as `http://127.0.0.1:8080`), every `nextLink` names that origin
@@ -1290,6 +1300,10 @@ async fn set_put(
     let before = inner.published();
     let etag = inner.etag();
     let (status, at) = match at {
+        Some(at) if rtype == "SOA" && inner.ignore_soa_writes => {
+            inner.sets[at].etag = etag;
+            (StatusCode::OK, at)
+        }
         Some(at) => {
             inner.sets[at].properties = properties;
             inner.sets[at].etag = etag;

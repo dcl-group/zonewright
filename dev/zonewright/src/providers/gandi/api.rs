@@ -15,6 +15,7 @@
 //! | one domain         | `GET /domains/{fqdn}`                            | 200, the domain         |
 //! | list rrsets        | `GET /domains/{fqdn}/records?page`               | 200, array              |
 //! | one rrset          | `GET /domains/{fqdn}/records/{name}/{type}`      | 200, the rrset          |
+//! | name servers       | `GET /domains/{fqdn}/nameservers`                | 200, array of names     |
 //! | create rrset       | `POST /domains/{fqdn}/records/{name}/{type}`     | 201 (200: identical)    |
 //! | replace rrset      | `PUT /domains/{fqdn}/records/{name}/{type}`      | 201                     |
 //! | add/remove values  | `PATCH /domains/{fqdn}/records/{name}/{type}`    | 200, the rrset; 204     |
@@ -280,6 +281,37 @@ impl Api {
             });
         }
         Ok(Some(found))
+    }
+
+    /// The name servers LiveDNS uses for `zone`, as returned (names without the trailing dot in
+    /// the reference's examples), or `None` for a `404`, taken for "no such domain" as for
+    /// `domain`: "This route returns the list of nameservers that this domain is using according
+    /// to LiveDNS' systems. Either there are no NS records on @ and the 3 hashed nameservers are
+    /// returned (ns-{123}-{abc}.gandi.net) Or some NS records exist on @ and it will return
+    /// those".
+    // Source: the reference, "Retrieve this domain's nameservers"
+    // (`GET /domains/{fqdn}/nameservers`, `200` with `array[string]`).
+    pub(super) async fn name_servers(
+        &self,
+        zone: &DomainName,
+    ) -> Result<Option<Vec<String>>, Error> {
+        let url = self
+            .base
+            .url()
+            .path("/domains")
+            .segment(path_zone(zone))
+            .path("/nameservers")
+            .build()?;
+        let response = self.http.send(&Request::get(url)).await?;
+        if response.status() == 404 {
+            return Ok(None);
+        }
+        if !response.is_success() {
+            return Err(self.refusal(&response));
+        }
+        let names: Vec<String> =
+            response.json("the provider's list of name servers is not in the expected form")?;
+        Ok(Some(names))
     }
 
     /// Every rrset of `zone`, of every type, all pages. A `404` is `Error::ZoneNotFound`: not

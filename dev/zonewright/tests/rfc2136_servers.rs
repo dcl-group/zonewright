@@ -42,7 +42,7 @@ use secrecy::SecretString;
 use zonewright::providers::rfc2136::{Rfc2136, Rfc2136Config, Rfc2136Credentials};
 use zonewright::{
     AddOutcome, DeleteOutcome, DomainName, Error, ErrorKind, Expect, Provider, RecordData,
-    RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome, Txt,
+    RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome, Txt, TxtBoundaries,
 };
 
 use common::{context, dn};
@@ -1371,4 +1371,232 @@ async fn transports(kind: Kind) {
             .await
             .unwrap();
     }
+}
+
+// ---- Kept TXT, the SOA, the apex NS rrset and DS (design sections 2.6, 3.6, 3.7 and 6.2) -------
+//
+// Written for the release's local runs (design section 6.2); not yet observed. Each scenario
+// prints what the server did, so that one run records it, and then asserts what the client's
+// capabilities claim: TXT strings kept, every SOA field, the apex NS rrset, DS at a delegation.
+
+per_server!(kept_txt:
+    bind_kept_txt => Kind::Bind,
+    knot_kept_txt => Kind::Knot,
+    pdns_kept_txt => Kind::Pdns,
+);
+
+/// TXT records in the kept reading (`TxtBoundaries::Kept`): strings `a`+`b`, 255+45, 100+200,
+/// an empty string before another and a lone empty string are written as given; the query (the
+/// client's read and `dig`) and the zone transfer give them back as written; a change of cuts
+/// alone is a replacement; a delete under the kept set as read removes them.
+async fn kept_txt(kind: Kind) {
+    let Some(server) = Server::start(kind).await else {
+        return;
+    };
+    let client = server.client(&server.keys.k256);
+    let strings = |parts: &[&[u8]]| {
+        zonewright::CharacterStrings::new(parts.iter().map(|part| part.to_vec())).unwrap()
+    };
+    let kept = |name: &str, records: Vec<zonewright::CharacterStrings>| {
+        RrSet::new_txt_kept(dn(name), Some(RrsetTtl::from_secs(300).unwrap()), records).unwrap()
+    };
+    let (s255, s45, s100, s200) = (
+        vec![b'f'; 255],
+        vec![b'g'; 45],
+        vec![b'h'; 100],
+        vec![b'i'; 200],
+    );
+    let wanted = kept(
+        "kept.zw.test",
+        vec![
+            strings(&[b"a", b"b"]),
+            strings(&[&s255, &s45]),
+            strings(&[&s100, &s200]),
+            strings(&[b"", b"x"]),
+            strings(&[b""]),
+        ],
+    );
+    let written = bounded(client.set_rrset(&zone(), &wanted, Expect::Absent)).await;
+    eprintln!("{kind:?} kept TXT write: {written:?}");
+    assert_eq!(written.unwrap(), SetOutcome::Created, "{kind:?}");
+    let read = bounded(client.get_rrset_with(
+        &zone(),
+        &dn("kept.zw.test"),
+        RecordType::TXT,
+        TxtBoundaries::Kept,
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    eprintln!("{kind:?} kept TXT read: {:?}", read.records());
+    assert!(read.same_records(&wanted), "{kind:?}: {read:?}");
+    let listing = bounded(client.list_rrsets_with(&zone(), TxtBoundaries::Kept))
+        .await
+        .unwrap();
+    let listed_set = listed(&listing.rrsets, "kept.zw.test", RecordType::TXT).unwrap();
+    assert!(listed_set.same_records(&wanted), "{kind:?}: {listed_set:?}");
+    if Path::new(DIG).exists() {
+        let served = server.dig("kept.zw.test", "TXT", true, &[]);
+        eprintln!("{kind:?} kept TXT served:\n{served}");
+        assert!(served.contains("\"a\" \"b\""), "{kind:?}:\n{served}");
+        assert!(served.contains("\"\" \"x\""), "{kind:?}:\n{served}");
+    }
+    let again = bounded(client.set_rrset(&zone(), &wanted, Expect::Matches(&read))).await;
+    assert_eq!(again.unwrap(), SetOutcome::Unchanged, "{kind:?}");
+    // The cuts of one record alone.
+    let recut = kept(
+        "kept.zw.test",
+        vec![
+            strings(&[b"ab"]),
+            strings(&[&s255, &s45]),
+            strings(&[&s100, &s200]),
+            strings(&[b"", b"x"]),
+            strings(&[b""]),
+        ],
+    );
+    let replaced = bounded(client.set_rrset(&zone(), &recut, Expect::Matches(&read))).await;
+    eprintln!("{kind:?} kept TXT change of cuts: {replaced:?}");
+    assert_eq!(replaced.unwrap(), SetOutcome::Replaced, "{kind:?}");
+    let read = bounded(client.get_rrset_with(
+        &zone(),
+        &dn("kept.zw.test"),
+        RecordType::TXT,
+        TxtBoundaries::Kept,
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(read.same_records(&recut), "{kind:?}: {read:?}");
+    // The joined reading of the same records.
+    let joined = bounded(client.get_rrset(&zone(), &dn("kept.zw.test"), RecordType::TXT))
+        .await
+        .unwrap()
+        .unwrap();
+    eprintln!("{kind:?} joined reading: {:?}", joined.records());
+    // An exact delete.
+    let deleted = bounded(client.delete_rrset(
+        &zone(),
+        &dn("kept.zw.test"),
+        RecordType::TXT,
+        Expect::Matches(&read),
+    ))
+    .await;
+    assert_eq!(deleted.unwrap(), DeleteOutcome::Deleted, "{kind:?}");
+    assert!(
+        bounded(client.get_rrset(&zone(), &dn("kept.zw.test"), RecordType::TXT))
+            .await
+            .unwrap()
+            .is_none(),
+        "{kind:?}"
+    );
+}
+
+per_server!(soa_and_apex_ns:
+    bind_soa_and_apex_ns => Kind::Bind,
+    knot_soa_and_apex_ns => Kind::Knot,
+    pdns_soa_and_apex_ns => Kind::Pdns,
+);
+
+/// The apex steps (`tests/common/apex.rs`): `get_soa`, `update_soa` of every field in turn with
+/// its `Unchanged` repeat and the refusals, the apex NS rrset widened and put back; then whether
+/// the server advances the serial itself when a record changes (`SoaSerial::Unknown` until this
+/// run records it). The zone is the server's own synthetic `zw.test`, delegated nowhere.
+async fn soa_and_apex_ns(kind: Kind) {
+    let Some(server) = Server::start(kind).await else {
+        return;
+    };
+    let client = server.client(&server.keys.k256);
+    let label = format!("{kind:?}");
+    let report = common::apex::apex_steps(
+        &client,
+        &zone(),
+        "ns-zw-apex.example.net.",
+        false,
+        &label,
+        || 0,
+    )
+    .await;
+    eprintln!("{kind:?} apex steps: {report:?}");
+    let before = bounded(client.get_soa(&zone())).await.unwrap().serial;
+    let set = rrset("serial-probe.zw.test", RecordType::A, 300, &["192.0.2.7"]);
+    bounded(client.set_rrset(&zone(), &set, Expect::Absent))
+        .await
+        .unwrap();
+    let after = bounded(client.get_soa(&zone())).await.unwrap().serial;
+    eprintln!("{kind:?} serial around a record change: {before:?} -> {after:?}");
+    assert!(report.refused.is_empty(), "{kind:?}: {report:?}");
+    assert!(report.apex_ns_replaced, "{kind:?}: {report:?}");
+}
+
+per_server!(ds_at_a_delegation:
+    bind_ds_at_a_delegation => Kind::Bind,
+    knot_ds_at_a_delegation => Kind::Knot,
+    pdns_ds_at_a_delegation => Kind::Pdns,
+);
+
+/// A DS rrset at the name of a delegation inside the zone (RFC 4035 section 3.1.4.1): the
+/// delegation's NS rrset is written first, then the DS rrset is written, read with the AA
+/// answer of the parent side, listed by the transfer, and deleted; then the delegation.
+async fn ds_at_a_delegation(kind: Kind) {
+    let Some(server) = Server::start(kind).await else {
+        return;
+    };
+    let client = server.client(&server.keys.k256);
+    let delegation = rrset(
+        "sub.zw.test",
+        RecordType::NS,
+        300,
+        &["ns.other.example.net."],
+    );
+    bounded(client.set_rrset(&zone(), &delegation, Expect::Absent))
+        .await
+        .unwrap();
+    let ds = rrset(
+        "sub.zw.test",
+        RecordType::DS,
+        300,
+        &["12345 13 2 2bb183af5f22588179a53b0a98631fad1a292118a1e5e5e2c2d8c9b9ee8a5b4e"],
+    );
+    let written = bounded(client.set_rrset(&zone(), &ds, Expect::Absent)).await;
+    eprintln!("{kind:?} DS at a delegation: {written:?}");
+    assert_eq!(written.unwrap(), SetOutcome::Created, "{kind:?}");
+    let read = bounded(client.get_rrset(&zone(), &dn("sub.zw.test"), RecordType::DS))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, ds, "{kind:?}");
+    if Path::new(DIG).exists() {
+        let served = server.dig("sub.zw.test", "DS", true, &[]);
+        eprintln!("{kind:?} DS served:\n{served}");
+        assert!(
+            served.contains(" aa"),
+            "{kind:?}: not authoritative:\n{served}"
+        );
+    }
+    let listing = bounded(client.list_rrsets(&zone())).await.unwrap();
+    assert_eq!(
+        listed(&listing.rrsets, "sub.zw.test", RecordType::DS),
+        Some(&ds),
+        "{kind:?}"
+    );
+    let deleted = bounded(client.delete_rrset(
+        &zone(),
+        &dn("sub.zw.test"),
+        RecordType::DS,
+        Expect::Matches(&read),
+    ))
+    .await;
+    assert_eq!(deleted.unwrap(), DeleteOutcome::Deleted, "{kind:?}");
+    let ns = bounded(client.get_rrset(&zone(), &dn("sub.zw.test"), RecordType::NS))
+        .await
+        .unwrap()
+        .unwrap();
+    bounded(client.delete_rrset(
+        &zone(),
+        &dn("sub.zw.test"),
+        RecordType::NS,
+        Expect::Matches(&ns),
+    ))
+    .await
+    .unwrap();
 }

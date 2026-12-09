@@ -396,22 +396,23 @@ mod rfc2136 {
         assert_eq!(event.field("outcome"), Some("unsupported"), "{event}");
     }
 
-    /// The SOA operations and the kept reading of TXT, which this version of the client does
-    /// not offer, are reported once each, as the operation they are; the joined reading is the
-    /// method without one, also reported once.
+    /// The SOA operations and the kept reading of TXT are reported once each, as the operation
+    /// they are (the mock's zone has no SOA: `get_soa` and `update_soa` end in a protocol
+    /// error after their one query); the joined reading is the method without one, also
+    /// reported once.
     #[tokio::test(flavor = "current_thread")]
-    async fn rfc2136_parts_not_offered_are_reported_once() {
+    async fn rfc2136_parts_are_reported_once() {
         use zonewright::{RecordType, SoaFields, TxtBoundaries};
         let (capture, _guard) = LogCapture::install();
         let mock = Rfc2136Mock::start(Seed::standard()).await;
         let client = client(&mock);
         let before = operation_events(&capture).len();
         let err = client.get_soa(&zone()).await.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err:?}");
+        assert_eq!(err.kind(), ErrorKind::Protocol, "{err:?}");
         let event = one_event(&capture, before);
         assert_eq!(event.field("operation"), Some("get_soa"), "{event}");
         assert_eq!(event.field("rtype"), Some("SOA"), "{event}");
-        assert_eq!(event.field("outcome"), Some("unsupported"), "{event}");
+        assert_ne!(event.field("outcome"), Some("unsupported"), "{event}");
         let before = operation_events(&capture).len();
         let update = SoaFields {
             minimum: Some(300),
@@ -421,14 +422,13 @@ mod rfc2136 {
         let event = one_event(&capture, before);
         assert_eq!(event.field("operation"), Some("update_soa"), "{event}");
         let before = operation_events(&capture).len();
-        let err = client
+        client
             .get_rrset_with(&zone(), &name(), RecordType::TXT, TxtBoundaries::Kept)
             .await
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err:?}");
+            .unwrap();
         let event = one_event(&capture, before);
         assert_eq!(event.field("operation"), Some("get_rrset"), "{event}");
-        assert_eq!(event.field("outcome"), Some("unsupported"), "{event}");
+        assert_eq!(event.field("outcome"), Some("ok"), "{event}");
         let before = operation_events(&capture).len();
         client
             .get_rrset_with(&zone(), &name(), RecordType::TXT, TxtBoundaries::Joined)

@@ -27,6 +27,12 @@
 //!   optional `rrset_ttl`) answers `200` with the rrset, or `204` when no value is left, and the
 //!   rrset is then gone; each value is printable ASCII of at most 16384 characters;
 //! - a delete is `204`;
+//! - `GET /domains/{fqdn}/nameservers` answers a JSON array of names: the values of the NS rrset
+//!   at `@` when there is one, else the three default name servers ("Either there are no NS
+//!   records on @ and the 3 hashed nameservers are returned (ns-{123}-{abc}.gandi.net) Or some
+//!   NS records exist on @ and it will return those", the reference; the mock's three are
+//!   [`DEFAULT_NAME_SERVERS`], synthetic names, and the values are answered as stored with a
+//!   trailing dot removed, as in the reference's examples);
 //! - error bodies carry `cause`, `code`, `message` and `object`.
 //!
 //! Answers the mock invents because the documentation is silent. Most are chosen so that a
@@ -129,6 +135,15 @@ const TYPES: &[&str] = &[
     "TLSA",
     "TXT",
     "WKS",
+];
+
+/// The three name servers `GET /domains/{fqdn}/nameservers` answers for a domain without NS
+/// records at `@`: synthetic names in the reserved `example` domain, shaped like the reference's
+/// `ns-{123}-{abc}.gandi.net`.
+pub const DEFAULT_NAME_SERVERS: [&str; 3] = [
+    "ns-101-a.dns.example",
+    "ns-102-b.dns.example",
+    "ns-103-c.dns.example",
 ];
 
 /// TTL range of `rrset_ttl` (the reference).
@@ -338,6 +353,7 @@ impl GandiMock {
             .route("/v5/livedns/domains", get(domains_list))
             .route("/v5/livedns/domains/{fqdn}", get(domain_get))
             .route("/v5/livedns/domains/{fqdn}/records", get(records_list))
+            .route("/v5/livedns/domains/{fqdn}/nameservers", get(name_servers))
             .route(
                 "/v5/livedns/domains/{fqdn}/records/{name}/{rtype}",
                 get(rrset_get)
@@ -709,6 +725,36 @@ async fn records_list(
     let (page_size, paging) = (inner.seed.page_size, inner.paging);
     drop(inner);
     listing(all, &pairs, page_size, paging)
+}
+
+/// The name servers of a domain (module documentation).
+async fn name_servers(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(fqdn): Path<String>,
+) -> Response {
+    if let Err(response) = authorize(&state, &headers) {
+        return response;
+    }
+    let inner = lock(&state);
+    if inner.zone(&fqdn).is_none() {
+        return not_found("domain not found");
+    }
+    let names: Vec<String> = match inner
+        .position(&fqdn, "@", "NS")
+        .and_then(|at| inner.rrsets.get(at))
+    {
+        Some(rrset) => rrset
+            .values
+            .iter()
+            .map(|value| value.trim_end_matches('.').to_owned())
+            .collect(),
+        None => DEFAULT_NAME_SERVERS
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect(),
+    };
+    axum::Json(json!(names)).into_response()
 }
 
 /// The domain, owner name and type of a path, checked: the domain exists, the name has no

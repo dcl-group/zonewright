@@ -33,6 +33,13 @@
 //!   under `.test`: `ns1.dnsimple-edge.test` to `ns4.dnsimple-edge.test`, `admin.dnsimple.test`).
 //! - TXT: <https://support.dnsimple.com/articles/txt-record-format/>: content of at most 1000
 //!   characters; an unquoted value is published wrapped in quotes, a quoted one as it is.
+//! - Zone NS records (Public Beta): <https://developer.dnsimple.com/v2/zones/ns-records/>:
+//!   `PUT /:account/zones/:zone/ns_records` with `ns_names` ("A list of name server names as
+//!   strings") and `ns_set_ids`, answered `200` with the zone's NS records (system records at
+//!   the apex, as in the documented example); `400` "if the NS records cannot be set for the
+//!   zone", `402` "if the account has outstanding payments", `404` "if the zone or name server
+//!   sets are not in the account", `412` "if the account doesn't have access to the name server
+//!   sets feature" ([`Control::set_ns_records_refusal`] makes the mock answer one of these).
 //!
 //! Answers this mock invents because the documentation is silent, each chosen so that a client
 //! cannot rely on a lenient reading. A test that depends on one of them proves only how the
@@ -53,6 +60,11 @@
 //!   not `<weight> <port> <target>`, a CAA `content` that is not `<flags> <tag> <value>`, or a
 //!   TXT `content` over 1000 characters; and for an update or a delete of a system record;
 //! - creating a record equal to an existing one is accepted (no source says otherwise);
+//! - `PUT …/ns_records` replaces every NS record at the apex with one system record per name of
+//!   `ns_names`, in that order, each with the TTL the apex NS records had (3600 when there were
+//!   none, the TTL of the documented example); any `ns_set_ids` is `404` (the mock holds no
+//!   name server sets); an empty or missing `ns_names`, a name that is not a host name, and a
+//!   member other than the two are `400`;
 //! - `priority` defaults to 0 for MX and SRV (OpenAPI: "default": 0) and stays `null` for the
 //!   other types;
 //! - the answers state TXT `content` exactly as written unless [`Control::set_txt_quoted`] makes
@@ -242,6 +254,8 @@ struct Inner {
     page_cap: usize,
     paging: Paging,
     txt_quoted: bool,
+    /// The status `PUT …/ns_records` answers instead of applying the request.
+    ns_records_refusal: Option<u16>,
     /// The quota is exhausted until this Unix time.
     quota_reset: Option<u64>,
     /// Requests are blocked: `Retry-After` seconds and the Unix time the block ends.
@@ -271,6 +285,7 @@ impl Inner {
             next_id: 1000,
             paging: Paging::Standard,
             txt_quoted: false,
+            ns_records_refusal: None,
             quota_reset: None,
             auth_block: None,
         }
@@ -411,6 +426,10 @@ impl DnsimpleMock {
             .route(
                 "/v2/{account}/zones/{zone}/records/{id}",
                 get(record_get).patch(record_update).delete(record_delete),
+            )
+            .route(
+                "/v2/{account}/zones/{zone}/ns_records",
+                axum::routing::put(ns_records_update),
             )
             .with_state(state.clone());
         let server = MockServer::start_on(addr, router).await;
@@ -640,6 +659,13 @@ impl Control {
     /// quotes, as the TXT article describes publishing (module documentation).
     pub fn set_txt_quoted(&self, quoted: bool) {
         lock(&self.state).txt_quoted = quoted;
+    }
+
+    /// With `Some(status)` (one of the documented `400`, `402`, `404` and `412`), every
+    /// `PUT …/ns_records` is refused with that status and a `message`, and changes nothing,
+    /// until this is called with `None`.
+    pub fn set_ns_records_refusal(&self, status: Option<u16>) {
+        lock(&self.state).ns_records_refusal = status;
     }
 }
 
@@ -1041,6 +1067,90 @@ fn validate(record: &Record) -> Result<(), Response> {
     } else {
         Err(invalid("content", "is not valid for the record type"))
     }
+}
+
+/// `PUT …/ns_records` (module documentation).
+async fn ns_records_update(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((account, zone)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(response) = authorize_account(&state, &headers, &account) {
+        return response;
+    }
+    let mut inner = lock(&state);
+    if !inner.has_zone(&zone) {
+        return not_found();
+    }
+    if let Some(status) = inner.ns_records_refusal {
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+        return error(status, "NS records cannot be set for the zone");
+    }
+    let map = match members(&body, &["ns_names", "ns_set_ids"]) {
+        Ok(map) => map,
+        Err(response) => return response,
+    };
+    if map
+        .get("ns_set_ids")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| !ids.is_empty())
+    {
+        return not_found();
+    }
+    let names: Option<Vec<String>> = map
+        .get("ns_names")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect::<Option<Vec<String>>>()
+        })
+        .unwrap_or_default();
+    let names = match names {
+        Some(names)
+            if !names.is_empty()
+                && names.iter().all(|n| {
+                    !n.is_empty()
+                        && !n.ends_with('.')
+                        && n.split('.')
+                            .all(|label| !label.is_empty() && !label.contains(' '))
+                }) =>
+        {
+            names
+        }
+        _ => return invalid("ns_names", "is not a list of name server names"),
+    };
+    let ttl = inner
+        .records
+        .iter()
+        .find(|r| r.zone == zone && r.name.is_empty() && r.rtype == "NS")
+        .map_or(DEFAULT_TTL, |r| r.ttl);
+    let before = inner.published();
+    inner
+        .records
+        .retain(|r| !(r.zone == zone && r.name.is_empty() && r.rtype == "NS"));
+    let mut created = Vec::new();
+    for name in names {
+        inner.next_id += 1;
+        let record = Record {
+            id: inner.next_id,
+            zone: zone.clone(),
+            name: String::new(),
+            rtype: "NS".to_owned(),
+            content: name,
+            ttl,
+            extra: Extra {
+                system: true,
+                ..Extra::default()
+            },
+        };
+        created.push(record_json(&record, &inner));
+        inner.records.push(record);
+    }
+    inner.report(&before, Origin::Api);
+    axum::Json(json!({ "data": created })).into_response()
 }
 
 async fn record_create(

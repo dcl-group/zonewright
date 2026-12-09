@@ -50,7 +50,15 @@ use super::config::{self, DnsimpleConfig, DnsimpleCredentials};
 /// requests and not atomic (`atomic_rrset_write` is false), and a writer outside this process
 /// that changes the rrset between the read and the writes is not detected
 /// (`Preconditions::ReadThenWrite`). Records the provider marks as system records are never
-/// changed or deleted, and a name whose records are limited to some regions is refused.
+/// changed or deleted through the record endpoints, and a name whose records are limited to some
+/// regions is refused.
+///
+/// The NS records at the zone apex, system records, are written under `Expect::Matches` only,
+/// as a whole through the zone NS records endpoint (Public Beta): one request with the names of
+/// the set; their TTL cannot be changed. The endpoint needs the name server sets feature of the
+/// account (`412` otherwise, `Error::Rejected`). The crate does not compare the set with the
+/// parent zone's delegation: a wrong set can make the zone unreachable. The SOA is read by
+/// `get_soa`; DNSimple moves its serial with every change.
 ///
 /// A listing of records is read in full, page by page, before anything is written; a listing
 /// whose pages do not add up to the totals it states is `Error::Protocol`.
@@ -305,8 +313,11 @@ impl Provider for Dnsimple {
             .await
     }
 
+    /// The SOA system record of the listing (`soa.rs`): every field and its TTL.
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        Call::get_soa(zone)
+            .observe(self, || crate::soa::get_soa(self, zone))
+            .await
     }
 
     async fn update_soa(

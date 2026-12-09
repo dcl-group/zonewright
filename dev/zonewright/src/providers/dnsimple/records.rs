@@ -26,8 +26,23 @@
 //! - A record with `system_record` true "is a system generated record and thus is not
 //!   modifiable" (OpenAPI `ZoneRecord`); the documented listing shows the SOA and the apex NS
 //!   records as system records. A plan that updates or deletes one is refused before any write
-//!   (`Error::InvalidInput`); the TXT value layer never deletes one either. The SOA type and the
-//!   apex NS rrset are refused earlier by the record layer.
+//!   (`Error::InvalidInput`); the TXT value layer never deletes one either. The SOA type is
+//!   refused earlier by the record layer, and read by `get_soa` (`soa.rs`).
+//!
+//! # The NS records at the apex
+//!
+//! They are written as a whole through their own endpoint, "Update zone NS records" (`PUT
+//! …/ns_records` with `ns_names`, Public Beta, <https://developer.dnsimple.com/v2/zones/ns-records/>;
+//! design section 3.7), not through the record endpoints, which refuse system records. The record
+//! layer reads them as any rrset (the system records of the listing), accepts the write only
+//! under `Expect::Matches` and computes its plan; [`PerRecord::check_plan`] turns that plan into
+//! the list of names the set is to hold, and the first request of the plan sends that list in
+//! one `PUT`; the plan's other requests send nothing. The endpoint takes names only: a plan that
+//! changes the TTL of a record, or creates one with a TTL other than the records read, is
+//! refused before any request (`Error::InvalidInput`). Whether the records the endpoint creates
+//! come back as system records, and with which TTL, is not documented (the answer's example
+//! shows system records of TTL 3600); a refusal (`400`, `402` outstanding payments, `404`, `412`
+//! without the name server sets feature) is `Error::Rejected` with the provider's message.
 //! - A record with `regions` other than none or exactly `global` is published only in some
 //!   regions (Records, "Record Regions"; see `api::Record::is_global`): the name then has no
 //!   one set of values. A read of such a name and type is `Error::Rejected` and writes nothing,
@@ -98,6 +113,7 @@
 //! they cannot be read alone or written.
 
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
 
@@ -370,23 +386,67 @@ fn not_sendable() -> Error {
     }
 }
 
+/// What a read hands to the write. The zone's name is the key of every path; for the NS
+/// records at the apex the write needs the set read and, once the plan is checked, the names it
+/// sends (module documentation).
+#[derive(Debug, Default)]
+pub(crate) struct ReadContext {
+    /// `Some` for the NS records at the apex.
+    apex: Option<ApexNs>,
+}
+
+/// The NS records at the apex as read, and the names of the one write of a plan.
+#[derive(Debug)]
+struct ApexNs {
+    /// The value and the TTL of every record read.
+    read: Vec<(RecordData, Option<RrsetTtl>)>,
+    /// The names `PUT …/ns_records` sends; taken by the first request of the plan.
+    names: Mutex<Option<Vec<String>>>,
+}
+
+/// A plan for the apex NS records that the endpoint cannot carry.
+fn apex_ttl_refused() -> Error {
+    Error::InvalidInput {
+        detail: Detail::constant(
+            "the NS records at the zone apex are written by their names alone (the provider's \
+             NS records endpoint); their TTL cannot be changed",
+        ),
+        code: None,
+        maybe_applied: false,
+    }
+}
+
+impl Dnsimple {
+    /// The one write of an apex NS plan: the names, the first time it is asked; nothing after.
+    async fn write_apex_ns(&self, zone: &DomainName, apex: &ApexNs) -> Result<(), Error> {
+        let names = apex
+            .names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match names {
+            Some(names) => self.api.set_ns_records(zone, &names).await,
+            None => Ok(()),
+        }
+    }
+}
+
 impl PerRecord for Dnsimple {
     /// The record's identifier and its system flag.
     type Handle = Handle;
-    /// The zone's name is the key of every path: nothing to carry.
-    type Context = ();
+    type Context = ReadContext;
 
     async fn read(
         &self,
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-    ) -> Result<RecordsRead<Handle, ()>, Error> {
+    ) -> Result<RecordsRead<Handle, ReadContext>, Error> {
         let records = self.records_at(zone, name, rtype).await?;
         if records.iter().any(|record| !record.is_global()) {
             return Err(not_plain());
         }
-        let records = records
+        let records: Vec<Stored<Handle>> = records
             .iter()
             .map(|record| Stored {
                 data: read_record(rtype, record),
@@ -396,8 +456,15 @@ impl PerRecord for Dnsimple {
                 handle: Handle::of(record),
             })
             .collect();
+        let apex = (rtype == RecordType::NS && name == zone).then(|| ApexNs {
+            read: records
+                .iter()
+                .map(|record| (record.data.clone(), record.ttl))
+                .collect(),
+            names: Mutex::new(None),
+        });
         Ok(RecordsRead {
-            context: (),
+            context: ReadContext { apex },
             records,
         })
     }
@@ -407,10 +474,13 @@ impl PerRecord for Dnsimple {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-        _context: &(),
+        context: &ReadContext,
         data: &RecordData,
         ttl: SetTtl,
     ) -> Result<(), Error> {
+        if let Some(apex) = &context.apex {
+            return self.write_apex_ns(zone, apex).await;
+        }
         let encoded = encode(rtype, data).ok_or_else(not_sendable)?;
         let ttl = match ttl {
             SetTtl::Requested(RrsetTtl::Explicit(ttl))
@@ -441,10 +511,13 @@ impl PerRecord for Dnsimple {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-        _context: &(),
+        context: &ReadContext,
         record: &Stored<Handle>,
         update: &RecordUpdate<'_>,
     ) -> Result<(), Error> {
+        if let Some(apex) = &context.apex {
+            return self.write_apex_ns(zone, apex).await;
+        }
         if update.enable {
             // Every record this client reads is enabled, so the layer never asks for this.
             return Err(Error::Protocol {
@@ -493,9 +566,12 @@ impl PerRecord for Dnsimple {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-        _context: &(),
+        context: &ReadContext,
         record: &Stored<Handle>,
     ) -> Result<(), Error> {
+        if let Some(apex) = &context.apex {
+            return self.write_apex_ns(zone, apex).await;
+        }
         if record.handle.system {
             return Err(system_record());
         }
@@ -524,15 +600,50 @@ impl PerRecord for Dnsimple {
         }
     }
 
-    /// Refuses, before any write, a plan that changes or deletes a system record.
+    /// Refuses, before any write, a plan that changes or deletes a system record. For the NS
+    /// records at the apex, computes the names the plan's one write sends, and refuses a plan
+    /// that changes a TTL (module documentation).
     fn check_plan(
         &self,
         _zone: &DomainName,
         _name: &DomainName,
         _rtype: RecordType,
-        _context: &(),
+        context: &ReadContext,
         steps: &[Step<'_, Handle>],
     ) -> Result<(), Error> {
+        if let Some(apex) = &context.apex {
+            let mut target: Vec<RecordData> =
+                apex.read.iter().map(|(data, _)| data.clone()).collect();
+            for step in steps {
+                match step {
+                    Step::Delete(record) => target.retain(|data| data != &record.data),
+                    Step::Create { data, ttl } => {
+                        if let SetTtl::Requested(wanted) = ttl
+                            && apex.read.iter().any(|(_, read)| *read != Some(*wanted))
+                        {
+                            return Err(apex_ttl_refused());
+                        }
+                        if !target.contains(data) {
+                            target.push((*data).clone());
+                        }
+                    }
+                    Step::Update { .. } => return Err(apex_ttl_refused()),
+                }
+            }
+            let names = target
+                .iter()
+                .map(|data| match encode(RecordType::NS, data) {
+                    Some(Encoded {
+                        content,
+                        priority: None,
+                    }) => Some(content),
+                    _ => None,
+                })
+                .collect::<Option<Vec<String>>>()
+                .ok_or_else(not_sendable)?;
+            *apex.names.lock().unwrap_or_else(PoisonError::into_inner) = Some(names);
+            return Ok(());
+        }
         steps.iter().try_for_each(|step| match step {
             Step::Update { record, .. } | Step::Delete(record) if record.handle.system => {
                 Err(system_record())

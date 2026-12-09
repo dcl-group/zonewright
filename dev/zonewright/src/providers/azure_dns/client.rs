@@ -43,6 +43,12 @@ use super::config::{self, AzureDnsConfig, AzureDnsCredentials};
 /// a second failure is `Error::Conflict` (`Preconditions::Atomic`,
 /// `ValueGuarantee::Conditional`).
 ///
+/// The NS record set at the zone apex is written under `Expect::Matches` only, and must keep the
+/// name servers Azure DNS assigned to the zone (the zone's `nameServers`, read with the set): a
+/// set without them is refused before the write. The crate does not compare the set with the
+/// parent zone's delegation: a wrong set can make the zone unreachable. The SOA is read and
+/// changed by `get_soa` and `update_soa`.
+///
 /// Azure Resource Manager throttles with `429` and `Retry-After`; it also answers `429` when
 /// another operation holds the resource (`RetryableErrorDueToAnotherOperation`). A read is
 /// repeated after a short wait; a write is not, and the operation ends with
@@ -276,17 +282,25 @@ impl Provider for AzureDns {
             .await
     }
 
+    /// The SOA record set at `@` (`GET …/SOA/@`): every field and its TTL.
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        Call::get_soa(zone)
+            .observe(self, || crate::soa::get_soa(self, zone))
+            .await
     }
 
+    /// `PUT …/SOA/@` with `If-Match` the etag read: every field but the primary name server
+    /// (`host`, which Azure DNS sets), and the TTL. RNAME travels as the name form of `email`;
+    /// one with a dot inside the mailbox's local part is refused before any request. Azure DNS
+    /// never moves the serial itself.
     async fn update_soa(
         &self,
         zone: &DomainName,
         update: &crate::record::SoaFields,
     ) -> Result<SetOutcome, Error> {
-        let _ = update;
-        Call::update_soa(zone).unsupported(self).await
+        Call::update_soa(zone)
+            .observe(self, || crate::soa::update_soa(self, zone, update))
+            .await
     }
 }
 

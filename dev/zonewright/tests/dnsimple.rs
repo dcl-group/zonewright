@@ -18,7 +18,7 @@ use zonewright::providers::dnsimple::{Dnsimple, DnsimpleConfig, DnsimpleCredenti
 use zonewright::{
     AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
     Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome,
-    SkipReason, Txt,
+    SkipReason, SoaFields, TargetName, Txt,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum;
@@ -2378,6 +2378,23 @@ async fn live_dnsimple_read_only() {
     common::live::read_only(LIVE).await;
 }
 
+/// The apex test in the throwaway zone the maintainer names in `ZONEWRIGHT_LIVE_DNSIMPLE_APEX_ZONE`
+/// (`common::live::apex`): refused when it equals, contains or lies within the zone of the series,
+/// or when the public DNS delegates it; the steps of `common::apex::apex_steps`; everything they
+/// changed put back afterwards, also when the body failed. `get_soa`; the apex NS records widened
+/// by a name server outside the zone and put back through the zone NS records endpoint (Public
+/// Beta; an account without the name server sets feature gets `412`); whether the records it writes
+/// come back as system records is what the first run shows. No run exists: about 15 requests (an
+/// estimate).
+///
+/// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`, section
+/// 4, rule 5).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_dnsimple_apex() {
+    common::live::apex(ProviderId::Dnsimple).await;
+}
+
 /// A zone the account does not hold (the check and a read in it), an AAAA and an NS set (a
 /// delegation of a name of the test's own to a name server outside the zone) written and read
 /// back, and an A set with the smallest (60) and one with the largest (259200) TTL the client
@@ -4446,4 +4463,178 @@ async fn dnsimple_assumptions_steps_hold_against_the_mock() {
         })
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+// ---- The SOA and the apex NS records (design sections 3.6 and 3.7) -----------------------------
+
+const NS_RECORDS: &str = "/v2/*/zones/*/ns_records";
+
+/// The SOA system record of the documented listing, read with one listing of the records of type
+/// SOA; `update_soa` is not offered (no write is documented), refused before any request.
+#[tokio::test]
+async fn dnsimple_get_soa() {
+    let (mock, client) = setup().await;
+    mock.control().insert_zone_defaults("example.org");
+    mock.log().clear();
+    let fields = client.get_soa(&zone()).await.unwrap();
+    assert_eq!(
+        fields,
+        SoaFields {
+            mname: Some(TargetName::parse("ns1.dnsimple-edge.test.").unwrap()),
+            rname: Some(TargetName::parse("admin.dnsimple.test.").unwrap()),
+            serial: Some(1_458_642_070),
+            refresh: Some(86_400),
+            retry: Some(7200),
+            expire: Some(604_800),
+            minimum: Some(300),
+            ttl: Some(RrsetTtl::from_secs(3600).unwrap()),
+        }
+    );
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 1);
+    mock.log().clear();
+    let update = SoaFields {
+        minimum: Some(60),
+        ..SoaFields::default()
+    };
+    let err = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported, "{err:?}");
+    assert_eq!(err.unsupported_part(), None);
+    assert!(mock.log().is_empty());
+    // A zone without an SOA record in its listing.
+    mock.control().reset();
+    let err = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Protocol, "{err:?}");
+}
+
+/// The NS records at the apex under `Expect::Matches`: one `PUT …/ns_records` with every name
+/// of the set, whatever the plan's creates and deletes; the record endpoints are never used for
+/// them. A repeat is `Unchanged`; a TTL change is refused before any request, and so are `Any`,
+/// `Absent` and a delete; a refusal of the endpoint (`412` without the name server sets feature)
+/// is `Rejected` with the provider's message and nothing changed.
+#[tokio::test]
+async fn dnsimple_apex_ns_replace() {
+    let (mock, client) = setup().await;
+    mock.control().insert_zone_defaults("example.org");
+    let read = client
+        .get_rrset(&zone(), &zone(), RecordType::NS)
+        .await
+        .unwrap()
+        .unwrap();
+    let wanted = rr(
+        "example.org",
+        RecordType::NS,
+        None,
+        &[
+            "ns1.dnsimple-edge.test.",
+            "ns2.dnsimple-edge.test.",
+            "ns.other.example.net.",
+        ],
+    );
+    mock.log().clear();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(mock.log().count(Some("PUT"), NS_RECORDS), 1);
+    assert_eq!(writes(&mock), 0);
+    let put = mock.log().matching(Some("PUT"), NS_RECORDS).remove(0);
+    assert_eq!(
+        put.body_json().unwrap(),
+        serde_json::json!({
+            "ns_names": [
+                "ns1.dnsimple-edge.test",
+                "ns2.dnsimple-edge.test",
+                "ns.other.example.net",
+            ]
+        })
+    );
+    assert_eq!(
+        stored(&mock, "example.org", "NS"),
+        [
+            "ns.other.example.net",
+            "ns1.dnsimple-edge.test",
+            "ns2.dnsimple-edge.test",
+        ]
+    );
+    let now = client
+        .get_rrset(&zone(), &zone(), RecordType::NS)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(now.same_records(&wanted));
+    mock.log().clear();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Matches(&now))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(mock.log().count(Some("PUT"), NS_RECORDS), 0);
+
+    // A TTL other than the records': refused after the read, before any write.
+    let ttl = wanted
+        .clone()
+        .with_ttl(Some(RrsetTtl::from_secs(60).unwrap()));
+    mock.log().clear();
+    let err = client
+        .set_rrset(&zone(), &ttl, Expect::Matches(&now))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert_eq!(mock.log().count(Some("PUT"), NS_RECORDS), 0);
+    // `Any`, `Absent` and a delete: before any request.
+    mock.log().clear();
+    for expect in [Expect::Any, Expect::Absent] {
+        let err = client.set_rrset(&zone(), &read, expect).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    }
+    let err = client
+        .delete_rrset(&zone(), &zone(), RecordType::NS, Expect::Matches(&now))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert!(mock.log().is_empty());
+
+    // The account lacks the name server sets feature: `412`, nothing changed.
+    mock.control().set_ns_records_refusal(Some(412));
+    let err = client
+        .set_rrset(&zone(), &read, Expect::Matches(&now))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Rejected, "{err:?}");
+    assert_eq!(stored(&mock, "example.org", "NS").len(), 3);
+    mock.control().set_ns_records_refusal(None);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &read, Expect::Matches(&now))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(stored(&mock, "example.org", "NS").len(), 4);
+}
+
+/// The apex steps of `tests/common/apex.rs` hold against the mock (`common::apex::twin`):
+/// `get_soa` reads, every SOA field is refused (`update_soa` is not offered), the apex NS records
+/// are widened and put back, and the restore of the live test puts back what a body that stopped
+/// half-way changed.
+#[tokio::test]
+async fn dnsimple_apex_steps_hold_against_the_mock() {
+    let (mock, client) = setup().await;
+    mock.control().insert_zone_defaults("example.org");
+    let log = mock.log().clone();
+    common::apex::twin(&client, &zone(), move || log.len()).await;
+    assert_eq!(
+        stored(&mock, "example.org", "NS"),
+        [
+            "ns1.dnsimple-edge.test",
+            "ns2.dnsimple-edge.test",
+            "ns3.dnsimple-edge.test",
+            "ns4.dnsimple-edge.test",
+        ]
+    );
 }

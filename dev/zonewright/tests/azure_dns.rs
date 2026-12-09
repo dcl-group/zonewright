@@ -22,8 +22,8 @@ use serde_json::{Value, json};
 use zonewright::providers::azure_dns::{AzureDns, AzureDnsConfig, AzureDnsCredentials};
 use zonewright::{
     AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
-    Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome,
-    SkipReason, Txt,
+    OperationPart, Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl,
+    SetOutcome, SkipReason, SoaField, SoaFields, TargetName, Txt,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum;
@@ -1414,18 +1414,14 @@ async fn azure_dns_protected_sets_send_nothing() {
     assert!(matches!(e, Error::Rejected { status: None, .. }), "{e:?}");
     assert_eq!(writes(&mock), 0);
 
-    // The apex NS and SOA are not written.
+    // The apex NS set is written only under `Expect::Matches` (since 0.5, design section 3.4),
+    // and SOA never through `set_rrset`.
     let ns = rrset("example.org", RecordType::NS, None, &["ns.example.net."]);
     let e = client
         .set_rrset(&zone(), &ns, Expect::Any)
         .await
         .unwrap_err();
-    // Unsupported since 0.5 (design section 3.4), `InvalidInput` before.
-    assert_eq!(
-        e.unsupported_part(),
-        Some(zonewright::OperationPart::ApexNs),
-        "{e:?}"
-    );
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
     let e = client
         .delete_rrset(&zone(), &zone(), RecordType::SOA, Expect::Any)
         .await
@@ -2612,6 +2608,23 @@ async fn live_observe(
 #[ignore = "live API: run only by the maintainer"]
 async fn live_azure_dns_read_only() {
     common::live::read_only(ID).await;
+}
+
+/// The apex test in the throwaway zone the maintainer names in
+/// `ZONEWRIGHT_LIVE_AZURE_DNS_APEX_ZONE` (`common::live::apex`): refused when it equals, contains
+/// or lies within the zone of the series, or when the public DNS delegates it; the steps of
+/// `common::apex::apex_steps`; everything they changed put back afterwards, also when the body
+/// failed. The SOA fields RNAME, the serial, REFRESH, RETRY, EXPIRE, MINIMUM and the TTL (`PUT
+/// …/SOA/@` under the etag read), and the apex NS record set widened by a name server outside the
+/// zone and put back, always with the name servers Azure DNS assigned to the zone. No run exists:
+/// about 40 requests, a minute (an estimate).
+///
+/// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`, section
+/// 4, rule 5).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_azure_dns_apex() {
+    common::live::apex(ProviderId::AzureDns).await;
 }
 
 /// The probes of the standard (`common::live::probes`), under `<prefix>-<16 hex digits>`:
@@ -4584,9 +4597,9 @@ async fn assumptions_steps(
 ///    with a backslash, with text outside ASCII, with a tab, with a control octet, and the empty
 ///    value (each through `set_rrset` and `add_txt_value`); a null MX and an SRV target that is
 ///    the root; CAA values with a backslash, a double quote and text outside ASCII; an SOA set
-///    (read only); a TLSA set (not a type of the API version). The apex NS set is refused before
-///    any request too, but a test never writes at the apex: the mock test
-///    `azure_dns_protected_sets_send_nothing` covers it.
+///    (read only); a TLSA set (not a type of the API version). The apex NS set under
+///    `Expect::Any` is refused before any request too, but a test never writes at the apex: the
+///    mock test `azure_dns_protected_sets_send_nothing` covers it.
 /// 8. TXT value operations: a value joins the TXT set the record level wrote and leaves it, the
 ///    other values staying (asked at the name servers each time); the values of every class the
 ///    client writes, plus two spaces in a row and spaces at both ends, added one by one at a name
@@ -4742,4 +4755,354 @@ async fn azure_dns_assumptions_steps_hold_against_the_mock() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
     assert_conditional(mock.log());
+}
+
+// ---- The SOA and the apex NS record set (design sections 3.6 and 3.7) --------------------------
+
+const SOA_SET: &str =
+    "/subscriptions/*/resourceGroups/*/providers/Microsoft.Network/dnsZones/*/SOA/*";
+const NS_SET: &str =
+    "/subscriptions/*/resourceGroups/*/providers/Microsoft.Network/dnsZones/*/NS/*";
+
+fn secs(ttl: u32) -> RrsetTtl {
+    RrsetTtl::from_secs(ttl).unwrap()
+}
+
+/// The `SOARecord` object and the `TTL` of the zone's SOA record set as the mock holds them.
+fn stored_soa(mock: &AzureDnsMock) -> (Value, Value) {
+    let set = mock.control().rrset("example.org", "SOA").unwrap();
+    (
+        set.properties["SOARecord"].clone(),
+        set.properties["TTL"].clone(),
+    )
+}
+
+/// The SOA the mock creates with a zone, read with one request (after the token).
+#[tokio::test]
+async fn azure_dns_get_soa() {
+    let (mock, client) = setup().await;
+    let fields = client.get_soa(&zone()).await.unwrap();
+    assert_eq!(
+        fields,
+        SoaFields {
+            mname: Some(TargetName::parse("ns1.dns-one.example.").unwrap()),
+            rname: Some(TargetName::parse("hostmaster.dns-one.example.").unwrap()),
+            serial: Some(1),
+            refresh: Some(3600),
+            retry: Some(300),
+            expire: Some(2_419_200),
+            minimum: Some(300),
+            ttl: Some(secs(3600)),
+        }
+    );
+    assert_eq!(mock.log().count(Some("GET"), SOA_SET), 1);
+    assert_eq!(writes(&mock), 0);
+    // A zone the resource group does not hold.
+    let err = client.get_soa(&dn("example.net")).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ZoneNotFound, "{err:?}");
+}
+
+/// Every offered field in turn: one conditional `PUT` of the SOA record set with the field
+/// changed and the rest as read (`host` unchanged), read back; a repeat is `Unchanged` with no
+/// write; several fields travel in one `PUT`. The serial is never moved by the client.
+#[tokio::test]
+async fn azure_dns_update_soa_fields() {
+    let (mock, client) = setup().await;
+    let cases: Vec<(SoaField, SoaFields, &str, Value)> = vec![
+        (
+            SoaField::Rname,
+            SoaFields {
+                rname: Some(TargetName::parse("dns-admin.example.org.").unwrap()),
+                ..SoaFields::default()
+            },
+            "email",
+            json!("dns-admin.example.org"),
+        ),
+        (
+            SoaField::Serial,
+            SoaFields {
+                serial: Some(2_026_120_901),
+                ..SoaFields::default()
+            },
+            "serialNumber",
+            json!(2_026_120_901),
+        ),
+        (
+            SoaField::Refresh,
+            SoaFields {
+                refresh: Some(7200),
+                ..SoaFields::default()
+            },
+            "refreshTime",
+            json!(7200),
+        ),
+        (
+            SoaField::Retry,
+            SoaFields {
+                retry: Some(900),
+                ..SoaFields::default()
+            },
+            "retryTime",
+            json!(900),
+        ),
+        (
+            SoaField::Expire,
+            SoaFields {
+                expire: Some(1_209_600),
+                ..SoaFields::default()
+            },
+            "expireTime",
+            json!(1_209_600),
+        ),
+        (
+            SoaField::Minimum,
+            SoaFields {
+                minimum: Some(60),
+                ..SoaFields::default()
+            },
+            "minimumTTL",
+            json!(60),
+        ),
+    ];
+    for (field, update, key, value) in cases {
+        let (before, ttl) = stored_soa(&mock);
+        mock.log().clear();
+        assert_eq!(
+            client.update_soa(&zone(), &update).await.unwrap(),
+            SetOutcome::Replaced,
+            "{field}"
+        );
+        let (after, after_ttl) = stored_soa(&mock);
+        let mut expected = before.clone();
+        expected[key] = value;
+        assert_eq!(after, expected, "{field}");
+        assert_eq!(after_ttl, ttl, "{field}");
+        assert_eq!(mock.log().count(Some("PUT"), SOA_SET), 1, "{field}");
+        assert_conditional(mock.log());
+        let put = mock.log().matching(Some("PUT"), SOA_SET).remove(0);
+        assert!(put.header("if-match").is_some(), "{field}");
+        mock.log().clear();
+        assert_eq!(
+            client.update_soa(&zone(), &update).await.unwrap(),
+            SetOutcome::Unchanged,
+            "{field}"
+        );
+        assert_eq!(writes(&mock), 0, "{field}");
+    }
+    // The TTL of the record set.
+    let (record, _) = stored_soa(&mock);
+    let ttl = SoaFields {
+        ttl: Some(secs(7200)),
+        ..SoaFields::default()
+    };
+    assert_eq!(
+        client.update_soa(&zone(), &ttl).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(stored_soa(&mock), (record, json!(7200)));
+    // Several fields, one `PUT`.
+    mock.log().clear();
+    let several = SoaFields {
+        refresh: Some(3600),
+        retry: Some(600),
+        ttl: Some(secs(3600)),
+        ..SoaFields::default()
+    };
+    assert_eq!(
+        client.update_soa(&zone(), &several).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(writes(&mock), 1);
+    let (record, ttl) = stored_soa(&mock);
+    assert_eq!(
+        (&record["refreshTime"], &record["retryTime"], &ttl),
+        (&json!(3600), &json!(600), &json!(3600))
+    );
+    assert_eq!(record["host"], json!("ns1.dns-one.example"));
+    assert_eq!(record["serialNumber"], json!(2_026_120_901));
+}
+
+/// Refused before any request: MNAME (`host`, which Azure DNS sets), an RNAME with a dot in the
+/// mailbox's local part, an empty update, the provider's default and a TTL of 0 as the TTL.
+/// After the read and before any write: a serial that does not follow the one read. A change of
+/// the SOA by another writer between the read and the write fails the condition, and the update
+/// runs again from the read.
+#[tokio::test]
+async fn azure_dns_update_soa_refusals() {
+    let (mock, client) = setup().await;
+    let mname = SoaFields {
+        mname: Some(TargetName::parse("ns9.example.net.").unwrap()),
+        ..SoaFields::default()
+    };
+    let err = client.update_soa(&zone(), &mname).await.unwrap_err();
+    assert_eq!(
+        err.unsupported_part(),
+        Some(OperationPart::SoaField(SoaField::Mname)),
+        "{err:?}"
+    );
+    for update in [
+        SoaFields {
+            rname: Some(TargetName::parse("first\\.last.example.org.").unwrap()),
+            ..SoaFields::default()
+        },
+        SoaFields::default(),
+        SoaFields {
+            ttl: Some(RrsetTtl::ProviderDefault),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            ttl: Some(secs(0)),
+            ..SoaFields::default()
+        },
+    ] {
+        let err = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{update:?}: {err:?}");
+    }
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+
+    let serial = SoaFields {
+        serial: Some(10),
+        ..SoaFields::default()
+    };
+    client.update_soa(&zone(), &serial).await.unwrap();
+    mock.log().clear();
+    let smaller = SoaFields {
+        serial: Some(9),
+        ..SoaFields::default()
+    };
+    let err = client.update_soa(&zone(), &smaller).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert_eq!(mock.log().count(Some("GET"), SOA_SET), 1);
+    assert_eq!(writes(&mock), 0);
+
+    // Another writer changes the SOA between the read and the write: `If-Match` fails, the
+    // update runs once more from the read and keeps the other writer's change.
+    let control = mock.control().clone();
+    mock.faults()
+        .push(Fault::on("PUT", SOA_SET).pass().run(move || {
+            control.edit_rrset("example.org", "SOA", |set| {
+                set.properties["SOARecord"]["serialNumber"] = json!(11);
+            });
+        }));
+    let refresh = SoaFields {
+        refresh: Some(1800),
+        ..SoaFields::default()
+    };
+    assert_eq!(
+        client.update_soa(&zone(), &refresh).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    let (record, _) = stored_soa(&mock);
+    assert_eq!(
+        (&record["serialNumber"], &record["refreshTime"]),
+        (&json!(11), &json!(1800))
+    );
+}
+
+/// The service answers the `PUT` with success and keeps the SOA as it was: the read after the
+/// write finds the field without its value, `Error::Rejected` that may have been applied.
+#[tokio::test]
+async fn azure_dns_update_soa_read_back() {
+    let (mock, client) = setup().await;
+    mock.control().ignore_soa_writes(true);
+    let update = SoaFields {
+        expire: Some(1_000_000),
+        ..SoaFields::default()
+    };
+    let err = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Rejected, "{err:?}");
+    assert!(err.maybe_applied());
+    assert_eq!(mock.log().count(Some("PUT"), SOA_SET), 1);
+    assert_eq!(stored_soa(&mock).0["expireTime"], json!(2_419_200));
+}
+
+/// The apex NS record set under `Expect::Matches`: a name server added and removed again, each
+/// one conditional `PUT` after the read of the record set and of the zone's `nameServers`; a set
+/// without one of the zone's name servers is refused after the read, before any write; `Any`,
+/// `Absent` and a delete before any request.
+#[tokio::test]
+async fn azure_dns_apex_ns_replace() {
+    let (mock, client) = setup().await;
+    let read = client
+        .get_rrset(&zone(), &zone(), RecordType::NS)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.records().len(), 4);
+    let mut wider: Vec<RecordData> = read.records().to_vec();
+    wider.push(rd(RecordType::NS, "ns.other.example.net."));
+    let wider = RrSet::new(zone(), RecordType::NS, read.ttl(), wider).unwrap();
+    mock.log().clear();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wider, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(mock.log().count(Some("PUT"), NS_SET), 1);
+    assert_eq!(mock.log().count(Some("GET"), ZONE), 1);
+    assert_conditional(mock.log());
+    let stored = mock.control().rrset("example.org", "NS").unwrap();
+    assert_eq!(stored.records().len(), 5);
+    assert_eq!(stored.properties["TTL"], json!(172_800));
+    let now = client
+        .get_rrset(&zone(), &zone(), RecordType::NS)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(now.same_records(&wider));
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &read, Expect::Matches(&now))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(
+        mock.control()
+            .rrset("example.org", "NS")
+            .unwrap()
+            .records()
+            .len(),
+        4
+    );
+
+    // Without one of the zone's name servers: refused after the read.
+    let narrower = RrSet::new(
+        zone(),
+        RecordType::NS,
+        None,
+        read.records().iter().skip(1).cloned(),
+    )
+    .unwrap();
+    mock.log().clear();
+    let err = client
+        .set_rrset(&zone(), &narrower, Expect::Matches(&read))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert_eq!(writes(&mock), 0);
+    // `Any`, `Absent` and a delete: before any request.
+    mock.log().clear();
+    for expect in [Expect::Any, Expect::Absent] {
+        let err = client.set_rrset(&zone(), &wider, expect).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    }
+    let err = client
+        .delete_rrset(&zone(), &zone(), RecordType::NS, Expect::Matches(&read))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert!(mock.log().is_empty());
+}
+
+/// The apex steps of `tests/common/apex.rs` hold against the mock, every offered step taken, and
+/// the restore of the live test puts back what a body that stopped half-way changed
+/// (`common::apex::twin`).
+#[tokio::test]
+async fn azure_dns_apex_steps_hold_against_the_mock() {
+    let (mock, client) = setup().await;
+    let log = mock.log().clone();
+    common::apex::twin(&client, &zone(), move || log.len()).await;
 }

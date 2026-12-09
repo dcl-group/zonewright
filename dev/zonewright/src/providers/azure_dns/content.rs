@@ -302,6 +302,15 @@ fn write_name(text: &str) -> Option<String> {
     (!bare.is_empty() && bare.bytes().all(|b| plain_byte(b) && b != b' ')).then(|| bare.to_owned())
 }
 
+/// The `email` of an SOA record for the RNAME `text` (absolute, canonical): the name without
+/// the trailing dot, as the API returns it; `None` for a name with an escape, which includes a
+/// dot inside the mailbox's local part ("Azure DNS doesn't currently support the use of a dot
+/// (.) before the '@' in the SOA hostmaster mailbox entry", DNS zones and records), and for the
+/// root.
+pub(super) fn soa_email(text: &str) -> Option<String> {
+    write_name(text)
+}
+
 fn number(item: &Value, key: &str) -> Option<u64> {
     item.get(key)?.as_u64()
 }
