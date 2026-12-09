@@ -155,15 +155,24 @@
 //! served as one empty string; one quoted string of 300 octets is listed as one string and
 //! served as strings of 255 and 45 octets.
 //!
+//! Observed against the live API of Selectel on 2026-12-09 (a probe of plain requests: each form
+//! created as the content of a TXT rrset at a name of its own, read by its identifier, listed,
+//! and asked at the four name servers of the zone): `"a" "" "b"`, `"" "x"`, one string of 255
+//! octets alone, `"<255>" "<255>" "x"` and `"a " "b"` (a space at the end of a string) were each
+//! taken (`200`), read and listed byte for byte as sent, and served string for string by every
+//! server. Nothing was refused and nothing was listed or served otherwise.
+//!
 //! - Reading ([`read_content_with`]): content is read in the provider reading with its strings
 //!   kept; a listed string longer than 255 octets (another writer's, or one written before) reads
 //!   as its cuts of 255 octets, as the name servers were seen to serve it. Unquoted content is
 //!   non-canonical data, as in the joined reading.
 //! - Writing: canonical text of the kept reading is quoted strings separated by one space (the
 //!   API refuses two spaces between strings, observed on 2026-12-08, and `"a""b"`, observed on
-//!   2026-12-06), so it is sent as it is, each string as written. A form not seen at the API is
-//!   not sent ([`kept_form_seen`]): an empty string beside other strings. An rrset that holds
-//!   such a record already keeps it, written back exactly as read.
+//!   2026-12-06), so it is sent as it is, each string as written: an empty string first or
+//!   between two others, strings of 255 octets alone or in a row, and a space at the end of a
+//!   string, each seen on 2026-12-09. A form not seen at the API is not sent
+//!   ([`kept_form_seen`]): an empty string last among several, or two empty strings in a row. An
+//!   rrset that holds such a record already keeps it, written back exactly as read.
 //!
 //! # Disabled records and attributes the model does not carry
 //!
@@ -269,7 +278,10 @@ pub(super) fn read_content_with(
 // and the answers of the zone's name servers): `"a" "b"` listed byte for byte and served as two
 // strings; one quoted string of 300 octets listed as one string and served as two strings of
 // 255 and 45 octets; `"<255>" "<45>"` listed and served as written; `""` served as one empty
-// string.
+// string. Observed against the live API of Selectel on 2026-12-09 (a probe of plain requests,
+// the same steps): `"a" "" "b"`, `"" "x"`, `"<255>"` alone, `"<255>" "<255>" "x"` and `"a " "b"`
+// were each listed byte for byte and served string for string, so an empty string between or
+// before others is read as one empty string (one after the others, not seen, is read alike).
 pub(super) fn read_txt_kept(content: &str) -> RecordData {
     if !content.trim_start().starts_with('"') {
         return RecordData::non_canonical(content);
@@ -324,15 +336,20 @@ fn closing_quote(text: &str) -> Option<usize> {
 }
 
 /// A TXT value of the kept reading is sent only in a form seen at the API (module
-/// documentation, "TXT records in the kept reading"): not an empty string beside other strings,
-/// which was not tried. Every other type, and the joined reading (whose canonical form never
-/// has one), passes.
+/// documentation, "TXT records in the kept reading"): an empty string beside other strings only
+/// where a string that is not empty follows it (first, or between two others). One empty string
+/// alone is the joined reading's form of the empty value and passes, and so does every other
+/// type and the joined reading (whose canonical form never has an empty string beside others).
 fn kept_form_seen(rtype: RecordType, data: &RecordData) -> bool {
     if rtype != RecordType::TXT {
         return true;
     }
     CharacterStrings::from_data(data).is_ok_and(|kept| {
-        kept.strings().len() == 1 || kept.strings().iter().all(|string| !string.is_empty())
+        let strings = kept.strings();
+        strings.len() == 1
+            || strings.iter().enumerate().all(|(at, string)| {
+                !string.is_empty() || strings.get(at + 1).is_some_and(|next| !next.is_empty())
+            })
     })
 }
 
@@ -798,7 +815,8 @@ mod tests {
         );
     }
 
-    /// An empty string beside others is not sent; every other kept form is, as canonical text.
+    /// An empty string last among several, or two in a row, is not sent; the forms seen on
+    /// 2026-12-09 and every other kept form are, as canonical text.
     #[test]
     fn kept_forms_not_seen_are_not_sent() {
         assert!(kept_form_seen(RecordType::TXT, &kept(&[b"a", b"b"])));
@@ -807,8 +825,20 @@ mod tests {
             RecordType::TXT,
             &kept(&[&[b'x'; 255], b"y"])
         ));
-        assert!(!kept_form_seen(RecordType::TXT, &kept(&[b"a", b"", b"b"])));
-        assert!(!kept_form_seen(RecordType::TXT, &kept(&[b"", b"x"])));
+        assert!(kept_form_seen(RecordType::TXT, &kept(&[&[b'x'; 255]])));
+        assert!(kept_form_seen(
+            RecordType::TXT,
+            &kept(&[&[b'x'; 255], &[b'y'; 255], b"z"])
+        ));
+        assert!(kept_form_seen(RecordType::TXT, &kept(&[b"a ", b"b"])));
+        assert!(kept_form_seen(RecordType::TXT, &kept(&[b"a", b"", b"b"])));
+        assert!(kept_form_seen(RecordType::TXT, &kept(&[b"", b"x"])));
+        assert!(!kept_form_seen(RecordType::TXT, &kept(&[b"x", b""])));
+        assert!(!kept_form_seen(
+            RecordType::TXT,
+            &kept(&[b"a", b"", b"", b"b"])
+        ));
+        assert!(!kept_form_seen(RecordType::TXT, &kept(&[b"", b""])));
         assert_eq!(
             write_content(RecordType::TXT, &kept(&[b"a", b"b"])).as_deref(),
             Some(r#""a" "b""#)

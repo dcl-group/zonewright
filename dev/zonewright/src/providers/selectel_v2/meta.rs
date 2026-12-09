@@ -183,9 +183,9 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Observed against the live API of Selectel on 2026-12-06 and 2026-12-08 (design section
-    // 2.6; the client's `records.rs`, "TXT records in the kept reading"): quoted strings are
-    // listed as written and served as those strings.
+    // Observed against the live API of Selectel on 2026-12-06, 2026-12-08 and 2026-12-09 (design
+    // section 2.6; the client's `records.rs`, "TXT records in the kept reading"): quoted strings
+    // are listed as written and served as those strings.
     txt_boundaries: TxtBoundarySupport::Kept,
     // The SOA is listed like any rrset; it "cannot be edited" (design section 3.6; the client's
     // `soa.rs`), so it is read only.

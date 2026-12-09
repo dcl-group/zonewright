@@ -139,6 +139,24 @@
 //!   is ordered by name, then type, and takes `filter=name="N"`; without `pageSize` it returned
 //!   all six sets of the zone and no token.
 //!
+//! # Observed against the live API on 2026-12-09 (probes of plain requests)
+//!
+//! - TXT: `"a" "" "b"` is stored, listed and served as sent (three strings, the middle one
+//!   empty); one quoted string of exactly 255 octets is stored as sent; one quoted string of 256
+//!   octets is stored cut, `"<255>" "<1>"` (the split above); `"ab"` and `"a" "b"` in one
+//!   addition are both taken and listed in that order: the duplicate rule compares the strings
+//!   of the elements, not their joined values.
+//! - A new zone, in a throwaway zone that was never delegated: it holds an SOA set
+//!   (`<primary server>. <mailbox>. 1 10800 900 604800 900`, TTL 3600) and an NS set of the
+//!   provider's two name servers (TTL 3600), which [`Control::insert_apex`] gives a mock zone
+//!   with the host names replaced. The SOA set is changed like any other set: every field, MNAME
+//!   included, and its TTL were taken by a deletion of the set as read with an addition of the
+//!   changed one, read back and served at once; a smaller serial was taken; an A set written
+//!   below the apex left the serial as it was, so the mock never moves it; an addition of a
+//!   second SOA set alone is refused with "Some of added RecordSets already exist" (the rule of
+//!   every set). The apex NS set widened by a target, reduced to a target without the
+//!   provider's servers, and put back were each taken: the mock refuses none of them.
+//!
 //! # Invented
 //!
 //! Answers this mock invents because neither the documentation nor an observation says, each
@@ -238,6 +256,15 @@ const RECORD_SET_QUOTA: usize = 1000;
 
 /// Longest JWT the token endpoint accepts.
 const MAX_JWT: usize = 8000;
+
+/// The data of the SOA record set of a new zone ([`Control::insert_apex`]): the form observed
+/// on 2026-12-09, `<primary server>. <mailbox>. 1 10800 900 604800 900`, with the provider's host
+/// names replaced by names under `.test`.
+pub const APEX_SOA: &str = "ns1.yandexcloud.test. mx.cloud.yandex.test. 1 10800 900 604800 900";
+
+/// The data of the NS record set of a new zone ([`Control::insert_apex`]): the provider's two
+/// name servers, as observed on 2026-12-09, with their names replaced by names under `.test`.
+pub const APEX_NS: [&str; 2] = ["ns1.yandexcloud.test.", "ns2.yandexcloud.test."];
 
 /// A synthetic RSA key pair, generated at run time and never stored.
 pub struct TestKey {
@@ -992,6 +1019,17 @@ impl Control {
         });
     }
 
+    /// Gives the public zone `zone` the SOA and NS record sets the provider creates with a zone,
+    /// in the observed form with the provider's host names replaced (see the module, "Observed
+    /// against the live API on 2026-12-09"): the SOA [`APEX_SOA`] and the NS set of
+    /// [`APEX_NS`], each with the TTL 3600. The standard seed holds neither, so that a listing of
+    /// its zone holds what a test wrote.
+    pub fn insert_apex(&self, zone: &str) {
+        let zone = fqdn(zone);
+        self.insert_rrset(&zone, &zone, "SOA", "3600", &[APEX_SOA]);
+        self.insert_rrset(&zone, &zone, "NS", "3600", &APEX_NS);
+    }
+
     /// Appends `value` to the TXT data of `name`, creating the set with TTL 300 if needed: a
     /// change by another writer.
     pub fn append_txt(&self, zone: &str, name: &str, value: &str) {
@@ -1705,7 +1743,8 @@ fn update_record_sets(inner: &mut Inner, zone: &Zone, body: &[u8]) -> Response {
             );
         }
         // Two elements that spell one value differently (observed for TXT: `same` and
-        // `"same"`).
+        // `"same"`). Elements of one joined value in other cuts are not duplicates (observed on
+        // 2026-12-09: `"ab"` and `"a" "b"` taken together): the strings are compared.
         if addition.rtype == "TXT" {
             let mut values = std::collections::HashSet::new();
             let distinct = addition.data.iter().all(|text| match txt_strings(text) {
@@ -2466,5 +2505,126 @@ mod tests {
                 .status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    /// The answers observed on 2026-12-09: the kept TXT forms of the probe; the SOA and the apex
+    /// NS set of a new zone changed like any other set (every SOA field, a smaller serial, the
+    /// apex NS set without the provider's servers); a second SOA set added alone refused.
+    #[tokio::test]
+    async fn the_kept_forms_and_the_apex_answer_as_observed() {
+        use serde_json::json;
+        let mock = super::YandexCloudMock::start(Seed::standard()).await;
+        let control = mock.control();
+        let zone = "example.org";
+        let a255 = "a".repeat(255);
+        for (name, data, stored) in [
+            (
+                "k1.example.org.",
+                json!(["\"a\" \"\" \"b\""]),
+                vec!["\"a\" \"\" \"b\"".to_owned()],
+            ),
+            (
+                "k2.example.org.",
+                json!([format!("\"{a255}\"")]),
+                vec![format!("\"{a255}\"")],
+            ),
+            (
+                "k3.example.org.",
+                json!([format!("\"{a255}b\"")]),
+                vec![format!("\"{a255}\" \"b\"")],
+            ),
+            (
+                "k4.example.org.",
+                json!(["\"ab\"", "\"a\" \"b\""]),
+                vec!["\"ab\"".to_owned(), "\"a\" \"b\"".to_owned()],
+            ),
+        ] {
+            let request = json!({"additions": [
+                {"name": name, "type": "TXT", "ttl": "60", "data": data}
+            ]});
+            let (status, body) = control.update_record_sets(zone, &request).await;
+            assert_eq!(status, 200, "{name}: {body}");
+            assert_eq!(control.txt(zone, name), stored, "{name}");
+        }
+
+        control.insert_apex(zone);
+        let soa = control.rrset(zone, zone, "SOA").unwrap();
+        assert_eq!(
+            (soa.ttl.as_str(), soa.data.as_slice()),
+            ("3600", &[super::APEX_SOA.to_owned()][..])
+        );
+        let replace = |rtype: &str, old: &super::RecordSet, ttl: &str, data: &[&str]| {
+            json!({
+                "deletions": [{"name": "example.org.", "type": rtype, "ttl": old.ttl, "data": old.data}],
+                "additions": [{"name": "example.org.", "type": rtype, "ttl": ttl, "data": data}],
+            })
+        };
+        for (ttl, data) in [
+            (
+                "3600",
+                "ns-zw-1.example.org. zw-1.example.org. 2 14400 4500 608400 4500",
+            ),
+            (
+                "7200",
+                "ns-zw-1.example.org. zw-1.example.org. 2 14400 4500 608400 4500",
+            ),
+            // A smaller serial is taken: no serial arithmetic.
+            (
+                "7200",
+                "ns-zw-1.example.org. zw-1.example.org. 1 14400 4500 608400 4500",
+            ),
+        ] {
+            let old = control.rrset(zone, zone, "SOA").unwrap();
+            let (status, body) = control
+                .update_record_sets(zone, &replace("SOA", &old, ttl, &[data]))
+                .await;
+            assert_eq!(status, 200, "{body}");
+            let now = control.rrset(zone, zone, "SOA").unwrap();
+            assert_eq!(
+                (now.ttl.as_str(), now.data.as_slice()),
+                (ttl, &[data.to_owned()][..])
+            );
+        }
+        // A record set below the apex leaves the serial as it is.
+        let before = control.rrset(zone, zone, "SOA").unwrap();
+        let (status, _) = control
+            .update_record_sets(
+                zone,
+                &json!({"additions": [{"name": "s.example.org.", "type": "A", "ttl": "60", "data": ["192.0.2.1"]}]}),
+            )
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(control.rrset(zone, zone, "SOA").unwrap(), before);
+        // A second SOA set added alone.
+        let (status, body) = control
+            .update_record_sets(
+                zone,
+                &json!({"additions": [{"name": "example.org.", "type": "SOA", "ttl": "3600", "data": [super::APEX_SOA]}]}),
+            )
+            .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], 9);
+        assert_eq!(
+            body["message"],
+            "Some of added RecordSets already exist: {name: example.org.; type: SOA}"
+        );
+
+        // The apex NS set: widened, a target alone without the provider's servers, put back.
+        for data in [
+            vec![
+                "ns1.yandexcloud.test.",
+                "ns2.yandexcloud.test.",
+                "ns-zw-1.example.org.",
+            ],
+            vec!["ns-zw-1.example.org."],
+            super::APEX_NS.to_vec(),
+        ] {
+            let old = control.rrset(zone, zone, "NS").unwrap();
+            let (status, body) = control
+                .update_record_sets(zone, &replace("NS", &old, "3600", &data))
+                .await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(control.rrset(zone, zone, "NS").unwrap().data, data);
+        }
     }
 }

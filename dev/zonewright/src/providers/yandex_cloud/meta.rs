@@ -6,8 +6,9 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations for the types whose data form a source establishes (the client's
-//! `records.rs` gives the sources), TXT records in the kept reading, and the TXT value operations
-//! on values of any bytes.
+//! `records.rs` gives the sources), TXT records in the kept reading, `get_soa` and `update_soa`
+//! of every SOA field, the NS rrset at the zone apex, and the TXT value operations on values of
+//! any bytes.
 
 use crate::id::ProviderId;
 use crate::meta::{
@@ -15,7 +16,7 @@ use crate::meta::{
     ProviderDefaultTtl, ProviderMeta, SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet,
     ValueGuarantee,
 };
-use crate::record::RecordType;
+use crate::record::{RecordType, SoaField};
 
 /// The metadata of Yandex Cloud.
 pub(crate) static META: ProviderMeta = ProviderMeta {
@@ -161,7 +162,8 @@ const CAPABILITIES: Capabilities = Capabilities {
         RecordType::TLSA,
         RecordType::TXT,
     ]),
-    // Created with the zone (design section 3.4; the client's `records.rs`).
+    // Created with the zone and never written by `set_rrset`; `update_soa` changes its fields
+    // (design section 3.4; the client's `records.rs` and `soa.rs`).
     read_only_types: &[RecordType::SOA],
     // A value of any bytes is written as quoted strings with the escapes `\"`, `\\` and `\DDD`,
     // which the API was observed to take and its name servers to serve as the octets they
@@ -196,19 +198,27 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Observed against the live API of Yandex Cloud on 2026-12-06 and 2026-12-07 (design section
-    // 2.6; the client's `txt.rs` and `records.rs`, "TXT records in the kept reading"): quoted
-    // strings are listed as sent and served as those strings.
+    // Observed against the live API of Yandex Cloud on 2026-12-06, 2026-12-07 and 2026-12-09
+    // (design section 2.6; the client's `txt.rs` and `records.rs`, "TXT records in the kept
+    // reading"): quoted strings are listed as sent and served as those strings.
     txt_boundaries: TxtBoundarySupport::Kept,
-    // Not offered by this version of the client: the SOA through `updateRecordSets` and the
-    // apex NS rrset wait for the probe of design section 6.3 (design section 3.6).
-    get_soa: false,
-    update_soa: false,
-    soa_fields: &[],
+    // Observed against the live API of Yandex Cloud on 2026-12-09 (a probe of plain requests in
+    // a throwaway zone that was never delegated, its assigned name servers answering it; the
+    // client's `soa.rs`): every SOA field and the TTL of the SOA set, MNAME included, changed by
+    // an `updateRecordSets` that deletes the set as read and adds the new one, was taken, read
+    // back and served at once.
+    get_soa: true,
+    update_soa: true,
+    soa_fields: &SoaField::ALL,
     soa_fields_by_plan: &[],
     // Documented (Cloud DNS, concepts, "Resource records", SOA): the service "does not change
     // the `SERIAL` field value"; "increase the value in this field manually"
-    // (https://yandex.cloud/en/docs/dns/concepts/resource-record).
+    // (https://yandex.cloud/en/docs/dns/concepts/resource-record). Observed on 2026-12-09 (the
+    // same probe): an A record set written below the apex left the serial as it was, read and
+    // served; a smaller serial was taken, so the API applies no serial arithmetic.
     soa_serial: SoaSerial::Application,
-    apex_ns: ApexNs::NotWritable,
+    // Observed on 2026-12-09 (the same probe; the client's `records.rs`, "The NS rrset at the
+    // zone apex"): the apex NS set widened by a target, the extra target alone without the
+    // provider's servers, and the set as read were each taken, read back and served.
+    apex_ns: ApexNs::Writable,
 };

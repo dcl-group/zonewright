@@ -90,6 +90,11 @@
 //!   `"location": "header.X-Managed-By"`, one with a body `{}` deletes. Of an rrset with an
 //!   enabled and a disabled record, the answer to the create, a listing filtered by `name` and a
 //!   `GET` by ID state only the enabled one; the listing without filters states both.
+//! - Observed on 2026-12-09 (a probe of plain requests, the four name servers of the zone asked
+//!   after each create): the TXT contents `"a" "" "b"`, `"" "x"`, one string of 255 octets,
+//!   `"<255>" "<255>" "x"` and `"a " "b"` are each created (`200`), read by ID and listed byte
+//!   for byte as sent, and served string for string, which is the mock's stored and published
+//!   form of quoted content.
 //! - Pages are not stable: with a zone of 12 rrsets listed in pages of 2, the last rrset of the
 //!   first page came again as the first of the second, and another rrset of the same name came
 //!   on no page, while every page stated `count` 12. The mock lists in a stable order by

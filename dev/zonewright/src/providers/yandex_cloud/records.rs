@@ -142,8 +142,23 @@
 //! - ANAME. The page's example (`example.com.website.yandexcloud.net`) has no trailing dot; the
 //!   client writes the canonical name with the dot, the absolute form the page uses for CNAME,
 //!   to which ANAME "is similar", and reads a dotless name as non-canonical data, as above.
-//! - SOA is read only (design section 3.4). A type the API lists that is outside `record_types`
-//!   is still listed, canonical where its text parses.
+//! - SOA is not written by `set_rrset` (design section 3.4); `update_soa` changes its fields
+//!   through the same strict call (`soa.rs`). A type the API lists that is outside
+//!   `record_types` is still listed, canonical where its text parses.
+//!
+//! # The NS rrset at the zone apex
+//!
+//! Written by `set_rrset` under `Expect::Matches` only, as one strict `updateRecordSets` that
+//! deletes the set as read and adds the new one (`ApexNs::Writable`; the record layer refuses
+//! `Any`, `Absent` and every delete of it before any request, so the apex never loses its set).
+//! Observed against the live API of Yandex Cloud on 2026-12-09 (a probe of plain requests in a
+//! throwaway zone that was never delegated, whose assigned name servers answered it): a new
+//! zone holds an NS set of the provider's two name servers; the set widened by a third target,
+//! the extra target alone without the provider's servers, and the set as read were each taken
+//! (`200`, the operation done), read back and served by both assigned servers at once. The API
+//! does not require its own servers in the set, and neither does the client: a set without them
+//! makes the zone unreachable once a parent delegates to those servers, which the crate cannot
+//! see.
 //!
 //! A canonical value read from the API that the caller asks for again is `Unchanged`, and the
 //! provider's text is left as it is; a write keeps every element it does not change verbatim as
@@ -157,21 +172,25 @@
 //!
 //! The client offers TXT records as their character-strings (`TxtBoundaries::Kept`, design
 //! section 2.6), on what the live API was seen to do with them (`txt.rs` has the table, observed
-//! on 2026-12-06 and 2026-12-07): a `data` element of several quoted strings is listed as sent
-//! and served as those strings, and a quoted string of more than 255 octets is stored already
-//! cut (`"<255>" "<45>"`) and served so.
+//! on 2026-12-06, 2026-12-07 and 2026-12-09): a `data` element of several quoted strings is
+//! listed as sent and served as those strings, and a quoted string of more than 255 octets is
+//! stored already cut (`"<255>" "<rest>"`) and served so.
 //!
 //! - Reading ([`read_content_with`]): `txt::read_txt_strings`, the strings of the rule the
 //!   joined reading joins; data that rule leaves undecided, and a listed string of more than 255
 //!   octets (not seen), are non-canonical data.
 //! - Writing: the canonical text of the kept reading, quoted strings of at most 255 octets
 //!   separated by one space with the escapes the API takes (`txt.rs`), is sent as the element,
-//!   each string as written. Forms not seen are not sent: an empty string beside other strings
-//!   ([`kept_form_seen`]), and a new element whose joined value another element of the set holds
-//!   in other cuts ([`WholeSet::check_write`]): the API compares the values of the elements and
-//!   refuses two that spell one value (`same` and `"same"`, observed on 2026-12-06), and whether
-//!   it counts other cuts of one value as one was not tried. An element over 1024 characters is
-//!   not sent ([`write_content`]).
+//!   each string as written. Observed against the live API of Yandex Cloud on 2026-12-09 (a
+//!   probe of plain `updateRecordSets` requests, `getRecordSet`, the listing and both name
+//!   servers): `"a" "" "b"` was listed as sent and served as the strings `a`, ``, `b`; one quoted
+//!   string of exactly 255 octets was listed as sent and served as one string; and the two
+//!   elements `"ab"` and `"a" "b"` in one set, one joined value in two cuts, were taken (no
+//!   duplicate refusal), listed in that order and served as two records. So an empty string
+//!   between two others is sent, and so is a new element whose joined value another element of
+//!   the set holds in other cuts. An empty string first or last among several, or two in a row,
+//!   was not seen and is not sent ([`kept_form_seen`]). An element over 1024 characters is not
+//!   sent ([`write_content`]).
 //!
 //! # Attributes the model does not carry
 //!
@@ -191,13 +210,11 @@ use crate::meta::Capabilities;
 use crate::name::DomainName;
 use crate::provider::ZoneListing;
 use crate::record::{
-    Caa, CharacterStrings, RecordData, RecordType, RrsetTtl, SvcParam, Svcb, Txt, TxtBoundaries,
+    Caa, CharacterStrings, RecordData, RecordType, RrsetTtl, SvcParam, Svcb, TxtBoundaries,
     TxtDialect,
 };
 use crate::redact::Detail;
-use crate::rrsets::{
-    self, Current, Found, Listing, Member, RrsetBase, SetTtl, Stored, WholeChange, WholeSet,
-};
+use crate::rrsets::{self, Current, Found, Listing, Member, RrsetBase, SetTtl, Stored, WholeSet};
 
 use super::client::YandexCloud;
 use super::rrset::{RecordSet, absolute, data_of, ttl_of};
@@ -326,24 +343,24 @@ pub(super) fn read_content_with(
 }
 
 /// A TXT value of the kept reading is sent only in a form seen at the API (module
-/// documentation): not an empty string beside other strings. Every other type, and the joined
-/// reading (whose canonical form never has one), passes.
+/// documentation, "TXT records in the kept reading"): an empty string beside other strings only
+/// between two strings that are not empty. One empty string alone is the joined reading's form
+/// of the empty value and passes, and so does every other type and the joined reading (whose
+/// canonical form never has an empty string beside others).
 fn kept_form_seen(rtype: RecordType, data: &RecordData) -> bool {
     if rtype != RecordType::TXT {
         return true;
     }
     CharacterStrings::from_data(data).is_ok_and(|kept| {
-        kept.strings().len() == 1 || kept.strings().iter().all(|string| !string.is_empty())
+        let strings = kept.strings();
+        strings.len() == 1
+            || strings.iter().enumerate().all(|(at, string)| {
+                !string.is_empty()
+                    || (at > 0
+                        && strings.get(at - 1).is_some_and(|before| !before.is_empty())
+                        && strings.get(at + 1).is_some_and(|after| !after.is_empty()))
+            })
     })
-}
-
-/// The joined value of a TXT element: of canonical data its value, of the provider's text the
-/// value the joined reading gives it; `None` for text that reading leaves undecided.
-fn joined_value(data: &RecordData, text: &str) -> Option<Txt> {
-    if data.is_canonical() {
-        return Txt::from_data(data).ok();
-    }
-    read_txt(text)
 }
 
 /// The API's text for a value, or `None` when the client cannot send it (see the module
@@ -518,53 +535,6 @@ impl WholeSet for YandexCloud {
         })
     }
 
-    /// A new TXT element whose joined value another element of the set holds in other cuts is
-    /// not sent (module documentation, "TXT records in the kept reading").
-    fn check_write(
-        &self,
-        _zone: &DomainName,
-        _name: &DomainName,
-        rtype: RecordType,
-        _context: &String,
-        change: &WholeChange<'_, String, RecordSet>,
-    ) -> Result<(), Error> {
-        let WholeChange::Write { members, .. } = change else {
-            return Ok(());
-        };
-        if rtype != RecordType::TXT {
-            return Ok(());
-        }
-        let values: Vec<(bool, Option<Txt>)> = members
-            .iter()
-            .map(|member| match member {
-                Member::Kept(record) | Member::Enabled(record) => {
-                    (false, joined_value(&record.data, &record.handle))
-                }
-                Member::Added(data) => (true, Txt::from_data(data).ok()),
-            })
-            .collect();
-        let clash = values.iter().enumerate().any(|(i, (added, value))| {
-            *added
-                && value.is_some()
-                && values
-                    .iter()
-                    .enumerate()
-                    .any(|(j, (_, other))| i != j && other == value)
-        });
-        if clash {
-            return Err(Error::InvalidInput {
-                detail: Detail::constant(
-                    "two TXT records of the set hold one value in different strings; the \
-                     provider compares the values of the records, and whether it takes such a \
-                     pair was not observed",
-                ),
-                code: None,
-                maybe_applied: false,
-            });
-        }
-        Ok(())
-    }
-
     async fn write(
         &self,
         zone: &DomainName,
@@ -653,7 +623,7 @@ impl WholeSet for YandexCloud {
 /// sent as a string (an int64 in proto3 JSON).
 // Source: https://yandex.cloud/en/docs/dns/api-ref/DnsZone/updateRecordSets (`RecordSet`:
 // `name`, `type`, `ttl`, `data[]`, `description`).
-fn replaced(prior: &RecordSet, data: Vec<Value>, ttl: SetTtl) -> Value {
+pub(super) fn replaced(prior: &RecordSet, data: Vec<Value>, ttl: SetTtl) -> Value {
     let mut set = Map::new();
     for key in ["name", "type", "ttl", "description"] {
         if let Some(value) = prior.0.get(key) {
@@ -746,9 +716,33 @@ impl YandexCloud {
 
 #[cfg(test)]
 mod tests {
-    use super::{owner_name, write_content};
+    use super::{kept_form_seen, owner_name, write_content};
     use crate::name::DomainName;
-    use crate::record::{RecordData, RecordType};
+    use crate::record::{CharacterStrings, RecordData, RecordType};
+
+    fn kept(strings: &[&[u8]]) -> RecordData {
+        CharacterStrings::new(strings.iter().copied())
+            .unwrap()
+            .to_data()
+            .unwrap()
+    }
+
+    /// The kept forms seen on 2026-12-09 are sent; an empty string first or last among several,
+    /// or two in a row, is not.
+    #[test]
+    fn kept_forms_not_seen_are_not_sent() {
+        let txt = RecordType::TXT;
+        assert!(kept_form_seen(txt, &kept(&[b""])));
+        assert!(kept_form_seen(txt, &kept(&[b"a", b"b"])));
+        assert!(kept_form_seen(txt, &kept(&[b"a", b"", b"b"])));
+        assert!(kept_form_seen(txt, &kept(&[b"a", b"", b"b", b"", b"c"])));
+        assert!(kept_form_seen(txt, &kept(&[&[b'x'; 255]])));
+        assert!(kept_form_seen(txt, &kept(&[&[b'x'; 255], b"y"])));
+        assert!(!kept_form_seen(txt, &kept(&[b"", b"x"])));
+        assert!(!kept_form_seen(txt, &kept(&[b"x", b""])));
+        assert!(!kept_form_seen(txt, &kept(&[b"a", b"", b"", b"b"])));
+        assert!(!kept_form_seen(txt, &kept(&[b"", b""])));
+    }
 
     fn dn(name: &str) -> DomainName {
         DomainName::parse(name).unwrap()

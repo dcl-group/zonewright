@@ -74,6 +74,15 @@
 //! texts. The value layer never adds a value the set already holds in any spelling, so the
 //! client sends no such pair.
 //!
+//! The kept probe of 2026-12-09 (plain requests, `getRecordSet`, the listing, both name servers)
+//! made that precise: `"ab"` and `"a" "b"` in one `data`, one joined value in two cuts, were
+//! taken, listed in that order and served as two records, of one string and of two. So the API
+//! compares the strings of the elements (`same` and `"same"` are both the one string `same`),
+//! not their joined values. The same probe: `"a" "" "b"` was listed as sent and served as the
+//! three strings `a`, ``, `b`; a quoted string of exactly 255 octets was listed as sent and
+//! served as one string; one quoted string of 256 octets was taken and stored cut, `"<255>"
+//! "<1>"`, and served so, as the long string of 2026-12-06 was.
+//!
 //! The client's own writes were then run against the live API (`live_yandex_cloud_assumptions`,
 //! 2026-12-06): values with a quote, a backslash, text outside ASCII and a semicolon, written
 //! by `set_rrset` and by the value operations, were read back as written and served by both
@@ -183,7 +192,10 @@ pub(super) fn read_txt(data: &str) -> Option<Txt> {
 // Observed against the live API of Yandex Cloud on 2026-12-06 and 2026-12-07 (the table of the
 // module documentation): `"a" "b"` and `"a""b"` are served as the two strings `"a" "b"`,
 // unquoted `two words` as `"two" "words"`, `""` as one empty string, and a quoted string of
-// 300 octets is listed as `"<255 a>" "<45 a>"` and served as those two strings.
+// 300 octets is listed as `"<255 a>" "<45 a>"` and served as those two strings. Observed
+// against the live API of Yandex Cloud on 2026-12-09 (a probe of plain requests: the data
+// written, read, listed and asked at both name servers): `"a" "" "b"` was listed as sent and
+// served as the strings `a`, ``, `b`.
 pub(super) fn read_txt_strings(data: &str) -> Option<CharacterStrings> {
     CharacterStrings::new(
         txt_strings(data)?

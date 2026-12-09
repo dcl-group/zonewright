@@ -3674,13 +3674,13 @@ async fn selectel_v2_kept_txt_round_trip() {
     assert!(mock.control().rrset(REC, "TXT").is_none());
 }
 
-/// A kept form not seen at the API, an empty string beside other strings, is refused after the
-/// read and before any write; a record of that form another writer stored is kept when the set
-/// is written.
+/// Kept forms not seen at the API, an empty string last among several and two empty strings in a
+/// row, are refused after the read and before any write; a record of such a form another writer
+/// stored is kept when the set is written.
 #[tokio::test]
 async fn selectel_v2_kept_txt_refuses_unseen_forms() {
     let (mock, client) = setup().await;
-    let forms: [&[&[u8]]; 3] = [&[b"a", b"", b"b"], &[b"", b"x"], &[b"x", b""]];
+    let forms: [&[&[u8]]; 3] = [&[b"x", b""], &[b"a", b"", b"", b"b"], &[b"", b""]];
     for strings in forms {
         let set = kept_set(REC, &[strings]);
         let e = client
@@ -3690,7 +3690,42 @@ async fn selectel_v2_kept_txt_refuses_unseen_forms() {
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{strings:?}: {e:?}");
     }
     assert_eq!(writes(&mock), 0);
-    // Stored by another writer: read, and written back as it was.
+    // Another writer's `"x" ""`: read, and written back as it was next to a new record.
+    mock.control().insert_rrset(
+        "example.org",
+        "kept-last.example.org",
+        "TXT",
+        60,
+        &["\"x\" \"\""],
+    );
+    let last = client
+        .get_rrset_with(
+            &zone(),
+            &dn("kept-last.example.org"),
+            RecordType::TXT,
+            TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let wider = kept_set("kept-last.example.org", &[&[b"x", b""], &[b"y"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wider, Expect::Matches(&last))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let mut contents: Vec<String> = mock
+        .control()
+        .contents("kept-last.example.org", "TXT")
+        .into_iter()
+        .map(|(content, _)| content)
+        .collect();
+    contents.sort();
+    assert_eq!(contents, ["\"x\" \"\"", "\"y\""]);
+    // Stored by another writer: read, and written back as it was. Selectel listed this content
+    // byte for byte and served it as the strings `a`, ``, `b` (observed on 2026-12-09).
     mock.control()
         .insert_rrset("example.org", REC, "TXT", 60, &["\"a\" \"\" \"b\""]);
     let read = client
@@ -3727,6 +3762,75 @@ async fn selectel_v2_kept_txt_refuses_unseen_forms() {
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
     assert_eq!(mock.log().len(), before);
+}
+
+/// The kept forms the probe of 2026-12-09 saw taken, listed byte for byte and served as written
+/// are written as sent: an empty string between two others and before another, one string of
+/// 255 octets alone, 255 + 255 + 1 octets, and a string that ends in a space. They read back
+/// string for string, in a kept listing too, and a repeat is `Unchanged` without a write.
+#[tokio::test]
+async fn selectel_v2_kept_txt_writes_the_forms_seen() {
+    let (mock, client) = setup().await;
+    let (a255, b255) = ([b'a'; 255], [b'b'; 255]);
+    let wanted = kept_set(
+        REC,
+        &[
+            &[b"a", b"", b"b"],
+            &[b"", b"x"],
+            &[&a255],
+            &[&a255, &b255, b"x"],
+            &[b"a ", b"b"],
+        ],
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let mut contents: Vec<String> = mock
+        .control()
+        .contents(REC, "TXT")
+        .into_iter()
+        .map(|(content, _)| content)
+        .collect();
+    contents.sort();
+    let mut expected = vec![
+        "\"a\" \"\" \"b\"".to_owned(),
+        "\"\" \"x\"".to_owned(),
+        format!("\"{}\"", "a".repeat(255)),
+        format!("\"{}\" \"{}\" \"x\"", "a".repeat(255), "b".repeat(255)),
+        "\"a \" \"b\"".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(contents, expected);
+    let read = client
+        .get_rrset_with(&zone(), &dn(REC), RecordType::TXT, TxtBoundaries::Kept)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.same_records(&wanted), "{read:?}");
+    let listing = client
+        .list_rrsets_with(&zone(), TxtBoundaries::Kept)
+        .await
+        .unwrap();
+    assert!(
+        listing
+            .rrsets
+            .iter()
+            .any(|set| set.name() == &dn(REC) && set.same_records(&wanted)),
+        "{listing:?}"
+    );
+    let before = writes(&mock);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(writes(&mock), before);
 }
 
 /// What other writers store reads in the kept reading as the name servers were seen to serve
@@ -3828,6 +3932,14 @@ async fn selectel_v2_kept_read_of_foreign_forms() {
 async fn selectel_v2_kept_txt_tells_cuts_apart() {
     let (_mock, client) = setup().await;
     common::kept::tells_cuts_apart(&client, &zone(), "kept-cuts").await;
+}
+
+/// A joined write, a TTL change and the TXT value operations next to a record of several
+/// strings keep its strings (`common::kept`).
+#[tokio::test]
+async fn selectel_v2_kept_txt_joined_writes_keep_cuts() {
+    let (_mock, client) = setup().await;
+    common::kept::joined_writes_keep_cuts(&client, &zone(), "kept-joined").await;
 }
 
 /// `get_soa` reports the fields of the SOA record the listing holds and its TTL; `update_soa`
@@ -5496,7 +5608,7 @@ async fn selectel_v2_upper_case_in_values_reads_as_canonical_data() {
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
-/// The connection check and the listings; writes nothing (`common::live::read_only`).
+/// The connection check, the listings and `get_soa`; writes nothing (`common::live::read_only`).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_selectel_v2_read_only() {
@@ -5505,6 +5617,22 @@ async fn live_selectel_v2_read_only() {
         live_project_form()
     );
     common::live::read_only(ProviderId::SelectelV2).await;
+}
+
+/// The steps of `live_selectel_v2_read_only` against the mock, `get_soa` among them: no write.
+#[tokio::test]
+async fn selectel_v2_read_only_holds_against_the_mock() {
+    let (mock, client) = setup().await;
+    // The SOA in the form the API stated on 2026-12-08, with the names replaced.
+    mock.control().insert_rrset(
+        "example.org",
+        "example.org",
+        "SOA",
+        3600,
+        &["a.ns.example.net. support.example.net. 2026121337 10800 3600 604800 60"],
+    );
+    common::live::read_only_at(&client, &zone(), || mock.log().len()).await;
+    assert_eq!(writes(&mock), 0);
 }
 
 /// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
@@ -6843,6 +6971,14 @@ async fn selectel_v2_live_assumption_plan_holds_against_the_mock() {
 ///    adding one more value at once, read back and served; removed one by one and served no
 ///    more. Then a value joins the TXT set the record level wrote and leaves it, and the other
 ///    values stay.
+///    Then the TXT strings kept (section 6, item 12; `common::live::kept_txt`) at `txt-kept`
+///    below the label: a set of the kept reading with a DNS-SD attribute list of two strings,
+///    three one-octet strings, a string of 255 octets followed by another, the forms the probe of
+///    2026-12-09 saw taken (`"a" "" "b"`, `"" "x"`, one string of 255 octets, 255 + 255 + 1
+///    octets, `"a " "b"`), read back string
+///    for string, `Unchanged` on a repeat, listed in the kept reading and served string for
+///    string; its TTL changed in the joined reading with every record's strings kept; a change
+///    of the cuts alone written, read back and served; deleted.
 /// 9. Deletes: the TXT set by two clients of different contexts at once (the second may be
 ///    answered `404`, which the client confirms by a read), every other set by one with
 ///    `Expect::Matches`; a read at once afterwards finds nothing, and then no name server serves
@@ -7183,6 +7319,7 @@ impl Plan {
             sets.iter().map(|s| (s.name().clone(), s.rtype())).collect();
         created.extend(live_refusal_cleanup(&base, &refusals));
         created.push((value_name.clone(), RecordType::TXT));
+        created.push((common::live::kept_txt_name(&base), RecordType::TXT));
         created.extend(experiment.iter().map(|s| (s.name().clone(), s.rtype())));
         Plan {
             zone: zone.clone(),
@@ -7869,6 +8006,33 @@ async fn assumptions_steps(
             matches!(&read, Ok(Some(read)) if read == &txt_set),
             format!("after the removal the TXT set reads {read:?}"),
         );
+    }
+
+    // 8a. The TXT strings kept (`TESTING_PROVIDERS.md`, section 6, item 12), at a name of
+    // their own, deleted by the step.
+    for finding in common::live::kept_txt(
+        TEST,
+        &client,
+        &zone,
+        &common::live::kept_txt_name(&base),
+        &common::live::kept_txt_forms(255)
+            .into_iter()
+            .chain([
+                CharacterStrings::new(["a", "", "b"]).unwrap(),
+                CharacterStrings::new(["", "x"]).unwrap(),
+                CharacterStrings::new(["a".repeat(255)]).unwrap(),
+                CharacterStrings::new(["a".repeat(255), "b".repeat(255), "x".to_owned()]).unwrap(),
+                CharacterStrings::new(["a ", "b"]).unwrap(),
+            ])
+            .collect::<Vec<_>>(),
+        (LIVE_TTL, LIVE_RAISED_TTL),
+        dns,
+        || requests.mark(),
+        |mark| requests.wrote(mark),
+    )
+    .await
+    {
+        note(false, finding);
     }
 
     // 9. Deletes, and a read at once after each.

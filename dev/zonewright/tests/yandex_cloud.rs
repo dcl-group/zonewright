@@ -22,7 +22,8 @@ use zonewright::providers::yandex_cloud::{
 use zonewright::{
     AddOutcome, AnyProvider, CharacterStrings, Context, DeleteOutcome, DomainName, Error,
     ErrorKind, Expect, Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet,
-    RrsetTtl, SetOutcome, SkipReason, Ttl, Txt, TxtBoundaries,
+    RrsetTtl, SetOutcome, SkipReason, Soa, SoaField, SoaFields, TargetName, Ttl, Txt,
+    TxtBoundaries,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum;
@@ -30,8 +31,8 @@ use zonewright_mock::axum::http::{Method, StatusCode};
 use zonewright_mock::axum::response::IntoResponse as _;
 use zonewright_mock::echo::{DEFAULT_ISSUED_TOKEN, Echo, EchoServer, Echoed, Render};
 use zonewright_mock::yandex_cloud::{
-    ListingNames, Seed, SeedZone, StrictFailure, YandexCloudMock, ec_private_key_pem,
-    other_test_key, test_key,
+    APEX_NS, APEX_SOA, ListingNames, Seed, SeedZone, StrictFailure, YandexCloudMock,
+    ec_private_key_pem, other_test_key, test_key,
 };
 
 use common::echo::{CANARY_KEY, CANARY_USER, LogCapture, REDACTED, assert_clean, dialects};
@@ -3446,8 +3447,9 @@ async fn yandex_cloud_delete_rrset_expectations() {
     assert!(mock.control().rrsets().is_empty());
 }
 
-/// SOA is read-only and the apex NS set belongs to the provider: writes are refused before any
-/// request; reading them works, and a delegation below the apex is ordinary data.
+/// SOA is not written by the record level (`update_soa` changes it), and the apex NS set is
+/// written only under `Expect::Matches` and never deleted: the other writes are refused before
+/// any request; reading them works, and a delegation below the apex is ordinary data.
 #[tokio::test]
 async fn yandex_cloud_protected_sets_send_nothing() {
     let (mock, client) = setup().await;
@@ -3483,8 +3485,8 @@ async fn yandex_cloud_protected_sets_send_nothing() {
                 .set_rrset(&zone(), &apex_ns, Expect::Any)
                 .await
                 .unwrap_err(),
-            // `Unsupported` since 0.5 (design section 3.4), `InvalidInput` before.
-            ErrorKind::Unsupported,
+            // Written under `Expect::Matches` only since 0.5 (design section 3.4).
+            ErrorKind::InvalidInput,
         ),
         (
             client
@@ -4287,12 +4289,17 @@ async fn yandex_cloud_kept_txt_round_trip() {
 }
 
 /// Kept forms not seen at the API are refused after the read and before any write: an empty
-/// string beside other strings, and a new record whose joined value another record of the set
-/// holds in other cuts. A record of such a form another writer stored is kept as it is.
+/// string first or last among several, and two empty strings in a row. A record of such a form
+/// another writer stored is kept as it is when the set is written.
 #[tokio::test]
 async fn yandex_cloud_kept_txt_refuses_unseen_forms() {
     let (mock, client) = setup().await;
-    let forms: [&[&[u8]]; 3] = [&[b"a", b"", b"b"], &[b"", b"x"], &[b"x", b""]];
+    let forms: [&[&[u8]]; 4] = [
+        &[b"", b"x"],
+        &[b"x", b""],
+        &[b"a", b"", b"", b"b"],
+        &[b"", b""],
+    ];
     for strings in forms {
         let set = kept_set(REC, &[strings]);
         let e = client
@@ -4301,31 +4308,21 @@ async fn yandex_cloud_kept_txt_refuses_unseen_forms() {
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{strings:?}: {e:?}");
     }
-    let pair = kept_set(REC, &[&[b"ab"], &[b"a", b"b"]]);
-    let e = client
-        .set_rrset(&zone(), &pair, Expect::Any)
-        .await
-        .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
     assert_eq!(writes(&mock), 0);
 
-    // Another writer's `"a" "b"`: a new record of the value `ab` in other cuts is refused, one
-    // of another value is added next to it.
+    // Another writer's `"" "x"`: read, and written back as it was next to a new record.
     mock.control()
-        .insert_rrset(ZONE, REC, "TXT", "60", &["\"a\" \"b\""]);
+        .insert_rrset(ZONE, REC, "TXT", "60", &["\"\" \"x\""]);
     let read = client
         .get_rrset_with(&zone(), &dn(REC), RecordType::TXT, TxtBoundaries::Kept)
         .await
         .unwrap()
         .unwrap();
-    let clash = kept_set(REC, &[&[b"a", b"b"], &[b"ab"]]);
-    let e = client
-        .set_rrset(&zone(), &clash, Expect::Matches(&read))
-        .await
-        .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
-    assert_eq!(writes(&mock), 0);
-    let wider = kept_set(REC, &[&[b"a", b"b"], &[b"c", b"d"]]);
+    assert!(
+        read.same_records(&kept_set(REC, &[&[b"", b"x"]])),
+        "{read:?}"
+    );
+    let wider = kept_set(REC, &[&[b"", b"x"], &[b"c", b"d"]]);
     assert_eq!(
         client
             .set_rrset(&zone(), &wider, Expect::Matches(&read))
@@ -4333,7 +4330,92 @@ async fn yandex_cloud_kept_txt_refuses_unseen_forms() {
             .unwrap(),
         SetOutcome::Replaced
     );
-    assert_eq!(stored(&mock, REC, "TXT"), ["\"a\" \"b\"", "\"c\" \"d\""]);
+    assert_eq!(stored(&mock, REC, "TXT"), ["\"\" \"x\"", "\"c\" \"d\""]);
+}
+
+/// The kept forms the probe of 2026-12-09 saw taken, listed as sent and served as written are
+/// written as sent: an empty string between two others, one string of exactly 255 octets, and
+/// two records of one joined value in other cuts in one set (no duplicate refusal), also next to
+/// another writer's record of that value; each reads back string for string and is `Unchanged`
+/// on a repeat. One quoted string of 256 octets another writer sent is stored cut (255 and 1)
+/// and reads so.
+#[tokio::test]
+async fn yandex_cloud_kept_txt_writes_the_forms_seen() {
+    let (mock, client) = setup().await;
+    let a255 = [b'a'; 255];
+    let wanted = kept_set(
+        REC,
+        &[&[b"a", b"", b"b"], &[&a255], &[b"ab"], &[b"a", b"b"]],
+    );
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let mut expected = vec![
+        "\"a\" \"\" \"b\"".to_owned(),
+        format!("\"{}\"", "a".repeat(255)),
+        "\"ab\"".to_owned(),
+        "\"a\" \"b\"".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(stored(&mock, REC, "TXT"), expected);
+    let read = client
+        .get_rrset_with(&zone(), &dn(REC), RecordType::TXT, TxtBoundaries::Kept)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.same_records(&wanted), "{read:?}");
+    let before = writes(&mock);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(writes(&mock), before);
+
+    // Another writer's `"a" "b"`, and a new record of its joined value in one string.
+    mock.control()
+        .insert_rrset(ZONE, "other.example.org", "TXT", "60", &["\"c\" \"d\""]);
+    let theirs = client
+        .get_rrset_with(
+            &zone(),
+            &dn("other.example.org"),
+            RecordType::TXT,
+            TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let both = kept_set("other.example.org", &[&[b"c", b"d"], &[b"cd"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &both, Expect::Matches(&theirs))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(
+        stored(&mock, "other.example.org", "TXT"),
+        ["\"c\" \"d\"", "\"cd\""]
+    );
+
+    // A quoted string of 256 octets, stored cut by the API.
+    let cut = foreign_txt(&mock, &format!("\"{}b\"", "a".repeat(255))).await;
+    assert_eq!(cut, [format!("\"{}\" \"b\"", "a".repeat(255))]);
+    let read = client
+        .get_rrset_with(&zone(), &name(), RecordType::TXT, TxtBoundaries::Kept)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        read.same_records(&kept_set(NAME, &[&[&a255, b"b"]])),
+        "{read:?}"
+    );
 }
 
 /// What other writers store reads in the kept reading as the name servers were seen to serve
@@ -4415,6 +4497,404 @@ async fn yandex_cloud_kept_txt_tells_cuts_apart() {
     common::kept::tells_cuts_apart(&client, &zone(), "kept-cuts").await;
 }
 
+/// A joined write, a TTL change and the TXT value operations next to a record of several
+/// strings keep its strings (`common::kept`).
+#[tokio::test]
+async fn yandex_cloud_kept_txt_joined_writes_keep_cuts() {
+    let (_mock, client) = setup().await;
+    common::kept::joined_writes_keep_cuts(&client, &zone(), "kept-joined").await;
+}
+
+// ---- SOA and the apex NS set (design section 3.10) ---------------------------------------------
+
+/// The SOA fields of the observed SOA of a new zone (`APEX_SOA`) with its TTL, 3600.
+fn seed_soa() -> SoaFields {
+    let data = RecordData::parse(RecordType::SOA, APEX_SOA).unwrap();
+    SoaFields::of(
+        &Soa::from_data(&data).unwrap(),
+        Some(RrsetTtl::from_secs(3600).unwrap()),
+    )
+}
+
+/// The SOA record set the mock holds for the zone: its TTL and its data.
+fn mock_soa(mock: &YandexCloudMock) -> (String, Vec<String>) {
+    let set = mock.control().rrset(ZONE, ZONE, "SOA").unwrap();
+    (set.ttl, set.data)
+}
+
+/// A client and a mock whose zone holds the SOA and NS sets the provider creates with a zone.
+async fn setup_apex() -> (YandexCloudMock, YandexCloud) {
+    let (mock, client) = setup().await;
+    mock.control().insert_apex(ZONE);
+    (mock, client)
+}
+
+/// `get_soa` reports the seven fields and the TTL of the SOA record set with one read of that
+/// set; a TTL the answer leaves out is 0; a zone without the set, or with data the client cannot
+/// read, is `Protocol`.
+#[tokio::test]
+async fn yandex_cloud_get_soa() {
+    let (mock, client) = setup_apex().await;
+    assert_eq!(client.get_soa(&zone()).await.unwrap(), seed_soa());
+    let reads = mock.log().matching(Some("GET"), GET_SET);
+    assert_eq!(reads.len(), 1);
+    assert_eq!(
+        reads[0].query.as_deref(),
+        Some("name=example.org.&type=SOA")
+    );
+    assert_eq!(writes(&mock), 0);
+
+    mock.control()
+        .insert_rrset(ZONE, ZONE, "SOA", "0", &[APEX_SOA]);
+    assert_eq!(
+        client.get_soa(&zone()).await.unwrap().ttl,
+        Some(RrsetTtl::from_secs(0).unwrap())
+    );
+    mock.control()
+        .insert_rrset(ZONE, ZONE, "SOA", "3600", &["not an soa"]);
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    mock.control()
+        .insert_rrset(ZONE, ZONE, "SOA", "3600", &[APEX_SOA, APEX_SOA]);
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    mock.control().delete_rrset(ZONE, ZONE, "SOA");
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+}
+
+/// Each of the eight fields is changed by one strict `updateRecordSets` that deletes the SOA set
+/// as read and adds the new one; every other field, the serial as read included, is written
+/// back; a repeat is `Unchanged` without a write; a change of the set by another writer after the
+/// read is run again from a new read.
+#[tokio::test]
+async fn yandex_cloud_update_soa_fields() {
+    let (mock, client) = setup_apex().await;
+    let caps = ProviderId::YandexCloud.meta().capabilities;
+    let name = |text: &str| Some(TargetName::parse(text).unwrap());
+    let updates = [
+        (
+            SoaField::Mname,
+            SoaFields {
+                mname: name("ns-zw.example.org."),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Rname,
+            SoaFields {
+                rname: name("dns-admin.example.org."),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Serial,
+            SoaFields {
+                serial: Some(2_026_120_901),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Refresh,
+            SoaFields {
+                refresh: Some(14_400),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Retry,
+            SoaFields {
+                retry: Some(4500),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Expire,
+            SoaFields {
+                expire: Some(608_400),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Minimum,
+            SoaFields {
+                minimum: Some(4500),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Ttl,
+            SoaFields {
+                ttl: Some(RrsetTtl::from_secs(7200).unwrap()),
+                ..SoaFields::default()
+            },
+        ),
+    ];
+    assert_eq!(
+        updates.iter().map(|(field, _)| *field).collect::<Vec<_>>(),
+        caps.soa_fields
+    );
+    let mut expected = seed_soa();
+    for (field, update) in &updates {
+        let (old_ttl, old_data) = mock_soa(&mock);
+        let before = writes(&mock);
+        assert_eq!(
+            client.update_soa(&zone(), update).await.unwrap(),
+            SetOutcome::Replaced,
+            "{field}"
+        );
+        assert_eq!(writes(&mock), before + 1, "{field}");
+        let body = last_update(&mock);
+        assert_eq!(
+            body["deletions"],
+            json!([{"name": "example.org.", "type": "SOA", "ttl": old_ttl, "data": old_data}]),
+            "{field}"
+        );
+        let (new_ttl, new_data) = mock_soa(&mock);
+        assert_eq!(
+            body["additions"],
+            json!([{"name": "example.org.", "type": "SOA", "ttl": new_ttl, "data": new_data}]),
+            "{field}"
+        );
+        expected = SoaFields {
+            mname: update.mname.clone().or(expected.mname),
+            rname: update.rname.clone().or(expected.rname),
+            serial: update.serial.or(expected.serial),
+            refresh: update.refresh.or(expected.refresh),
+            retry: update.retry.or(expected.retry),
+            expire: update.expire.or(expected.expire),
+            minimum: update.minimum.or(expected.minimum),
+            ttl: update.ttl.or(expected.ttl),
+        };
+        assert_eq!(client.get_soa(&zone()).await.unwrap(), expected, "{field}");
+        assert_eq!(
+            client.update_soa(&zone(), update).await.unwrap(),
+            SetOutcome::Unchanged,
+            "{field}"
+        );
+        assert_eq!(writes(&mock), before + 1, "{field}");
+    }
+    assert_eq!(
+        mock_soa(&mock),
+        (
+            "7200".to_owned(),
+            vec![
+                "ns-zw.example.org. dns-admin.example.org. 2026120901 14400 4500 608400 4500"
+                    .to_owned()
+            ]
+        )
+    );
+    // A record set written below the apex leaves the serial as it is (the provider never moves
+    // it, observed on 2026-12-09).
+    client
+        .set_rrset(
+            &zone(),
+            &rrset(REC, RecordType::A, Some(60), &["192.0.2.1"]),
+            Expect::Absent,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get_soa(&zone()).await.unwrap().serial,
+        Some(2_026_120_901)
+    );
+    // Another writer changes the SOA between the read and the write: the deletion no longer
+    // matches, and the update runs once more from a new read.
+    let control = mock.control().clone();
+    mock.faults().push(Fault::on("POST", UPDATE).run(move || {
+        control.insert_rrset(
+            ZONE,
+            ZONE,
+            "SOA",
+            "7200",
+            &["ns-zw.example.org. other.example.org. 2026120902 14400 4500 608400 4500"],
+        );
+    }));
+    let before = writes(&mock);
+    let retry = SoaFields {
+        retry: Some(1200),
+        ..SoaFields::default()
+    };
+    assert_eq!(
+        client.update_soa(&zone(), &retry).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(writes(&mock), before + 2);
+    assert_eq!(
+        mock_soa(&mock).1,
+        ["ns-zw.example.org. other.example.org. 2026120902 14400 1200 608400 4500"]
+    );
+}
+
+/// What `update_soa` refuses before any request: an empty update, the provider's default as the
+/// TTL, an MNAME or RNAME whose text needs an escape; after the read, with nothing written, a
+/// serial that does not follow the one read (the API itself takes a smaller one, observed on
+/// 2026-12-09). An equal serial is no change.
+#[tokio::test]
+async fn yandex_cloud_update_soa_refusals() {
+    let (mock, client) = setup_apex().await;
+    let escaped = || Some(TargetName::parse("first\\.last.example.org.").unwrap());
+    for (what, update) in [
+        ("empty", SoaFields::default()),
+        (
+            "the provider's default",
+            SoaFields {
+                ttl: Some(RrsetTtl::ProviderDefault),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            "an escaped RNAME",
+            SoaFields {
+                rname: escaped(),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            "an escaped MNAME",
+            SoaFields {
+                mname: escaped(),
+                ..SoaFields::default()
+            },
+        ),
+    ] {
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{what}: {e:?}");
+    }
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+    mock.control().insert_rrset(
+        ZONE,
+        ZONE,
+        "SOA",
+        "3600",
+        &["ns1.yandexcloud.test. mx.cloud.yandex.test. 5 10800 900 604800 900"],
+    );
+    let smaller = SoaFields {
+        serial: Some(4),
+        ..SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &smaller).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    let equal = SoaFields {
+        serial: Some(5),
+        ..SoaFields::default()
+    };
+    assert_eq!(
+        client.update_soa(&zone(), &equal).await.unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(writes(&mock), 0);
+}
+
+/// An `updateRecordSets` the provider answers as done while the SOA keeps its old value is found
+/// by the read after the write: `Rejected`, which may have been applied.
+#[tokio::test]
+async fn yandex_cloud_update_soa_read_back() {
+    let (mock, client) = setup_apex().await;
+    mock.faults().push(
+        Fault::on("POST", UPDATE).respond(
+            200,
+            json!({
+                "id": "dnsop0000000000000099",
+                "description": "Update DNS RecordSets",
+                "done": true,
+                "response": {"@type": "type.googleapis.com/yandex.cloud.dns.v1.RecordSetDiff"},
+            })
+            .to_string(),
+        ),
+    );
+    let update = SoaFields {
+        minimum: Some(4500),
+        ..SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(writes(&mock), 1);
+    assert_eq!(mock_soa(&mock).1, [APEX_SOA]);
+}
+
+/// The apex NS set under `Expect::Matches`: widened by a name server, reduced to a name server
+/// without the provider's two (the API takes it, observed on 2026-12-09), and put back, each one
+/// strict `updateRecordSets` that deletes the set as read and adds the new one; `Any`, `Absent`
+/// and a delete refused before any request.
+#[tokio::test]
+async fn yandex_cloud_apex_ns_replace() {
+    let (mock, client) = setup_apex().await;
+    let read = client
+        .get_rrset(&zone(), &zone(), RecordType::NS)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.records().len(), 2);
+    let set = |texts: &[&str]| rrset(ZONE, RecordType::NS, Some(3600), texts);
+    let wider = set(&[APEX_NS[0], APEX_NS[1], "ns.other.example.net."]);
+    let alone = set(&["ns.other.example.net."]);
+    let mut current = read.clone();
+    for (wanted, data) in [
+        (
+            &wider,
+            vec![APEX_NS[0], APEX_NS[1], "ns.other.example.net."],
+        ),
+        (&alone, vec!["ns.other.example.net."]),
+        (&read, APEX_NS.to_vec()),
+    ] {
+        let before = writes(&mock);
+        assert_eq!(
+            client
+                .set_rrset(&zone(), wanted, Expect::Matches(&current))
+                .await
+                .unwrap(),
+            SetOutcome::Replaced
+        );
+        assert_eq!(writes(&mock), before + 1);
+        let body = last_update(&mock);
+        assert_eq!(body["deletions"][0]["type"], "NS");
+        assert_eq!(body["deletions"][0]["name"], "example.org.");
+        assert_eq!(body["additions"][0]["ttl"], "3600");
+        let mut held = mock.control().rrset(ZONE, ZONE, "NS").unwrap().data;
+        held.sort();
+        let mut data: Vec<String> = data.iter().map(|d| (*d).to_owned()).collect();
+        data.sort();
+        assert_eq!(held, data);
+        current = client
+            .get_rrset(&zone(), &zone(), RecordType::NS)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(current.same_records(wanted), "{current:?}");
+        assert_eq!(
+            client
+                .set_rrset(&zone(), wanted, Expect::Matches(&current))
+                .await
+                .unwrap(),
+            SetOutcome::Unchanged
+        );
+    }
+    mock.log().clear();
+    for expect in [Expect::Any, Expect::Absent] {
+        let e = client.set_rrset(&zone(), &wider, expect).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    }
+    let e = client
+        .delete_rrset(&zone(), &zone(), RecordType::NS, Expect::Matches(&current))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+}
+
+/// The apex steps of `tests/common/apex.rs` hold against the mock, every offered step taken, and
+/// the restore of the live test puts back what a body that stopped half-way changed
+/// (`common::apex::twin`).
+#[tokio::test]
+async fn yandex_cloud_apex_steps_hold_against_the_mock() {
+    let (mock, client) = setup_apex().await;
+    let log = mock.log().clone();
+    common::apex::twin(&client, &zone(), move || log.len()).await;
+}
+
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
 /// The connection check and the listings; writes nothing (`common::live::read_only`).
@@ -4422,6 +4902,34 @@ async fn yandex_cloud_kept_txt_tells_cuts_apart() {
 #[ignore = "live API: run only by the maintainer"]
 async fn live_yandex_cloud_read_only() {
     common::live::read_only(ProviderId::YandexCloud).await;
+}
+
+/// The steps of `live_yandex_cloud_read_only` against the mock, `get_soa` among them (the SOA and
+/// NS sets a new zone holds, `Control::insert_apex`): no write.
+#[tokio::test]
+async fn yandex_cloud_read_only_holds_against_the_mock() {
+    let (mock, client) = setup_apex().await;
+    let log = mock.log().clone();
+    common::live::read_only_at(&client, &zone(), move || log.len()).await;
+    assert_eq!(writes(&mock), 0);
+}
+
+/// The apex test in the throwaway zone the maintainer names in
+/// `ZONEWRIGHT_LIVE_YANDEX_CLOUD_APEX_ZONE` (`common::live::apex`): refused when it equals,
+/// contains or lies within the zone of the series, or when the public DNS delegates it; the steps
+/// of `common::apex::apex_steps`; everything they changed put back afterwards, also when the body
+/// failed. Every SOA field (MNAME, RNAME, the serial, REFRESH, RETRY, EXPIRE, MINIMUM and the
+/// TTL), each one strict `updateRecordSets` that deletes the SOA set as read and adds the new
+/// one, and the apex NS set widened by a name server under the zone and put back. The zone's
+/// folder must be the configured `folder_id`, or its identifier set in `zone_ids`. No run
+/// exists: about 45 requests, a few minutes (an estimate).
+///
+/// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`,
+/// section 4, rule 5).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_yandex_cloud_apex() {
+    common::live::apex(ProviderId::YandexCloud).await;
 }
 
 /// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
@@ -5613,6 +6121,7 @@ impl Plan {
         created.extend(refused_types.iter().map(|t| (refused_name.clone(), *t)));
         created.push((value_name.clone(), RecordType::TXT));
         created.push((race_name.clone(), RecordType::TXT));
+        created.push((common::live::kept_txt_name(&base), RecordType::TXT));
         created.extend(experiment.iter().map(|s| (s.name().clone(), s.rtype())));
         Plan {
             zone,
@@ -6467,6 +6976,30 @@ async fn assumptions_steps(
                 .await;
         }
 
+        // 8a. The TXT strings kept (`TESTING_PROVIDERS.md`, section 6, item 12), at a name of
+        // their own, deleted by the step.
+        for finding in common::live::kept_txt(
+            TEST,
+            &client,
+            &zone,
+            &common::live::kept_txt_name(&base),
+            &common::live::kept_txt_forms(255)
+                .into_iter()
+                .chain([
+                    CharacterStrings::new(["a", "", "b"]).unwrap(),
+                    CharacterStrings::new(["a".repeat(255)]).unwrap(),
+                ])
+                .collect::<Vec<_>>(),
+            (TTL, RAISED_TTL),
+            findings.dns,
+            || requests.mark(),
+            |mark| requests.wrote(mark),
+        )
+        .await
+        {
+            findings.note(false, finding);
+        }
+
         // 9. Deletes, and a read at once after each.
         for set in &written {
             let (name, rtype) = (set.name(), set.rtype());
@@ -6682,6 +7215,13 @@ async fn assumptions_steps(
 ///    it, the other values staying; two clients of different contexts add the same value to a
 ///    fresh name at once (one creates the set, the other finds the value: the strict call
 ///    refuses its stale create).
+///    Then the TXT strings kept (section 6, item 12; `common::live::kept_txt`) at `txt-kept`
+///    below the label: a set of the kept reading with a DNS-SD attribute list of two strings,
+///    three one-octet strings, a string of 255 octets followed by another, the forms the probe of
+///    2026-12-09 saw taken (`"a" "" "b"` and one string of 255 octets), read back string
+///    for string, `Unchanged` on a repeat, listed in the kept reading and served string for
+///    string; its TTL changed in the joined reading with every record's strings kept; a change
+///    of the cuts alone written, read back and served; deleted.
 /// 9. Deletes: the TXT set by two clients of different contexts at once (one of them may find
 ///    the set gone, which the client confirms by a read), every other set by one with
 ///    `Expect::Matches`; a read at once afterwards finds nothing, and then no name server serves

@@ -833,7 +833,7 @@ mod yandex_cloud {
         YandexCloud, YandexCloudConfig, YandexCloudCredentials,
     };
     use zonewright::{
-        AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome, StopSignal, Stoppable,
+        AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome, SoaFields, StopSignal, Stoppable,
     };
     use zonewright_mock::Fault;
     use zonewright_mock::yandex_cloud::{Seed, YandexCloudMock, test_key};
@@ -910,6 +910,26 @@ mod yandex_cloud {
             a,
             Vec::new(),
             |p| p.set_rrset(&zone, &wanted, Expect::Any),
+            Ok(SetOutcome::Replaced | SetOutcome::Unchanged),
+        );
+        // The SOA: one strict `updateRecordSets` that deletes the SOA set as read and adds the
+        // new one, in a zone that holds the sets the provider creates with it.
+        let with_apex = || async {
+            let (mock, client) = setup().await;
+            mock.control().insert_apex(ZONE);
+            (mock, client)
+        };
+        let update = SoaFields {
+            refresh: Some(14_400),
+            ..SoaFields::default()
+        };
+        let soa = |mock: &YandexCloudMock| mock.control().rrset(ZONE, ZONE, "SOA");
+        every_stop!(
+            "yandex_cloud update_soa",
+            with_apex,
+            soa,
+            Vec::new(),
+            |p| p.update_soa(&zone, &update),
             Ok(SetOutcome::Replaced | SetOutcome::Unchanged),
         );
     }

@@ -444,18 +444,24 @@ impl Provider for YandexCloud {
             .await
     }
 
-    /// `Error::Unsupported`: the SOA is offered after the probe of design section 6.3.
+    /// The SOA record set of the zone: its seven fields and its TTL (`soa.rs`).
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        Call::get_soa(zone)
+            .observe(self, || crate::soa::get_soa(self, zone))
+            .await
     }
 
+    /// The fields `update` names, in one strict `updateRecordSets` that deletes the SOA set as
+    /// read and adds the new one (`soa.rs`). The provider never moves the serial: an application
+    /// that serves secondaries names it.
     async fn update_soa(
         &self,
         zone: &DomainName,
         update: &crate::record::SoaFields,
     ) -> Result<SetOutcome, Error> {
-        let _ = update;
-        Call::update_soa(zone).unsupported(self).await
+        Call::update_soa(zone)
+            .observe(self, || crate::soa::update_soa(self, zone, update))
+            .await
     }
 }
 
