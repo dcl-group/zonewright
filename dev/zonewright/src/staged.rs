@@ -43,6 +43,28 @@ pub struct StagedMark {
     pub unsure: bool,
 }
 
+impl StagedMark {
+    /// A mark from its fields, for an implementation of [`Provider`](crate::Provider) outside
+    /// the crate (a test double) that returns one in a [`StagedState`].
+    ///
+    /// ```
+    /// use zonewright::{DomainName, PendingResolution, StagedMark, StagedState};
+    ///
+    /// let zone = DomainName::parse("example.org").unwrap();
+    /// let mark = StagedMark::new(PendingResolution::Rollback, true, false);
+    /// let state = StagedState::new(zone, true, Some(mark));
+    /// assert_eq!(state.mark.map(|mark| mark.pending), Some(PendingResolution::Rollback));
+    /// ```
+    #[must_use]
+    pub fn new(pending: PendingResolution, confirmed: bool, unsure: bool) -> StagedMark {
+        StagedMark {
+            pending,
+            confirmed,
+            unsure,
+        }
+    }
+}
+
 /// The staged state of a zone, as [`Provider::staged_state`](crate::Provider::staged_state)
 /// read it.
 #[derive(Clone, Debug, PartialEq, Eq)]

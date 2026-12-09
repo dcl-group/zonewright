@@ -324,6 +324,30 @@ implements all four in its `impl Provider`, through the operation event (section
 reads only the joined reading answers the two reads through `Call::…(..).joined`, which reports a
 refused kept reading as the operation.
 
+`time_bound(operation, grace) -> TimeBound`, also with a default body since 0.5, gives the
+guaranteed upper bounds of a call before it is made (section 3.7, decision 145).
+
+- `TimeBound`, `Bound`, `Unbounded` — `src/bounds.rs`. `TimeBound::NOT_STATED` is the trait's
+  default; `TimeBound::new(after_stop, whole_call)` builds one for a test double;
+  `TimeBound::under_deadline(budget)`, `Bound::duration`.
+
+Staged changes, at a provider whose `Capabilities::staged_changes` is true (today nic.ru; section
+11.3), are read and resolved by two methods with default bodies, added in 0.4.1:
+`staged_state(zone) -> StagedState` reads whether the zone holds staged changes and the mark this
+context holds for it; `settle_staged(zone, Resolution) -> Settled` declares them the application's
+own and rolls them back, commits them, or commits them only if they are exactly the expected
+changes. Their defaults are `Error::Unsupported`. A write or read refused because of staged changes
+is `Error::Rejected` with a `Rejection` (`Error::rejection`).
+
+- `StagedState` (`zone`, `staged`, `mark`; `new`), `StagedMark` (`pending`, `confirmed`, `unsure`;
+  `new`), `PendingResolution` (`Commit`, `Rollback`), `Resolution<'a>` (`Rollback`, `Commit`,
+  `CommitIf(&[StagedChange])`), `StagedChange` (`set`, `delete`, `add_txt_value`,
+  `remove_txt_value`, `name`, `rtype`), `Settled` (`NothingStaged`, `Committed`, `RolledBack`),
+  `Rejection` (`ForeignStagedChanges`, `OwnStagedChangesUnknown`, `StagedChangesNotAsExpected`;
+  `as_str`) — `src/staged.rs`. The staged `Resolution` is exported at the crate root; the
+  inspector's chain walk has a struct of the same name, `inspector::Resolution` (section 8.14). A
+  test double builds a refusal with a reason by `Error::rejected(…).with_rejection(Rejection::…)`.
+
 - `StopSignal`, `Stoppable` — `src/stop.rs` (section 3.9; decision 137). `StopSignal::new`,
   `StopSignal::after(Duration)`, `within(&self, Duration)`, `with_grace(&self, Duration)`,
   `stop(&self)`, `is_stopped`, `remaining`, `grace`; `Stoppable::new(&P, StopSignal)`, `client`,

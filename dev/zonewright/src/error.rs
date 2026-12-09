@@ -787,6 +787,27 @@ impl Error {
         }
     }
 
+    /// This error with `reason` as its [`Error::rejection`], for `Rejected`; any other error is
+    /// returned unchanged. For an implementation outside the crate (a test double) that refuses
+    /// as a client of a provider that stages changes does.
+    ///
+    /// ```
+    /// use zonewright::{Error, Rejection};
+    ///
+    /// let error = Error::rejected(None, "the zone holds staged changes")
+    ///     .with_rejection(Rejection::ForeignStagedChanges);
+    /// assert_eq!(error.rejection(), Some(Rejection::ForeignStagedChanges));
+    /// let other = Error::conflict("c").with_rejection(Rejection::ForeignStagedChanges);
+    /// assert_eq!(other.rejection(), None);
+    /// ```
+    #[must_use]
+    pub fn with_rejection(mut self, reason: Rejection) -> Error {
+        if let Error::Rejected { reason: slot, .. } = &mut self {
+            *slot = Some(reason);
+        }
+        self
+    }
+
     /// `Error::Protocol` with [`Error::maybe_applied`] set, as for [`Error::transient`]. The
     /// caller keeps secrets out of `detail`.
     #[must_use]

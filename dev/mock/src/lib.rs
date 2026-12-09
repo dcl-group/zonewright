@@ -81,8 +81,10 @@
 //!   `selectel_v2`, `timeweb_cloud`, `vk_cloud`, `yandex_360`, `yandex_cloud`. Every one of them
 //!   except `rfc2136`, which is a DNS server of its own, enables `http`.
 //! - `http`: the HTTP server the provider mocks are built on — [`MockServer`], [`RequestLog`],
-//!   [`LoggedRequest`], [`Fault`], [`Faults`] and the re-export of [`axum`] — and the echo server
-//!   ([`echo`]). It brings `axum` and `serde_json`.
+//!   [`LoggedRequest`], [`Fault`], [`Faults`] and the re-exports of [`axum`] and [`serde_json`]
+//!   — and the echo server ([`echo`]). It brings `axum` and `serde_json`, whose types appear in
+//!   the public signatures of the HTTP mocks; a test uses the re-exports to get the versions the
+//!   mock is built with.
 //! - `dns`: [`dns::DnsMock`] and [`link`]. It brings `hickory-proto`.
 //! - `proxy`: the two proxies, [`proxy::ProxyServer`] and [`socks::SocksServer`].
 //! - `all`: every feature above. It is the only default feature.
@@ -237,7 +239,8 @@
            [`Fault`]: #cargo-features\n\
            [`Faults`]: #cargo-features\n\
            [`axum`]: #cargo-features\n\
-           [`axum::Router`]: #cargo-features"
+           [`axum::Router`]: #cargo-features\n\
+           [`serde_json`]: #cargo-features"
 )]
 #![cfg_attr(
     not(feature = "dns"),
@@ -342,5 +345,7 @@ pub use axum;
 pub use fault::{Fault, Faults};
 #[cfg(feature = "http")]
 pub use log::{LoggedRequest, RequestLog};
+#[cfg(feature = "http")]
+pub use serde_json;
 #[cfg(feature = "http")]
 pub use server::MockServer;

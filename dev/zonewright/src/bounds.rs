@@ -58,6 +58,28 @@ impl TimeBound {
         whole_call: Bound::Unbounded(Unbounded::NotStated),
     };
 
+    /// A bound from its fields, for an implementation of [`Provider`](crate::Provider) outside
+    /// the crate (a test double) that states one.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use zonewright::{Bound, TimeBound, Unbounded};
+    ///
+    /// let bound = TimeBound::new(
+    ///     Bound::Within(Duration::from_secs(5)),
+    ///     Bound::Unbounded(Unbounded::StepsNotCounted),
+    /// );
+    /// assert_eq!(bound.after_stop.duration(), Some(Duration::from_secs(5)));
+    /// ```
+    #[must_use]
+    pub const fn new(after_stop: Bound, whole_call: Bound) -> TimeBound {
+        TimeBound {
+            after_stop,
+            whole_call,
+        }
+    }
+
     /// The bound of the whole call, from its start (the queue of the cap included), under a
     /// signal whose deadline is at most `budget` after the call starts
     /// ([`StopSignal::within`](crate::StopSignal::within)): `budget` plus
