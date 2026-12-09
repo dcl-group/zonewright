@@ -950,3 +950,211 @@ pub async fn probes(id: ProviderId) {
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
+
+// ---- The apex test (design section 6.3; `TESTING_PROVIDERS.md`, section 14) ---------------------
+
+/// What the apex test changes and its cleanup puts back, as read before the test: the SOA
+/// fields where the client offers `get_soa`, and the NS rrset at the apex where the client
+/// writes it.
+#[derive(Clone, Debug)]
+pub struct ApexState {
+    /// The SOA fields, `None` where `get_soa` is not offered.
+    pub soa: Option<zonewright::SoaFields>,
+    /// The apex NS rrset, `None` where the client does not write it.
+    pub ns: Option<RrSet>,
+}
+
+/// Reads the [`ApexState`] of `zone`.
+pub async fn apex_state(client: &impl Provider, zone: &DomainName) -> Result<ApexState, Error> {
+    let caps = client.capabilities();
+    let soa = if caps.get_soa {
+        Some(client.get_soa(zone).await?)
+    } else {
+        None
+    };
+    let ns = if caps.apex_ns.is_writable() {
+        client.get_rrset(zone, zone, RecordType::NS).await?
+    } else {
+        None
+    };
+    Ok(ApexState { soa, ns })
+}
+
+/// Puts back what the apex test may have changed in `zone`: every SOA field `update_soa`
+/// changes, the serial excepted, as `original` holds it (`update_soa` reads first and writes
+/// nothing when they hold), and the apex NS rrset where it no longer has the records read
+/// first. Returns what could not be put back. After a rate refusal nothing is sent
+/// ([`cleanup_may_send`]).
+pub async fn restore_apex(
+    client: &impl Provider,
+    zone: &DomainName,
+    original: &ApexState,
+) -> Vec<String> {
+    use zonewright::{SoaField, SoaFields};
+    let caps = client.capabilities();
+    let mut left = Vec::new();
+    if let Some(soa) = &original.soa {
+        let offered = |field: SoaField| caps.can_update_soa(field);
+        let restore = SoaFields {
+            mname: soa.mname.clone().filter(|_| offered(SoaField::Mname)),
+            rname: soa.rname.clone().filter(|_| offered(SoaField::Rname)),
+            serial: None,
+            refresh: soa.refresh.filter(|_| offered(SoaField::Refresh)),
+            retry: soa.retry.filter(|_| offered(SoaField::Retry)),
+            expire: soa.expire.filter(|_| offered(SoaField::Expire)),
+            minimum: soa.minimum.filter(|_| offered(SoaField::Minimum)),
+            // A TTL is set as a number only.
+            ttl: soa
+                .ttl
+                .filter(|ttl| offered(SoaField::Ttl) && ttl.explicit().is_some()),
+        };
+        if !restore.is_empty()
+            && cleanup_may_send(&mut left, "the SOA fields of the zone")
+            && let Err(e) = client.update_soa(zone, &restore).await
+        {
+            note(&e);
+            left.push(format!(
+                "the SOA fields of the zone, to be set back to {restore:?}: {e}"
+            ));
+        }
+    }
+    if let Some(ns) = &original.ns {
+        let mut now = None;
+        if cleanup_may_send(&mut left, "the apex NS rrset, read") {
+            match client.get_rrset(zone, zone, RecordType::NS).await {
+                Ok(read) => now = Some(read),
+                Err(e) => {
+                    note(&e);
+                    left.push(format!("the apex NS rrset, read: {e}"));
+                }
+            }
+        }
+        match now {
+            Some(Some(read)) if !read.same_records(ns) => {
+                if cleanup_may_send(&mut left, "the apex NS rrset")
+                    && let Err(e) = client.set_rrset(zone, ns, Expect::Matches(&read)).await
+                {
+                    note(&e);
+                    left.push(format!("the apex NS rrset, to be set back to {ns:?}: {e}"));
+                }
+            }
+            Some(None) => left.push(format!(
+                "the apex NS rrset is gone; it held {ns:?} before the test"
+            )),
+            _ => {}
+        }
+    }
+    left
+}
+
+/// The zone of a provider's apex test: `ZONEWRIGHT_LIVE_<ID>_APEX_ZONE`, a throwaway zone the
+/// maintainer created for it. Refused when it equals, contains or lies within the zone of the
+/// series (`ZONEWRIGHT_LIVE_<ID>_ZONE`), and when the public DNS delegates it
+/// ([`refuse_delegated`]): an apex write runs only in a zone no parent delegates
+/// (`TESTING_PROVIDERS.md`, sections 10 and 14).
+pub async fn apex_client(id: ProviderId) -> (Arc<AnyProvider>, DomainName) {
+    let (client, series) = client(id);
+    let zone = DomainName::parse(&env(&variable(id, "APEX_ZONE"))).unwrap();
+    assert!(
+        !zone.is_within(&series) && !series.is_within(&zone),
+        "the apex test refuses a zone that equals, contains or lies within the zone of the series"
+    );
+    refuse_delegated(&zone).await;
+    (client, zone)
+}
+
+/// Refuses a zone the public DNS delegates: the inspector's default discovery finds the zone a
+/// name belongs to, and a delegated zone is its own. A zone that is not delegated is answered by
+/// a parent (a negative answer with the parent's SOA). A discovery that fails refuses too: the
+/// test cannot tell.
+#[cfg(feature = "inspector")]
+pub async fn refuse_delegated(zone: &DomainName) {
+    use zonewright::inspector::{Inspector, InspectorConfig};
+    let inspector = Inspector::new(InspectorConfig::default()).unwrap();
+    match inspector.discover_zone_of(zone).await {
+        Ok(found) if found.zone() == zone => panic!(
+            "the apex test refuses {zone}: the public DNS delegates it, and a delegated zone is \
+             never written at its apex"
+        ),
+        Ok(found) => eprintln!(
+            "live: apex: {zone} is not delegated: the public DNS answers for it from {}",
+            found.zone()
+        ),
+        Err(e) => panic!("the apex test cannot establish that {zone} is not delegated: {e}"),
+    }
+}
+
+/// Without the `inspector` feature the delegation cannot be checked, so the apex test refuses
+/// to run.
+#[cfg(not(feature = "inspector"))]
+pub async fn refuse_delegated(zone: &DomainName) {
+    panic!(
+        "the apex test needs the inspector feature to check that {zone} is not delegated; build \
+         with --features <id>,inspector"
+    );
+}
+
+/// The apex test of a provider (`live_<id>_apex`) in its throwaway zone ([`apex_client`]):
+/// [`apex_at`].
+pub async fn apex(id: ProviderId) {
+    let (client, zone) = apex_client(id).await;
+    apex_at(client, zone).await;
+}
+
+/// The apex test in `zone`: the steps of `common::apex::apex_steps` (`get_soa`; each offered SOA
+/// field changed and read back, its repeat `Unchanged`; the fields not offered refused without a
+/// request; the apex NS rrset widened by `ns-zw-<16 hex digits>.<zone>` under `Expect::Matches`
+/// and put back), recorded rather than stopped at a refusal, then judged: every offered field
+/// taken, but a field the account's plan decides (`soa_fields_by_plan`) may be refused with
+/// `Rejected`; the apex NS replacement done where the client offers it. What the steps changed
+/// is put back afterwards, also when the body failed ([`restore_apex`]), and what was read
+/// first is printed, so that it can be put back by hand when the cleanup cannot.
+///
+/// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`,
+/// section 4, rule 5).
+pub async fn apex_at(client: Arc<AnyProvider>, zone: DomainName) {
+    const TEST: &str = "apex";
+    let log = log();
+    let original = apex_state(&*client, &zone).await;
+    if let Err(e) = &original {
+        note(e);
+    }
+    let original = original.unwrap();
+    eprintln!("live: {TEST}: the apex of {zone} before the test: {original:?}");
+    announce(TEST, &[&zone]);
+    let body = {
+        let (client, zone) = (client.clone(), zone.clone());
+        tokio::spawn(async move {
+            let caps = client.capabilities();
+            let extra = format!("ns-zw-{:016x}.{zone}", random_u64());
+            let report =
+                super::apex::apex_steps(&*client, &zone, &extra, false, "live: apex", || {
+                    log.mark()
+                })
+                .await;
+            eprintln!("live: {TEST}: {report:?}");
+            let refused: Vec<_> = report
+                .refused
+                .iter()
+                .filter(|(field, kind)| {
+                    !(*kind == ErrorKind::Rejected && caps.soa_fields_by_plan.contains(field))
+                })
+                .collect();
+            assert!(refused.is_empty(), "offered fields refused: {refused:?}");
+            assert_eq!(
+                report.apex_ns_replaced,
+                caps.apex_ns.is_writable(),
+                "the apex NS rrset: {report:?}"
+            );
+        })
+    };
+    let outcome = body_ended(TEST, &[&zone], body.await);
+
+    // Cleanup: what was read first.
+    let left = restore_apex(&*client, &zone, &original).await;
+    report_cleanup(TEST, &left);
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e);
+    }
+    assert!(left.is_empty(), "cleanup failed: {left:?}");
+}

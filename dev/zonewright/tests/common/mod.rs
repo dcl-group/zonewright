@@ -3,9 +3,11 @@
 // Each test crate includes this module and uses a different part of it.
 #![allow(dead_code)]
 
+pub mod apex;
 pub mod echo;
 #[cfg(any(feature = "edgecenter", feature = "gcore"))]
 pub mod gcore_shared;
+pub mod kept;
 #[cfg(feature = "inspector")]
 pub mod link;
 pub mod live;
