@@ -401,7 +401,8 @@ where a bullet says observed, plain requests of a probe saw it:
   record `"txtvers=1" "rp=printers/1"` came back as one string, a listed string of 300 octets as
   two). A listed record whose elements cannot be sent unchanged (an empty one, a space at the end or
   two in a row, a character the API refuses, more than 32000 octets) keeps its TTL: the change is
-  `Error::InvalidInput` before any write.
+  `Error::InvalidInput`, and nothing is published (edits the operation already staged for other
+  records of the set are rolled back).
 
 ## 0.4.1 - 2026-12-09
 

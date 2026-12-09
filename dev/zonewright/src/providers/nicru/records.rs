@@ -54,7 +54,9 @@
 //! listed record whose elements the client could not send as they are (an empty one, a
 //! character [`writable_char`] refuses, a space at the end or two in a row, which the API would
 //! rewrite, or more than [`VALUE_MAX`] octets in all) keeps its TTL: the change is
-//! `Error::InvalidInput` before any write.
+//! `Error::InvalidInput`, and nothing is published. The check runs record by record while the
+//! change is staged, so a record handled before the refused one may already have its
+//! re-creation staged; the operation rolls back the edits it staged and commits nothing.
 //!
 //! # Reads
 //!

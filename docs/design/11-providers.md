@@ -427,12 +427,13 @@ Behavior that the design fixes because the generic sections cannot:
   value again (without `<ttl>`) and deletes the old record. A TXT record staged again so is sent
   with exactly the `string` elements the listing showed for it, in either reading of TXT data, so
   another writer's record of several strings, or of one string over 255 octets, keeps its form
-  (section 3.5); one whose elements cannot be sent unchanged keeps its TTL (`Error::InvalidInput`
-  before any write). A zone under a Secondary service is not usable (`Error::Rejected`). A zone
-  listed under more than one DNS-master service of the contract is `Error::Config` (section 3.8):
-  the client cannot tell which service holds its records and has no setting that selects one. Under
-  a `StopSignal` (section 3.9) the client's settling sections are: a TXT edit from its mark to the
-  end of its commit, or of the settling of an edit of unknown outcome; the mark and the edit of each
+  (section 3.5); one whose elements cannot be sent unchanged keeps its TTL (`Error::InvalidInput`;
+  nothing is published, the edits staged for other records of the set before the refusal being
+  rolled back). A zone under a Secondary service is not usable (`Error::Rejected`). A zone listed
+  under more than one DNS-master service of the contract is `Error::Config` (section 3.8): the
+  client cannot tell which service holds its records and has no setting that selects one. Under a
+  `StopSignal` (section 3.9) the client's settling sections are: a TXT edit from its mark to the end
+  of its commit, or of the settling of an edit of unknown outcome; the mark and the edit of each
   record-level edit; the commit of a complete record-level change or the rollback of an incomplete
   one; the commit or rollback of what an earlier operation left (after a safe point); and the
   attempts and the listing of `settle_staged` (after a safe point). A stop is observed before a TXT

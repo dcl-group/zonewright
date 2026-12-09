@@ -7939,6 +7939,59 @@ async fn nicru_ttl_change_refuses_a_record_it_cannot_send_unchanged() {
     assert_eq!(before, after);
 }
 
+/// The same refusal in a set where another record can be re-created: the check runs record by
+/// record while the change is staged, so a record handled before the refused one may already
+/// have its re-creation staged. Nothing is published: the operation rolls back what it staged,
+/// commits nothing, leaves no change staged, and every record keeps its TTL and strings.
+#[tokio::test]
+async fn nicru_ttl_change_refused_mid_set_publishes_nothing() {
+    let (mock, client) = setup().await;
+    for inner in [
+        "<string>fine</string>",
+        "<string>a </string><string>b</string>",
+    ] {
+        mock.control().insert_raw(
+            "example.org",
+            KEPT_REL,
+            "TXT",
+            &format!("<txt>{inner}</txt>"),
+            None,
+        );
+    }
+    let kept_read = || async {
+        client
+            .get_rrset_with(
+                &zone(),
+                &dn(KEPT),
+                RecordType::TXT,
+                zonewright::TxtBoundaries::Kept,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let before = kept_read().await;
+    let read = client
+        .get_rrset(&zone(), &dn(KEPT), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    let wanted = read
+        .clone()
+        .with_ttl(Some(RrsetTtl::from_secs(600).unwrap()));
+    let commits_before = commits(&mock);
+    let e = client
+        .set_rrset(&zone(), &wanted, Expect::Matches(&read))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    // The record handled first had its re-creation staged before the refusal.
+    assert!(puts(&mock) > 0);
+    assert_eq!(commits(&mock), commits_before);
+    assert!(!mock.control().has_changes("example.org"));
+    assert_eq!(kept_read().await, before);
+}
+
 /// `get_soa` reads the SOA record of the zone listing: every field and its TTL (the zone's
 /// default where the record has none), with the requests a `get_rrset` of the SOA sends. A zone
 /// without an SOA record is `Error::Protocol`.
