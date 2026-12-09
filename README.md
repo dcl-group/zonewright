@@ -227,7 +227,9 @@ async fn printer_and_soa(
     let caps = provider.capabilities();
     if caps.keeps_txt_boundaries() {
         let name = DomainName::parse("printer._ipp._tcp.example.org")?;
-        let attributes = CharacterStrings::new(["txtvers=1", "rp=printers/1", "note=2nd floor"])?;
+        // Two short strings: a form every kept client writes (nic.ru writes two strings only up to
+        // 19 octets joined by `" "`, the longest seen served as listed; `PROVIDERS.md`).
+        let attributes = CharacterStrings::new(["txtvers=1", "rp=lp/1"])?;
         let set = RrSet::new_txt_kept(name.clone(), None, [attributes])?;
         provider.set_rrset(zone, &set, Expect::Any).await?;
         let read = provider
@@ -238,14 +240,16 @@ async fn printer_and_soa(
     if caps.can_update_soa(SoaField::Minimum) {
         let before = provider.get_soa(zone).await?;
         println!("negative answers are cached for {:?} s", before.minimum);
+        // One hour: reg.ru takes whole hours only, Gcore at most 3600 s, DigitalOcean at least
+        // 300 s; 3600 was seen taken at each of them.
         let mut update = SoaFields {
-            minimum: Some(300),
+            minimum: Some(3600),
             ..SoaFields::default()
         };
         // Gcore and DigitalOcean set MINIMUM and the TTL of the SOA with one member of their API:
         // an update there names both, with one value (`Capabilities::soa_fields`).
         if matches!(provider.id(), ProviderId::Gcore | ProviderId::DigitalOcean) {
-            update.ttl = Some(RrsetTtl::from_secs(300)?);
+            update.ttl = Some(RrsetTtl::from_secs(3600)?);
         }
         let outcome = provider.update_soa(zone, &update).await?;
         assert!(matches!(outcome, SetOutcome::Replaced | SetOutcome::Unchanged));

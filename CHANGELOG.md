@@ -106,14 +106,14 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
 - `Provider::time_bound(operation, grace) -> TimeBound`: the guaranteed upper bounds of a call of an
   operation at a client, before the call and without naming the provider: from the stop to the
   return (`after_stop`), of the whole call from its admission (`whole_call`), and under a deadline
-  (`TimeBound::under_deadline`). Each is a `Bound` (`Within(Duration)`, or `Unbounded` with the
-  reason: `NoConcurrencyCap`, `BehindOtherCalls`, `StepsNotCounted`, `NotStated`). They follow from
-  the crate's algorithm and the settings (`request_timeout`, `connect_timeout` for RFC 2136, the
-  client's pacing, the cap, the grace period), not from the provider's speed; nic.ru's are its exact
-  chains, counted strictly; the other clients' the general formula. The bounds cover every
-  operation, `get_soa` and `update_soa` included. The trait's default, for an implementation outside
-  the crate, is `TimeBound::NOT_STATED`; `AnyProvider` and `Stoppable` forward (design section 3.7,
-  decision 145).
+  (`TimeBound::under_deadline`). Each is a `Bound` (`Within(Duration)`, read by `Bound::duration`,
+  or `Unbounded` with the reason: `NoConcurrencyCap`, `BehindOtherCalls`, `StepsNotCounted`,
+  `NotStated`). They follow from the crate's algorithm and the settings (`request_timeout`,
+  `connect_timeout` for RFC 2136, the client's pacing, the cap, the grace period), not from the
+  provider's speed; nic.ru's are its exact chains, counted strictly; the other clients' the general
+  formula. The bounds cover every operation, `get_soa` and `update_soa` included. The trait's
+  default, for an implementation outside the crate, is `TimeBound::NOT_STATED`; `AnyProvider` and
+  `Stoppable` forward (design section 3.7, decision 145).
 - The inspector observes the crate's cooperative stop (design section 8.15).
   `Inspector::with_stop(StopSignal)` and `Within::with_stop(StopSignal)` give a view whose calls end
   at their next safe point once the signal fires or its deadline passes: at the start of a call,
@@ -130,12 +130,13 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
   `RrSet::with_txt_boundaries`; a set of the kept reading serializes with
   `"txt_boundaries": "kept"`. `Provider::get_rrset_with` and `Provider::list_rrsets_with` read in a
   given reading; `set_rrset` and `delete_rrset` write and compare in the reading of their set and
-  `Expect::Matches`. `Capabilities::txt_boundaries` (`TxtBoundarySupport`) says where the kept
-  reading is offered: at Cloudflare, nic.ru, Porkbun, Selectel v2 and Yandex Cloud, in the forms
-  observed there, and at RFC 2136 (below); elsewhere every kept call is `Error::Unsupported` before
-  any request. The inspector compares an `Expectation` of the kept reading
-  (`Expectation::txt_boundaries`, `with_txt_boundaries`) with the strings each record was served in
-  (`TxtStrings::strings`). `RecordError::KeptStringsInJoinedSet`.
+  `Expect::Matches`. `Capabilities::txt_boundaries` (`TxtBoundarySupport`, and
+  `Capabilities::keeps_txt_boundaries`) says where the kept reading is offered: at Cloudflare,
+  nic.ru, Porkbun, Selectel v2 and Yandex Cloud, in the forms observed there, and at RFC 2136
+  (below); elsewhere every kept call is `Error::Unsupported` before any request. The inspector
+  compares an `Expectation` of the kept reading (`Expectation::txt_boundaries`,
+  `with_txt_boundaries`) with the strings each record was served in (`TxtStrings::strings`).
+  `RecordError::KeptStringsInJoinedSet`.
 - The SOA of a zone: `Provider::get_soa(zone) -> SoaFields` and
   `Provider::update_soa(zone, &SoaFields) -> SetOutcome`, which changes the named fields only,
   answers `Unchanged` when they already hold, checks a named serial in serial-number arithmetic (RFC
@@ -146,16 +147,18 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
   `Error::Rejected` with `maybe_applied` true (design section 3.10, decisions 140 and 141). The TTL
   of the SOA is set as a number; a read reports `RrsetTtl::ProviderDefault` where the SOA rrset has
   none of its own. Serialized with every write at the zone's name; stoppable at the safe points of a
-  write. `SoaFields`, `SoaField`, `Operation::GetSoa`, `Operation::UpdateSoa`, and the capabilities
-  `get_soa`, `update_soa`, `soa_fields`, `soa_fields_by_plan` and `soa_serial` (`SoaSerial`). Where
-  a provider offers them is listed below; a field outside `soa_fields` is `Error::Unsupported` (part
-  `OperationPart::SoaField`) before any request. Where one member of a provider's API sets two
-  fields at once (MINIMUM and the TTL at Gcore and DigitalOcean), both are listed and an update
-  names both, with one value, or neither; one of them alone is `Error::InvalidInput` before any
-  request (decision 149).
-- `Capabilities::apex_ns` (`ApexNs`): whether `set_rrset` writes the NS rrset at the zone apex, and
-  then only under `Expect::Matches` (decision 142): at Azure DNS (`WritableKeepingProviderServers`),
-  DigitalOcean, DNSimple, Gandi, Gcore, RFC 2136 and Yandex Cloud.
+  write. `SoaFields` (with `SoaFields::of`, `named`, `is_empty` and `soa`), `SoaField` (with
+  `SoaField::ALL` and `as_str`), `Operation::GetSoa`, `Operation::UpdateSoa`, and the capabilities
+  `get_soa`, `update_soa`, `soa_fields`, `soa_fields_by_plan` and `soa_serial` (`SoaSerial`), with
+  `Capabilities::can_update_soa`. Where a provider offers them is listed below; a field outside
+  `soa_fields` is `Error::Unsupported` (part `OperationPart::SoaField`) before any request. Where
+  one member of a provider's API sets two fields at once (MINIMUM and the TTL at Gcore and
+  DigitalOcean), both are listed and an update names both, with one value, or neither; one of them
+  alone is `Error::InvalidInput` before any request (decision 149).
+- `Capabilities::apex_ns` (`ApexNs`, with `ApexNs::is_writable`): whether `set_rrset` writes the NS
+  rrset at the zone apex, and then only under `Expect::Matches` (decision 142): at Azure DNS
+  (`WritableKeepingProviderServers`), DigitalOcean, DNSimple, Gandi, Gcore, RFC 2136 and Yandex
+  Cloud.
 - `OperationPart` and the field `part` of `Error::Unsupported`, for a part of an offered operation
   that a provider does not offer (the kept reading, an apex NS write, an SOA field), with
   `Error::unsupported_for` and `Error::unsupported_part`; `OperationPart::as_str` is a stable
@@ -306,7 +309,10 @@ where a bullet says observed, plain requests of a probe saw it:
   before any write. From the documentation.
 - Google Cloud DNS: `get_soa`, and `update_soa` of RNAME, the serial, REFRESH, RETRY, EXPIRE,
   MINIMUM and the TTL of the SOA, written as one change that deletes the SOA as read and adds the
-  new one; MNAME is not offered, and `soa_serial` stays `Unknown`. From the documentation.
+  new one; MNAME is not offered, and `soa_serial` stays `Unknown`. From the documentation. In a zone
+  whose rrsets the API returns with signatures (`signatureRrdatas`), the SOA is refused as every
+  such rrset is: `get_soa` and `update_soa` are `Error::Rejected` before any write (whether the API
+  returns them for a zone it signs itself is not documented).
 - EdgeCenter: `get_soa` and `update_soa` through the zone's settings (`GET` and
   `PUT /v2/zones/{name}`): MNAME (`primary_server`, only where the account's plan allows it, listed
   in `soa_fields_by_plan`), the serial, REFRESH, RETRY, EXPIRE and MINIMUM (`nx_ttl`). The update
@@ -403,6 +409,8 @@ where a bullet says observed, plain requests of a probe saw it:
   two in a row, a character the API refuses, more than 32000 octets) keeps its TTL: the change is
   `Error::InvalidInput`, and nothing is published (edits the operation already staged for other
   records of the set are rolled back).
+- `zonewright-mock`: the OVHcloud mock's `Control::pending` is also true while a change of the
+  zone's SOA is staged and not yet published by a refresh; before, it looked at the records only.
 
 ## 0.4.1 - 2026-12-09
 
