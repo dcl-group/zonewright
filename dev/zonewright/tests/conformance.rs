@@ -233,6 +233,71 @@ fn verified_flags_equal_providers_md() {
     }
 }
 
+/// The table "Record-level extras" of `PROVIDERS.md` states each client's kept reading of TXT,
+/// `get_soa`, the SOA fields `update_soa` changes (those of `soa_fields_by_plan` marked "by
+/// plan"), who moves the serial and whether the apex NS rrset is written, in the words of its
+/// "How to read this file", for every provider once.
+#[test]
+fn providers_md_extras_equal_the_capabilities() {
+    if packaged() {
+        return;
+    }
+    let text = std::fs::read_to_string(manifest_dir().join("../../PROVIDERS.md")).unwrap();
+    let section = text
+        .split("\n## ")
+        .find(|section| section.starts_with("Record-level extras"))
+        .expect("PROVIDERS.md has a section \"Record-level extras\"");
+    let mut seen = BTreeSet::new();
+    for line in section.lines().filter(|line| line.starts_with("| `")) {
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        let [id, txt, get_soa, fields, serial, apex] = cells[..] else {
+            panic!("a row of six cells: {line}");
+        };
+        let id = ProviderId::parse(id.trim_matches('`')).unwrap();
+        assert!(seen.insert(id), "{id} listed twice");
+        let caps = &id.meta().capabilities;
+        let txt_expected = if caps.keeps_txt_boundaries() {
+            "kept"
+        } else {
+            "not kept"
+        };
+        assert_eq!(txt, txt_expected, "{id}: TXT strings");
+        assert_eq!(get_soa, if caps.get_soa { "yes" } else { "no" }, "{id}");
+        let fields_expected = if caps.soa_fields.is_empty() {
+            "—".to_owned()
+        } else {
+            caps.soa_fields
+                .iter()
+                .map(|field| {
+                    if caps.soa_fields_by_plan.contains(field) {
+                        format!("{field} (by plan)")
+                    } else {
+                        field.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        assert_eq!(fields, fields_expected, "{id}: SOA fields written");
+        let serial_expected = match caps.soa_serial {
+            SoaSerial::Provider => "the provider's",
+            SoaSerial::Application => "the application's",
+            _ => "not stated",
+        };
+        assert_eq!(serial, serial_expected, "{id}: SOA serial");
+        let apex_expected = match caps.apex_ns {
+            ApexNs::Writable => "written",
+            ApexNs::WritableKeepingProviderServers => "written, keeping the provider's servers",
+            _ => "not written",
+        };
+        assert_eq!(apex, apex_expected, "{id}: apex NS");
+    }
+    assert_eq!(
+        seen,
+        ProviderId::ALL.iter().copied().collect::<BTreeSet<_>>()
+    );
+}
+
 // ---- Metadata ----------------------------------------------------------------------------------
 
 #[test]
@@ -541,12 +606,27 @@ fn capabilities_are_consistent() {
             // and its values go through the kept reader. That it writes them string by string,
             // not through `Txt::from_data` (which joins), is held by its required test
             // `<id>_kept_txt_round_trip`.
-            for needle in ["fn read_with", "from_provider_kept", "Listing::new_with"] {
+            // The kept reader is one of the forms the clients use: the core's provider reading
+            // (`RecordData::from_provider_kept`), the wire decoder of the strings
+            // (`CharacterStrings::decode`, RFC 2136, which reads RDATA), or strings built one by
+            // one (`CharacterStrings::new`, Porkbun). That a kept read really keeps the strings
+            // is held by the required test `<id>_kept_txt_tells_cuts_apart`.
+            for needle in ["fn read_with", "Listing::new_with"] {
                 assert!(
                     provider_sources_contain(id, needle),
                     "{id}: offers the kept reading and its sources lack `{needle}`"
                 );
             }
+            assert!(
+                [
+                    "from_provider_kept",
+                    "CharacterStrings::decode",
+                    "CharacterStrings::new",
+                ]
+                .iter()
+                .any(|reader| provider_sources_contain(id, reader)),
+                "{id}: offers the kept reading and its sources hold no kept reader"
+            );
         }
     }
 }
@@ -568,10 +648,11 @@ type Extras = (
     ApexNs,
 );
 
-/// Every provider: not offered by this version of its client yet (the per-provider pieces of
-/// design section 8 implement them and change the row). The serial is the provider's where its
-/// documentation says so (deSEC, Cloud.ru) or a live run saw it advance (Timeweb Cloud), with the
-/// source in the provider's `meta.rs`; elsewhere not stated yet.
+/// Every provider, with the reason beside each row that offers something; the sources are in the
+/// provider's `meta.rs`, and `PROVIDERS.md` states the same values in its table "Record-level
+/// extras" ([`providers_md_extras_equal_the_capabilities`]). A row without a comment offers
+/// nothing of it. The serial is the provider's where its documentation says so (deSEC, Cloud.ru)
+/// or a live run saw it advance (Timeweb Cloud); elsewhere as the row's comment says.
 const EXTRAS: &[Extras] = &[
     (
         ProviderId::AcmeDns,
@@ -582,14 +663,24 @@ const EXTRAS: &[Extras] = &[
         SoaSerial::Unknown,
         ApexNs::NotWritable,
     ),
+    // Azure DNS: the SOA record set at `@`, every field but `host`; the serial is the
+    // application's; the apex NS set keeps the zone's name servers (dns-zones-records).
     (
         ProviderId::AzureDns,
         TxtBoundarySupport::NotKept,
-        false,
+        true,
+        &[
+            SoaField::Rname,
+            SoaField::Serial,
+            SoaField::Refresh,
+            SoaField::Retry,
+            SoaField::Expire,
+            SoaField::Minimum,
+            SoaField::Ttl,
+        ],
         &[],
-        &[],
-        SoaSerial::Unknown,
-        ApexNs::NotWritable,
+        SoaSerial::Application,
+        ApexNs::WritableKeepingProviderServers,
     ),
     (
         ProviderId::Beget,
@@ -609,9 +700,11 @@ const EXTRAS: &[Extras] = &[
         SoaSerial::Provider,
         ApexNs::NotWritable,
     ),
+    // Kept TXT: quoted strings stored as sent and served as written (observed 2026-12-06 to
+    // 2026-12-08). SOA settings wait for the throwaway-zone probe.
     (
         ProviderId::Cloudflare,
-        TxtBoundarySupport::NotKept,
+        TxtBoundarySupport::Kept,
         false,
         &[],
         &[],
@@ -636,24 +729,38 @@ const EXTRAS: &[Extras] = &[
         SoaSerial::Unknown,
         ApexNs::NotWritable,
     ),
+    // DNSimple: the SOA system record is read, never written; DNSimple moves the serial; the
+    // apex NS records through the zone NS records endpoint (support "SOA records"; API "Zone NS
+    // Records").
     (
         ProviderId::Dnsimple,
         TxtBoundarySupport::NotKept,
-        false,
+        true,
         &[],
         &[],
-        SoaSerial::Unknown,
-        ApexNs::NotWritable,
+        SoaSerial::Provider,
+        ApexNs::Writable,
     ),
+    // EdgeCenter: the SOA as the zone's settings, `GET`/`PUT /v2/zones/{name}` (its spec's
+    // `InputZone`); RNAME (`contact`, form not established) and the TTL (no member) not offered;
+    // the primary name server by plan (`can_edit_primary_ns`).
     (
         ProviderId::EdgeCenter,
         TxtBoundarySupport::NotKept,
-        false,
-        &[],
-        &[],
+        true,
+        &[
+            SoaField::Mname,
+            SoaField::Serial,
+            SoaField::Refresh,
+            SoaField::Retry,
+            SoaField::Expire,
+            SoaField::Minimum,
+        ],
+        &[SoaField::Mname],
         SoaSerial::Unknown,
         ApexNs::NotWritable,
     ),
+    // Gandi: NS records at `@` are the zone's ("Retrieve this domain's nameservers").
     (
         ProviderId::Gandi,
         TxtBoundarySupport::NotKept,
@@ -661,7 +768,7 @@ const EXTRAS: &[Extras] = &[
         &[],
         &[],
         SoaSerial::Unknown,
-        ApexNs::NotWritable,
+        ApexNs::Writable,
     ),
     (
         ProviderId::Gcore,
@@ -672,85 +779,129 @@ const EXTRAS: &[Extras] = &[
         SoaSerial::Unknown,
         ApexNs::NotWritable,
     ),
+    // The SOA is an rrset "you can modify ... as needed", MNAME not documented as changeable;
+    // the apex NS "must match the name servers for your zone" (records-overview page).
     (
         ProviderId::GoogleCloud,
         TxtBoundarySupport::NotKept,
-        false,
-        &[],
+        true,
+        &[
+            SoaField::Rname,
+            SoaField::Serial,
+            SoaField::Refresh,
+            SoaField::Retry,
+            SoaField::Expire,
+            SoaField::Minimum,
+            SoaField::Ttl,
+        ],
         &[],
         SoaSerial::Unknown,
         ApexNs::NotWritable,
     ),
+    // Hetzner: the SOA is the rrset `@` of type `SOA`, read like any rrset; no source says a
+    // change of it is taken. The serial: "Hetzner automatically increases the `SOA` record
+    // serial number" (the reference, tag Zones).
     (
         ProviderId::Hetzner,
         TxtBoundarySupport::NotKept,
-        false,
+        true,
         &[],
         &[],
-        SoaSerial::Unknown,
+        SoaSerial::Provider,
         ApexNs::NotWritable,
     ),
+    // Kept TXT with limits: each `string` element listed and served as one string (observed
+    // 2026-12-07 and 2026-12-08); the SOA read from the zone listing (documentation 4.5.1,
+    // 4.5.2, 4.6.1), never written.
     (
         ProviderId::Nicru,
-        TxtBoundarySupport::NotKept,
-        false,
+        TxtBoundarySupport::Kept,
+        true,
         &[],
         &[],
         SoaSerial::Unknown,
         ApexNs::NotWritable,
     ),
+    // OVHcloud: the `soa` endpoint (`domain.zone.Soa` of its schema); no RETRY member, RNAME
+    // (`email`) and the TTL (`ttl`) not established.
     (
         ProviderId::Ovh,
         TxtBoundarySupport::NotKept,
-        false,
-        &[],
+        true,
+        &[
+            SoaField::Mname,
+            SoaField::Serial,
+            SoaField::Refresh,
+            SoaField::Expire,
+            SoaField::Minimum,
+        ],
         &[],
         SoaSerial::Unknown,
         ApexNs::NotWritable,
     ),
+    // Kept TXT: quoted strings and bare words served one string each (observed 2026-12-07).
     (
         ProviderId::Porkbun,
-        TxtBoundarySupport::NotKept,
+        TxtBoundarySupport::Kept,
         false,
         &[],
         &[],
         SoaSerial::Unknown,
         ApexNs::NotWritable,
     ),
+    // The zone's `soa` object carries the TTL of the whole zone and MINIMUM, read with the
+    // records and changed by `zone/update_soa` (documentation, as the Perl SDK mirrors it;
+    // observed 2026-12-08). Only MINIMUM is changed: the TTL is that of every record of the zone.
     (
         ProviderId::Regru,
         TxtBoundarySupport::NotKept,
-        false,
-        &[],
+        true,
+        &[SoaField::Minimum],
         &[],
         SoaSerial::Unknown,
         ApexNs::NotWritable,
     ),
+    // RFC 2136: TXT RDATA is the strings, the SOA is a record any UPDATE can replace, the apex
+    // NS rrset is replaced adds first (RFC 1035 3.3.14; RFC 2136 3.4.2.2 to 3.4.2.4); the server
+    // decides about the serial.
     (
         ProviderId::Rfc2136,
-        TxtBoundarySupport::NotKept,
-        false,
-        &[],
+        TxtBoundarySupport::Kept,
+        true,
+        &SoaField::ALL,
         &[],
         SoaSerial::Unknown,
-        ApexNs::NotWritable,
+        ApexNs::Writable,
     ),
+    // The SOA is a record set; every field but MNAME, the serial never moved by Route 53; the
+    // apex NS set allowed, discouraged (Developer Guide, "NS and SOA records that Amazon Route
+    // 53 creates for a public hosted zone").
     (
         ProviderId::Route53,
         TxtBoundarySupport::NotKept,
-        false,
+        true,
+        &[
+            SoaField::Rname,
+            SoaField::Serial,
+            SoaField::Refresh,
+            SoaField::Retry,
+            SoaField::Expire,
+            SoaField::Minimum,
+            SoaField::Ttl,
+        ],
         &[],
-        &[],
-        SoaSerial::Unknown,
-        ApexNs::NotWritable,
+        SoaSerial::Application,
+        ApexNs::Writable,
     ),
+    // Kept TXT observed live (2026-12-06, 2026-12-08); the SOA listed, "cannot be edited", its
+    // serial "changes when the zone is updated"; the apex NS "cannot be edited or deleted".
     (
         ProviderId::SelectelV2,
-        TxtBoundarySupport::NotKept,
-        false,
+        TxtBoundarySupport::Kept,
+        true,
         &[],
         &[],
-        SoaSerial::Unknown,
+        SoaSerial::Provider,
         ApexNs::NotWritable,
     ),
     (
@@ -762,11 +913,13 @@ const EXTRAS: &[Extras] = &[
         SoaSerial::Provider,
         ApexNs::NotWritable,
     ),
+    // VK Cloud: the zone (`Dns_Get`) carries every SOA field but the TTL; its update
+    // (`Dns_Update`) carries `soa_admin_email` alone.
     (
         ProviderId::VkCloud,
         TxtBoundarySupport::NotKept,
-        false,
-        &[],
+        true,
+        &[SoaField::Rname],
         &[],
         SoaSerial::Unknown,
         ApexNs::NotWritable,
@@ -780,13 +933,16 @@ const EXTRAS: &[Extras] = &[
         SoaSerial::Unknown,
         ApexNs::NotWritable,
     ),
+    // Kept TXT observed live (2026-12-06, 2026-12-07); the SOA and the apex NS wait for the probe
+    // of design section 6.3; the serial is the application's ("increase the value in this field
+    // manually", the concepts page on resource records).
     (
         ProviderId::YandexCloud,
-        TxtBoundarySupport::NotKept,
+        TxtBoundarySupport::Kept,
         false,
         &[],
         &[],
-        SoaSerial::Unknown,
+        SoaSerial::Application,
         ApexNs::NotWritable,
     ),
 ];
@@ -3084,6 +3240,7 @@ fn provider_test_files_define_the_required_tests() {
                 "kept_txt_round_trip",
                 "kept_txt_refuses_unseen_forms",
                 "kept_read_of_foreign_forms",
+                "kept_txt_tells_cuts_apart",
             ]);
         }
         // Design 3.10: the SOA and the apex NS rrset, each against its mock, and the mock twin
@@ -3122,8 +3279,71 @@ fn provider_test_files_define_the_required_tests() {
                 ));
             }
         }
+        // The shared checks these tests run, so that a test of the required name cannot check
+        // less: the kept reading tells `"a" "b"` from `"ab"` against the mock (`common/kept.rs`),
+        // and the apex steps are the one function of `common/apex.rs`, which the live test of
+        // the provider runs too (`common::live::apex`; reg.ru runs it in its delegated test
+        // zone through `common::live::apex_at`, the one exception of `TESTING_PROVIDERS.md`, section 14).
+        // RFC 2136 has no account to run a live apex test in: the local servers of
+        // `tests/rfc2136_servers.rs` run the same steps.
+        let mut calls = Vec::new();
+        if caps.keeps_txt_boundaries() {
+            calls.push((
+                format!("{}_kept_txt_tells_cuts_apart", id.as_str()),
+                "common::kept::tells_cuts_apart(",
+            ));
+        }
+        if caps.update_soa || caps.apex_ns.is_writable() {
+            calls.push((
+                format!("{}_apex_steps_hold_against_the_mock", id.as_str()),
+                "::apex::twin(",
+            ));
+            if id != ProviderId::Rfc2136 {
+                let live = if id == ProviderId::Regru {
+                    "common::live::apex_at("
+                } else {
+                    "common::live::apex("
+                };
+                calls.push((format!("live_{}_apex", id.as_str()), live));
+            }
+        }
+        // Gcore and EdgeCenter run their mock twin through the code they share.
+        let shared =
+            std::fs::read_to_string(manifest_dir().join("tests/common/gcore_shared.rs")).unwrap();
+        let through_shared = |body: &str, call: &str| {
+            body.contains("gcore_shared::apex_steps_hold_against_the_mock::<")
+                && function_body(&shared, "apex_steps_hold_against_the_mock")
+                    .is_some_and(|shared| shared.contains(call))
+        };
+        for (name, call) in calls {
+            match function_body(&text, &name) {
+                Some(body) if body.contains(call) || through_shared(body, call) => {}
+                Some(_) => missing.push(format!(
+                    "{}: fn {name} does not call `{call}`",
+                    path.display()
+                )),
+                None => missing.push(format!("{}: fn {name} is missing", path.display())),
+            }
+        }
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+/// The text of the top-level function `name` of a formatted file, from its `fn` line to the `}`
+/// that closes it at the start of a line.
+fn function_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let start = [
+        format!("\nasync fn {name}("),
+        format!("\nfn {name}("),
+        format!("\npub async fn {name}<"),
+        format!("\npub async fn {name}("),
+    ]
+    .iter()
+    .find_map(|head| text.find(head.as_str()))?;
+    let end = text[start..]
+        .find("\n}\n")
+        .map_or(text.len(), |at| start + at + 3);
+    Some(&text[start..end])
 }
 
 /// What is missing of the compile-time check of a provider's test file (design section 12.2):

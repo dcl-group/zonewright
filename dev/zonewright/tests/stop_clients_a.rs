@@ -1,5 +1,6 @@
 //! A cooperative stop against the mocks of Azure DNS, Beget, Cloud.ru, DigitalOcean, DNSimple,
-//! EdgeCenter, Gandi and Gcore (design section 3.9): for each write operation the stop is fired
+//! EdgeCenter, Gandi and Gcore (design section 3.9): for each write operation (an update of the
+//! SOA and a write of the apex NS rrset among them, where offered) the stop is fired
 //! while each request of the call is in flight, and before the call. The result, the requests
 //! that followed and the zone are judged (`common::stop::judge`): the result is the normal one or
 //! `Error::Stopped`, no request follows the one in flight, `maybe_applied` false means the zone is
@@ -37,8 +38,8 @@ mod harness {
     use std::sync::{Arc, Mutex};
 
     use zonewright::{
-        Error, Expect, Provider, RecordData, RecordType, RrSet, RrsetTtl, StopSignal, Stoppable,
-        Txt,
+        Error, ErrorKind, Expect, Provider, RecordData, RecordType, RrSet, RrsetTtl, SoaFields,
+        StopSignal, Stoppable, Txt,
     };
     use zonewright_mock::{Fault, MockServer};
 
@@ -91,6 +92,11 @@ mod harness {
             }
         }
 
+        /// A probe that never fires: for a setup that only reads.
+        pub fn idle() -> Probe {
+            Probe::new(None, StopSignal::new())
+        }
+
         fn fault(&self) -> Fault {
             let probe = self.clone();
             Fault::any().always().run(move || probe.hit())
@@ -112,6 +118,12 @@ mod harness {
         Remove(&'static str),
         /// `set_rrset` of the set, without a precondition.
         Set(RrSet),
+        /// `update_soa` of the fields.
+        Soa(SoaFields),
+        /// `set_rrset` of the second NS rrset at the zone apex under `Expect::Matches` of the
+        /// first. A repeat that finds the second already written converges: the precondition
+        /// no longer holds, and the set read is the one asked for.
+        ApexNs(RrSet, RrSet),
     }
 
     impl Call {
@@ -127,6 +139,20 @@ mod harness {
                     .await
                     .map(drop),
                 Call::Set(rrset) => client.set_rrset(&zone, rrset, Expect::Any).await.map(drop),
+                Call::Soa(update) => client.update_soa(&zone, update).await.map(drop),
+                Call::ApexNs(from, to) => {
+                    match client.set_rrset(&zone, to, Expect::Matches(from)).await {
+                        Err(e) if e.kind() == ErrorKind::PreconditionFailed => {
+                            let read = client.get_rrset(&zone, &zone, RecordType::NS).await?;
+                            if read.is_some_and(|read| read.same_records(to)) {
+                                Ok(())
+                            } else {
+                                Err(e)
+                            }
+                        }
+                        result => result.map(drop),
+                    }
+                }
             }
         }
 
@@ -146,6 +172,29 @@ mod harness {
             texts.iter().map(|t| RecordData::parse(rtype, t).unwrap()),
         )
         .unwrap()
+    }
+
+    /// The NS rrset at the apex of [`ZONE`] as `client` reads it, and the same set with one more
+    /// name server: the precondition and the set of a [`Call::ApexNs`].
+    pub async fn apex_ns(client: &impl Provider) -> Call {
+        let zone = dn(ZONE);
+        let from = client
+            .get_rrset(&zone, &zone, RecordType::NS)
+            .await
+            .unwrap()
+            .expect("the zone has an NS rrset at its apex");
+        let to = RrSet::new(
+            zone,
+            RecordType::NS,
+            from.ttl(),
+            from.records().iter().cloned().chain([RecordData::parse(
+                RecordType::NS,
+                "ns-zw-stop.example.net.",
+            )
+            .unwrap()]),
+        )
+        .unwrap();
+        Call::ApexNs(from, to)
     }
 
     /// The replacement of the two-member A set at [`REC`] by another two-member set.
@@ -265,8 +314,12 @@ mod azure_dns {
     use zonewright::providers::azure_dns::{AzureDns, AzureDnsConfig, AzureDnsCredentials};
     use zonewright_mock::azure_dns::{AzureDnsMock, Seed};
 
+    use zonewright::SoaFields;
+
     use super::common::capped_context;
-    use super::harness::{Call, NAME, Probe, REC, Setup, every_safe_point, lines, two_members};
+    use super::harness::{
+        Call, NAME, Probe, REC, Setup, apex_ns, every_safe_point, lines, two_members,
+    };
 
     async fn prepare(_: Probe, txt: serde_json::Value) -> Setup<AzureDnsMock, AzureDns> {
         let seed = Seed::standard();
@@ -323,6 +376,13 @@ mod azure_dns {
         })
         .await;
         every_safe_point("azure_dns set", &two_members(), |p| prepare(p, foreign())).await;
+        let soa = Call::Soa(SoaFields {
+            refresh: Some(7300),
+            ..SoaFields::default()
+        });
+        every_safe_point("azure_dns update_soa", &soa, |p| prepare(p, foreign())).await;
+        let apex = apex_ns(&prepare(Probe::idle(), foreign()).await.client).await;
+        every_safe_point("azure_dns apex NS", &apex, |p| prepare(p, foreign())).await;
     }
 }
 
@@ -470,6 +530,8 @@ mod digitalocean {
         )
         .unwrap();
         let control = mock.control().clone();
+        // The SOA and the NS records at the apex, as system records.
+        control.insert_zone_defaults(ZONE);
         for value in values {
             control.insert_record(ZONE, NAME, "TXT", value, 600);
         }
@@ -520,7 +582,8 @@ mod dnsimple {
 
     use super::common::capped_context;
     use super::harness::{
-        ALIAS, Call, NAME, Probe, REC, Setup, ZONE, cname, every_safe_point, lines, two_members,
+        ALIAS, Call, NAME, Probe, REC, Setup, ZONE, apex_ns, cname, every_safe_point, lines,
+        two_members,
     };
 
     async fn prepare(_: Probe, values: &[&str]) -> Setup<DnsimpleMock, Dnsimple> {
@@ -534,6 +597,8 @@ mod dnsimple {
         )
         .unwrap();
         let control = mock.control().clone();
+        // The SOA and the NS records at the apex, as system records.
+        control.insert_zone_defaults(ZONE);
         for value in values {
             control.insert_record(ZONE, NAME, "TXT", value, 600);
         }
@@ -568,6 +633,8 @@ mod dnsimple {
         .await;
         every_safe_point("dnsimple set", &two_members(), |p| prepare(p, &["foreign"])).await;
         every_safe_point("dnsimple cname", &cname(), |p| prepare(p, &["foreign"])).await;
+        let apex = apex_ns(&prepare(Probe::idle(), &["foreign"]).await.client).await;
+        every_safe_point("dnsimple apex NS", &apex, |p| prepare(p, &["foreign"])).await;
     }
 }
 
@@ -580,7 +647,7 @@ mod gandi {
     use zonewright_mock::gandi::{GandiMock, Seed};
 
     use super::common::capped_context;
-    use super::harness::{Call, Probe, Setup, ZONE, every_safe_point, lines, two_members};
+    use super::harness::{Call, Probe, Setup, ZONE, apex_ns, every_safe_point, lines, two_members};
 
     async fn prepare(_: Probe, values: &[&str]) -> Setup<GandiMock, Gandi> {
         let mock = GandiMock::start(Seed::standard()).await;
@@ -595,6 +662,13 @@ mod gandi {
         let control = mock.control().clone();
         control.insert_rrset(ZONE, "_acme-challenge", "TXT", Some(600), values);
         control.insert_rrset(ZONE, "rec", "A", Some(300), &["192.0.2.1", "192.0.2.2"]);
+        control.insert_rrset(
+            ZONE,
+            "@",
+            "NS",
+            Some(10_800),
+            &["ns1.example.net.", "ns2.example.net."],
+        );
         let state = Arc::new(move || {
             lines(control.rrsets().into_iter().flat_map(|rrset| {
                 rrset
@@ -630,6 +704,8 @@ mod gandi {
             prepare(p, &["\"foreign\""])
         })
         .await;
+        let apex = apex_ns(&prepare(Probe::idle(), &["\"foreign\""]).await.client).await;
+        every_safe_point("gandi apex NS", &apex, |p| prepare(p, &["\"foreign\""])).await;
     }
 }
 
@@ -648,6 +724,8 @@ macro_rules! gcore_family {
             use zonewright::providers::$module::{$client, $config, $credentials};
             use zonewright_mock::Fault;
             use zonewright_mock::$mock_module::{Record, Seed, $mock};
+
+            use zonewright::{Provider, SoaFields};
 
             use super::common::capped_context;
             use super::harness::{
@@ -694,22 +772,30 @@ macro_rules! gcore_family {
                         }));
                 }
                 let state = Arc::new(move || {
-                    lines(control.rrsets().into_iter().flat_map(|rrset| {
-                        rrset
-                            .records
-                            .iter()
-                            .map(|record| {
-                                format!(
-                                    "{} {} {} {:?} {}",
-                                    rrset.name,
-                                    rrset.rtype,
-                                    rrset.ttl,
-                                    record.content,
-                                    record.enabled
-                                )
+                    // The zone's SOA settings, and every record.
+                    let soa = format!("SOA {:?}", control.soa(ZONE));
+                    lines(
+                        control
+                            .rrsets()
+                            .into_iter()
+                            .flat_map(|rrset| {
+                                rrset
+                                    .records
+                                    .iter()
+                                    .map(|record| {
+                                        format!(
+                                            "{} {} {} {:?} {}",
+                                            rrset.name,
+                                            rrset.rtype,
+                                            rrset.ttl,
+                                            record.content,
+                                            record.enabled
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
                             })
-                            .collect::<Vec<_>>()
-                    }))
+                            .chain([soa]),
+                    )
                 });
                 Setup {
                     mock,
@@ -738,6 +824,23 @@ macro_rules! gcore_family {
                     |p| prepare(p, &["foreign"], true),
                 )
                 .await;
+                // The SOA, where the client offers it: the zone read, its `PUT` and the read
+                // after it.
+                let offered = prepare(Probe::idle(), &["foreign"], false)
+                    .await
+                    .client
+                    .capabilities()
+                    .update_soa;
+                if offered {
+                    let soa = Call::Soa(SoaFields {
+                        refresh: Some(7300),
+                        ..SoaFields::default()
+                    });
+                    every_safe_point(concat!($label, " update_soa"), &soa, |p| {
+                        prepare(p, &["foreign"], false)
+                    })
+                    .await;
+                }
             }
         }
     };

@@ -21,10 +21,10 @@ use secrecy::SecretString;
 use zonewright::providers::rfc2136::{Rfc2136, Rfc2136Config, Rfc2136Credentials};
 use zonewright::{
     AddOutcome, DomainName, Error, ErrorKind, Expect, Provider, RecordData, RecordType,
-    RemoveOutcome, RrSet, RrsetTtl, SetOutcome, StopCause, StopSignal, Stoppable, Txt,
+    RemoveOutcome, RrSet, RrsetTtl, SetOutcome, SoaFields, StopCause, StopSignal, Stoppable, Txt,
 };
 use zonewright_mock::rfc2136::{
-    MockRecord, Op, Rfc2136Mock, SERVFAIL, STANDARD_SECRET, Seed, TYPE_A,
+    MockRecord, Op, Rfc2136Mock, SERVFAIL, STANDARD_SECRET, Seed, TYPE_A, TYPE_NS, TYPE_SOA,
 };
 
 use common::echo::LogCapture;
@@ -202,6 +202,148 @@ async fn rfc2136_stops_at_every_safe_point() {
         }
         // The update in flight is not abandoned: its answer decides the result.
         assert_eq!(completed, 1, "{label}");
+    }
+}
+
+/// The SOA and the NS rrset at the apex, as the mock holds them.
+fn apex_held(mock: &Rfc2136Mock) -> Vec<(u16, Vec<u8>)> {
+    let mut held: Vec<(u16, Vec<u8>)> = [TYPE_SOA, TYPE_NS]
+        .into_iter()
+        .flat_map(|rtype| mock.control().records_of("example.org.", rtype))
+        .map(|r| (r.rtype, r.rdata))
+        .collect();
+    held.sort();
+    held
+}
+
+/// A record at the apex of the zone.
+fn apex_record(rtype: RecordType, text: &str) -> MockRecord {
+    MockRecord {
+        name: "example.org.".to_owned(),
+        rtype: rtype.code().unwrap(),
+        ttl: 3600,
+        rdata: RecordData::parse(rtype, text)
+            .unwrap()
+            .to_wire(rtype)
+            .unwrap(),
+    }
+}
+
+/// An apex write: an update of the SOA, or the NS rrset at the apex replaced by the second set
+/// under `Expect::Matches` of the first.
+enum Apex {
+    Soa(SoaFields),
+    Ns(RrSet, RrSet),
+}
+
+/// Runs `op`. A repeat of the NS replacement that finds the new set already written converges:
+/// the precondition no longer holds, and the set read is the one asked for.
+async fn apex(client: &impl Provider, op: &Apex) -> Result<(), Error> {
+    match op {
+        Apex::Soa(update) => client.update_soa(&zone(), update).await.map(drop),
+        Apex::Ns(from, to) => match client.set_rrset(&zone(), to, Expect::Matches(from)).await {
+            Err(e) if e.kind() == ErrorKind::PreconditionFailed => {
+                let read = client.get_rrset(&zone(), &zone(), RecordType::NS).await?;
+                if read.is_some_and(|read| read.same_records(to)) {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+            result => result.map(drop),
+        },
+    }
+}
+
+/// A mock whose zone holds an SOA and two NS records at its apex.
+async fn apex_setup() -> (Rfc2136Mock, Rfc2136) {
+    let (mock, client) = setup().await;
+    mock.control().add_record(apex_record(
+        RecordType::SOA,
+        "ns1.example.org. admin.example.org. 2026120901 7200 3600 1209600 300",
+    ));
+    for target in ["ns1.example.org.", "ns2.example.net."] {
+        mock.control()
+            .add_record(apex_record(RecordType::NS, target));
+    }
+    (mock, client)
+}
+
+/// An update of the SOA (a query, one conditional UPDATE, the query after it) and a replacement
+/// of the apex NS rrset (a query, one conditional UPDATE that adds before it deletes): a stop
+/// with each message in flight leaves the apex as before or after, an UPDATE in flight is not
+/// abandoned, and a repeat converges.
+#[tokio::test]
+async fn rfc2136_apex_writes_stop_at_every_safe_point() {
+    let (_mock, client) = apex_setup().await;
+    let from = client
+        .get_rrset(&zone(), &zone(), RecordType::NS)
+        .await
+        .unwrap()
+        .unwrap();
+    let to = RrSet::new(
+        zone(),
+        RecordType::NS,
+        from.ttl(),
+        from.records().iter().cloned().chain([RecordData::parse(
+            RecordType::NS,
+            "ns-zw-stop.example.net.",
+        )
+        .unwrap()]),
+    )
+    .unwrap();
+    let soa = Apex::Soa(SoaFields {
+        refresh: Some(7300),
+        ..SoaFields::default()
+    });
+    for (label, op) in [
+        ("rfc2136 update_soa", soa),
+        ("rfc2136 apex NS", Apex::Ns(from, to)),
+    ] {
+        let (mock, client) = apex_setup().await;
+        let before = apex_held(&mock);
+        apex(&client, &op).await.unwrap();
+        let (after, n) = (apex_held(&mock), requests(&mock));
+        assert_ne!(before, after, "{label}");
+        // The UPDATE, once in flight, completes the call when nothing but its answer follows it.
+        let calls = mock.control().calls();
+        let completes_from = if calls.last().is_some_and(|c| c.op == Op::Update) {
+            n - 1
+        } else {
+            n
+        };
+        let allowed = Allowed {
+            before: &before,
+            after: &after,
+            prefixes: &[],
+            completes_from,
+        };
+        for k in (0..n).map(Some).chain([None]) {
+            let (mock, client) = apex_setup().await;
+            let stop = StopSignal::new();
+            match k {
+                Some(k) => fire_on(&mock, k, &stop),
+                None => stop.stop(),
+            }
+            let started = std::time::Instant::now();
+            let result = apex(&Stoppable::new(&client, stop), &op).await;
+            crate::common::stop::returned_within("rfc2136_stop.rs", k, &client, None, started);
+            judge(
+                label,
+                k,
+                &result,
+                requests(&mock),
+                &apex_held(&mock),
+                &allowed,
+            );
+            assert!(held(&mock).0.contains(&"foreign".to_owned()), "{label}");
+            apex(&client, &op).await.unwrap();
+            assert_eq!(
+                apex_held(&mock),
+                after,
+                "{label}: the repeat, stopped at {k:?}"
+            );
+        }
     }
 }
 

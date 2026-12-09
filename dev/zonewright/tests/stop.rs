@@ -324,7 +324,10 @@ mod desec {
 mod route53 {
     use secrecy::SecretString;
     use zonewright::providers::route53::{Route53, Route53Config, Route53Credentials};
-    use zonewright::{AddOutcome, ErrorKind, Provider, StopCause, StopSignal, Stoppable, Txt};
+    use zonewright::{
+        AddOutcome, Error, ErrorKind, Expect, Provider, RecordData, RecordType, RrSet, SoaFields,
+        StopCause, StopSignal, Stoppable, Txt,
+    };
     use zonewright_mock::route53::{Route53Mock, Seed};
 
     use super::common::echo::LogCapture;
@@ -464,6 +467,118 @@ mod route53 {
         // The change request itself and the looks after it.
         assert!(stopped_after_the_change >= 2, "{stopped_after_the_change}");
     }
+
+    /// An apex write: an update of the SOA, or the NS rrset at the apex replaced by the second
+    /// set under `Expect::Matches` of the first.
+    enum Apex {
+        Soa(SoaFields),
+        Ns(RrSet, RrSet),
+    }
+
+    /// Runs `op`. A repeat of the NS replacement that finds the new set already written
+    /// converges: the precondition no longer holds, and the set read is the one asked for.
+    async fn apex(provider: &impl Provider, op: &Apex) -> Result<(), Error> {
+        let zone = dn("example.org");
+        match op {
+            Apex::Soa(update) => provider.update_soa(&zone, update).await.map(drop),
+            Apex::Ns(from, to) => {
+                match provider.set_rrset(&zone, to, Expect::Matches(from)).await {
+                    Err(e) if e.kind() == ErrorKind::PreconditionFailed => {
+                        let read = provider.get_rrset(&zone, &zone, RecordType::NS).await?;
+                        if read.is_some_and(|read| read.same_records(to)) {
+                            Ok(())
+                        } else {
+                            Err(e)
+                        }
+                    }
+                    result => result.map(drop),
+                }
+            }
+        }
+    }
+
+    /// The SOA and the NS rrset at the apex as the mock holds them.
+    fn apex_state(mock: &Route53Mock) -> Vec<String> {
+        let mut held: Vec<String> = mock
+            .control()
+            .rrsets()
+            .into_iter()
+            .filter(|r| r.name == "example.org." && (r.rtype == "SOA" || r.rtype == "NS"))
+            .map(|r| format!("{:?}", r))
+            .collect();
+        held.sort();
+        held
+    }
+
+    /// An update of the SOA and a replacement of the apex NS rrset, each one change batch that
+    /// deletes the set as read and creates the new one, then the looks at the change: a stop in
+    /// each request leaves the state before or after, and a repeat converges.
+    #[tokio::test]
+    async fn route53_apex_writes_stop_at_every_safe_point() {
+        let zone = dn("example.org");
+        let (_mock, client) = setup().await;
+        let from = client
+            .get_rrset(&zone, &zone, RecordType::NS)
+            .await
+            .unwrap()
+            .unwrap();
+        let to = RrSet::new(
+            zone.clone(),
+            RecordType::NS,
+            from.ttl(),
+            from.records().iter().cloned().chain([RecordData::parse(
+                RecordType::NS,
+                "ns-zw-stop.example.net.",
+            )
+            .unwrap()]),
+        )
+        .unwrap();
+        let soa = Apex::Soa(SoaFields {
+            refresh: Some(7300),
+            ..SoaFields::default()
+        });
+        for (label, op) in [
+            ("route53 update_soa", soa),
+            ("route53 apex NS", Apex::Ns(from, to)),
+        ] {
+            let (mock, client) = setup().await;
+            let before = apex_state(&mock);
+            apex(&client, &op).await.unwrap();
+            let (after, n) = (apex_state(&mock), mock.log().len());
+            assert_ne!(before, after, "{label}");
+            let allowed = Allowed {
+                before: &before,
+                after: &after,
+                prefixes: &[],
+                completes_from: completes_from(&mock.log().entries()),
+            };
+            for k in (0..n).map(Some).chain([None]) {
+                let (mock, client) = setup().await;
+                let stop = StopSignal::new();
+                match k {
+                    Some(k) => fire_on(mock.faults(), k, &stop),
+                    None => stop.stop(),
+                }
+                let started = std::time::Instant::now();
+                let result = apex(&Stoppable::new(&client, stop), &op).await;
+                crate::common::stop::returned_within("stop.rs", k, &client, None, started);
+                judge(
+                    label,
+                    k,
+                    &result,
+                    mock.log().len(),
+                    &apex_state(&mock),
+                    &allowed,
+                );
+                apex(&client, &op).await.unwrap();
+                assert_eq!(
+                    apex_state(&mock),
+                    after,
+                    "{label}, stopped at {k:?}: the repeat"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(feature = "ovh")]
@@ -473,8 +588,8 @@ mod ovh {
     use secrecy::SecretString;
     use zonewright::providers::ovh::{Ovh, OvhConfig, OvhCredentials};
     use zonewright::{
-        Error, ErrorKind, Expect, Provider, RecordData, RecordType, RrSet, StopCause, StopSignal,
-        Stoppable, Txt,
+        Error, ErrorKind, Expect, Provider, RecordData, RecordType, RrSet, SoaFields, StopCause,
+        StopSignal, Stoppable, Txt,
     };
     use zonewright_mock::Fault;
     use zonewright_mock::ovh::{OvhMock, Seed};
@@ -533,6 +648,22 @@ mod ovh {
         Remove,
         SetA,
         SetCname,
+        Soa,
+    }
+
+    /// What `op` is judged on: the published records, and for an update of the SOA the
+    /// published SOA as well.
+    fn state(mock: &OvhMock, op: Op) -> Vec<(String, String, String)> {
+        let mut held = published(mock);
+        if let Op::Soa = op {
+            held.push((
+                "@".to_owned(),
+                "SOA".to_owned(),
+                format!("{:?}", mock.control().published_soa(ZONE)),
+            ));
+            held.sort();
+        }
+        held
     }
 
     /// Seeds what `op` works on.
@@ -553,6 +684,7 @@ mod ovh {
             Op::SetCname => {
                 control.insert_record(ZONE, REC, "CNAME", "old.example.net.", Some(600));
             }
+            Op::Soa => control.edit_soa(ZONE, |soa| soa.refresh = 86_400),
         }
     }
 
@@ -588,10 +720,23 @@ mod ovh {
                     )
                     .await?
             ),
+            Op::Soa => format!(
+                "{:?}",
+                provider
+                    .update_soa(
+                        &zone,
+                        &SoaFields {
+                            refresh: Some(7300),
+                            ..SoaFields::default()
+                        }
+                    )
+                    .await?
+            ),
         })
     }
 
-    /// A stop with each request of an operation in flight. The closing refresh is a settling
+    /// A stop with each request of an operation in flight (an update of the SOA among them). The
+    /// closing refresh is a settling
     /// section: whatever the result, nothing the call stored stays unpublished, and after a
     /// `Stopped` the only write that followed the one in flight is that refresh. The published
     /// state is the one before, the one after, or a prefix of the call's steps (one of two
@@ -610,13 +755,13 @@ mod ovh {
             "TXT".to_owned(),
             "\"ours\"".to_owned(),
         );
-        for op in [Op::Add, Op::Remove, Op::SetA, Op::SetCname] {
+        for op in [Op::Add, Op::Remove, Op::SetA, Op::SetCname, Op::Soa] {
             let label = format!("ovh {op:?}");
             let (mock, client) = setup().await;
             prepare(&mock, op);
-            let before = published(&mock);
+            let before = state(&mock, op);
             run(&client, op).await.unwrap();
-            let (after, n) = (published(&mock), mock.log().len());
+            let (after, n) = (state(&mock, op), mock.log().len());
             let with = |extra: &[(String, String, String)]| {
                 let mut held = after.clone();
                 held.extend_from_slice(extra);
@@ -641,7 +786,7 @@ mod ovh {
                     }
                     sets
                 }
-                Op::Add | Op::SetCname => Vec::new(),
+                Op::Add | Op::SetCname | Op::Soa => Vec::new(),
             };
             for k in (0..n).map(Some).chain([None]) {
                 let (mock, client) = setup().await;
@@ -654,7 +799,7 @@ mod ovh {
                 let started = std::time::Instant::now();
                 let result = run(&Stoppable::new(&client, stop), op).await;
                 crate::common::stop::returned_within("stop.rs", k, &client, None, started);
-                let held = published(&mock);
+                let held = state(&mock, op);
                 let case = format!("{label}, stopped at request {k:?}");
                 assert!(!mock.control().pending(ZONE), "{case}: left unpublished");
                 match &result {
@@ -691,7 +836,7 @@ mod ovh {
                     }
                 }
                 run(&client, op).await.unwrap();
-                assert_eq!(published(&mock), after, "{case}: the repeat");
+                assert_eq!(state(&mock, op), after, "{case}: the repeat");
             }
         }
     }

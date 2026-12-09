@@ -8,7 +8,7 @@
 //! The operations: adding and removing a TXT value next to another writer's, replacing a
 //! two-member A set by another that shares one member, and at the per-record clients replacing a
 //! CNAME (a singleton type: its delete and create are one settling section, so the name is never
-//! left without its CNAME). The clients with polling (Google Cloud DNS, Hetzner, Yandex Cloud)
+//! left without its CNAME), and where the client offers it an update of the SOA. The clients with polling (Google Cloud DNS, Hetzner, Yandex Cloud)
 //! are set to answer each change as pending twice, so that the looks and the waits between them
 //! are stopped too.
 // Test code: a failed assumption is a failed test.
@@ -176,7 +176,7 @@ mod google_cloud {
     use zonewright::providers::google_cloud::{
         GoogleCloud, GoogleCloudConfig, GoogleCloudCredentials,
     };
-    use zonewright::{AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome};
+    use zonewright::{AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome, SoaFields};
     use zonewright_mock::google_cloud::{GoogleCloudMock, Seed, test_key};
 
     use super::common::{capped_context, dn};
@@ -247,6 +247,20 @@ mod google_cloud {
             a,
             Vec::new(),
             |p| p.set_rrset(&zone, &wanted, Expect::Any),
+            Ok(SetOutcome::Replaced | SetOutcome::Unchanged),
+        );
+        // The SOA: one change that deletes the SOA as read and adds the new one.
+        let update = SoaFields {
+            refresh: Some(7200),
+            ..SoaFields::default()
+        };
+        let soa = |mock: &GoogleCloudMock| mock.control().rrset(ZONE, ZONE, "SOA");
+        every_stop!(
+            "google_cloud update_soa",
+            setup,
+            soa,
+            Vec::new(),
+            |p| p.update_soa(&zone, &update),
             Ok(SetOutcome::Replaced | SetOutcome::Unchanged),
         );
     }
@@ -428,7 +442,7 @@ mod porkbun {
 mod regru {
     use secrecy::SecretString;
     use zonewright::providers::regru::{Regru, RegruConfig, RegruCredentials};
-    use zonewright::{AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome};
+    use zonewright::{AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome, SoaFields};
     use zonewright_mock::regru::{RegruMock, Seed};
 
     use super::common::{capped_context, dn};
@@ -502,6 +516,19 @@ mod regru {
                 .position(|e| e.path.contains("remove_record"))
                 .unwrap(),
             |p| p.set_rrset(&zone, &wanted, Expect::Any),
+            Ok(SetOutcome::Replaced | SetOutcome::Unchanged),
+        );
+        // MINIMUM of the SOA: the read, `zone/update_soa` and the read after it.
+        let update = SoaFields {
+            minimum: Some(7200),
+            ..SoaFields::default()
+        };
+        every_stop!(
+            "regru update_soa",
+            setup,
+            |mock: &RegruMock| mock.control().soa("example.org"),
+            Vec::new(),
+            |p| p.update_soa(&zone, &update),
             Ok(SetOutcome::Replaced | SetOutcome::Unchanged),
         );
     }
@@ -594,7 +621,9 @@ mod vk_cloud {
     use secrecy::SecretString;
     use serde_json::json;
     use zonewright::providers::vk_cloud::{VkCloud, VkCloudConfig, VkCloudCredentials};
-    use zonewright::{AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome};
+    use zonewright::{
+        AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome, SoaFields, TargetName,
+    };
     use zonewright_mock::vk_cloud::{PROJECT, Seed, VkCloudMock};
 
     use super::common::{capped_context, dn};
@@ -682,6 +711,19 @@ mod vk_cloud {
             |mock: &VkCloudMock| held(mock, "cname", "alias", "content"),
             Vec::new(),
             |p| p.set_rrset(&zone, &wanted, Expect::Any),
+            Ok(SetOutcome::Replaced | SetOutcome::Unchanged),
+        );
+        // RNAME of the SOA: the zone read, its `PUT` and the read after it.
+        let update = SoaFields {
+            rname: Some(TargetName::parse("hostmaster-zw.example.org.").unwrap()),
+            ..SoaFields::default()
+        };
+        every_stop!(
+            "vk_cloud update_soa",
+            setup,
+            |mock: &VkCloudMock| mock.control().soa(ZONE),
+            Vec::new(),
+            |p| p.update_soa(&zone, &update),
             Ok(SetOutcome::Replaced | SetOutcome::Unchanged),
         );
     }
