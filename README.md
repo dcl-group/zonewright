@@ -209,7 +209,10 @@ list (RFC 6763 section 6), is written and read in the kept reading, where the pr
 (`Capabilities::txt_boundaries`); elsewhere such a call is `Error::Unsupported` before any request.
 The SOA of a zone is read with `get_soa` and changed field by field with `update_soa`, where
 `Capabilities::soa_fields` names the field; the call reads the fields again after the write and
-reports a field the provider did not take.
+reports a field the provider did not take. Which provider offers the kept reading, which SOA fields
+and the apex NS write is in
+[`PROVIDERS.md`](https://github.com/dcl-group/zonewright/blob/main/PROVIDERS.md), table
+"Record-level extras".
 
 ```rust,no_run
 use zonewright::{

@@ -6,29 +6,70 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
-Incompatible changes of this release (0.5.0 of both crates; each is described below):
+Release 0.5.0 of `zonewright` and `zonewright-mock`. It adds TXT records as their character-strings
+(the kept reading), the SOA of a zone (`get_soa`, `update_soa`), writes of the NS rrset at the zone
+apex, DS records, typed SOA and SSHFP views, a cap on the calls of a client that run at a time with
+the time bound of a call (`Provider::time_bound`), and the cooperative stop in the inspector. Which
+provider offers which of the record-level extras is in `PROVIDERS.md`, table "Record-level extras",
+and in each client's `Capabilities`.
 
-- A `set_rrset` of the NS rrset at the zone apex is `Error::Unsupported` (part `ApexNs`) instead of
-  `Error::InvalidInput` where the provider cannot write it, which is every provider in this version.
-- `inspector::Within` is `Clone` and no longer `Copy`.
-- New variants of `#[non_exhaustive]` enums, which a `match` with a wildcard arm absorbs:
-  `Operation::GetSoa` and `UpdateSoa`, `RecordError::KeptStringsInJoinedSet`, and the inspector's
-  `Answer::Stopped`, `InspectorError::Stopped` and `ChainEnd::Stopped`; a new field of a
-  `#[non_exhaustive]` variant: `Error::Unsupported::part`.
-- `Provider` gains methods with default bodies: `time_bound`, `get_rrset_with`, `list_rrsets_with`,
-  `get_soa` and `update_soa`. An application's own wrapper that forwards to a client answers them
-  with the defaults (`TimeBound::NOT_STATED`, `Error::Unsupported`, the joined read) until it
-  forwards them; a type with a method of one of these names from another trait in scope names the
-  trait at the call.
-- `RrSet`'s `==` also compares the reading of TXT data.
-- DS values have a canonical form of their own: `<key tag> <algorithm> <digest type> <hex>` instead
-  of the generic `\# <length> <hex>`. A DS value stored in the generic form still parses and is
+### Incompatible changes
+
+Each change, and what an application or a test edits for it:
+
+- A `set_rrset` of the NS rrset at the zone apex is `Error::Unsupported` (part
+  `OperationPart::ApexNs`) instead of `Error::InvalidInput` where the provider cannot write it
+  (`Capabilities::apex_ns` is `NotWritable`): every provider but Azure DNS, DNSimple, Gandi, RFC
+  2136 and Route 53. At those five the write is now carried out under `Expect::Matches` (Azure DNS
+  only with the name servers it assigned to the zone); `Expect::Any` and `Expect::Absent` stay
+  `Error::InvalidInput`, and a `delete_rrset` of the apex NS rrset stays `Error::InvalidInput`
+  everywhere. Edit: code that expects `ErrorKind::InvalidInput` for this write expects
+  `ErrorKind::Unsupported` (or reads `Capabilities::apex_ns` first); code that sends such a write
+  under `Expect::Matches` to one of the five providers and relied on its refusal stops sending it.
+- Gandi: `get_rrset` of the NS rrset at the zone apex reads the three default name servers LiveDNS
+  serves (`GET …/nameservers`) where the zone has no NS records at `@`, instead of `None`. Edit:
+  code that took `None` for "the provider's default servers" compares with the set read instead.
+- DS values have a canonical form of their own, `<key tag> <algorithm> <digest type> <hex>`, instead
+  of the generic `\# <length> <hex>`. A value stored in the generic form still parses and is
   converted, but its text no longer equals a value read from a provider or the inspector until it is
   parsed again. `set_rrset` of a DS rrset at the zone apex is `Error::InvalidInput`, and the
   inspector refuses a DS question at the apex of the zone a round asks
-  (`InspectorError::InvalidInput`).
-- `zonewright-mock`: the public enums that will gain variants are `#[non_exhaustive]`, and the link
-  serves the SOA records a provider mock publishes.
+  (`InspectorError::InvalidInput`). Edit: parse stored DS values again (`RecordData::parse` of the
+  stored text) before comparing them; write a DS rrset into the parent zone, at the child's name.
+- `RrSet`'s `==` also compares the reading of TXT data (`RrSet::txt_boundaries`); `same_records`
+  does not. Nothing changes for sets built and read in the default, joined reading. Edit: none,
+  unless an application compares a set of the kept reading with a joined one, where it uses
+  `same_records` or converts with `RrSet::with_txt_boundaries`.
+- `inspector::Within` is `Clone` and no longer `Copy`: it can hold the `StopSignal` of
+  `Within::with_stop`, a handle of an `Arc`. Edit: code that uses a `Within` after moving it clones
+  it or passes it by reference.
+- `Provider` gains methods with default bodies: `time_bound`, `get_rrset_with`, `list_rrsets_with`,
+  `get_soa` and `update_soa`. An implementation outside the crate compiles unchanged. Edit: an
+  application's own wrapper that forwards to a client forwards these too, or it answers them with
+  the defaults (`TimeBound::NOT_STATED`, `Error::Unsupported`, the joined read); a type that has a
+  method of one of these names from another trait in scope names the trait at the call.
+- New variants of `#[non_exhaustive]` enums, which a `match` must already end with a wildcard arm
+  for: `Operation::GetSoa` and `UpdateSoa`, `RecordError::KeptStringsInJoinedSet`, and the
+  inspector's `Answer::Stopped`, `InspectorError::Stopped` and `ChainEnd::Stopped`; a new field of
+  the `#[non_exhaustive]` variant `Error::Unsupported`: `part`. Edit: none for a `match`; code that
+  maps operations or error kinds to its own values adds the new ones.
+- `zonewright-mock`: the public enums that will gain variants are `#[non_exhaustive]`, as the
+  Timeweb Cloud mock's already were: `beget::TxtField`, `cloud_ru::NameStyle`,
+  `digitalocean::NameForm`, `yandex_cloud::StrictFailure`, `yandex_cloud::ListingNames`,
+  `dns::Data`, `dns::Action` and `dns::Change`. Edit: a test that matches one of them exhaustively
+  adds a wildcard arm; constructing a variant and comparing values work as before.
+- `zonewright-mock`: the link serves the SOA records a provider mock publishes. The Gcore,
+  EdgeCenter, OVHcloud and VK Cloud mocks publish each zone's SOA, so a link serves it and a change
+  of it is reported; a test that added an SOA to the `DnsMock` for such a zone has it replaced by
+  the provider mock's. Edit: such a test sets the SOA through the provider mock's `Control` instead.
+- `zonewright-mock`, behavior of single mocks that a test may have relied on: the reg.ru mock
+  publishes every record with the zone's TTL (the TTL of its `soa` object), as the provider's name
+  servers were seen to serve them; the Route 53 mock replaces an SOA rrset by a `DELETE` and a
+  `CREATE` in one batch (it took only `UPSERT` before) and refuses a batch that leaves the apex
+  without exactly one SOA and one NS rrset; the RFC 2136 mock answers DS at the name of a delegation
+  from the parent zone, with authority, instead of a referral; the Selectel v2 mock publishes a TXT
+  string longer than 255 octets in cuts of 255. Edit: a test that asserted the earlier answer
+  asserts the new one.
 
 Unchanged by default: `ContextOptions::max_concurrent_calls` is `None`, no cap, as before. Without a
 cap, `Provider::time_bound` gives the bound after a stop as `Unbounded::NoConcurrencyCap` at a
@@ -51,9 +92,10 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
   reason: `NoConcurrencyCap`, `BehindOtherCalls`, `StepsNotCounted`, `NotStated`). They follow from
   the crate's algorithm and the settings (`request_timeout`, `connect_timeout` for RFC 2136, the
   client's pacing, the cap, the grace period), not from the provider's speed; nic.ru's are its exact
-  chains, counted strictly; the other clients' the general formula. The trait's default, for an
-  implementation outside the crate, is `TimeBound::NOT_STATED`; `AnyProvider` and `Stoppable`
-  forward (design section 3.7, decision 145).
+  chains, counted strictly; the other clients' the general formula. The bounds cover every
+  operation, `get_soa` and `update_soa` included. The trait's default, for an implementation outside
+  the crate, is `TimeBound::NOT_STATED`; `AnyProvider` and `Stoppable` forward (design section 3.7,
+  decision 145).
 - The inspector observes the crate's cooperative stop (design section 8.15).
   `Inspector::with_stop(StopSignal)` and `Within::with_stop(StopSignal)` give a view whose calls end
   at their next safe point once the signal fires or its deadline passes: at the start of a call,
@@ -66,15 +108,16 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
 - TXT records as their character-strings, on request (the kept reading; design section 4.4,
   decisions 138 and 139). `CharacterStrings` (`new`, `from_txt`, `strings`, `joined`,
   `is_default_split`, `parse`, `to_data`, `from_data`) and `TxtBoundaries` (`Joined`, the default of
-  every operation, and `Kept`). `RrSet::new_txt_kept`, `RrSet::txt_boundaries`,
+  every operation, and `Kept`; `as_str`). `RrSet::new_txt_kept`, `RrSet::txt_boundaries`,
   `RrSet::with_txt_boundaries`; a set of the kept reading serializes with
   `"txt_boundaries": "kept"`. `Provider::get_rrset_with` and `Provider::list_rrsets_with` read in a
   given reading; `set_rrset` and `delete_rrset` write and compare in the reading of their set and
   `Expect::Matches`. `Capabilities::txt_boundaries` (`TxtBoundarySupport`) says where the kept
-  reading is offered: in this version no provider offers it yet, and every kept call is
-  `Error::Unsupported` before any request. The inspector compares an `Expectation` of the kept
-  reading (`Expectation::txt_boundaries`, `with_txt_boundaries`) with the strings each record was
-  served in (`TxtStrings::strings`). `RecordError::KeptStringsInJoinedSet`.
+  reading is offered: at Cloudflare, nic.ru, Porkbun, Selectel v2 and Yandex Cloud, in the forms
+  observed there, and at RFC 2136 (below); elsewhere every kept call is `Error::Unsupported` before
+  any request. The inspector compares an `Expectation` of the kept reading
+  (`Expectation::txt_boundaries`, `with_txt_boundaries`) with the strings each record was served in
+  (`TxtStrings::strings`). `RecordError::KeptStringsInJoinedSet`.
 - The SOA of a zone: `Provider::get_soa(zone) -> SoaFields` and
   `Provider::update_soa(zone, &SoaFields) -> SetOutcome`, which changes the named fields only,
   answers `Unchanged` when they already hold, checks a named serial in serial-number arithmetic (RFC
@@ -84,16 +127,17 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
   of the SOA is set as a number; a read reports `RrsetTtl::ProviderDefault` where the SOA rrset has
   none of its own. Serialized with every write at the zone's name; stoppable at the safe points of a
   write. `SoaFields`, `SoaField`, `Operation::GetSoa`, `Operation::UpdateSoa`, and the capabilities
-  `get_soa`, `update_soa`, `soa_fields`, `soa_fields_by_plan` and `soa_serial` (`SoaSerial`;
-  `Provider` for deSEC, Cloud.ru and Timeweb Cloud, `Unknown` elsewhere for now). In this version
-  every provider answers `Error::Unsupported`; the providers are added one by one.
+  `get_soa`, `update_soa`, `soa_fields`, `soa_fields_by_plan` and `soa_serial` (`SoaSerial`). Where
+  a provider offers them is listed below; a field outside `soa_fields` is `Error::Unsupported` (part
+  `OperationPart::SoaField`) before any request.
 - `Capabilities::apex_ns` (`ApexNs`): whether `set_rrset` writes the NS rrset at the zone apex, and
-  then only under `Expect::Matches` (decision 142). No provider writes it yet.
+  then only under `Expect::Matches` (decision 142): at Azure DNS (`WritableKeepingProviderServers`),
+  DNSimple, Gandi, RFC 2136 and Route 53.
 - `OperationPart` and the field `part` of `Error::Unsupported`, for a part of an offered operation
   that a provider does not offer (the kept reading, an apex NS write, an SOA field), with
   `Error::unsupported_for` and `Error::unsupported_part`; `OperationPart::as_str` is a stable
   identifier (`txt_boundaries_kept`, `apex_ns`, `soa_field:<field>`), and `Display` names the part
-  in prose. `TxtBoundaries::as_str` (`joined`, `kept`).
+  in prose.
 - Typed views for SOA and SSHFP: `Soa` and `Sshfp`, with `to_data` and `from_data` (decision 144).
 - DS records (RFC 4034 section 5; decision 146): `RecordType::DS` and the typed view `Ds`
   (`key_tag`, `algorithm`, `digest_type`, `digest`) with `to_data` and `from_data`. Canonical text
@@ -102,7 +146,8 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
   digest octet; the digest's length is not checked against its type. The generic form of type 43 is
   converted to this text, so a DS value read from a provider and one seen by the inspector compare
   directly. A provider writes DS where its `Capabilities::record_types` lists the type, as for any
-  type; no client changes its type set in this release.
+  type: Gcore and Route 53, and RFC 2136, which writes any type with a wire form; no client's type
+  set changes in this release.
 - The record layer refuses `set_rrset` of a DS rrset at the zone apex with `Error::InvalidInput`
   before any request: a DS rrset is data of the parent zone, at the name of a delegation. Reading
   and deleting a stray one there are not refused.
@@ -113,6 +158,90 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
   forms refuse a DS question at the apex of the zone they ask.
 - `dns01::select_zone`'s documentation says how to select the zone of a DS rrset: with the name's
   parent.
+
+Per provider (design sections 2.6, 3.6 and 11.3; none of the SOA and apex NS writes below has been
+run against the provider's live API yet unless it says so):
+
+- The kept reading of TXT at Cloudflare, Porkbun and nic.ru, in the forms observed there (live runs
+  of 2026-12-06 to 2026-12-08). Refused after the read and before any write: a record with an empty
+  string at all three; at nic.ru also a string of 255 octets and a string that ends with a space or
+  holds two spaces in a row. A record another writer stored reads as the name servers serve it
+  (Porkbun: quoted strings and bare words one string each, longer ones in cuts of 255; nic.ru: each
+  `string` element one string, a longer one in cuts of 255, and a record with an element whose
+  length is a multiple of 255 octets as non-canonical data; Cloudflare: unquoted content over 255
+  octets as non-canonical data).
+- The kept reading of TXT at Selectel v2 and Yandex Cloud, in the forms observed there. Refused
+  after the read and before any write: a record with an empty string beside other strings at both;
+  at Yandex Cloud also a new record whose joined value another record of the set holds in other
+  cuts. A record another writer stored reads as the name servers serve it (Selectel v2: quoted
+  strings, a longer one in cuts of 255; Yandex Cloud: the strings of the master-file reading, data
+  it leaves undecided as non-canonical data).
+- RFC 2136: the kept reading of TXT: RDATA carries the character-strings, so every form is written
+  as given and read as the server sends it, in queries and zone transfers alike. `get_soa` and
+  `update_soa` of every field and the TTL of the SOA, one UPDATE that adds the new SOA RR under the
+  prerequisite of the SOA RR as read, with the serial named or the serial read plus one (RFC 2136
+  section 3.4.2.2); `soa_serial` is `Unknown`, the server's. `set_rrset` writes the NS rrset at the
+  zone apex under `Expect::Matches` as one UPDATE that adds the new RRs before it deletes the old
+  ones one by one (sections 3.4.2.3 and 3.4.2.4). A DS rrset at the name of a delegation is read and
+  written as any other set. All from the RFCs; `tests/rfc2136_servers.rs` gains the runs against
+  local BIND, Knot DNS and PowerDNS that are to confirm them before the release.
+- Route 53: `get_soa`, and `update_soa` of RNAME, the serial, REFRESH, RETRY, EXPIRE, MINIMUM and
+  the TTL of the SOA (`soa_serial` `Application`), written as one change batch that deletes the SOA
+  as read and creates the new one; MNAME is not offered. `set_rrset` writes the NS rrset at the zone
+  apex under `Expect::Matches`, with the same kind of batch. From the documentation.
+- Azure DNS: `get_soa`, and `update_soa` of RNAME, the serial, REFRESH, RETRY, EXPIRE, MINIMUM and
+  the TTL of the SOA record set (`PUT …/SOA/@` with `If-Match`); MNAME (`host`) is not offered, an
+  RNAME with a dot in the mailbox's local part is `Error::InvalidInput` before any request, and
+  `soa_serial` is `Application`. `set_rrset` writes the NS record set at the zone apex under
+  `Expect::Matches` and only with the name servers Azure DNS assigned to the zone (read from the
+  zone's `nameServers`); a set without them is `Error::InvalidInput` after the read and before any
+  write. From the documentation.
+- Google Cloud DNS: `get_soa`, and `update_soa` of RNAME, the serial, REFRESH, RETRY, EXPIRE,
+  MINIMUM and the TTL of the SOA, written as one change that deletes the SOA as read and adds the
+  new one; MNAME is not offered, and `soa_serial` stays `Unknown`. From the documentation.
+- EdgeCenter: `get_soa` and `update_soa` through the zone's settings (`GET` and
+  `PUT /v2/zones/{name}`): MNAME (`primary_server`, only where the account's plan allows it, listed
+  in `soa_fields_by_plan`), the serial, REFRESH, RETRY, EXPIRE and MINIMUM (`nx_ttl`). The update
+  resends every setting as read, the serial only when named. RNAME (`contact`, whose form is not
+  established) and the TTL of the SOA (no such setting) are not offered. From the provider's
+  specification.
+- OVHcloud: `get_soa` and `update_soa` through the zone's `soa` endpoint: MNAME (`server`), the
+  serial, REFRESH, EXPIRE and MINIMUM (`nxDomainTtl`); the API has no RETRY, and RNAME (`email`) and
+  the TTL (`ttl`, whose meaning is not stated) are not offered. The update resends every member as
+  read, the serial only when named, and refreshes the zone before the SOA is read again; like every
+  write of this client it ends with the refresh, which publishes whatever is staged in the zone.
+  From the provider's schema.
+- VK Cloud: `get_soa` (every field but the TTL; `soa_ttl` is MINIMUM) and `update_soa` of RNAME, the
+  one field the API's zone update carries, sent as the e-mail address `soa_admin_email` (the first
+  label of RNAME is the local part, an escaped dot in it a dot). An RNAME that does not map to an
+  address is `Error::InvalidInput` before any request. From the provider's OpenAPI.
+- reg.ru: `get_soa` of the two SOA times its API has, MINIMUM and the TTL of the SOA, in whole hours
+  or days (`zone/get_resource_records`), and `update_soa` of MINIMUM (`zone/update_soa`, sent with
+  the TTL as read). The TTL of the SOA is the TTL of the whole zone at reg.ru, which every record of
+  the zone is served with (observed on 2026-12-08), so it is not offered: an update that names it is
+  `Error::Unsupported`. Every other field reads as `None` and is `Error::Unsupported` in an update.
+  From the documentation; MINIMUM was not yet written against the live API.
+- DNSimple: `get_soa`, from the SOA system record of the listing (`update_soa` stays
+  `Error::Unsupported`); `soa_serial` is `Provider`. `set_rrset` writes the NS records at the zone
+  apex under `Expect::Matches` through the zone NS records endpoint (`PUT …/ns_records`, Public
+  Beta), one request with every name; their TTL cannot be changed (`Error::InvalidInput` before any
+  request), and an account without the name server sets feature gets `Error::Rejected` (`412`). From
+  the documentation.
+- Gandi: `set_rrset` writes the NS rrset at the zone apex under `Expect::Matches`; where the zone
+  has no NS records at `@`, the first write creates the rrset. From the documentation.
+- `get_soa` alone, the SOA not written: Selectel v2 (from the SOA record of the zone's listing; the
+  SOA "cannot be edited"; `soa_serial` `Provider`), Hetzner (from the zone's SOA rrset, with its
+  TTL; no source says a change is taken; `soa_serial` `Provider`) and nic.ru (from the SOA record of
+  the zone listing; no write of it is documented).
+- `soa_serial` where a source states it and nothing else is offered: `Provider` at deSEC, Cloud.ru
+  and Timeweb Cloud, `Application` at Yandex Cloud (documented: the service "does not change the
+  `SERIAL` field value").
+- `live_<id>_apex` for every provider whose client offers `update_soa` or writes the apex NS rrset
+  (Azure DNS, DNSimple, EdgeCenter, Gandi, Google Cloud DNS, OVHcloud, reg.ru, Route 53, VK Cloud),
+  run only by the maintainer: in a throwaway zone named by `ZONEWRIGHT_LIVE_<ID>_APEX_ZONE`, refused
+  when the public DNS delegates it, everything changed put back also when the test fails; at reg.ru
+  MINIMUM in its test zone, by the maintainer's leave (`TESTING_PROVIDERS.md`, section 14). Each has
+  its mock twin.
 - `zonewright-mock`: `dns::TYPE_DS` and `Data::ds`. The DNS mock answers a DS question at the name
   of a delegation from the parent zone with authority (the records, or NODATA with the parent's SOA)
   instead of a referral, and a DS question at the apex of a zone whose parent it does not serve with
@@ -120,42 +249,31 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
 - `zonewright-mock`: the link converts SOA records, and `soa::ZoneSoa` (with `SerialPolicy`) keeps
   the SOA of a zone as zone settings for the mocks of providers that keep it so, published as a
   record for the link.
+- `zonewright-mock`: the Gcore and EdgeCenter mocks keep each zone's SOA as zone settings, answer
+  `PUT /v2/zones/{name}` and publish the SOA (`Control::soa`, `Control::edit_soa`,
+  `Control::set_can_edit_primary_ns`); the OVHcloud mock answers the `soa` endpoint, staged and
+  published by the refresh (`Control::soa`, `published_soa`, `edit_soa`, `keep_soa_member`); the VK
+  Cloud mock answers `GET` and `PUT /v2/dns/{DnsUuid}` (`Control::soa`, `edit_soa`,
+  `keep_admin_email`); the reg.ru mock keeps the zone's SOA times, answers `zone/update_soa` and
+  lists the times in the zone's `soa` object (`Control::soa`, `Control::set_soa`); the Azure DNS
+  mock can answer an SOA write with success and keep the record (`Control::ignore_soa_writes`); the
+  Gandi mock answers `GET …/nameservers` (`gandi::DEFAULT_NAME_SERVERS`); the DNSimple mock answers
+  `PUT …/ns_records` (`Control::set_ns_records_refusal`); the RFC 2136 mock exports
+  `rfc2136::TYPE_DS`.
 
 ### Changed
 
-- `Provider` gains the provided method `time_bound`: an implementation outside the crate compiles
-  unchanged; code that calls `time_bound` on a type with a method of that name from another trait in
-  scope names the trait at the call.
 - The bound of design section 3.7 is a function of the settings: the term `(c − 1) × I` for an
   unknown number `c` of calls of a client at a time is replaced by the cap `N` (`N × I` at the
   pacing per uncut attempt, `N` exchanges at the token cache), and without a cap the bound after a
   stop is `Unbounded::NoConcurrencyCap` where such a wait can occur.
-- Breaking: `inspector::Within` is `Clone` and no longer `Copy`: it can hold the `StopSignal` of
-  `Within::with_stop`, a handle of an `Arc` (design section 8.15). Code that used a `Within` after
-  moving it clones it or passes it by reference.
-- The inspector's `Answer`, `InspectorError` and `ChainEnd` gain the variants `Stopped`; all three
-  are `#[non_exhaustive]`, so a `match` with a wildcard arm compiles unchanged. A call made without
-  a signal never returns them.
-- Breaking: a `set_rrset` of the NS rrset at the zone apex is `Error::Unsupported` with the part
-  `ApexNs` instead of `Error::InvalidInput` at every provider whose `Capabilities::apex_ns` is
-  `NotWritable`, which is every provider in this version. Where a later version makes it writable,
-  `Expect::Any` and `Expect::Absent` stay `Error::InvalidInput`. A `delete_rrset` of it stays
-  `Error::InvalidInput`.
 - Canonical TXT text spells its character-strings as the wire form holds them, and
   `RecordData::to_wire` encodes those strings. The text and the wire form of every value of the
   joined reading are unchanged; only values built or read in the kept reading have other cuts.
-- `Stoppable` and `AnyProvider` forward the four new methods of `Provider`; an application's own
-  forwarding wrapper answers them with the trait's defaults until it forwards them too.
-- `RrSet`'s `==` also compares the reading of TXT data; `same_records` does not.
-- `zonewright-mock`: the link serves the SOA changes a provider mock reports. A test that added an
-  SOA to the `DnsMock` itself keeps it until the provider mock reports an SOA of the zone, which
-  then replaces it; the provider mocks of this release publish none.
-- `zonewright-mock`: the public enums that will gain variants are now `#[non_exhaustive]`, as the
-  Timeweb Cloud mock's already were: `beget::TxtField`, `cloud_ru::NameStyle`,
-  `digitalocean::NameForm`, `yandex_cloud::StrictFailure`, `yandex_cloud::ListingNames`,
-  `dns::Data`, `dns::Action` and `dns::Change`. This is a breaking change for a test that matches
-  one of them exhaustively outside the crate: such a `match` needs a wildcard arm. Constructing a
-  variant and comparing values work as before.
+- `Stoppable` and `AnyProvider` forward the four new methods of `Provider` and `time_bound`.
+- Route 53 reads and writes DS records through the canonical DS text instead of its own conversion
+  to the generic form, and Gcore through the core's DS type; the values they read and write are the
+  same.
 
 ## 0.4.1 - 2026-12-09
 

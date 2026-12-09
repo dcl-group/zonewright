@@ -93,6 +93,8 @@ Before the operator's first write, committed, with the gates green (`AGENTS.md`,
 | `ZONEWRIGHT_LIVE_<ID>_CREDENTIALS`       | The credentials JSON.                                               |
 | `ZONEWRIGHT_LIVE_<ID>_ZONE`              | The zone the tests may write to.                                    |
 | `ZONEWRIGHT_LIVE_<ID>_PREFIX`            | One DNS label that begins with `zw`: the start of generated labels. |
+| `ZONEWRIGHT_LIVE_<ID>_APEX_ZONE`         | The throwaway zone of the apex test (section 14), never delegated.  |
+| `ZONEWRIGHT_LIVE_<ID>_APEX_SERVERS`      | The probe P7's script only: the servers assigned to that zone.      |
 | `ZONEWRIGHT_LIVE_DNS`                    | `off` skips the name-server checks (never in a series).             |
 | `ZONEWRIGHT_LIVE_DNS_TIMEOUT_SECS`       | Overrides the wait for the name servers for one run (section 5).    |
 | `ZONEWRIGHT_LIVE_DESEC_SCOPED_*` (deSEC) | The second, restricted token of the deSEC assumptions test.         |
@@ -129,7 +131,8 @@ Rules for all five:
 
 1. **Names.** Every name a test writes is a generated label or below it: `<prefix>-<16 hex digits>`,
    `zw-live-<16 hex digits>` or `_zw-live-<16 hex digits>`. Nothing is written at the zone apex; the
-   zone appears only as a target inside a value.
+   zone appears only as a target inside a value. The apex test of section 14 is the one test that
+   writes at an apex, under its own rules.
 2. **Start.** `common::live::log()` (directly or through `common::live::client`) before the first
    request; `common::live::announce` with every name before the first write.
 3. **Body and cleanup.** The body runs as a task (`tokio::spawn`); the cleanup runs whether it
@@ -249,6 +252,13 @@ It must contain:
     it exists; it and a wildcard next to it are created and observed, for up to the propagation
     timeout, during the wait of item 9, so that it adds no wait of its own; each server's time is
     printed; both are deleted and their removal is not waited for.
+12. **TXT strings kept**, where `Capabilities::txt_boundaries` is `Kept`: under the label, a TXT set
+    of the kept reading (`RrSet::new_txt_kept`) with records of several strings in each form the
+    client writes (`"a" "b"`, a string of 255 octets followed by another, the forms P1 saw taken),
+    read back with `get_rrset_with(.., TxtBoundaries::Kept)` string for string, `Unchanged` when set
+    again, listed with `list_rrsets_with`, and asked at the name servers with an expectation of the
+    kept reading (`Expectation::with_txt_boundaries`); a change of the cuts alone is a write. Where
+    the kept reading is not offered: NOT APPLICABLE.
 
 **Staged changes.** Where the API stages changes and commits a whole zone (nic.ru), the test also
 covers a commit the provider refuses and the rollback after it; it refuses to start when the zone
@@ -263,14 +273,14 @@ Probes are plain requests made outside the client, for what the client cannot sh
 never sends, or a body it never logs (hard rule 1). They are made by a script kept outside the
 repository that reads the credentials from the private file and never prints them.
 
-| Probe | Question                  | What is done                                                                                                                                                                                                                                                                                                                         | Recorded                                                                                                                                                                                    | NOT APPLICABLE when                                                                                 |
-| ----- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| P1    | Which TXT forms are taken | One record per form, read through the API, asked at every name server: plain; a space inside; two spaces in a row; a space at the start; at the end; `;`; a double quote inside; a quote at one end only; wrapped in double quotes; a backslash; `\DDD`; text outside ASCII; a tab; exactly 255 octets; 256; several strings; empty. | Per form: accepted or refused (status, error text); stored, listed and served (octets, strings). Where the API takes a quoted and an unquoted form, both.                                   | Never.                                                                                              |
-| P2    | Literal forms             | For every writable type with a host name in its value: a target inside the zone, outside it and the zone itself; a record at a wildcard and one two labels below the generated label; the raw listing read.                                                                                                                          | Owner names (relative, absolute, trailing dot, `@`); host names in values; letter case; order of values; the TTL of a record written without one.                                           | Never.                                                                                              |
-| P3    | TTL bounds                | One A record each with: no TTL, 0, 1, one below the minimum, the minimum, the maximum, one above it (the documented bounds, else the client's; with none documented, also 2147483647 and 2147483648). The name servers asked for the smallest accepted.                                                                              | Per value: stored as sent, raised, lowered or refused (status, text); the TTL served for the smallest.                                                                                      | The TTL cannot be set: record the TTL the name servers serve.                                       |
-| P4    | An unknown zone           | `live_<id>_probes` gives the statuses. By plain request: the error code of the read, where the client's mapping reads the body; the old identifier of a zone created and deleted for the purpose, where the client caches zone identifiers.                                                                                          | Status and error code; whether the client maps each to `ZoneNotFound`.                                                                                                                      | Per part: the mapping reads the status only; zones are addressed by name or cannot be created free. |
-| P5    | Paging                    | Page size up to 200: page size + 5 records at generated names, then `live_<id>_read_only` (its listing line must count each record once). Larger: the smallest page size the API takes, over at least five records, by plain requests; the client's listing of several pages is NOT COVERED.                                         | Page size, records, listing requests, each record once, the last page.                                                                                                                      | The listing has no pages (one answer): record the size bound of one answer where known.             |
-| P6    | The rate limit            | Reads only, at the fastest read endpoint the client uses. Burst: back to back, to the first refusal or 300 requests (or the maintainer's cap for the provider). Sustained: after the burst (and its stated wait), at the client's default pace (1 per second without pacing), 100 requests or to the first refusal.                  | Per part: requests, elapsed time, mean latency; the refusal's status, headers (`Retry-After`, `ratelimit-*`) and first line of the body; one read after the stated wait (15 min when none). | Never; a part without a refusal is NOT COVERED ("no refusal within N requests at R per second").    |
+| Probe | Question                  | What is done                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Recorded                                                                                                                                                                                    | NOT APPLICABLE when                                                                                 |
+| ----- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| P1    | Which TXT forms are taken | One record per form, read through the API, asked at every name server: plain; a space inside; two spaces in a row; a space at the start; at the end; `;`; a double quote inside; a quote at one end only; wrapped in double quotes; a backslash; `\DDD`; text outside ASCII; a tab; exactly 255 octets; 256; several strings; empty. For the kept reading also: `"a" "" "b"`; `"" "x"`; `"a""b"`; `"<255>"` alone; `"<255>" "<255>" "x"`; `"<254>" "<46>"` of UTF-8; one string of 510; `"ab"` and `"a" "b"` in one set. | Per form: accepted or refused (status, error text); stored, listed and served (octets, strings). Where the API takes a quoted and an unquoted form, both.                                   | Never.                                                                                              |
+| P2    | Literal forms             | For every writable type with a host name in its value: a target inside the zone, outside it and the zone itself; a record at a wildcard and one two labels below the generated label; the raw listing read.                                                                                                                                                                                                                                                                                                              | Owner names (relative, absolute, trailing dot, `@`); host names in values; letter case; order of values; the TTL of a record written without one.                                           | Never.                                                                                              |
+| P3    | TTL bounds                | One A record each with: no TTL, 0, 1, one below the minimum, the minimum, the maximum, one above it (the documented bounds, else the client's; with none documented, also 2147483647 and 2147483648). The name servers asked for the smallest accepted.                                                                                                                                                                                                                                                                  | Per value: stored as sent, raised, lowered or refused (status, text); the TTL served for the smallest.                                                                                      | The TTL cannot be set: record the TTL the name servers serve.                                       |
+| P4    | An unknown zone           | `live_<id>_probes` gives the statuses. By plain request: the error code of the read, where the client's mapping reads the body; the old identifier of a zone created and deleted for the purpose, where the client caches zone identifiers.                                                                                                                                                                                                                                                                              | Status and error code; whether the client maps each to `ZoneNotFound`.                                                                                                                      | Per part: the mapping reads the status only; zones are addressed by name or cannot be created free. |
+| P5    | Paging                    | Page size up to 200: page size + 5 records at generated names, then `live_<id>_read_only` (its listing line must count each record once). Larger: the smallest page size the API takes, over at least five records, by plain requests; the client's listing of several pages is NOT COVERED.                                                                                                                                                                                                                             | Page size, records, listing requests, each record once, the last page.                                                                                                                      | The listing has no pages (one answer): record the size bound of one answer where known.             |
+| P6    | The rate limit            | Reads only, at the fastest read endpoint the client uses. Burst: back to back, to the first refusal or 300 requests (or the maintainer's cap for the provider). Sustained: after the burst (and its stated wait), at the client's default pace (1 per second without pacing), 100 requests or to the first refusal.                                                                                                                                                                                                      | Per part: requests, elapsed time, mean latency; the refusal's status, headers (`Retry-After`, `ratelimit-*`) and first line of the body; one read after the stated wait (15 min when none). | Never; a part without a refusal is NOT COVERED ("no refusal within N requests at R per second").    |
 
 Rules for the probes:
 
@@ -403,7 +413,12 @@ gates run first.
 
 ## 10. Safety rules
 
-1. **Never write at a zone apex.** A probe once removed a provider's implicit apex record.
+1. **Never write at a zone apex**, with one exception: the apex test and the probe P7 of section 14,
+   which write only at the apex of a throwaway zone that no parent delegates, named by
+   `ZONEWRIGHT_LIVE_<ID>_APEX_ZONE`, or of a zone on a local server (`tests/rfc2136_servers.rs`),
+   and put back what they changed. The one delegated zone written at its apex is reg.ru's test zone,
+   and there only MINIMUM of its SOA, set back at the end (section 14). A probe once removed a
+   provider's implicit apex record.
 2. **Everything written is deleted** by identifier, or by name and type, also on failure, and only
    what the run wrote. Nothing is listed and deleted by pattern; after a killed run the names the
    log announced (`live: <test>: writes at ...`) are deleted by hand, and the test is run again.
@@ -460,6 +475,8 @@ final series is the release rule of section 8); "all" means the five tests of se
 | Request construction, authentication, retry or error mapping      | All five; P4; P6 if the rate handling changed.                             |
 | A type added to or removed from the writable set, or a value form | `record_round_trip`, `assumptions`; P1 and P2 for the changed types.       |
 | TXT writing or parsing                                            | `add_and_remove`, `assumptions`; P1 for the new forms.                     |
+| The kept reading of TXT (`txt_boundaries`) or its forms           | `assumptions` (section 6, item 12); P1 for the kept forms.                 |
+| The SOA, the apex NS rrset or their capabilities                  | `live_<id>_apex` (section 14); P7 where it is a probe.                     |
 | TTL handling or the TTL range                                     | `probes`, `assumptions`; P3.                                               |
 | Paging or listing                                                 | `read_only`, `assumptions`; P5.                                            |
 | Pacing                                                            | `assumptions`; the sustained part of P6.                                   |
@@ -499,3 +516,59 @@ Largest wait ____ s; default_propagation_timeout ____ s (raised: yes / no)
 Reruns after the promotion (date, commit, tests, probes): _____________________________
 Recommendation: promote / not yet because ________   Promotion commit: ____________
 ```
+
+## 14. The apex test
+
+The SOA (`get_soa`, `update_soa`) and the NS rrset at the zone apex (`set_rrset` under
+`Expect::Matches`) are written only at an apex, and a wrong write there can make a zone unreachable,
+which no cleanup repairs once the parent's resolvers cache it. So they are tested apart from the
+five tests of section 4, in a zone that nobody depends on.
+
+**The zone.** A throwaway zone created for the test at the provider and named by
+`ZONEWRIGHT_LIVE_<ID>_APEX_ZONE`: never the zone of the series, nor one that contains it or lies
+within it, and never delegated by its parent. `common::live::apex_client` refuses such a zone before
+any request: one related to the series zone, and one the public DNS delegates (the inspector's
+default discovery finds the name's zone; a delegated zone is its own). The test needs the
+`inspector` feature for that check. Where the provider's name servers do not answer a zone that is
+not delegated, what they serve is NOT COVERED and the API's read after each write is the evidence.
+For RFC 2136 the zone is that of a local BIND, Knot DNS or PowerDNS server
+(`tests/rfc2136_servers.rs`, run with `--ignored --test-threads 1` on loopback); no provider and no
+delegation are involved.
+
+**The exception.** reg.ru has no throwaway zone (a zone exists only for a registered domain), and
+the maintainer allowed one write at the apex of its delegated test zone: `live_regru_apex` changes
+MINIMUM of the SOA (`zone/update_soa`) by an hour and sets it back, also when the body failed. The
+TTL of reg.ru's SOA is never written: it is the TTL every record of the zone is served with.
+
+**The test**, `live_<id>_apex`, for every provider whose client offers `update_soa` or writes the
+apex NS rrset (`common::live::apex`, the steps `common::apex::apex_steps`, which the mock twin
+`<id>_apex_steps_hold_against_the_mock` runs against the mock):
+
+1. The SOA fields and the apex NS rrset are read and printed before anything is written, so that
+   they can be put back by hand.
+2. `get_soa`. Each field of `soa_fields` in turn is changed to another value (a time by an hour, a
+   name to a generated one under the zone, the serial by one), read back by `get_soa`, and the same
+   update again is `Unchanged`; every other field keeps its value, the serial excepted. A field the
+   account's plan decides (`soa_fields_by_plan`) may be refused with `Rejected`, which is recorded.
+   Every field outside `soa_fields`, an empty update and the provider's default as the TTL are
+   refused before any request; a serial that does not follow the one read is refused after the read.
+3. Where the apex NS rrset is written: `Any`, `Absent` and a delete refused before any request; the
+   set widened by `ns-zw-<16 hex digits>.<zone>` under `Matches` of the set read, read back, the
+   same again `Unchanged`, and the set read first written back. Where it is not written, the write
+   is `Unsupported` (part `ApexNs`) before any request.
+4. The cleanup, after the body however it ended: every field of `soa_fields` but the serial and the
+   apex NS rrset are put back as read in step 1 (`common::live::restore_apex`). After a rate refusal
+   nothing is sent (section 4, rule 5), and what to put back is in the log.
+
+The test fails when a field of `soa_fields` was not taken (outside the plan rule above) or the apex
+NS replacement failed where the client offers it.
+
+**Probes.** Plain requests by the operator's script, never through the client:
+
+| Probe | Question                        | What is done                                                                                                                                                                                                                                                                                                                                                                                                             | Recorded                                                                                                                                             |
+| ----- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P7    | What the provider takes at apex | Where an extra waits for a probe (the SOA settings of Cloudflare, Gcore, Yandex Cloud and DigitalOcean, and their apex NS): create the throwaway zone (the same refusals as the test), read the SOA and the apex NS, change each candidate field and an apex NS target, read back, ask the assigned servers directly (`ZONEWRIGHT_LIVE_<ID>_APEX_SERVERS`); delete the zone and confirm by a read of its old identifier. | Per field and action: taken, refused (status, text) or silently kept; the serial before and after; the plan; the zone's status and any charge shown. |
+| P8    | Whether DS is written           | At a name of a delegation under a generated label of the series zone (an NS set written first, as in `live_<id>_probes`): a DS rrset created, read back, asked at the parent's servers (`Inspector::discover_zone_for`), deleted with the NS set. Never at the apex.                                                                                                                                                     | Accepted or refused; the content form listed; the record served by the parent's servers.                                                             |
+
+A capability is switched on for exactly the fields and actions P7 or P8 saw taken and read back, in
+the commit that records the observation.

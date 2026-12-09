@@ -63,6 +63,27 @@ sleeping, and a hold or a delay models propagation. Mocks listen on loopback by 
 given address with `start_on`, for a stand whose parts run in different containers. What is stable
 in the mock's API within a minor version is stated in its crate documentation.
 
+The SOA in the mocks (since 0.5.0). The link converts SOA as well
+(`<mname> <rname> <serial> <refresh> <retry> <expire> <minimum>`, absolute names, decimal seconds).
+A mock whose provider keeps the SOA as zone settings holds it in `zonewright_mock::soa::ZoneSoa`
+(the seven fields, the TTL of the SOA rrset and a `SerialPolicy`: `Advances`, `Stays` or
+`SetByRequest`, each mock stating its choice and its source), changes it as its API's requests say,
+calls `zone_changed` when the zone's records change, and publishes it (`ZoneSoa::publish`), so that
+the DNS mock serves it: the Gcore and EdgeCenter mocks (the zone object, in their shared core),
+OVHcloud (the `soa` endpoint) and VK Cloud (the zone). The reg.ru mock keeps the zone's two times,
+answers `zone/update_soa` and serves every record with the zone's TTL (`Control::soa`,
+`Control::set_soa`). Mocks that hold the SOA as a record change it as their API's requests say. A
+linked zone has an SOA record only where the provider mock publishes one; a test that needs one
+elsewhere adds it to the DNS mock (`DnsMock::add`), which the link leaves alone unless the provider
+mock reports an SOA change of its own. The rules the mocks gained for the SOA and the apex NS are
+each marked documented or invented: Route 53 refuses a change batch that leaves the apex without
+exactly one SOA and one NS rrset (invented, replacing the invented "SOA only by `UPSERT`"); Azure
+DNS can be told to answer an SOA write with success and keep the old record
+(`Control::ignore_soa_writes`, for the read-back tests); DNSimple answers `PUT …/ns_records`, and a
+refusal of it on request (`Control::set_ns_records_refusal`); Gandi answers `GET …/nameservers` with
+the records at `@` or `DEFAULT_NAME_SERVERS`; the RFC 2136 mock answers DS at a delegation from the
+parent side with AA.
+
 The crate also holds the echo server of the secret tests (section 12.2), a forward proxy (`CONNECT`
 and plain forwarding, optional Basic authentication) and a SOCKS5 proxy (optional username and
 password) for the transport's proxy tests, and a loopback DNS server over UDP and TCP, either
@@ -163,16 +184,18 @@ sections, rollback after a stop, the grace period with `unsettled` and the recov
 `settle_staged`. The explicit safe points are enumerated from the code: in a test build
 `stop::point` records where each call of it is and can fire the stop at the point with a given index
 (`stop::run_probed`), and a matrix stops each operation at every point it passes, in turn, for the
-value layer, the record layer, nic.ru, Timeweb Cloud and acme-dns
+value layer, the record layer, the SOA layer (`src/soa.rs`), nic.ru, Timeweb Cloud and acme-dns
 (`every_explicit_point_of_the_layer_is_stopped_at`,
 `every_explicit_point_of_the_client_is_stopped_at`); each fails for a point of its files that no
 scenario stops at, and `stop::tests::every_explicit_point_is_on_the_list` fails when a point is
 added or removed anywhere. The per-client harness requires `Error::Stopped` for a stop with any
 request in flight before the one from which the call completes (`Allowed::completes_from`). The
 layers have the same matrix against their in-memory fakes, the transport its waits and attempts
-against loopback servers, and `src/stop.rs` the signal under a paused clock. The time bounds of
-section 3.7 are held to the code by a request-count test that forces the worst path of an operation
-against the mock (`src/providers/nicru/bounds.rs`).
+against loopback servers, and `src/stop.rs` the signal under a paused clock. Where the stop tests
+enumerate a client's operations, the list holds `update_soa` and the apex NS write wherever the
+client offers them, like every other operation. The time bounds of section 3.7 are held to the code
+by a request-count test that forces the worst path of an operation against the mock
+(`src/providers/nicru/bounds.rs`).
 
 For every client, in its own test file, where the operation exists:
 
@@ -204,6 +227,29 @@ For every client, in its own test file, where the operation exists:
   status request of a change is followed by the next one) and `route53_throttled_write_is_sent_once`
   (a throttled change batch is sent once and returns `RateLimited`).
 
+The record-level extras of 0.5.0 (section 11.2) add tests derived from the capabilities, each
+against the provider's mock:
+
+- Kept reading offered (`txt_boundaries` is `Kept`): `<id>_kept_txt_round_trip`,
+  `<id>_kept_txt_refuses_unseen_forms` (each form not observed refused after the read, nothing
+  written), `<id>_kept_read_of_foreign_forms` (the shapes another writer can list) and
+  `<id>_kept_txt_tells_cuts_apart`, which goes through the shared helper `tests/common/kept.rs`
+  (`tells_cuts_apart`): `"a" "b"` and `"ab"` written and read back as distinct records (decision
+  147).
+- `get_soa` offered: `<id>_get_soa`. `update_soa` offered: `<id>_update_soa_fields` (each offered
+  field), `<id>_update_soa_refusals` (each field not offered, the documented bounds and RNAME forms,
+  with zero requests) and `<id>_update_soa_read_back` (a mock that answers success and keeps the old
+  value: `Rejected` with `maybe_applied`).
+- Apex NS writable: `<id>_apex_ns_replace`. `update_soa` offered or apex NS writable:
+  `<id>_apex_steps_hold_against_the_mock`, which runs the shared apex steps of
+  `tests/common/apex.rs` (`apex_steps` through `twin`: `get_soa`, each offered field changed and
+  read back with an `Unchanged` repeat, the refusals before any request, the apex NS set widened by
+  one target and put back) against the mock, every step required to succeed, and checks the restore
+  of the live test after a body that stopped half-way. The same function is the body of
+  `live_<id>_apex` (section 12.5) and of the RFC 2136 local-server runs.
+- RFC 2136 also has `rfc2136_apex_ns_replace_is_exact`, `rfc2136_update_soa_serial_rules` and
+  `rfc2136_ds_at_a_delegation`.
+
 `tests/conformance.rs` holds the checks that span providers: `parse(as_str(id)) == id` for all IDs,
 serde round trip, the literal table of section 2.4, the comparison with `PROVIDERS.md`, the metadata
 fields equal to the keys of the corresponding types (the non-secret keys equal the keys of the
@@ -229,10 +275,21 @@ sources make a provider code), with these explicit exceptions: `rfc2136` has its
 has the three throttling tests above. The same scan requires the compile-time check of section 12.2
 in every provider's test file, for the client type and its credentials type. It reports every
 missing name of every provider at once. The scan is what keeps "tests cover this for every client"
-true when a provider is added. Two more checks hold the cargo features to section 9.1: the
-`[features]` table of the manifest, read as text, enables for every provider the private layer
-features that its capabilities and its sources call for, and no `cfg` condition outside a provider's
-own directory names more than eight provider features.
+true when a provider is added. For the record-level extras the scan also requires that
+`<id>_kept_txt_tells_cuts_apart` calls `common::kept::tells_cuts_apart`,
+`<id>_apex_steps_hold_against_the_mock` calls `apex::twin`, and `live_<id>_apex` calls
+`common::live::apex` (reg.ru: `common::live::apex_at`, RFC 2136 has no live apex test), so that a
+test of the required name cannot check less. `record_level_extras_are_the_listed_ones` holds every
+provider's extras to the table `EXTRAS` (the values of section 11.2); the capability checks hold
+`update_soa` exactly where `soa_fields` is not empty, `soa_fields_by_plan` within `soa_fields`,
+`get_soa` wherever `update_soa` is, and a writable apex NS only where NS is written at record level;
+the unsupported-operation check covers `get_soa`, `update_soa`, every field not offered, the kept
+calls and the apex NS write with zero requests; and a kept provider's sources must read the strings
+through `RecordData::from_provider_kept`, `CharacterStrings::decode` or `CharacterStrings::new`. Two
+more checks hold the cargo features to section 9.1: the `[features]` table of the manifest, read as
+text, enables for every provider the private layer features that its capabilities and its sources
+call for, and no `cfg` condition outside a provider's own directory names more than eight provider
+features.
 
 Four of these checks compare the crate with files of the repository: the comparisons with
 `PROVIDERS.md` (identifiers, names, verified flags) and the one that the license texts in the crate
@@ -274,8 +331,9 @@ tests, the probes and the two tests inside the crate also read `ZONEWRIGHT_LIVE_
 label prefix under which they create their names (`<prefix>-<random>`). The deSEC assumptions test
 reads two more, both optional and skipped when unset: `ZONEWRIGHT_LIVE_DESEC_SCOPED_CREDENTIALS`,
 the credentials JSON of a second token whose policies restrict writes, and
-`ZONEWRIGHT_LIVE_DESEC_SCOPED_NAME`, the name that token's policy allows. A missing required
-variable fails the test with a message naming it. The inspector has no live test.
+`ZONEWRIGHT_LIVE_DESEC_SCOPED_NAME`, the name that token's policy allows. The apex test reads
+`ZONEWRIGHT_LIVE_<ID>_APEX_ZONE` (below). A missing required variable fails the test with a message
+naming it. The inspector has no live test.
 
 The kinds of live test, in the order a series runs them (the standard's section 4 says what each
 must do):
@@ -306,6 +364,31 @@ must do):
   nothing; `src/providers/azure_dns/live.rs` (`azure_dns_live_conditions_are_enforced`) shows that
   the service enforces the `If-Match` and `If-None-Match` conditions every write of the client
   carries, including a stale ETag, which no public operation can produce since each reads first.
+- **Apex** (since 0.5.0), `live_<id>_apex` (`common::live::apex`), for every client that offers
+  `update_soa` or writes the apex NS set, except RFC 2136: Route 53, Google Cloud DNS, Azure DNS,
+  DNSimple, Gandi, EdgeCenter, OVHcloud and VK Cloud, and reg.ru as the exception below. It works in
+  a throwaway zone the maintainer created for it, named by `ZONEWRIGHT_LIVE_<ID>_APEX_ZONE`, with
+  the settings and credentials of the series. The zone is refused when it equals, contains or lies
+  within `ZONEWRIGHT_LIVE_<ID>_ZONE`, and when the public DNS delegates it (checked with the
+  inspector's `discover_zone_for`, so the test needs the `inspector` feature and refuses to run
+  without it; a discovery that fails refuses too). The body is the shared apex steps of
+  `tests/common/apex.rs` (`apex_steps`, the function each `<id>_apex_steps_hold_against_the_mock`
+  runs, section 12.3), recorded rather than stopped at a refusal, then judged: every offered field
+  taken and read back, a field in `soa_fields_by_plan` allowed to be `Rejected`, the apex NS
+  replacement done where it is offered. What was read first, the SOA fields but the serial and the
+  apex NS set, is printed and put back after the body, also when it failed; after a rate refusal
+  nothing more is sent (`cleanup_may_send`). reg.ru has no throwaway zone: `live_regru_apex`
+  (`common::live::apex_at`) changes MINIMUM in the delegated zone of its series and restores it, by
+  the maintainer's permission (decision 147). The verified providers whose SOA or apex NS code waits
+  for a probe (Cloudflare, Gcore, Yandex Cloud, DigitalOcean) get theirs with the probe (section
+  13.4, item 47).
+- **RFC 2136 local servers**, `tests/rfc2136_servers.rs` (ignored, run by hand with
+  `--test-threads 1`): the client against BIND, Knot DNS and PowerDNS started on a port of 127.0.0.1
+  with a synthetic zone (section 13.4, item 23). Since 0.5.0 it has the scenarios `kept_txt`,
+  `soa_and_apex_ns` (the shared apex steps, and whether the server moves the serial on a record
+  change) and `ds_at_a_delegation`, which the lead runs; whatever a server contradicts is corrected
+  in the client (decision 147, section 13.4 item 46). No provider is involved, so this is not a live
+  test of the standard.
 
 Paging (P5) and the rate limit (P6) are standard probes, made by plain requests outside the client
 by a script kept outside the repository (the standard's section 7). Three live tests in the tree do
@@ -345,13 +428,15 @@ the live API. The helpers are in `tests/common/live.rs`:
 
 The rules that hold for all of them. A live test works only under names it generates
 (`<prefix>-<16 hex digits>`, `zw-live-<16 hex digits>` or `_zw-live-<16 hex digits>` below the zone,
-the standard's section 4, rule 1) and never writes at the zone apex. It runs its body as a separate
-task and afterwards, whether the body returned or panicked, cleans up: it removes exactly the values
-it added, with the value operations, and deletes only the rrsets of its own generated names, by name
-and type; what the cleanup could not remove is listed in the failure. Nothing is listed and deleted
-by pattern, and a test touches no record it did not create. acme-dns is the exception: it writes at
-the registration's own name and has no delete, so its test needs a registration set aside for
-testing, and the standard's five tests apply to it only as far as that allows.
+the standard's section 4, rule 1) and never writes at the zone apex, except the apex test above,
+which writes only at the apex of a throwaway zone that is not delegated (or, at reg.ru, MINIMUM of
+its test zone, restored). It runs its body as a separate task and afterwards, whether the body
+returned or panicked, cleans up: it removes exactly the values it added, with the value operations,
+and deletes only the rrsets of its own generated names, by name and type; what the cleanup could not
+remove is listed in the failure. Nothing is listed and deleted by pattern, and a test touches no
+record it did not create. acme-dns is the exception: it writes at the registration's own name and
+has no delete, so its test needs a registration set aside for testing, and the standard's five tests
+apply to it only as far as that allows.
 
 Two clients need care with the zone. For OVHcloud every write refreshes the zone, which publishes
 whatever else is staged in it, so the zone given to the tests should have nothing staged. The deSEC
@@ -382,6 +467,10 @@ test inside the crate, like the two that check the conditions of a write.
 | How far `X-Ovh-Timestamp` may be off, and the refusal of one that is                          | OVHcloud                                      |      37      |
 | Do the domain and record routes need `sharing_id` for a domain of another organization?       | Gandi                                         |      35      |
 | How the `name` filter of the record listing matches (exactness, letter case, the apex)        | DNSimple                                      |      34      |
+
+The observations the record-level extras of 0.5.0 still owe (kept TXT forms, the RFC 2136
+local-server runs, the throwaway-zone probes, the first apex runs and the provider questions they
+raised) are items 45 to 55 of section 13.4.
 
 A provider moves to "Verified against the live API" in `PROVIDERS.md`, and its `verified` flag turns
 true, only by the maintainer's commit, when the criterion of the standard's section 11 holds: the

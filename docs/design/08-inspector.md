@@ -50,12 +50,13 @@ source file under `dev/zonewright/src/inspector/`:
     `within` and `with_stop` (section 8.11 for `discover`, the two `_at` calls and `within`; section
     8.13 for `discover_zone_of` and `discover_zone_for`; section 8.14 for `resolve`; section 8.15
     for `with_stop`).
-  - `Question` (`new`), `Answer` (`records`), `Condition`, `Expectation` (`new`). `Question` and
-    `Expectation` are `#[non_exhaustive]` structs with public fields: an application builds them
-    with `new` and reads the fields. `Answer::Records` is a `#[non_exhaustive]` variant;
-    `Answer::records` builds one, sorted and without duplicates, for an application's tests of its
-    own code. Its field `served_txt` holds `TxtStrings` (`value`, `lengths`), the character-strings
-    of each TXT record as served (section 8.5); `Answer`'s `PartialEq` does not compare it.
+  - `Question` (`new`), `Answer` (`records`), `Condition`, `Expectation` (`new`,
+    `with_txt_boundaries`; field `txt_boundaries`, section 8.6). `Question` and `Expectation` are
+    `#[non_exhaustive]` structs with public fields: an application builds them with `new` and reads
+    the fields. `Answer::Records` is a `#[non_exhaustive]` variant; `Answer::records` builds one,
+    sorted and without duplicates, for an application's tests of its own code. Its field
+    `served_txt` holds `TxtStrings` (`value`, `lengths`, `strings()`), the character-strings of each
+    TXT record as served (section 8.5); `Answer`'s `PartialEq` does not compare it.
   - `InspectorError` (variants `Config`, `InvalidInput`, `NoNameServers`, `TooManyNameServers`,
     `Timeout`, `Stopped`, each `#[non_exhaustive]`) with `is_retryable`. `Answer::Stopped` and
     `InspectorError::Stopped` are the results of a stop (section 8.15). The errors are produced by
@@ -361,9 +362,17 @@ application that diagnoses a zone may want to see it. `Answer::Records` therefor
 server sent them, a value sent twice included, each with the value (the same `RecordData` as in
 `records`) and the length of each of its character-strings as served. It is empty for every other
 type and for an answer built with `Answer::records`. It takes no part in comparing answers: the
-`PartialEq` of `Answer` compares `ttl` and `records` of `Records` and ignores `served_txt`, and no
-condition reads it, so a value served as `"ab" "cd"` and one served as `"abcd"` are the same value
-in every answer, wait and comparison with a provider's value, as before the field existed.
+`PartialEq` of `Answer` compares `ttl` and `records` of `Records` and ignores `served_txt`. In the
+default, joined reading no condition reads it, so a value served as `"ab" "cd"` and one served as
+`"abcd"` are the same value in every answer, wait and comparison with a provider's value, as before
+the field existed.
+
+`TxtStrings::strings()` gives the record as the `CharacterStrings` it was served in: the value's
+data cut at the served lengths (the default split of the value where the lengths do not add up to
+its data, which a decoded RDATA never produces). Its `to_data` is the record's value in the kept
+reading (section 4.4), which compares directly with a value a provider client read with
+`TxtBoundaries::Kept`. An expectation asks for that reading with `with_txt_boundaries` (section
+8.6); that is the one place `served_txt` takes part in a verdict.
 
 "Any type" includes the ones a zone check reads. `tests/inspector.rs` reads TXT, A, AAAA, MX, CNAME,
 SRV, CAA, NS and TLSA through `observe` and compares each value with what `RecordData::parse` gives
@@ -387,6 +396,18 @@ An expectation holds at a server according to its answer:
 nothing. In particular an unreachable server never counts as "the value is absent", and it is not
 skipped: a resolver elsewhere may ask exactly that server. Expected values must be canonical; a
 non-canonical value is `InvalidInput`. `Present` and `Absent` need at least one value.
+
+An expectation states the reading its TXT values are compared in, `Expectation::txt_boundaries`
+(section 4.4). `Expectation::new` gives `TxtBoundaries::Joined`: a served record is its joined
+value, whatever strings it was served in, as before the field existed. `with_txt_boundaries(Kept)`
+compares each served record as its strings: the records of a `Records` answer are replaced, for the
+verdict only, by `served_txt`'s `strings().to_data()` (sorted, without duplicates), and the
+condition holds against those; an answer without served strings (one built with `Answer::records`)
+is read as its records, each the default split of its value. A joined expectation holding a TXT
+value whose strings are not the default split (`CharacterStrings::is_default_split`, a value built
+with `CharacterStrings::to_data`) is `InspectorError::InvalidInput` before any query: a server's
+answer is read joined there, so the value could never be seen. For a question of another type both
+readings are the same.
 
 `wait`:
 
