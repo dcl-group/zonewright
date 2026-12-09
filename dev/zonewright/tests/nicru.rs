@@ -7447,3 +7447,361 @@ mod served_over_dns {
         assert_eq!(mock.control().tokens_issued(), 1);
     }
 }
+
+// ---- TXT strings kept, and what is not offered ---------------------------------------------------
+
+/// The owner name of the kept-reading tests, relative and absolute.
+const KEPT_REL: &str = "kept";
+const KEPT: &str = "kept.example.org";
+
+/// A TXT record of the kept reading from its strings.
+fn kept(strings: &[&[u8]]) -> zonewright::CharacterStrings {
+    zonewright::CharacterStrings::new(strings.iter().map(|s| s.to_vec())).unwrap()
+}
+
+/// A TXT rrset of the kept reading at `name`.
+fn kept_set(name: &str, records: &[&[&[u8]]]) -> RrSet {
+    RrSet::new_txt_kept(dn(name), None, records.iter().map(|r| kept(r))).unwrap()
+}
+
+/// The strings of the published TXT records at [`KEPT_REL`], sorted.
+fn kept_published(mock: &NicruMock) -> Vec<Vec<String>> {
+    let mut strings: Vec<Vec<String>> = mock
+        .control()
+        .published(KEPT_REL, "TXT")
+        .into_iter()
+        .map(|r| r.strings)
+        .collect();
+    strings.sort();
+    strings
+}
+
+/// What the mock publishes for the TXT records at `name`, as a DNS server would serve them.
+fn served(mock: &NicruMock, name: &str) -> Vec<String> {
+    use zonewright_mock::changes::ChangeSource as _;
+    let mut values: Vec<String> = mock
+        .published()
+        .rrsets
+        .into_iter()
+        .filter(|c| c.name == name && c.rtype == "TXT")
+        .flat_map(|c| c.rrset.map(|r| r.values).unwrap_or_default())
+        .collect();
+    values.sort();
+    values
+}
+
+/// The kept reading: records with their own strings are staged one `string` element per string
+/// and committed, read back in the kept reading equal and canonical, published as written, and
+/// `Unchanged` on a repeat with no write; the joined reading of the same records is their joined
+/// values; a change of the cuts alone is `Replaced`; the kept listing holds the set; a delete
+/// under `Matches` removes it.
+#[tokio::test]
+async fn nicru_kept_txt_round_trip() {
+    let (mock, client) = setup().await;
+    let long = [b'x'; 254];
+    let set = kept_set(KEPT, &[&[b"part one", b"part two"], &[&long, b" tail"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let long_text = "x".repeat(254);
+    assert_eq!(
+        kept_published(&mock),
+        [
+            vec!["part one".to_owned(), "part two".to_owned()],
+            vec![long_text.clone(), " tail".to_owned()],
+        ]
+    );
+    let mut texts: Vec<String> = set
+        .records()
+        .iter()
+        .map(|r| r.as_str().to_owned())
+        .collect();
+    texts.sort();
+    assert_eq!(served(&mock, KEPT), texts);
+    let read = client
+        .get_rrset_with(
+            &zone(),
+            &dn(KEPT),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.txt_boundaries(), zonewright::TxtBoundaries::Kept);
+    assert!(read.same_records(&set), "{read:?}");
+    assert!(read.records().iter().all(RecordData::is_canonical));
+
+    let before = writes(&mock);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(writes(&mock), before);
+
+    let joined = client
+        .get_rrset(&zone(), &dn(KEPT), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(joined.txt_boundaries(), zonewright::TxtBoundaries::Joined);
+    assert!(
+        joined
+            .records()
+            .iter()
+            .any(|r| Txt::from_data(r).unwrap().as_bytes() == b"part onepart two")
+    );
+
+    let recut = kept_set(KEPT, &[&[b"part", b" onepart two"], &[&long, b" tail"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &recut, Expect::Matches(&set))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let listing = client
+        .list_rrsets_with(&zone(), zonewright::TxtBoundaries::Kept)
+        .await
+        .unwrap();
+    let listed = listing
+        .rrsets
+        .iter()
+        .find(|s| s.name() == &dn(KEPT) && s.rtype() == RecordType::TXT)
+        .unwrap();
+    assert_eq!(listed.txt_boundaries(), zonewright::TxtBoundaries::Kept);
+    assert!(listed.same_records(&recut), "{listed:?}");
+
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &dn(KEPT), RecordType::TXT, Expect::Matches(&recut))
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert!(kept_published(&mock).is_empty());
+}
+
+/// Refused after the read and before any write, in the kept reading: an empty string (the API
+/// refuses it, code 4305), a string of 255 octets (one followed by another was served with an
+/// empty string after it), a string with a space at its end or two in a row (the API rewrites
+/// them), a tab, and octets that are not UTF-8; the joined reading of the same values is not
+/// affected by the 255 rule. A kept `Expect::Matches` against a joined write is `InvalidInput`
+/// before any request.
+#[tokio::test]
+async fn nicru_kept_txt_refuses_unseen_forms() {
+    let (mock, client) = setup().await;
+    let full = [b'x'; 255];
+    for records in [
+        &[&[b"a" as &[u8], b"", b"b"] as &[&[u8]]] as &[&[&[u8]]],
+        &[&[&full, b"y"]],
+        &[&[b"y", &full]],
+        &[&[&full]],
+        &[&[b"end ", b"x"]],
+        &[&[b"two  spaces"]],
+        &[&[b"tab\there"]],
+        &[&[b"caf\xc3", b"\xa9"]],
+    ] {
+        let set = kept_set(KEPT, records);
+        let before = writes(&mock);
+        let e = client
+            .set_rrset(&zone(), &set, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{set:?}: {e:?}");
+        assert_eq!(writes(&mock), before, "{set:?}");
+    }
+    assert!(kept_published(&mock).is_empty());
+
+    // The same octets as one joined value are written, in the joined reading's cuts.
+    let mut value = full.to_vec();
+    value.push(b'y');
+    let joined = RrSet::new(
+        dn(KEPT),
+        RecordType::TXT,
+        None,
+        [Txt::new(value).unwrap().to_data().unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &joined, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+
+    let plain = rr(KEPT, RecordType::TXT, None, &["\"ab\""]);
+    let kept = kept_set(KEPT, &[&[b"a", b"b"]]);
+    let requests = mock.log().len();
+    let e = client
+        .set_rrset(&zone(), &plain, Expect::Matches(&kept))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(mock.log().len(), requests);
+}
+
+/// Records another writer stored, read in the kept reading: each `string` element one string,
+/// one over 255 octets as its cuts of 255 (as the name servers were seen to serve 300 and 1000
+/// octets); a record with an element of 255 octets, or of another multiple of 255, reads as
+/// non-canonical data, its text joined, since its served form was seen once; the joined reading
+/// of each is its joined value. A joined value added next to them keeps them.
+#[tokio::test]
+async fn nicru_kept_read_of_foreign_forms() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let element = |strings: &[String]| {
+        let inner: String = strings
+            .iter()
+            .map(|s| format!("<string>{s}</string>"))
+            .collect();
+        format!("<txt>{inner}</txt>")
+    };
+    let x300 = "x".repeat(300);
+    let y255 = "y".repeat(255);
+    let z510 = "z".repeat(510);
+    for strings in [
+        vec!["one".to_owned(), " two".to_owned()],
+        vec![x300.clone()],
+        vec![y255.clone(), "after".to_owned()],
+        vec!["before".to_owned(), z510.clone()],
+    ] {
+        control.insert_raw("example.org", KEPT_REL, "TXT", &element(&strings), None);
+    }
+    let read = client
+        .get_rrset_with(
+            &zone(),
+            &dn(KEPT),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut canonical: Vec<String> = read
+        .records()
+        .iter()
+        .filter(|r| r.is_canonical())
+        .map(|r| r.as_str().to_owned())
+        .collect();
+    canonical.sort();
+    let mut expected: Vec<String> = [kept(&[b"one", b" two"]), kept(&[&[b'x'; 255], &[b'x'; 45]])]
+        .iter()
+        .map(|k| k.to_data().unwrap().as_str().to_owned())
+        .collect();
+    expected.sort();
+    assert_eq!(canonical, expected);
+    let mut raw: Vec<String> = read
+        .records()
+        .iter()
+        .filter(|r| !r.is_canonical())
+        .map(|r| r.as_str().to_owned())
+        .collect();
+    raw.sort();
+    let mut expected_raw = vec![format!("{y255}after"), format!("before{z510}")];
+    expected_raw.sort();
+    assert_eq!(raw, expected_raw);
+
+    // The joined reading: every record is its joined value.
+    let joined = client
+        .get_rrset(&zone(), &dn(KEPT), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(joined.records().len(), 4);
+    assert!(joined.records().iter().all(RecordData::is_canonical));
+
+    let before = control.published_all("example.org").len();
+    client
+        .add_txt_value(&zone(), &dn(KEPT), &txt("added"), None)
+        .await
+        .unwrap();
+    let after = control.published_all("example.org");
+    assert_eq!(after.len(), before + 1);
+    assert_eq!(
+        after
+            .iter()
+            .filter(|r| r.name == KEPT_REL && r.raw.is_some())
+            .count(),
+        4
+    );
+}
+
+/// The kept reading tells `"a" "b"` from `"ab"`, and a change of the cuts alone is a write
+/// (`common::kept`).
+#[tokio::test]
+async fn nicru_kept_txt_tells_cuts_apart() {
+    let (_mock, client) = setup().await;
+    common::kept::tells_cuts_apart(&client, &zone(), "kept-cuts").await;
+}
+
+/// `get_soa` reads the SOA record of the zone listing: every field and its TTL (the zone's
+/// default where the record has none), with the requests a `get_rrset` of the SOA sends. A zone
+/// without an SOA record is `Error::Protocol`.
+#[tokio::test]
+async fn nicru_get_soa() {
+    let (mock, client) = setup().await;
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    mock.control().insert_record(
+        "example.org",
+        "@",
+        "SOA",
+        "ns3-l2.nic.ru. dns.nic.ru. 2011112002 1440 3600 2592000 600",
+        None,
+    );
+    mock.log().clear();
+    let soa = client.get_soa(&zone()).await.unwrap();
+    let sent = mock.log().len();
+    assert_eq!(
+        soa,
+        zonewright::SoaFields {
+            mname: Some(zonewright::TargetName::parse("ns3-l2.nic.ru.").unwrap()),
+            rname: Some(zonewright::TargetName::parse("dns.nic.ru.").unwrap()),
+            serial: Some(2_011_112_002),
+            refresh: Some(1440),
+            retry: Some(3600),
+            expire: Some(2_592_000),
+            minimum: Some(600),
+            ttl: Some(RrsetTtl::ProviderDefault),
+        }
+    );
+    mock.log().clear();
+    client
+        .get_rrset(&zone(), &zone(), RecordType::SOA)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mock.log().len(), sent, "the requests of a get_rrset");
+}
+
+/// What nic.ru does not offer is `Unsupported` before any request: `update_soa` (no write of
+/// the SOA is documented) and a write of the NS rrset at the zone apex.
+#[tokio::test]
+async fn nicru_extras_not_offered_send_nothing() {
+    let (mock, client) = setup().await;
+    let update = zonewright::SoaFields {
+        minimum: Some(300),
+        ..zonewright::SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    let apex = rr("example.org", RecordType::NS, None, &["ns1.example.net."]);
+    let e = client
+        .set_rrset(&zone(), &apex, Expect::Matches(&apex))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::ApexNs)
+    );
+    assert!(mock.log().is_empty());
+}

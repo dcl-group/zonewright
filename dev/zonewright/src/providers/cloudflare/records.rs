@@ -57,11 +57,12 @@
 //! - SSHFP, HTTPS and SVCB are written from their fields (observed on 2026-12-08, `read_sshfp`,
 //!   `read_svcb`); HTTPS and SVCB only in service mode with the parameters seen
 //!   (`encode_svcb`). CERT, DNSKEY, DS, LOC, NAPTR, OPENPGPKEY, SMIMEA and URI are carried as
-//!   their formatted `content`
-//!   (canonical where it parses) and not written: the record model holds them in the generic
-//!   form only. Observed the same day: SMIMEA, URI, NAPTR, CERT and LOC created by their `data`
-//!   objects were stored and served; DS was refused without an NS record at its name (code
-//!   9210), DNSKEY away from the zone apex (code 9222). The API has no SOA record; the zone's
+//!   their formatted `content` (canonical where it parses, as a DS value does since the record
+//!   model has a DS form of its own, design decision 146) and not written: the client does not
+//!   build their `data` objects, and DS is not among `record_types`. Observed the same day:
+//!   SMIMEA, URI, NAPTR, CERT and LOC created by their `data` objects were stored and served; DS
+//!   was refused without an NS record at its name (code 9210), DNSKEY away from the zone apex
+//!   (code 9222). The API has no SOA record; the zone's
 //!   own NS set is not a record of the listing either (its name servers serve one, the two
 //!   name servers the provider assigned, with TTL 86400, observed on 2026-12-08), and the record layer refuses writes to an
 //!   apex NS set anyway.
@@ -143,6 +144,23 @@
 //! Refused with `Error::InvalidInput` before any write ([`sendable_txt`]): an empty value, which
 //! the API refuses.
 //!
+//! # TXT strings kept
+//!
+//! The kept reading (`TxtBoundaries::Kept`, design section 4.4) is offered: the API stores
+//! quoted strings as sent and the name servers serve them so (`"part one" "part two"` as two
+//! character-strings, observed on 2026-12-06; a string of 255 octets stays one, observed on
+//! 2026-12-08). A kept write sends the canonical text of the record, its strings quoted one by
+//! one, as a joined write does. A kept read ([`read_value_with`]) takes content that is a
+//! sequence of quoted strings string by string (`RecordData::from_provider_kept`), and any other
+//! content as the one string the name servers serve for it, with its escapes read; unquoted
+//! content of more than 255 octets is non-canonical data, since how the name servers cut it was
+//! not observed. A quoted string of more than 255 octets is never listed: the API stores it as
+//! strings of 255 octets and the rest (observed on 2026-12-07 and 2026-12-08).
+//!
+//! Refused with `Error::InvalidInput` after the read and before any write ([`sendable_txt_data`]):
+//! a record with an empty string, whether alone or beside others. Empty content, bare and `""`,
+//! was refused (code 9007, observed on 2026-12-07); an empty string beside others was not tried.
+//!
 //! # Attributes the model does not carry
 //!
 //! `comment`, `tags`, `proxied`, `private_routing` (A and AAAA) and `settings` (`ipv4_only`,
@@ -192,7 +210,8 @@ use crate::meta::Capabilities;
 use crate::name::DomainName;
 use crate::provider::ZoneListing;
 use crate::record::{
-    Caa, RecordData, RecordType, RrsetTtl, SvcParam, Svcb, Tlsa, Ttl, Txt, TxtDialect,
+    Caa, CharacterStrings, RecordData, RecordType, RrsetTtl, SvcParam, Svcb, Tlsa, Ttl, Txt,
+    TxtBoundaries, TxtDialect,
 };
 use crate::redact::Detail;
 use crate::rrsets::{
@@ -294,6 +313,15 @@ pub(super) fn sendable_txt(value: &Txt) -> bool {
     !value.as_bytes().is_empty()
 }
 
+/// Whether the client sends TXT `data` of either reading (module documentation, "TXT strings
+/// kept"): no string of it is empty. For a value of the joined reading that is
+/// [`sendable_txt`]: its strings are 255-octet cuts and a last one that is empty only for the
+/// empty value.
+fn sendable_txt_data(data: &RecordData) -> bool {
+    CharacterStrings::from_data(data)
+        .is_ok_and(|strings| strings.strings().iter().all(|string| !string.is_empty()))
+}
+
 /// The refusal of a TXT value the client does not send.
 pub(super) fn unsendable_txt() -> Error {
     Error::InvalidInput {
@@ -315,6 +343,36 @@ fn number<T: TryFrom<u64>>(value: Option<&Value>) -> Option<T> {
 /// A string field of a `data` object.
 fn text_field<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
     data.get(key).and_then(Value::as_str)
+}
+
+/// The value of one record in the TXT reading `txt` (module documentation, "TXT strings kept"):
+/// [`read_value`] except for TXT in the kept reading.
+pub(super) fn read_value_with(
+    rtype: RecordType,
+    record: &Record,
+    txt: TxtBoundaries,
+) -> RecordData {
+    if rtype != RecordType::TXT || txt == TxtBoundaries::Joined {
+        return read_value(rtype, record);
+    }
+    let content = record.content.as_deref().unwrap_or_default();
+    if quoted_strings(content).is_some() {
+        // A sequence of quoted strings, read string by string by zone-file rules. The API
+        // stores escapes in a normal form (`"\999"` as `"\231"`, `"a\qb"` as `"aqb"`,
+        // observed on 2026-12-08), which that reading takes as the joined reading does.
+        return RecordData::from_provider_kept(
+            RecordType::TXT,
+            content,
+            None,
+            TxtDialect::Presentation,
+        );
+    }
+    // Any other content is the one string the name servers serve for it (module
+    // documentation, "TXT content"); over 255 octets its cuts were not observed.
+    CharacterStrings::new([unquoted_text(content)])
+        .ok()
+        .and_then(|strings| strings.to_data().ok())
+        .unwrap_or_else(|| RecordData::non_canonical(content))
 }
 
 /// The value of one record (see the module documentation).
@@ -532,8 +590,10 @@ fn encode_mx(text: &str) -> Option<Encoded> {
 // quotes, spaces inside). The escapes: observed against the live API of Cloudflare on
 // 2026-12-06 (module documentation, "TXT content").
 fn encode_txt(data: &RecordData) -> Option<Encoded> {
-    let value = Txt::from_data(data).ok()?;
-    sendable_txt(&value).then(|| Encoded::Content(data.as_str().to_owned()))
+    // Either reading: the canonical text spells the record's strings, each quoted (module
+    // documentation, "TXT strings kept").
+    Txt::from_data(data).ok()?;
+    sendable_txt_data(data).then(|| Encoded::Content(data.as_str().to_owned()))
 }
 
 /// SRV: the canonical text is `<priority> <weight> <port> <target>`.
@@ -736,6 +796,8 @@ pub(crate) struct Handle {
 pub(crate) struct ReadContext {
     /// The zone identifier the read used.
     zone_id: String,
+    /// The TXT reading of the read, in which a later read of the operation compares.
+    txt: TxtBoundaries,
     /// The attributes a new record takes over: those every record read agrees on (the defaults
     /// for an rrset without records), `None` when the records disagree.
     inherit: Option<Attributes>,
@@ -771,11 +833,22 @@ impl PerRecord for Cloudflare {
         name: &DomainName,
         rtype: RecordType,
     ) -> Result<RecordsRead<Handle, ReadContext>, Error> {
+        self.read_with(zone, name, rtype, TxtBoundaries::Joined)
+            .await
+    }
+
+    async fn read_with(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> Result<RecordsRead<Handle, ReadContext>, Error> {
         let (zone_id, records) = self.read_records(zone, name, rtype).await?;
         let mut stored: Vec<Stored<Handle>> = records
             .iter()
             .map(|record| Stored {
-                data: read_value(rtype, record),
+                data: read_value_with(rtype, record, txt),
                 enabled: true,
                 ttl: read_ttl(record),
                 handle: Handle {
@@ -794,7 +867,11 @@ impl PerRecord for Cloudflare {
                 .then(|| first.handle.attributes.clone()),
         };
         Ok(RecordsRead {
-            context: ReadContext { zone_id, inherit },
+            context: ReadContext {
+                zone_id,
+                txt,
+                inherit,
+            },
             records: stored,
         })
     }
@@ -859,7 +936,11 @@ impl PerRecord for Cloudflare {
                     ..
                 },
             ) => match self.read_records(zone, name, rtype).await {
-                Ok((_, records)) if records.iter().any(|r| read_value(rtype, r) == *data) => {
+                Ok((_, records))
+                    if records
+                        .iter()
+                        .any(|r| read_value_with(rtype, r, context.txt) == *data) =>
+                {
                     Err(Error::Conflict {
                         detail: Detail::constant(
                             "the record was created by another writer between the read and the \
@@ -956,7 +1037,10 @@ impl PerRecord for Cloudflare {
             Written::NotFound => {
                 self.zones.forget(zone);
                 let (_, records) = self.read_records(zone, name, rtype).await?;
-                if records.iter().any(|r| read_value(rtype, r) == record.data) {
+                if records
+                    .iter()
+                    .any(|r| read_value_with(rtype, r, context.txt) == record.data)
+                {
                     Err(Error::Conflict {
                         detail: Detail::constant(
                             "the record was found again after its delete was answered \"not \
@@ -1091,10 +1175,15 @@ impl Cloudflare {
         }
     }
 
-    /// `list_rrsets`: every record of the zone, all pages, under the zone-ID cache, grouped by
-    /// name and type. The TTL of a group is the smallest explicit one, else automatic.
-    pub(super) async fn list_zone(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
-        rrsets::check_list(self, zone)?;
+    /// `list_rrsets` in the TXT reading `txt`: every record of the zone, all pages, under the
+    /// zone-ID cache, grouped by name and type. The TTL of a group is the smallest explicit one,
+    /// else automatic.
+    pub(super) async fn list_zone(
+        &self,
+        zone: &DomainName,
+        txt: TxtBoundaries,
+    ) -> Result<ZoneListing, Error> {
+        rrsets::check_list_with(self, zone, txt)?;
         let (_, all) = self
             .zones
             .read_zone(
@@ -1116,13 +1205,16 @@ impl Cloudflare {
                 .1
                 .push(record);
         }
-        let mut listing = Listing::new(zone);
+        let mut listing = Listing::new_with(zone, txt);
         for ((_, type_name), (name, records)) in groups {
             let ttl = Listing::smallest_ttl(records.iter().map(|r| read_ttl(r)));
             // A type name that maps to no record type is skipped by the listing, whatever the
             // records hold; the content is then never parsed.
             let values = match type_name.parse::<RecordType>() {
-                Ok(rtype) => records.iter().map(|r| read_value(rtype, r)).collect(),
+                Ok(rtype) => records
+                    .iter()
+                    .map(|r| read_value_with(rtype, r, txt))
+                    .collect(),
                 Err(_) => records
                     .iter()
                     .map(|r| RecordData::non_canonical(r.content.as_deref().unwrap_or_default()))

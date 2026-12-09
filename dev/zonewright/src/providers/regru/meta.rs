@@ -5,8 +5,8 @@
 //! references to the provider's documentation (hard rule 3).
 //!
 //! Capabilities describe what this version of the crate implements: `check`, the TXT value
-//! operations, and the record-level operations for A, AAAA, TXT, CNAME, MX, NS, SRV and CAA. The
-//! API has no zone listing.
+//! operations, the record-level operations for A, AAAA, TXT, CNAME, MX, NS, SRV and CAA, the
+//! two SOA times of a zone (`get_soa`) and MINIMUM (`update_soa`). The API has no zone listing.
 
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use crate::meta::{
     ProviderDefaultTtl, ProviderMeta, SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet,
     ValueGuarantee,
 };
-use crate::record::RecordType;
+use crate::record::{RecordType, SoaField};
 
 /// The metadata of reg.ru.
 pub(crate) static META: ProviderMeta = ProviderMeta {
@@ -157,7 +157,8 @@ const CAPABILITIES: Capabilities = Capabilities {
     // `add_srv`, `add_caa` and `add_aaaa` with `ttl` 60, were accepted, the field ignored, and
     // every record served with 86400. On 2026-12-08 (probe `soa`): `zone/update_soa` with `ttl`
     // `1h` made both name servers serve every record of the zone, and the SOA, with 3600, and was
-    // set back to `1d`; that TTL is the zone's, not an rrset's, so the client does not use it.
+    // set back to `1d`; that TTL is the zone's, not an rrset's, so no record write uses it, and
+    // `update_soa` does not change it either (`soa.rs`).
     ttl: TtlSupport::NotSettable,
     // The provider's TTL is the only one: records read with it, and a write may ask for it.
     provider_default_ttl: ProviderDefaultTtl::Requestable,
@@ -167,13 +168,25 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // The kept reading is not offered: a TXT record is one text, its strings are the
+    // provider's (observed on 2026-12-06 and 2026-12-07, design section 4.4).
     txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
-    update_soa: false,
-    soa_fields: &[],
+    // The zone's `soa` object of `zone/get_resource_records` and `zone/update_soa`, which carry
+    // the TTL of the whole zone and MINIMUM and nothing else (the client's `soa.rs` and
+    // `api.rs` have the sources: the documentation's `zone/update_soa` as the Perl SDK
+    // Regru-API 0.044 mirrors it, and the probe `soa` of 2026-12-08). `get_soa` reads both;
+    // `update_soa` changes MINIMUM only. The TTL is not offered: it is the TTL every record of
+    // the zone is served with (observed on 2026-12-08), so a change of it changes more than the
+    // SOA (design section 3.6).
+    get_soa: true,
+    update_soa: true,
+    soa_fields: &[SoaField::Minimum],
     soa_fields_by_plan: &[],
+    // No source says who moves the serial; the API reports none.
     soa_serial: SoaSerial::Unknown,
+    // Not writable: the apex NS set is the provider's (`ns1.reg.ru`, `ns2.reg.ru`, listed with
+    // the numbers 0 and 1), and "managing the zone is possible only if the domain uses the name
+    // servers ns1.reg.ru and ns2.reg.ru" (documentation 9.1); whether `zone/add_ns` takes `@`
+    // is not documented and was never tried.
     apex_ns: ApexNs::NotWritable,
 };

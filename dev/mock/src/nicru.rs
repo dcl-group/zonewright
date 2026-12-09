@@ -96,7 +96,10 @@
 //!   listed in that element and served as `flags tag "value"` (observed on 2026-12-08);
 //! - a TXT string whose length is a multiple of 255 octets is served with an empty string after
 //!   its last piece (observed on 2026-12-08: 255 octets and ` second` served as the 255 octets,
-//!   `""` and ` second`; 1000 octets as 255, 255, 255 and 235);
+//!   `""` and ` second`; 1000 octets as 255, 255, 255 and 235). Only that one shape was seen:
+//!   the rule for a string of 255 octets that is the last of its record, and for other
+//!   multiples of 255, is an extrapolation of it (the client reads such records as
+//!   non-canonical data in the kept reading and never writes them there);
 //! - a TTL of 0, 1, 29, 86401 and 2147483647 is stored as sent and served so; a record without a
 //!   TTL is listed without one;
 //! - a commit is refused with `409` for a CNAME record next to other data at its name (code 4023)

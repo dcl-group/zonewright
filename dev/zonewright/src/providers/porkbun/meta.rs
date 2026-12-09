@@ -138,9 +138,15 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
-    txt_boundaries: TxtBoundarySupport::NotKept,
+    // Observed against the live API of Porkbun on 2026-12-07 (the client's `records.rs`, "TXT
+    // strings kept"; design section 4.4): quoted strings and bare words are served one string
+    // each. Refused before any write: a record with an empty string (the API refuses empty
+    // content).
+    txt_boundaries: TxtBoundarySupport::Kept,
+    // Not offered: "SOA records and Porkbun default NS records are excluded" from the listing
+    // (`/dns/retrieve`), and the SOA and the default NS records "cannot be edited"; the NS set
+    // the API lists at the apex is not the one the name servers serve (observed on 2026-12-07).
+    // Design section 3.6.
     get_soa: false,
     update_soa: false,
     soa_fields: &[],

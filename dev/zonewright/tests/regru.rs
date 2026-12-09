@@ -5441,7 +5441,8 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
     let soa = client.get_rrset(zone, zone, RecordType::SOA).await;
     eprintln!(
         "live: {TEST}: the zone's SOA as the client reads it: {soa:?}, sent {} (the API lists \
-         no SOA record, so the client offers none)",
+         no SOA record, so the client offers no SOA rrset; `get_soa` reads the zone's SOA \
+         times, `live_regru_apex`)",
         requests.sent(mark)
     );
     notes.go_on("SOA", &soa)?;
@@ -6620,4 +6621,351 @@ mod over_dns {
         add(&client, "afterreset").await.unwrap();
         assert_eq!(mock.control().txt("example.org", SUB), ["afterreset"]);
     }
+}
+
+// ---- The SOA times ------------------------------------------------------------------------------
+
+/// The API function of `zone/update_soa` in a fault pattern.
+const UPDATE_SOA: &str = "/api/regru2/zone/update_soa";
+
+/// An SOA update of the given fields.
+fn soa_update(minimum: Option<u32>, ttl: Option<u32>) -> zonewright::SoaFields {
+    zonewright::SoaFields {
+        minimum,
+        ttl: ttl.map(|secs| RrsetTtl::from_secs(secs).unwrap()),
+        ..zonewright::SoaFields::default()
+    }
+}
+
+/// The SOA fields a read reports: the TTL of the zone and MINIMUM, nothing else.
+fn soa_read(minimum: u32, ttl: u32) -> zonewright::SoaFields {
+    soa_update(Some(minimum), Some(ttl))
+}
+
+/// `get_soa` reads the zone's `soa` object, `1d` and `3h` as listed live, as the TTL of the zone
+/// and MINIMUM in seconds, every other field `None`, with one read. A time in a form not seen
+/// (`30m`) is `Error::Protocol`; a zone the account does not hold is `ZoneNotFound`.
+#[tokio::test]
+async fn regru_get_soa() {
+    let (mock, client) = setup().await;
+    let soa = client.get_soa(&zone()).await.unwrap();
+    assert_eq!(soa, soa_read(10_800, 86_400));
+    assert_eq!(mock.log().count(Some("POST"), READ), 1);
+    assert_eq!(mock.log().len(), 1);
+
+    mock.control().set_soa("example.org", "2h", "30m");
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+
+    let e = client.get_soa(&dn("unknown.example")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+}
+
+/// The offered field, MINIMUM, in whole hours or days: sent with the TTL of the zone as read
+/// (both times are always in the request), read back, and a repeat is `Unchanged` without a
+/// write. The TTL of the zone, which every record of the zone is published with, is not
+/// offered: an update that names it is refused before any request.
+#[tokio::test]
+async fn regru_update_soa_fields() {
+    use zonewright_mock::changes::ChangeSource as _;
+    let (mock, client) = setup().await;
+    add(&client, "soarecord").await.unwrap();
+
+    let before = mock.log().len();
+    let outcome = client
+        .update_soa(&zone(), &soa_update(Some(7200), None))
+        .await
+        .unwrap();
+    assert_eq!(outcome, SetOutcome::Replaced);
+    assert_eq!(
+        mock.control().soa("example.org"),
+        ("1d".into(), "2h".into())
+    );
+    let calls: Vec<_> = mock
+        .control()
+        .calls()
+        .into_iter()
+        .filter(|c| c.function == "zone/update_soa")
+        .collect();
+    assert_eq!(calls.len(), 1);
+    let input = &calls[0].fields["input_data"];
+    assert_eq!(input["ttl"], "1d");
+    assert_eq!(input["minimum_ttl"], "2h");
+    assert_eq!(input["domains"], json!([{"dname": "example.org"}]));
+    // The read, the write and the read after it.
+    assert_eq!(mock.log().len() - before, 3);
+    assert_eq!(
+        client.get_soa(&zone()).await.unwrap(),
+        soa_read(7200, 86_400)
+    );
+
+    let before = mock.log().len();
+    let outcome = client
+        .update_soa(&zone(), &soa_update(Some(7200), None))
+        .await
+        .unwrap();
+    assert_eq!(outcome, SetOutcome::Unchanged);
+    assert_eq!(mock.log().len() - before, 1);
+    assert_eq!(mock.log().count(Some("POST"), UPDATE_SOA), 1);
+
+    // The TTL of the zone is not offered: it is the TTL of every record of the zone.
+    let before = mock.log().len();
+    let e = client
+        .update_soa(&zone(), &soa_update(Some(3600), Some(90_000)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::SoaField(
+            zonewright::SoaField::Ttl
+        ))
+    );
+    assert_eq!(mock.log().len(), before);
+    assert_eq!(
+        mock.control().soa("example.org"),
+        ("1d".into(), "2h".into())
+    );
+    let published = mock.published();
+    assert!(!published.rrsets.is_empty());
+    assert!(
+        published
+            .rrsets
+            .iter()
+            .all(|c| c.rrset.as_ref().unwrap().ttl == Some(86_400)),
+        "{published:?}"
+    );
+    // No record changed.
+    assert_eq!(mock.control().txt("example.org", SUB), ["soarecord"]);
+}
+
+/// Refused before any request: every field the client does not change (`Unsupported` with the
+/// field as the part: those the API does not carry, and the TTL of the zone), a MINIMUM that is
+/// not a whole number of hours or is zero, an empty update, the root as the zone. A refusal by the API in the domain's
+/// entry is `Rejected` with its code, and nothing is read after it.
+#[tokio::test]
+async fn regru_update_soa_refusals() {
+    let (mock, client) = setup().await;
+    let host = zonewright::TargetName::parse("ns9.example.net.").unwrap();
+    let unoffered = [
+        (
+            zonewright::SoaField::Mname,
+            zonewright::SoaFields {
+                mname: Some(host.clone()),
+                ..zonewright::SoaFields::default()
+            },
+        ),
+        (
+            zonewright::SoaField::Rname,
+            zonewright::SoaFields {
+                rname: Some(host),
+                ..zonewright::SoaFields::default()
+            },
+        ),
+        (
+            zonewright::SoaField::Serial,
+            zonewright::SoaFields {
+                serial: Some(2),
+                ..zonewright::SoaFields::default()
+            },
+        ),
+        (
+            zonewright::SoaField::Refresh,
+            zonewright::SoaFields {
+                refresh: Some(3600),
+                ..zonewright::SoaFields::default()
+            },
+        ),
+        (
+            zonewright::SoaField::Retry,
+            zonewright::SoaFields {
+                retry: Some(600),
+                ..zonewright::SoaFields::default()
+            },
+        ),
+        (
+            zonewright::SoaField::Expire,
+            zonewright::SoaFields {
+                expire: Some(604_800),
+                ..zonewright::SoaFields::default()
+            },
+        ),
+        (zonewright::SoaField::Ttl, soa_update(None, Some(7200))),
+        (
+            zonewright::SoaField::Ttl,
+            zonewright::SoaFields {
+                ttl: Some(RrsetTtl::ProviderDefault),
+                ..zonewright::SoaFields::default()
+            },
+        ),
+    ];
+    for (field, update) in unoffered {
+        // Named together with an offered field, the unoffered one still refuses the whole update.
+        let update = zonewright::SoaFields {
+            minimum: Some(3600),
+            ..update
+        };
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "{field}: {e:?}");
+        assert_eq!(
+            e.unsupported_part(),
+            Some(zonewright::OperationPart::SoaField(field))
+        );
+    }
+    for update in [
+        soa_update(Some(0), None),
+        soa_update(Some(90), None),
+        soa_update(Some(5400), None),
+        zonewright::SoaFields::default(),
+    ] {
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{update:?}: {e:?}");
+    }
+    let e = client
+        .update_soa(&DomainName::root(), &soa_update(Some(3600), None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+
+    // A refusal in the domain's entry (the code is invented: the API's answer to a time it does
+    // not take was not observed).
+    mock.faults().push(
+        Fault::on("POST", UPDATE_SOA).respond(
+            200,
+            json!({"result": "success", "answer": {"domains": [{
+                "dname": "example.org", "result": "error", "error_code": "INVALID_TTL",
+                "error_text": "TTL is invalid", "service_id": "1",
+            }]}})
+            .to_string(),
+        ),
+    );
+    let e = client
+        .update_soa(&zone(), &soa_update(Some(7200), None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert_eq!(e.provider_code().map(|c| c.as_str()), Some("INVALID_TTL"));
+    assert!(!e.maybe_applied(), "{e:?}");
+    // The read and the refused write; no read after it.
+    assert_eq!(mock.log().len(), 2);
+    assert_eq!(
+        mock.control().soa("example.org"),
+        ("1d".into(), "3h".into())
+    );
+}
+
+/// A write the API answers with success and does not apply is found by the read after it:
+/// `Rejected` with `maybe_applied` true, naming the field.
+#[tokio::test]
+async fn regru_update_soa_read_back() {
+    let (mock, client) = setup().await;
+    mock.faults()
+        .push(Fault::on("POST", UPDATE_SOA).respond(200, domain_ok(json!({}))));
+    let e = client
+        .update_soa(&zone(), &soa_update(Some(7200), None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert!(e.to_string().contains("minimum"), "{e}");
+    assert_eq!(mock.log().count(Some("POST"), READ), 2);
+    assert_eq!(
+        mock.control().soa("example.org"),
+        ("1d".into(), "3h".into())
+    );
+}
+
+/// What reg.ru does not offer is `Unsupported` before any request: the kept reading of TXT
+/// (its API carries a record as one text), and a write of the NS rrset at the zone apex (the
+/// provider's own servers).
+#[tokio::test]
+async fn regru_extras_not_offered_send_nothing() {
+    let (mock, client) = setup().await;
+    let kept = RrSet::new_txt_kept(
+        name(),
+        None,
+        [zonewright::CharacterStrings::new(["a", "b"]).unwrap()],
+    )
+    .unwrap();
+    let e = client
+        .get_rrset_with(
+            &zone(),
+            &name(),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::TxtBoundariesKept)
+    );
+    let e = client
+        .list_rrsets_with(&zone(), zonewright::TxtBoundaries::Kept)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::TxtBoundariesKept)
+    );
+    let e = client
+        .set_rrset(&zone(), &kept, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::TxtBoundariesKept)
+    );
+    let apex = rr(
+        "example.org",
+        RecordType::NS,
+        &["ns1.reg.ru.", "ns2.reg.ru."],
+    );
+    let e = client
+        .set_rrset(&zone(), &apex, Expect::Matches(&apex))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::ApexNs)
+    );
+    assert!(mock.log().is_empty());
+}
+
+/// MINIMUM of the SOA of the zone the maintainer names (`ZONEWRIGHT_LIVE_REGRU_ZONE`), changed and
+/// set back (`common::live::apex_at`): the SOA times are read; MINIMUM, the one field `update_soa`
+/// offers, is changed by an hour and read back, and a repeat is `Unchanged`; every other field, the
+/// TTL of the zone included, and an apex NS write are refused before any request (NOT APPLICABLE);
+/// MINIMUM is set back afterwards, also when the body failed, and printed so that it can be set
+/// back by hand when the cleanup cannot.
+///
+/// This is the one apex test in a delegated zone (`TESTING_PROVIDERS.md`, section 14): reg.ru
+/// has no throwaway zone (a zone exists only for a registered domain), and the maintainer allowed
+/// this write of the SOA timers of its test zone, set back at the end. The TTL of the zone is never
+/// written: it is the TTL every record of the zone is served with.
+///
+/// About 10 requests (30 s at the default interval). NOT COVERED: MINIMUM as the name servers serve
+/// it (the TTL of negative answers).
+///
+/// After a rate refusal nothing more is sent, the restore included (`TESTING_PROVIDERS.md`, section
+/// 4, rule 5).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_regru_apex() {
+    let (client, _) = live_regru_client(1);
+    let zone = dn(&live_env("ZONEWRIGHT_LIVE_REGRU_ZONE"));
+    common::live::apex_at(client, zone).await;
+}
+
+/// The steps of `live_regru_apex` against the mock (`common::apex::twin`), and the restore of
+/// the live test after a body that stopped half-way.
+#[tokio::test]
+async fn regru_apex_steps_hold_against_the_mock() {
+    let (mock, client) = setup().await;
+    let log = mock.log().clone();
+    common::apex::twin(&client, &zone(), move || log.len()).await;
+    assert_eq!(
+        mock.control().soa("example.org"),
+        ("1d".into(), "3h".into())
+    );
 }

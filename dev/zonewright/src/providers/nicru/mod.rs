@@ -6,7 +6,8 @@
 //! `nicru`.
 //!
 //! This version offers `check`, `list_zones`, the TXT value operations, and the record-level
-//! operations for A, AAAA, CNAME, DNAME, MX, NS, PTR, SRV and TXT (SOA read only).
+//! operations for A, AAAA, CNAME, DNAME, MX, NS, PTR, SRV and TXT (SOA read only, also by
+//! `get_soa`).
 //! Every value is a record of its own, so a request never names a foreign value. Changes are
 //! staged and published by a commit that covers the whole zone: the client refuses a zone that
 //! has staged changes it did not make, publishes all edits of one operation with one commit,
@@ -32,6 +33,8 @@ mod client;
 mod config;
 #[cfg(feature = "nicru")]
 mod records;
+#[cfg(feature = "nicru")]
+mod soa;
 #[cfg(feature = "nicru")]
 mod staged;
 #[cfg(test)]

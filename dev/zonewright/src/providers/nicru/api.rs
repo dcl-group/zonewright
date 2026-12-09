@@ -250,6 +250,8 @@ pub(super) struct Rr {
     pub(super) ttl: Option<u32>,
     /// For TXT, the value: the strings joined; `None` when it cannot be read.
     pub(super) txt: Option<String>,
+    /// For TXT, the text of each `string` element, in order; `None` when it cannot be read.
+    pub(super) strings: Option<Vec<String>>,
     /// For a type in [`SHAPES`], the text of each field in the shape's order; `None` for a
     /// field the record lacks. Empty for TXT and for a type the documentation does not show.
     pub(super) fields: Vec<Option<String>>,
@@ -763,11 +765,12 @@ impl Api {
                     "a listed record has no identifier, no name or no type",
                 ));
             };
-            let txt = if rtype.eq_ignore_ascii_case(TXT) {
-                child(node, "txt").and_then(txt_value)
+            let strings = if rtype.eq_ignore_ascii_case(TXT) {
+                child(node, "txt").and_then(txt_strings)
             } else {
                 None
             };
+            let txt = strings.as_deref().map(<[String]>::concat);
             let fields = shape(&rtype).map_or_else(Vec::new, |shape| read_fields(node, shape));
             // `ttl` is optional (Docs 4.6): a record without one has the zone's default. One
             // that is present but does not parse is not read as "no TTL".
@@ -784,6 +787,7 @@ impl Api {
                 rtype,
                 ttl,
                 txt,
+                strings,
                 fields,
             });
         }
@@ -977,7 +981,7 @@ fn close(out: &mut String, tag: &str) {
 
 /// The fields of `shape` in record `node`: the trimmed text at each path below the type's
 /// element; `None` where an element is missing. The value of a CAA record is text, not a number
-/// or a name, and loses only indentation, as a TXT string does (`txt_value`): a foreign value
+/// or a name, and loses only indentation, as a TXT string does (`txt_strings`): a foreign value
 /// with a space at an end is read with it, so it never compares equal to a value without the
 /// space. The API keeps a leading space of TXT text (`records.rs`, note 3); for a CAA value no
 /// such form was observed, and the record layer reads one as non-canonical data.
@@ -1053,18 +1057,25 @@ fn owner(name: &str, zone: &DomainName) -> Option<DomainName> {
     DomainName::from_relative(name, zone).ok()
 }
 
-/// The value of a `txt` element: its `string` elements joined (design section 4.4). `None`
-/// when it has none.
+/// The text of each `string` element of a `txt` element; `None` when it has none. The value is
+/// the strings joined (design section 4.4).
 // Source: Docs 4.6.9 (`(<string>text</string>)+`). Assumption (not documented): lego trims the
 // whitespace around every text node (internal/client.go:20-32, `Trimmer`), which suggests the
 // answers may be indented. Whitespace around a string is removed only when it contains a line
 // break, that is, when it is indentation; other surrounding spaces are kept, so a foreign value
 // that differs from ours by a space never compares equal to it.
-fn txt_value(txt: roxmltree::Node<'_, '_>) -> Option<String> {
+fn txt_strings(txt: roxmltree::Node<'_, '_>) -> Option<Vec<String>> {
     let strings: Vec<String> = children(txt, "string")
         .map(|s| strip_indentation(s.text().unwrap_or("")).to_owned())
         .collect();
-    (!strings.is_empty()).then(|| strings.concat())
+    (!strings.is_empty()).then_some(strings)
+}
+
+/// The value of a `txt` element: its `string` elements joined (design section 4.4). `None`
+/// when it has none.
+#[cfg(test)]
+fn txt_value(txt: roxmltree::Node<'_, '_>) -> Option<String> {
+    txt_strings(txt).map(|strings| strings.concat())
 }
 
 /// `text` without leading or trailing whitespace that contains a line break.

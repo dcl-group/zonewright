@@ -81,6 +81,7 @@
 //! | add an SRV record     | `/zone/add_srv`              | no         |
 //! | add a CAA record      | `/zone/add_caa`              | no         |
 //! | remove by content     | `/zone/remove_record`        | no         |
+//! | change the SOA times  | `/zone/update_soa`           | no         |
 //!
 //! HTTP status. The documentation shows every answer, errors included, as a JSON object and
 //! states no status for any of them; lego treats any non-2xx status as an error and reads both
@@ -99,6 +100,7 @@ use std::fmt;
 use reqwest::Method;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{Error, ErrorKind};
 use crate::http::{Endpoint, Http, Request, Response};
@@ -155,6 +157,8 @@ enum Function {
     AddCaa,
     /// `zone/remove_record`.
     RemoveRecord,
+    /// `zone/update_soa`.
+    UpdateSoa,
 }
 
 impl Function {
@@ -173,6 +177,7 @@ impl Function {
             Function::AddSrv => "/zone/add_srv",
             Function::AddCaa => "/zone/add_caa",
             Function::RemoveRecord => "/zone/remove_record",
+            Function::UpdateSoa => "/zone/update_soa",
         }
     }
 
@@ -235,6 +240,10 @@ struct Input<'a> {
     content: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     record_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimum_ttl: Option<&'a str>,
     output_content_type: &'static str,
 }
 
@@ -261,6 +270,8 @@ impl<'a> Input<'a> {
             value: None,
             content: None,
             record_type: None,
+            ttl: None,
+            minimum_ttl: None,
             output_content_type: OUTPUT_CONTENT_TYPE,
         }
     }
@@ -300,6 +311,37 @@ struct DomainEntry {
     error_text: Option<String>,
     #[serde(default)]
     rrs: Option<Vec<Rr>>,
+    #[serde(default)]
+    soa: Option<SoaTimes>,
+}
+
+/// The zone's `soa` object of `zone/get_resource_records`: the two times `zone/update_soa`
+/// changes, each as the API spells it (`1d`, `3h`); `None` for a member that is absent or not a
+/// string.
+// Source: the documentation, 9.11 (the zone's `soa` is an object of its own, not a record).
+// Observed against the live API of reg.ru on 2026-12-06 (probe): `"soa": {"minimum_ttl": "3h",
+// "ttl": "1d"}` next to `rrs` in the domain's entry. The Go SDK `daloman/regru-api-go`
+// (`zonecontrol.go`) reads the object as a map of strings.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub(super) struct SoaTimes {
+    /// `ttl`: the TTL of the whole zone.
+    #[serde(default, deserialize_with = "text")]
+    pub(super) ttl: Option<String>,
+    /// `minimum_ttl`: the TTL of negative answers.
+    #[serde(default, deserialize_with = "text")]
+    pub(super) minimum_ttl: Option<String>,
+}
+
+/// A string member; anything else is `None`, so that an unexpected spelling of one time does
+/// not make the whole listing unreadable.
+fn text<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<Value>::deserialize(deserializer)? {
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    })
 }
 
 /// One resource record of a zone as `zone/get_resource_records` returns it; other fields are
@@ -554,6 +596,41 @@ impl Api {
             ));
         }
         Ok(rrs)
+    }
+
+    /// The zone's `soa` object (see [`SoaTimes`]), from the same call that lists its records.
+    /// A success without the object is `Error::Protocol`.
+    pub(super) async fn soa(&self, zone: &DomainName) -> Result<SoaTimes, Error> {
+        let entry = self
+            .zone_call(Function::GetResourceRecords, zone, &Input::new(zone))
+            .await?;
+        entry
+            .soa
+            .ok_or_else(|| protocol("the provider's answer lacks the SOA times of the zone"))
+    }
+
+    /// `zone/update_soa` with both times, each as the API spells it. Sent once.
+    // Source: the reg.ru API 2 documentation, `zone/update_soa`
+    // (<https://www.reg.com/support/help/api2#zone_update_soa>), as the Perl SDK Regru-API 0.044
+    // mirrors it (`lib/Regru/API/Zone.pm`, `=head2 update_soa`): "Changes a cache settings for
+    // the SOA (start of authority) resource record", the parameters `ttl => '2h', # for the
+    // entire zone` and `minimum_ttl => '1h', # for the NXDOMAIN answers` next to `domains`.
+    // Observed against the live API of reg.ru on 2026-12-08 (probe `soa`): `ttl` `1h` was
+    // accepted, and both name servers then served every record of the zone, and the SOA, with
+    // 3600; `1d` set it back. Whether one time may be sent without the other is not documented;
+    // the client always sends both. The answer is read as every zone function's (2.3.2).
+    pub(super) async fn update_soa(
+        &self,
+        zone: &DomainName,
+        ttl: &str,
+        minimum_ttl: &str,
+    ) -> Result<(), Error> {
+        let mut input = Input::new(zone);
+        input.ttl = Some(ttl);
+        input.minimum_ttl = Some(minimum_ttl);
+        self.zone_call(Function::UpdateSoa, zone, &input)
+            .await
+            .map(drop)
     }
 
     /// Adds a TXT record with `text` at `sub` ("@" for the zone itself). Sent once.

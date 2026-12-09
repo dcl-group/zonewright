@@ -290,17 +290,24 @@ impl Provider for Regru {
             .await
     }
 
+    /// The two SOA times the API reports, the TTL of the zone and MINIMUM; every other field is
+    /// `None` (`soa.rs`).
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        Call::get_soa(zone)
+            .observe(self, || crate::soa::get_soa(self, zone))
+            .await
     }
 
+    /// Changes the TTL of the zone or MINIMUM, in whole hours or days (`soa.rs`). The TTL of the
+    /// zone is the TTL every record of the zone is served with: a change of it changes them all.
     async fn update_soa(
         &self,
         zone: &DomainName,
         update: &crate::record::SoaFields,
     ) -> Result<SetOutcome, Error> {
-        let _ = update;
-        Call::update_soa(zone).unsupported(self).await
+        Call::update_soa(zone)
+            .observe(self, || crate::soa::update_soa(self, zone, update))
+            .await
     }
 }
 

@@ -4944,3 +4944,289 @@ async fn porkbun_assumptions_steps_hold_against_the_mock() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }
+
+// ---- TXT strings kept, and what is not offered ---------------------------------------------------
+
+/// The owner name of the kept-reading tests.
+const KEPT: &str = "kept.example.org";
+
+/// A TXT record of the kept reading from its strings.
+fn kept(strings: &[&[u8]]) -> zonewright::CharacterStrings {
+    zonewright::CharacterStrings::new(strings.iter().map(|s| s.to_vec())).unwrap()
+}
+
+/// A TXT rrset of the kept reading at `name`.
+fn kept_set(name: &str, records: &[&[&[u8]]]) -> RrSet {
+    RrSet::new_txt_kept(dn(name), None, records.iter().map(|r| kept(r))).unwrap()
+}
+
+/// The `content` of the TXT records at `name`, sorted.
+fn kept_contents(mock: &PorkbunMock, name: &str) -> Vec<String> {
+    let mut contents: Vec<String> = mock
+        .control()
+        .records_at(name, "TXT")
+        .into_iter()
+        .map(|r| r.content)
+        .collect();
+    contents.sort();
+    contents
+}
+
+/// The published values of `name` and `rtype` as a DNS server would serve them, sorted.
+fn published_values(mock: &PorkbunMock, name: &str, rtype: &str) -> Vec<String> {
+    use zonewright_mock::changes::ChangeSource as _;
+    let mut values: Vec<String> = mock
+        .published()
+        .rrsets
+        .into_iter()
+        .filter(|c| c.name == name && c.rtype == rtype)
+        .flat_map(|c| c.rrset.map(|r| r.values).unwrap_or_default())
+        .collect();
+    values.sort();
+    values
+}
+
+/// The kept reading: records with their own strings are written string by string, read back
+/// in the kept reading equal and canonical, published as written, and `Unchanged` on a repeat
+/// with no write; the joined reading of the same records is their joined values; a change of
+/// the cuts alone is `Replaced`; the kept listing holds the set; a delete under `Matches`
+/// removes it.
+#[tokio::test]
+async fn porkbun_kept_txt_round_trip() {
+    let (mock, client) = setup().await;
+    let long = [b'x'; 255];
+    let set = kept_set(KEPT, &[&[b"part one", b"part two"], &[&long, &long, b"z"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let mut texts: Vec<String> = set
+        .records()
+        .iter()
+        .map(|r| r.as_str().to_owned())
+        .collect();
+    texts.sort();
+    assert_eq!(kept_contents(&mock, KEPT), texts);
+    assert_eq!(published_values(&mock, KEPT, "TXT"), texts);
+    let read = client
+        .get_rrset_with(
+            &zone(),
+            &dn(KEPT),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.txt_boundaries(), zonewright::TxtBoundaries::Kept);
+    assert!(read.same_records(&set), "{read:?}");
+    assert!(read.records().iter().all(RecordData::is_canonical));
+
+    let before = writes(&mock);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(writes(&mock), before);
+
+    let joined = client
+        .get_rrset(&zone(), &dn(KEPT), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(joined.txt_boundaries(), zonewright::TxtBoundaries::Joined);
+    assert!(
+        joined
+            .records()
+            .iter()
+            .any(|r| Txt::from_data(r).unwrap().as_bytes() == b"part onepart two")
+    );
+
+    let recut = kept_set(KEPT, &[&[b"part ", b"onepart two"], &[&long, &long, b"z"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &recut, Expect::Matches(&set))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let listing = client
+        .list_rrsets_with(&zone(), zonewright::TxtBoundaries::Kept)
+        .await
+        .unwrap();
+    let listed = listing
+        .rrsets
+        .iter()
+        .find(|s| s.name() == &dn(KEPT) && s.rtype() == RecordType::TXT)
+        .unwrap();
+    assert_eq!(listed.txt_boundaries(), zonewright::TxtBoundaries::Kept);
+    assert!(listed.same_records(&recut), "{listed:?}");
+
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &dn(KEPT), RecordType::TXT, Expect::Matches(&recut))
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert!(kept_contents(&mock, KEPT).is_empty());
+}
+
+/// A kept record with an empty string, alone or beside others, is refused after the read and
+/// before any write (the API refuses empty content, observed on 2026-12-07; an empty string
+/// beside others was not tried). A kept `Expect::Matches` against a joined write is
+/// `InvalidInput` before any request.
+#[tokio::test]
+async fn porkbun_kept_txt_refuses_unseen_forms() {
+    let (mock, client) = setup().await;
+    for records in [
+        &[&[b"a" as &[u8], b"", b"b"] as &[&[u8]]] as &[&[&[u8]]],
+        &[&[b""]],
+        &[&[b"a"], &[b"", b"x"]],
+    ] {
+        let set = kept_set(KEPT, records);
+        let before = writes(&mock);
+        let e = client
+            .set_rrset(&zone(), &set, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{set:?}: {e:?}");
+        assert_eq!(writes(&mock), before, "{set:?}");
+    }
+    assert!(kept_contents(&mock, KEPT).is_empty());
+
+    let joined = rr(KEPT, RecordType::TXT, None, &["\"ab\""]);
+    let kept = kept_set(KEPT, &[&[b"a", b"b"]]);
+    let requests = mock.log().len();
+    let e = client
+        .set_rrset(&zone(), &joined, Expect::Matches(&kept))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(mock.log().len(), requests);
+}
+
+/// Records another writer stored, read in the kept reading as the name servers serve them
+/// (each read agrees with what the mock publishes): quoted strings and bare words one by one, a
+/// quoted string of 256 octets as 255 and 1, unquoted content as one string without its end
+/// spaces and with its escapes read, cut at 255; an empty quoted string, whose serving was not
+/// observed, as non-canonical data. A joined value added next to them keeps them.
+#[tokio::test]
+async fn porkbun_kept_read_of_foreign_forms() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let contents = [
+        r#""one" bare "three""#.to_owned(),
+        format!("\"{}\"", "q".repeat(256)),
+        r"un\065quoted".to_owned(),
+        "w".repeat(300),
+        r#""a\999b""#.to_owned(),
+    ];
+    for content in &contents {
+        control.insert_record("example.org", KEPT, "TXT", content, 600);
+    }
+    let read = client
+        .get_rrset_with(
+            &zone(),
+            &dn(KEPT),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        read.records().iter().all(RecordData::is_canonical),
+        "{read:?}"
+    );
+    let mut texts: Vec<String> = read
+        .records()
+        .iter()
+        .map(|r| r.as_str().to_owned())
+        .collect();
+    texts.sort();
+    let mut expected: Vec<String> = [
+        kept(&[b"one", b"bare", b"three"]),
+        kept(&[&[b'q'; 255], b"q"]),
+        kept(&[b"unAquoted"]),
+        kept(&[&[b'w'; 255], &[b'w'; 45]]),
+        kept(&[&[b'a', 231, b'b']]),
+    ]
+    .iter()
+    .map(|k| k.to_data().unwrap().as_str().to_owned())
+    .collect();
+    expected.sort();
+    assert_eq!(texts, expected);
+    // What the mock publishes for the same records.
+    assert_eq!(published_values(&mock, KEPT, "TXT"), expected);
+
+    // An empty quoted string: not observed served, read as the content itself.
+    control.insert_record(
+        "example.org",
+        "empty.example.org",
+        "TXT",
+        r#""a" "" "b""#,
+        600,
+    );
+    let read = client
+        .get_rrset_with(
+            &zone(),
+            &dn("empty.example.org"),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!read.records()[0].is_canonical(), "{read:?}");
+    assert_eq!(read.records()[0].as_str(), r#""a" "" "b""#);
+
+    let before = kept_contents(&mock, KEPT);
+    client
+        .add_txt_value(&zone(), &dn(KEPT), &txt("added"), None)
+        .await
+        .unwrap();
+    let after = kept_contents(&mock, KEPT);
+    assert!(before.iter().all(|c| after.contains(c)), "{after:?}");
+    assert_eq!(after.len(), before.len() + 1);
+}
+
+/// The kept reading tells `"a" "b"` from `"ab"`, and a change of the cuts alone is a write
+/// (`common::kept`).
+#[tokio::test]
+async fn porkbun_kept_txt_tells_cuts_apart() {
+    let (_mock, client) = setup().await;
+    common::kept::tells_cuts_apart(&client, &zone(), "kept-cuts").await;
+}
+
+/// What Porkbun does not offer is `Unsupported` before any request: the SOA ("cannot be
+/// edited", not listed) and a write of the NS rrset at the zone apex (the default NS records
+/// cannot be edited).
+#[tokio::test]
+async fn porkbun_extras_not_offered_send_nothing() {
+    let (mock, client) = setup().await;
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    let update = zonewright::SoaFields {
+        minimum: Some(300),
+        ..zonewright::SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    let apex = rr("example.org", RecordType::NS, None, &["ns1.example.net."]);
+    let e = client
+        .set_rrset(&zone(), &apex, Expect::Matches(&apex))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::ApexNs)
+    );
+    assert!(mock.log().is_empty());
+}

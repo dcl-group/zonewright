@@ -316,7 +316,9 @@ impl Provider for Cloudflare {
     /// type list are listed too.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, || self.list_zone(zone))
+            .observe(self, || {
+                self.list_zone(zone, crate::record::TxtBoundaries::Joined)
+            })
             .await
     }
 
@@ -387,7 +389,7 @@ impl Provider for Cloudflare {
         txt: crate::record::TxtBoundaries,
     ) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .joined(self, txt, || Provider::list_rrsets(self, zone))
+            .observe(self, || self.list_zone(zone, txt))
             .await
     }
 
@@ -399,7 +401,9 @@ impl Provider for Cloudflare {
         txt: crate::record::TxtBoundaries,
     ) -> Result<Option<RrSet>, Error> {
         Call::get_rrset(zone, name, rtype)
-            .joined(self, txt, || Provider::get_rrset(self, zone, name, rtype))
+            .observe(self, || {
+                rrsets::get_per_record_with(self, zone, name, rtype, txt)
+            })
             .await
     }
 

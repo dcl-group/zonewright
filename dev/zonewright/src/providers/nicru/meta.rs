@@ -196,10 +196,18 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: true,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
-    txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
+    // Observed against the live API of nic.ru on 2026-12-07 and 2026-12-08 (the client's
+    // `records.rs`, note 3, "TXT strings kept"; design section 4.4): each `string` element is
+    // listed and served as one string. With limits: refused before any write are an empty
+    // string (code 4305), a string of 255 octets (one followed by another was served with an
+    // empty string after it), and a string with a space at its end or two in a row (rewritten
+    // by the API).
+    txt_boundaries: TxtBoundarySupport::Kept,
+    // The SOA record of the zone listing (documentation 4.5.1, 4.5.2 and 4.6.1; the client's
+    // `soa.rs`). Not offered: `update_soa`, since the `<soa>` element is documented as a request
+    // form only and no write of it is; the apex NS set (the commit checks NS targets, observed on
+    // 2026-12-06). No source says who moves the serial.
+    get_soa: true,
     update_soa: false,
     soa_fields: &[],
     soa_fields_by_plan: &[],

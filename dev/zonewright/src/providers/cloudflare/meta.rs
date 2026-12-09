@@ -78,9 +78,9 @@ const CAPABILITIES: Capabilities = Capabilities {
     // The types whose fields the provider's documentation or dns-update establish, or that were
     // observed against the live API, for reading and writing (the client's `records.rs`):
     // SSHFP, HTTPS and SVCB since a probe of 2026-12-08. The other types the API knows (CERT,
-    // DNSKEY, DS, LOC, NAPTR, OPENPGPKEY, SMIMEA, URI) appear in a listing only: the record model
-    // holds them in the generic form, which the client cannot turn into the API's fields. The
-    // API has no SOA record.
+    // DNSKEY, DS, LOC, NAPTR, OPENPGPKEY, SMIMEA, URI) appear in a listing only, as their
+    // formatted `content` (canonical where it parses, DS among them since decision 146): the
+    // client does not build their `data` objects. The API has no SOA record.
     record_types: TypeSet::Listed(&[
         RecordType::A,
         RecordType::AAAA,
@@ -125,9 +125,16 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
-    txt_boundaries: TxtBoundarySupport::NotKept,
+    // Observed against the live API of Cloudflare on 2026-12-06, 2026-12-07 and 2026-12-08 (the
+    // client's `records.rs`, "TXT strings kept"; design section 4.4): quoted strings are stored
+    // as sent and served as written, a string of 255 octets stays one. Refused before any write:
+    // a record with an empty string (the API refuses empty content, code 9007).
+    txt_boundaries: TxtBoundarySupport::Kept,
+    // Not offered by this version of the client: the zone's SOA settings
+    // (`PATCH /zones/{zone_id}/dns_settings`, documented) wait for a probe in a zone created
+    // for it and not delegated (design section 11.3), which decides the fields the API takes on
+    // the plan; no serial is reported. The apex NS set is the provider's: the assigned name servers "cannot be
+    // changed" (design section 11.3).
     get_soa: false,
     update_soa: false,
     soa_fields: &[],

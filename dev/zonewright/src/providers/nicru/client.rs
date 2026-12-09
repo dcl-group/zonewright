@@ -1399,7 +1399,11 @@ impl Provider for Nicru {
     /// other staged changes: the listing would show them as if they were published.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, || tracked(self, zone, || self.list_zone(zone)))
+            .observe(self, || {
+                tracked(self, zone, || {
+                    self.list_zone(zone, crate::record::TxtBoundaries::Joined)
+                })
+            })
             .await
     }
 
@@ -1466,7 +1470,7 @@ impl Provider for Nicru {
         txt: crate::record::TxtBoundaries,
     ) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .joined(self, txt, || Provider::list_rrsets(self, zone))
+            .observe(self, || tracked(self, zone, || self.list_zone(zone, txt)))
             .await
     }
 
@@ -1477,13 +1481,24 @@ impl Provider for Nicru {
         rtype: RecordType,
         txt: crate::record::TxtBoundaries,
     ) -> Result<Option<RrSet>, Error> {
+        let op = RecordOp::reading(self);
         Call::get_rrset(zone, name, rtype)
-            .joined(self, txt, || Provider::get_rrset(self, zone, name, rtype))
+            .observe(self, || {
+                tracked(self, zone, || {
+                    rrsets::get_per_record_with(&op, zone, name, rtype, txt)
+                })
+            })
             .await
     }
 
+    /// The SOA record of the zone listing (`soa.rs`).
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        let op = RecordOp::reading(self);
+        Call::get_soa(zone)
+            .observe(self, || {
+                tracked(self, zone, || crate::soa::get_soa(&op, zone))
+            })
+            .await
     }
 
     async fn update_soa(

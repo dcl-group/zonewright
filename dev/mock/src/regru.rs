@@ -107,6 +107,20 @@
 //! - the name servers served every record with a TTL of 86400, which is the TTL the mock
 //!   publishes.
 //!
+//! # The zone's SOA times
+//!
+//! The zone's `soa` object of `zone/get_resource_records` holds `ttl` and `minimum_ttl`, seeded
+//! with `1d` and `3h`, as listed on 2026-12-06. `zone/update_soa` (the documentation, as the Perl
+//! SDK Regru-API 0.044 mirrors it: `ttl` "for the entire zone", `minimum_ttl` "for the NXDOMAIN
+//! answers", next to `domains`) stores each of the two it is given as sent. Observed on
+//! 2026-12-08 (probe `soa`): `ttl` `1h` was accepted, and both name servers then served every
+//! record of the zone with 3600, and `1d` set it back. The mock publishes every record with the
+//! zone's `ttl` where it reads as `<n>h` or `<n>d`, and with 86400 otherwise. Invented: the
+//! answer of `zone/update_soa` (the entry of the domain with `result` `success`, as every zone
+//! function's), that it takes one time without the other, that it takes any text as a time
+//! unchecked, and that the listing states the new times at once. The SOA record itself is not
+//! published: its other fields were never read.
+//!
 //! # Invented
 //!
 //! Answers this mock invents because neither source says, each chosen so that a client cannot
@@ -177,6 +191,7 @@
 //! name servers ([`Seed::foreign_ns_zones`]) or not on the account. [`Control::reset`] returns
 //! the mock to its seed.
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -200,6 +215,10 @@ const TEXT_MAX: usize = 1024;
 
 /// The TTL the provider's name servers were observed to serve every record with.
 const SERVED_TTL: u32 = 86_400;
+
+/// The zone's `soa` times as listed on 2026-12-06, which every zone starts with.
+const SOA_TTL: &str = "1d";
+const SOA_MINIMUM_TTL: &str = "3h";
 
 /// The `service_id` of every domain of the mock.
 const SERVICE_ID: &str = "12345";
@@ -272,6 +291,8 @@ struct Inner {
     calls: Vec<Call>,
     quoted: bool,
     loose_removal: bool,
+    /// The `soa` object of each zone that has been changed: `ttl` and `minimum_ttl`.
+    soa: BTreeMap<String, (String, String)>,
 }
 
 impl Inner {
@@ -284,7 +305,29 @@ impl Inner {
             calls: Vec::new(),
             quoted: false,
             loose_removal: false,
+            soa: BTreeMap::new(),
         }
+    }
+
+    /// The `soa` times of `zone`: `ttl` and `minimum_ttl`.
+    fn soa_of(&self, zone: &str) -> (String, String) {
+        self.soa
+            .get(zone)
+            .cloned()
+            .unwrap_or_else(|| (SOA_TTL.to_owned(), SOA_MINIMUM_TTL.to_owned()))
+    }
+
+    /// The TTL the records of `zone` are published with: the zone's `ttl` where it reads as
+    /// hours or days, [`SERVED_TTL`] otherwise (module documentation).
+    fn served_ttl(&self, zone: &str) -> u32 {
+        let (ttl, _) = self.soa_of(zone);
+        let hours = ttl.strip_suffix('h').map(|n| (n, 3600));
+        let days = ttl.strip_suffix('d').map(|n| (n, 86_400));
+        hours
+            .or(days)
+            .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|(n, unit)| n.parse::<u32>().ok()?.checked_mul(unit))
+            .unwrap_or(SERVED_TTL)
     }
 
     /// What a DNS server for the mock's zones would answer (module documentation).
@@ -327,7 +370,8 @@ impl Inner {
                 "SRV" => format!("{} {}", record.prio, record.content),
                 _ => record.content.clone(),
             };
-            out.record(&record.zone, &name, &record.rtype, Some(SERVED_TTL), value);
+            let ttl = self.served_ttl(&record.zone);
+            out.record(&record.zone, &name, &record.rtype, Some(ttl), value);
         }
         out
     }
@@ -540,6 +584,20 @@ impl Control {
             inner
                 .records
                 .retain(|r| !(r.zone == zone && r.sub == sub && r.rtype == rtype));
+        });
+    }
+
+    /// The `soa` times of `zone`, `ttl` and `minimum_ttl`, as the listing states them.
+    pub fn soa(&self, zone: &str) -> (String, String) {
+        lock(&self.state).soa_of(zone)
+    }
+
+    /// Sets the `soa` times of `zone` directly, as another writer would; nothing is checked.
+    pub fn set_soa(&self, zone: &str, ttl: &str, minimum_ttl: &str) {
+        self.change(|inner| {
+            inner
+                .soa
+                .insert(zone.to_owned(), (ttl.to_owned(), minimum_ttl.to_owned()));
         });
     }
 
@@ -787,6 +845,7 @@ fn required(function: &str) -> Option<&'static [&'static str]> {
         "zone/add_https" => &["subdomain", "priority", "target", "value"],
         "zone/add_svcb" => &[],
         "zone/remove_record" => &["subdomain", "record_type"],
+        "zone/update_soa" => &[],
         _ => return None,
     })
 }
@@ -1144,10 +1203,21 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
                 rr
             });
             let rrs: Vec<Value> = own.chain(held).collect();
+            let (ttl, minimum_ttl) = s.soa_of(dname);
             return Ok(json!({
                 "rrs": rrs, "servtype": "domain",
-                "soa": {"minimum_ttl": "3h", "ttl": "1d"},
+                "soa": {"minimum_ttl": minimum_ttl, "ttl": ttl},
             }));
+        }
+        "zone/update_soa" => {
+            let (mut ttl, mut minimum_ttl) = s.soa_of(dname);
+            if let Some(given) = input.get("ttl").and_then(Value::as_str) {
+                ttl = given.to_owned();
+            }
+            if let Some(given) = input.get("minimum_ttl").and_then(Value::as_str) {
+                minimum_ttl = given.to_owned();
+            }
+            s.soa.insert(dname.to_owned(), (ttl, minimum_ttl));
         }
         _ => {}
     }

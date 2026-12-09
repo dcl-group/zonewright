@@ -6304,3 +6304,310 @@ async fn cloudflare_provider_default_ttl() {
         assert_eq!(control.records_of(&owner, "A")[0].ttl, sent, "{ttl}");
     }
 }
+
+// ---- TXT strings kept, and what is not offered ---------------------------------------------------
+
+/// A TXT record of the kept reading from its strings.
+fn kept(strings: &[&[u8]]) -> zonewright::CharacterStrings {
+    zonewright::CharacterStrings::new(strings.iter().map(|s| s.to_vec())).unwrap()
+}
+
+/// A TXT rrset of the kept reading at `name`.
+fn kept_set(name: &str, records: &[&[&[u8]]]) -> RrSet {
+    RrSet::new_txt_kept(dn(name), None, records.iter().map(|r| kept(r))).unwrap()
+}
+
+/// The published values of `name` and `rtype` as a DNS server would serve them.
+fn published_values(mock: &CloudflareMock, name: &str, rtype: &str) -> Vec<String> {
+    use zonewright_mock::changes::ChangeSource as _;
+    let mut values: Vec<String> = mock
+        .published()
+        .rrsets
+        .into_iter()
+        .filter(|c| c.name == name && c.rtype == rtype)
+        .flat_map(|c| c.rrset.map(|r| r.values).unwrap_or_default())
+        .collect();
+    values.sort();
+    values
+}
+
+/// The kept reading: a set of records with their own strings is written string by string
+/// (`"part one" "part two"`, a string of exactly 255 octets followed by another), read back in
+/// the kept reading equal and canonical, published as written, and `Unchanged` on a repeat with
+/// no write; the joined reading of the same records is their joined values. A change of the
+/// cuts alone is a change (`Replaced`); `Expect::Matches` holds in the kept reading; the listing
+/// in the kept reading holds the set; the delete under `Matches` removes it.
+#[tokio::test]
+async fn cloudflare_kept_txt_round_trip() {
+    let (mock, client) = setup().await;
+    let long = [b'x'; 255];
+    let set = kept_set(REC, &[&[b"part one", b"part two"], &[&long, b"tail"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let mut contents: Vec<String> = mock
+        .control()
+        .records_of(REC, "TXT")
+        .into_iter()
+        .map(|r| r.content)
+        .collect();
+    contents.sort();
+    let long_text = "x".repeat(255);
+    assert_eq!(
+        contents,
+        [
+            "\"part one\" \"part two\"".to_owned(),
+            format!("\"{long_text}\" \"tail\""),
+        ]
+    );
+    let read = client
+        .get_rrset_with(
+            &zone(),
+            &dn(REC),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.txt_boundaries(), zonewright::TxtBoundaries::Kept);
+    assert!(read.same_records(&set), "{read:?}");
+    assert!(read.records().iter().all(RecordData::is_canonical));
+    // What the name servers would serve: the strings as written.
+    let mut texts: Vec<String> = set
+        .records()
+        .iter()
+        .map(|r| r.as_str().to_owned())
+        .collect();
+    texts.sort();
+    assert_eq!(published_values(&mock, REC, "TXT"), texts);
+
+    let before = record_writes(&mock);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(record_writes(&mock), before);
+
+    // The joined reading of the same records.
+    let joined = client
+        .get_rrset(&zone(), &dn(REC), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(joined.txt_boundaries(), zonewright::TxtBoundaries::Joined);
+    let mut values: Vec<Vec<u8>> = joined
+        .records()
+        .iter()
+        .map(|r| Txt::from_data(r).unwrap().as_bytes().to_vec())
+        .collect();
+    values.sort();
+    let mut long_tail = long.to_vec();
+    long_tail.extend_from_slice(b"tail");
+    assert_eq!(values, [b"part onepart two".to_vec(), long_tail]);
+
+    // A change of the cuts alone.
+    let recut = kept_set(REC, &[&[b"part ", b"onepart two"], &[&long, b"tail"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &recut, Expect::Matches(&set))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let read = client
+        .get_rrset_with(
+            &zone(),
+            &dn(REC),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.same_records(&recut), "{read:?}");
+
+    let listing = client
+        .list_rrsets_with(&zone(), zonewright::TxtBoundaries::Kept)
+        .await
+        .unwrap();
+    let listed = listing
+        .rrsets
+        .iter()
+        .find(|s| s.name() == &dn(REC) && s.rtype() == RecordType::TXT)
+        .unwrap();
+    assert_eq!(listed.txt_boundaries(), zonewright::TxtBoundaries::Kept);
+    assert!(listed.same_records(&recut));
+
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &dn(REC), RecordType::TXT, Expect::Matches(&recut))
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert!(mock.control().records_of(REC, "TXT").is_empty());
+}
+
+/// A kept record with an empty string, alone or beside others, is refused after the read and
+/// before any write: the API refuses empty content (code 9007, observed on 2026-12-07), and an
+/// empty string beside others was not tried. A kept `Expect::Matches` against a joined write is
+/// `InvalidInput` before any request.
+#[tokio::test]
+async fn cloudflare_kept_txt_refuses_unseen_forms() {
+    let (mock, client) = setup().await;
+    for records in [
+        &[&[b"a" as &[u8], b"", b"b"] as &[&[u8]]] as &[&[&[u8]]],
+        &[&[b""]],
+        &[&[b"a"], &[b"", b"x"]],
+    ] {
+        let set = kept_set(REC, records);
+        let before = record_writes(&mock);
+        let e = client
+            .set_rrset(&zone(), &set, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{set:?}: {e:?}");
+        assert_eq!(record_writes(&mock), before, "{set:?}");
+    }
+    assert!(mock.control().records_of(REC, "TXT").is_empty());
+
+    let joined = rrset(REC, RecordType::TXT, None, &["\"ab\""]);
+    let kept = kept_set(REC, &[&[b"a", b"b"]]);
+    let requests = mock.log().len();
+    let e = client
+        .set_rrset(&zone(), &joined, Expect::Matches(&kept))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(mock.log().len(), requests);
+}
+
+/// Records another writer stored, read in the kept reading as the name servers serve them:
+/// quoted strings one by one (with escapes in the API's normal form), a quoted string of 300
+/// octets as the API stores it (255 and 45), unquoted content as one string with its escapes
+/// read, content that is not a sequence of quoted strings (`"a" b`) as one string of its text,
+/// and unquoted content over 255 octets, whose cuts were not observed, as non-canonical data.
+/// The joined reading of each is its joined value; a joined write next to them keeps them.
+#[tokio::test]
+async fn cloudflare_kept_read_of_foreign_forms() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    // Each content as the API stores it (its normal form: a quoted string of 300 octets as 255
+    // and 45, observed on 2026-12-07; `"\999"` as `"\231"`, observed on 2026-12-08).
+    let long = "y".repeat(300);
+    for content in [
+        r#""one" "two""#.to_owned(),
+        format!("\"{}\" \"{}\"", "z".repeat(255), "z".repeat(45)),
+        r"un\065quoted".to_owned(),
+        r#""a" b"#.to_owned(),
+        r#""caf\195\169" "\231""#.to_owned(),
+        long.clone(),
+    ] {
+        control.insert_record("example.org", REC, "TXT", &content, 300);
+    }
+    let read = client
+        .get_rrset_with(
+            &zone(),
+            &dn(REC),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut texts: Vec<String> = read
+        .records()
+        .iter()
+        .map(|r| r.as_str().to_owned())
+        .collect();
+    texts.sort();
+    let mut expected: Vec<String> = [
+        kept(&[b"one", b"two"]),
+        kept(&[&[b'z'; 255], &[b'z'; 45]]),
+        kept(&[b"unAquoted"]),
+        kept(&[br#""a" b"#]),
+        kept(&[b"caf\xc3\xa9", &[231]]),
+    ]
+    .iter()
+    .map(|k| k.to_data().unwrap().as_str().to_owned())
+    .collect();
+    expected.push(long.clone());
+    expected.sort();
+    assert_eq!(texts, expected);
+    let raw = read.records().iter().find(|r| r.as_str() == long).unwrap();
+    assert!(!raw.is_canonical());
+
+    // The joined reading: every canonical record joined.
+    let joined = client
+        .get_rrset(&zone(), &dn(REC), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        joined
+            .records()
+            .iter()
+            .filter(|r| r.is_canonical())
+            .any(|r| Txt::from_data(r).unwrap().as_bytes() == b"onetwo")
+    );
+
+    // A joined value added next to them: the foreign records stay as they are.
+    let before: Vec<String> = control
+        .records_of(REC, "TXT")
+        .into_iter()
+        .map(|r| r.content)
+        .collect();
+    client
+        .add_txt_value(&zone(), &dn(REC), &txt("added"), None)
+        .await
+        .unwrap();
+    let after: Vec<String> = control
+        .records_of(REC, "TXT")
+        .into_iter()
+        .map(|r| r.content)
+        .collect();
+    assert!(before.iter().all(|c| after.contains(c)), "{after:?}");
+    assert_eq!(after.len(), before.len() + 1);
+}
+
+/// The kept reading tells `"a" "b"` from `"ab"`, and a change of the cuts alone is a write
+/// (`common::kept`).
+#[tokio::test]
+async fn cloudflare_kept_txt_tells_cuts_apart() {
+    let (_mock, client) = setup().await;
+    common::kept::tells_cuts_apart(&client, &zone(), "kept-cuts").await;
+}
+
+/// What Cloudflare does not offer in this version is `Unsupported` before any request: the
+/// SOA (its zone settings wait for a probe) and a write of the NS rrset at the zone apex (the
+/// assigned name servers cannot be changed).
+#[tokio::test]
+async fn cloudflare_extras_not_offered_send_nothing() {
+    let (mock, client) = setup().await;
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    let update = zonewright::SoaFields {
+        minimum: Some(300),
+        ..zonewright::SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    let apex = rrset("example.org", RecordType::NS, None, &["ns1.example.net."]);
+    let e = client
+        .set_rrset(&zone(), &apex, Expect::Matches(&apex))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::ApexNs)
+    );
+    assert!(mock.log().is_empty());
+}

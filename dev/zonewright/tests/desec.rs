@@ -4491,3 +4491,99 @@ async fn desec_assumptions_steps_hold_against_the_mock() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }
+
+// ---- What is not offered -------------------------------------------------------------------------
+
+/// What deSEC does not offer is `Unsupported` before any request (the kept reading was never observed there, and the SOA "cannot be read or written through this interface"): the kept reading of
+/// TXT (with the part `TxtBoundariesKept` where the operation itself is offered), `get_soa`,
+/// `update_soa`, and a write of the NS rrset at the zone apex (with the part `ApexNs` where NS
+/// can be written, `UnsupportedRecordType` where it cannot).
+#[tokio::test]
+async fn desec_extras_not_offered_send_nothing() {
+    use zonewright::{Operation, OperationPart, TxtBoundaries};
+    let (mock, client) = setup().await;
+    let caps = &zonewright::ProviderId::Desec.meta().capabilities;
+    assert!(!caps.keeps_txt_boundaries());
+    assert!(!caps.get_soa && !caps.update_soa && caps.soa_fields.is_empty());
+    assert!(!caps.apex_ns.is_writable());
+    let zone = zone();
+    let name = zone.prepend("kept").unwrap();
+    let kept_part = |op: Operation| {
+        caps.supports(op)
+            .then_some(OperationPart::TxtBoundariesKept)
+    };
+    let e = client
+        .get_rrset_with(
+            &zone,
+            &name,
+            zonewright::RecordType::TXT,
+            TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    assert_eq!(e.unsupported_part(), kept_part(Operation::GetRrset));
+    let e = client
+        .list_rrsets_with(&zone, TxtBoundaries::Kept)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    assert_eq!(e.unsupported_part(), kept_part(Operation::ListRrsets));
+    let kept = zonewright::RrSet::new_txt_kept(
+        name.clone(),
+        None,
+        [zonewright::CharacterStrings::new(["a", "b"]).unwrap()],
+    )
+    .unwrap();
+    if caps.set_rrset && caps.can_write(zonewright::RecordType::TXT) {
+        let e = client
+            .set_rrset(&zone, &kept, zonewright::Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.unsupported_part(), Some(OperationPart::TxtBoundariesKept));
+    }
+    if caps.delete_rrset && caps.can_write(zonewright::RecordType::TXT) {
+        let e = client
+            .delete_rrset(
+                &zone,
+                &name,
+                zonewright::RecordType::TXT,
+                zonewright::Expect::Matches(&kept),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.unsupported_part(), Some(OperationPart::TxtBoundariesKept));
+    }
+    let e = client.get_soa(&zone).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    assert_eq!(e.unsupported_part(), None);
+    let update = zonewright::SoaFields {
+        minimum: Some(300),
+        ..zonewright::SoaFields::default()
+    };
+    let e = client.update_soa(&zone, &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    assert_eq!(e.unsupported_part(), None);
+    if caps.set_rrset {
+        let apex = zonewright::RrSet::new(
+            zone.clone(),
+            zonewright::RecordType::NS,
+            None,
+            [
+                zonewright::RecordData::parse(zonewright::RecordType::NS, "ns1.example.net.")
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let e = client
+            .set_rrset(&zone, &apex, zonewright::Expect::Matches(&apex))
+            .await
+            .unwrap_err();
+        if caps.can_write(zonewright::RecordType::NS) {
+            assert_eq!(e.unsupported_part(), Some(OperationPart::ApexNs), "{e:?}");
+        } else {
+            assert_eq!(e.kind(), ErrorKind::UnsupportedRecordType, "{e:?}");
+        }
+    }
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+}

@@ -237,6 +237,21 @@
 //! not XML characters and which the API refuses. `&`, `<`, `>` and `'` go through the same XML
 //! escaping as `"` (`&amp;`, `&lt;`, `&gt;`, `&apos;`), each observed to be stored as the
 //! character.
+//!
+//! TXT strings kept (`TxtBoundaries::Kept`, design section 4.4), with limits. A kept write sends
+//! each string of the record as one `string` element (two elements were listed and served as two
+//! strings, observed on 2026-12-07). Refused with `Error::InvalidInput` after the read and
+//! before any write ([`kept_txt_strings`]), besides the forms the joined reading refuses: an
+//! empty string (refused by the API, `409`, code 4305), a string of 255 octets (one followed by
+//! another was served with an empty string between them, observed on 2026-12-08; one alone or
+//! last was not tried), and a string that ends with a space or holds two spaces in a row (the
+//! API rewrites them; tab, line feed and carriage return are control characters, refused as
+//! above). A kept read ([`read_record_with`]) takes each `string` element as one string, one
+//! over 255 octets as its cuts of 255 (one of 300 octets was served as 255 and 45, one of 1000
+//! as 255, 255, 255 and 235, observed on 2026-12-07 and 2026-12-08); a record with an element
+//! whose length is a multiple of 255 octets reads as non-canonical data (its text joined), since
+//! the empty string served after such an element was seen once, for one shape.
+//!
 //! (4) The crate has no canonical text for these types (design section 4.7); a listing carries
 //! them as non-canonical data and they are not among `record_types`. Observed against the live API
 //! of nic.ru on 2026-12-07 (a probe of plain requests): HINFO, NAPTR and RP records in the shapes
@@ -272,7 +287,8 @@ use crate::meta::Capabilities;
 use crate::name::{DomainName, TargetName};
 use crate::provider::{SkipReason, ZoneListing};
 use crate::record::{
-    Caa, Mx, RecordData, RecordType, RrsetTtl, Srv, Ttl, Txt, TxtDialect, singleton,
+    Caa, CharacterStrings, Mx, RecordData, RecordType, RrsetTtl, Srv, Ttl, Txt, TxtBoundaries,
+    TxtDialect, singleton,
 };
 use crate::redact::Detail;
 use crate::rrsets::{
@@ -456,6 +472,54 @@ fn read_other(fields: &[Option<String>]) -> RecordData {
     RecordData::non_canonical(&composed(fields))
 }
 
+/// A value as the API listed it, in the TXT reading `txt`: [`read_record`] except for TXT in the
+/// kept reading (module documentation, note 3, "TXT strings kept").
+pub(super) fn read_record_with(
+    rtype: RecordType,
+    rr: &Rr,
+    zone: &DomainName,
+    txt: TxtBoundaries,
+) -> RecordData {
+    if rtype == RecordType::TXT && txt == TxtBoundaries::Kept {
+        read_txt_kept(rr)
+    } else {
+        read_record(rtype, rr, zone)
+    }
+}
+
+/// TXT in the kept reading: each `string` element one string, one over 255 octets as its cuts
+/// of 255; non-canonical (the strings joined) for an element whose length is a multiple of 255
+/// octets, an empty one, or more than a record holds (module documentation, note 3).
+// Observed against the live API of nic.ru on 2026-12-07 and 2026-12-08 (module documentation,
+// note 3): two elements served as two strings; 300 and 1000 octets in one element served in cuts
+// of 255; 255 octets followed by ` second` served with an empty string between them.
+fn read_txt_kept(rr: &Rr) -> RecordData {
+    let joined = || RecordData::non_canonical(rr.txt.as_deref().unwrap_or_default());
+    let Some(strings) = rr.strings.as_deref() else {
+        return joined();
+    };
+    if strings
+        .iter()
+        .any(|s| s.is_empty() || s.len() % STRING_MAX == 0)
+    {
+        return joined();
+    }
+    match strings {
+        // One string of at most 254 octets: the text itself, the `Raw` rule.
+        [one] if one.len() < STRING_MAX => {
+            RecordData::from_provider_kept(RecordType::TXT, one, None, TXT_READ)
+        }
+        _ => CharacterStrings::new(
+            strings
+                .iter()
+                .flat_map(|s| s.as_bytes().chunks(STRING_MAX).map(<[u8]>::to_vec)),
+        )
+        .ok()
+        .and_then(|kept| kept.to_data().ok())
+        .unwrap_or_else(joined),
+    }
+}
+
 /// TXT: the `string` elements joined, read with the `Raw` rule.
 // Source: Docs 4.6.9 (`<txt>(<string>text</string>)+</txt>`); module documentation, note 3.
 fn read_txt(rr: &Rr) -> RecordData {
@@ -483,6 +547,19 @@ impl Encoded {
             Encoded::Strings(strings) => Content::Strings(strings),
         }
     }
+}
+
+/// The API's content for a canonical value of `rtype` in the TXT reading `txt`: [`encode`],
+/// except that a TXT record of the kept reading is written string by string
+/// ([`kept_txt_strings`]).
+fn encode_with(rtype: RecordType, data: &RecordData, txt: TxtBoundaries) -> Option<Encoded> {
+    if rtype == RecordType::TXT && txt == TxtBoundaries::Kept {
+        if !data.is_canonical() {
+            return None;
+        }
+        return kept_txt_strings(data).map(Encoded::Strings);
+    }
+    encode(rtype, data)
 }
 
 /// The API's content for a canonical value of `rtype`, or `None` when the client cannot send it
@@ -565,6 +642,30 @@ fn write_caa(data: &RecordData) -> Option<Encoded> {
 fn write_txt(data: &RecordData) -> Option<Encoded> {
     let txt = Txt::from_data(data).ok()?;
     Some(Encoded::Strings(txt_strings(&txt)?))
+}
+
+/// The strings of a TXT record of the kept reading, each the literal text of one `string`
+/// element; `None` for a record outside the forms established (module documentation, note 3,
+/// "TXT strings kept"): text that is not UTF-8, a character [`writable_char`] refuses, an empty
+/// string, one of 255 octets, one that ends with a space or holds two spaces in a row, or more
+/// than [`VALUE_MAX`] octets in all.
+pub(super) fn kept_txt_strings(data: &RecordData) -> Option<Vec<String>> {
+    let kept = CharacterStrings::from_data(data).ok()?;
+    if kept.joined().as_bytes().len() > VALUE_MAX {
+        return None;
+    }
+    kept.strings()
+        .iter()
+        .map(|string| {
+            let text = std::str::from_utf8(string).ok()?;
+            let writable = !text.is_empty()
+                && text.len() < STRING_MAX
+                && !text.ends_with(' ')
+                && !text.contains("  ")
+                && text.chars().all(writable_char);
+            writable.then(|| text.to_owned())
+        })
+        .collect()
 }
 
 /// Whether `c` can be written in a `string` element (module documentation, note 3): not a
@@ -701,6 +802,8 @@ pub(super) struct RecordOp<'a> {
     zone_guard: Mutex<Option<NameGuard>>,
     service: Mutex<Option<String>>,
     progress: Mutex<Progress>,
+    /// The TXT reading of the operation's read, in which its writes encode TXT records.
+    txt: Mutex<TxtBoundaries>,
 }
 
 impl<'a> RecordOp<'a> {
@@ -711,7 +814,18 @@ impl<'a> RecordOp<'a> {
             zone_guard: Mutex::new(None),
             service: Mutex::new(None),
             progress: Mutex::new(Progress::default()),
+            txt: Mutex::new(TxtBoundaries::Joined),
         }
+    }
+
+    /// The TXT reading of the operation's read.
+    fn txt_reading(&self) -> TxtBoundaries {
+        *self.txt.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// [`encode_with`] in the reading of the operation's read.
+    fn encode(&self, rtype: RecordType, data: &RecordData) -> Option<Encoded> {
+        encode_with(rtype, data, self.txt_reading())
     }
 
     /// An operation that only reads.
@@ -861,7 +975,7 @@ impl RrsetBase for RecordOp<'_> {
     }
 
     fn can_send(&self, rtype: RecordType, data: &RecordData) -> bool {
-        encode(rtype, data).is_some()
+        self.encode(rtype, data).is_some()
     }
 }
 
@@ -878,6 +992,18 @@ impl PerRecord for RecordOp<'_> {
         name: &DomainName,
         rtype: RecordType,
     ) -> Result<RecordsRead<String, Neighbors>, Error> {
+        self.read_with(zone, name, rtype, TxtBoundaries::Joined)
+            .await
+    }
+
+    async fn read_with(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> Result<RecordsRead<String, Neighbors>, Error> {
+        *self.txt.lock().unwrap_or_else(PoisonError::into_inner) = txt;
         self.lock_zone(zone).await?;
         let target = self.client.resolve_zone(zone).await?;
         self.client
@@ -909,7 +1035,7 @@ impl PerRecord for RecordOp<'_> {
         let records = records
             .into_iter()
             .map(|rr| Stored {
-                data: read_record(rtype, &rr, zone),
+                data: read_record_with(rtype, &rr, zone, txt),
                 // The API documents no disabled records.
                 enabled: true,
                 ttl: read_ttl(rr.ttl),
@@ -931,7 +1057,7 @@ impl PerRecord for RecordOp<'_> {
         data: &RecordData,
         ttl: SetTtl,
     ) -> Result<(), Error> {
-        let encoded = encode(rtype, data).ok_or_else(not_sendable)?;
+        let encoded = self.encode(rtype, data).ok_or_else(not_sendable)?;
         let owner = owner(name, zone)?;
         if rtype == RecordType::SRV && !srv_owner(owner) {
             return Err(Error::InvalidInput {
@@ -981,7 +1107,7 @@ impl PerRecord for RecordOp<'_> {
         // (CNAME, DNAME) the deletion is staged first, so that the zone never holds two staged
         // records of the type at the name (design section 3.4); for other types the new record
         // goes first, as the record layer orders a replacement.
-        if encode(rtype, &record.data).is_none() {
+        if self.encode(rtype, &record.data).is_none() {
             return Err(Error::InvalidInput {
                 detail: Detail::constant(
                     "the TTL of a record whose value this client cannot write cannot be changed",
@@ -1050,10 +1176,15 @@ fn shown(rtype: RecordType) -> bool {
 }
 
 impl Nicru {
-    /// `list_rrsets`: every record of the zone, grouped by owner name and type, under the zone
-    /// lock and only while the zone has no staged changes (module documentation).
-    pub(super) async fn list_zone(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
-        rrsets::check_list(&RecordOp::reading(self), zone)?;
+    /// `list_rrsets` in the TXT reading `txt`: every record of the zone, grouped by owner name
+    /// and type, under the zone lock and only while the zone has no staged changes (module
+    /// documentation).
+    pub(super) async fn list_zone(
+        &self,
+        zone: &DomainName,
+        txt: TxtBoundaries,
+    ) -> Result<ZoneListing, Error> {
+        rrsets::check_list_with(&RecordOp::reading(self), zone, txt)?;
         let _zone_guard = self.state().zone_locks.lock(zone).await?;
         let target = self.resolve_zone(zone).await?;
         self.settle_leftovers(zone, &target, true).await?;
@@ -1083,10 +1214,10 @@ impl Nicru {
             // The smallest TTL of the set (design section 3.6, `TtlSupport::PerRecord`).
             group.ttl = RrsetTtl::of_records([group.ttl, ttl]);
             if let Some(rtype) = rtype.filter(|&t| shown(t)) {
-                group.records.push(read_record(rtype, rr, zone));
+                group.records.push(read_record_with(rtype, rr, zone, txt));
             }
         }
-        let mut out = Listing::new(zone);
+        let mut out = Listing::new_with(zone, txt);
         for group in groups.into_values() {
             let type_name = group
                 .rtype
@@ -1135,6 +1266,7 @@ mod tests {
             rtype: rtype.into(),
             ttl: None,
             txt: txt.map(str::to_owned),
+            strings: txt.map(|t| vec![t.to_owned()]),
             fields: fields.iter().map(|f| f.map(str::to_owned)).collect(),
         }
     }

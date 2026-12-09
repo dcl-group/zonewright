@@ -84,8 +84,9 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // Not offered (design section 11.3): the API has `/update` only (the client's
+    // `api.rs`), so there is no TXT record to read in the kept reading, no SOA and no apex NS
+    // rrset.
     txt_boundaries: TxtBoundarySupport::NotKept,
     get_soa: false,
     update_soa: false,

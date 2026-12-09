@@ -121,8 +121,10 @@
 //! record at the same name" (2026-12-08): to the provider an ALIAS is a CNAME, which the client
 //! writes as such, and the record layer's rules for a CNAME next to other data do not cover the
 //! pseudo-type. A DS record was refused at a name that is not a delegation (2026-12-07) and
-//! stored and served at one (2026-12-08); the record model has no text form of its own for DS
-//! (only the generic `\# <length> <hex>`), so the client cannot build its `content`.
+//! stored and served at one (2026-12-08). A listed DS record reads as canonical DS data where its
+//! `content` parses (the record model has a DS form of its own, design decision 146); the client
+//! does not write DS, which is not among `record_types`: the `content` that probe sent is not
+//! recorded, so its form at the API is not established.
 //!
 //! Observed against the live API of Porkbun on 2026-12-07 (`live_porkbun_assumptions`): in a
 //! zone delegated to the provider, `/dns/retrieve` listed an NS rrset at the apex of four
@@ -185,6 +187,24 @@
 //! which the API refuses. Every octet outside printable ASCII goes as `\DDD`, the form observed
 //! to be served as the octet (the octet 0 as well: `"a\000b"` was stored and served on
 //! 2026-12-08).
+//!
+//! # TXT strings kept
+//!
+//! The kept reading (`TxtBoundaries::Kept`, design section 4.4) is offered: `"part one" "part
+//! two"` was stored and served as two character-strings, and `"a" b "c"` as three (observed on
+//! 2026-12-07). A kept write sends the canonical text of the record, its strings quoted one by
+//! one, as a joined write does. A kept read ([`read_txt_strings`]) takes content as the name
+//! servers were seen to serve it: in content that starts with a quote, each quoted string and
+//! each bare word is a string, a quoted string over 255 octets in cuts of 255 (a quoted string of
+//! 256 octets was served as 255 and 1); unquoted content is one string without the spaces at its
+//! ends, in cuts of 255 (300 octets were served as 255 and 45, 255 as one); escapes as in the
+//! joined reading. Read as non-canonical data, since how they are served was not observed: an
+//! empty quoted string, and a bare word over 255 octets in quoted content.
+//!
+//! Refused with `Error::InvalidInput` after the read and before any write
+//! ([`sendable_txt_data`]): a record with an empty string, alone or beside others. Empty content
+//! and `""` were refused (observed on 2026-12-07); an empty string beside others was not
+//! tried.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -196,7 +216,8 @@ use crate::meta::Capabilities;
 use crate::name::{DomainName, TargetName};
 use crate::provider::ZoneListing;
 use crate::record::{
-    Caa, Mx, RecordData, RecordType, RrsetTtl, Srv, SvcParam, Svcb, Tlsa, Ttl, Txt, TxtDialect,
+    Caa, CharacterStrings, Mx, RecordData, RecordType, RrsetTtl, Srv, SvcParam, Svcb, Tlsa, Ttl,
+    Txt, TxtBoundaries, TxtDialect,
 };
 use crate::redact::Detail;
 use crate::rrsets::{
@@ -231,7 +252,18 @@ pub(super) fn read_txt(content: &str) -> Option<Txt> {
 
 /// Quoted strings and bare words separated by whitespace, concatenated; `None` when a quoted
 /// string has no closing quote.
-fn read_tokens(mut rest: &[u8]) -> Option<Vec<u8>> {
+fn read_tokens(rest: &[u8]) -> Option<Vec<u8>> {
+    Some(
+        tokens(rest)?
+            .into_iter()
+            .flat_map(|(data, _)| data)
+            .collect(),
+    )
+}
+
+/// Quoted strings and bare words separated by whitespace, each with its escapes read and
+/// whether it was quoted; `None` when a quoted string has no closing quote.
+fn tokens(mut rest: &[u8]) -> Option<Vec<(Vec<u8>, bool)>> {
     let mut out = Vec::new();
     loop {
         let Some(start) = rest.iter().position(|b| !b.is_ascii_whitespace()) else {
@@ -243,7 +275,7 @@ fn read_tokens(mut rest: &[u8]) -> Option<Vec<u8>> {
             // The closing quote must be there.
             let after = quoted.get(used..)?;
             let after = after.strip_prefix(b"\"")?;
-            out.extend(data);
+            out.push((data, true));
             rest = after;
         } else {
             let end = token
@@ -251,10 +283,37 @@ fn read_tokens(mut rest: &[u8]) -> Option<Vec<u8>> {
                 .position(u8::is_ascii_whitespace)
                 .unwrap_or(token.len());
             let (word, after) = token.split_at(end);
-            out.extend(unescape(word, None).0);
+            out.push((unescape(word, None).0, false));
             rest = after;
         }
     }
+}
+
+/// The strings of TXT `content` as the provider's name servers serve them (module
+/// documentation, "TXT strings kept"); `None` for a form whose serving was not observed (an
+/// empty quoted string, a bare word over 255 octets in quoted content) and for data longer than
+/// a TXT record holds.
+// Observed against the live API of Porkbun on 2026-12-07 (module documentation, "TXT content"):
+// `"part one" "part two"` served as two strings, `"a" b "c"` as three, a quoted string of 256
+// octets as 255 and 1, 300 octets unquoted as 255 and 45, 255 unquoted as one.
+pub(super) fn read_txt_strings(content: &str) -> Option<CharacterStrings> {
+    let cut = |data: &[u8]| -> Vec<Vec<u8>> { data.chunks(255).map(<[u8]>::to_vec).collect() };
+    let mut strings: Vec<Vec<u8>> = Vec::new();
+    match tokens(content.as_bytes()).filter(|_| content.trim_start().starts_with('"')) {
+        Some(tokens) => {
+            for (data, quoted) in tokens {
+                if data.is_empty() || (!quoted && data.len() > 255) {
+                    return None;
+                }
+                strings.extend(cut(&data));
+            }
+        }
+        None => {
+            let (data, _) = unescape(content.trim_matches(' ').as_bytes(), None);
+            strings.extend(cut(&data));
+        }
+    }
+    CharacterStrings::new(strings).ok()
 }
 
 /// Decodes the escapes of `bytes` up to an unescaped `end` (or the end of `bytes`): `\DDD` is
@@ -302,6 +361,15 @@ pub(super) fn sendable_txt(value: &Txt) -> bool {
     !value.as_bytes().is_empty()
 }
 
+/// Whether the client sends TXT `data` of either reading (module documentation, "TXT strings
+/// kept"): no string of it is empty. For a value of the joined reading that is
+/// [`sendable_txt`]: its strings are 255-octet cuts and a last one that is empty only for the
+/// empty value.
+fn sendable_txt_data(data: &RecordData) -> bool {
+    CharacterStrings::from_data(data)
+        .is_ok_and(|strings| strings.strings().iter().all(|string| !string.is_empty()))
+}
+
 /// The refusal of a TXT value the client does not send.
 pub(super) fn unsendable_txt() -> Error {
     Error::InvalidInput {
@@ -320,6 +388,22 @@ pub(super) fn write_txt(value: &Txt) -> Option<String> {
 }
 
 // ---- Reading -------------------------------------------------------------------------------------
+
+/// A value as the API returned it, in the TXT reading `txt`: [`read_record`] except for TXT in
+/// the kept reading ([`read_txt_strings`]; non-canonical where that reads nothing).
+pub(super) fn read_record_with(
+    rtype: RecordType,
+    record: &Record,
+    txt: TxtBoundaries,
+) -> RecordData {
+    if rtype != RecordType::TXT || txt == TxtBoundaries::Joined {
+        return read_record(rtype, record);
+    }
+    let content = record.content.as_deref().unwrap_or_default();
+    read_txt_strings(content)
+        .and_then(|strings| strings.to_data().ok())
+        .unwrap_or_else(|| RecordData::non_canonical(content))
+}
 
 /// A value as the API returned it: canonical where the type's fields parse, non-canonical
 /// otherwise (see the module documentation).
@@ -418,13 +502,11 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
         RecordType::HTTPS | RecordType::SVCB => write_svcb(data),
         RecordType::CAA => write_caa(data),
         RecordType::TLSA => write_tlsa(data),
-        // The canonical text. Observed against the live API of Porkbun on 2026-12-07 (module
-        // documentation, "TXT content").
-        RecordType::TXT => Txt::from_data(data)
-            .ok()
-            .as_ref()
-            .and_then(write_txt)
-            .map(Encoded::content),
+        // The canonical text, which spells the record's strings in either reading. Observed
+        // against the live API of Porkbun on 2026-12-07 (module documentation, "TXT content" and
+        // "TXT strings kept").
+        RecordType::TXT => (Txt::from_data(data).is_ok() && sendable_txt_data(data))
+            .then(|| Encoded::content(data.as_str().to_owned())),
         _ => None,
     }
 }
@@ -639,6 +721,8 @@ pub(crate) struct ReadContext {
     ids: Vec<(String, Option<u64>)>,
     /// Records an earlier create of this operation changed in place: their delete is done.
     edited: Arc<Mutex<Vec<u64>>>,
+    /// The TXT reading of the read, in which a later read of the operation compares.
+    txt: TxtBoundaries,
 }
 
 /// The identifier of a record the layer wants to change or delete.
@@ -710,6 +794,17 @@ impl PerRecord for Porkbun {
         name: &DomainName,
         rtype: RecordType,
     ) -> Result<RecordsRead<Handle, ReadContext>, Error> {
+        self.read_with(zone, name, rtype, TxtBoundaries::Joined)
+            .await
+    }
+
+    async fn read_with(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> Result<RecordsRead<Handle, ReadContext>, Error> {
         let (records, neighbors) = self.records_at(zone, name, rtype).await?;
         let contents = records.iter().filter_map(|r| r.content.clone()).collect();
         let ids = records
@@ -719,7 +814,7 @@ impl PerRecord for Porkbun {
         let records = records
             .iter()
             .map(|record| Stored {
-                data: read_record(rtype, record),
+                data: read_record_with(rtype, record, txt),
                 // The API documents no disabled records.
                 enabled: true,
                 ttl: record.ttl(),
@@ -737,6 +832,7 @@ impl PerRecord for Porkbun {
                 contents,
                 ids,
                 edited: Arc::new(Mutex::new(Vec::new())),
+                txt,
             },
             records,
         })
@@ -851,7 +947,7 @@ impl PerRecord for Porkbun {
                 // read the name. Only a new read shows whether it is
                 // the value asked for (created by another writer since) or something the
                 // provider compares differently.
-                let now = <Self as PerRecord>::read(self, zone, name, rtype).await?;
+                let now = self.read_with(zone, name, rtype, context.txt).await?;
                 if now.records.iter().any(|r| r.data == *data) {
                     Err(Error::Conflict {
                         detail: Detail::constant(
@@ -949,7 +1045,7 @@ impl PerRecord for Porkbun {
             // a new identifier. Only a new read tells them apart (the record layer's rule for a
             // per-record API, design sections 3.5 and 3.8).
             Written::Gone => {
-                let now = <Self as PerRecord>::read(self, zone, name, rtype).await?;
+                let now = self.read_with(zone, name, rtype, context.txt).await?;
                 if now.records.iter().any(|r| r.data == record.data) {
                     Err(Error::Conflict {
                         detail: Detail::constant(
@@ -985,9 +1081,14 @@ struct Group {
 }
 
 impl Porkbun {
-    /// `list_rrsets`: every record of the domain, grouped by owner name and type.
-    pub(super) async fn list_zone(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
-        rrsets::check_list(self, zone)?;
+    /// `list_rrsets` in the TXT reading `txt`: every record of the domain, grouped by owner name
+    /// and type.
+    pub(super) async fn list_zone(
+        &self,
+        zone: &DomainName,
+        txt: TxtBoundaries,
+    ) -> Result<ZoneListing, Error> {
+        rrsets::check_list_with(self, zone, txt)?;
         let all = self.api.records(zone).await?;
         let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
         for record in &all {
@@ -1002,7 +1103,7 @@ impl Porkbun {
                 rtype.map_or_else(|| format!("raw:{type_stated}"), |t| t.to_string()),
             );
             let data = match rtype {
-                Some(rtype) => read_record(rtype, record),
+                Some(rtype) => read_record_with(rtype, record, txt),
                 // A type name that maps to no record type is skipped by the listing whatever
                 // the record holds; the data is then never parsed.
                 None => RecordData::non_canonical(record.content.as_deref().unwrap_or_default()),
@@ -1017,7 +1118,7 @@ impl Porkbun {
             group.ttl = Listing::smallest_ttl([group.ttl, record.ttl()]);
             group.records.push(data);
         }
-        let mut listing = Listing::new(zone);
+        let mut listing = Listing::new_with(zone, txt);
         for group in groups.into_values() {
             listing.push(group.name, &group.type_name, group.ttl, group.records);
         }
@@ -1027,9 +1128,50 @@ impl Porkbun {
 
 #[cfg(test)]
 mod tests {
-    use super::{Encoded, encode, read_record};
+    use super::{Encoded, encode, read_record, read_txt_strings};
     use crate::providers::porkbun::api::Record;
-    use crate::record::{RecordData, RecordType};
+    use crate::record::{RecordData, RecordType, TxtDialect};
+
+    /// The kept reading of TXT content: where the content is zone-file text the core's provider
+    /// reading takes (`RecordData::from_provider_kept`), the client reads the same strings;
+    /// where the provider serves otherwise (bare words between quoted strings, cuts of 255,
+    /// `\999`, unquoted text, a quote that never closes), the client reads what it serves; forms whose serving was not observed read
+    /// as nothing.
+    #[test]
+    fn kept_strings_follow_the_provider() {
+        for content in [
+            r#""part one" "part two""#,
+            r#""a\"b" "c\\d""#,
+            r#""caf\195\169""#,
+        ] {
+            let ours = read_txt_strings(content).unwrap().to_data().unwrap();
+            let core = RecordData::from_provider_kept(
+                RecordType::TXT,
+                content,
+                None,
+                TxtDialect::Presentation,
+            );
+            assert!(core.is_canonical(), "{content}");
+            assert_eq!(ours, core, "{content}");
+        }
+        let strings = |content: &str| read_txt_strings(content).map(|s| s.strings().to_vec());
+        let x = |n: usize| vec![b'x'; n];
+        assert_eq!(
+            strings(&format!("\"{}\"", "x".repeat(256))),
+            Some(vec![x(255), x(1)])
+        );
+        assert_eq!(strings(&"x".repeat(300)), Some(vec![x(255), x(45)]));
+        assert_eq!(strings(&"x".repeat(255)), Some(vec![x(255)]));
+        assert_eq!(strings(" two words "), Some(vec![b"two words".to_vec()]));
+        assert_eq!(
+            strings(r#""a" b "c""#),
+            Some(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()])
+        );
+        assert_eq!(strings(r#""a\999b""#), Some(vec![vec![b'a', 231, b'b']]));
+        assert_eq!(strings(r#""abc"#), Some(vec![b"\"abc".to_vec()]));
+        assert_eq!(strings(r#""a" "" "b""#), None);
+        assert_eq!(strings(&format!("\"a\" {}", "x".repeat(256))), None);
+    }
 
     fn record(rtype: &str, content: &str, prio: serde_json::Value) -> Record {
         serde_json::from_value(serde_json::json!({

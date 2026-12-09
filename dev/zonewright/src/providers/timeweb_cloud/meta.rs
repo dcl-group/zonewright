@@ -178,9 +178,11 @@ const CAPABILITIES: Capabilities = Capabilities {
         data: Some("\"v=spf1 include:_spf.timeweb.ru ~all\""),
         when: AddedWhen::NewSubdomain,
     }],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset. Who
-    // moves the serial is a fact of the provider, stated below.
+    // Not offered (design section 11.3). The kept reading: the API carries a TXT record
+    // as the value itself, one string (`records.rs`; observed on 2026-12-06 and 2026-12-07). The
+    // SOA: the API has none. The apex NS rrset: NS is not among `record_types`, an NS create was
+    // refused (observed on 2026-12-07). Who moves the serial is a fact of the provider, stated
+    // below.
     txt_boundaries: TxtBoundarySupport::NotKept,
     get_soa: false,
     update_soa: false,
