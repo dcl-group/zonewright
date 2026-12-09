@@ -1270,8 +1270,9 @@ pub fn kept_txt_forms(long: usize) -> Vec<CharacterStrings> {
 ///    served so.
 /// 4. The set is deleted under `Expect::Matches` of the kept read; a read at once finds nothing.
 ///
-/// Every write goes through the `settle` helpers: after a rate refusal nothing more is sent
-/// (`TESTING_PROVIDERS.md`, section 4, rule 5). The caller's cleanup deletes `name` TXT whatever
+/// Every write goes through the `settle` helpers and every request after one is guarded by
+/// [`stop_if_rate_refused`]: after a rate refusal nothing more is sent (`TESTING_PROVIDERS.md`,
+/// section 4, rule 5). The caller's cleanup deletes `name` TXT whatever
 /// happened here. Returns what did not hold, for the caller to record as its own findings.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn kept_txt(
@@ -1344,6 +1345,7 @@ pub async fn kept_txt(
         matches!(repeat, Ok(SetOutcome::Unchanged)) && !wrote(from),
         format!("a repeat of {name} is not unchanged without a write: {repeat:?}"),
     );
+    stop_if_rate_refused(test);
     let listing = client
         .list_rrsets_with(zone, TxtBoundaries::Kept)
         .await
@@ -1369,6 +1371,7 @@ pub async fn kept_txt(
     }
 
     // 2. A change of the TTL alone in the joined reading keeps every record's strings.
+    stop_if_rate_refused(test);
     let joined = client
         .get_rrset(zone, name, RecordType::TXT)
         .await
@@ -1394,6 +1397,7 @@ pub async fn kept_txt(
         || client.set_rrset(zone, &retuned, Expect::Matches(&joined)),
     )
     .await;
+    stop_if_rate_refused(test);
     let after = kept_read().await.inspect_err(note);
     eprintln!(
         "live: {test}: kept TXT: joined TTL change of {name} to {raised}: {outcome:?}, the kept \
@@ -1439,6 +1443,7 @@ pub async fn kept_txt(
         || client.set_rrset(zone, &recut, Expect::Matches(&after)),
     )
     .await;
+    stop_if_rate_refused(test);
     let now = kept_read().await.inspect_err(note);
     eprintln!(
         "live: {test}: kept TXT: the cuts of {name} changed to {:?}: {outcome:?}, read {now:?}",
@@ -1472,6 +1477,7 @@ pub async fn kept_txt(
         || client.delete_rrset(zone, name, RecordType::TXT, Expect::Matches(&current)),
     )
     .await;
+    stop_if_rate_refused(test);
     let gone = client
         .get_rrset(zone, name, RecordType::TXT)
         .await

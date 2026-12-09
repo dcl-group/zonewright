@@ -6766,6 +6766,7 @@ async fn assumptions_steps(
                     || client.add_txt_value(&zone, &value_name, value, None),
                 )
                 .await;
+                common::live::stop_if_rate_refused(TEST);
                 let again = client.add_txt_value(&zone, &value_name, value, None).await;
                 eprintln!(
                     "live: {TEST}: add value {index} at {value_name}: {added:?}, again \

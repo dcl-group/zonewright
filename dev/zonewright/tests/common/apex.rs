@@ -112,10 +112,12 @@ async fn update_or_pair(
     requests: &impl Fn() -> usize,
 ) -> (SoaFields, Result<SetOutcome, Error>) {
     let sent = requests();
+    super::live::stop_if_rate_refused(label);
     let result = client.update_soa(zone, &update).await;
     match (&result, paired(client.capabilities(), &update)) {
         (Err(e), Some(pair)) if e.kind() == ErrorKind::InvalidInput && requests() == sent => {
             eprintln!("{label}: {e}; MINIMUM and the TTL are sent together");
+            super::live::stop_if_rate_refused(label);
             let result = client.update_soa(zone, &pair).await;
             (pair, result)
         }
@@ -297,12 +299,14 @@ async fn soa_steps(
     // 3. Refused before any request: an empty update, the provider's default as the TTL; and
     // after the read, a serial that does not follow the one read.
     let sent = requests();
+    super::live::stop_if_rate_refused(label);
     let empty = client.update_soa(zone, &SoaFields::default()).await;
     assert_eq!(kind(&empty), ErrorKind::InvalidInput, "{label}: empty");
     let default_ttl = SoaFields {
         ttl: Some(RrsetTtl::ProviderDefault),
         ..SoaFields::default()
     };
+    super::live::stop_if_rate_refused(label);
     let refused = client.update_soa(zone, &default_ttl).await;
     let expected = if caps.can_update_soa(SoaField::Ttl) {
         ErrorKind::InvalidInput
@@ -311,6 +315,7 @@ async fn soa_steps(
     };
     assert_eq!(kind(&refused), expected, "{label}: default");
     assert_eq!(requests(), sent, "{label}: refused with a request");
+    super::live::stop_if_rate_refused(label);
     let now = client.get_soa(zone).await.unwrap();
     if caps.can_update_soa(SoaField::Serial)
         && let Some(serial) = now.serial
@@ -319,8 +324,10 @@ async fn soa_steps(
             serial: Some(serial.wrapping_sub(1)),
             ..SoaFields::default()
         };
+        super::live::stop_if_rate_refused(label);
         let refused = client.update_soa(zone, &smaller).await;
         assert_eq!(kind(&refused), ErrorKind::InvalidInput, "{label}: smaller");
+        super::live::stop_if_rate_refused(label);
         assert_eq!(client.get_soa(zone).await.unwrap(), now, "{label}");
     }
     report.serials = (first_serial, now.serial);
@@ -352,12 +359,12 @@ async fn apex_ns_steps(
     )
     .unwrap();
     let sent = requests();
-    for refused in [
-        client.set_rrset(zone, &wider, Expect::Any).await,
-        client.set_rrset(zone, &wider, Expect::Absent).await,
-    ] {
+    for expect in [Expect::Any, Expect::Absent] {
+        super::live::stop_if_rate_refused(label);
+        let refused = client.set_rrset(zone, &wider, expect).await;
         assert_eq!(kind(&refused), ErrorKind::InvalidInput, "{label}");
     }
+    super::live::stop_if_rate_refused(label);
     let deleted = client
         .delete_rrset(zone, zone, RecordType::NS, Expect::Matches(&original))
         .await;
@@ -374,6 +381,7 @@ async fn apex_ns_steps(
     {
         Ok(outcome) => {
             assert_eq!(outcome, SetOutcome::Replaced, "{label}");
+            super::live::stop_if_rate_refused(label);
             let read = client
                 .get_rrset(zone, zone, RecordType::NS)
                 .await

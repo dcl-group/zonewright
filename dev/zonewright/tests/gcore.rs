@@ -2862,6 +2862,7 @@ async fn live_gcore_foreign_sets() {
                     format!("the listing does not skip {name} as a dynamic rrset"),
                 );
                 let mark = requests.mark();
+                common::live::stop_if_rate_refused(TEST);
                 let added = client
                     .add_txt_value(&zone, &name, &tv("zwprobe-new"), None)
                     .await;
@@ -2871,6 +2872,7 @@ async fn live_gcore_foreign_sets() {
                     Some(LIVE_TTL),
                     &["\"zwprobe-new\"".to_owned()],
                 );
+                common::live::stop_if_rate_refused(TEST);
                 let replaced = client.set_rrset(&zone, &set, Expect::Any).await;
                 let deleted = client
                     .delete_rrset(&zone, &name, RecordType::TXT, Expect::Any)

@@ -1868,6 +1868,7 @@ async fn nicru_recovery(run: RecoveryRun<'_>) {
         value.clone(),
     );
     stop_when_staged(&run, "removal", async move {
+        common::live::stop_if_rate_refused("recovery");
         writer.remove_txt_value(&z, &n, &v).await
     })
     .await;
@@ -6759,6 +6760,7 @@ async fn nicru_assumptions(run: NicruRun) {
                     matches!(added, Ok(AddOutcome::Appended)),
                     format!("a value added to the TXT set: {added:?}"),
                 );
+                common::live::stop_if_rate_refused(TEST);
                 let again = client.add_txt_value(&zone, &txt_name, &joined, None).await;
                 note(
                     matches!(again, Ok(AddOutcome::AlreadyPresent)),

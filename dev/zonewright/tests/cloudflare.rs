@@ -5387,7 +5387,11 @@ async fn assumptions_steps(
         let text = format!("12345 13 2 {}", "ab".repeat(32));
         let set = RrSet::new(owner("unsupported"), rtype, short, [rd(rtype, &text)]).unwrap();
         let mark = log.mark();
-        let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
+        common::live::stop_if_rate_refused(TEST);
+        let outcome = client
+            .set_rrset(&zone, &set, Expect::Any)
+            .await
+            .inspect_err(common::live::note);
         eprintln!(
             "live: {TEST}: a {rtype} rrset at a name without NS: {:?}, sent {}",
             outcome
@@ -5400,6 +5404,7 @@ async fn assumptions_steps(
                 && e.provider_code().map(|c| c.as_str()) == Some("9210")),
             format!("a {rtype} rrset without NS at its name was not refused with code 9210"),
         );
+        common::live::stop_if_rate_refused(TEST);
         let read = client.get_rrset(&zone, &owner("unsupported"), rtype).await;
         note(
             matches!(read, Ok(None)),

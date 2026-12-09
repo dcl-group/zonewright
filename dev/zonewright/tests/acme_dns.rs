@@ -1619,6 +1619,7 @@ async fn live_acme_dns_record_round_trip() {
                     .await
                     .map(drop),
             );
+            common::live::stop_if_rate_refused(TEST);
             unsupported(
                 "delete",
                 client
@@ -2332,6 +2333,7 @@ async fn assumptions_steps(
         ));
     }
     for (what, zone, name, value, ttl, kind) in &inputs {
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.add_txt_value(zone, name, value, *ttl).await;
         eprintln!("live: {TEST}: refusal: {what}: {outcome:?}");
         run.rate(&outcome);

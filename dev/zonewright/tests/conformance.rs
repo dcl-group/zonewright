@@ -3531,8 +3531,8 @@ fn functions<'a>(raw: &[&'a str], code: &[&'a str]) -> Vec<(usize, &'a str, usiz
 /// `.await`) has a `guard` on its line or above it with no other request between, or is a call
 /// of a function of the file whose own requests are guarded the same way. The scan reads
 /// formatted text: a request repeated in a loop is not seen as repeated (the guard belongs
-/// inside that loop), and what a body sends before it ends is left to the `settle` helpers,
-/// which stop it before its next write.
+/// inside that loop), and what a body sends before it ends is read by
+/// [`requests_without_a_guard`].
 fn sends_after_a_rate_refusal(text: &str, stop: &str, guard: &str) -> Vec<String> {
     let raw: Vec<&str> = text.lines().collect();
     let lines: Vec<&str> = raw
@@ -3653,6 +3653,244 @@ fn live_tests_send_nothing_after_a_rate_refusal() {
     }
     assert!(live >= 24, "the scan found too few live test files: {live}");
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// The calls of a client method that write.
+const WRITE_CALLS: [&str; 5] = [
+    ".set_rrset(",
+    ".delete_rrset(",
+    ".add_txt_value(",
+    ".remove_txt_value(",
+    ".update_soa(",
+];
+
+/// The calls of a client method that only read.
+const READ_CALLS: [&str; 7] = [
+    ".get_rrset(",
+    ".get_rrset_with(",
+    ".list_rrsets(",
+    ".list_rrsets_with(",
+    ".list_zones(",
+    ".check(",
+    ".get_soa(",
+];
+
+/// What stops a body, or keeps a cleanup from sending, after a rate refusal: the check before a
+/// request, the cleanup's guard, and a file's own check of an answer (beget).
+const BODY_GUARDS: [&str; 3] = [
+    "stop_if_rate_refused(",
+    "cleanup_may_send(",
+    "stop_at_rate_refusal(",
+];
+
+/// What follows a write that is expected to send nothing (a refusal before any request): a check
+/// of the requests it sent, or a helper that checks the refusal.
+const SENT_NOTHING: [&str; 11] = [
+    "is_empty()",
+    "requests()",
+    "== before",
+    "before any request",
+    "refused before",
+    ", before",
+    ", sent",
+    "(mark), 0",
+    "writes(mark)",
+    "refused(",
+    "unsupported(",
+];
+
+/// Where the body of a live test, or a helper of `common/live.rs` and `common/apex.rs`, can send a
+/// request after a rate refusal inside the body, the shape the second review of 0.5.0 found
+/// (`TESTING_PROVIDERS.md`, section 4, rule 5; [`sends_after_a_rate_refusal`] reads what follows
+/// the body).
+///
+/// - In the shared helpers (`shared`): every request that follows a write, through a `settle`
+///   helper or directly, has a guard ([`BODY_GUARDS`]) between the write and it, unless the
+///   direct write's result ends the body on an error (`.unwrap()`, `.unwrap_err()`, `.expect(`,
+///   `?`); a `settle` helper guards itself before it writes.
+/// - In the live tests of a file, and the functions of the file they call: a direct write has a
+///   guard since the request before it, unless its result ends the body on an error
+///   (`.unwrap()`, `.unwrap_err()`, `.expect(`, `?`) or what follows it checks that it sent
+///   nothing ([`SENT_NOTHING`]: a refusal before any request).
+///
+/// A request is a line with `.await` whose statement calls a client method ([`WRITE_CALLS`],
+/// [`READ_CALLS`]) or a `settle` helper.
+fn requests_without_a_guard(text: &str, shared: bool) -> Vec<String> {
+    let raw: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = raw
+        .iter()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .collect();
+    let functions = functions(&raw, &lines);
+    let calls = |text: &str, set: &[&str]| set.iter().any(|call| text.contains(call));
+    let guard = |line: &str| BODY_GUARDS.iter().any(|g| line.contains(g));
+    let live: Vec<&str> = functions
+        .iter()
+        .filter(|(_, _, _, attributes)| {
+            attributes
+                .iter()
+                .any(|a| a.starts_with("#[ignore = \"live API"))
+        })
+        .map(|(_, name, _, _)| *name)
+        .collect();
+    let is_test = |attributes: &[&str]| {
+        attributes
+            .iter()
+            .any(|a| a.starts_with("#[test]") || a.starts_with("#[tokio::test"))
+    };
+    // The functions of the file a live test calls.
+    let called: Vec<&str> = functions
+        .iter()
+        .filter(|(_, name, _, attributes)| {
+            !is_test(attributes)
+                && functions.iter().any(|(at, other, end, _)| {
+                    live.contains(other)
+                        && other != name
+                        && lines[*at..=*end]
+                            .iter()
+                            .any(|l| l.contains(&format!("{name}(")))
+                })
+        })
+        .map(|(_, name, _, _)| *name)
+        .collect();
+    let mut found = Vec::new();
+    for (at, name, end, _) in &functions {
+        if !shared && !live.contains(name) && !called.contains(name) {
+            continue;
+        }
+        let mut statement = String::new();
+        let mut guarded = true;
+        for i in *at..=*end {
+            let line = lines[i];
+            statement.push_str(line);
+            statement.push(' ');
+            if guard(line) {
+                guarded = true;
+            }
+            if !line.contains(".await") {
+                let t = line.trim_end();
+                if t.ends_with(';') || t.ends_with('{') || t.ends_with('}') {
+                    statement.clear();
+                }
+                continue;
+            }
+            let settle = statement.contains("settle");
+            let write = settle || calls(&statement, &WRITE_CALLS);
+            let request = write || calls(&statement, &READ_CALLS);
+            statement.clear();
+            if !request {
+                continue;
+            }
+            let direct = write && !settle;
+            let next = lines.get(i + 1).copied().unwrap_or_default();
+            let ends_on_error = [".unwrap()", ".unwrap_err()", ".expect("]
+                .iter()
+                .any(|u| line.contains(u) || next.contains(u))
+                || line.contains(".await?");
+            if shared {
+                if !guarded && !settle {
+                    found.push(format!(
+                        "fn {name}, line {}: a request after a write without a guard",
+                        i + 1
+                    ));
+                }
+                guarded = !write || (direct && ends_on_error);
+                continue;
+            }
+            if direct && !guarded && !ends_on_error {
+                // What follows it, up to the next request.
+                let after: String = (i + 1..=*end)
+                    .take(40)
+                    .take_while(|&j| {
+                        !(lines[j].contains(".await")
+                            && (j.saturating_sub(2)..=j).any(|k| {
+                                calls(lines[k], &WRITE_CALLS) || calls(lines[k], &READ_CALLS)
+                            }))
+                    })
+                    .map(|j| lines[j])
+                    .collect();
+                if !calls(&after, &SENT_NOTHING) {
+                    found.push(format!(
+                        "fn {name}, line {}: a write that may send, without a guard",
+                        i + 1
+                    ));
+                }
+            }
+            guarded = false;
+        }
+    }
+    found
+}
+
+/// Inside the bodies of the live tests and in the shared helpers they call, nothing is sent after
+/// a rate refusal where the scan can see it ([`requests_without_a_guard`]).
+#[test]
+fn live_bodies_send_nothing_after_a_rate_refusal() {
+    let mut files = Vec::new();
+    rust_files(&manifest_dir().join("tests"), &mut files);
+    let mut found = Vec::new();
+    for path in files {
+        let file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if file == "conformance.rs" {
+            continue;
+        }
+        let shared = path.ends_with("common/live.rs") || path.ends_with("common/apex.rs");
+        let text = std::fs::read_to_string(&path).unwrap();
+        if !shared && !text.contains("#[ignore = \"live API") {
+            continue;
+        }
+        for what in requests_without_a_guard(&text, shared) {
+            found.push(format!("{}: {what}", path.display()));
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// The two shapes the second review of 0.5.0 found are reported, and their guarded forms are
+/// not: a read after a write in a shared helper, and a write that sends in a live body.
+#[test]
+fn the_body_scan_reads_writes_and_the_requests_after_them() {
+    let helper = "pub async fn kept(test: &str) -> Vec<String> {\n    \
+                  stop_if_rate_refused(test);\n    \
+                  let repeat = client.set_rrset(zone, &wanted, Expect::Any).await;\n    \
+                  let listing = client.list_rrsets(zone).await;\n    \
+                  Vec::new()\n}\n";
+    assert_eq!(requests_without_a_guard(helper, true).len(), 1);
+    let fixed = helper.replace(
+        "    let listing",
+        "    stop_if_rate_refused(test);\n    let listing",
+    );
+    assert!(requests_without_a_guard(&fixed, true).is_empty());
+    let settled = "pub async fn kept(test: &str) {\n    let x = settle_in(test, || w()).await;\n    \
+                   let read = client.get_rrset(zone, name, T).await;\n}\n";
+    assert_eq!(requests_without_a_guard(settled, true).len(), 1);
+
+    let live = "#[tokio::test]\n#[ignore = \"live API: run only by the maintainer\"]\n";
+    let body = format!(
+        "{live}async fn live_x_assumptions() {{\n    let read = client.get_rrset(&zone, &n, \
+         T).await;\n    let outcome = client.set_rrset(&zone, &ds, Expect::Any).await;\n    \
+         note(outcome.is_err());\n}}\n"
+    );
+    assert_eq!(requests_without_a_guard(&body, false).len(), 1);
+    let guarded = body.replace(
+        "    let outcome",
+        "    common::live::stop_if_rate_refused(TEST);\n    let outcome",
+    );
+    assert!(requests_without_a_guard(&guarded, false).is_empty());
+    // A refusal before any request, checked so, and a write whose error ends the body.
+    let refusal = body.replace(
+        "    note(outcome.is_err());",
+        "    note(outcome.is_err() && live_writes(mark).is_empty());",
+    );
+    assert!(requests_without_a_guard(&refusal, false).is_empty());
+    let unwrapped = body.replace(".await;", ".await.unwrap();");
+    assert!(requests_without_a_guard(&unwrapped, false).is_empty());
+    // A test that is not live is not read.
+    let mock = body.replace(live.lines().nth(1).unwrap(), "");
+    assert!(requests_without_a_guard(&mock, false).is_empty());
 }
 
 #[test]

@@ -2883,6 +2883,7 @@ async fn assumptions_steps(
             format!("item 7: remove_txt_value of a TXT value ({class}): {outcome:?}"),
         );
     }
+    common::live::stop_if_rate_refused(TEST);
     let outcome = client
         .add_txt_value(zone, &plan.outside, &plan.join, None)
         .await;
@@ -2918,6 +2919,7 @@ async fn assumptions_steps(
         txt_records(&plan.txt_values[..1]),
     )
     .unwrap();
+    common::live::stop_if_rate_refused(TEST);
     let outcome = client.set_rrset(zone, &set, Expect::Absent).await;
     run.note(
         matches!(&outcome, Err(e) if e.kind() == ErrorKind::Unsupported),
@@ -3042,6 +3044,7 @@ async fn assumptions_steps(
             );
             // The others stay: the client's read finds the first one still there.
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let again = client.add_txt_value(zone, &plan.base, &held[0], None).await;
             stop_at_rate_refusal(TEST, &again);
             run.note(

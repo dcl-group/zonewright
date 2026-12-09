@@ -5522,6 +5522,7 @@ async fn assumptions_steps(
                 refused.as_ref().map_err(|e| (e.kind(), e.to_string())),
                 requests.sent(mark)
             );
+            common::live::stop_if_rate_refused(TEST);
             let deleted = client
                 .delete_rrset(
                     &zone,
@@ -5917,6 +5918,7 @@ async fn assumptions_steps(
     // The experiment's sets are deleted, and the provider's TXT records of their subdomains
     // removed; their removal is not waited for.
     for set in &experiment_written {
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client
             .delete_rrset(&zone, set.name(), RecordType::A, Expect::Matches(set))
             .await;
@@ -5924,6 +5926,7 @@ async fn assumptions_steps(
             matches!(outcome, Ok(DeleteOutcome::Deleted)),
             format!("experiment: delete {} A: {outcome:?}", set.name()),
         );
+        common::live::stop_if_rate_refused(TEST);
         let removed = client
             .remove_txt_value(&zone, set.name(), &txt(SUBDOMAIN_SPF))
             .await;
