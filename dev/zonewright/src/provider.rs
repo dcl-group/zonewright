@@ -216,7 +216,9 @@ pub trait Provider: Send + Sync {
     /// `Expect::Absent` `Error::InvalidInput`, both before any request. The apex NS set says which
     /// servers answer for the zone: a wrong set can make the zone unreachable, and the crate does
     /// not compare it with the delegation in the parent zone. The SOA rrset is never written
-    /// here ([`Error::UnsupportedRecordType`]); [`Provider::update_soa`] changes its fields.
+    /// here ([`Error::UnsupportedRecordType`]); [`Provider::update_soa`] changes its fields. A
+    /// DS rrset ([`Ds`](crate::Ds)) is data of the parent zone, at the name of a delegation: one
+    /// at the zone apex is `Error::InvalidInput` before any request.
     ///
     /// `rrset.ttl()` is what the write asks for the TTL: `None` keeps the TTL of an existing
     /// rrset and gives a new one the client's `ttl` setting; `Some(RrsetTtl::Explicit(n))` sets

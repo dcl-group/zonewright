@@ -9,7 +9,11 @@
 //!   authority section, glue in the additional section) for names below a delegation, follows a
 //!   CNAME chain inside its own zone, and answers NXDOMAIN or NODATA otherwise, with the zone's
 //!   SOA in the authority section when the zone has one (its TTL the smaller of the record's TTL
-//!   and its MINIMUM, RFC 2308 section 3).
+//!   and its MINIMUM, RFC 2308 section 3). A DS question is answered from the parent side of a
+//!   cut (RFC 4035 section 3.1.4.1): at the name of a delegation inside a served zone, with AA
+//!   from that zone's data (the DS records, or NODATA with that zone's SOA) instead of a
+//!   referral; at the apex of a served zone whose parent it does not serve, with an
+//!   authoritative NODATA and the zone's SOA, whatever DS records the data holds there.
 //! - [`Role::Recursive`]: a resolver over the same data, without zones: no AA, RA set, CNAME
 //!   chains followed across all of its data. A negative answer carries, in the authority
 //!   section, the SOA of the closest name at or above the name it ends at that has a SOA record
@@ -97,6 +101,8 @@ pub const TYPE_PTR: u16 = 12;
 pub const TYPE_MX: u16 = 15;
 /// Type code of TXT.
 pub const TYPE_TXT: u16 = 16;
+/// Type code of DS.
+pub const TYPE_DS: u16 = 43;
 /// Type code of AAAA.
 pub const TYPE_AAAA: u16 = 28;
 /// Type code of SRV.
@@ -202,6 +208,14 @@ impl Data {
             out.push(len);
             out.extend_from_slice(string);
         }
+        Data::Raw(out)
+    }
+
+    /// A DS record (RFC 4034 section 5.1): key tag, algorithm, digest type and digest.
+    pub fn ds(key_tag: u16, algorithm: u8, digest_type: u8, digest: &[u8]) -> Data {
+        let mut out = key_tag.to_be_bytes().to_vec();
+        out.extend_from_slice(&[algorithm, digest_type]);
+        out.extend_from_slice(digest);
         Data::Raw(out)
     }
 
@@ -791,6 +805,17 @@ fn check_record(owner: &str, data: &Data) {
     }
 }
 
+/// The parent of a canonical name; `None` for the root.
+fn parent_of(name: &str) -> Option<String> {
+    if name == "." {
+        return None;
+    }
+    match name.split_once('.') {
+        Some((_, "")) | None => Some(".".to_owned()),
+        Some((_, rest)) => Some(rest.to_owned()),
+    }
+}
+
 /// `name` equals `zone` or lies below it (both canonical).
 fn within(name: &str, zone: &str) -> bool {
     zone == "." || name == zone || name.ends_with(&format!(".{zone}"))
@@ -890,9 +915,22 @@ impl State {
             .max_by_key(String::len)
     }
 
+    /// The served zone that answers `name` and `rtype`: the deepest that contains the name,
+    /// and for DS the deepest that contains its parent when there is one, since a DS rrset is
+    /// data of the parent side of a cut (RFC 4035 section 3.1.4.1).
+    fn answering_zone(&self, name: &str, rtype: u16) -> Option<String> {
+        if rtype == TYPE_DS
+            && let Some(parent) = parent_of(name)
+            && let Some(zone) = self.zone_of(&parent)
+        {
+            return Some(zone);
+        }
+        self.zone_of(name)
+    }
+
     fn resolve(&self, name: &str, rtype: u16) -> Resolution {
         let zone = match self.role {
-            Role::Authoritative => match self.zone_of(name) {
+            Role::Authoritative => match self.answering_zone(name, rtype) {
                 Some(zone) => Some(zone),
                 None => {
                     return Resolution {
@@ -904,11 +942,25 @@ impl State {
             Role::Recursive => None,
         };
         if let Some(zone) = &zone
-            && let Some(referral) = self.referral(name, zone)
+            && let Some(referral) = self.referral(name, rtype, zone)
         {
             return referral;
         }
         let authoritative = zone.is_some();
+        // A DS question at the apex of a zone whose parent this server does not serve: the
+        // child zone holds no DS rrset, and the answer is an authoritative "no data" (RFC 4035
+        // section 3.1.4.1).
+        if rtype == TYPE_DS
+            && let Some(zone) = &zone
+            && zone == name
+        {
+            return Resolution {
+                rcode: NOERROR,
+                authoritative,
+                authority: self.negative_soa(zone),
+                ..Resolution::default()
+            };
+        }
         let mut answers = Vec::new();
         let mut current = name.to_owned();
         // The asked type is looked up at every name reached, also at the one the last followed
@@ -975,15 +1027,7 @@ impl State {
         };
         let authority = apex
             .as_ref()
-            .map(|zone| {
-                let mut soa = self.rrset(zone, TYPE_SOA);
-                for record in &mut soa {
-                    if let Data::Soa { minimum, .. } = record.data {
-                        record.ttl = record.ttl.min(minimum);
-                    }
-                }
-                soa
-            })
+            .map(|zone| self.negative_soa(zone))
             .unwrap_or_default();
         Resolution {
             rcode,
@@ -994,8 +1038,23 @@ impl State {
         }
     }
 
-    /// A referral when `name` is at or below a delegation inside `zone`.
-    fn referral(&self, name: &str, zone: &str) -> Option<Resolution> {
+    /// The SOA of `zone` for the authority section of a negative answer, its TTL the smaller of
+    /// its own and its MINIMUM (RFC 2308 section 3). A SOA given as `Data::Raw` is sent as
+    /// stored.
+    fn negative_soa(&self, zone: &str) -> Vec<Record> {
+        let mut soa = self.rrset(zone, TYPE_SOA);
+        for record in &mut soa {
+            if let Data::Soa { minimum, .. } = record.data {
+                record.ttl = record.ttl.min(minimum);
+            }
+        }
+        soa
+    }
+
+    /// A referral when `name` is at or below a delegation inside `zone`. A DS question at the
+    /// name of the delegation itself is the parent's to answer, not referred (RFC 4035 section
+    /// 3.1.4.1).
+    fn referral(&self, name: &str, rtype: u16, zone: &str) -> Option<Resolution> {
         let cut = self
             .records
             .iter()
@@ -1004,6 +1063,7 @@ impl State {
                     && record.owner != zone
                     && within(&record.owner, zone)
                     && within(name, &record.owner)
+                    && !(rtype == TYPE_DS && record.owner == name)
             })
             .map(|record| record.owner.clone())
             .max_by_key(String::len)?;
@@ -2032,6 +2092,84 @@ mod tests {
             RData::A(a) => assert_eq!(a.0, Ipv4Addr::new(192, 0, 2, 54)),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// A DS question is answered from the parent side of a cut (RFC 4035 section 3.1.4.1).
+    #[tokio::test]
+    async fn ds_is_answered_by_the_parent_side_of_a_cut() {
+        let parent = DnsMock::start(Role::Authoritative).await;
+        parent.serve_zone("example.test");
+        parent.add("example.test", TYPE_SOA, 300, soa(60));
+        parent.add(
+            "sub.example.test",
+            TYPE_NS,
+            300,
+            Data::name("ns.other.test"),
+        );
+        parent.add(
+            "sub.example.test",
+            TYPE_DS,
+            300,
+            Data::ds(1, 13, 2, &[0xab; 32]),
+        );
+        parent.add(
+            "bare.example.test",
+            TYPE_NS,
+            300,
+            Data::name("ns.other.test"),
+        );
+
+        // At the cut: AA from the parent's data, not a referral.
+        let (octets, _) = query("sub.example.test.", RecordType::DS, false);
+        let answer = udp(parent.addr(), &octets).await;
+        assert!(answer.metadata.authoritative);
+        assert_eq!(answer.answers.len(), 1);
+        assert_eq!(answer.answers[0].record_type(), RecordType::DS);
+        // A cut without DS: NODATA with the parent's SOA.
+        let (octets, _) = query("bare.example.test.", RecordType::DS, false);
+        let answer = udp(parent.addr(), &octets).await;
+        assert!(answer.metadata.authoritative);
+        assert_eq!(answer.metadata.response_code, ResponseCode::NoError);
+        assert!(answer.answers.is_empty());
+        assert_eq!(answer.authorities[0].name.to_ascii(), "example.test.");
+        // Below the cut, and any other type at it: the referral as before.
+        for (name, rtype) in [
+            ("x.sub.example.test.", RecordType::DS),
+            ("sub.example.test.", RecordType::TXT),
+        ] {
+            let (octets, _) = query(name, rtype, false);
+            let answer = udp(parent.addr(), &octets).await;
+            assert!(!answer.metadata.authoritative, "{name} {rtype}");
+            assert_eq!(answer.authorities.len(), 1, "{name} {rtype}");
+        }
+
+        // A server of the child only: an authoritative NODATA at the apex with the child's SOA,
+        // whatever DS records its data holds there.
+        let child = DnsMock::start(Role::Authoritative).await;
+        child.serve_zone("sub.example.test");
+        child.add("sub.example.test", TYPE_SOA, 300, soa(60));
+        child.add(
+            "sub.example.test",
+            TYPE_DS,
+            300,
+            Data::ds(1, 13, 2, &[0xab; 32]),
+        );
+        let (octets, _) = query("sub.example.test.", RecordType::DS, false);
+        let answer = udp(child.addr(), &octets).await;
+        assert!(answer.metadata.authoritative);
+        assert!(answer.answers.is_empty());
+        assert_eq!(answer.authorities[0].name.to_ascii(), "sub.example.test.");
+
+        // A server of both: the parent's data.
+        parent.serve_zone("sub.example.test");
+        parent.add("sub.example.test", TYPE_SOA, 300, soa(60));
+        let (octets, _) = query("sub.example.test.", RecordType::DS, false);
+        let answer = udp(parent.addr(), &octets).await;
+        assert!(answer.metadata.authoritative);
+        assert_eq!(answer.answers.len(), 1);
+        // The child zone's other data is the child's.
+        let (octets, _) = query("sub.example.test.", RecordType::SOA, false);
+        assert_eq!(udp(parent.addr(), &octets).await.answers.len(), 1);
     }
 
     #[tokio::test]

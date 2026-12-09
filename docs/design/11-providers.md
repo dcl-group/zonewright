@@ -1251,5 +1251,6 @@ Behavior that the design fixes because the generic sections cannot:
   `\DDD`; it reads every TXT form tried as served; a change of only an MX or SRV priority is an edit
   in place; it refuses an MX or NS target that reads as an IPv4 address (the API refused it) and
   takes TTLs from 60 (what the account stored, and its name servers served on 2026-12-08). ALIAS (a
-  CNAME to the provider, refused next to other data) and DS (no text form in the record model;
-  stored and served at a delegation) stay unwritten.
+  CNAME to the provider, refused next to other data) and DS (stored and served at a delegation; the
+  client builds no `content` for it yet, although the record model has a text form for DS since
+  0.5.0, decision 146) stay unwritten.

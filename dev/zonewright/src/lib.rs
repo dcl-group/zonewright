@@ -9,12 +9,13 @@
 //!   record data, [`RecordType`], [`Ttl`] and [`RrsetTtl`] (a number or the provider's default),
 //!   [`RecordData`] in normalized zone-file text, and [`RrSet`], the unit of every record
 //!   operation. Typed views exist for [`Txt`], [`Mx`], [`Srv`], [`Caa`], [`Tlsa`], [`Svcb`],
-//!   [`Soa`] and [`Sshfp`]. A TXT record is its joined value by default; [`CharacterStrings`]
+//!   [`Soa`], [`Sshfp`] and [`Ds`]. A TXT record is its joined value by default; [`CharacterStrings`]
 //!   and [`TxtBoundaries::Kept`] read and write it as its character-strings where a provider
 //!   offers that.
 //! - Zone-level records: [`Provider::get_soa`] and [`Provider::update_soa`] read and change the
 //!   fields of a zone's SOA ([`SoaFields`]); the NS rrset at the zone apex is written with
-//!   [`Provider::set_rrset`] where [`Capabilities::apex_ns`] allows it.
+//!   [`Provider::set_rrset`] where [`Capabilities::apex_ns`] allows it. A DS rrset belongs in
+//!   the parent zone and is never written at a zone apex ([`Ds`]).
 //! - Providers: [`ProviderId`] names a provider and is what an application stores;
 //!   [`ProviderMeta`] describes its configuration fields and [`Capabilities`] in every build. The
 //!   [`Provider`] trait is implemented by each client in [`providers`], and [`AnyProvider`]
@@ -169,8 +170,8 @@ pub use provider::{
 };
 pub use providers::AnyProvider;
 pub use record::{
-    Caa, CharacterStrings, Mx, RecordData, RecordError, RecordType, RrSet, RrsetTtl, Soa, SoaField,
-    SoaFields, Srv, Sshfp, SvcParam, Svcb, Tlsa, Ttl, Txt, TxtBoundaries,
+    Caa, CharacterStrings, Ds, Mx, RecordData, RecordError, RecordType, RrSet, RrsetTtl, Soa,
+    SoaField, SoaFields, Srv, Sshfp, SvcParam, Svcb, Tlsa, Ttl, Txt, TxtBoundaries,
 };
 pub use redact::Detail;
 pub use staged::{

@@ -64,8 +64,9 @@ the reverse conversion can fail.
 ### 2.2 Record model
 
 - `RecordType` — `src/record/rtype.rs`: the constants `A`, `AAAA`, `NS`, `CNAME`, `SOA`, `PTR`,
-  `MX`, `TXT`, `SRV`, `DNAME`, `CAA`, `TLSA`, `SSHFP`, `SVCB`, `HTTPS` and the pseudo-types `ALIAS`,
-  `ANAME`; `from_code` and `code`; `FromStr`, `Display`, `Debug`, `Serialize`, `Deserialize`.
+  `MX`, `TXT`, `SRV`, `DNAME`, `DS`, `CAA`, `TLSA`, `SSHFP`, `SVCB`, `HTTPS` and the pseudo-types
+  `ALIAS`, `ANAME`; `from_code` and `code`; `FromStr`, `Display`, `Debug`, `Serialize`,
+  `Deserialize`.
 
 Not stated in the rustdoc: `RecordType` serializes as its `Display` form and deserializes through
 `FromStr`.
@@ -176,11 +177,12 @@ TLSA are fixed by their RFCs, so these structs are exhaustive.
   optional, the TTL of the SOA rrset among them) and `SoaField` — `src/record/soa.rs` (section 3.10;
   decisions 140 and 144).
 - `Sshfp` — `src/record/sshfp.rs` (decision 144).
+- `Ds` — `src/record/ds.rs` (section 4.10, decision 146).
 
 Each has `to_data` and `from_data`. `SvcParam` is `#[non_exhaustive]`. `Soa`, `SoaFields`,
-`SoaField` and `Sshfp` are exhaustive, like the other typed records: RFC 1035 and RFC 4255 fix their
-fields. `Sshfp` checks neither the length of the fingerprint against its type nor the numbers, as
-`Tlsa`.
+`SoaField`, `Sshfp` and `Ds` are exhaustive, like the other typed records: RFC 1035, RFC 4255 and
+RFC 4034 fix their fields. `Sshfp` and `Ds` check neither the length of the fingerprint or digest
+against its type nor the numbers, as `Tlsa`.
 
 `to_data` fails only for field values that have no valid encoding (a CAA tag with a character that
 is not an ASCII letter or digit, duplicate SVCB parameter keys, data too long). `from_data` fails

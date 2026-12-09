@@ -22,6 +22,12 @@ Incompatible changes of this release (0.5.0 of both crates; each is described be
   `Error::Unsupported`, the joined read) until it forwards them; a type with a method of one of
   these names from another trait in scope names the trait at the call.
 - `RrSet`'s `==` also compares the reading of TXT data.
+- DS values have a canonical form of their own: `<key tag> <algorithm> <digest type> <hex>` instead
+  of the generic `\# <length> <hex>`. A DS value stored in the generic form still parses and is
+  converted, but its text no longer equals a value read from a provider or the inspector until it is
+  parsed again. `set_rrset` of a DS rrset at the zone apex is `Error::InvalidInput`, and the
+  inspector refuses a DS question at the apex of the zone a round asks
+  (`InspectorError::InvalidInput`).
 - `zonewright-mock`: the public enums that will gain variants are `#[non_exhaustive]`, and the link
   serves the SOA records a provider mock publishes.
 
@@ -134,6 +140,28 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
   identifier (`txt_boundaries_kept`, `apex_ns`, `soa_field:<field>`), and `Display` names the part
   in prose. `TxtBoundaries::as_str` (`joined`, `kept`).
 - Typed views for SOA and SSHFP: `Soa` and `Sshfp`, with `to_data` and `from_data` (decision 144).
+- DS records (RFC 4034 section 5; decision 146): `RecordType::DS` and the typed view `Ds`
+  (`key_tag`, `algorithm`, `digest_type`, `digest`) with `to_data` and `from_data`. Canonical text
+  `2371 13 2 1f98…`, the digest in lower-case hex without spaces; parsing accepts either case and
+  whitespace inside the digest, numbers in decimal only (no algorithm mnemonics), and at least one
+  digest octet; the digest's length is not checked against its type. The generic form of type 43 is
+  converted to this text, so a DS value read from a provider and one seen by the inspector compare
+  directly. A provider writes DS where its `Capabilities::record_types` lists the type, as for any
+  type; no client changes its type set in this release.
+- The record layer refuses `set_rrset` of a DS rrset at the zone apex with `Error::InvalidInput`
+  before any request: a DS rrset is data of the parent zone, at the name of a delegation. Reading
+  and deleting a stray one there are not refused.
+- `Inspector::discover_zone_for(&Question)` and `Within::discover_zone_for`: the zone whose servers
+  answer a question with authority. For DS it is the zone of the name's parent, which is the parent
+  zone at a delegation and the name's own zone elsewhere; DS at the root is `InvalidInput`.
+  `resolve` finds the zone of each name by the same rule, and `observe`, `wait` and their `_at`
+  forms refuse a DS question at the apex of the zone they ask.
+- `dns01::select_zone`'s documentation says how to select the zone of a DS rrset: with the name's
+  parent.
+- `zonewright-mock`: `dns::TYPE_DS` and `Data::ds`. The DNS mock answers a DS question at the name
+  of a delegation from the parent zone with authority (the records, or NODATA with the parent's SOA)
+  instead of a referral, and a DS question at the apex of a zone whose parent it does not serve with
+  an authoritative NODATA (RFC 4035 section 3.1.4.1).
 - `zonewright-mock`: the link converts SOA records, and `soa::ZoneSoa` (with `SerialPolicy`) keeps
   the SOA of a zone as zone settings for the mocks of providers that keep it so, published as a
   record for the link.

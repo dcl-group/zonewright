@@ -20,12 +20,12 @@ use zonewright::inspector::{
     Question, ROOT_SERVERS, Report, WaitOptions,
 };
 use zonewright::{
-    CharacterStrings, DomainName, RecordData, RecordType, Soa, Sshfp, TargetName, TxtBoundaries,
+    CharacterStrings, DomainName, Ds, RecordData, RecordType, Soa, Sshfp, TargetName, TxtBoundaries,
 };
 use zonewright_mock::dns::{
     Action, Change, Data, DnsMock, Fault, NOTIMP, NXDOMAIN, Proto, REFUSED, Role, SERVFAIL, TYPE_A,
-    TYPE_AAAA, TYPE_CAA, TYPE_CNAME, TYPE_HTTPS, TYPE_MX, TYPE_NS, TYPE_PTR, TYPE_SOA, TYPE_SRV,
-    TYPE_SVCB, TYPE_TLSA, TYPE_TXT,
+    TYPE_AAAA, TYPE_CAA, TYPE_CNAME, TYPE_DS, TYPE_HTTPS, TYPE_MX, TYPE_NS, TYPE_PTR, TYPE_SOA,
+    TYPE_SRV, TYPE_SVCB, TYPE_TLSA, TYPE_TXT,
 };
 
 const ZONE: &str = "example.test";
@@ -1369,6 +1369,8 @@ fn the_inspector_and_its_futures_can_move_between_threads() {
     send(inspector.resolve(&q));
     send(from_root.resolve(&q));
     send(check.discover_zone_of(&zone));
+    send(inspector.discover_zone_for(&q));
+    send(check.discover_zone_for(&q));
     send(check.resolve(&q));
     send(check.wait(&zone, &expectations, &options));
     send(check.wait_at(&pinned, &expectations, &options));
@@ -3752,6 +3754,191 @@ async fn the_zone_of_a_name_through_resolvers_and_its_name_servers() {
         .await
         .unwrap();
     assert_eq!(resolver.log().len(), before);
+}
+
+// ---------------------------------------------------------------------------------------------
+// DS at the parent side of a cut
+
+/// The DS record [`parent_and_child`] gets at the delegation of `sub.example.test`.
+fn sub_ds() -> Ds {
+    Ds {
+        key_tag: 2371,
+        algorithm: 13,
+        digest_type: 2,
+        digest: (0..32).collect(),
+    }
+}
+
+fn add_sub_ds(mock: &DnsMock) {
+    let ds = sub_ds();
+    mock.add(
+        "sub.example.test",
+        TYPE_DS,
+        300,
+        Data::ds(ds.key_tag, ds.algorithm, ds.digest_type, &ds.digest),
+    );
+}
+
+/// A DS question is asked at the servers of the parent zone (design section 8.13): the zone of
+/// the name's parent, which is the parent zone at a cut and the name's own zone elsewhere. The
+/// value seen is the typed canonical text, equal to the typed value and to its generic form.
+#[tokio::test]
+async fn a_ds_question_goes_to_the_parent_zone_with_a_static_list() {
+    let mock = DnsMock::start(Role::Authoritative).await;
+    mock.serve_zone(ZONE);
+    mock.serve_zone("sub.example.test");
+    parent_and_child(&mock);
+    add_sub_ds(&mock);
+    let inspector = static_inspector(&[mock.addr()]);
+    for (asked, zone) in [
+        // A cut: the parent zone.
+        ("sub.example.test", ZONE),
+        // Not a cut: the name's own zone, as for any type.
+        ("www.example.test", ZONE),
+        ("www.sub.example.test", "sub.example.test"),
+        ("x.y.nope.example.test", ZONE),
+    ] {
+        let found = inspector
+            .discover_zone_for(&question(asked, RecordType::DS))
+            .await
+            .unwrap();
+        assert_eq!(found.zone(), &name(zone), "{asked}");
+        // Every other type: the zone of the name itself.
+        let other = inspector
+            .discover_zone_for(&question(asked, RecordType::TXT))
+            .await
+            .unwrap();
+        let own = inspector.discover_zone_of(&name(asked)).await.unwrap();
+        assert_eq!(other.zone(), own.zone(), "{asked}");
+    }
+    let ds = question("sub.example.test", RecordType::DS);
+    let parent = inspector.discover_zone_for(&ds).await.unwrap();
+    let rows = inspector
+        .observe_at(&parent, std::slice::from_ref(&ds))
+        .await
+        .unwrap();
+    let seen = records(&rows[0].1[0]);
+    let expected = sub_ds().to_data().unwrap();
+    assert_eq!(seen, std::slice::from_ref(&expected));
+    assert_eq!(
+        expected.as_str(),
+        "2371 13 2 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    );
+    assert_eq!(Ds::from_data(&seen[0]).unwrap(), sub_ds());
+    let wire = expected.to_wire(RecordType::DS).unwrap();
+    let generic = format!(
+        "\\# {} {}",
+        wire.len(),
+        wire.iter().map(|o| format!("{o:02x}")).collect::<String>()
+    );
+    assert_eq!(parse(RecordType::DS, &generic), expected);
+    // A wait at the parent's servers sees it too.
+    let expectation = Expectation::new(ds.clone(), Condition::Exact(vec![expected]));
+    let options = WaitOptions::new(Duration::from_secs(5));
+    inspector
+        .wait(&name(ZONE), &[expectation], &options)
+        .await
+        .unwrap();
+    // `resolve` asks the parent's servers as well.
+    let resolution = inspector.resolve(&ds).await.unwrap();
+    assert_eq!(resolution.links.len(), 1);
+    assert_eq!(resolution.links[0].zone(), &name(ZONE));
+    assert_eq!(
+        records(&resolution.answers().unwrap()[0].1),
+        &[sub_ds().to_data().unwrap()]
+    );
+}
+
+/// A DS question at the apex of the zone a round asks is refused before anything is sent, and so
+/// is one at the root, which has no parent.
+#[tokio::test]
+async fn a_ds_question_at_the_apex_of_the_asked_zone_or_at_the_root_is_refused() {
+    let mock = DnsMock::start(Role::Authoritative).await;
+    mock.serve_zone(ZONE);
+    mock.serve_zone("sub.example.test");
+    parent_and_child(&mock);
+    add_sub_ds(&mock);
+    let inspector = static_inspector(&[mock.addr()]);
+    let sub = name("sub.example.test");
+    let child = inspector.discover(&sub).await.unwrap();
+    let ds = question("sub.example.test", RecordType::DS);
+    let expectation = Expectation::new(ds.clone(), Condition::Exact(Vec::new()));
+    let options = WaitOptions::new(Duration::from_secs(5));
+    let refused = |result: Result<(), InspectorError>| match result {
+        Err(InspectorError::InvalidInput { detail, .. }) => {
+            assert!(detail.contains("parent zone"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    };
+    refused(
+        inspector
+            .observe(&sub, std::slice::from_ref(&ds))
+            .await
+            .map(drop),
+    );
+    refused(
+        inspector
+            .observe_at(&child, std::slice::from_ref(&ds))
+            .await
+            .map(drop),
+    );
+    refused(
+        inspector
+            .wait(&sub, std::slice::from_ref(&expectation), &options)
+            .await
+            .map(drop),
+    );
+    refused(
+        inspector
+            .wait_at(&child, std::slice::from_ref(&expectation), &options)
+            .await
+            .map(drop),
+    );
+    assert_eq!(mock.count("sub.example.test", TYPE_DS), 0);
+    // The root: no parent, no DS rrset.
+    let root = question(".", RecordType::DS);
+    for result in [
+        inspector.discover_zone_for(&root).await.map(drop),
+        inspector.resolve(&root).await.map(drop),
+        inspector
+            .observe(&DomainName::root(), std::slice::from_ref(&root))
+            .await
+            .map(drop),
+    ] {
+        assert!(
+            matches!(result, Err(InspectorError::InvalidInput { .. })),
+            "{result:?}"
+        );
+    }
+    assert_eq!(mock.count(".", TYPE_DS), 0);
+}
+
+/// Through resolvers, the servers found for a DS question at a cut are those of the parent zone,
+/// not those of the child.
+#[tokio::test]
+async fn a_ds_question_at_a_cut_finds_the_parents_servers_through_resolvers() {
+    let resolver = DnsMock::start(Role::Recursive).await;
+    parent_and_child(&resolver);
+    let inspector = resolver_inspector(&[resolver.addr()]);
+    let found = inspector
+        .discover_zone_for(&question("sub.example.test", RecordType::DS))
+        .await
+        .unwrap();
+    assert_eq!(found.zone(), &name(ZONE));
+    assert_eq!(
+        rows(found.servers()),
+        vec![row("ns1.example.net.", Some("192.0.2.1:53"), None)]
+    );
+    let child = inspector
+        .discover_zone_for(&question("sub.example.test", RecordType::NS))
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(child.servers()),
+        vec![row("ns2.example.net.", Some("192.0.2.2:53"), None)]
+    );
+    // The question asked to find the zone is the parent's SOA, once.
+    assert_eq!(resolver.count(ZONE, TYPE_SOA), 1);
 }
 
 /// The root hints pointed at a stub that serves what a root server serves: the search for the

@@ -717,6 +717,14 @@ fn check_write<B: RrsetBase>(
             ));
         }
     }
+    // A DS rrset is data of the parent zone, at the name of a delegation (RFC 4034 section 5,
+    // RFC 4035 section 3.1.4.1); at the apex of the zone written it would be a set no resolver
+    // asks the zone for. A stray one may still be read and deleted (design section 3.4).
+    if rtype == RecordType::DS && name == zone && operation == Operation::SetRrset {
+        return Err(invalid(
+            "a DS rrset belongs in the parent zone and is never written at the zone apex",
+        ));
+    }
     if let Expect::Matches(prev) = expect {
         if prev.name() != name || prev.rtype() != rtype {
             return Err(invalid(
@@ -4841,6 +4849,103 @@ mod tests {
                     "{label}"
                 );
             }
+        }
+    }
+
+    // ---- DS rrsets -----------------------------------------------------------------------------
+
+    /// The three shapes, with DS among the types (`with_ds`) or not.
+    fn ds_shapes(with_ds: bool) -> Vec<Shape> {
+        const WITH_DS: &[RecordType] = &[RecordType::A, RecordType::NS, RecordType::DS];
+        let with = |mut caps: Capabilities| {
+            if with_ds {
+                caps.record_types = TypeSet::Listed(WITH_DS);
+                caps.read_only_types = &[];
+            }
+            caps
+        };
+        vec![
+            Shape::Rtw(WholeFake(base(with(caps(
+                Preconditions::ReadThenWrite,
+                true,
+            ))))),
+            Shape::Atomic(WholeFake(base(with(caps(Preconditions::Atomic, true))))),
+            Shape::Records(RecordFake(
+                base(with(caps(Preconditions::ReadThenWrite, false))),
+                true,
+            )),
+        ]
+    }
+
+    fn ds_at(owner: &DomainName, text: &str) -> RrSet {
+        RrSet::new(
+            owner.clone(),
+            RecordType::DS,
+            None,
+            [RecordData::parse(RecordType::DS, text).unwrap()],
+        )
+        .unwrap()
+    }
+
+    /// A DS rrset is written where the capabilities list the type, below the apex only (design
+    /// section 3.4); a stray one at the apex can be read and deleted.
+    #[tokio::test]
+    async fn ds_is_written_below_the_apex_only_and_only_where_listed() {
+        const DS: &str = "2371 13 2 1f987cc6583e92df0890718c42";
+        let delegation = ds_at(&dn("child.example.org"), DS);
+        let apex = ds_at(&zone(), DS);
+        // Not among the types: refused before any request, at the apex too.
+        for shape in ds_shapes(false) {
+            for rrset in [&delegation, &apex] {
+                assert_eq!(
+                    kind(shape.set_at(&zone(), rrset, Expect::Any).await),
+                    ErrorKind::UnsupportedRecordType,
+                    "{}",
+                    shape.label()
+                );
+            }
+            assert_eq!(shape.requests(), 0, "{}", shape.label());
+        }
+        for shape in ds_shapes(true) {
+            let label = shape.label();
+            // At the apex: refused before any request, whatever the expectation.
+            for expect in [Expect::Any, Expect::Absent, Expect::Matches(&apex)] {
+                match shape.set_at(&zone(), &apex, expect).await {
+                    Err(Error::InvalidInput { detail, .. }) => {
+                        assert!(detail.as_str().contains("parent zone"), "{label}");
+                    }
+                    other => panic!("{label}: {other:?}"),
+                }
+            }
+            assert_eq!(shape.requests(), 0, "{label}");
+            // At a delegation: an ordinary rrset.
+            assert_eq!(
+                shape
+                    .set_at(&zone(), &delegation, Expect::Any)
+                    .await
+                    .unwrap(),
+                SetOutcome::Created,
+                "{label}"
+            );
+            assert_eq!(
+                shape
+                    .set_at(&zone(), &delegation, Expect::Matches(&delegation))
+                    .await
+                    .unwrap(),
+                SetOutcome::Unchanged,
+                "{label}"
+            );
+            // A stray DS rrset at the apex is deleted like any other.
+            let canonical = RecordData::parse(RecordType::DS, DS).unwrap();
+            store(shape.base()).insert_at(&zone(), RecordType::DS, canonical.as_str(), true, 3600);
+            assert_eq!(
+                shape
+                    .delete(&zone(), RecordType::DS, Expect::Any)
+                    .await
+                    .unwrap(),
+                DeleteOutcome::Deleted,
+                "{label}"
+            );
         }
     }
 

@@ -174,6 +174,14 @@ impl<'a> Within<'a> {
         self.guard().discover_zone_of(name).await
     }
 
+    /// [`Inspector::discover_zone_for`], ended by the deadline or the stop.
+    pub async fn discover_zone_for(
+        &self,
+        question: &Question,
+    ) -> Result<Discovery, InspectorError> {
+        self.guard().discover_zone_for(question).await
+    }
+
     /// [`Inspector::resolve`], with the deadline over the whole walk: the discovery for every
     /// name and every question share it. A stop ends the walk with [`ChainEnd::Stopped`].
     pub async fn resolve(&self, question: &Question) -> Result<Resolution, InspectorError> {
@@ -304,6 +312,20 @@ impl<T: Transport> Guard<'_, T> {
         self.under(|| async {
             self.engine
                 .discovery_of(name, self.until)
+                .await
+                .map_err(InspectorError::or_stopped)
+        })
+        .await
+        .unwrap_or_else(|stopped| Err(InspectorError::stopped_by(&stopped)))
+    }
+
+    pub(crate) async fn discover_zone_for(
+        &self,
+        question: &Question,
+    ) -> Result<Discovery, InspectorError> {
+        self.under(|| async {
+            self.engine
+                .discovery_for(question, self.until)
                 .await
                 .map_err(InspectorError::or_stopped)
         })

@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use super::strings::CharacterStrings;
 use super::text::{self, Reading, Token, syntax};
 use super::wire::{MAX_RDATA, Reader};
-use super::{Caa, Mx, RecordError, RecordType, Soa, Srv, Sshfp, Svcb, Tlsa, Txt};
+use super::{Caa, Ds, Mx, RecordError, RecordType, Soa, Srv, Sshfp, Svcb, Tlsa, Txt};
 use crate::name::{DomainName, TargetName};
 
 /// The RDATA of one record in normalized zone-file text form (design section 4,
@@ -264,6 +264,7 @@ pub(crate) enum Kind {
     Caa,
     Tlsa,
     Sshfp,
+    Ds,
     Svcb,
     Soa,
     Generic,
@@ -284,6 +285,7 @@ impl Kind {
             RecordType::CAA => Kind::Caa,
             RecordType::TLSA => Kind::Tlsa,
             RecordType::SSHFP => Kind::Sshfp,
+            RecordType::DS => Kind::Ds,
             RecordType::SVCB | RecordType::HTTPS => Kind::Svcb,
             RecordType::SOA => Kind::Soa,
             _ => Kind::Generic,
@@ -303,6 +305,7 @@ pub(crate) enum Rdata {
     Caa(Caa),
     Tlsa(Tlsa),
     Sshfp(Sshfp),
+    Ds(Ds),
     Svcb(Svcb),
     Soa(Soa),
     Generic(Vec<u8>),
@@ -423,6 +426,7 @@ impl Rdata {
                     fingerprint,
                 })
             }
+            Kind::Ds => Rdata::Ds(Ds::parse_tokens(tokens)?),
             Kind::Svcb => Rdata::Svcb(Svcb::parse_tokens(tokens, origin)?),
             Kind::Soa => {
                 expect_fields(tokens, 7)?;
@@ -484,6 +488,7 @@ impl Rdata {
                     fingerprint,
                 })
             }
+            Kind::Ds => Rdata::Ds(Ds::decode(&mut reader)?),
             Kind::Svcb => Rdata::Svcb(Svcb::decode(&mut reader)?),
             Kind::Soa => Rdata::Soa(Soa {
                 mname: reader.name()?,
@@ -533,6 +538,7 @@ impl Rdata {
                 out.push(sshfp.fingerprint_type);
                 out.extend_from_slice(&sshfp.fingerprint);
             }
+            Rdata::Ds(ds) => ds.encode(&mut out)?,
             Rdata::Svcb(svcb) => svcb.encode(&mut out)?,
             Rdata::Soa(soa) => {
                 out.extend_from_slice(soa.mname.wire());
@@ -565,6 +571,7 @@ impl Rdata {
                 out.push_str(&format!("{} {} ", sshfp.algorithm, sshfp.fingerprint_type));
                 text::hex_into(&mut out, &sshfp.fingerprint);
             }
+            Rdata::Ds(ds) => ds.write_text(&mut out),
             Rdata::Svcb(svcb) => svcb.write_text(&mut out),
             Rdata::Soa(soa) => out.push_str(&format!(
                 "{} {} {} {} {} {} {}",

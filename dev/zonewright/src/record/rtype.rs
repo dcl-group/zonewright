@@ -46,6 +46,9 @@ impl RecordType {
     pub const CAA: RecordType = RecordType::from_code(257);
     /// TLS certificate association (RFC 6698).
     pub const TLSA: RecordType = RecordType::from_code(52);
+    /// Delegation signer (RFC 4034 section 5): lives in the parent zone, at the name of a
+    /// delegation.
+    pub const DS: RecordType = RecordType::from_code(43);
     /// SSH key fingerprint (RFC 4255).
     pub const SSHFP: RecordType = RecordType::from_code(44);
     /// Service binding (RFC 9460).

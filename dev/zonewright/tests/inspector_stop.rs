@@ -244,6 +244,7 @@ async fn a_call_whose_stop_has_fired_sends_nothing() {
     assert!(report.is_none() && rows.is_empty());
     stopped(view.name_servers(&zone).await);
     stopped(view.discover_zone_of(&name(CHALLENGE)).await);
+    stopped(view.discover_zone_for(&question()).await);
     stopped(view.observe(&zone, &[question()]).await);
     stopped(view.observe_at(&discovery, &[question()]).await);
     stopped(view.wait(&zone, &present("v"), &long_wait()).await);

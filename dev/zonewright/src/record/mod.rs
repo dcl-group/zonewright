@@ -2,12 +2,13 @@
 //!
 //! Record values are carried as zone-file text (RFC 1035 section 5) in one canonical spelling
 //! per type, so a value read from a provider and a value seen on the wire compare equal exactly
-//! when they are the same record. Typed views exist for TXT, MX, SRV, CAA, TLSA, SVCB/HTTPS, SOA
-//! and SSHFP. A TXT record is read as its joined value by default and as its character-strings
+//! when they are the same record. Typed views exist for TXT, MX, SRV, CAA, TLSA, SVCB/HTTPS, SOA,
+//! SSHFP and DS. A TXT record is read as its joined value by default and as its character-strings
 //! on request ([`TxtBoundaries`], [`CharacterStrings`]).
 
 mod caa;
 mod data;
+mod ds;
 mod mx;
 mod rrset;
 mod rtype;
@@ -24,6 +25,7 @@ mod wire;
 
 pub use caa::Caa;
 pub use data::RecordData;
+pub use ds::Ds;
 pub use mx::Mx;
 pub use rrset::RrSet;
 // Used by the record-level layer (`crate::rrsets`) and its clients.

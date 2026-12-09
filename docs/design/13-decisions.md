@@ -1399,4 +1399,32 @@ Added later:
       and the flag would hide one that started to); starting the event's clock after the admission
       (the event reports the call as the application saw it).
 
+146.  **DS records: a typed view, a refusal at the zone apex, and the inspector asks the parent.**
+      2026-12-09, the lead's design for the DS task of 0.5.0. Sections 3.4, 4.10, 7 and 8.13. (1)
+      `RecordType::DS` and `Ds` (key tag `u16`, algorithm and digest type `u8`, digest bytes),
+      exhaustive like `Sshfp` (RFC 4034 fixes the fields), canonical text
+      `<key tag> <algorithm> <digest type> <hex>` with the digest in lower-case hex without spaces,
+      as TLSA and SSHFP, so provider values, inspector answers and the generic form of type 43
+      compare directly (decision 9). No length check of the digest against its type and no constants
+      for the numbers, as decision 144; the algorithm in decimal only, since the mnemonics of RFC
+      4034 appendix A.1 are a registry the crate would carry for no provider that uses them. (2) DS
+      is writable where `Capabilities::can_write(RecordType::DS)` holds, the way every type is:
+      Gcore and Route 53 already list it and RFC 2136 takes any type with a wire form; every other
+      client leaves it out. Rejected: a capability of its own (an enum like `ApexNs`), which would
+      say what the type set already says, and a flag "DS only next to an NS rrset", which no source
+      establishes for most providers. (3) `set_rrset` of DS at the zone apex is `InvalidInput`, not
+      `Unsupported`: the request names the child zone for data of the parent, a caller's error at
+      every provider, where `Unsupported` means a provider's limit (decision 142). `get_rrset` and
+      `delete_rrset` there are not refused, so a stray set can be seen and removed. The layer does
+      not require an NS rrset at the name, which would need a second read. (4) The inspector:
+      `discover_zone_for(question)` returns the zone of the name's parent for DS, which is the
+      parent zone at a cut and the name's own zone elsewhere, at the cost of one ordinary search;
+      `resolve` uses it per link; a DS question at the apex of the zone a round asks is
+      `InvalidInput`, since the child's servers answer "no data" (RFC 4035 section 3.1.4.1) and
+      would satisfy an absence the parent contradicts. DS at the root has no parent: `InvalidInput`.
+      Rejected: routing such a question to the parent's servers inside `observe(zone, …)`, which
+      would ask two server sets in one round. (5) `select_zone` is used with the name's parent for
+      DS; no second function. The canonical text of DS values changes (section 4.7), part of the
+      incompatible release 0.5.0.
+
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

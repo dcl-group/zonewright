@@ -252,6 +252,12 @@ with `set_rrset` only where `Capabilities::apex_ns` allows it, and only under `E
 the set as read; elsewhere the write is `Error::Unsupported`, and a delete of it is always
 `Error::InvalidInput`. The SOA rrset is never written with `set_rrset`.
 
+A DS rrset (`RecordType::DS`, typed view `Ds`) is data of the parent zone, at the name of a
+delegation: it is written into the parent zone at the child's name, where a provider lists DS in
+`Capabilities::record_types`. A `set_rrset` of one at the zone apex is `Error::InvalidInput`. To
+pick the zone from an application's list, select it with the name's parent:
+`dns01::select_zone(&name.parent()?, &zones)`.
+
 ### Inspector
 
 With the `inspector` feature, `zonewright::inspector::Inspector` discovers the authoritative name
@@ -514,6 +520,11 @@ client returns, including PTR and NS in zones under `in-addr.arpa` and `ip6.arpa
 name, a subdomain), `Inspector::discover_zone_of(name)` finds the zone and its name servers in one
 call, in every discovery mode; `Discovery::zone()` of the result is the apex. The name does not have
 to exist, and a name below a delegated child zone belongs to the child.
+
+`Inspector::discover_zone_for(&question)` finds the zone whose servers answer a question. It is the
+same as `discover_zone_of` except for DS, whose rrset is served by the parent zone: for a DS
+question at a delegation it returns the parent zone and its servers, which is where a check of a DS
+set has to ask. A DS question at the apex of the zone that `observe` or `wait` asks is refused.
 
 `Inspector::resolve(question)` asks a question at the name servers and follows CNAME records, also
 into other zones, up to `InspectorConfig::max_cname_links` links (default 8). The result lists every
@@ -817,7 +828,8 @@ These are left to the application on purpose, and are not planned:
 - **Several providers at once.** No secondary-DNS fan-out and no cross-provider transaction; each
   client talks to one account.
 - **Creating and deleting zones.** Zones are listed, never created or removed.
-- **DNSSEC.** The inspector does not validate signatures, and nothing signs a zone.
+- **DNSSEC.** The inspector does not validate signatures, and nothing signs a zone. DS records are
+  ordinary data to the crate: they are written and read as rrsets, and compared by value.
 - **Provider-specific constructs that are not rrsets**, such as Route 53 alias and routing-policy
   record sets: they are reported when listed and never written.
 

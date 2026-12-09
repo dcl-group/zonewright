@@ -45,10 +45,11 @@ The module `zonewright::inspector` is compiled with the feature `inspector`. Its
 source file under `dev/zonewright/src/inspector/`:
 
 - `src/inspector/mod.rs`:
-  - `Inspector` with `new`, `name_servers`, `discover`, `discover_zone_of`, `resolve`,
-    `query_server`, `query_recursive`, `observe`, `observe_at`, `wait`, `wait_at`, `within` and
-    `with_stop` (section 8.11 for `discover`, the two `_at` calls and `within`; section 8.13 for
-    `discover_zone_of`; section 8.14 for `resolve`; section 8.15 for `with_stop`).
+  - `Inspector` with `new`, `name_servers`, `discover`, `discover_zone_of`, `discover_zone_for`,
+    `resolve`, `query_server`, `query_recursive`, `observe`, `observe_at`, `wait`, `wait_at`,
+    `within` and `with_stop` (section 8.11 for `discover`, the two `_at` calls and `within`; section
+    8.13 for `discover_zone_of` and `discover_zone_for`; section 8.14 for `resolve`; section 8.15
+    for `with_stop`).
   - `Question` (`new`), `Answer` (`records`), `Condition`, `Expectation` (`new`). `Question` and
     `Expectation` are `#[non_exhaustive]` structs with public fields: an application builds them
     with `new` and reads the fields. `Answer::Records` is a `#[non_exhaustive]` variant;
@@ -84,8 +85,9 @@ source file under `dev/zonewright/src/inspector/`:
     repeats after SERVFAIL sent to the server in the last round (section 8.6).
 - `src/inspector/within.rs`:
   - `Within` (`Clone`) with `with_stop`, `is_stopped`, `remaining`, `name_servers`, `discover`,
-    `discover_zone_of`, `resolve`, `query_server`, `query_recursive`, `observe`, `observe_at`,
-    `wait` and `wait_at`, and `impl crate::dns01::CnameLookup for Within<'_>`.
+    `discover_zone_of`, `discover_zone_for`, `resolve`, `query_server`, `query_recursive`,
+    `observe`, `observe_at`, `wait` and `wait_at`, and
+    `impl crate::dns01::CnameLookup for Within<'_>`.
 - `src/inspector/chain.rs`:
   - `Resolution` (`name`, `answers`, `servers_agree`), `ChainLink` (`zone`, `source`,
     `servers_agree`) and `ChainEnd`, the result of `resolve` (section 8.14). They are produced by
@@ -365,9 +367,10 @@ in every answer, wait and comparison with a provider's value, as before the fiel
 
 "Any type" includes the ones a zone check reads. `tests/inspector.rs` reads TXT, A, AAAA, MX, CNAME,
 SRV, CAA, NS and TLSA through `observe` and compares each value with what `RecordData::parse` gives
-for the record's text, and reads PTR and NS in zones under `in-addr.arpa` and `ip6.arpa`, whose
-owner names are ordinary names to the inspector (a zone `2.0.192.in-addr.arpa`, a name of 34 labels
-under `ip6.arpa`), from a name server and through a resolver.
+for the record's text, reads DS at the servers of the parent zone (section 8.13) and compares it
+with `Ds::to_data` and with its generic form, and reads PTR and NS in zones under `in-addr.arpa` and
+`ip6.arpa`, whose owner names are ordinary names to the inspector (a zone `2.0.192.in-addr.arpa`, a
+name of 34 labels under `ip6.arpa`), from a name server and through a resolver.
 
 ### 8.6 Expectations and the wait loop
 
@@ -1501,6 +1504,36 @@ root, a cut all of whose glue is refused used to fail with "none of them has an 
 asked"; the detail now adds how many addresses the policy refused, for which reasons, and names the
 switch.
 
+The zone that answers a question: DS. A DS rrset is data of the parent zone, at the name of a
+delegation (RFC 4034 section 5). The servers of the child zone are authoritative for that name by
+the ordinary rules but do not hold the set; a server of the child only answers a DS question at its
+apex with an authoritative "no data", and a resolver asks the parent's servers (RFC 4035 sections
+3.1.4.1 and 4.2). So asking the servers of `discover_zone_of(name)` for `name DS` asks the wrong
+servers whenever the name is a cut, and the answer looks like a valid absence. Added on 2026-12-09
+with the typed DS record (decision 146):
+
+- `discover_zone_for(question)`: the zone whose servers answer the question with authority, as a
+  `Discovery` for `observe_at` and `wait_at`. For every type but DS it is `discover_zone_of` of the
+  name. For DS it is `discover_zone_of` of the name's parent, which is exactly the right zone in
+  every case and costs the same: when the name is a cut, the zone of its parent is the parent zone;
+  when it is not, the zone of its parent is the name's own zone (no cut lies between the name and
+  the apex above it), where a DS set would be ordinary data of that zone, as for any other type; a
+  parent and child served by the same servers make no difference, since the parent's servers answer
+  a DS question from the parent's data (RFC 4035 section 3.1.4.1). The root has no parent and no DS
+  rrset: `InvalidInput`, nothing sent. With a static list the zone is what the list's servers say
+  for the parent, and the servers are the list.
+- `observe`, `wait` and their `_at` forms refuse a DS question at the apex of the zone they ask
+  (`InvalidInput`, before anything is sent), the root's included: such a round asks the child's
+  servers, whose "no data" would satisfy an `Absent` or empty `Exact` expectation that the parent
+  contradicts. A DS question below the apex is asked as any other.
+- `resolve` finds the zone of each name of its walk by the same rule (section 8.14), and refuses DS
+  at the root.
+
+Rejected: answering a DS question in `observe(zone, …)` at the apex from the parent's servers, which
+would make one round ask two server sets and break the rows' one-server-per-row shape; an extra
+discovery for DS that first finds the name's own zone and climbs only when the name is an apex,
+which costs a second search for the same result.
+
 ### 8.14 A question followed through CNAME links
 
 `Inspector::resolve(question)` asks a question at the authoritative servers of the zone its name
@@ -1509,11 +1542,11 @@ itself. Asked for on 2026-12-06 by the same application: `observe` reports `Answ
 (section 8.9), which is right for a wait and not enough for a zone check that has to show the
 administrator where an answer came from.
 
-For each name, starting with the name of the question: `discover_zone_of` finds its zone and
-servers, `observe_at` asks every server the question at that name, and when the servers answer with
-a CNAME the walk goes on at the target. The result, a `Resolution`, holds one `ChainLink` per name
-asked (the name, the `Discovery` of its zone, the answer of every server in the order of the list,
-and the target followed) and a `ChainEnd`:
+For each name, starting with the name of the question: `discover_zone_for` finds its zone and
+servers (for DS the zone of the name's parent, section 8.13), `observe_at` asks every server the
+question at that name, and when the servers answer with a CNAME the walk goes on at the target. The
+result, a `Resolution`, holds one `ChainLink` per name asked (the name, the `Discovery` of its zone,
+the answer of every server in the order of the list, and the target followed) and a `ChainEnd`:
 
 | `ChainEnd`      | Meaning                                                                                   |
 | --------------- | ----------------------------------------------------------------------------------------- |
@@ -1546,9 +1579,9 @@ zone the application would see no answer at all where the administrator needs to
 as in section 8.7 (that lookup decides where a secret-bearing record is published and fails closed;
 this one reports what the servers say).
 
-Errors. `Err` is `InvalidInput` only, for a type that cannot be asked, before anything is sent.
-Everything else is in the `Resolution`, because the links already asked are the result an
-administrator needs when the chain breaks at its third name.
+Errors. `Err` is `InvalidInput` only, for a type that cannot be asked and for DS at the root, before
+anything is sent. Everything else is in the `Resolution`, because the links already asked are the
+result an administrator needs when the chain breaks at its third name.
 
 Cost and time. Each name costs one discovery (bounded by `discovery_timeout`; from the cache when
 the zone was seen) and one question per server of its zone; a name that is a CNAME costs one more

@@ -22,8 +22,8 @@ no network request if one fails. Token requests count as network requests.
 4. The request fits the provider: a TTL that `Capabilities::accepts_ttl` accepts, a TXT value the
    client's encoding can carry (section 4.4), the number of records within the provider's limit, an
    `Expect::Matches` set with the operation's name, type and reading of TXT, an apex NS write under
-   `Expect::Matches` only, an SOA update that names a field and keeps to the provider's documented
-   bounds (`Error::InvalidInput`).
+   `Expect::Matches` only, no DS write at the zone apex, an SOA update that names a field and keeps
+   to the provider's documented bounds (`Error::InvalidInput`).
 
 One validation cannot happen before a request: whether a non-canonical member of a set may be
 written depends on what is at the provider (section 4.9). It is made right after the operation's
@@ -218,6 +218,18 @@ Guard rails, as `read_only_types` or explicit refusals:
   The per-record order above (creates before deletes) keeps an NS record at the apex throughout. The
   crate never compares the set with the delegation in the parent zone; a wrong set can make the zone
   unreachable (decision 142). NS rrsets below the apex (delegations) are ordinary data.
+- A DS rrset is data of the parent zone, at the name of a delegation (RFC 4034 section 5; RFC 4035
+  section 3.1.4.1). `set_rrset` of one at the zone apex is `Error::InvalidInput` before any request,
+  at every provider whose capabilities let DS through check 1 (a provider without DS refuses it
+  there, with `UnsupportedRecordType`): the request names the wrong zone, the child's, where the set
+  would be published to no resolver that asks for it, so it is the caller's error and not a limit of
+  the provider. `get_rrset` and `delete_rrset` of a DS rrset at the apex are ordinary, so that a
+  stray set can be seen and removed. Below the apex a DS rrset is ordinary data: the layer does not
+  check that an NS rrset is at the same name, since that would take a second read the operation does
+  not make (the reason a CNAME next to other data is checked only where the read shows it), and the
+  providers that require one refuse the write themselves. Whether a provider writes DS at all is its
+  type set (`Capabilities::record_types`, `read_only_types`): DS is writable where
+  `can_write(RecordType::DS)` holds, as for any type (decision 146).
 - Rrsets a provider cannot express as plain records (Route 53 alias and routing-policy sets,
   Cloud.ru records with GSLB links) are never modified. A TXT value operation that meets one fails
   with `Error::Rejected`. A listing reports them in `ZoneListing::skipped` with

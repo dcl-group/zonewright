@@ -16,7 +16,7 @@ use super::exchange::{Ask, Reply, Transport};
 use super::iterative::{Descent, is_within};
 use super::{
     AddressRefusal, Answer, Engine, InspectorError, NameServer, NotAsked, NsDiscovery, NsSource,
-    TARGET, Until, at,
+    Question, TARGET, Until, at, authority_name,
 };
 use crate::name::{DomainName, TargetName};
 use crate::record::RecordType;
@@ -674,6 +674,19 @@ impl<T: Transport> Engine<T> {
             source,
             from_delegation: matches!(origin, Origin::Discovered { cacheable: false }),
         })
+    }
+
+    /// The zone whose servers answer `question` with authority, and its servers: the zone of
+    /// [`authority_name`] of the question, found as by [`Engine::discovery_of`]. For every type
+    /// but DS that is the zone of the question's name; for DS it is the zone of the name's
+    /// parent, the parent side of a cut at the name (design section 8.13).
+    pub(crate) async fn discovery_for(
+        &self,
+        question: &Question,
+        until: Until,
+    ) -> Result<Discovery, InspectorError> {
+        let name = authority_name(question)?;
+        self.discovery_of(&name, until).await
     }
 
     /// The zone of `name` and its servers, by the configured discovery other than a static

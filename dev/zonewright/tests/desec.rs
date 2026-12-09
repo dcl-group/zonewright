@@ -2039,7 +2039,7 @@ async fn desec_protected_sets_send_nothing() {
             "ns1.example.net. hostmaster.example.org. 1 7200 3600 1209600 300",
         ),
         (RecordType::ALIAS, "target.example.net."),
-        ("DS".parse::<RecordType>().unwrap(), "\\# 4 0a000001"),
+        (RecordType::DS, "2371 13 2 0a000001"),
     ] {
         let set = rrset(REC, rtype, None, &[text]);
         let e = client

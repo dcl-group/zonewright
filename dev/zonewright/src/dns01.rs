@@ -172,6 +172,11 @@ pub async fn follow_cname<L: CnameLookup>(
 /// Of the given zones, the one with the most labels that contains `name`, compared label by
 /// label. If two entries have the same zone, the first wins. The payload `T` is whatever the
 /// application attaches to a zone (an account, a provider ID).
+///
+/// A DS rrset is data of the parent zone, at the name of a delegation (RFC 4034 section 5), so
+/// for one the zone is selected with the name's parent: `select_zone(&name.parent()?, zones)`.
+/// With both `example.org` and `child.example.org` in the list, that selects `example.org` for
+/// the DS rrset of `child.example.org`, where `select_zone(&name, zones)` selects the child.
 pub fn select_zone<'a, T>(
     name: &DomainName,
     zones: &'a [(DomainName, T)],

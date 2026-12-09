@@ -896,13 +896,58 @@ impl Inspector {
         self.engine.discovery_of(name, None).await
     }
 
+    /// The zone whose servers answer `question` with authority, and that zone's servers: the
+    /// value to pass to [`Inspector::observe_at`] and [`Inspector::wait_at`] together with the
+    /// question (design section 8.13, `docs/design/08-inspector.md` in the repository).
+    ///
+    /// For every type but DS this is [`Inspector::discover_zone_of`] of the question's name. A
+    /// DS rrset is data of the parent zone, at the name of a delegation (RFC 4034 section 5),
+    /// and a resolver asks the parent's servers for it (RFC 4035 section 4.2): the servers of
+    /// the child zone are authoritative for the name but do not hold the set, and answer that it
+    /// does not exist (RFC 4035 section 3.1.4.1). For DS the result is therefore the zone of the
+    /// name's parent, found as by [`Inspector::discover_zone_of`] of the parent, at the same
+    /// cost:
+    ///
+    /// - a name that is a zone cut (a delegated child zone's apex): the parent zone;
+    /// - a name that is not a cut: its own zone, the same as for any other type, where a DS set
+    ///   is ordinary data of that zone (normally there is none);
+    /// - a parent and a child zone served by the same servers: the parent zone, whose servers
+    ///   answer a DS question from the parent's data (RFC 4035 section 3.1.4.1);
+    /// - the root: [`InspectorError::InvalidInput`], since the root has no parent and no DS
+    ///   rrset. Nothing is sent.
+    ///
+    /// [`Inspector::observe`], [`Inspector::wait`] and their `_at` forms refuse a DS question
+    /// at the apex of the zone they ask, for the same reason.
+    ///
+    /// ```no_run
+    /// use zonewright::inspector::{Inspector, InspectorConfig, Question};
+    /// use zonewright::{DomainName, RecordType};
+    ///
+    /// # async fn check() -> Result<(), Box<dyn std::error::Error>> {
+    /// let inspector = Inspector::new(InspectorConfig::default())?;
+    /// let child = DomainName::parse("child.example.org")?;
+    /// let question = Question::new(child, RecordType::DS);
+    /// // The servers of example.org, where the delegation of child.example.org is.
+    /// let parent = inspector.discover_zone_for(&question).await?;
+    /// let rows = inspector.observe_at(&parent, &[question]).await?;
+    /// # let _ = rows;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn discover_zone_for(
+        &self,
+        question: &Question,
+    ) -> Result<Discovery, InspectorError> {
+        self.engine.discovery_for(question, None).await
+    }
+
     /// Asks `question` at the authoritative servers of the zone its name belongs to and
     /// follows CNAME records, also into other zones, until a name answers the question itself
     /// (design section 8.14, `docs/design/08-inspector.md` in the repository).
     ///
     /// For each name, starting with the name of the question: the zone of the name and its
-    /// servers are found as by [`Inspector::discover_zone_of`], every server is asked the
-    /// question at that name, and when a server answers with a CNAME the walk goes on at the
+    /// servers are found as by [`Inspector::discover_zone_for`] (for DS, the zone of the name's
+    /// parent), every server is asked the question at that name, and when a server answers with a CNAME the walk goes on at the
     /// target. The [`Resolution`] holds one [`ChainLink`] per name asked, with the zone, the
     /// source of the server list and the answer of every server, and says how the walk ended
     /// ([`ChainEnd`]); [`Resolution::answers`] are the rows of the name it ended at.
@@ -917,7 +962,8 @@ impl Inspector {
     /// [`ChainLink::servers_agree`] is false for it. Two different targets end the walk
     /// ([`ChainEnd::Conflict`]).
     ///
-    /// `Err` is [`InspectorError::InvalidInput`] only, for a type that cannot be asked.
+    /// `Err` is [`InspectorError::InvalidInput`] only, for a type that cannot be asked and for
+    /// DS at the root.
     /// Whatever goes wrong on the way is in the result: a zone that could not be found ends
     /// the walk with [`ChainEnd::Failed`] and its error, and the links before it are kept.
     ///
@@ -1065,7 +1111,9 @@ impl Inspector {
     /// One round: every question at every name server of the zone, at most 128 questions in
     /// flight at a time. The answers of a server are in the order of `questions`; a server that
     /// is not asked has an [`Answer::NotAsked`] for each. 1 to
-    /// [`InspectorConfig::max_questions`] questions (default 32), every name within the zone;
+    /// [`InspectorConfig::max_questions`] questions (default 32), every name within the zone,
+    /// and no DS question at the zone's apex: a DS rrset is asked at the servers of the parent
+    /// zone ([`Inspector::discover_zone_for`]);
     /// the servers that are asked times the questions at most
     /// [`InspectorConfig::max_questions_per_round`] (default 1024). Beyond either limit the
     /// call is [`InspectorError::InvalidInput`], naming the configured limit, and sends nothing
@@ -1087,8 +1135,8 @@ impl Inspector {
 
     /// [`Inspector::observe`] at the servers of an earlier [`Inspector::discover`]: one round
     /// of every question at every server of `servers`, with no discovery and no look at the
-    /// cache. Every name must be within [`Discovery::zone`]; the limits are those of
-    /// [`Inspector::observe`].
+    /// cache. Every name must be within [`Discovery::zone`], and a DS question not at its apex;
+    /// the limits are those of [`Inspector::observe`].
     ///
     /// Answers need the AA flag, unless the list is a static one
     /// ([`NsSource::Static`]) and [`InspectorConfig::accept_static_without_aa`] is set.
@@ -1133,7 +1181,8 @@ impl Inspector {
 
     /// [`Inspector::wait`] at the servers of an earlier [`Inspector::discover`]: no discovery
     /// runs, and every round asks exactly the servers of `servers`. Every name must be within
-    /// [`Discovery::zone`]. [`Report::source`] repeats [`Discovery::source`].
+    /// [`Discovery::zone`], and a DS question not at its apex ([`Inspector::observe`]).
+    /// [`Report::source`] repeats [`Discovery::source`].
     pub async fn wait_at(
         &self,
         servers: &Discovery,
@@ -1336,6 +1385,21 @@ fn ask_for(question: &Question, recursion: bool) -> Result<Ask, String> {
         name: TargetName::from(&question.name).wire().to_vec(),
         rtype,
         recursion,
+    })
+}
+
+/// The name whose zone's servers answer `question` with authority: the question's name, or for
+/// DS its parent. A DS rrset is data of the parent zone, at the name of a delegation (RFC 4034
+/// section 5); the servers of the child zone are authoritative for the name but do not hold the
+/// set, and a resolver asks the parent's servers for it (RFC 4035 sections 3.1.4.1 and 4.2). The
+/// zone of the parent is the parent zone when the name is a cut, and the name's own zone when it
+/// is not. The root has no parent and no DS rrset: `InvalidInput`.
+pub(crate) fn authority_name(question: &Question) -> Result<DomainName, InspectorError> {
+    if question.rtype != RecordType::DS {
+        return Ok(question.name.clone());
+    }
+    question.name.parent().ok_or_else(|| {
+        InspectorError::invalid("the root has no parent zone and so no DS rrset to ask for")
     })
 }
 

@@ -89,6 +89,7 @@ trailing space; both are closed by parsing fields instead of editing strings.
 | CAA                                 | `0 issue "ca.example.net"`                                             | Section 4.5                                                                                                                                           |
 | TLSA                                | `3 1 1 0a1b…`                                                          | Usage, selector, matching type (`u8` each), then hex. At least one data octet                                                                         |
 | SSHFP                               | `4 2 0a1b…`                                                            | Algorithm, fingerprint type (`u8` each), then hex                                                                                                     |
+| DS                                  | `2371 13 2 1f98…`                                                      | Key tag (`u16`), algorithm, digest type (`u8` each), then hex; at least one digest octet. Section 4.10                                                |
 | SVCB, HTTPS                         | `1 . alpn="h2,h3" port=8443`                                           | Section 4.6                                                                                                                                           |
 | SOA                                 | `ns1.example.org. admin.example.org. 2026111401 7200 3600 1209600 300` | Two names, then serial and four times (`u32` each). Time-unit suffixes (`1h`) are accepted for the four times, not the serial, and written as seconds |
 | any other code                      | `\# 4 0a000001`                                                        | RFC 3597 (section 4.7)                                                                                                                                |
@@ -251,16 +252,16 @@ canonical text of that type's values and is called out in the changelog.
 ### 4.8 Wire conversion
 
 `RecordData::from_wire` and `to_wire` implement the RDATA formats of the types in section 4.3 (RFC
-1035, 3596, 2782, 8659, 6698, 4255, 9460, 6672). `from_wire` takes uncompressed RDATA; a compression
-pointer is a syntax error. Wire data that is malformed for its type is an error and is not repaired:
-for SVCB and HTTPS, parameter keys that are not in strictly increasing order (RFC 9460 section 2.2)
-and a `mandatory` value whose keys are not (section 8; decided by the maintainer on 2026-11-24,
-decision 83 of section 13.3; before, such a list was accepted and sorted). The generic form of
-section 4.7 is wire data in text and is read by the same rules. A reader of wire data treats such a
-record as any other it cannot decode: the inspector reports the answer of that server as `Failed`
-(section 8.5), and the RFC 2136 client lists the record as non-canonical data in the generic form.
-TXT wire data is the character-strings in order; `from_wire` concatenates them and `to_wire` emits
-255-octet chunks. Pseudo-types have no wire form.
+1035, 3596, 2782, 8659, 6698, 4255, 4034, 9460, 6672). `from_wire` takes uncompressed RDATA; a
+compression pointer is a syntax error. Wire data that is malformed for its type is an error and is
+not repaired: for SVCB and HTTPS, parameter keys that are not in strictly increasing order (RFC 9460
+section 2.2) and a `mandatory` value whose keys are not (section 8; decided by the maintainer on
+2026-11-24, decision 83 of section 13.3; before, such a list was accepted and sorted). The generic
+form of section 4.7 is wire data in text and is read by the same rules. A reader of wire data treats
+such a record as any other it cannot decode: the inspector reports the answer of that server as
+`Failed` (section 8.5), and the RFC 2136 client lists the record as non-canonical data in the
+generic form. TXT wire data is the character-strings in order; `from_wire` concatenates them and
+`to_wire` emits 255-octet chunks. Pseudo-types have no wire form.
 
 The inspector converts answers through the same typed constructors (section 8.5), so there is one
 definition of each canonical form.
@@ -284,3 +285,33 @@ with a backslash); such a value stays non-canonical through a storage round trip
   listed, with members added or removed, also after storing it (section 2.2); it cannot introduce a
   record through non-canonical data. This is the validation that section 3.1 says happens after the
   read.
+
+### 4.10 DS
+
+`<key tag> <algorithm> <digest type> <digest>` (RFC 4034 section 5.3), added in 0.5.0 (decision
+146):
+
+- key tag `u16`, algorithm and digest type `u8`, all decimal by the rules of section 4.1. RFC 4034
+  section 5.3 also allows the algorithm as a mnemonic (appendix A.1); the parser does not read one,
+  because the mnemonics are a registry of their own that the crate would have to carry and keep, and
+  no source shows a provider spelling the algorithm so. Provider text with a mnemonic is
+  non-canonical data (section 4.9).
+- digest: hex, written lowercase without spaces, as for TLSA and SSHFP; parsing accepts either case
+  and whitespace between groups, which RFC 4034 section 5.3 allows and its example in section 5.4
+  uses. At least one octet; an empty digest is a syntax error in text, wire data and `Ds::to_data`
+  alike, as an empty TLSA association or SSHFP fingerprint is.
+- The digest's length is not checked against the digest type (20 octets for SHA-1, 32 for SHA-256,
+  48 for SHA-384), as `Tlsa` and `Sshfp` do not check theirs: a type registered later, or a private
+  one, would otherwise make a served record unreadable, and the check is a validator's, not a
+  carrier's.
+
+Before 0.5.0, DS had no row and its only canonical form was the generic one of section 4.7. The
+canonical text of every DS value changes from `\# <length> <hex>` to the form above; the generic
+form is still accepted on input and converted (section 4.7), so stored values and expectations in
+the generic form still parse, and compare equal to a value read after the change once they are
+parsed again.
+
+Where a DS rrset lives is a rule of the record layer and the inspector, not of the value: it is data
+of the parent zone, at the name of a delegation (RFC 4034 section 5). `set_rrset` of a DS rrset at
+the zone apex is `InvalidInput` (section 3.4), and the inspector asks a DS question at the servers
+of the parent zone (section 8.13).

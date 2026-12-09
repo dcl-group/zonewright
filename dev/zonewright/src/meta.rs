@@ -249,6 +249,12 @@ pub struct Capabilities {
     /// [`Provider::remove_txt_value`](crate::Provider::remove_txt_value) is offered.
     pub remove_txt_value: bool,
     /// Types the record-level operations accept.
+    ///
+    /// DS is no exception: a client writes DS rrsets where [`Capabilities::can_write`] of
+    /// [`RecordType::DS`] holds. A DS rrset is data of the parent zone, at the name of a
+    /// delegation, so [`Provider::set_rrset`](crate::Provider::set_rrset) of one at the zone
+    /// apex is [`Error::InvalidInput`](crate::Error::InvalidInput) at every provider (design
+    /// section 3.4, `docs/design/03-semantics.md` in the repository).
     pub record_types: TypeSet,
     /// Types within `record_types` that can be read but not written.
     pub read_only_types: &'static [RecordType],

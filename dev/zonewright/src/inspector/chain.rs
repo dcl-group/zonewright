@@ -6,6 +6,7 @@ use super::exchange::Transport;
 use super::exchange::bounded;
 use super::{
     Answer, Discovery, Engine, InspectorError, NameServer, NsSource, Question, Until, ask_for, at,
+    authority_name,
 };
 use crate::dns01::{CnameError, CnameLookup, LookupError, follow_cname};
 use crate::error::StopCause;
@@ -271,11 +272,12 @@ impl<T: Transport> CnameLookup for Walk<'_, T> {
             let said = stopped.to_string();
             return Err(self.end(ChainEnd::stopped_by(name, &stopped), &said));
         }
-        let servers = match self.engine.discovery_of(name, self.until).await {
+        // For DS the servers of the parent side of a cut at the name (design section 8.13).
+        let question = Question::new(name.clone(), self.question.rtype);
+        let servers = match self.engine.discovery_for(&question, self.until).await {
             Ok(servers) => servers,
             Err(error) => return Err(self.failed(name, error)),
         };
-        let question = Question::new(name.clone(), self.question.rtype);
         let answers = match self
             .engine
             .observe_at(&servers, std::slice::from_ref(&question), self.until)
@@ -369,8 +371,9 @@ impl<T: Transport> Engine<T> {
         question: &Question,
         until: Until,
     ) -> Result<Resolution, InspectorError> {
-        // A type that cannot be asked is refused before anything is sent.
+        // A type that cannot be asked, and DS at the root, are refused before anything is sent.
         ask_for(question, false).map_err(|detail| InspectorError::invalid(&detail))?;
+        authority_name(question)?;
         let walk = Walk {
             engine: self,
             question,

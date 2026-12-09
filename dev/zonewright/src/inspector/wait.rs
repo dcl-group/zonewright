@@ -236,7 +236,7 @@ pub(crate) fn satisfied(expectation: &Expectation, answer: &Answer) -> bool {
 }
 
 /// Checks the questions of a call: 1 to `max_questions`, every name within the zone, every
-/// type askable.
+/// type askable, no DS question at the zone's apex (design section 8.13).
 fn validate_questions<'a>(
     zone: &DomainName,
     questions: impl ExactSizeIterator<Item = &'a Question>,
@@ -257,6 +257,14 @@ fn validate_questions<'a>(
             return Err(InspectorError::invalid(&format!(
                 "{} is not within the zone {zone}",
                 question.name
+            )));
+        }
+        // A DS rrset is data of the parent zone (RFC 4034 section 5); the servers of the zone
+        // at whose apex it is asked do not hold it (RFC 4035 section 3.1.4.1).
+        if question.rtype == RecordType::DS && question.name == *zone {
+            return Err(InspectorError::invalid(&format!(
+                "a DS rrset at {zone} is data of the parent zone; ask the parent's servers \
+                 (Inspector::discover_zone_for)"
             )));
         }
         asks.push(ask_for(question, false).map_err(|detail| InspectorError::invalid(&detail))?);

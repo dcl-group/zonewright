@@ -1167,8 +1167,8 @@ async fn hetzner_unsupported_operations_send_nothing() {
         (RecordType::SVCB, rd(RecordType::SVCB, "1 svc.example.net.")),
         (RecordType::SSHFP, rd(RecordType::SSHFP, "4 2 0a1b0a1b")),
         (
-            RecordType::from_code(43),
-            RecordData::parse(RecordType::from_code(43), "\\# 4 0a0b0c0d").unwrap(),
+            RecordType::DS,
+            RecordData::parse(RecordType::DS, "\\# 5 0a0b0c0d0e").unwrap(),
         ),
         (RecordType::from_code(65_280), unknown),
     ] {

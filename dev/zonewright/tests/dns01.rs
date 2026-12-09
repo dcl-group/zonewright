@@ -234,6 +234,12 @@ fn the_deepest_containing_zone_wins() {
         Some(2)
     );
     assert_eq!(select_zone(&dn("example.com"), &zones), None);
+    // A DS rrset is selected by the name's parent: the zone of the delegation's parent side.
+    let ds_owner = dn("sub.example.org");
+    assert_eq!(
+        select_zone(&ds_owner.parent().unwrap(), &zones).map(|z| z.1),
+        Some(1)
+    );
 }
 
 #[test]
