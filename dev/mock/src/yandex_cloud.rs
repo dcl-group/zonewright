@@ -301,7 +301,6 @@ pub fn ec_private_key_pem() -> String {
 
 /// How a failed condition of `updateRecordSets` is reported (see the module).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum StrictFailure {
     /// The call is refused with `400` and code 9: observed against the live API on 2026-12-06.
     Http,
@@ -311,7 +310,6 @@ pub enum StrictFailure {
 
 /// How `listRecordSets` spells owner names (see the module).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ListingNames {
     /// Absolute, with the trailing dot: observed against the live API on 2026-12-06.
     Absolute,

@@ -180,7 +180,6 @@ impl Seed {
 
 /// The form in which an answer states a record's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum NameForm {
     /// Relative to the domain, `@` for the apex.
     Relative,

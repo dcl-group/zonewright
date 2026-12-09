@@ -114,10 +114,11 @@
 //! Writing stays within what was observed or documented, and `RrsetBase::can_send` refuses
 //! everything else with `Error::InvalidInput` before any write:
 //!
-//! - host names: never with a backslash escape; the root (`.`) only as a CNAME target, an MX
-//!   exchange and an SRV target (note 1), not as an NS target: observed against the live API of
-//!   Yandex 360 on 2026-12-08 (the `apex` probe), an NS record with the target `.` was stored,
-//!   and both name servers answered SERVFAIL for its name;
+//! - host names: never with a backslash escape; the root (`.`) only as a CNAME target, as the
+//!   exchange of a null MX (`0 .`) and as the target of an SRV "no service" (`0 0 0 .`), the
+//!   forms observed (note 1), not with other numbers and not as an NS target: observed against
+//!   the live API of Yandex 360 on 2026-12-08 (the `apex` probe), an NS record with the target
+//!   `.` was stored, and both name servers answered SERVFAIL for its name;
 //! - CAA: flag 0 to 255, one of the tags `issue`, `issuewild` and `iodef` (the API refuses
 //!   others, note 3), and a value of printable ASCII without a space (refused by the API, note
 //!   3), not empty and not ending with `"` (the listing drops a last quote, note 3);
@@ -396,10 +397,11 @@ pub(super) fn read_text(listed: &str) -> Option<Txt> {
 /// Why the client does not send `value` as the text of a TXT record, or `None` when it does.
 ///
 /// Sent is what the API was seen to store, list and serve unchanged, octet for octet: 1 to
-/// 255 octets of valid UTF-8, without white space at either end and without a quote at the end.
-/// Spaces, tabs, newlines and the control characters U+0001 to U+001F inside, semicolons,
-/// quotes and backslashes elsewhere and text outside ASCII are all sent as they are; U+0000,
-/// U+007F and the controls U+0080 to U+009F, which were not tried, are refused.
+/// 255 octets of valid UTF-8, without white space or a control character at either end and
+/// without a quote at the end. Spaces, tabs, newlines and the control characters U+0001 to
+/// U+001F inside, semicolons, quotes and backslashes elsewhere and text outside ASCII are all
+/// sent as they are; U+0000, U+007F and the controls U+0080 to U+009F, which were not tried, are
+/// refused.
 // Observed against the live API of Yandex 360 on 2026-12-06 (creates of TXT records, the
 // listing afterwards and the name servers' answers; see [`read_text`] for the texts that came
 // back unchanged):
@@ -417,7 +419,8 @@ pub(super) fn read_text(listed: &str) -> Option<Txt> {
 // (without its last quote, as for one quote) and served whole; a backslash at the end and a
 // quote at the start were stored, listed escaped and served as sent.
 // Not observed, and therefore not sent: U+0000, U+007F and U+0080 to U+009F, and octets that
-// are not UTF-8 (the request is JSON, which cannot carry them).
+// are not UTF-8 (the request is JSON, which cannot carry them); a control character other than
+// a tab at either end (U+0001 was seen only inside a text, and a tab at an end was removed).
 pub(super) fn unsendable_text(value: &Txt) -> Option<&'static str> {
     let Some(text) = value.as_str() else {
         return Some(
@@ -435,6 +438,12 @@ pub(super) fn unsendable_text(value: &Txt) -> Option<&'static str> {
         return Some(
             "the provider removes spaces at the start and the end of a TXT value, so the value \
              stored would not be the one given",
+        );
+    }
+    if text.starts_with(char::is_control) || text.ends_with(char::is_control) {
+        return Some(
+            "how the provider stores a control character at the start or the end of a TXT value \
+             is not established",
         );
     }
     if text.ends_with('"') {
@@ -509,10 +518,11 @@ fn write_target(rtype: RecordType, data: &RecordData) -> Option<Fields> {
 // Source: Create: `exchange`, `preference`.
 // Observed against the live API of Yandex 360 on 2026-12-06 (module documentation, note 1): an
 // exchange with the trailing dot is stored, listed and served as sent.
+// The root only in a null MX, preference 0: the form observed (module documentation, note 1).
 fn write_mx(data: &RecordData) -> Option<Fields> {
     let mx = Mx::from_data(data).ok()?;
     Some(Fields {
-        exchange: string(host(&mx.exchange, true)?),
+        exchange: string(host(&mx.exchange, mx.preference == 0)?),
         preference: number(mx.preference),
         ..Fields::default()
     })
@@ -524,10 +534,13 @@ fn write_mx(data: &RecordData) -> Option<Fields> {
 // Observed against the live API of Yandex 360 on 2026-12-06 (a create of
 // `{"type":"SRV",...,"target":"sip.example.net.","port":5060,"priority":10,"weight":20}`):
 // `200`, listed with the same four fields and served as `10 20 5060 sip.example.net.`.
+// The root only in an SRV "no service", `0 0 0 .`: the form observed (module documentation,
+// note 1).
 fn write_srv(data: &RecordData) -> Option<Fields> {
     let srv = Srv::from_data(data).ok()?;
+    let no_service = srv.priority == 0 && srv.weight == 0 && srv.port == 0;
     Some(Fields {
-        target: string(host(&srv.target, true)?),
+        target: string(host(&srv.target, no_service)?),
         priority: number(srv.priority),
         weight: number(srv.weight),
         port: number(srv.port),
@@ -1220,7 +1233,7 @@ mod tests {
             "tab\tinside",
             "line\nbreak",
             "control\u{1}inside",
-            "bell\u{7}",
+            "bell\u{7}inside",
             "ends with a backslash\\",
             "\"starts with a quote",
         ] {
@@ -1238,6 +1251,11 @@ mod tests {
             "nul\u{0}inside",
             "del\u{7f}inside",
             "c1\u{85}inside",
+            // A control character at either end: U+0001 was seen only inside a text.
+            "bell\u{7}",
+            "\u{1}lead",
+            "\u{1f}",
+            "\u{2}both\u{3}",
         ] {
             assert!(unsendable_text(&txt(refused)).is_some(), "{refused:?}");
         }
@@ -1373,6 +1391,16 @@ mod tests {
     fn values_without_an_established_encoding_are_not_sent() {
         for (rtype, text) in [
             (RecordType::NS, "."),
+            // The root as an MX exchange or an SRV target in other forms than the observed null
+            // MX (`0 .`) and SRV "no service" (`0 0 0 .`).
+            (RecordType::MX, "10 ."),
+            (RecordType::SRV, "1 0 5060 ."),
+            (RecordType::SRV, "0 0 1 ."),
+            (RecordType::SRV, "0 1 0 ."),
+            (RecordType::SRV, "1 0 0 ."),
+            // A control character at an end of a TXT value: not observed.
+            (RecordType::TXT, "\"\\001lead\""),
+            (RecordType::TXT, "\"trail\\031\""),
             (RecordType::CNAME, "a\\.b.example.net."),
             (RecordType::TXT, "\" lead\""),
             (RecordType::TXT, "\"trail \""),

@@ -42,10 +42,13 @@ use super::config::{self, DesecConfig, DesecCredentials};
 /// answered `429` with `Retry-After`. Writes to one domain are spaced by
 /// `min_write_interval_ms`, 5000 by default, which keeps one client within the per-minute
 /// limit: an add or a removal of a TXT value is one read and at most one write, so a series of
-/// them runs at about 12 a minute per domain. A read refused for the rate is repeated after a
-/// short wait; a write is not, and the operation ends with `Error::RateLimited` carrying the
-/// wait. The hourly and daily limits are not paced: past 100 writes to a domain within an hour,
-/// writes end with `Error::RateLimited` until the window allows more.
+/// them runs at about 12 a minute per domain. A write that waits at that pacing reads the rrset
+/// again after the wait, so that the window between the read and the write stays one round trip,
+/// and ends with `Error::Conflict`, nothing written, when the rrset changed meanwhile. A read
+/// refused for the rate is repeated after a short wait; a write is not, and the operation ends
+/// with `Error::RateLimited` carrying the wait. The hourly and daily limits are not paced: past
+/// 100 writes to a domain within an hour, writes end with `Error::RateLimited` until the window
+/// allows more.
 ///
 /// The zone name is the key of every path, so there are no zone identifiers to cache.
 pub struct Desec {

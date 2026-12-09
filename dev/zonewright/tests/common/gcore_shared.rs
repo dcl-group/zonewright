@@ -2418,6 +2418,9 @@ fn live_client<F: Family>() -> (Arc<AnyProvider>, DomainName) {
 
 /// Adds and removes two values under a generated label in the zone the maintainer names, and
 /// removes exactly the values it added afterwards, also when the body failed.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 pub async fn live_add_and_remove<F: Family>() {
     let (client, zone) = live_client::<F>();
     let tag = live::random_u64();
@@ -2465,17 +2468,21 @@ pub async fn live_add_and_remove<F: Family>() {
             live::dns(F::ID, &zone, &name, RecordType::TXT, Dns::Exact(vec![])).await;
         })
     };
-    let outcome = body.await;
+    let outcome = live::body_ended("add_and_remove", &[&name], body.await);
     // Cleanup: exactly the values this test added, with the value operations.
     let mut cleanup = Vec::new();
     for value in &values {
+        if !live::cleanup_may_send(&mut cleanup, &format!("{name} TXT")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            live::note(&e);
             cleanup.push(format!("{name} TXT: {e}"));
         }
     }
     live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -2484,6 +2491,9 @@ pub async fn live_add_and_remove<F: Family>() {
 /// RFC 5737): create, read, replace with new records and a new TTL, unchanged repeat, list,
 /// delete. The cleanup deletes that rrset, the only one the test wrote, also when the body
 /// failed.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 pub async fn live_record_round_trip<F: Family>() {
     let (client, zone) = live_client::<F>();
     let tag = live::random_u64();
@@ -2550,17 +2560,22 @@ pub async fn live_record_round_trip<F: Family>() {
         })
         .await
     };
+    let records = live::body_ended("record_round_trip", &[&rec_name], records);
     // Cleanup: the A rrset under the generated label, the only one the test wrote.
-    let cleanup = client
-        .delete_rrset(&zone, &rec_name, RecordType::A, Expect::Any)
-        .await
-        .err()
-        .map(|e| format!("{rec_name} A: {e}"));
-    live::report_cleanup("record_round_trip", cleanup.as_slice());
-    if let Err(e) = records {
-        std::panic::resume_unwind(e.into_panic());
+    let mut left = Vec::new();
+    if live::cleanup_may_send(&mut left, &format!("{rec_name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &rec_name, RecordType::A, Expect::Any)
+            .await
+    {
+        live::note(&e);
+        left.push(format!("{rec_name} A: {e}"));
     }
-    assert!(cleanup.is_none(), "cleanup failed: {cleanup:?}");
+    live::report_cleanup("record_round_trip", &left);
+    if let Err(e) = records {
+        std::panic::resume_unwind(e);
+    }
+    assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
 
 /// The live check of what the client assumes and no source settles. In the zone of
@@ -2586,6 +2601,9 @@ pub async fn live_record_round_trip<F: Family>() {
 ///
 /// Everything it created is deleted afterwards by name and type, also when a step failed; it
 /// touches nothing else.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 pub async fn live_assumptions<F: Family>() {
     let (client, zone) = live_client::<F>();
     let prefix = live::env(&format!("{}_PREFIX", F::LIVE));
@@ -2742,16 +2760,25 @@ pub async fn live_assumptions<F: Family>() {
         })
         .await
     };
+    let body = live::body_ended(
+        "assumptions",
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body,
+    );
     // Cleanup: exactly the sets this test created, by name and type.
     let mut cleanup = Vec::new();
     for (name, rtype) in &created {
+        if !live::cleanup_may_send(&mut cleanup, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            live::note(&e);
             cleanup.push(format!("{name} {rtype}: {e}"));
         }
     }
     live::report_cleanup("assumptions", &cleanup);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -2806,6 +2833,9 @@ pub async fn live_read_only<F: Family>() {
 ///   reported as invalid input or as the provider's refusal.
 ///
 /// Everything it created is deleted afterwards by name and type, also when a step failed.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 pub async fn live_probes<F: Family>() {
     let (client, zone) = live_client::<F>();
     let prefix = live::env(&format!("{}_PREFIX", F::LIVE));
@@ -2917,15 +2947,24 @@ pub async fn live_probes<F: Family>() {
         })
         .await
     };
+    let body = live::body_ended(
+        "probes",
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body,
+    );
     let mut cleanup = Vec::new();
     for (name, rtype) in &created {
+        if !live::cleanup_may_send(&mut cleanup, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            live::note(&e);
             cleanup.push(format!("{name} {rtype}: {e}"));
         }
     }
     live::report_cleanup("probes", &cleanup);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -2944,6 +2983,9 @@ const PAGING_SETS: usize = 120;
 /// creating early with the refusal printed, and the listing is checked for what was created.
 ///
 /// Everything it created is deleted afterwards by name and type, also when a step failed.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 pub async fn live_paging<F: Family>() {
     let (client, zone) = live_client::<F>();
     let prefix = live::env(&format!("{}_PREFIX", F::LIVE));
@@ -3035,19 +3077,24 @@ pub async fn live_paging<F: Family>() {
         })
         .await
     };
+    let body = live::body_ended("paging", &[&base], body);
     // Every name is tried: the body may have stopped anywhere.
     let mut cleanup = Vec::new();
     for name in &names {
+        if !live::cleanup_may_send(&mut cleanup, &format!("{name} A")) {
+            continue;
+        }
         if let Err(e) = client
             .delete_rrset(&zone, name, RecordType::A, Expect::Any)
             .await
         {
+            live::note(&e);
             cleanup.push(format!("{name} A: {e}"));
         }
     }
     live::report_cleanup("paging", &cleanup);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }

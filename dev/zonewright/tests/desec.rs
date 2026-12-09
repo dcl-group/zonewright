@@ -1546,38 +1546,47 @@ async fn desec_writes_are_paced() {
         .filter(|e| e.method != Method::GET)
         .map(|e| e.received)
         .collect();
-    for pair in times.windows(2) {
-        // The gate spaces the sends; the arrivals may be a little closer.
-        let gap = pair[1].duration_since(pair[0]);
-        assert!(gap >= Duration::from_millis(250), "{gap:?}");
+    // The gate lets write `k` pass no earlier than `k` intervals after the first, which passes
+    // no earlier than `start`, and a write arrives after it passed: write `k` arrives at least
+    // `k` intervals after `start`, however late a write before it arrived (the gap between two
+    // arrivals is narrowed by a late earlier one, so it is not what is checked).
+    for (k, at) in times.iter().enumerate() {
+        let since = at.duration_since(start);
+        let floor = Duration::from_millis(300) * u32::try_from(k).unwrap();
+        assert!(
+            since >= floor,
+            "write {k} arrived {since:?} after the start"
+        );
     }
-    // Reads are not spaced, and a write to another domain does not wait for this one's.
+    // Reads are not spaced, and a write to another domain does not wait for this one's. With
+    // a minute between writes to one domain, a wait would be a minute: the bound of half of it
+    // is not one a loaded machine reaches.
+    let wide = paced_client(&mock, 60_000);
+    add(&wide, "w").await.unwrap();
     let start = std::time::Instant::now();
     for _ in 0..4 {
-        client
-            .get_rrset(&zone(), &name(), RecordType::TXT)
+        wide.get_rrset(&zone(), &name(), RecordType::TXT)
             .await
             .unwrap();
     }
     let other = dn("_acme-challenge.example.net");
-    client
-        .add_txt_value(&dn("example.net"), &other, &txt("x"), None)
+    wide.add_txt_value(&dn("example.net"), &other, &txt("x"), None)
         .await
         .unwrap();
     assert!(
-        start.elapsed() < Duration::from_millis(250),
+        start.elapsed() < Duration::from_secs(30),
         "{:?}",
         start.elapsed()
     );
 
-    // 0: no spacing.
+    // 0: no spacing. The default (5000 ms) would space the four writes by 15 s at least.
     let client = client_with(&mock, TOKEN, &context());
     let start = std::time::Instant::now();
     for value in ["e", "f", "g", "h"] {
         add(&client, value).await.unwrap();
     }
     assert!(
-        start.elapsed() < Duration::from_millis(600),
+        start.elapsed() < Duration::from_secs(10),
         "{:?}",
         start.elapsed()
     );
@@ -1633,6 +1642,7 @@ async fn desec_write_limit_is_kept_by_pacing_and_reported_when_exceeded() {
 /// applied.
 #[tokio::test]
 async fn desec_a_stop_ends_a_pacing_wait() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use zonewright::{StopCause, StopSignal, Stoppable};
     let mock = DesecMock::start(Seed::standard()).await;
     let mut config = DesecConfig::default();
@@ -1645,23 +1655,126 @@ async fn desec_a_stop_ends_a_pacing_wait() {
     )
     .unwrap();
     add(&client, "a").await.unwrap();
+    // The stop fires after the operation's read, in the wait that follows it, however long the
+    // read takes. The transport's event of the read, emitted in the call once the answer is
+    // read, spawns the task that fires it; on this current-thread runtime that task runs only
+    // when the call yields, and after the read the call first yields in the pacing wait (the
+    // gate, then the 30 s until the next write may pass), past the check before the write.
+    let stop = StopSignal::new();
+    let fire = stop.clone();
+    let armed = AtomicBool::new(true);
+    let (_capture, _guard) = LogCapture::install_with(move |event| {
+        if event.target == "zonewright::http"
+            && event.field("method") == Some("GET")
+            && event.field("path").is_some_and(|p| p.ends_with("/TXT/"))
+            && event.field("status").is_some()
+            && armed.swap(false, Ordering::SeqCst)
+        {
+            let fire = fire.clone();
+            tokio::spawn(async move { fire.stop() });
+        }
+    });
     let start = std::time::Instant::now();
-    let view = Stoppable::new(&client, StopSignal::after(Duration::from_millis(200)));
+    let view = Stoppable::new(&client, stop.clone());
     let e = view
         .add_txt_value(&zone(), &name(), &txt("b"), None)
         .await
         .unwrap_err();
+    assert!(stop.is_stopped(), "the read was never answered: {e:?}");
     assert_eq!(e.kind(), ErrorKind::Stopped, "{e:?}");
-    assert_eq!(e.stop_cause(), Some(StopCause::Deadline));
+    assert_eq!(e.stop_cause(), Some(StopCause::Signal));
     assert!(e.detail().unwrap().as_str().contains("pacing"), "{e}");
     assert!(!e.maybe_applied());
+    // Well before the 30 s of the wait, also on a loaded machine.
     assert!(
-        start.elapsed() < Duration::from_secs(2),
+        start.elapsed() < Duration::from_secs(20),
         "{:?}",
         start.elapsed()
     );
     assert_eq!(writes(&mock), 1);
     assert_eq!(stored_txt(&mock), [quoted("a")]);
+}
+
+/// A client of the mock whose writes to one domain are spaced by `interval_ms`.
+fn paced_client(mock: &DesecMock, interval_ms: u64) -> Desec {
+    let mut config = DesecConfig::default();
+    config.base_url = mock.base_url();
+    config.min_write_interval_ms = interval_ms;
+    Desec::new(
+        config,
+        DesecCredentials::new(SecretString::from(TOKEN)),
+        &context(),
+    )
+    .unwrap()
+}
+
+/// Deletes of rrsets are paced like the other writes, and a delete that waited reads its rrset
+/// again after the wait: the read the delete rests on is the one after the wait, not the one
+/// before it.
+#[tokio::test]
+async fn desec_rrset_deletes_are_paced() {
+    let mock = DesecMock::start(Seed::standard()).await;
+    let other = "_acme-challenge.b.example.org";
+    mock.control()
+        .insert_rrset("example.org", NAME, "TXT", 3600, &["\"one\""]);
+    mock.control()
+        .insert_rrset("example.org", other, "TXT", 3600, &["\"two\""]);
+    let client = paced_client(&mock, 300);
+    for owner in [NAME, other] {
+        let outcome = client
+            .delete_rrset(&zone(), &dn(owner), RecordType::TXT, Expect::Any)
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeleteOutcome::Deleted);
+    }
+    assert!(mock.control().rrset(NAME, "TXT").is_none());
+    assert!(mock.control().rrset(other, "TXT").is_none());
+    let entries = mock.log().entries();
+    let deletes: Vec<_> = entries
+        .iter()
+        .filter(|e| e.method == Method::DELETE)
+        .collect();
+    assert_eq!(deletes.len(), 2);
+    // The gate spaces the sends; the arrivals may be a little closer.
+    let gap = deletes[1].received.duration_since(deletes[0].received);
+    assert!(gap >= Duration::from_millis(250), "{gap:?}");
+    // The second delete is preceded by its operation's read and, after the wait, a second read.
+    let reads: Vec<_> = entries
+        .iter()
+        .filter(|e| e.method == Method::GET && e.path.contains("/rrsets/_acme-challenge.b/"))
+        .collect();
+    assert_eq!(reads.len(), 2, "{entries:?}");
+    let after_wait = reads[1].received.duration_since(deletes[0].received);
+    assert!(after_wait >= Duration::from_millis(250), "{after_wait:?}");
+    assert!(reads[1].received <= deletes[1].received);
+}
+
+/// A write that waits at the pacing reads the rrset again after the wait. A value another
+/// writer added during the wait is not overwritten: the operation ends with `Conflict`, nothing
+/// written, and a repeat keeps that value.
+#[tokio::test]
+async fn desec_a_change_during_the_pacing_wait_is_not_overwritten() {
+    let mock = DesecMock::start(Seed::standard()).await;
+    let client = paced_client(&mock, 300);
+    add(&client, "a").await.unwrap();
+    // Before the read after the wait, another writer adds its value.
+    let control = mock.control().clone();
+    mock.faults()
+        .push(Fault::on("GET", TXT_RRSET).skip(1).run(move || {
+            control.insert_rrset("example.org", NAME, "TXT", 3600, &["\"a\"", "\"foreign\""]);
+        }));
+    let e = add(&client, "b").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert_eq!(writes(&mock), 1);
+    let mut stored = stored_txt(&mock);
+    stored.sort();
+    assert_eq!(stored, [quoted("a"), quoted("foreign")]);
+    // The repeat reads afresh and keeps the other writer's value.
+    assert_eq!(add(&client, "b").await.unwrap(), AddOutcome::Appended);
+    let mut stored = stored_txt(&mock);
+    stored.sort();
+    assert_eq!(stored, [quoted("a"), quoted("b"), quoted("foreign")]);
 }
 
 // ---- Configuration -----------------------------------------------------------------------------
@@ -2388,22 +2501,32 @@ fn live_rate_stop(test: &str, start: usize, pairs: &[(DomainName, RecordType)]) 
     true
 }
 
-/// Deletes every pair by name and type, and returns what it could not remove. It stops at the
-/// first rate refusal and lists what it did not get to.
+/// Whether the cleanup of a live test may send its next request: not after a rate refusal since
+/// `start` (`Requests::rate_refused`; `TESTING_PROVIDERS.md`, section 4, rule 5). When it may
+/// not, `what` is added to `left` as not sent. deSEC's counterpart of
+/// `common::live::cleanup_may_send`, which takes every `429` for a refusal.
+fn live_cleanup_may_send(start: usize, left: &mut Vec<String>, what: &str) -> bool {
+    if Requests::Live.rate_refused(start) {
+        left.push(format!("{what}: not sent after a rate refusal"));
+        return false;
+    }
+    true
+}
+
+/// Deletes every pair by name and type, and returns what it could not remove. After a rate
+/// refusal since `start` it sends nothing more and lists what it did not get to.
 async fn live_cleanup(
+    start: usize,
     client: &AnyProvider,
     zone: &DomainName,
     pairs: &[(DomainName, RecordType)],
 ) -> Vec<String> {
     let mut left = Vec::new();
-    let mut refused = false;
     for (name, rtype) in pairs {
-        if refused {
-            left.push(format!("{name} {rtype}: not sent after a rate refusal"));
+        if !live_cleanup_may_send(start, &mut left, &format!("{name} {rtype}")) {
             continue;
         }
         if let Err(e) = client.delete_rrset(zone, name, *rtype, Expect::Any).await {
-            refused = e.kind() == ErrorKind::RateLimited;
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
@@ -2540,6 +2663,9 @@ async fn live_desec_read_only() {
 /// duration under a minute (estimate: no run has happened). The cleanup removes exactly the two
 /// values with the value operations, also when the body failed; it leaves nothing behind by
 /// design. Not applicable and not covered: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_desec_add_and_remove() {
@@ -2636,11 +2762,11 @@ async fn live_desec_add_and_remove() {
     // Cleanup: exactly the values this test added, with the value operations.
     let mut left = Vec::new();
     for value in &values {
+        if !live_cleanup_may_send(start, &mut left, &format!("{name} TXT {value:?}")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
             left.push(format!("{name} TXT {value:?}: {e}"));
-            if e.kind() == ErrorKind::RateLimited {
-                break;
-            }
         }
     }
     common::live::report_cleanup(TEST, &left);
@@ -2663,6 +2789,9 @@ async fn live_desec_add_and_remove() {
 /// under a minute (estimate: no run has happened). The cleanup deletes that rrset, the only one
 /// the test wrote, also when the body failed; it leaves nothing behind by design. Not applicable
 /// and not covered: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_desec_record_round_trip() {
@@ -2800,7 +2929,7 @@ async fn live_desec_record_round_trip() {
         }
         panic!("a request was refused for the rate; the cleanup was not sent");
     }
-    let left = live_cleanup(&client, &zone, &pairs).await;
+    let left = live_cleanup(start, &client, &zone, &pairs).await;
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
         std::panic::resume_unwind(e.into_panic());
@@ -4287,7 +4416,7 @@ async fn live_desec_assumptions() {
         panic!("a request was refused for the rate; the cleanup was not sent");
     }
     // Cleanup: every name and type the test may have written at, all below its own labels.
-    let left = live_cleanup(&client, &zone, &created).await;
+    let left = live_cleanup(start, &client, &zone, &created).await;
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
@@ -4309,7 +4438,6 @@ async fn live_desec_assumptions() {
 #[tokio::test]
 async fn desec_assumptions_steps_hold_against_the_mock() {
     let mock = DesecMock::start(Seed::standard()).await;
-    let ctx = context();
     let ttl = Seed::standard().minimum_ttl;
     let build = || {
         Arc::new(
@@ -4318,7 +4446,9 @@ async fn desec_assumptions_steps_hold_against_the_mock() {
                 &json!({ "base_url": mock.base_url(), "ttl": ttl, "min_write_interval_ms": 0 })
                     .to_string(),
                 &SecretString::from(json!({ "api_token": TOKEN }).to_string()),
-                &ctx,
+                // A context each, as two processes would have: the clients share no name
+                // locks, so the items of two clients at once race as in the live run.
+                &context(),
             )
             .unwrap(),
         )

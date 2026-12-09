@@ -3236,6 +3236,16 @@ async fn cloudflare_forms_observed_on_2026_12_07_are_written() {
         control.records_of("https2.example.org", "HTTPS")[0].content,
         "1 svc.example.net. alpn=\"h2,h3\" port=\"8443\""
     );
+    // The bare `no-default-alpn` the client sends is kept as `no-default-alpn=""`, as the API
+    // was seen to store it on 2026-12-08; the read back above took that form as the value sent.
+    assert_eq!(
+        body("HTTPS", "https4.example.org")["data"]["value"],
+        "mandatory=\"alpn\" alpn=\"h2\" no-default-alpn"
+    );
+    assert_eq!(
+        control.records_of("https4.example.org", "HTTPS")[0].content,
+        "1 . mandatory=\"alpn\" alpn=\"h2\" no-default-alpn=\"\""
+    );
     assert_eq!(
         control.records_of("caa-utf8.example.org", "CAA")[0].content,
         "0 issue \"\\195\\169.example.net\""
@@ -3263,7 +3273,8 @@ async fn cloudflare_forms_observed_on_2026_12_07_are_written() {
 /// Values the API alters or refuses, or whose form was not observed (a CAA value with a
 /// backslash, which the API drops, or a control character, which it refuses, the root
 /// as an MX exchange other than the null MX or as an SRV target with numbers, a CNAME target
-/// with an escape, which the API refuses) and non-canonical data the provider does not hold are
+/// with an escape, which the API refuses, HTTPS and SVCB in alias mode or without parameters,
+/// which no probe tried) and non-canonical data the provider does not hold are
 /// refused after the read and before any write; a non-canonical record the provider holds is
 /// written back by leaving it alone.
 #[tokio::test]
@@ -3286,6 +3297,23 @@ async fn cloudflare_escapes_and_non_canonical_data() {
         ),
         rrset(REC, RecordType::CAA, None, &["0 issue \"a\\010b\""]),
         rrset(REC, RecordType::CNAME, None, &["a\\.b.example.net."]),
+        // HTTPS and SVCB in alias mode and in service mode without parameters: no probe tried
+        // them, so their storage is not established.
+        rrset(REC, RecordType::HTTPS, None, &["0 svc.example.net."]),
+        rrset(REC, RecordType::HTTPS, None, &["1 svc.example.net."]),
+        rrset(REC, RecordType::HTTPS, None, &["1 ."]),
+        rrset(
+            "_svc.svcb.example.org",
+            RecordType::SVCB,
+            None,
+            &["0 svc.example.net."],
+        ),
+        rrset(
+            "_svc.svcb.example.org",
+            RecordType::SVCB,
+            None,
+            &["1 svc.example.net."],
+        ),
     ];
     for set in &refused {
         let e = client
@@ -3923,6 +3951,9 @@ fn random_u64() -> u64 {
 /// removes exactly the values it added afterwards, also when the body failed. With both values
 /// in place and after the last removal, the zone's name servers are asked for the set
 /// (`common::live::dns`).
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_cloudflare_add_and_remove() {
@@ -4071,18 +4102,22 @@ async fn live_cloudflare_add_and_remove() {
             .await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended("add_and_remove", &[&name], body.await);
 
     // Cleanup: exactly the values this test added, with the value operations.
     let mut cleanup = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut cleanup, &format!("{name} TXT")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            common::live::note(&e);
             cleanup.push(format!("{name} TXT: {e}"));
         }
     }
     common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -4093,6 +4128,9 @@ async fn live_cloudflare_add_and_remove() {
 /// and after each delete, the zone's name servers are asked for the set (`common::live::dns`).
 /// Both sets are written with the smallest TTL the client accepts, so that a name server which
 /// keeps an answer for the TTL it had does not outlast the wait.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_cloudflare_record_round_trip() {
@@ -4243,18 +4281,22 @@ async fn live_cloudflare_record_round_trip() {
             served(RecordType::TXT, &[]).await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended("record_round_trip", &[&name], body.await);
 
     // Cleanup: the two rrsets of the generated name, which only this test wrote to.
     let mut cleanup = Vec::new();
     for rtype in [RecordType::A, RecordType::TXT] {
+        if !common::live::cleanup_may_send(&mut cleanup, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, &name, rtype, Expect::Any).await {
+            common::live::note(&e);
             cleanup.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup("record_round_trip", &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -5712,6 +5754,9 @@ async fn assumptions_steps(
 /// About 380 requests and 65 questions to the name servers; the experiment can add up to 600 s.
 /// Everything it created is deleted afterwards by name and type, also when a step failed; it
 /// touches nothing else.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_cloudflare_assumptions() {
@@ -5737,7 +5782,15 @@ async fn live_cloudflare_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &plan
+            .created
+            .iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test wrote at, all below its own random label. A type
     // the client does not support cannot be deleted through it, and was not written through it
@@ -5745,16 +5798,22 @@ async fn live_cloudflare_assumptions() {
     // version write such a type, it supports it, and the delete here removes the set.
     let mut left = Vec::new();
     for (name, rtype) in &plan.created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         match client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::UnsupportedRecordType => {}
-            Err(e) => left.push(format!("{name} {rtype}: {e}")),
+            Err(e) => {
+                common::live::note(&e);
+                left.push(format!("{name} {rtype}: {e}"));
+            }
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(

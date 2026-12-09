@@ -79,15 +79,16 @@
 //!
 //! So a DNS-01 value, which has `-` and `_`, is added as it is. The client sends a value of at
 //! least one octet whose octets are all printable ASCII (0x20 to 0x7E) or one of the control
-//! characters seen stored and served (0x01, 0x02, 0x0D, 0x1F, 0x7F), with no space at either end
-//! and not a `"` at both ends, of any length (`records::sendable_txt`), each `\` doubled
-//! (`records::txt_text`); a `"` inside the value or at one end is sent, and the capabilities do
-//! not say `txt_plain_only`. It refuses before any request:
+//! characters seen stored and served (0x01, 0x02, 0x0D, 0x1F, 0x7F), with no space and no control
+//! character at either end and not a `"` at both ends, of any length (`records::sendable_txt`),
+//! each `\` doubled (`records::txt_text`); a `"` inside the value or at one end is sent, and the
+//! capabilities do not say `txt_plain_only`. It refuses before any request:
 //!
 //! - a value that begins and ends with `"`, a value with a space at either end, and a value with
 //!   a tab or a line feed: the API stores another text;
-//! - a value with text outside ASCII, which the API refuses, and with another control character,
-//!   which was not tried;
+//! - a value with text outside ASCII, which the API refuses, with another control character, and
+//!   with a control character at either end (each was seen only inside a text), which were not
+//!   tried;
 //! - an empty value, which the API refuses.
 //!
 //! A text longer than the API takes is sent, and the API's refusal (`TEXT_TOOLONG`) is
@@ -95,9 +96,10 @@
 //!
 //! Reading follows the name servers: listed content is read with `\\` as `\` and `\` before a
 //! letter as the letter (`records::txt_unescape`), which is what they serve. Content with a
-//! backslash before anything else was not observed; it is not decoded into a value, so such a
-//! record is a foreign value that never equals ours and is never removed by the TXT value
-//! operations, and the record level carries it as non-canonical data.
+//! backslash before anything else, and content with a backslash and a `"` at both ends (which
+//! would be decoded a second time as presentation format), was not observed; it is not decoded
+//! into a value, so such a record is a foreign value that never equals ours and is never removed
+//! by the TXT value operations, and the record level carries it as non-canonical data.
 //!
 //! # A text the API does not store
 //!
@@ -175,8 +177,8 @@ impl TxtBase for Regru {
         Err(Error::InvalidInput {
             detail: Detail::constant(
                 "the client sends this provider only TXT values of printable ASCII characters \
-                 and a few observed control characters, without a space at either end and not \
-                 between double quotes",
+                 and a few observed control characters, without a space or a control character \
+                 at either end and not between double quotes",
             ),
             code: None,
             maybe_applied: false,

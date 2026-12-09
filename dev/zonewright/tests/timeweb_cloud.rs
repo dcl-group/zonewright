@@ -1727,35 +1727,41 @@ async fn timeweb_cloud_requests_are_paced() {
         &context(),
     )
     .unwrap();
-    let gaps = |mock: &TimewebCloudMock| {
-        let entries = mock.log().entries();
-        entries
-            .windows(2)
-            .map(|pair| pair[1].received.duration_since(pair[0].received))
+    // The gate lets request `k` of a call pass no earlier than `k` intervals after the first
+    // one, which passes no earlier than the call starts; a request arrives after it passed. So
+    // request `k` arrives at least `k` intervals after `start`, however late any request before
+    // it arrived: unlike the gap between two arrivals, which a late earlier arrival narrows,
+    // this bound is not moved by a loaded machine.
+    let interval = Duration::from_millis(60);
+    let early = |mock: &TimewebCloudMock, start: std::time::Instant| {
+        mock.log()
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(k, entry)| {
+                entry.received.duration_since(start) < interval * u32::try_from(*k).unwrap()
+            })
+            .map(|(k, entry)| (k, entry.received.duration_since(start)))
             .collect::<Vec<_>>()
     };
     // One listing of the zone: the domain, the zone's listing and the 20 subdomains' listings.
+    let start = std::time::Instant::now();
     paced.list_rrsets(&zone()).await.unwrap();
     assert_eq!(mock.log().len(), 22);
-    let spaced = gaps(&mock);
-    assert!(
-        spaced.iter().all(|gap| *gap >= Duration::from_millis(55)),
-        "{spaced:?}"
-    );
+    let too_early = early(&mock, start);
+    assert!(too_early.is_empty(), "{too_early:?}");
     // Two operations at once share the gate.
     mock.log().clear();
     let (z, s1, s2) = (zone(), dn("s1.example.org"), dn("s2.example.org"));
+    let start = std::time::Instant::now();
     let (a, b) = tokio::join!(
         paced.get_rrset(&z, &s1, RecordType::A),
         paced.get_rrset(&z, &s2, RecordType::A),
     );
     a.unwrap();
     b.unwrap();
-    let spaced = gaps(&mock);
-    assert!(
-        spaced.iter().all(|gap| *gap >= Duration::from_millis(55)),
-        "{spaced:?}"
-    );
+    let too_early = early(&mock, start);
+    assert!(too_early.is_empty(), "{too_early:?}");
     // 0 turns it off.
     let unpaced = client_with(&mock, TOKEN, &context());
     mock.log().clear();
@@ -4295,22 +4301,22 @@ async fn live_timeweb_cloud_add_and_remove() {
             .await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended("add_and_remove", &[&name], body.await);
 
-    if Requests::Live.rate_refused() {
-        live_rate_refused("add_and_remove", &[&name]);
-        panic!("the provider refused a request for its rate");
-    }
     // Cleanup: exactly the values this test added, with the value operations.
     let mut cleanup = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut cleanup, &format!("{name} TXT {value:?}")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
-            cleanup.push(format!("{e}"));
+            common::live::note(&e);
+            cleanup.push(format!("{name} TXT {value:?}: {e}"));
         }
     }
     common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -4478,31 +4484,24 @@ async fn live_timeweb_cloud_record_round_trip() {
             );
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended("record_round_trip", &[&name], body.await);
 
-    if Requests::Live.rate_refused() {
-        live_rate_refused("record_round_trip", &[&name]);
-        panic!("the provider refused a request for its rate");
-    }
     // Cleanup: the A rrset at the generated name, which nothing but this test wrote, and the
     // TXT record the provider put at the subdomain the test caused there.
-    let cleanup = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await;
-    let provider = client
-        .delete_rrset(&zone, &name, RecordType::TXT, Expect::Any)
-        .await;
-    let left: Vec<String> = [
-        cleanup.as_ref().err().map(|e| format!("{name} A: {e}")),
-        provider.as_ref().err().map(|e| format!("{name} TXT: {e}")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let mut left = Vec::new();
+    for rtype in [RecordType::A, RecordType::TXT] {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
+        if let Err(e) = client.delete_rrset(&zone, &name, rtype, Expect::Any).await {
+            common::live::note(&e);
+            left.push(format!("{name} {rtype}: {e}"));
+        }
+    }
     common::live::report_cleanup("record_round_trip", &left);
     live_report_subdomains("record_round_trip", &[&name]);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -4563,19 +4562,6 @@ impl Requests {
     /// run sends nothing more, not even its cleanup (`TESTING_PROVIDERS.md`, section 4, rule 5).
     fn rate_refused(&self) -> bool {
         self.since(0).iter().any(|(_, status)| *status == Some(429))
-    }
-}
-
-/// After a rate refusal: prints the names a test announced, for removal once the refusal has
-/// ended, and sends nothing.
-#[allow(clippy::print_stderr)]
-fn live_rate_refused(test: &str, names: &[&DomainName]) {
-    eprintln!(
-        "live: {test}: RATE REFUSED: no further request is sent, the cleanup included; remove \
-         these names by hand once the refusal has ended:"
-    );
-    for name in names {
-        eprintln!("live: {test}:   {name}");
     }
 }
 
@@ -6074,17 +6060,17 @@ async fn live_timeweb_cloud_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &announced, body.await);
 
-    if Requests::Live.rate_refused() {
-        live_rate_refused(TEST, &announced);
-        panic!("the provider refused a request for its rate");
-    }
     // Cleanup: every name and type the test may have written at, by name, since a listing does
     // not show every name that begins with an underscore.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
@@ -6093,7 +6079,7 @@ async fn live_timeweb_cloud_assumptions() {
     live_report_subdomains(TEST, &subdomains.iter().collect::<Vec<_>>());
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(
@@ -6110,14 +6096,15 @@ async fn live_timeweb_cloud_assumptions() {
 #[tokio::test]
 async fn timeweb_cloud_assumptions_steps_hold_against_the_mock() {
     let (mock, _client) = setup().await;
-    let ctx = context();
     let build = |token: &str| {
         Arc::new(
             AnyProvider::from_json(
                 ProviderId::TimewebCloud,
                 &settings_json(&mock),
                 &SecretString::from(serde_json::json!({ "token": token }).to_string()),
-                &ctx,
+                // A context each, as two processes would have: the clients share no name
+                // locks, so the items of two clients at once race as in the live run.
+                &context(),
             )
             .unwrap(),
         )

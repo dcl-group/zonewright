@@ -55,8 +55,9 @@
 //!   probe the same day: `400`, code 9333, "Data field \"value\" contains non-printable
 //!   characters. Use a zone file escape sequence (RFC 1035 section 5.1) instead.").
 //! - SSHFP, HTTPS and SVCB are written from their fields (observed on 2026-12-08, `read_sshfp`,
-//!   `read_svcb`); HTTPS and SVCB only with the parameters seen (`encode_svcb`). CERT, DNSKEY, DS,
-//!   LOC, NAPTR, OPENPGPKEY, SMIMEA and URI are carried as their formatted `content`
+//!   `read_svcb`); HTTPS and SVCB only in service mode with the parameters seen
+//!   (`encode_svcb`). CERT, DNSKEY, DS, LOC, NAPTR, OPENPGPKEY, SMIMEA and URI are carried as
+//!   their formatted `content`
 //!   (canonical where it parses) and not written: the record model holds them in the generic
 //!   form only. Observed the same day: SMIMEA, URI, NAPTR, CERT and LOC created by their `data`
 //!   objects were stored and served; DS was refused without an NS record at its name (code
@@ -606,11 +607,13 @@ fn encode_sshfp(text: &str) -> Option<Encoded> {
     })
 }
 
-/// HTTPS and SVCB in the forms that were observed (see [`read_svcb`]): the target `.` or a name
-/// sent without its final dot, and only the parameters `mandatory` (one key), `alpn`,
-/// `no-default-alpn` (without a value), `port`, `ipv4hint` and `ipv6hint` (one address each),
-/// each value in double quotes. Other parameters, and lists the probes did not send, are not
-/// sent: their spelling in `value` was not observed.
+/// HTTPS and SVCB in the forms that were observed (see [`read_svcb`]): service mode (a priority
+/// above 0) with at least one parameter, the target `.` or a name sent without its final dot,
+/// and only the parameters `mandatory` (one key), `alpn`, `no-default-alpn` (without a value),
+/// `port`, `ipv4hint` and `ipv6hint` (one address each), each value in double quotes. Other
+/// parameters, and lists the probes did not send, are not sent: their spelling in `value` was not
+/// observed. Alias mode (priority 0) and an empty parameter list (`"value": ""`) are not sent
+/// either: no probe tried them.
 // Observed against the live API of Cloudflare on 2026-12-08 (a probe of plain requests): HTTPS
 // with `value` `alpn="h2" ipv4hint="192.0.2.1" ipv6hint="2001:db8::1"` and with
 // `mandatory="alpn" alpn="h2" no-default-alpn` were stored (the second as `no-default-alpn=""`)
@@ -618,6 +621,9 @@ fn encode_sshfp(text: &str) -> Option<Encoded> {
 // alpn="h2" no-default-alpn`.
 fn encode_svcb(data: &RecordData) -> Option<Encoded> {
     let svcb = Svcb::from_data(data).ok()?;
+    if svcb.priority == 0 || svcb.params.is_empty() {
+        return None;
+    }
     let target = svcb.target.as_str();
     let target = if target == "." {
         "."

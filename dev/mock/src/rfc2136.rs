@@ -639,6 +639,13 @@ impl Fault {
 #[derive(Clone)]
 struct Hook(Arc<dyn Fn() + Send + Sync>);
 
+// `Fault` was `UnwindSafe` and `RefUnwindSafe` in 0.4.0, before it held a hook; these keep it so,
+// which 0.4.x promises. The mock already catches a panic of its request handling with
+// `AssertUnwindSafe` (see "A panic in the mock" at `Rfc2136Mock`), the hook's included, and what
+// the request had changed before the panic stays changed, as documented there.
+impl std::panic::UnwindSafe for Hook {}
+impl std::panic::RefUnwindSafe for Hook {}
+
 impl std::fmt::Debug for Hook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Hook")

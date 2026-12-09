@@ -3093,6 +3093,61 @@ async fn nicru_listing_reports_skipped_sets() {
     assert_eq!((puts(&mock), deletes(&mock)), (1, 0));
 }
 
+/// A foreign CAA value with a space at an end is read with that space, as non-canonical data,
+/// not as the value without it: asking for the value without the space is not `Unchanged`.
+/// Indentation around the value (a line break and spaces) is not part of it.
+#[tokio::test]
+async fn nicru_reads_a_caa_value_with_its_spaces() {
+    let caa: RecordType = "CAA".parse().unwrap();
+    let wanted = rr(
+        "caa.example.org",
+        caa,
+        None,
+        &["0 issue \"ca.example.net\""],
+    );
+    for value in [" ca.example.net", "ca.example.net "] {
+        let (mock, client) = setup().await;
+        let element = format!("<caa><flags>0</flags><tag>issue</tag><value>{value}</value></caa>");
+        mock.control()
+            .insert_raw("example.org", "caa", "CAA", &element, Some("300"));
+        let read = client
+            .get_rrset(&zone(), &dn("caa.example.org"), caa)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.records().len(), 1, "{value:?}");
+        assert!(!read.records()[0].is_canonical(), "{value:?}: {read:?}");
+        let outcome = client
+            .set_rrset(&zone(), &wanted, Expect::Any)
+            .await
+            .unwrap();
+        assert_ne!(outcome, SetOutcome::Unchanged, "{value:?}");
+        assert!(writes(&mock) > 0, "{value:?}");
+    }
+    let (mock, client) = setup().await;
+    mock.control().insert_raw(
+        "example.org",
+        "caa",
+        "CAA",
+        "<caa><flags>0</flags><tag>issue</tag><value>\n    ca.example.net\n  </value></caa>",
+        Some("300"),
+    );
+    let read = client
+        .get_rrset(&zone(), &dn("caa.example.org"), caa)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.records(), [rdata(caa, "0 issue \"ca.example.net\"")]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Any)
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(writes(&mock), 0);
+}
+
 /// A record listing is complete or the operation fails, and nothing is written after it: a
 /// listing without its zone element, a record without an identifier, an unclear `has-changes`,
 /// and a zone listing without its data element are `Protocol` errors.
@@ -4961,16 +5016,18 @@ impl Relay {
         *self.accept.lock().unwrap() = Some(task);
     }
 
-    /// Stops listening (the listener is dropped with its task), and listens again after `pause`.
-    fn down_for(self: &Arc<Self>, pause: Duration) {
+    /// Stops listening (the listener is dropped with its task) until [`Relay::up`].
+    fn down(&self) {
         if let Some(task) = self.accept.lock().unwrap().take() {
             task.abort();
         }
-        let relay = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(pause).await;
-            relay.listen();
-        });
+    }
+
+    /// Listens again after [`Relay::down`]; nothing when it is listening.
+    fn up(&self) {
+        if self.accept.lock().unwrap().is_none() {
+            self.listen();
+        }
     }
 
     /// `url` of the mock, through the relay.
@@ -5005,12 +5062,14 @@ async fn setup_relayed() -> (NicruMock, Nicru, Arc<Relay>) {
 }
 
 /// A fault that passes `method` `path` on to the mock, closes the connection after the answer
-/// (so the client opens a new one for its next request) and takes the relay down for 150 ms.
+/// (so the client opens a new one for its next request) and takes the relay down until the test
+/// brings it up ([`Relay::up`]): when the relay is up again depends on what the client did, not
+/// on how long it took.
 fn relay_down_after(method: &str, path: &str, relay: &Arc<Relay>) -> Fault {
     let relay = relay.clone();
     Fault::on(method, path)
         .header("connection", "close")
-        .run(move || relay.down_for(Duration::from_millis(150)))
+        .run(move || relay.down())
 }
 
 /// An edit whose connection could not be made was certainly not applied (the transport reports
@@ -5024,7 +5083,7 @@ async fn nicru_edit_never_sent_is_not_an_unknown_outcome() {
     assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
     assert!(!e.maybe_applied(), "{e:?}");
     assert_eq!((puts(&mock), commits(&mock), rollbacks(&mock)), (0, 0, 0));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    relay.up();
     assert_eq!(add(&client, "AAA").await.unwrap(), AddOutcome::Created);
     assert_eq!(mock.control().published_txt(REL), ["AAA"]);
     assert!(settled(&mock));
@@ -5038,6 +5097,19 @@ async fn nicru_commit_never_sent_then_refused_is_rolled_back() {
     let (mock, client, relay) = setup_relayed().await;
     mock.faults().push(relay_down_after("PUT", RECORDS, &relay));
     mock.faults().push(refused_commit());
+    // The relay comes up once a commit attempt has failed to connect: the transport's event of
+    // that attempt, which has no status, emitted in the call (on this thread) before the next
+    // attempt.
+    let up = relay.clone();
+    let (_capture, _guard) = LogCapture::install_with(move |event| {
+        if event.target == "zonewright::http"
+            && event.field("method") == Some("POST")
+            && event.field("path").is_some_and(|p| p.ends_with("/commit"))
+            && event.field("status").is_none()
+        {
+            up.up();
+        }
+    });
     let e = add(&client, "AAA").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
     assert_eq!(e.provider_code().map(|c| c.as_str()), Some("4019"));
@@ -5129,6 +5201,9 @@ fn live_txt_set(name: &DomainName, ttl: Option<RrsetTtl>, values: &[Txt]) -> RrS
 /// for the whole set (`Dns::Exact`). Each add and removal is staged and committed by the client;
 /// the zone must have no staged changes when the test starts. About 40 requests and five waits
 /// for the name servers (35 to 80 s each in the runs of 2026-12-06): about five minutes.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_nicru_add_and_remove() {
@@ -5241,18 +5316,22 @@ async fn live_nicru_add_and_remove() {
             assert!(report.zones[0].detail.is_none(), "{report:?}");
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&name], body.await);
 
     // Cleanup: exactly the values this test added, with the value operations.
     let mut cleanup = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut cleanup, &format!("{name} TXT")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            common::live::note(&e);
             cleanup.push(format!("{name} TXT: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -5268,6 +5347,9 @@ async fn live_nicru_add_and_remove() {
 /// left by a failed body are rolled back first. The zone must have no staged changes when the
 /// test starts; another writer's edit staged during the test is discarded by the rollbacks.
 /// About 40 requests: about two minutes.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_nicru_recovery() {
@@ -5308,26 +5390,38 @@ async fn live_nicru_recovery() {
             .await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&name], body.await);
 
     // Cleanup: staged changes a failed body left are rolled back, then the value is removed.
     let mut cleanup = Vec::new();
     let restarted = build(None);
-    match restarted.staged_state(&zone).await {
-        Ok(state) if state.staged => {
-            if let Err(e) = restarted.settle_staged(&zone, Resolution::Rollback).await {
-                cleanup.push(format!("{zone}: staged changes not rolled back: {e}"));
+    let staged = format!("{zone}: the staged state");
+    if common::live::cleanup_may_send(&mut cleanup, &staged) {
+        match restarted.staged_state(&zone).await {
+            Ok(state) if state.staged => {
+                if common::live::cleanup_may_send(&mut cleanup, &format!("{zone}: the rollback"))
+                    && let Err(e) = restarted.settle_staged(&zone, Resolution::Rollback).await
+                {
+                    common::live::note(&e);
+                    cleanup.push(format!("{zone}: staged changes not rolled back: {e}"));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                common::live::note(&e);
+                cleanup.push(format!("{zone}: staged state not read: {e}"));
             }
         }
-        Ok(_) => {}
-        Err(e) => cleanup.push(format!("{zone}: staged state not read: {e}")),
     }
-    if let Err(e) = client.remove_txt_value(&zone, &name, &value).await {
+    if common::live::cleanup_may_send(&mut cleanup, &format!("{name} TXT"))
+        && let Err(e) = client.remove_txt_value(&zone, &name, &value).await
+    {
+        common::live::note(&e);
         cleanup.push(format!("{name} TXT: {e}"));
     }
     common::live::report_cleanup(TEST, &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -5340,6 +5434,9 @@ async fn live_nicru_recovery() {
 /// is asked for the set (`Dns::Exact`). Afterwards it deletes exactly the rrsets of that label it
 /// may have created, also when the body failed. The zone must have no staged changes when the
 /// test starts. About 60 requests and six waits for the name servers: about six minutes.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_nicru_record_round_trip() {
@@ -5512,18 +5609,22 @@ async fn live_nicru_record_round_trip() {
             assert!(report.zones[0].detail.is_none(), "{report:?}");
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&name], body.await);
 
     // Cleanup: the rrsets of the generated name only.
     let mut cleanup = Vec::new();
     for rtype in [RecordType::A, RecordType::TXT] {
+        if !common::live::cleanup_may_send(&mut cleanup, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, &name, rtype, Expect::Any).await {
+            common::live::note(&e);
             cleanup.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -6937,27 +7038,44 @@ async fn nicru_assumptions(run: NicruRun) {
             failed
         }
     });
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test wrote at, then the zone's staged state.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        let what = format!("{name} {rtype}");
         let mut last = None;
         for _ in 0..3 {
+            if !common::live::cleanup_may_send(&mut left, &what) {
+                break;
+            }
             match client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
                 Ok(_) => {
                     last = None;
                     break;
                 }
-                Err(e) => last = Some(e),
+                Err(e) => {
+                    common::live::note(&e);
+                    last = Some(e);
+                }
             }
         }
         if let Some(e) = last {
-            left.push(format!("{name} {rtype}: {e}"));
+            left.push(format!("{what}: {e}"));
         }
     }
-    match client.check([&zone]).await {
-        Ok(report) => {
+    let staged = if common::live::cleanup_may_send(&mut left, "the zone's staged state") {
+        Some(client.check([&zone]).await)
+    } else {
+        None
+    };
+    match staged {
+        None => {}
+        Some(Ok(report)) => {
             if let Some(detail) = report.zones.first().and_then(|z| z.detail.as_ref()) {
                 left.push(format!(
                     "staged changes ({detail}); discard them in the provider's control panel or \
@@ -6965,15 +7083,18 @@ async fn nicru_assumptions(run: NicruRun) {
                 ));
             }
         }
-        Err(e) => left.push(format!(
-            "the zone's staged state is unknown ({e}); check it, and discard staged changes in \
-             the provider's control panel or with the API's rollback before the next run"
-        )),
+        Some(Err(e)) => {
+            common::live::note(&e);
+            left.push(format!(
+                "the zone's staged state is unknown ({e}); check it, and discard staged changes \
+                 in the provider's control panel or with the API's rollback before the next run"
+            ));
+        }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(

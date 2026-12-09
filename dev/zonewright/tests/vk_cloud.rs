@@ -3540,10 +3540,12 @@ const TOKEN_REQUEST: &str = "/auth/tokens";
 /// Requests: a token request, the zone listing, then per value operation one TXT listing and at
 /// most one `POST` or `DELETE`; about 15 requests. Two name-server waits, each up to five
 /// minutes (the provider states no propagation timeout). Expected duration: one to three
-/// minutes (an estimate: no run exists yet). The new records get the `ttl` of the settings (60
-/// by default). Exactly the values it added are removed afterwards with the value operations,
-/// also when the body failed; it leaves nothing behind by design. NOT APPLICABLE: nothing. NOT
-/// COVERED: nothing.
+/// minutes (an estimate: no run exists yet). The new records get the smallest TTL the client
+/// accepts, 60 (`TESTING_PROVIDERS.md`, section 5, item 8: the set changes and is removed).
+/// Exactly the values it added are removed afterwards with the value operations,
+/// also when the body failed; it leaves nothing behind by design. After a rate refusal nothing
+/// more is sent, the cleanup included, and the name is printed for removal by hand
+/// (`TESTING_PROVIDERS.md`, section 4, rule 5). NOT APPLICABLE: nothing. NOT COVERED: nothing.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_vk_cloud_add_and_remove() {
@@ -3564,7 +3566,9 @@ async fn live_vk_cloud_add_and_remove() {
             let report = client.check([&zone]).await.unwrap();
             assert!(report.credentials_verified, "{report:?}");
             assert!(report.zones[0].found, "{report:?}");
-            let [a, b] = &values;
+            // The smallest TTL the client accepts: the set changes and is removed
+            // (`TESTING_PROVIDERS.md`, section 5, item 8).
+            let ttl = common::live::smallest_ttl(ProviderId::VkCloud);
             // A write of unknown outcome is settled by a read (`common::live::settle`).
             let add = |index: usize, applied: AddOutcome| {
                 let value = &values[index];
@@ -3577,7 +3581,7 @@ async fn live_vk_cloud_add_and_remove() {
                     value,
                     true,
                     applied,
-                    || client.add_txt_value(&zone, &name, value, None),
+                    || client.add_txt_value(&zone, &name, value, ttl),
                 )
             };
             let remove = |index: usize, applied: RemoveOutcome| {
@@ -3603,7 +3607,7 @@ async fn live_vk_cloud_add_and_remove() {
                 AddOutcome::Appended
             );
             assert_eq!(
-                client.add_txt_value(&zone, &name, b, None).await.unwrap(),
+                add(1, AddOutcome::AlreadyPresent).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
             // What the API accepted is what the zone's name servers serve.
@@ -3620,7 +3624,7 @@ async fn live_vk_cloud_add_and_remove() {
                 RemoveOutcome::Removed
             );
             assert_eq!(
-                client.remove_txt_value(&zone, &name, a).await.unwrap(),
+                remove(0, RemoveOutcome::NotPresent).await.unwrap(),
                 RemoveOutcome::NotPresent
             );
             assert_eq!(
@@ -3637,18 +3641,22 @@ async fn live_vk_cloud_add_and_remove() {
             .await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&name], body.await);
 
     // Cleanup: exactly the values this test added, with the value operations.
     let mut left = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} TXT {value:?}")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            common::live::note(&e);
             left.push(format!("{name} TXT: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -3669,9 +3677,11 @@ async fn live_vk_cloud_add_and_remove() {
 /// provider states no propagation timeout); the replaced and the deleted set can be served from
 /// cache for their TTL of 60 s. Expected duration: two to five minutes (an estimate: no run
 /// exists yet). The A rrset at the generated name, which only this test writes, is deleted
-/// afterwards, also when the body failed; it leaves nothing behind by design. NOT APPLICABLE: a
-/// change of the TTL alone (the API cannot change the TTL of an existing record; its refusal
-/// before any write is checked instead). NOT COVERED: nothing.
+/// afterwards, also when the body failed; it leaves nothing behind by design. After a rate
+/// refusal nothing more is sent, the cleanup included, and the name is printed for removal by
+/// hand (`TESTING_PROVIDERS.md`, section 4, rule 5). NOT APPLICABLE: a change of the TTL alone
+/// (the API cannot change the TTL of an existing record; its refusal before any write is checked
+/// instead). NOT COVERED: nothing.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 #[allow(clippy::print_stderr)]
@@ -3804,21 +3814,21 @@ async fn live_vk_cloud_record_round_trip() {
             served(&[]).await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&name], body.await);
 
     // Cleanup: the A rrset at the generated name, which nothing but this test wrote.
-    let cleanup = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await;
-    let left: Vec<String> = cleanup
-        .as_ref()
-        .err()
-        .map(|e| format!("{name} A: {e}"))
-        .into_iter()
-        .collect();
+    let mut left = Vec::new();
+    if common::live::cleanup_may_send(&mut left, &format!("{name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
+            .await
+    {
+        common::live::note(&e);
+        left.push(format!("{name} A: {e}"));
+    }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -4115,7 +4125,10 @@ impl Notes {
 
     /// `Err(Stopped)` after a rate refusal, which is recorded.
     fn go_on<T>(&mut self, what: &str, result: &Result<T, Error>) -> Result<(), Stopped> {
-        if matches!(result, Err(e) if e.kind() == ErrorKind::RateLimited) {
+        if let Err(e) = result
+            && e.kind() == ErrorKind::RateLimited
+        {
+            common::live::note(e);
             self.note(false, format!("{what}: {STOPPED}"));
             return Err(Stopped);
         }
@@ -5442,30 +5455,27 @@ async fn live_vk_cloud_assumptions() {
         true,
     ))
     .await;
-    let stopped = matches!(&body, Ok(failed) if failed.iter().any(|f| f.ends_with(STOPPED)));
+    let body = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body,
+    );
+
+    // Cleanup: every name and type the test may have written, all below its own labels.
     let mut left = Vec::new();
-    if stopped {
-        eprintln!(
-            "live: {TEST}: a rate refusal: no cleanup now, it would prolong the refusal; remove \
-             the names announced above once it has ended"
-        );
-        for (name, rtype) in &created {
-            left.push(format!(
-                "{name} {rtype}: not attempted after a rate refusal"
-            ));
+    for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
         }
-    } else {
-        // Every name and type the test may have written, all below its own labels.
-        for (name, rtype) in &created {
-            if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
-                left.push(format!("{name} {rtype}: {e}"));
-            }
+        if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
+            left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match body {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(

@@ -221,9 +221,12 @@ fn record_level(edits: u32) -> [Chain; 2] {
 }
 
 /// The settling tail after a stop without a grace period: a TXT section just started, and a
-/// record-level edit in flight followed by the worst of the commit and the rollback.
+/// record-level write's edits that run on in a section (an edit in flight, or the delete and
+/// the create of a single-record replacement, one settling section) followed by the worst of
+/// the commit and the rollback.
 fn record_level_tail() -> [Chain; 2] {
-    [EDIT.then(discard_worst()), EDIT.then(commit_worst())]
+    let edits = EDIT.times(2);
+    [edits.then(discard_worst()), edits.then(commit_worst())]
 }
 
 /// The settings the table is computed for: the context's defaults and the client's default

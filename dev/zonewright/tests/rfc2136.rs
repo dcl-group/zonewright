@@ -3939,6 +3939,9 @@ async fn live_rfc2136_probes() {
 /// the removals (two waits of up to five minutes, the default; usually seconds). Expected
 /// duration: under a minute (an estimate: no run exists). It removes exactly the values it added
 /// afterwards, also when the body failed, and leaves nothing behind.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 #[allow(clippy::print_stderr)]
@@ -4035,7 +4038,7 @@ async fn live_rfc2136_add_and_remove() {
             .await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&name], body.await);
     eprintln!(
         "live: {TEST}: {} requests in the body",
         requests.since(start).len()
@@ -4044,13 +4047,17 @@ async fn live_rfc2136_add_and_remove() {
     // Cleanup: exactly the values this test added, with the value operations.
     let mut cleanup = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut cleanup, &format!("{name} TXT")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            common::live::note(&e);
             cleanup.push(format!("{name} TXT: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -4069,6 +4076,9 @@ async fn live_rfc2136_add_and_remove() {
 /// after the delete (three waits of up to five minutes, usually seconds). Expected duration:
 /// under a minute (an estimate: no run exists). Afterwards it deletes the A set at that name,
 /// which only this test wrote, also when the body failed, and leaves nothing behind.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 #[allow(clippy::print_stderr)]
@@ -4198,27 +4208,27 @@ async fn live_rfc2136_record_round_trip() {
             served(&[]).await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&name], body.await);
     eprintln!(
         "live: {TEST}: {} requests in the body",
         requests.since(start).len()
     );
 
     // Cleanup: the A rrset at the generated name, which nothing but this test wrote.
-    let cleanup = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await;
-    let left: Vec<String> = cleanup
-        .as_ref()
-        .err()
-        .map(|e| format!("{name} A: {e}"))
-        .into_iter()
-        .collect();
+    let mut left = Vec::new();
+    if common::live::cleanup_may_send(&mut left, &format!("{name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
+            .await
+    {
+        common::live::note(&e);
+        left.push(format!("{name} A: {e}"));
+    }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
-    assert!(cleanup.is_ok(), "cleanup failed: {cleanup:?}");
+    assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
 
 /// `common::live::dns` with `Dns::Exact`, as a result instead of a panic, so that a test which
@@ -6113,6 +6123,9 @@ async fn assumptions_steps(
 /// last wait. Expected duration 2 to 10 minutes (an estimate: no run exists). Everything it
 /// created is deleted afterwards by name and type, also when an item failed; it touches nothing
 /// else and leaves nothing behind.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_rfc2136_assumptions() {
@@ -6136,19 +6149,27 @@ async fn live_rfc2136_assumptions() {
         Requests::Live(common::live::log()),
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test wrote at, all below its own random labels.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(

@@ -10,6 +10,7 @@
 // The output of a live run is its record: these helpers print to standard error on purpose.
 #![allow(clippy::print_stderr)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -36,6 +37,127 @@ pub const RFC2136_WRITE: &str = "update";
 
 /// The wait for the name servers where the provider's metadata states no propagation timeout.
 const DNS_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The request log of a live run, set by [`log`]. A live test calls [`log`] before its first
+/// request (`TESTING_PROVIDERS.md`, section 4, rule 2), and no test of the default run calls it,
+/// so a set log is what tells a live run from a mock-backed one ([`is_live`]).
+static LOG: OnceLock<RequestLog> = OnceLock::new();
+
+/// Set when a request of the live run was refused for its rate in a way the request log cannot
+/// show (a refusal with another status than `429`, such as Route 53's `400 Throttling`): by
+/// [`note`] and by the `settle` helpers, which see the error of every write.
+static RATE_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process is a live run: [`log`] was called. In a mock-backed run (a twin of the
+/// assumptions test) it is false, and the helpers below are strict where a live run is lenient.
+pub fn is_live() -> bool {
+    LOG.get().is_some()
+}
+
+thread_local! {
+    /// Set by [`settle_injected_losses`] on the thread of a mock-backed test that injects lost
+    /// answers on purpose.
+    static INJECTED_LOSSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Turns the settling by a read on for a mock-backed test whose mock loses answers on purpose
+/// (a fault that applies a write and drops the connection), on the thread that calls it: the
+/// test's own (`#[tokio::test]` runs its tasks on one thread). Without it, an unknown outcome
+/// under the mock is returned as it is ([`settle`]).
+pub fn settle_injected_losses() {
+    INJECTED_LOSSES.with(|set| set.set(true));
+}
+
+/// Notes an error a live test met: a rate refusal (`ErrorKind::RateLimited`) makes
+/// [`rate_refused`] true for the rest of the run. Does nothing in a mock-backed run, so that a
+/// twin's injected refusal cannot reach another test of the process.
+pub fn note(e: &Error) {
+    if is_live() && e.kind() == ErrorKind::RateLimited {
+        RATE_REFUSED.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Whether the provider refused a request of this live run for its rate: a `429` in the request
+/// log, or a refusal noted by [`note`] (the `settle` helpers note every error of a write). From
+/// then on the run sends nothing more, not even its cleanup (`TESTING_PROVIDERS.md`, section 4,
+/// rule 5). Always false in a mock-backed run.
+pub fn rate_refused() -> bool {
+    let Some(log) = LOG.get() else {
+        return false;
+    };
+    RATE_REFUSED.load(Ordering::SeqCst) || log.since(0).iter().any(|s| s.status == Some(429))
+}
+
+/// Panics, before a write is sent, when the run was refused for its rate (section 4, rule 5):
+/// the body of a live test ends there, and [`body_ended`] then keeps its cleanup from sending.
+pub fn stop_if_rate_refused(test: &str) {
+    if rate_refused() {
+        panic!(
+            "live: {test}: RATE REFUSED: the provider refused a request for its rate; no further \
+             request is sent"
+        );
+    }
+}
+
+/// Whether a text of a body (its panic, or a failure it recorded) tells of a rate refusal: it
+/// holds `RateLimited`, the name of the error's variant and kind in their `Debug` form, or the
+/// `RATE REFUSED` of [`stop_if_rate_refused`].
+fn tells_of_rate(text: &str) -> bool {
+    text.contains("RateLimited") || text.contains("RATE REFUSED")
+}
+
+/// How a live test's body ended, before its cleanup (`TESTING_PROVIDERS.md`, section 4, rules 3
+/// and 5). After a rate refusal (a `429` in the request log, a refusal [`note`]d, a body that
+/// panicked on one, or a body that returned failures, `Vec<String>`, one of which tells of one)
+/// it prints the announced `names` for removal once the refusal has ended and raises the body's
+/// panic again, or panics itself: the cleanup is never reached. Otherwise it returns what the
+/// body returned, or its panic for the test to raise again after its cleanup.
+pub fn body_ended<T: 'static>(
+    test: &str,
+    names: &[&DomainName],
+    outcome: Result<T, tokio::task::JoinError>,
+) -> Result<T, Box<dyn std::any::Any + Send>> {
+    let outcome = match outcome {
+        Ok(value) => Ok(value),
+        Err(e) if e.is_panic() => Err(e.into_panic()),
+        Err(e) => panic!("live: {test}: the body did not run to its end: {e}"),
+    };
+    let told = match &outcome {
+        Ok(value) => (value as &dyn std::any::Any)
+            .downcast_ref::<Vec<String>>()
+            .is_some_and(|failed| failed.iter().any(|f| tells_of_rate(f))),
+        Err(panic) => panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .is_some_and(tells_of_rate),
+    };
+    if rate_refused() || told {
+        eprintln!(
+            "live: {test}: RATE REFUSED: no further request is sent, the cleanup included; \
+             remove these names by hand once the refusal has ended:"
+        );
+        for name in names {
+            eprintln!("live: {test}:   {name}");
+        }
+        match outcome {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(_) => panic!("live: {test}: the provider refused a request for its rate"),
+        }
+    }
+    outcome
+}
+
+/// Whether the cleanup of a live test may send its next request: not after a rate refusal
+/// (`TESTING_PROVIDERS.md`, section 4, rule 5). When it may not, `what` is added to `left` as
+/// not sent. An error of the cleanup is passed to [`note`] by the caller.
+pub fn cleanup_may_send(left: &mut Vec<String>, what: &str) -> bool {
+    if rate_refused() {
+        left.push(format!("{what}: not sent after a rate refusal"));
+        return false;
+    }
+    true
+}
 
 /// A variable of the environment; a missing one fails the test with a message naming it.
 pub fn env(key: &str) -> String {
@@ -186,7 +308,6 @@ impl<S: tracing::Subscriber> Layer<S> for RequestLog {
 /// process (`--exact`), and a scoped subscriber can miss events of call sites another thread
 /// registered first.
 pub fn log() -> &'static RequestLog {
-    static LOG: OnceLock<RequestLog> = OnceLock::new();
     LOG.get_or_init(|| {
         let log = RequestLog::default();
         let subscriber = tracing_subscriber::registry()
@@ -226,13 +347,22 @@ pub fn print_run() {
 /// one request must not fail a live test that runs for forty minutes, and an unknown outcome is
 /// settled by a read (`TESTING_PROVIDERS.md`, "Deciding what a failing step means").
 ///
+/// In a live run ([`is_live`]), after a rate refusal ([`rate_refused`]) nothing is sent: the
+/// call panics before the write ([`stop_if_rate_refused`]), and a rate refusal of the write is
+/// [`note`]d and returned as it is (`TESTING_PROVIDERS.md`, section 4, rule 5).
+///
 /// `write` is sent; its answer is returned as it is, unless it is an error with
-/// [`Error::maybe_applied`] (a rate refusal excepted: nothing may follow it). Then the set at
-/// `zone`, `name` and `rtype` is read through `reader`. When `holds` finds it as the write would
-/// have left it, the line `live: <test>: NOTE: the <what> of <name> <type> ended in <error kind>
-/// and was applied` is printed and `applied` is returned as the write's outcome. Otherwise the
-/// write is sent once more and its answer is returned: an error then is the test's to record as
-/// `FAILED:`. An error of the read is returned as it is.
+/// [`Error::maybe_applied`] in a live run. Then the set at `zone`, `name` and `rtype` is read
+/// through `reader`. When `holds` finds it as the write would have left it, the line
+/// `live: <test>: NOTE: the <what> of <name> <type> ended in <error kind> and was applied` is
+/// printed and `applied` is returned as the write's outcome. Otherwise the write is sent once
+/// more and its answer is returned: an error then is the test's to record as `FAILED:`. An error
+/// of the read is returned as it is.
+///
+/// In a mock-backed run (a twin) the error is returned as it is, with a printed line: a mock
+/// without an injected fault answers every request, so an unknown outcome there is a defect of
+/// the client, and settling it by a read would hide it. A twin that injects lost answers on
+/// purpose turns the settling on with [`settle_injected_losses`].
 ///
 /// [`settle_set`], [`settle_delete`] and [`settle_value`] are this with the check of a create or
 /// replacement, of a delete and of a TXT value operation.
@@ -251,16 +381,31 @@ pub async fn settle<T, Fut>(
 where
     Fut: std::future::Future<Output = Result<T, Error>>,
 {
+    stop_if_rate_refused(test);
     let e = match write().await {
-        Err(e) if e.maybe_applied() && e.kind() != ErrorKind::RateLimited => e,
+        Err(e) if e.kind() == ErrorKind::RateLimited => {
+            note(&e);
+            return Err(e);
+        }
+        Err(e) if e.maybe_applied() => e,
         other => return other,
     };
     let kind = e.kind().as_str();
+    if !is_live() && !INJECTED_LOSSES.with(std::cell::Cell::get) {
+        eprintln!(
+            "live: {test}: FAILED: the {what} of {name} {rtype} ended in {kind} ({e}) with \
+             nothing injected: an unknown outcome against the mock is a defect of the client"
+        );
+        return Err(e);
+    }
     eprintln!(
         "live: {test}: NOTE: the {what} of {name} {rtype} ended in {kind} ({e}): an unknown \
          outcome; the set is read"
     );
-    let read = reader.get_rrset(zone, name, rtype).await?;
+    let read = reader
+        .get_rrset(zone, name, rtype)
+        .await
+        .inspect_err(note)?;
     if holds(read.as_ref()) {
         eprintln!(
             "live: {test}: NOTE: the {what} of {name} {rtype} ended in {kind} and was applied"
@@ -271,7 +416,8 @@ where
         "live: {test}: NOTE: the {what} of {name} {rtype} ended in {kind} and was not applied; \
          it is sent once more"
     );
-    write().await
+    stop_if_rate_refused(test);
+    write().await.inspect_err(note)
 }
 
 /// [`settle`] for a create or a replacement: settled when the set reads with the records of
@@ -289,6 +435,37 @@ where
     Fut: std::future::Future<Output = Result<T, Error>>,
 {
     let holds = |read: Option<&RrSet>| read.is_some_and(|r| r.same_records(written));
+    settle(
+        test,
+        what,
+        reader,
+        zone,
+        written.name(),
+        written.rtype(),
+        holds,
+        applied,
+        write,
+    )
+    .await
+}
+
+/// [`settle`] for a change of the TTL: settled when the set reads with the records of `written`
+/// and its TTL (a change of the TTL alone is applied only when the TTL changed).
+pub async fn settle_ttl<T, Fut>(
+    test: &str,
+    what: &str,
+    reader: &AnyProvider,
+    zone: &DomainName,
+    written: &RrSet,
+    applied: T,
+    write: impl Fn() -> Fut,
+) -> Result<T, Error>
+where
+    Fut: std::future::Future<Output = Result<T, Error>>,
+{
+    let holds = |read: Option<&RrSet>| {
+        read.is_some_and(|r| r.same_records(written) && r.ttl() == written.ttl())
+    };
     settle(
         test,
         what,
@@ -356,6 +533,25 @@ where
         write,
     )
     .await
+}
+
+/// The smallest TTL the client of `id` accepts, or `None` where the TTL cannot be set: the TTL of
+/// every set a live test will change or remove (`TESTING_PROVIDERS.md`, section 5, item 8), since
+/// a name server may serve a changed or deleted set from its cache for the TTL it had.
+pub fn smallest_ttl(id: ProviderId) -> Option<RrsetTtl> {
+    match id.meta().capabilities.ttl {
+        TtlSupport::PerRrset { min, .. } | TtlSupport::PerRecord { min, .. } => {
+            RrsetTtl::from_secs(min).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Prints that the name servers are not asked about a set, with the reason: after a write or
+/// delete that failed, the state it would have made is not waited for
+/// (`TESTING_PROVIDERS.md`, section 5, item 9).
+pub fn not_asked(test: &str, name: &DomainName, rtype: RecordType, why: &str) {
+    eprintln!("live: {test}: NOT ASKED: {name} {rtype} at the name servers ({why})");
 }
 
 /// Says which names a test is about to write, before it writes: after a run that was killed or
@@ -568,35 +764,22 @@ pub async fn read_only(id: ProviderId) {
     eprintln!("live: read_only: {} requests in all", requests(start));
 }
 
-/// `set_rrset` of a new set (`Expect::Absent`), repeated up to twice after `Error::RateLimited`
-/// once the wait it states has passed (five seconds when it states none), with a printed line:
-/// a probe is about what the provider does with the set, and a refused request rate says
-/// nothing about that. Observed against the live API of Porkbun on 2026-12-07
+/// `set_rrset` of a new set (`Expect::Absent`), sent only while the run has not been refused for
+/// its rate (`TESTING_PROVIDERS.md`, section 4, rule 5: after a rate refusal nothing more is sent,
+/// the cleanup included). Observed against the live API of Porkbun on 2026-12-07
 /// (`live_porkbun_probes`): a create was answered with the rate limit of the provider's proxy,
-/// which states no wait, and the probe ended there.
-async fn create_paced(
+/// which states no wait. The probe then repeated the create; it no longer does: the client paces
+/// its requests, and a refusal ends the probe with the names printed.
+async fn create_probe(
     client: &AnyProvider,
     zone: &DomainName,
     set: &RrSet,
 ) -> Result<SetOutcome, zonewright::Error> {
-    let mut left = 2;
-    loop {
-        let outcome = client.set_rrset(zone, set, Expect::Absent).await;
-        match &outcome {
-            Err(e) if e.kind() == ErrorKind::RateLimited && left > 0 => {
-                left -= 1;
-                let wait = e.retry_after().unwrap_or(Duration::from_secs(5));
-                eprintln!(
-                    "live: probes: a create of {} {} was refused for the request rate; again in \
-                     {wait:?}",
-                    set.name(),
-                    set.rtype()
-                );
-                tokio::time::sleep(wait).await;
-            }
-            _ => return outcome,
-        }
-    }
+    stop_if_rate_refused("probes");
+    client
+        .set_rrset(zone, set, Expect::Absent)
+        .await
+        .inspect_err(note)
 }
 
 /// Probes of what a provider's documentation leaves open, for any client; every step prints
@@ -615,7 +798,8 @@ async fn create_paced(
 ///
 /// The names are `<label>.<prefix>-<random>` below the zone, with the prefix from
 /// `ZONEWRIGHT_LIVE_<ID>_PREFIX`. Everything it created is deleted afterwards by name and type,
-/// also when a step failed.
+/// also when a step failed. After a rate refusal nothing more is sent, the cleanup included, and
+/// the announced names are printed for removal (`TESTING_PROVIDERS.md`, section 4, rule 5).
 pub async fn probes(id: ProviderId) {
     let (client, zone) = client(id);
     let capabilities = id.meta().capabilities;
@@ -704,7 +888,7 @@ pub async fn probes(id: ProviderId) {
             for set in &typed {
                 let rtype = set.rtype();
                 let mark = log.mark();
-                let outcome = create_paced(&client, &zone, set).await;
+                let outcome = create_probe(&client, &zone, set).await;
                 eprintln!("live: probes: a create of {rtype} gave {outcome:?}");
                 for sent in log.since(mark) {
                     eprintln!("live: probes: {rtype} sent {sent:?}");
@@ -725,7 +909,7 @@ pub async fn probes(id: ProviderId) {
                 )
                 .unwrap();
                 let mark = log.mark();
-                let outcome = create_paced(&client, &zone, &set).await;
+                let outcome = create_probe(&client, &zone, &set).await;
                 eprintln!("live: probes: a create with TTL {secs} gave {outcome:?}");
                 for sent in log.since(mark) {
                     eprintln!("live: probes: TTL {secs} sent {sent:?}");
@@ -748,15 +932,21 @@ pub async fn probes(id: ProviderId) {
         })
         .await
     };
+    let names: Vec<&DomainName> = created.iter().map(|(name, _)| name).collect();
+    let body = body_ended("probes", &names, body);
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     report_cleanup("probes", &left);
-    if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+    if let Err(panic) = body {
+        std::panic::resume_unwind(panic);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }

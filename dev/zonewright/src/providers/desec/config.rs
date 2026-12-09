@@ -37,7 +37,7 @@ pub(super) const TTL_MIN: u32 = 1;
 pub(super) const TTL_MAX: u32 = 86_400;
 
 /// Default minimum time between two writes of one client to one domain, in milliseconds
-/// (design section 5.7, `RateGate`).
+/// (design section 5.7; `api.rs`, `WriteGates`).
 // Source: https://desec.readthedocs.io/en/latest/rate-limits.html, read 2026-12-08, section "API
 // Request Throttling": `dns_api_per_domain_expensive`, "RRset creation/deletion/modification
 // (per domain)", 2/s, 15/min, 100/h and 300/day, enforced "in a sliding-window fashion", "When

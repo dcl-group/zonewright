@@ -91,9 +91,10 @@
 //! else with `Error::InvalidInput` before any write:
 //!
 //! - host names: never with a backslash escape (refused by the API: `a\.b.example.net` as a
-//!   CNAME target, observed 2026-12-07); the root only as the exchange of a null MX and the
-//!   target of an SRV "no service", written `.` (observed 2026-12-07: `.` with priority 0 and
-//!   `0 0 .` were stored and served as the root); never an MX exchange or NS target that reads
+//!   CNAME target, observed 2026-12-07); the root only as the exchange of a null MX (`0 .`) and
+//!   the target of an SRV "no service" (`0 0 0 .`), written `.` (observed 2026-12-07: `.` with
+//!   priority 0 and `0 0 .` were stored and served as the root), not with other numbers, which
+//!   were not tried; never an MX exchange or NS target that reads
 //!   as an IPv4 address (`192.0.2.1.`): the API refused `192.0.2.1` and `192.0.2.1.` as both
 //!   (observed 2026-12-07), although kb article 231 allows an IPv4 address there;
 //! - TXT: the values [`sendable_txt`] accepts (see "TXT content");
@@ -386,7 +387,7 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
             .map(Encoded::content),
         // Source: dns-update porkbun.rs lines 566 to 569; kb article 231 (an IPv4 address,
         // which the article also allows, is not written: see the module documentation). The
-        // root, a null MX, as `.` (observed, module documentation).
+        // root, a null MX (`0 .`), as `.` (observed, module documentation).
         RecordType::MX => {
             let mx = Mx::from_data(data).ok()?;
             if like_address(&mx.exchange) {
@@ -394,20 +395,21 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
             }
             Some(Encoded {
                 prio: Some(mx.preference),
-                ..Encoded::content(host_or_root(&mx.exchange)?)
+                ..Encoded::content(host_or_root(&mx.exchange, mx.preference == 0)?)
             })
         }
         // Source: kb article 109; dns-update porkbun.rs lines 571 to 579. The root, "no
-        // service", as `.` (observed, module documentation).
+        // service" (`0 0 0 .`), as `.` (observed, module documentation).
         RecordType::SRV => {
             let srv = Srv::from_data(data).ok()?;
+            let no_service = srv.priority == 0 && srv.weight == 0 && srv.port == 0;
             Some(Encoded {
                 prio: Some(srv.priority),
                 ..Encoded::content(format!(
                     "{} {} {}",
                     srv.weight,
                     srv.port,
-                    host_or_root(&srv.target)?
+                    host_or_root(&srv.target, no_service)?
                 ))
             })
         }
@@ -541,9 +543,10 @@ fn like_address(name: &TargetName) -> bool {
         .is_ok()
 }
 
-/// [`host`], and `.` for the root.
-fn host_or_root(name: &TargetName) -> Option<String> {
-    if name.is_root() {
+/// [`host`], and `.` for the root when `root_allowed`: in the observed forms only, a null MX
+/// (`0 .`) and an SRV "no service" (`0 0 0 .`; module documentation).
+fn host_or_root(name: &TargetName, root_allowed: bool) -> Option<String> {
+    if name.is_root() && root_allowed {
         Some(".".to_owned())
     } else {
         host(name)
@@ -1185,6 +1188,12 @@ mod tests {
             (RecordType::CNAME, "a\\.b.example.net."),
             (RecordType::MX, "10 192.0.2.1."),
             (RecordType::NS, "192.0.2.1."),
+            // The root in other forms than the observed null MX and SRV "no service".
+            (RecordType::MX, "10 ."),
+            (RecordType::SRV, "1 0 5060 ."),
+            (RecordType::SRV, "0 0 1 ."),
+            (RecordType::SRV, "0 1 0 ."),
+            (RecordType::SRV, "1 0 0 ."),
             (RecordType::TXT, "\"\""),
             (RecordType::CAA, "0 issue \"\""),
             (RecordType::CAA, "0 issue \"say \\\"hi\\\"\""),

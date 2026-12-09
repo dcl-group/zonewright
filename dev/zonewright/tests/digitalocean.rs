@@ -3048,6 +3048,9 @@ fn random_u64() -> u64 {
 
 /// Adds and removes two values under a generated label in the zone the maintainer names, and
 /// removes exactly the values it added afterwards, also when the body failed.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_digitalocean_add_and_remove() {
@@ -3153,18 +3156,22 @@ async fn live_digitalocean_add_and_remove() {
             .await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended("add_and_remove", &[&name], body.await);
 
     // Cleanup: exactly the values this test added, with the value operations.
     let mut cleanup = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut cleanup, &format!("{name} TXT")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            common::live::note(&e);
             cleanup.push(format!("{name} TXT: {e}"));
         }
     }
     common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -3174,6 +3181,9 @@ async fn live_digitalocean_add_and_remove() {
 /// the last replacement and after the delete, the zone's name servers are asked for the set
 /// (`common::live::dns`). Afterwards it deletes the A rrset at that name, which only this test
 /// wrote, also when the body failed.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_digitalocean_record_round_trip() {
@@ -3304,23 +3314,23 @@ async fn live_digitalocean_record_round_trip() {
             served(&[]).await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended("record_round_trip", &[&name], body.await);
 
     // Cleanup: the A rrset at the generated name, which nothing but this test wrote.
-    let cleanup = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await;
-    let left: Vec<String> = cleanup
-        .as_ref()
-        .err()
-        .map(|e| format!("{name} A: {e}"))
-        .into_iter()
-        .collect();
+    let mut left = Vec::new();
+    if common::live::cleanup_may_send(&mut left, &format!("{name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
+            .await
+    {
+        common::live::note(&e);
+        left.push(format!("{name} A: {e}"));
+    }
     common::live::report_cleanup("record_round_trip", &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
-    assert!(cleanup.is_ok(), "cleanup failed: {cleanup:?}");
+    assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
 
 /// `common::live::dns` with `Dns::Exact`, as a result instead of a panic, so that a test which
@@ -4856,6 +4866,9 @@ async fn assumptions_steps(
 /// changed or deleted can wait for the TTL the set had, 30 or 60 seconds, and the experiment
 /// can add up to 600 s. The run of 2026-12-07 before those steps took 202 s. Everything it created is deleted afterwards by name and type, also when a step
 /// failed; it touches nothing else.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_digitalocean_assumptions() {
@@ -4880,19 +4893,27 @@ async fn live_digitalocean_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test wrote at, all below its own random labels.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(
@@ -4911,14 +4932,15 @@ async fn live_digitalocean_assumptions() {
 async fn digitalocean_assumptions_steps_hold_against_the_mock() {
     let mock = DigitalOceanMock::start(Seed::standard()).await;
     mock.control().insert_zone_defaults("example.org");
-    let ctx = context();
     let build = || {
         Arc::new(
             AnyProvider::from_json(
                 ProviderId::DigitalOcean,
                 &settings_json(&mock),
                 &SecretString::from(serde_json::json!({ "api_token": TOKEN }).to_string()),
-                &ctx,
+                // A context each, as two processes would have: the clients share no name
+                // locks, so the items of two clients at once race as in the live run.
+                &context(),
             )
             .unwrap(),
         )

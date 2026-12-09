@@ -976,7 +976,11 @@ fn close(out: &mut String, tag: &str) {
 }
 
 /// The fields of `shape` in record `node`: the trimmed text at each path below the type's
-/// element; `None` where an element is missing.
+/// element; `None` where an element is missing. The value of a CAA record is text, not a number
+/// or a name, and loses only indentation, as a TXT string does (`txt_value`): a foreign value
+/// with a space at an end is read with it, so it never compares equal to a value without the
+/// space. The API keeps a leading space of TXT text (`records.rs`, note 3); for a CAA value no
+/// such form was observed, and the record layer reads one as non-canonical data.
 fn read_fields(node: roxmltree::Node<'_, '_>, shape: &Shape) -> Vec<Option<String>> {
     let element = child(node, shape.element);
     shape
@@ -987,7 +991,13 @@ fn read_fields(node: roxmltree::Node<'_, '_>, shape: &Shape) -> Vec<Option<Strin
             for tag in *path {
                 at = child(at, tag)?;
             }
-            Some(at.text().unwrap_or("").trim().to_owned())
+            let text = at.text().unwrap_or("");
+            let text = if shape.rtype == "CAA" && *path == ["value"] {
+                strip_indentation(text)
+            } else {
+                text.trim()
+            };
+            Some(text.to_owned())
         })
         .collect()
 }

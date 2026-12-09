@@ -192,7 +192,6 @@ pub struct Record {
 
 /// How the mock spells a record's `name`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum NameStyle {
     /// Relative to the zone, `@` for the zone itself.
     #[default]

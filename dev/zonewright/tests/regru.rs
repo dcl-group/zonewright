@@ -610,6 +610,10 @@ async fn regru_invalid_input_sends_nothing() {
         " leading",
         "trailing ",
         "",
+        // A control character at either end, or only one: each was seen only inside a text.
+        "\r",
+        "abc\r",
+        "\u{1}abc",
     ] {
         let e = add(&client, value).await.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value}: {e:?}");
@@ -638,6 +642,41 @@ async fn regru_invalid_input_sends_nothing() {
     assert!(!e.maybe_applied(), "{e:?}");
     assert!(mock.control().records().is_empty());
     assert_eq!(mock.log().count(Some("POST"), ADD), 1);
+}
+
+/// Foreign TXT content with a backslash and a double quote at both ends is not decoded twice: a
+/// zone file reads `"a\\b"` as `a\b`, and decoding the backslashes and then reading the result as
+/// presentation format would give `ab`. Such content was not observed, so it is a foreign value
+/// that never equals ours: an add of `ab` creates its own record, a removal of `ab` removes only
+/// that record, and the record level carries the content as non-canonical data.
+#[tokio::test]
+async fn regru_quoted_foreign_text_with_a_backslash_is_not_decoded_twice() {
+    let (mock, client) = setup().await;
+    mock.control()
+        .add_record("example.org", SUB, "TXT", "\"a\\\\b\"");
+    let read = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.records().len(), 1);
+    assert!(!read.records()[0].is_canonical(), "{read:?}");
+    assert_eq!(read.records()[0].as_str(), "\"a\\\\b\"");
+    assert_eq!(add(&client, "ab").await.unwrap(), AddOutcome::Appended);
+    assert_eq!(mock.control().txt("example.org", SUB), ["\"a\\\\b\"", "ab"]);
+    assert_eq!(remove(&client, "ab").await.unwrap(), RemoveOutcome::Removed);
+    assert_eq!(
+        remove(&client, "ab").await.unwrap(),
+        RemoveOutcome::NotPresent
+    );
+    assert_eq!(mock.control().txt("example.org", SUB), ["\"a\\\\b\""]);
+    let removed: Vec<String> = mock
+        .log()
+        .matching(Some("POST"), REMOVE)
+        .iter()
+        .map(|request| input_of(request)["content"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(removed, ["ab"]);
 }
 
 /// A TXT value with a double quote at one end only is written as it is and reads back as the
@@ -4423,30 +4462,39 @@ fn random_u64() -> u64 {
     hasher.finish()
 }
 
-/// True for a rate refusal, after which no request may follow.
+/// True for a rate refusal, after which no request may follow; a refusal is also noted
+/// (`common::live::note`): the API answers one with a `200`, which the request log does not
+/// show as a refusal.
 fn rate_refused<T>(result: &Result<T, Error>) -> bool {
-    matches!(result, Err(e) if e.kind() == ErrorKind::RateLimited)
+    match result {
+        Err(e) if e.kind() == ErrorKind::RateLimited => {
+            common::live::note(e);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Deletes by name and type what a live test may have written, every name below its own
 /// generated label: one listing shows which of `names` hold anything, and only those are
 /// deleted, so that a run that went well pays one request here. Returns what could not be
-/// deleted. A rate refusal ends the cleanup at once, and every name not yet deleted is
-/// returned as not attempted: a request during a refusal prolongs it.
+/// deleted. After a rate refusal nothing more is sent (`common::live::cleanup_may_send`), and
+/// every name not yet deleted is returned as not sent: a request during a refusal prolongs it.
 async fn regru_cleanup(
     client: &AnyProvider,
     zone: &DomainName,
     names: &[(DomainName, RecordType)],
 ) -> Vec<String> {
-    let listing = client.list_rrsets(zone).await;
-    if rate_refused(&listing) {
-        return names
-            .iter()
-            .map(|(name, rtype)| format!("{name} {rtype}: not attempted after a rate refusal"))
-            .collect();
-    }
+    let mut left = Vec::new();
+    let listing = if common::live::cleanup_may_send(&mut left, "the listing before the deletes") {
+        let listing = client.list_rrsets(zone).await;
+        rate_refused(&listing);
+        Some(listing)
+    } else {
+        None
+    };
     let present: Vec<&(DomainName, RecordType)> = match &listing {
-        Ok(listing) => names
+        Some(Ok(listing)) => names
             .iter()
             .filter(|(name, rtype)| {
                 listing
@@ -4460,19 +4508,14 @@ async fn regru_cleanup(
             })
             .collect(),
         // Without a listing every name is deleted on its own.
-        Err(_) => names.iter().collect(),
+        Some(Err(_)) | None => names.iter().collect(),
     };
-    let mut left = Vec::new();
-    let mut refused = false;
     for (name, rtype) in present {
-        if refused {
-            left.push(format!(
-                "{name} {rtype}: not attempted after a rate refusal"
-            ));
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
             continue;
         }
         let outcome = client.delete_rrset(zone, name, *rtype, Expect::Any).await;
-        refused = rate_refused(&outcome);
+        rate_refused(&outcome);
         if let Err(e) = outcome {
             left.push(format!("{name} {rtype}: {e}"));
         }
@@ -4521,6 +4564,9 @@ fn live_regru_client(interval_factor: u64) -> (Arc<AnyProvider>, Duration) {
 /// 16 requests (48 s at the default interval) and two waits for the name servers, each up to
 /// the provider's propagation timeout (600 s; 130 to 300 s observed). The run of 2026-12-07 took
 /// 560 s. Leaves nothing behind by design. NOT APPLICABLE: nothing; NOT COVERED: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_regru_add_and_remove() {
@@ -4619,13 +4665,13 @@ async fn live_regru_add_and_remove() {
             .await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended("add_and_remove", &[&name], body.await);
 
     // Cleanup: the TXT rrset of the generated name, which only this test wrote to.
     let left = regru_cleanup(&client, &zone, &[(name.clone(), RecordType::TXT)]).await;
     common::live::report_cleanup("add_and_remove", &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -4643,6 +4689,9 @@ async fn live_regru_add_and_remove() {
 /// 130 to 300 s observed). The run of 2026-12-07, with five waits then, took 767 s; about 10 to
 /// 15 minutes are expected. Leaves nothing behind by design. NOT APPLICABLE: the change of the
 /// TTL alone, which the client refuses before any request (the API sets no TTL).
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_regru_record_round_trip() {
@@ -4797,7 +4846,7 @@ async fn live_regru_record_round_trip() {
             dns(vec![(RecordType::A, vec![]), (RecordType::TXT, vec![])]).await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended("record_round_trip", &[&name], body.await);
 
     // Cleanup: the two rrsets of the generated name, which only this test wrote to.
     let left = regru_cleanup(
@@ -4811,7 +4860,7 @@ async fn live_regru_record_round_trip() {
     .await;
     common::live::report_cleanup("record_round_trip", &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -4918,7 +4967,7 @@ impl Run {
     /// of 2026-12-07: `t1` and `t4` with `-` and `_`, `t2` with spaces, `;`, `=` and double
     /// quotes inside, `t3` more than 255 octets, `t5` exactly 255, `t6` a double quote at its
     /// start and two spaces in a row, `t7` a backslash, `t8` the control characters 0x01 and
-    /// 0x7F.
+    /// 0x7F inside.
     fn text(&self, which: &str) -> RecordData {
         let tag = &self.tag;
         let value = match which {
@@ -4930,7 +4979,7 @@ impl Run {
             }
             "t6" => format!("\"zw-live  {tag} open"),
             "t7" => format!("zw-live-{tag}-back\\slash"),
-            "t8" => format!("zw-live-{tag}-ctrl\u{1}\u{7f}"),
+            "t8" => format!("zw-live-{tag}-ctrl\u{1}\u{7f}-end"),
             other => format!("zw-live_{tag}-{other}"),
         };
         txt(&value).to_data().unwrap()
@@ -6230,28 +6279,23 @@ async fn assumptions(run: Run) {
         let run = run.clone();
         async move {
             let mut notes = Notes::default();
-            let stopped = assumptions_steps(&run, &mut notes).await.is_err();
-            (notes, stopped)
+            // A rate refusal ends the items early (`Stopped`); it is noted (`rate_refused`), so
+            // `common::live::body_ended` keeps the cleanup from sending.
+            let _ = assumptions_steps(&run, &mut notes).await;
+            notes
         }
     })
     .await;
-    let stopped = matches!(&body, Ok((_, true)));
-    let left = if stopped {
-        eprintln!(
-            "live: {TEST}: a rate refusal: no cleanup now, it would prolong the refusal; remove \
-             the names announced above once it has ended"
-        );
-        names
-            .iter()
-            .map(|(name, rtype)| format!("{name} {rtype}: not attempted after a rate refusal"))
-            .collect()
-    } else {
-        regru_cleanup(&run.client, &run.zone, &names).await
-    };
+    let body = common::live::body_ended(
+        TEST,
+        &names.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body,
+    );
+    let left = regru_cleanup(&run.client, &run.zone, &names).await;
     common::live::report_cleanup(TEST, &left);
     let notes = match body {
-        Ok((notes, _)) => notes,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Ok(notes) => notes,
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(
@@ -6286,7 +6330,7 @@ async fn assumptions(run: Run) {
 ///    `iodef`, flags 0 and 128, and a value with a space and a `;`. TXT, every class the client
 ///    writes after the probes of 2026-12-07: `-` and `_`; spaces, `;`, `=` and double quotes
 ///    inside; a double quote at one end and two spaces in a row; exactly 255 octets; more than
-///    255; a backslash; the control characters 0x01 and 0x7F.
+///    255; a backslash; the control characters 0x01 and 0x7F inside.
 /// 3. `list_rrsets` holds every one of those sets with the same records, and nothing else under
 ///    the label; what it skipped and its requests are printed.
 /// 4. Every name server serves exactly each set, in one wait for the phase (the provider's
@@ -6398,6 +6442,7 @@ async fn regru_assumptions_steps_hold_against_the_mock() {
     // Two answers lost after the API applied the request, as one was live on 2026-12-07: the
     // create of the first CNAME (the client settles it with a read) and the removal of the MX at
     // `mx-apex` (the test settles it with `settle`).
+    common::live::settle_injected_losses();
     let control = mock.control().clone();
     mock.faults().push(
         Fault::on("POST", "/api/regru2/zone/add_cname")

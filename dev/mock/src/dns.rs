@@ -142,7 +142,6 @@ pub enum Role {
 
 /// The RDATA of one record.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Data {
     /// RDATA octets, sent exactly as given.
     Raw(Vec<u8>),
@@ -279,7 +278,6 @@ pub struct LoggedQuery {
 
 /// What a fault does to a matching query.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Action {
     /// No answer; over TCP the connection is closed.
     Drop,
@@ -335,7 +333,6 @@ pub enum Action {
 
 /// A change applied to an encoded answer by [`Action::Altered`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Change {
     /// The QR flag cleared: the message claims to be a query.
     NotResponse,

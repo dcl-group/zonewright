@@ -100,11 +100,14 @@
 //!
 //! Dialect `Auto` on read and `Raw` on write, the rule of the TXT value operations (`txt.rs`,
 //! which records the observations): the listing returns the text as it was written, and the
-//! client writes values of printable ASCII, spaces and `"` inside them included, without `\`,
-//! without a space at either end and not with a `"` at both ends ([`sendable_txt`]). Content
-//! with a `"` at its start and none at its end is the text itself ([`txt_read`]). Listed content with a `\` is not
-//! read as a value: the name servers serve another text than the listing states (`back\slash`
-//! was served as `backslash`), so it is carried as non-canonical data ([`read_content`]).
+//! client writes values of printable ASCII and of the control characters seen stored, spaces and
+//! `"` inside them included, each `\` doubled, without a space or a control character at either
+//! end and not with a `"` at both ends ([`sendable_txt`], [`txt_text`]). Content with a `"` at
+//! its start and none at its end is the text itself ([`txt_read`]). Listed content with a `\` is
+//! read as the name servers serve it, `\\` as `\` and `\` before a letter as the letter
+//! (`back\slash` was served as `backslash`); content with a `\` before anything else, or with a
+//! `\` and a `"` at both ends, was not observed and is carried as non-canonical data
+//! ([`txt_unescape`], [`read_content`]).
 //!
 //! The API answers `success` and stores nothing for a text that equals a text of the name when
 //! the case of letters is ignored (observed, `txt.rs`). Two such values therefore cannot be
@@ -332,12 +335,12 @@ pub(super) fn read_content(kind: Kind, content: &str, prio: Option<u32>) -> Reco
         // The parser canonicalizes the spelling of an IPv6 address.
         Kind::A => RecordData::from_provider(RecordType::A, content, None, TXT_READ),
         Kind::Aaaa => RecordData::from_provider(RecordType::AAAA, content, None, TXT_READ),
-        // The text as written (observed, `txt.rs`). Content with a backslash is not the text the
-        // name servers serve (`back\slash` was served as `backslash`; the rule behind that was
-        // seen once), so it is not read as a value. Content with a quote at its start and none at
-        // its end is the text itself (observed, [`txt_read`]); content with a quote at both
-        // ends, which the API was not seen to list (it strips such quotes), is read as
-        // presentation format (design section 4.4).
+        // The text as written (observed, `txt.rs`), read as the name servers serve it: a
+        // backslash escapes the character after it ([`txt_unescape`]); content with a backslash
+        // in a form that was not observed is non-canonical data. Content with a quote at its
+        // start and none at its end is the text itself (observed, [`txt_read`]); content with a
+        // quote at both ends and no backslash, which the API was not seen to list (it strips
+        // such quotes), is read as presentation format (design section 4.4).
         Kind::Txt => match txt_unescape(content) {
             Some(text) => RecordData::from_provider(RecordType::TXT, &text, None, txt_read(&text)),
             None => RecordData::non_canonical(content),
@@ -554,25 +557,31 @@ fn host(name: &TargetName) -> Option<String> {
 }
 
 /// Whether the client sends `value` as the `text` of `zone/add_txt`: at least one octet, every
-/// octet printable ASCII (0x20 to 0x7E) other than `\`, no space at either end, and not a `"`
-/// at both ends. A `"` inside the text or at one end is sent. The rule of both levels; `txt.rs`
-/// records the observations it rests on.
+/// octet printable ASCII (0x20 to 0x7E) or one of [`STORED_CONTROLS`], no space and no control
+/// character at either end, and not a `"` at both ends. A `"` inside the text or at one end is
+/// sent. The rule of both levels; `txt.rs` records the observations it rests on.
 pub(super) fn sendable_txt(value: &Txt) -> bool {
     let bytes = value.as_bytes();
-    let at_an_end = |b: u8| bytes.first() == Some(&b) || bytes.last() == Some(&b);
+    let at_an_end =
+        |f: fn(&u8) -> bool| bytes.first().is_some_and(f) || bytes.last().is_some_and(f);
     let at_both_ends = |b: u8| bytes.first() == Some(&b) && bytes.last() == Some(&b);
     !bytes.is_empty()
         && bytes
             .iter()
             .all(|&b| (0x20..=0x7e).contains(&b) || STORED_CONTROLS.contains(&b))
-        && !at_an_end(b' ')
+        && !at_an_end(|&b| b == b' ')
+        && !at_an_end(u8::is_ascii_control)
         && !at_both_ends(b'"')
 }
 
 /// The control characters `zone/add_txt` was seen to store and the name servers to serve as
 /// sent. Observed against the live API of reg.ru on 2026-12-07 (probes `txt` and `txt2`): 0x01,
 /// 0x02, 0x0D (carriage return), 0x1F and 0x7F were listed and served as sent; a tab and a line
-/// feed were dropped from the text, so they are not sent. The others were not tried.
+/// feed were dropped from the text, so they are not sent. The others were not tried. Each was
+/// seen only inside a text (`ctrl<0x01>char` and the like, `txt.rs`), so none is sent at either
+/// end: whether the API keeps one there was not observed (it drops a space there), and the
+/// removal guard takes a content of nothing but white space, a carriage return included, as
+/// blank and refuses to remove it (`check_removable`).
 const STORED_CONTROLS: [u8; 5] = [0x01, 0x02, 0x0d, 0x1f, 0x7f];
 
 /// TXT: a value the client sends, itself, as `text`.
@@ -599,8 +608,18 @@ pub(super) fn txt_text(value: &Txt) -> Option<String> {
 
 /// The text a listed TXT content stands for, read as the name servers serve it: `\\` is `\`
 /// and `\` before an ASCII letter is the letter (observed, [`txt_text`]); `None` for content
-/// with a backslash before anything else, which was not observed.
+/// with a backslash before anything else, which was not observed, and for content with a
+/// backslash and a `"` at both ends. The result of such content would be read again as
+/// presentation format ([`txt_read`]), which decodes its backslashes a second time: `"a\\b"`
+/// would become `ab`, while a zone file reading of the content gives `a\b`. The API was not
+/// seen to list content with a `"` at both ends (it strips such quotes), so what its name
+/// servers serve for one with a backslash is not known.
 pub(super) fn txt_unescape(content: &str) -> Option<String> {
+    let quoted_at_both_ends =
+        content.len() >= 2 && content.starts_with('"') && content.ends_with('"');
+    if quoted_at_both_ends && content.contains('\\') {
+        return None;
+    }
     let mut out = String::with_capacity(content.len());
     let mut chars = content.chars();
     while let Some(c) = chars.next() {
@@ -1193,6 +1212,11 @@ mod tests {
             (Kind::Caa, "issue letsencrypt.org", Some(0)),
             // A backslash before anything but a backslash or a letter: not observed.
             (Kind::Txt, "back\\1slash", Some(0)),
+            // A backslash in content with a quote at both ends: not observed, and decoding it
+            // and then reading the result as presentation format would decode it twice
+            // (`"a\\b"` would read as `ab`, where a zone file reads `a\b`).
+            (Kind::Txt, "\"a\\\\b\"", Some(0)),
+            (Kind::Txt, "\"back\\slash\"", Some(0)),
             // HTTPS in any form but the observed `<target> "<value>"` with a `prio`.
             (Kind::Https, ". \"alpn=h2\"", None),
             (Kind::Https, ". alpn=h2", Some(1)),
@@ -1342,7 +1366,7 @@ mod tests {
             "close\"",
             "two  spaces",
             "back\\slash",
-            "c\u{1}\u{2}\r\u{1f}\u{7f}",
+            "c\u{1}\u{2}\r\u{1f}\u{7f}d",
             &"a".repeat(300),
         ] {
             assert!(sendable_txt(&txt(text)), "{text}");
@@ -1357,6 +1381,12 @@ mod tests {
             "a\nb",
             "a\u{3}b",
             "юникод",
+            // A control character at either end: each was seen only inside a text.
+            "\r",
+            "\u{1}",
+            "abc\r",
+            "\u{7f}abc",
+            "\u{1f}abc\u{2}",
         ] {
             assert!(!sendable_txt(&txt(text)), "{text}");
         }
@@ -1376,6 +1406,8 @@ mod tests {
             Some("backqslash")
         );
         assert_eq!(super::txt_unescape("a\\1"), None);
+        assert_eq!(super::txt_unescape("\"a\\\\b\""), None);
+        assert_eq!(super::txt_unescape("\"ab\"").as_deref(), Some("\"ab\""));
         assert_eq!(super::txt_unescape("a\\"), None);
     }
 

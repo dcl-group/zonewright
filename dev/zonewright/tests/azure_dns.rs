@@ -2640,6 +2640,9 @@ async fn live_azure_dns_probes() {
 /// exactly the two values it added, also when the body failed; it leaves nothing behind.
 ///
 /// Not applicable: none. Not covered: none.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_azure_dns_add_and_remove() {
@@ -2745,16 +2748,22 @@ async fn live_azure_dns_add_and_remove() {
         .await
     };
 
+    let body = common::live::body_ended(TEST, &[&name], body);
+
     // Cleanup: exactly the values this test added, with the value operations.
     let mut left = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} TXT")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            common::live::note(&e);
             left.push(format!("{name} TXT: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -2773,6 +2782,9 @@ async fn live_azure_dns_add_and_remove() {
 /// leaves nothing behind.
 ///
 /// Not applicable: none (the TTL can be set). Not covered: none.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_azure_dns_record_round_trip() {
@@ -2852,7 +2864,17 @@ async fn live_azure_dns_record_round_trip() {
             assert_eq!(read.ttl(), first.ttl(), "{read:?}");
             let mark = requests.mark();
             assert_eq!(
-                client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
+                common::live::settle_set(
+                    TEST,
+                    "unchanged repeat",
+                    &client,
+                    &zone,
+                    &second,
+                    SetOutcome::Unchanged,
+                    || client.set_rrset(&zone, &second, Expect::Any),
+                )
+                .await
+                .unwrap(),
                 SetOutcome::Unchanged
             );
             eprintln!(
@@ -2904,18 +2926,19 @@ async fn live_azure_dns_record_round_trip() {
         })
         .await
     };
-    let cleanup = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await;
-    let left: Vec<String> = cleanup
-        .as_ref()
-        .err()
-        .map(|e| format!("{name} A: {e}"))
-        .into_iter()
-        .collect();
+    let body = common::live::body_ended(TEST, &[&name], body);
+    let mut left = Vec::new();
+    if common::live::cleanup_may_send(&mut left, &format!("{name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
+            .await
+    {
+        common::live::note(&e);
+        left.push(format!("{name} A: {e}"));
+    }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -3416,7 +3439,16 @@ async fn assumptions_steps(
             continue;
         }
         let mark = requests.mark();
-        let repeat = client.set_rrset(&zone, set, Expect::Any).await;
+        let repeat = common::live::settle_set(
+            TEST,
+            "unchanged repeat",
+            &client,
+            &zone,
+            set,
+            SetOutcome::Unchanged,
+            || client.set_rrset(&zone, set, Expect::Any),
+        )
+        .await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
             requests.sent(mark)
@@ -3433,8 +3465,24 @@ async fn assumptions_steps(
     let second = live_set(&raced, RecordType::A, ttl, &["192.0.2.22".to_owned()]);
     let mark = requests.mark();
     let (a, b) = tokio::join!(
-        client.set_rrset(&zone, &first, Expect::Any),
-        other.set_rrset(&zone, &second, Expect::Any),
+        common::live::settle_set(
+            TEST,
+            "racing create",
+            &client,
+            &zone,
+            &first,
+            SetOutcome::Created,
+            || client.set_rrset(&zone, &first, Expect::Any)
+        ),
+        common::live::settle_set(
+            TEST,
+            "racing create",
+            &other,
+            &zone,
+            &second,
+            SetOutcome::Created,
+            || other.set_rrset(&zone, &second, Expect::Any)
+        ),
     );
     eprintln!(
         "live: {TEST}: two creates of {raced} A at once gave {a:?} and {b:?}, sent {}",
@@ -4094,8 +4142,28 @@ async fn assumptions_steps(
         let value = txt("zw-live raced value");
         let mark = requests.mark();
         let (a, b) = tokio::join!(
-            client.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL)),
-            other.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL)),
+            common::live::settle_value(
+                TEST,
+                "racing add",
+                &client,
+                &zone,
+                &race_value_name,
+                &value,
+                true,
+                AddOutcome::Created,
+                || client.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL))
+            ),
+            common::live::settle_value(
+                TEST,
+                "racing add",
+                &other,
+                &zone,
+                &race_value_name,
+                &value,
+                true,
+                AddOutcome::Created,
+                || other.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL))
+            ),
         );
         eprintln!(
             "live: {TEST}: two adds of one value at {race_value_name} at once gave {a:?} and \
@@ -4182,9 +4250,18 @@ async fn assumptions_steps(
                 let mut out = Vec::new();
                 for i in 0..3 {
                     let value = txt(&format!("zw-live-{side}{i}"));
-                    let result = client
-                        .add_txt_value(&zone, &name, &value, secs(LIVE_TTL))
-                        .await;
+                    let result = common::live::settle_value(
+                        TEST,
+                        "racing add",
+                        &client,
+                        &zone,
+                        &name,
+                        &value,
+                        true,
+                        AddOutcome::Created,
+                        || client.add_txt_value(&zone, &name, &value, secs(LIVE_TTL)),
+                    )
+                    .await;
                     out.push((value, result));
                 }
                 out
@@ -4292,8 +4369,26 @@ async fn assumptions_steps(
             // under its etag; the slower one's `DELETE` is refused or answered `204`, and its
             // read finds no set.
             let (a, b) = tokio::join!(
-                client.delete_rrset(&zone, name, rtype, Expect::Any),
-                other.delete_rrset(&zone, name, rtype, Expect::Any),
+                common::live::settle_delete(
+                    TEST,
+                    "racing delete",
+                    &client,
+                    &zone,
+                    name,
+                    rtype,
+                    DeleteOutcome::Deleted,
+                    || client.delete_rrset(&zone, name, rtype, Expect::Any)
+                ),
+                common::live::settle_delete(
+                    TEST,
+                    "racing delete",
+                    &other,
+                    &zone,
+                    name,
+                    rtype,
+                    DeleteOutcome::Deleted,
+                    || other.delete_rrset(&zone, name, rtype, Expect::Any)
+                ),
             );
             eprintln!(
                 "live: {TEST}: two deletes of {name} {rtype} at once: {a:?} and {b:?}, sent {}",
@@ -4535,6 +4630,9 @@ async fn assumptions_steps(
 /// add up to 250 s. Expected duration (estimate, no run yet): 5 to 10 minutes. Everything it
 /// created is deleted afterwards by name and type, also when an item failed; it touches nothing
 /// else and leaves nothing behind.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_azure_dns_assumptions() {
@@ -4555,19 +4653,27 @@ async fn live_azure_dns_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test may have written, all below its own labels.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(

@@ -3575,6 +3575,9 @@ async fn live_cloud_ru_read_only() {
 /// the cleanup removes exactly the two values it added, also when the body failed.
 ///
 /// Not applicable: none. Not covered: none.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_cloud_ru_add_and_remove() {
@@ -3661,16 +3664,22 @@ async fn live_cloud_ru_add_and_remove() {
         .await
     };
 
+    let body = common::live::body_ended(TEST, &[&name], body);
+
     // Cleanup: exactly the values this test added, with the value operations.
     let mut left = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} TXT {value:?}")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            common::live::note(&e);
             left.push(format!("{name} TXT {value:?}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -3692,6 +3701,9 @@ async fn live_cloud_ru_add_and_remove() {
 /// the cleanup deletes that A rrset, the only one the test writes, also when the body failed.
 ///
 /// Not applicable: none. Not covered: none.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_cloud_ru_record_round_trip() {
@@ -3767,13 +3779,23 @@ async fn live_cloud_ru_record_round_trip() {
             assert_eq!(read.ttl(), first.ttl(), "{read:?}");
             let mark = common::live::log().mark();
             assert_eq!(
-                client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
+                common::live::settle_set(
+                    TEST,
+                    "unchanged repeat",
+                    &client,
+                    &zone,
+                    &second,
+                    SetOutcome::Unchanged,
+                    || client.set_rrset(&zone, &second, Expect::Any),
+                )
+                .await
+                .unwrap(),
                 SetOutcome::Unchanged
             );
             assert!(!live_wrote(mark), "an unchanged repeat wrote");
             served(second.records()).await;
             // The TTL alone.
-            let retuned = common::live::settle_set(
+            let retuned = common::live::settle_ttl(
                 TEST,
                 "TTL change",
                 &client,
@@ -3811,18 +3833,19 @@ async fn live_cloud_ru_record_round_trip() {
         })
         .await
     };
-    let cleanup = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await;
-    let left: Vec<String> = cleanup
-        .as_ref()
-        .err()
-        .map(|e| format!("{name} A: {e}"))
-        .into_iter()
-        .collect();
+    let body = common::live::body_ended(TEST, &[&name], body);
+    let mut left = Vec::new();
+    if common::live::cleanup_may_send(&mut left, &format!("{name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
+            .await
+    {
+        common::live::note(&e);
+        left.push(format!("{name} A: {e}"));
+    }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -3938,8 +3961,9 @@ struct Plan {
     host: DomainName,
     /// The sets item 2 creates, in order.
     sets: Vec<RrSet>,
-    /// The sets of `sets` whose acceptance by the API no source establishes: a refusal of one
-    /// (`Rejected`) is printed as an observation, not recorded as a failure.
+    /// The sets of `sets` whose acceptance by the API no source establishes: in a live run a
+    /// refusal of one (`Rejected`) is printed as an observation, not recorded as a failure;
+    /// under the mock it is FAILED.
     unknown: Vec<(DomainName, RecordType)>,
     /// The TTL a set written without one gets: the configured `ttl`.
     default_ttl: u32,
@@ -4297,7 +4321,9 @@ async fn assumptions_steps(
             set.records(),
             requests.sent(mark)
         );
-        let observed = unknown.iter().any(|(n, t)| n == name && *t == rtype);
+        // Only the live API's refusal is an observation: under the mock it is FAILED.
+        let observed =
+            common::live::is_live() && unknown.iter().any(|(n, t)| n == name && *t == rtype);
         if observed && matches!(&outcome, Err(e) if e.kind() == ErrorKind::Rejected) {
             eprintln!(
                 "live: {TEST}: OBSERVED: the API refused {name} {rtype} {:?}, which no source \
@@ -4310,6 +4336,7 @@ async fn assumptions_steps(
             matches!(outcome, Ok(SetOutcome::Created)),
             format!("create {name} {rtype}: {outcome:?}"),
         ) {
+            common::live::not_asked(TEST, name, rtype, "its create failed");
             continue;
         }
         let mark = requests.mark();
@@ -4345,7 +4372,16 @@ async fn assumptions_steps(
             continue;
         }
         let mark = requests.mark();
-        let repeat = client.set_rrset(&zone, set, Expect::Any).await;
+        let repeat = common::live::settle_set(
+            TEST,
+            "unchanged repeat",
+            &client,
+            &zone,
+            set,
+            SetOutcome::Unchanged,
+            || client.set_rrset(&zone, set, Expect::Any),
+        )
+        .await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
             requests.sent(mark)
@@ -4363,8 +4399,24 @@ async fn assumptions_steps(
     let second = live_set(&raced, RecordType::A, ttl, &["192.0.2.22".to_owned()]);
     let mark = requests.mark();
     let (a, b) = tokio::join!(
-        client.set_rrset(&zone, &first, Expect::Any),
-        other.set_rrset(&zone, &second, Expect::Any),
+        common::live::settle_set(
+            TEST,
+            "racing create",
+            &client,
+            &zone,
+            &first,
+            SetOutcome::Created,
+            || client.set_rrset(&zone, &first, Expect::Any)
+        ),
+        common::live::settle_set(
+            TEST,
+            "racing create",
+            &other,
+            &zone,
+            &second,
+            SetOutcome::Created,
+            || other.set_rrset(&zone, &second, Expect::Any)
+        ),
     );
     eprintln!(
         "live: {TEST}: two creates of {raced} A at once gave {a:?} and {b:?}, sent {}",
@@ -4568,6 +4620,7 @@ async fn assumptions_steps(
             );
         }
         if !ok {
+            common::live::not_asked(TEST, name, rtype, "its replacement failed");
             continue;
         }
         let now = after.clone().with_ttl(kept);
@@ -4615,7 +4668,7 @@ async fn assumptions_steps(
             continue;
         };
         let mark = requests.mark();
-        let outcome = common::live::settle_set(
+        let outcome = common::live::settle_ttl(
             TEST,
             "TTL change",
             &client,
@@ -4638,6 +4691,7 @@ async fn assumptions_steps(
             format!("a TTL change of {name} {rtype} did not leave the set with the new TTL"),
         );
         if !ok {
+            common::live::not_asked(TEST, &name, rtype, "a change of its TTL failed");
             continue;
         }
         retuned_types.push(rtype);
@@ -4933,7 +4987,7 @@ async fn assumptions_steps(
             "live: {TEST}: a value added to {txt_name} TXT: {added:?}, sent {}",
             requests.sent(mark)
         );
-        note(
+        let added_ok = note(
             matches!(added, Ok(AddOutcome::Appended)),
             format!("a value added to the TXT set: {added:?}"),
         );
@@ -4947,7 +5001,9 @@ async fn assumptions_steps(
                         && read.ttl() == txt_now.ttl()),
             "the TXT set does not hold its values and the added one, with its TTL".to_owned(),
         );
-        if dns_failures < LIVE_DNS_FAILURES
+        if !added_ok {
+            common::live::not_asked(TEST, &txt_name, RecordType::TXT, "the add failed");
+        } else if dns_failures < LIVE_DNS_FAILURES
             && !served(dns, &zone, &txt_name, RecordType::TXT, with).await
         {
             dns_failures += 1;
@@ -4973,7 +5029,7 @@ async fn assumptions_steps(
             "live: {TEST}: the value removed from {txt_name} TXT: {removed:?}, sent {}",
             requests.sent(mark)
         );
-        note(
+        let removed_ok = note(
             matches!(removed, Ok(RemoveOutcome::Removed)),
             format!("the value removed from the TXT set: {removed:?}"),
         );
@@ -4982,7 +5038,9 @@ async fn assumptions_steps(
             matches!(&read, Ok(Some(read)) if read == &txt_now),
             format!("after the removal the TXT set reads {read:?}"),
         );
-        if dns_failures < LIVE_DNS_FAILURES
+        if !removed_ok {
+            common::live::not_asked(TEST, &txt_name, RecordType::TXT, "the removal failed");
+        } else if dns_failures < LIVE_DNS_FAILURES
             && !served(
                 dns,
                 &zone,
@@ -5040,8 +5098,9 @@ async fn assumptions_steps(
                         && read.ttl() == secs(LIVE_TTL)),
             format!("the values at {value_name} do not read back as added"),
         );
-        if added_all
-            && dns_failures < LIVE_DNS_FAILURES
+        if !added_all {
+            common::live::not_asked(TEST, &value_name, RecordType::TXT, "an add failed");
+        } else if dns_failures < LIVE_DNS_FAILURES
             && !served(dns, &zone, &value_name, RecordType::TXT, data).await
         {
             dns_failures += 1;
@@ -5050,6 +5109,7 @@ async fn assumptions_steps(
                 format!("the name servers do not serve the values at {value_name}"),
             );
         }
+        let mut removed_all = true;
         for (index, value) in plain_values.iter().enumerate() {
             let expected = if index + 1 == plain_values.len() {
                 RemoveOutcome::RrsetDeleted
@@ -5068,7 +5128,7 @@ async fn assumptions_steps(
                 || client.remove_txt_value(&zone, &value_name, value),
             )
             .await;
-            note(
+            removed_all &= note(
                 !added_all || matches!(&removed, Ok(outcome) if *outcome == expected),
                 format!("remove value {index} at {value_name}: {removed:?}"),
             );
@@ -5078,8 +5138,9 @@ async fn assumptions_steps(
             matches!(read, Ok(None)),
             format!("after the removals {value_name} TXT reads {read:?}"),
         );
-        if added_all
-            && dns_failures < LIVE_DNS_FAILURES
+        if !(added_all && removed_all) {
+            common::live::not_asked(TEST, &value_name, RecordType::TXT, "a write failed");
+        } else if dns_failures < LIVE_DNS_FAILURES
             && !served(dns, &zone, &value_name, RecordType::TXT, Vec::new()).await
         {
             dns_failures += 1;
@@ -5096,8 +5157,28 @@ async fn assumptions_steps(
         let value = txt("zw-live-raced");
         let mark = requests.mark();
         let (a, b) = tokio::join!(
-            client.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL)),
-            other.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL)),
+            common::live::settle_value(
+                TEST,
+                "racing add",
+                &client,
+                &zone,
+                &race_value_name,
+                &value,
+                true,
+                AddOutcome::Created,
+                || client.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL))
+            ),
+            common::live::settle_value(
+                TEST,
+                "racing add",
+                &other,
+                &zone,
+                &race_value_name,
+                &value,
+                true,
+                AddOutcome::Created,
+                || other.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL))
+            ),
         );
         eprintln!(
             "live: {TEST}: two adds of one value at {race_value_name} at once gave {a:?} and \
@@ -5122,8 +5203,9 @@ async fn assumptions_steps(
             matches!(&read, Ok(Some(read)) if read.records() == [data.clone()]),
             format!("after the race {race_value_name} does not hold the value once: {read:?}"),
         );
-        if once
-            && dns_failures < LIVE_DNS_FAILURES
+        if !once {
+            common::live::not_asked(TEST, &race_value_name, RecordType::TXT, "the race failed");
+        } else if dns_failures < LIVE_DNS_FAILURES
             && !served(dns, &zone, &race_value_name, RecordType::TXT, vec![data]).await
         {
             dns_failures += 1;
@@ -5148,8 +5230,14 @@ async fn assumptions_steps(
             matches!(removed, Ok(RemoveOutcome::RrsetDeleted)),
             format!("the raced value removed: {removed:?}"),
         );
-        if gone
-            && dns_failures < LIVE_DNS_FAILURES
+        if !gone {
+            common::live::not_asked(
+                TEST,
+                &race_value_name,
+                RecordType::TXT,
+                "its removal failed",
+            );
+        } else if dns_failures < LIVE_DNS_FAILURES
             && !served(dns, &zone, &race_value_name, RecordType::TXT, Vec::new()).await
         {
             dns_failures += 1;
@@ -5170,8 +5258,26 @@ async fn assumptions_steps(
             // it gone, at its read again before the write (`Conflict`) or at the delete itself
             // ("not found", which its read confirms: `Deleted`).
             let (a, b) = tokio::join!(
-                client.delete_rrset(&zone, name, rtype, Expect::Any),
-                other.delete_rrset(&zone, name, rtype, Expect::Any),
+                common::live::settle_delete(
+                    TEST,
+                    "racing delete",
+                    &client,
+                    &zone,
+                    name,
+                    rtype,
+                    DeleteOutcome::Deleted,
+                    || client.delete_rrset(&zone, name, rtype, Expect::Any)
+                ),
+                common::live::settle_delete(
+                    TEST,
+                    "racing delete",
+                    &other,
+                    &zone,
+                    name,
+                    rtype,
+                    DeleteOutcome::Deleted,
+                    || other.delete_rrset(&zone, name, rtype, Expect::Any)
+                ),
             );
             eprintln!(
                 "live: {TEST}: two deletes of {name} {rtype} at once: {a:?} and {b:?}, sent {}",
@@ -5216,6 +5322,8 @@ async fn assumptions_steps(
         );
         if done {
             deleted.push(set.clone());
+        } else {
+            common::live::not_asked(TEST, name, rtype, "its delete failed");
         }
     }
     eprintln!("live: {TEST}: a read at once after each delete found nothing, unless noted above");
@@ -5365,7 +5473,8 @@ async fn assumptions_steps(
 ///    A target equal to the zone (CNAME, MX, NS, SRV) and a delegation to a name inside the zone
 ///    are sent by the client like any name, and no source says whether the API takes them: a
 ///    refusal (`Rejected`) of one of these five sets is printed as `OBSERVED` and the set is left
-///    out of the later items; an acceptance is checked like every other set.
+///    out of the later items (in the live run only: the twin records it as FAILED); an
+///    acceptance is checked like every other set.
 /// 3. `list_rrsets` holds every one of those sets under the same name and type with the same
 ///    records and TTL, and nothing else under the label; nothing under the label is skipped; the
 ///    requests and what it skipped are printed, and whether it holds an SOA rrset.
@@ -5437,6 +5546,9 @@ async fn assumptions_steps(
 /// longer in a zone of more than 100 records (each listing reads every page). Leaves nothing
 /// behind: everything it may have written is deleted afterwards by name and type, also when an
 /// item failed; it touches nothing else.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_cloud_ru_assumptions() {
@@ -5461,19 +5573,27 @@ async fn live_cloud_ru_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test may have written at, all below its own labels.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(
@@ -5556,6 +5676,72 @@ async fn cloud_ru_assumptions_steps_hold_against_the_mock() {
         stored(&mock, ZONE, "ns"),
         ["ns1.example.net", "ns2.example.net"]
     );
+}
+
+/// Under the mock, an API refusal of a set the live run takes as an observation (here the MX
+/// whose target is the zone itself) is FAILED: the observation path is the live run's alone.
+#[tokio::test]
+async fn cloud_ru_assumptions_twin_fails_on_a_refusal_the_live_run_observes() {
+    let mock = CloudRuMock::start(Seed::standard()).await;
+    let control = mock.control();
+    control.set_operation_polls(0);
+    control.insert_record(
+        ZONE,
+        ZONE,
+        "ns",
+        3600,
+        &["ns1.example.net", "ns2.example.net"],
+    );
+    control.set_read_only(ZONE, "ns", true);
+    mock.faults().push(
+        Fault::on("POST", RECORDS)
+            .when(|r| r.body.windows(7).any(|w| w == b"mx-apex"))
+            .always()
+            .respond(
+                400,
+                r#"{"code":3,"message":"values are invalid","details":[]}"#,
+            ),
+    );
+    let settings = json!({
+        "project_id": PROJECT,
+        "key_id": KEY_ID,
+        "operation_poll_ms": 250,
+        "dns_url": mock.dns_url(),
+        "iam_url": mock.iam_url(),
+    })
+    .to_string();
+    let build = || {
+        Arc::new(
+            AnyProvider::from_json(
+                ID,
+                &settings,
+                &SecretString::from(json!({ "secret": SECRET }).to_string()),
+                &context(),
+            )
+            .unwrap(),
+        )
+    };
+    let client = build();
+    let plan = Plan::new(&zone(), "zwlive", configured_ttl(&settings));
+    let failed = assumptions_steps(
+        plan.clone(),
+        client.clone(),
+        build(),
+        Requests::Mock(mock.log().clone()),
+        false,
+    )
+    .await;
+    mock.faults().clear();
+    assert!(
+        failed.iter().any(|f| f.contains("mx-apex")),
+        "the refusal is not FAILED: {failed:#?}"
+    );
+    for (name, rtype) in plan.created() {
+        client
+            .delete_rrset(&zone(), &name, rtype, Expect::Any)
+            .await
+            .unwrap();
+    }
 }
 
 // ---- Link to the DNS mock ----------------------------------------------------------------------

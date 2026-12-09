@@ -999,17 +999,22 @@ Behavior that the design fixes because the generic sections cannot:
   documented limits (rate-limits page, per account unless stated, sliding windows): reads 10 a
   second and 50 a minute; rrset writes 2 a second, 15 a minute, 100 an hour and 300 a day per
   domain; 2000 requests a day per user. Writes to one domain are spaced by `min_write_interval_ms`
-  (a `RateGate` per domain, section 5.7), 5000 ms by default: 12 writes a minute, three below the
-  per-minute limit, as margin for requests that arrive closer together than they were sent. Reads
-  are not spaced: an operation is one read and at most one write, so a paced series reads well below
-  50 a minute, and a short read throttle is waited out by the transport. No spacing keeps a client
-  within 100 writes an hour (at the default pace that many take about 8 minutes) or 300 a day; past
-  them a write ends with `RateLimited` and the provider's wait. TTL 1 to 86400 is accepted by the
-  client; the floor is the zone's `minimum_ttl`, set by the provider per domain and not read ahead,
-  so a lower TTL costs one write and comes back `Rejected`; default 3600 (the documentation's
-  "common choice", lego's default). Token policies restrict writes while reads stay allowed, so
-  `check` can pass for a token that may not write; a token's `allowed_subnets` may refuse requests
-  from other addresses (answer not documented). Bulk writes are not used.
+  (a gate per domain, which spaces like the `RateGate` of section 5.7), 5000 ms by default: 12
+  writes a minute, three below the per-minute limit, as margin for requests that arrive closer
+  together than they were sent. A write that waits at its gate reads the rrset again after the wait
+  and is sent only when the rrset is as the operation read it, else `Conflict` with nothing written:
+  the wait would otherwise stand between the read and the write and widen the window in which
+  another process loses its change from one round trip to the interval or more; the gate records the
+  write after that read. Reads are not spaced: an operation is one read, a second one when its write
+  waited, and at most one write, so a paced series reads well below 50 a minute, and a short read
+  throttle is waited out by the transport. No spacing keeps a client within 100 writes an hour (at
+  the default pace that many take about 8 minutes) or 300 a day; past them a write ends with
+  `RateLimited` and the provider's wait. TTL 1 to 86400 is accepted by the client; the floor is the
+  zone's `minimum_ttl`, set by the provider per domain and not read ahead, so a lower TTL costs one
+  write and comes back `Rejected`; default 3600 (the documentation's "common choice", lego's
+  default). Token policies restrict writes while reads stay allowed, so `check` can pass for a token
+  that may not write; a token's `allowed_subnets` may refuse requests from other addresses (answer
+  not documented). Bulk writes are not used.
 - `dnsimple`. Every path starts with the numeric account: `account_id` from the settings, or for an
   account token the account of `GET /whoami`, read on the first call that needs it and kept for the
   client's life. A user token without `account_id` is `Config`; only `check` compares `account_id`

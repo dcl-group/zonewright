@@ -84,7 +84,8 @@ impl WholeSet for Desec {
             // the setting, the only number the client has.
             Some(prior) => {
                 let ttl = prior.ttl.unwrap_or(self.ttl);
-                self.replace_rrset(zone, name, TXT, &records, ttl).await
+                self.replace_rrset(zone, name, TXT, prior, &records, ttl)
+                    .await
             }
         }
     }
@@ -94,9 +95,9 @@ impl WholeSet for Desec {
         zone: &DomainName,
         name: &DomainName,
         _: &(),
-        _: &Rrset,
+        prior: &Rrset,
     ) -> Result<(), Error> {
-        self.delete_rrset(zone, name, TXT).await
+        self.delete_rrset(zone, name, TXT, prior).await
     }
 }
 

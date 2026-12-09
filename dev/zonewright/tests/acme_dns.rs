@@ -1445,8 +1445,8 @@ async fn live_acme_dns_read_only() {
 /// at most about 70 s (estimate: no run has happened).
 ///
 /// Leaves behind by design: the two values, which fill both slots of the registration (the API
-/// has no delete; the next two updates displace them). `report_cleanup` still reports, after a
-/// NOT APPLICABLE line that says so.
+/// has no delete; the next two updates displace them). The NOT APPLICABLE line of the cleanup
+/// says so, and no line claims a cleanup.
 ///
 /// NOT APPLICABLE: a generated name (the name is the registration's); the outcomes `Created`,
 /// `Appended` and `AlreadyPresent` (the API has no read, so every add is `Accepted`); the
@@ -1541,8 +1541,8 @@ async fn live_acme_dns_add_and_remove() {
         })
         .await
     };
+    // No `report_cleanup`: its line says everything was removed, and the values stay.
     not_applicable(TEST, "cleanup", NO_DELETE);
-    common::live::report_cleanup(TEST, &[]);
     if let Err(e) = body {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -1565,6 +1565,8 @@ async fn live_acme_dns_add_and_remove() {
 /// listing, the replacement, the unchanged repeat, the change of the TTL alone and the delete
 /// with `Matches`, and the name-server waits after them (the client offers no record-level
 /// operation: the API has no read and no delete). NOT COVERED: nothing.
+///
+/// After a rate refusal nothing more is sent (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_acme_dns_record_round_trip() {
@@ -1643,9 +1645,10 @@ async fn live_acme_dns_record_round_trip() {
         })
         .await
     };
+    let body = common::live::body_ended(TEST, &[&name], body);
     common::live::report_cleanup(TEST, &[]);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
 }
 
@@ -2133,7 +2136,8 @@ async fn assumptions_steps(
         return run.failed;
     }
     let after_first = std::time::Instant::now();
-    run.add(&client, &requests, "add without a TTL", &values[1], None)
+    let second = run
+        .add(&client, &requests, "add without a TTL", &values[1], None)
         .await;
     if run.rate_refused {
         return run.failed;
@@ -2178,9 +2182,13 @@ async fn assumptions_steps(
         "the API has no read",
     );
 
-    // 4. The name servers.
-    run.present(&[&values[0], &values[1]], "after the first two adds")
-        .await;
+    // 4. The name servers; not after a failed add (`TESTING_PROVIDERS.md`, section 5, item 9).
+    if first && second {
+        run.present(&[&values[0], &values[1]], "after the first two adds")
+            .await;
+    } else {
+        common::live::not_asked(TEST, &name, RecordType::TXT, "an add failed");
+    }
 
     // 5. Replacements: the one a value operation makes is the rotation; a third value displaces
     // the oldest (item 10, `state.rs`: "the oldest value is the one overwritten").
@@ -2189,19 +2197,24 @@ async fn assumptions_steps(
         "replacements of a set (members, targets, priorities, ports)",
         "the client writes no set; an add displaces the oldest value of the two",
     );
-    run.add(
-        &client,
-        &requests,
-        "add of a third value, which displaces the oldest",
-        &values[2],
-        None,
-    )
-    .await;
+    let third = run
+        .add(
+            &client,
+            &requests,
+            "add of a third value, which displaces the oldest",
+            &values[2],
+            None,
+        )
+        .await;
     if run.rate_refused {
         return run.failed;
     }
-    run.present(&[&values[1], &values[2]], "after the third add")
-        .await;
+    if third {
+        run.present(&[&values[1], &values[2]], "after the third add")
+            .await;
+    } else {
+        common::live::not_asked(TEST, &name, RecordType::TXT, "the third add failed");
+    }
     run.observe(
         Dns::Exact(vec![
             values[1].to_data().unwrap(),
@@ -2396,8 +2409,10 @@ async fn assumptions_steps(
     };
     run.rate(&race);
     run.rate(&other_race);
+    let raced =
+        matches!(race, Ok(AddOutcome::Accepted)) && matches!(other_race, Ok(AddOutcome::Accepted));
     run.check(
-        matches!(race, Ok(AddOutcome::Accepted)) && matches!(other_race, Ok(AddOutcome::Accepted)),
+        raced,
         "two clients of different contexts adding one value at once are both Accepted",
     );
     if run.rate_refused {
@@ -2408,8 +2423,12 @@ async fn assumptions_steps(
         "how many copies a read finds after the two adds",
         "the API has no read; the name servers are asked instead",
     );
-    run.present(&[&values[3]], "after the two adds at once")
-        .await;
+    if raced {
+        run.present(&[&values[3]], "after the two adds at once")
+            .await;
+    } else {
+        common::live::not_asked(TEST, &name, RecordType::TXT, "the two adds at once failed");
+    }
     run.observe(
         Dns::Exact(vec![values[3].to_data().unwrap()]),
         "after the two adds at once: only that value, in both slots (an observation; another \
@@ -2497,8 +2516,8 @@ async fn assumptions_steps(
 /// once, at most about 6 minutes (estimate: no run has happened).
 ///
 /// Leaves behind by design: the last values written, in the registration's two slots (the API
-/// has no delete; the next two updates displace them). `report_cleanup` still reports, after a
-/// NOT APPLICABLE line that says so. `ZONEWRIGHT_LIVE_ACME_DNS_PREFIX` is not used.
+/// has no delete; the next two updates displace them). The NOT APPLICABLE line of the cleanup
+/// says so, and no line claims a cleanup. `ZONEWRIGHT_LIVE_ACME_DNS_PREFIX` is not used.
 ///
 /// NOT APPLICABLE, each printed by the run: a generated label and names below it, a wildcard,
 /// `_svc._tcp` (the name is the registration's); sets of every writable type, read back and set
@@ -2528,8 +2547,8 @@ async fn live_acme_dns_assumptions() {
     let plan = Plan::new(&zone, &name);
     common::live::announce(TEST, &[&plan.name]);
     let outcome = tokio::spawn(assumptions_steps(plan, client, other, Requests::Live, true)).await;
+    // No `report_cleanup`: its line says everything was removed, and the values stay.
     not_applicable(TEST, "cleanup", NO_DELETE);
-    common::live::report_cleanup(TEST, &[]);
     let failed = match outcome {
         Ok(failed) => failed,
         Err(e) => std::panic::resume_unwind(e.into_panic()),

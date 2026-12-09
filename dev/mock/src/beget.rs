@@ -136,7 +136,6 @@ impl Seed {
 
 /// The field that holds a TXT record's text in an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum TxtField {
     /// `txtdata`, as lego reads it.
     Txtdata,

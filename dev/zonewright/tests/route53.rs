@@ -3497,6 +3497,9 @@ fn live_setting_ttl() -> RrsetTtl {
 ///
 /// It leaves nothing behind: the cleanup removes exactly the two values it added, also when the
 /// body failed. Not applicable: nothing. Not covered: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_route53_add_and_remove() {
@@ -3517,7 +3520,6 @@ async fn live_route53_add_and_remove() {
             let report = client.check([&zone]).await.unwrap();
             assert!(report.credentials_verified);
             assert!(report.zones[0].found, "{report:?}");
-            let [a, b] = &values;
             let ttl = Some(RrsetTtl::from_secs(LIVE_TTL).unwrap());
             // A write of unknown outcome is settled by a read (`common::live::settle`).
             let add = |index: usize, applied: AddOutcome| {
@@ -3557,7 +3559,7 @@ async fn live_route53_add_and_remove() {
                 AddOutcome::Appended
             );
             assert_eq!(
-                client.add_txt_value(&zone, &name, b, ttl).await.unwrap(),
+                add(1, AddOutcome::AlreadyPresent).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
             let read = client
@@ -3580,7 +3582,7 @@ async fn live_route53_add_and_remove() {
                 RemoveOutcome::Removed
             );
             assert_eq!(
-                client.remove_txt_value(&zone, &name, a).await.unwrap(),
+                remove(0, RemoveOutcome::NotPresent).await.unwrap(),
                 RemoveOutcome::NotPresent
             );
             assert_eq!(
@@ -3599,16 +3601,22 @@ async fn live_route53_add_and_remove() {
         .await
     };
 
+    let body = common::live::body_ended(TEST, &[&name], body);
+
     // Cleanup: exactly the values this test added, with the value operations.
     let mut left = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} TXT")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            common::live::note(&e);
             left.push(format!("{name} TXT: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -3630,6 +3638,9 @@ async fn live_route53_add_and_remove() {
 ///
 /// It leaves nothing behind: the cleanup deletes the A set at the name, which only this test
 /// wrote, also when the body failed. Not applicable: nothing. Not covered: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_route53_record_round_trip() {
@@ -3704,10 +3715,17 @@ async fn live_route53_record_round_trip() {
             );
             let mark = log.mark();
             assert_eq!(
-                client
-                    .set_rrset(&zone, &replaced, Expect::Any)
-                    .await
-                    .unwrap(),
+                common::live::settle_set(
+                    TEST,
+                    "unchanged repeat",
+                    &client,
+                    &zone,
+                    &replaced,
+                    SetOutcome::Unchanged,
+                    || client.set_rrset(&zone, &replaced, Expect::Any),
+                )
+                .await
+                .unwrap(),
                 SetOutcome::Unchanged
             );
             let sent = log.since(mark);
@@ -3757,17 +3775,21 @@ async fn live_route53_record_round_trip() {
         .await
     };
 
+    let body = common::live::body_ended(TEST, &[&name], body);
+
     // Cleanup: the A set at the generated name, which nothing but this test wrote.
     let mut left = Vec::new();
-    if let Err(e) = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await
+    if common::live::cleanup_may_send(&mut left, &format!("{name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
+            .await
     {
+        common::live::note(&e);
         left.push(format!("{name} A: {e}"));
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -4649,7 +4671,16 @@ async fn assumptions_steps(
             continue;
         }
         let mark = requests.mark();
-        let repeat = client.set_rrset(&zone, set, Expect::Any).await;
+        let repeat = common::live::settle_set(
+            TEST,
+            "unchanged repeat",
+            &client,
+            &zone,
+            set,
+            SetOutcome::Unchanged,
+            || client.set_rrset(&zone, set, Expect::Any),
+        )
+        .await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
             requests.sent(mark)
@@ -5230,9 +5261,18 @@ async fn assumptions_steps(
             )
             .await;
             let mark = requests.mark();
-            let again = client
-                .add_txt_value(&zone, &value_name, value, secs(TTL))
-                .await;
+            let again = common::live::settle_value(
+                TEST,
+                "repeated add",
+                &client,
+                &zone,
+                &value_name,
+                value,
+                true,
+                AddOutcome::AlreadyPresent,
+                || client.add_txt_value(&zone, &value_name, value, secs(TTL)),
+            )
+            .await;
             eprintln!(
                 "live: {TEST}: add value {index} at {value_name}: {added:?}, again {again:?}"
             );
@@ -5396,8 +5436,28 @@ async fn assumptions_steps(
         let value = txt(&format!("zw-live-{tag}-race"));
         let mark = requests.mark();
         let (a, b) = tokio::join!(
-            client.add_txt_value(&zone, &race_name, &value, secs(TTL)),
-            other.add_txt_value(&zone, &race_name, &value, secs(TTL)),
+            common::live::settle_value(
+                TEST,
+                "racing add",
+                &client,
+                &zone,
+                &race_name,
+                &value,
+                true,
+                AddOutcome::Created,
+                || client.add_txt_value(&zone, &race_name, &value, secs(TTL))
+            ),
+            common::live::settle_value(
+                TEST,
+                "racing add",
+                &other,
+                &zone,
+                &race_name,
+                &value,
+                true,
+                AddOutcome::Created,
+                || other.add_txt_value(&zone, &race_name, &value, secs(TTL))
+            ),
         );
         eprintln!(
             "live: {TEST}: two clients add the same value at {race_name} at once: {a:?} and \
@@ -5459,8 +5519,26 @@ async fn assumptions_steps(
             // Two clients that do not share a lock: both read the set and send its `DELETE`;
             // the API refuses the slower one, whose new read finds the set gone.
             let (a, b) = tokio::join!(
-                client.delete_rrset(&zone, name, rtype, Expect::Any),
-                other.delete_rrset(&zone, name, rtype, Expect::Any),
+                common::live::settle_delete(
+                    TEST,
+                    "racing delete",
+                    &client,
+                    &zone,
+                    name,
+                    rtype,
+                    DeleteOutcome::Deleted,
+                    || client.delete_rrset(&zone, name, rtype, Expect::Any)
+                ),
+                common::live::settle_delete(
+                    TEST,
+                    "racing delete",
+                    &other,
+                    &zone,
+                    name,
+                    rtype,
+                    DeleteOutcome::Deleted,
+                    || other.delete_rrset(&zone, name, rtype, Expect::Any)
+                ),
             );
             eprintln!(
                 "live: {TEST}: two deletes of {name} {rtype} at once: {a:?} and {b:?}, sent {}",
@@ -5546,7 +5624,16 @@ async fn assumptions_steps(
     {
         let (name, rtype) = (wildcard_ns.name(), wildcard_ns.rtype());
         let mark = requests.mark();
-        let outcome = client.set_rrset(&zone, &wildcard_ns, Expect::Absent).await;
+        let outcome = common::live::settle_set(
+            TEST,
+            "create",
+            &client,
+            &zone,
+            &wildcard_ns,
+            SetOutcome::Created,
+            || client.set_rrset(&zone, &wildcard_ns, Expect::Absent),
+        )
+        .await;
         eprintln!(
             "live: {TEST}: an NS set at the wildcard {name}: {:?}, code {:?}, sent {}",
             outcome.as_ref().map_err(|e| (e.kind(), e.to_string())),
@@ -5568,7 +5655,17 @@ async fn assumptions_steps(
             format!("after the refused NS set at a wildcard {name} {rtype} reads {read:?}"),
         ) && matches!(read, Ok(Some(_)))
         {
-            let removed = client.delete_rrset(&zone, name, rtype, Expect::Any).await;
+            let removed = common::live::settle_delete(
+                TEST,
+                "delete",
+                &client,
+                &zone,
+                name,
+                rtype,
+                DeleteOutcome::Deleted,
+                || client.delete_rrset(&zone, name, rtype, Expect::Any),
+            )
+            .await;
             eprintln!("live: {TEST}: the NS set at the wildcard deleted: {removed:?}");
         }
     }
@@ -5632,7 +5729,17 @@ async fn assumptions_steps(
             )
             .await;
         }
-        let removed = client.delete_rrset(&zone, name, rtype, Expect::Any).await;
+        let removed = common::live::settle_delete(
+            TEST,
+            "delete",
+            &client,
+            &zone,
+            name,
+            rtype,
+            DeleteOutcome::Deleted,
+            || client.delete_rrset(&zone, name, rtype, Expect::Any),
+        )
+        .await;
         eprintln!("live: {TEST}: observation: the DS set at {name} deleted: {removed:?}");
         findings.note(
             matches!(
@@ -5842,6 +5949,9 @@ fn live_settings_with_unknown_key() -> String {
 /// one to two hours (an estimate: no run exists). Everything it created is deleted afterwards
 /// by name and type in the reverse order of the writes, also when a step failed; it touches
 /// nothing else and leaves nothing behind.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_route53_assumptions() {
@@ -5878,18 +5988,28 @@ async fn live_route53_assumptions() {
     ))
     .await;
 
+    let body = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body,
+    );
+
     // Cleanup: every name and type the test may have written at, all below its own random
     // labels, in the reverse order of the writes (a DS set before the NS set of its name).
     let mut left = Vec::new();
     for (name, rtype) in created.iter().rev() {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match body {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(

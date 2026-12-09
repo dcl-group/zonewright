@@ -473,7 +473,7 @@ and a listing answered with error 4097 is sent once more with a new token, so `G
 | `list_zones`                           | `G`                                      | 93.4 s (1 min 33 s)    | 151.5 s (2 min 32 s)       | 373.5 s (6 min 14 s)   | 606.0 s (10 min 6 s)   |
 | `check`                                | `F + G`                                  | 186.8 s (3 min 7 s)    | 303.0 s (5 min 3 s)        | 466.9 s (7 min 47 s)   | 757.5 s (12 min 38 s)  |
 | Tail after a stop, TXT                 | `2G + 7N + 1.2 s`                        | 401.5 s (6 min 42 s)   | 517.7 s (8 min 38 s)       | 1615.3 s (26 min 55 s) | 2487.2 s (41 min 27 s) |
-| Tail after a stop, record level        | `max(2G + 4N + 0.6 s, G + 7N + 1.2 s)`   | 309.4 s (5 min 9 s)    | 425.6 s (7 min 6 s)        | 1243.1 s (20 min 43 s) | 1940.6 s (32 min 21 s) |
+| Tail after a stop, record level        | `max(2G + 5N + 0.6 s, G + 8N + 1.2 s)`   | 339.9 s (5 min 40 s)   | 456.1 s (7 min 36 s)       | 1367.0 s (22 min 47 s) | 2122.6 s (35 min 23 s) |
 
 <!-- bounds:nicru:end -->
 

@@ -94,9 +94,10 @@
 //! quotes inside) and `ca.example.net; account=a b` were listed as sent and served as sent; `café`
 //! was served as its octets; `ca\example.net` was served as `caexample.net`. So at Gcore a CAA
 //! value is written as it is when it is UTF-8 without a `\`, without a control octet and not
-//! beginning and ending with `"` (none of these was written), and a listed value is read by the
-//! TXT rules. A name with an escaped octet (`we\.ird.example.net`, `we\046ird.example.net`) was
-//! refused with `400` as a CNAME target: names with an escaped octet are not sent.
+//! beginning and ending with `"`, a lone `"` included (none of these was written; a TXT string of
+//! a lone `"` was stored as the empty string), and a listed value is read by the TXT rules. A
+//! name with an escaped octet (`we\.ird.example.net`, `we\046ird.example.net`) was refused with
+//! `400` as a CNAME target: names with an escaped octet are not sent.
 //!
 //! # PTR, HTTPS, SVCB and DS at Gcore
 //!
@@ -382,12 +383,13 @@ fn name(target: &TargetName) -> Option<Value> {
 }
 
 /// A CAA value as Gcore's string (module documentation): UTF-8 without `\` or a control octet,
-/// not beginning and ending with `"`.
+/// not beginning and ending with `"`; a lone `"` both begins and ends with one (a TXT string of
+/// a lone `"` was observed stored as the empty string).
 fn caa_value(value: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(value).ok()?;
     let usable = !text.is_empty()
         && !text.chars().any(|c| c == '\\' || c.is_control())
-        && !(text.len() > 1 && text.starts_with('"') && text.ends_with('"'));
+        && !(text.starts_with('"') && text.ends_with('"'));
     usable.then(|| text.to_owned())
 }
 
@@ -623,6 +625,8 @@ mod tests {
         for (rtype, text) in [
             (RecordType::TXT, "\"\\255\""),
             (RecordType::CAA, "0 issue \"a\\\\b\""),
+            // A lone `"`: as TXT, stored as the empty string (module documentation).
+            (RecordType::CAA, "0 issue \"\\\"\""),
             (RecordType::MX, "0 ."),
             (RecordType::CNAME, "we\\.ird.example.org."),
             (RecordType::HTTPS, "1 . port=443"),

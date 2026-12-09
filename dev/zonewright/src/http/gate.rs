@@ -9,10 +9,11 @@ use crate::error::Error;
 use crate::stop;
 
 /// At most one request per interval per client (`min_request_interval_ms`; reg.ru 3000 ms,
-/// Beget and Porkbun 1000 ms, nic.ru 500 ms, EdgeCenter 250 ms, Timeweb Cloud 60 ms by default;
-/// deSEC 5000 ms per domain for writes). Callers queue on the gate's lock in arrival order; each waits
-/// until the interval since the previous request has passed. Every HTTP attempt passes the gate,
-/// retries and token requests included.
+/// Beget and Porkbun 1000 ms, nic.ru 500 ms, EdgeCenter 250 ms, Timeweb Cloud 60 ms by default).
+/// Callers queue on the gate's lock in arrival order; each waits until the interval since the
+/// previous request has passed. Every HTTP attempt passes the gate, retries and token requests
+/// included. deSEC paces its writes per domain with a gate of its own, which reads the rrset again
+/// after a wait (`providers/desec/api.rs`, `WriteGates`).
 #[derive(Debug)]
 pub(crate) struct RateGate {
     last: Mutex<Option<Instant>>,
