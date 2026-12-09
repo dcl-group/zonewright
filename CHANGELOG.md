@@ -263,6 +263,8 @@ run against the provider's live API yet unless it says so):
 
 ### Changed
 
+- `zonewright` requires `jiff` 1.1.1, the latest release (a private dependency; no type of it is
+  public).
 - The bound of design section 3.7 is a function of the settings: the term `(c − 1) × I` for an
   unknown number `c` of calls of a client at a time is replaced by the cap `N` (`N × I` at the
   pacing per uncut attempt, `N` exchanges at the token cache), and without a cap the bound after a
