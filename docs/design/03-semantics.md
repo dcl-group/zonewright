@@ -10,14 +10,20 @@ Every operation that takes a zone and a name performs these checks first, in thi
 no network request if one fails. Token requests count as network requests.
 
 1. The operation is supported (`Error::Unsupported`), and for record-level operations the type can
-   be read or written (`Error::UnsupportedRecordType`).
+   be read or written (`Error::UnsupportedRecordType`). A part of the operation the provider does
+   not offer is `Error::Unsupported` with its `Feature`: the kept reading of TXT (a set or an
+   `Expect::Matches` of that reading, a kept read), and a field of `update_soa` outside
+   `soa_fields`. A write of the apex NS rrset where `apex_ns` is `NotWritable` is refused the same
+   way, at check 4.
 2. The zone is neither the root nor a wildcard name, and the type is not a meta type
    (`Error::InvalidInput`).
 3. `name.is_within(zone)` (`Error::NameOutsideZone`). The comparison is by labels: `badexample.org.`
    is not within `example.org.`.
 4. The request fits the provider: a TTL that `Capabilities::accepts_ttl` accepts, a TXT value the
    client's encoding can carry (section 4.4), the number of records within the provider's limit, an
-   `Expect::Matches` set with the operation's name and type (`Error::InvalidInput`).
+   `Expect::Matches` set with the operation's name, type and reading of TXT, an apex NS write under
+   `Expect::Matches` only, an SOA update that names a field and keeps to the provider's documented
+   bounds (`Error::InvalidInput`).
 
 One validation cannot happen before a request: whether a non-canonical member of a set may be
 written depends on what is at the provider (section 4.9). It is made right after the operation's
@@ -188,11 +194,30 @@ answered "not found", of one record or of a whole rrset, is done only when a new
 identifier looked up afresh, no longer finds the record's value or the rrset; otherwise the zone
 changed after the read and the result is `Error::Conflict` (sections 3.5 and 3.8).
 
-Guard rails in this version, as `read_only_types` or explicit refusals:
+TXT data is read and compared in one reading per operation (section 4.4): a write in the reading of
+its set, a delete in that of its `Expect::Matches`, a read in the one asked for. A set or an
+expectation of the kept reading at a provider whose `txt_boundaries` is not `Kept` is
+`Error::Unsupported` (feature `TxtBoundariesKept`) before any request; an `Expect::Matches` set of
+the other reading than the written one is `Error::InvalidInput` before any request. Comparison stays
+textual, within the reading. A write of the joined reading never changes the strings of a record the
+provider holds and the set keeps: such a member is written back as read (section 4.9). A kept write
+sends exactly the requested strings or nothing; a string form the client has not seen the provider
+store is `Error::InvalidInput` after the read and before any write (`can_send`).
 
-- SOA is never writable.
-- The NS rrset at the zone apex is not writable (`Error::InvalidInput`): at the providers covered so
-  far it belongs to the provider. NS rrsets below the apex (delegations) are ordinary data.
+Guard rails, as `read_only_types` or explicit refusals:
+
+- SOA is never written by `set_rrset` or `delete_rrset` (`Error::UnsupportedRecordType`, whatever a
+  provider's type set says): the provider owns parts of it and a whole-record write cannot promise
+  the result. Its fields are changed by `update_soa` (section 3.10).
+- The NS rrset at the zone apex is written by `set_rrset` only where `Capabilities::apex_ns` allows
+  it, and only under `Expect::Matches`: where it is `NotWritable`, `Error::Unsupported` (feature
+  `ApexNs`; until 0.4 every write was `Error::InvalidInput`); with `Expect::Any` or
+  `Expect::Absent`, `Error::InvalidInput`; both before any request. Where it is
+  `WritableKeepingProviderServers` the client refuses a set without the provider's own servers after
+  the read and before any write. A `delete_rrset` of it is `Error::InvalidInput` at every provider.
+  The per-record order above (creates before deletes) keeps an NS record at the apex throughout. The
+  crate never compares the set with the delegation in the parent zone; a wrong set can make the zone
+  unreachable (decision 142). NS rrsets below the apex (delegations) are ordinary data.
 - Rrsets a provider cannot express as plain records (Route 53 alias and routing-policy sets,
   Cloud.ru records with GSLB links) are never modified. A TXT value operation that meets one fails
   with `Error::Rejected`. A listing reports them in `ZoneListing::skipped` with
@@ -576,9 +601,9 @@ zone lock, the pacing gate, the wait for a token, the back-off and stated waits 
 waits between two looks at a provider-side operation, a client's own pauses); every attempt in
 flight of a request that only reads, which is abandoned; the check before every attempt of a request
 in the transport; and the explicit points the layers place: after the read and before the write
-(before Cloud.ru's re-read and after it), before each delete of a per-record removal, before each
-step of a per-record replacement of a type other than a singleton, before the re-run after a
-conflict.
+(before Cloud.ru's re-read and after it; in `update_soa`, after its first read), before each delete
+of a per-record removal, before each step of a per-record replacement of a type other than a
+singleton, before the re-run after a conflict (in `update_soa` too).
 
 Rules:
 
@@ -676,3 +701,42 @@ and the next write operation in the zone of any client publishes them. Repeating
 
 Cost without a view: one thread-local read per wait, per attempt and per explicit point. With a
 view: an allocation per call for its scope and per wait for the race.
+
+### 3.10 The SOA of a zone
+
+`get_soa(zone)` reads the fields of the zone's SOA as the provider reports them (`SoaFields`, every
+field optional): every field where the SOA is a record, the fields its zone settings carry where the
+provider keeps it so. `update_soa(zone, &update)` changes the fields `update` names and nothing else
+(section 13.3, decisions 140 and 141). Both run in the shared layer `src/soa.rs` over a private
+trait a client implements (`SoaBackend`: `read_soa`, `write_soa`, optionally `check_soa`):
+
+1. The checks before any request: the operation is offered (`Error::Unsupported`), every named field
+   is in `Capabilities::soa_fields` (`Error::Unsupported` with `Feature::SoaField`), the zone is
+   neither the root nor a wildcard, the update names a field, its TTL is one the provider accepts,
+   and the client's documented bounds (`Error::InvalidInput`).
+2. The lock of the zone's name (section 3.3): an SOA update is serialized with every other write at
+   the apex, an apex NS write included. No TXT value operation is involved.
+3. The read. When every named field already has its value: `SetOutcome::Unchanged`, nothing written.
+   A named serial is compared in serial-number arithmetic (RFC 1982): an equal one is no change of
+   that field, a greater one is written, a smaller one, or one exactly 2^31 away, is
+   `Error::InvalidInput` after the read and before any write. Where the update names no serial, what
+   happens to it is the provider's (`Capabilities::soa_serial`); the RFC 2136 client sends the
+   serial as read plus one, because a server ignores an SOA whose serial is not greater (RFC 2136
+   section 3.4.2.2).
+4. A safe point of a stop (section 3.9), then the write with the fields as read, the target (the
+   fields as read with the named ones changed) and the update. A provider whose request carries
+   every field sends every field as read with the named ones changed: whether a field a request
+   omits is reset is not established for the zone-setting providers. A conditional write (Azure
+   `If-Match`, the old SOA in a Route 53, Google or Yandex Cloud change, an RFC 2136 prerequisite)
+   is conditional on what was read; at such a provider a write refused as changed runs once more
+   from the read, after a safe point, as in the record layer.
+5. The read after the write: a named field that does not have its value is `Error::Rejected` with
+   `maybe_applied` true and a detail naming the field, so a provider that answers success and keeps
+   another value (a plan can make it do that) is found; a field the provider no longer reports is
+   `Error::Protocol`, also with `maybe_applied` true. A stop may end this read like any read; the
+   call then ends `Stopped` with `maybe_applied` true. Otherwise the result is
+   `SetOutcome::Replaced`.
+
+Repeating an `update_soa` converges: its read finds the fields written and answers `Unchanged`. A
+field of `soa_fields_by_plan` that the account's plan does not allow is refused by the provider
+(`Error::Rejected` with its code) or found by the read after the write.

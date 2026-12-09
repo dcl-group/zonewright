@@ -43,7 +43,7 @@ use crate::provider::{
     AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome, ZoneInfo,
     ZoneListing,
 };
-use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
+use crate::record::{RecordType, RrSet, RrsetTtl, SoaFields, Txt, TxtBoundaries};
 use crate::redact::Detail;
 use crate::staged::{Resolution, Settled, StagedState};
 
@@ -424,6 +424,17 @@ impl<P: Provider> Provider for Stoppable<'_, P> {
         run(&self.stop, || boxed(self.client.list_rrsets(zone))).await
     }
 
+    async fn list_rrsets_with(
+        &self,
+        zone: &DomainName,
+        txt: TxtBoundaries,
+    ) -> Result<ZoneListing, Error> {
+        run(&self.stop, || {
+            boxed(self.client.list_rrsets_with(zone, txt))
+        })
+        .await
+    }
+
     async fn get_rrset(
         &self,
         zone: &DomainName,
@@ -432,6 +443,19 @@ impl<P: Provider> Provider for Stoppable<'_, P> {
     ) -> Result<Option<RrSet>, Error> {
         run(&self.stop, || {
             boxed(self.client.get_rrset(zone, name, rtype))
+        })
+        .await
+    }
+
+    async fn get_rrset_with(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> Result<Option<RrSet>, Error> {
+        run(&self.stop, || {
+            boxed(self.client.get_rrset_with(zone, name, rtype, txt))
         })
         .await
     }
@@ -499,6 +523,14 @@ impl<P: Provider> Provider for Stoppable<'_, P> {
             boxed(self.client.settle_staged(zone, resolution))
         })
         .await
+    }
+
+    async fn get_soa(&self, zone: &DomainName) -> Result<SoaFields, Error> {
+        run(&self.stop, || boxed(self.client.get_soa(zone))).await
+    }
+
+    async fn update_soa(&self, zone: &DomainName, update: &SoaFields) -> Result<SetOutcome, Error> {
+        run(&self.stop, || boxed(self.client.update_soa(zone, update))).await
     }
 }
 
@@ -1342,6 +1374,32 @@ mod tests {
                 self.seen("settle_staged");
                 Ok(Settled::NothingStaged)
             }
+            async fn list_rrsets_with(
+                &self,
+                _: &DomainName,
+                _: TxtBoundaries,
+            ) -> Result<ZoneListing, Error> {
+                self.seen("list_rrsets_with");
+                Ok(ZoneListing::new(Vec::new(), Vec::new()))
+            }
+            async fn get_rrset_with(
+                &self,
+                _: &DomainName,
+                _: &DomainName,
+                _: RecordType,
+                _: TxtBoundaries,
+            ) -> Result<Option<RrSet>, Error> {
+                self.seen("get_rrset_with");
+                Ok(None)
+            }
+            async fn get_soa(&self, _: &DomainName) -> Result<SoaFields, Error> {
+                self.seen("get_soa");
+                Ok(SoaFields::default())
+            }
+            async fn update_soa(&self, _: &DomainName, _: &SoaFields) -> Result<SetOutcome, Error> {
+                self.seen("update_soa");
+                Ok(SetOutcome::Unchanged)
+            }
         }
 
         let client = Counting::default();
@@ -1375,6 +1433,14 @@ mod tests {
         view.settle_staged(&zone, Resolution::Rollback)
             .await
             .unwrap();
+        view.list_rrsets_with(&zone, TxtBoundaries::Kept)
+            .await
+            .unwrap();
+        view.get_rrset_with(&zone, &zone, RecordType::TXT, TxtBoundaries::Kept)
+            .await
+            .unwrap();
+        view.get_soa(&zone).await.unwrap();
+        view.update_soa(&zone, &SoaFields::default()).await.unwrap();
         let seen = client.0.lock().unwrap().clone();
         assert_eq!(
             seen.iter().map(|(m, _)| *m).collect::<Vec<_>>(),
@@ -1388,7 +1454,11 @@ mod tests {
                 "add_txt_value",
                 "remove_txt_value",
                 "staged_state",
-                "settle_staged"
+                "settle_staged",
+                "list_rrsets_with",
+                "get_rrset_with",
+                "get_soa",
+                "update_soa"
             ]
         );
         assert!(seen.iter().all(|(_, scoped)| *scoped));
@@ -1398,11 +1468,11 @@ mod tests {
             view.list_zones().await.unwrap_err().kind(),
             ErrorKind::Stopped
         );
-        assert_eq!(client.0.lock().unwrap().len(), 10);
+        assert_eq!(client.0.lock().unwrap().len(), 14);
     }
 
     /// The explicit safe points of the crate, file by file. Each file's points are stopped at
-    /// one by one by its matrix test (`values.rs`, `rrsets.rs`, and the `stop_tests` modules of
+    /// one by one by its matrix test (`values.rs`, `rrsets.rs`, `soa.rs`, and the `stop_tests` modules of
     /// nic.ru, Timeweb Cloud and acme-dns), which fails for a point no scenario reaches; this
     /// list fails when a point is removed or added anywhere, so that the matrices and the
     /// documented list of safe points (design section 3.9) are looked at again.
@@ -1413,6 +1483,7 @@ mod tests {
             ("providers/nicru/client.rs", 3),
             ("providers/timeweb_cloud/subdomains.rs", 1),
             ("rrsets.rs", 8),
+            ("soa.rs", 2),
             ("values.rs", 12),
         ];
         fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

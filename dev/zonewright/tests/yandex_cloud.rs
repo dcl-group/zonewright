@@ -3483,7 +3483,8 @@ async fn yandex_cloud_protected_sets_send_nothing() {
                 .set_rrset(&zone(), &apex_ns, Expect::Any)
                 .await
                 .unwrap_err(),
-            ErrorKind::InvalidInput,
+            // `Unsupported` since 0.5 (design section 3.4), `InvalidInput` before.
+            ErrorKind::Unsupported,
         ),
         (
             client

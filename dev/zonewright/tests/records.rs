@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use zonewright::name::{DomainName, NameError, TargetName};
 use zonewright::record::{
-    Caa, Mx, RecordData, RecordError, RecordType, RrSet, RrsetTtl, Srv, SvcParam, Svcb, Tlsa, Ttl,
-    Txt,
+    Caa, CharacterStrings, Mx, RecordData, RecordError, RecordType, RrSet, RrsetTtl, Soa, SoaField,
+    SoaFields, Srv, Sshfp, SvcParam, Svcb, Tlsa, Ttl, Txt, TxtBoundaries,
 };
 
 fn dn(s: &str) -> DomainName {
@@ -1809,4 +1809,188 @@ fn rrset_serde_rejections() {
     ] {
         assert!(serde_json::from_str::<RrSet>(json).is_err(), "{json}");
     }
+}
+
+// ---- TXT records as their character-strings (design section 4.4) -----------------------------
+
+fn strings(parts: &[&str]) -> CharacterStrings {
+    CharacterStrings::new(parts.iter().map(|p| p.as_bytes())).unwrap()
+}
+
+#[test]
+fn character_strings_are_a_record_of_the_kept_reading() {
+    let attributes = strings(&["txtvers=1", "", "rp=printers/1"]);
+    let data = attributes.to_data().unwrap();
+    assert_eq!(data.as_str(), r#""txtvers=1" "" "rp=printers/1""#);
+    assert_eq!(CharacterStrings::from_data(&data).unwrap(), attributes);
+    assert_eq!(CharacterStrings::parse(data.as_str()).unwrap(), attributes);
+    // The wire form holds the strings as they are.
+    assert_eq!(
+        data.to_wire(RecordType::TXT).unwrap(),
+        b"\x09txtvers=1\x00\x0drp=printers/1"
+    );
+    // The joined reading of the same text, the default: one value cut at 255.
+    let joined = parse(RecordType::TXT, data.as_str());
+    assert_eq!(joined.as_str(), r#""txtvers=1rp=printers/1""#);
+    assert_eq!(
+        Txt::from_data(&data).unwrap(),
+        Txt::from_data(&joined).unwrap()
+    );
+    assert_eq!(
+        RecordData::from_wire(RecordType::TXT, &data.to_wire(RecordType::TXT).unwrap()).unwrap(),
+        joined
+    );
+    // A default split is the joined value's own text.
+    let long = Txt::new(vec![b'x'; 300]).unwrap();
+    assert_eq!(
+        CharacterStrings::from_txt(&long).to_data().unwrap(),
+        long.to_data().unwrap()
+    );
+    assert!(CharacterStrings::from(&long).is_default_split());
+    assert!(!attributes.is_default_split());
+}
+
+#[test]
+fn a_joined_set_refuses_a_member_of_the_kept_reading() {
+    let kept = strings(&["a", "b"]).to_data().unwrap();
+    assert_eq!(
+        RrSet::new(dn("example.org"), RecordType::TXT, None, [kept.clone()]),
+        Err(RecordError::KeptStringsInJoinedSet)
+    );
+    // A default split is a member of either reading.
+    let plain = strings(&["ab"]).to_data().unwrap();
+    assert!(RrSet::new(dn("example.org"), RecordType::TXT, None, [plain]).is_ok());
+}
+
+#[test]
+fn kept_rrsets_and_their_readings() {
+    let name = dn("printer._ipp._tcp.example.org");
+    let set = RrSet::new_txt_kept(
+        name.clone(),
+        None,
+        [strings(&["a", "b"]), strings(&["ab"]), strings(&["a", "b"])],
+    )
+    .unwrap();
+    assert_eq!(set.txt_boundaries(), TxtBoundaries::Kept);
+    // Duplicates merged; the same joined value in other cuts is another record.
+    assert_eq!(set.records().len(), 2);
+    assert!(RrSet::new_txt_kept(name.clone(), None, []).is_err());
+    // To the joined reading: one value.
+    let joined = set
+        .clone()
+        .with_txt_boundaries(TxtBoundaries::Joined)
+        .unwrap();
+    assert_eq!(joined.txt_boundaries(), TxtBoundaries::Joined);
+    assert_eq!(
+        joined.records(),
+        [parse(RecordType::TXT, "\"ab\"")].as_slice()
+    );
+    // Back to the kept reading: the members stay the default split.
+    let again = joined
+        .clone()
+        .with_txt_boundaries(TxtBoundaries::Kept)
+        .unwrap();
+    assert_eq!(again.txt_boundaries(), TxtBoundaries::Kept);
+    assert!(again.same_records(&joined));
+    // `==` compares the reading, `same_records` does not.
+    assert_ne!(again, joined);
+    // The kept reading is for TXT only.
+    let a = RrSet::new(
+        name,
+        RecordType::A,
+        None,
+        [parse(RecordType::A, "192.0.2.1")],
+    )
+    .unwrap();
+    assert!(matches!(
+        a.clone().with_txt_boundaries(TxtBoundaries::Kept),
+        Err(RecordError::Syntax { .. })
+    ));
+    assert_eq!(a.txt_boundaries(), TxtBoundaries::Joined);
+}
+
+#[test]
+fn kept_rrsets_serialize_with_their_reading() {
+    // A set of the joined reading serializes exactly as in 0.4.
+    let joined = RrSet::new(
+        dn("example.org"),
+        RecordType::TXT,
+        Some(RrsetTtl::from_secs(60).unwrap()),
+        [parse(RecordType::TXT, "\"ab\"")],
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_string(&joined).unwrap(),
+        r#"{"name":"example.org.","type":"TXT","ttl":60,"records":["\"ab\""]}"#
+    );
+    let kept = RrSet::new_txt_kept(
+        dn("example.org"),
+        Some(RrsetTtl::from_secs(60).unwrap()),
+        [strings(&["a", "b"])],
+    )
+    .unwrap();
+    let json = serde_json::to_string(&kept).unwrap();
+    assert_eq!(
+        json,
+        r#"{"name":"example.org.","type":"TXT","ttl":60,"records":["\"a\" \"b\""],"txt_boundaries":"kept"}"#
+    );
+    assert_eq!(set_json(&json), kept);
+    // A stored joined set may state its reading.
+    assert_eq!(
+        set_json(
+            r#"{"name":"example.org","type":"TXT","ttl":60,"records":["\"a\" \"b\""],"txt_boundaries":"joined"}"#
+        ),
+        joined
+    );
+    for refused in [
+        r#"{"name":"example.org","type":"A","records":["192.0.2.1"],"txt_boundaries":"kept"}"#,
+        r#"{"name":"example.org","type":"TXT","records":["x"],"txt_boundaries":"both"}"#,
+        r#"{"name":"example.org","type":"TXT","records":["\"a\"\"b\""],"txt_boundaries":"kept"}"#,
+    ] {
+        assert!(serde_json::from_str::<RrSet>(refused).is_err(), "{refused}");
+    }
+}
+
+// ---- SOA and SSHFP (design section 4.3) --------------------------------------------------------
+
+#[test]
+fn soa_and_sshfp_typed_views() {
+    let soa = Soa {
+        mname: tn("ns1.example.org."),
+        rname: tn("hostmaster.example.org."),
+        serial: 2_026_120_801,
+        refresh: 7200,
+        retry: 900,
+        expire: 1_209_600,
+        minimum: 300,
+    };
+    let data = soa.to_data().unwrap();
+    assert_eq!(
+        data,
+        parse(
+            RecordType::SOA,
+            "ns1.example.org hostmaster.example.org 2026120801 2h 15m 2w 5m"
+        )
+    );
+    assert_eq!(Soa::from_data(&data).unwrap(), soa);
+    let fields = SoaFields::of(&soa, None);
+    assert_eq!(fields.soa(), Some(soa));
+    assert_eq!(fields.named().count(), 7);
+    assert!(!fields.named().any(|f| f == SoaField::Ttl));
+    let sshfp = Sshfp {
+        algorithm: 4,
+        fingerprint_type: 2,
+        fingerprint: vec![0xab, 0xcd],
+    };
+    let data = sshfp.to_data().unwrap();
+    assert_eq!(data.as_str(), "4 2 abcd");
+    assert_eq!(Sshfp::from_data(&data).unwrap(), sshfp);
+    assert!(
+        Sshfp {
+            fingerprint: Vec::new(),
+            ..sshfp
+        }
+        .to_data()
+        .is_err()
+    );
 }

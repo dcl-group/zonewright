@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use zonewright::{
     AnyProvider, DomainName, Error, ErrorKind, Expect, Provider, ProviderId, RecordData,
-    RecordType, Resolution, RrSet, StopSignal, Stoppable, Txt,
+    RecordType, Resolution, RrSet, SoaFields, StopSignal, Stoppable, Txt, TxtBoundaries,
 };
 
 /// The arguments of the calls.
@@ -44,6 +44,7 @@ struct Names {
     name: DomainName,
     value: Txt,
     rrset: RrSet,
+    soa: SoaFields,
 }
 
 impl Names {
@@ -55,6 +56,10 @@ impl Names {
             rrset: RrSet::new(name.clone(), RecordType::TXT, None, [data]).unwrap(),
             name,
             value: Txt::new("v").unwrap(),
+            soa: SoaFields {
+                minimum: Some(300),
+                ..SoaFields::default()
+            },
         }
     }
 }
@@ -72,6 +77,12 @@ async fn reads<V: Provider>(view: &V, n: &Names) -> Vec<Option<ErrorKind>> {
         kind(view.list_rrsets(&n.zone).await),
         kind(view.get_rrset(&n.zone, &n.name, RecordType::TXT).await),
         kind(view.staged_state(&n.zone).await),
+        kind(view.list_rrsets_with(&n.zone, TxtBoundaries::Kept).await),
+        kind(
+            view.get_rrset_with(&n.zone, &n.name, RecordType::TXT, TxtBoundaries::Kept)
+                .await,
+        ),
+        kind(view.get_soa(&n.zone).await),
     ]
 }
 
@@ -86,6 +97,7 @@ async fn writes<V: Provider>(view: &V, n: &Names) -> Vec<Option<ErrorKind>> {
         kind(view.add_txt_value(&n.zone, &n.name, &n.value, None).await),
         kind(view.remove_txt_value(&n.zone, &n.name, &n.value).await),
         kind(view.settle_staged(&n.zone, Resolution::Rollback).await),
+        kind(view.update_soa(&n.zone, &n.soa).await),
     ]
 }
 
@@ -178,7 +190,7 @@ async fn every_call_of_every_client_compiles_with_the_default_limit() {
             Err(e) => panic!("{id}: {e}"),
         };
         let kinds = client_through_the_view(&any, &n).await;
-        assert_eq!(kinds.len(), 10, "{id}");
+        assert_eq!(kinds.len(), 14, "{id}");
         for (at, kind) in kinds.into_iter().enumerate() {
             assert_eq!(kind, Some(ErrorKind::Stopped), "{id}, call {at}");
         }

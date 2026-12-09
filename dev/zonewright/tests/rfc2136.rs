@@ -2613,15 +2613,18 @@ async fn rfc2136_record_soa_and_apex_ns_are_not_writable() {
         "ns2.example.net.",
     ));
     let ns = rrset("example.org", RecordType::NS, None, &["ns3.example.org."]);
-    let errors = [
-        set(&client, &ns, Expect::Any).await.unwrap_err(),
-        delete(&client, "example.org", RecordType::NS, Expect::Any)
-            .await
-            .unwrap_err(),
-    ];
-    for err in errors {
-        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
-    }
+    // A write is `Unsupported` since 0.5 (design section 3.4), `InvalidInput` before; a
+    // delete stays `InvalidInput`.
+    let err = set(&client, &ns, Expect::Any).await.unwrap_err();
+    assert_eq!(
+        err.unsupported_feature(),
+        Some(zonewright::Feature::ApexNs),
+        "{err:?}"
+    );
+    let err = delete(&client, "example.org", RecordType::NS, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
     let soa = rrset("example.org", RecordType::SOA, None, &[SOA_TEXT]);
     assert_eq!(
         set(&client, &soa, Expect::Any).await.unwrap_err().kind(),

@@ -16,7 +16,7 @@ use crate::provider::{
     AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome, ZoneInfo,
     ZoneListing,
 };
-use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
+use crate::record::{RecordType, RrSet, RrsetTtl, SoaFields, Txt, TxtBoundaries};
 use crate::staged::{Resolution, Settled, StagedState};
 
 pub mod acme_dns;
@@ -425,6 +425,14 @@ impl Provider for AnyProvider {
         erase::list_rrsets(self, zone).await
     }
 
+    async fn list_rrsets_with(
+        &self,
+        zone: &DomainName,
+        txt: TxtBoundaries,
+    ) -> Result<ZoneListing, Error> {
+        erase::list_rrsets_with(self, zone, txt).await
+    }
+
     async fn get_rrset(
         &self,
         zone: &DomainName,
@@ -432,6 +440,16 @@ impl Provider for AnyProvider {
         rtype: RecordType,
     ) -> Result<Option<RrSet>, Error> {
         erase::get_rrset(self, zone, name, rtype).await
+    }
+
+    async fn get_rrset_with(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> Result<Option<RrSet>, Error> {
+        erase::get_rrset_with(self, zone, name, rtype, txt).await
     }
 
     async fn set_rrset(
@@ -483,6 +501,14 @@ impl Provider for AnyProvider {
     ) -> Result<Settled, Error> {
         erase::settle_staged(self, zone, resolution).await
     }
+
+    async fn get_soa(&self, zone: &DomainName) -> Result<SoaFields, Error> {
+        erase::get_soa(self, zone).await
+    }
+
+    async fn update_soa(&self, zone: &DomainName, update: &SoaFields) -> Result<SetOutcome, Error> {
+        erase::update_soa(self, zone, update).await
+    }
 }
 
 /// The dispatch of the operations of [`AnyProvider`]: the one place where the future of an
@@ -521,7 +547,7 @@ mod erase {
         AddOutcome, CheckReport, DeleteOutcome, Expect, Provider, RemoveOutcome, SetOutcome,
         ZoneInfo, ZoneListing,
     };
-    use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
+    use crate::record::{RecordType, RrSet, RrsetTtl, SoaFields, Txt, TxtBoundaries};
     use crate::staged::{Resolution, Settled, StagedState};
 
     /// The future of one operation of a client, on the heap and with its type erased.
@@ -564,6 +590,66 @@ mod erase {
         zone: &'f DomainName,
     ) -> Erased<'f, ZoneListing> {
         Box::pin(client.list_rrsets(zone))
+    }
+
+    pub(super) fn list_rrsets_with<'f>(
+        any: &'f AnyProvider,
+        zone: &'f DomainName,
+        txt: TxtBoundaries,
+    ) -> Erased<'f, ZoneListing> {
+        forward!(any, client => list_rrsets_with_of(client, zone, txt))
+    }
+
+    fn list_rrsets_with_of<'f, P: Provider>(
+        client: &'f P,
+        zone: &'f DomainName,
+        txt: TxtBoundaries,
+    ) -> Erased<'f, ZoneListing> {
+        Box::pin(client.list_rrsets_with(zone, txt))
+    }
+
+    pub(super) fn get_rrset_with<'f>(
+        any: &'f AnyProvider,
+        zone: &'f DomainName,
+        name: &'f DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> Erased<'f, Option<RrSet>> {
+        forward!(any, client => get_rrset_with_of(client, zone, name, rtype, txt))
+    }
+
+    fn get_rrset_with_of<'f, P: Provider>(
+        client: &'f P,
+        zone: &'f DomainName,
+        name: &'f DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> Erased<'f, Option<RrSet>> {
+        Box::pin(client.get_rrset_with(zone, name, rtype, txt))
+    }
+
+    pub(super) fn get_soa<'f>(any: &'f AnyProvider, zone: &'f DomainName) -> Erased<'f, SoaFields> {
+        forward!(any, client => get_soa_of(client, zone))
+    }
+
+    fn get_soa_of<'f, P: Provider>(client: &'f P, zone: &'f DomainName) -> Erased<'f, SoaFields> {
+        Box::pin(client.get_soa(zone))
+    }
+
+    pub(super) fn update_soa<'f>(
+        any: &'f AnyProvider,
+        zone: &'f DomainName,
+        update: &'f SoaFields,
+    ) -> Erased<'f, SetOutcome> {
+        forward!(any, client => update_soa_of(client, zone, update))
+    }
+
+    fn update_soa_of<'f, P: Provider>(
+        client: &'f P,
+        zone: &'f DomainName,
+        update: &'f SoaFields,
+    ) -> Erased<'f, SetOutcome> {
+        Box::pin(client.update_soa(zone, update))
     }
 
     pub(super) fn get_rrset<'f>(

@@ -4,9 +4,10 @@
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use super::strings::CharacterStrings;
 use super::text::{self, Reading, Token, syntax};
 use super::wire::{MAX_RDATA, Reader};
-use super::{Caa, Mx, RecordError, RecordType, Srv, Svcb, Tlsa, Txt};
+use super::{Caa, Mx, RecordError, RecordType, Soa, Srv, Sshfp, Svcb, Tlsa, Txt};
 use crate::name::{DomainName, TargetName};
 
 /// The RDATA of one record in normalized zone-file text form (design section 4,
@@ -14,6 +15,12 @@ use crate::name::{DomainName, TargetName};
 ///
 /// Two values are equal exactly when their text (and canonical flag) is equal. `RecordData` does
 /// not know its type; the [`RrSet`](super::RrSet) holding it does.
+///
+/// Canonical TXT text spells its character-strings exactly as the wire form holds them. Every
+/// constructor of the joined reading ([`RecordData::parse`], [`RecordData::from_wire`],
+/// [`Txt::to_data`]) gives the joined value cut into 255-octet strings;
+/// [`CharacterStrings::to_data`](crate::CharacterStrings::to_data) gives the strings a record
+/// was written in (design section 4.4).
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RecordData {
     text: String,
@@ -23,6 +30,10 @@ pub struct RecordData {
 impl RecordData {
     /// Strict parse of presentation-format RDATA. Domain names without a trailing dot are taken
     /// as absolute. Fails for text that is not valid for `rtype`.
+    ///
+    /// TXT data is read in the joined reading: the strings are joined and cut again at 255
+    /// octets, so `"ab" "cd"` gives `"abcd"`. To keep the strings, parse with
+    /// `CharacterStrings::parse(text)?.to_data()` ([`CharacterStrings`](crate::CharacterStrings)).
     ///
     /// Fields are separated by spaces or tabs, and a closing quote ends its field: `"a" "b"` is
     /// two strings, while `"a""b"`, `"a"b` and the SVCB parameters `alpn="h2"port=443` are
@@ -38,7 +49,7 @@ impl RecordData {
     }
 
     /// Zone-file semantics: a domain name without a trailing dot is relative to `origin`,
-    /// and "@" is `origin`.
+    /// and "@" is `origin`. TXT data is joined as by [`RecordData::parse`].
     pub fn parse_relative(
         rtype: RecordType,
         text: &str,
@@ -47,7 +58,9 @@ impl RecordData {
         Rdata::parse_text(rtype, text, Some(origin))?.into_data()
     }
 
-    /// From uncompressed wire-format RDATA. Pseudo-types have no wire form.
+    /// From uncompressed wire-format RDATA. Pseudo-types have no wire form. TXT data is joined
+    /// as by [`RecordData::parse`]; the strings are kept by reading the wire form's
+    /// character-strings, as the inspector's `TxtStrings::strings` does.
     ///
     /// Wire data that is malformed for `rtype` is an error and is never repaired. For SVCB and
     /// HTTPS that includes parameter keys, and the keys listed by `mandatory`, that are not in
@@ -67,13 +80,21 @@ impl RecordData {
     }
 
     /// Wire-format RDATA without name compression. Fails for non-canonical data and
-    /// pseudo-types.
+    /// pseudo-types. TXT data is encoded in the character-strings its text spells.
     pub fn to_wire(&self, rtype: RecordType) -> Result<Vec<u8>, RecordError> {
         if !self.canonical {
             return Err(RecordError::NotCanonical);
         }
         if rtype.is_pseudo() {
             return Err(syntax("pseudo-types have no wire form"));
+        }
+        // Canonical TXT text spells its strings (design section 4.4). Text that is not a list of
+        // strings of at most 255 octets (another type's canonical text asked for as TXT) is read
+        // in the joined reading, as before.
+        if Kind::of(rtype) == Kind::Txt
+            && let Ok(strings) = CharacterStrings::parse(&self.text)
+        {
+            return strings.encode();
         }
         Rdata::parse_text(rtype, &self.text, None)?
             .normalize()?
@@ -104,6 +125,14 @@ impl RecordData {
     /// the requested set removes the record like any other.
     pub fn is_canonical(&self) -> bool {
         self.canonical
+    }
+
+    /// Canonical data of text the caller built in canonical form and checked.
+    pub(crate) fn canonical(text: String) -> RecordData {
+        RecordData {
+            text,
+            canonical: true,
+        }
     }
 
     /// Text kept as it is instead of in canonical form, trimmed of surrounding whitespace: text
@@ -156,6 +185,29 @@ impl RecordData {
             RecordData::parse_provider(rtype, text, origin)
         };
         parsed.unwrap_or_else(|_| RecordData::non_canonical(text))
+    }
+
+    /// [`RecordData::from_provider`] in the kept reading of TXT ([`TxtBoundaries::Kept`]): a TXT
+    /// value is the strings the provider's text spells (`TxtDialect::read_strings`); text that
+    /// cannot be read so is non-canonical data. Every other type as `from_provider`.
+    ///
+    /// [`TxtBoundaries::Kept`]: crate::TxtBoundaries::Kept
+    // The extension point of the clients that offer the kept reading (design section 2.4); no
+    // client offers it in this version yet, so every build allows it to be unused until one does.
+    #[cfg(feature = "__record_text")]
+    #[allow(dead_code)]
+    pub(crate) fn from_provider_kept(
+        rtype: RecordType,
+        text: &str,
+        origin: Option<&DomainName>,
+        txt: super::txt::TxtDialect,
+    ) -> RecordData {
+        if rtype != RecordType::TXT {
+            return RecordData::from_provider(rtype, text, origin, txt);
+        }
+        txt.read_strings(text)
+            .and_then(|strings| strings.to_data().ok())
+            .unwrap_or_else(|| RecordData::non_canonical(text))
     }
 
     /// Parses this value's text as `rtype` for a typed view; `NotCanonical` for raw text.
@@ -234,26 +286,6 @@ impl Kind {
             _ => Kind::Generic,
         }
     }
-}
-
-/// SSHFP RDATA (RFC 4255).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Sshfp {
-    algorithm: u8,
-    fp_type: u8,
-    fingerprint: Vec<u8>,
-}
-
-/// SOA RDATA (RFC 1035 section 3.3.13).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Soa {
-    mname: TargetName,
-    rname: TargetName,
-    serial: u32,
-    refresh: u32,
-    retry: u32,
-    expire: u32,
-    minimum: u32,
 }
 
 /// Parsed RDATA of one record.
@@ -384,7 +416,7 @@ impl Rdata {
                     text::decode_hex(tokens.get(2..).unwrap_or_default(), "fingerprint")?;
                 Rdata::Sshfp(Sshfp {
                     algorithm: text::parse_u8(field(tokens, 0)?, "algorithm")?,
-                    fp_type: text::parse_u8(field(tokens, 1)?, "fingerprint type")?,
+                    fingerprint_type: text::parse_u8(field(tokens, 1)?, "fingerprint type")?,
                     fingerprint,
                 })
             }
@@ -436,7 +468,7 @@ impl Rdata {
             Kind::Tlsa => Rdata::Tlsa(Tlsa::decode(&mut reader)?),
             Kind::Sshfp => {
                 let algorithm = reader.u8()?;
-                let fp_type = reader.u8()?;
+                let fingerprint_type = reader.u8()?;
                 let fingerprint = reader.rest().to_vec();
                 if fingerprint.is_empty() {
                     return Err(syntax(
@@ -445,7 +477,7 @@ impl Rdata {
                 }
                 Rdata::Sshfp(Sshfp {
                     algorithm,
-                    fp_type,
+                    fingerprint_type,
                     fingerprint,
                 })
             }
@@ -495,7 +527,7 @@ impl Rdata {
                     ));
                 }
                 out.push(sshfp.algorithm);
-                out.push(sshfp.fp_type);
+                out.push(sshfp.fingerprint_type);
                 out.extend_from_slice(&sshfp.fingerprint);
             }
             Rdata::Svcb(svcb) => svcb.encode(&mut out)?,
@@ -527,7 +559,7 @@ impl Rdata {
             Rdata::Caa(caa) => caa.write_text(&mut out),
             Rdata::Tlsa(tlsa) => tlsa.write_text(&mut out),
             Rdata::Sshfp(sshfp) => {
-                out.push_str(&format!("{} {} ", sshfp.algorithm, sshfp.fp_type));
+                out.push_str(&format!("{} {} ", sshfp.algorithm, sshfp.fingerprint_type));
                 text::hex_into(&mut out, &sshfp.fingerprint);
             }
             Rdata::Svcb(svcb) => svcb.write_text(&mut out),
@@ -558,7 +590,7 @@ impl Rdata {
 }
 
 /// Parses the RFC 3597 generic form `\# <length> <hex>`; the first field has been checked.
-fn parse_generic(tokens: &[Token<'_>]) -> Result<Vec<u8>, RecordError> {
+pub(super) fn parse_generic(tokens: &[Token<'_>]) -> Result<Vec<u8>, RecordError> {
     expect_min_fields(tokens, 2)?;
     let length = text::parse_decimal(field(tokens, 1)?, "length", MAX_RDATA as u64)?;
     let data = text::decode_hex(tokens.get(2..).unwrap_or_default(), "generic data")?;

@@ -28,6 +28,8 @@
 //! - [`link::link`]: makes a [`dns::DnsMock`] serve what a provider mock holds, so that an ACME
 //!   server pointed at the `DnsMock` sees the challenge records an application wrote through the
 //!   provider API.
+//! - [`soa::ZoneSoa`]: the SOA of a zone kept as zone settings, for the provider mocks whose API
+//!   keeps it so, with the provider's serial policy, published as a record for the link.
 //!
 //! Every server listens on `127.0.0.1` with an ephemeral port when started with `start`, and on
 //! an address the test gives with `start_on` ([`MockServer::start_on`],
@@ -274,6 +276,7 @@ pub mod link;
 mod log;
 #[cfg(feature = "http")]
 mod server;
+pub mod soa;
 
 #[cfg(feature = "dns")]
 pub mod dns;

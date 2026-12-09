@@ -95,12 +95,30 @@ trailing space; both are closed by parsing fields instead of editing strings.
 
 ### 4.4 TXT
 
-Model: the value of a TXT record is one byte string, the concatenation of its character-strings.
-Where the boundaries between character-strings fall is not part of the value. Provider APIs split,
-join and re-split long values on their own, so a form that kept the boundaries could not compare
-equal across providers or against the wire. The cost is stated in section 13.4.
+Model: a TXT record has two readings (section 13.3, decision 138).
 
-Canonical text:
+- The joined reading, the default of every operation and of every constructor that existed in 0.4:
+  the value of a TXT record is one byte string, the concatenation of its character-strings, and
+  where the boundaries fall is not part of the value. Provider APIs split, join and re-split long
+  values on their own, so for SPF, DKIM, DMARC and the ACME challenge, whose meaning is the joined
+  octets, this is the reading that compares equal across providers and against the wire.
+- The kept reading, asked for explicitly (`TxtBoundaries::Kept`): the record is its
+  character-strings (`CharacterStrings`), each cut where its writer cut it. For records whose
+  strings are the meaning, a DNS-SD attribute list (RFC 6763 section 6) or RFC 1464 attributes.
+  Offered by a client only where the provider was seen to store, list and serve the strings as
+  written (`Capabilities::txt_boundaries`); the inspector compares in it with the strings each
+  record was served in (section 8.5, `TxtStrings::strings`).
+
+Canonical text spells the strings exactly as the wire form holds them, and `RecordData::to_wire` of
+TXT encodes those strings. Every constructor of the joined reading gives the joined value cut as
+below, so the canonical text of every value 0.4 produced is unchanged, and `"ab" "cd"` read by
+`RecordData::parse`, `parse_relative` or `from_wire` is still `"abcd"`. A value with other cuts is
+made only by `CharacterStrings::to_data`, a kept read or the inspector's kept view; `RrSet::new`
+refuses it (`RecordError::KeptStringsInJoinedSet`), a set of the kept reading holds it, and
+`Txt::from_data` reads it as its joined value. `CharacterStrings::parse` reads the kept text by the
+rules below, without joining and without cutting: a string over 255 octets is `TooLong`.
+
+Canonical text of the joined reading:
 
 - The bytes are cut into chunks of 255 octets; the last chunk holds the remainder. Empty data is one
   empty chunk.
@@ -121,6 +139,11 @@ It rejects unquoted text that contains whitespace. Zone-file syntax would read `
 three character-strings and join them into `v=spf1mx-all`; whoever wrote it meant one string with
 spaces. Rejecting the ambiguous form removes the trap. A caller with a plain string uses
 `Txt::new("v=spf1 mx -all")?.to_data()`.
+
+In the kept reading a client reads provider text with `RecordData::from_provider_kept`: the strings
+the text spells in its dialect (`Presentation` in the provider reading of section 4.1; a `Raw` value
+is one string), or non-canonical data where they cannot be read so (a string over 255 octets, which
+a client that has seen its provider serve such a string in cuts maps itself).
 
 Provider dialects. Clients do not pass TXT through `RecordData::parse` blindly, because providers
 disagree on what the text in their API means. Each client declares one reading rule and one writing

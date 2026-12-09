@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::id::ProviderId;
 use crate::name::DomainName;
-use crate::record::RecordType;
+use crate::record::{RecordType, SoaField};
 use crate::redact::Detail;
 use crate::staged::Rejection;
 
@@ -46,14 +46,19 @@ pub enum Error {
         provider: ProviderId,
     },
 
-    /// The provider's client does not offer this operation (its capability flag is false).
-    #[error("provider {provider} does not support {operation}")]
+    /// The provider's client does not offer this operation (its capability flag is false), or
+    /// does not offer a part of it that the request asks for (`feature`).
+    #[error("provider {provider} does not support {}", unsupported_what(*operation, *feature))]
     #[non_exhaustive]
     Unsupported {
         /// The provider.
         provider: ProviderId,
         /// The operation.
         operation: Operation,
+        /// The part of an otherwise offered operation that the provider does not support;
+        /// `None` when the operation itself is not offered. What
+        /// [`Error::unsupported_feature`] returns.
+        feature: Option<Feature>,
         /// Whether the call may have changed the provider's state: what
         /// [`Error::maybe_applied`] returns, which also states the rule.
         maybe_applied: bool,
@@ -334,6 +339,16 @@ impl Error {
     pub fn stop_cause(&self) -> Option<StopCause> {
         match self {
             Error::Stopped { cause, .. } => Some(*cause),
+            _ => None,
+        }
+    }
+
+    /// The part of an operation an [`Error::Unsupported`] is about ([`Feature`]); `None` for
+    /// an operation that is not offered at all and for every other error.
+    #[must_use]
+    pub fn unsupported_feature(&self) -> Option<Feature> {
+        match self {
+            Error::Unsupported { feature, .. } => *feature,
             _ => None,
         }
     }
@@ -628,12 +643,29 @@ impl Error {
         Error::NotCompiled { provider }
     }
 
-    /// `Error::Unsupported`.
+    /// `Error::Unsupported`: the operation is not offered.
     #[must_use]
     pub fn unsupported(provider: ProviderId, operation: Operation) -> Error {
         Error::Unsupported {
             provider,
             operation,
+            feature: None,
+            maybe_applied: false,
+        }
+    }
+
+    /// `Error::Unsupported` for a part of an operation: `feature`, or with `None` the operation
+    /// itself (as [`Error::unsupported`]).
+    #[must_use]
+    pub fn unsupported_for(
+        provider: ProviderId,
+        operation: Operation,
+        feature: Option<Feature>,
+    ) -> Error {
+        Error::Unsupported {
+            provider,
+            operation,
+            feature,
             maybe_applied: false,
         }
     }
@@ -988,6 +1020,10 @@ pub enum Operation {
     StagedState,
     /// [`Provider::settle_staged`](crate::Provider::settle_staged).
     SettleStaged,
+    /// [`Provider::get_soa`](crate::Provider::get_soa).
+    GetSoa,
+    /// [`Provider::update_soa`](crate::Provider::update_soa).
+    UpdateSoa,
 }
 
 impl Operation {
@@ -1005,6 +1041,8 @@ impl Operation {
             Operation::RemoveTxtValue => "remove_txt_value",
             Operation::StagedState => "staged_state",
             Operation::SettleStaged => "settle_staged",
+            Operation::GetSoa => "get_soa",
+            Operation::UpdateSoa => "update_soa",
         }
     }
 }
@@ -1012,6 +1050,46 @@ impl Operation {
 impl fmt::Display for Operation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// What part of an otherwise offered operation a provider does not support
+/// ([`Error::Unsupported`], field `feature`).
+///
+/// # Unknown variants
+///
+/// `#[non_exhaustive]`; an application reads an unknown variant as "this request cannot be made
+/// here".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Feature {
+    /// [`TxtBoundaries::Kept`](crate::TxtBoundaries::Kept)
+    /// ([`Capabilities::txt_boundaries`](crate::Capabilities::txt_boundaries)).
+    TxtBoundariesKept,
+    /// A write of the NS rrset at the zone apex
+    /// ([`Capabilities::apex_ns`](crate::Capabilities::apex_ns)).
+    ApexNs,
+    /// A field of [`Provider::update_soa`](crate::Provider::update_soa)
+    /// ([`Capabilities::soa_fields`](crate::Capabilities::soa_fields)).
+    SoaField(SoaField),
+}
+
+impl fmt::Display for Feature {
+    /// `kept TXT boundaries`, `apex NS writes`, `the SOA field <field>`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Feature::TxtBoundariesKept => f.write_str("kept TXT boundaries"),
+            Feature::ApexNs => f.write_str("apex NS writes"),
+            Feature::SoaField(field) => write!(f, "the SOA field {field}"),
+        }
+    }
+}
+
+/// What `Error::Unsupported` names: the operation, or the feature of it.
+fn unsupported_what(operation: Operation, feature: Option<Feature>) -> String {
+    match feature {
+        None => operation.to_string(),
+        Some(feature) => format!("{feature} in {operation}"),
     }
 }
 
@@ -1264,6 +1342,7 @@ mod tests {
                 Error::Unsupported {
                     provider: _,
                     operation: _,
+                    feature: _,
                     maybe_applied: _,
                 } => None,
                 Error::UnsupportedRecordType {
@@ -1390,6 +1469,45 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), COUNT);
+    }
+
+    #[test]
+    fn an_unsupported_feature_is_named() {
+        use super::{Feature, Operation};
+        use crate::record::SoaField;
+        let plain = Error::unsupported(crate::ProviderId::Cloudflare, Operation::GetSoa);
+        assert_eq!(plain.unsupported_feature(), None);
+        assert_eq!(
+            plain.to_string(),
+            "provider cloudflare does not support get_soa"
+        );
+        for (feature, text) in [
+            (
+                Feature::TxtBoundariesKept,
+                "provider cloudflare does not support kept TXT boundaries in get_rrset",
+            ),
+            (
+                Feature::ApexNs,
+                "provider cloudflare does not support apex NS writes in get_rrset",
+            ),
+            (
+                Feature::SoaField(SoaField::Mname),
+                "provider cloudflare does not support the SOA field mname in get_rrset",
+            ),
+        ] {
+            let error = Error::unsupported_for(
+                crate::ProviderId::Cloudflare,
+                Operation::GetRrset,
+                Some(feature),
+            );
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert_eq!(error.unsupported_feature(), Some(feature));
+            assert_eq!(error.to_string(), text);
+            assert!(!error.maybe_applied());
+        }
+        assert_eq!(Error::transient("t").unsupported_feature(), None);
+        assert_eq!(Operation::GetSoa.as_str(), "get_soa");
+        assert_eq!(Operation::UpdateSoa.to_string(), "update_soa");
     }
 
     #[test]

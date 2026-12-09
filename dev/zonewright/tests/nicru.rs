@@ -829,14 +829,22 @@ async fn nicru_unsupported_operations_send_nothing() {
     let apex_ns = rr("example.org", RecordType::NS, None, &["ns1.example.net."]);
     let www = rr("www.example.org", RecordType::A, None, &["192.0.2.1"]);
     let other = rr("other.example.org", RecordType::A, None, &["192.0.2.1"]);
-    for (set, expect) in [
-        // No TTL the record model holds is outside the range: 0 to 2147483647 (observed).
-        (&apex_ns, Expect::Any),
-        (&www, Expect::Matches(&other)),
-    ] {
-        let e = client.set_rrset(&zone(), set, expect).await.unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{set:?}: {e:?}");
-    }
+    // No TTL the record model holds is outside the range: 0 to 2147483647 (observed).
+    // An apex NS write is `Unsupported` since 0.5 (design section 3.4), `InvalidInput` before.
+    let e = client
+        .set_rrset(&zone(), &apex_ns, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.unsupported_feature(),
+        Some(zonewright::Feature::ApexNs),
+        "{e:?}"
+    );
+    let e = client
+        .set_rrset(&zone(), &www, Expect::Matches(&other))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
     for (name, rtype, expect) in [
         (zone(), RecordType::NS, Expect::Any),
         (dn("www.example.org"), RecordType::A, Expect::Absent),

@@ -85,7 +85,7 @@ use discovery::NsCache;
 use exchange::{Ask, NetTransport, Reply, Transport, bounded};
 
 use crate::name::{DomainName, TargetName};
-use crate::record::{RecordData, RecordType, Ttl};
+use crate::record::{CharacterStrings, RecordData, RecordType, Ttl, Txt, TxtBoundaries};
 
 /// The `tracing` target of the inspector's events.
 const TARGET: &str = "zonewright::inspector";
@@ -181,9 +181,10 @@ pub enum Answer {
         ///
         /// A TXT value is one value whatever character-strings it was served in: `records`
         /// holds it once, it is compared as one value, and it equals the value a provider
-        /// client returned (design section 4.4). This field is for diagnosis only, to see
-        /// that a value arrived as several character-strings; it takes no part in comparing
-        /// answers or in any [`Condition`].
+        /// client returned (design section 4.4). This field takes no part in comparing
+        /// answers, nor in a [`Condition`] of the joined reading; an [`Expectation`] of the
+        /// kept reading ([`Expectation::with_txt_boundaries`]) compares its values with the
+        /// strings of each record served here ([`TxtStrings::strings`]).
         served_txt: Vec<TxtStrings>,
     },
     /// The name exists, there is no rrset of this type. In an answer of
@@ -310,6 +311,33 @@ pub struct TxtStrings {
     pub lengths: Vec<usize>,
 }
 
+impl TxtStrings {
+    /// The record as the character-strings it was served in: the value's data cut at the
+    /// served lengths. Its [`CharacterStrings::to_data`] is the value of the record in the kept
+    /// reading ([`TxtBoundaries::Kept`]), which compares directly with a value a provider client
+    /// read in that reading.
+    #[must_use]
+    pub fn strings(&self) -> CharacterStrings {
+        let joined = Txt::from_data(&self.value).unwrap_or_else(|_| Txt::empty());
+        let data = joined.as_bytes();
+        let mut strings = Vec::with_capacity(self.lengths.len());
+        let mut at = 0usize;
+        for &length in &self.lengths {
+            let end = at.saturating_add(length);
+            match data.get(at..end) {
+                Some(string) => strings.push(string.to_vec()),
+                None => return CharacterStrings::from_txt(&joined),
+            }
+            at = end;
+        }
+        if at != data.len() {
+            return CharacterStrings::from_txt(&joined);
+        }
+        // The lengths come from one RDATA, so the strings fit; the default split otherwise.
+        CharacterStrings::new(strings).unwrap_or_else(|_| CharacterStrings::from_txt(&joined))
+    }
+}
+
 /// What the rrset of a question must look like at a server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -352,15 +380,50 @@ pub struct Expectation {
     pub question: Question,
     /// The condition the answer must satisfy.
     pub condition: Condition,
+    /// The reading TXT values are compared in (design sections 4.4 and 8.6).
+    /// [`TxtBoundaries::Joined`], the default: a value is its joined data, whatever strings a
+    /// server serves it in, and every expected value is of that reading (a value whose strings
+    /// are not the default split, [`CharacterStrings::is_default_split`], is refused as invalid
+    /// input). [`TxtBoundaries::Kept`]: every served record is the character-strings it was
+    /// served in ([`TxtStrings::strings`]), and the expected values are compared with those
+    /// (values built with [`CharacterStrings::to_data`]). For a question of another type than
+    /// TXT, both read the same.
+    pub txt_boundaries: TxtBoundaries,
 }
 
 impl Expectation {
-    /// The expectation that the answer to `question` satisfies `condition`.
+    /// The expectation that the answer to `question` satisfies `condition`, in the joined
+    /// reading of TXT values.
     #[must_use]
     pub fn new(question: Question, condition: Condition) -> Expectation {
         Expectation {
             question,
             condition,
+            txt_boundaries: TxtBoundaries::Joined,
+        }
+    }
+
+    /// The same expectation in the given reading of TXT values.
+    ///
+    /// ```
+    /// use zonewright::inspector::{Condition, Expectation, Question};
+    /// use zonewright::{CharacterStrings, DomainName, RecordType, TxtBoundaries};
+    ///
+    /// let name = DomainName::parse("printer._ipp._tcp.example.org")?;
+    /// let attributes = CharacterStrings::new(["txtvers=1", "rp=printers/1"])?.to_data()?;
+    /// let served = Expectation::new(
+    ///     Question::new(name, RecordType::TXT),
+    ///     Condition::Exact(vec![attributes]),
+    /// )
+    /// .with_txt_boundaries(TxtBoundaries::Kept);
+    /// assert_eq!(served.txt_boundaries, TxtBoundaries::Kept);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn with_txt_boundaries(self, txt: TxtBoundaries) -> Expectation {
+        Expectation {
+            txt_boundaries: txt,
+            ..self
         }
     }
 }

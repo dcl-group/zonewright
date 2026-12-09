@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::error::Operation;
 use crate::id::ProviderId;
-use crate::record::{RecordType, RrsetTtl};
+use crate::record::{RecordType, RrsetTtl, SoaField};
 
 /// Static description of a provider.
 #[derive(Debug)]
@@ -374,6 +374,106 @@ pub struct Capabilities {
     /// a CNAME created so has that record beside it, so the client refuses later writes of the
     /// CNAME set until the TXT rrset is gone.
     pub provider_added_records: &'static [ProviderAddedRecord],
+    /// Whether TXT records can be read and written in the kept reading
+    /// ([`TxtBoundaries::Kept`](crate::TxtBoundaries::Kept)): through
+    /// [`Provider::get_rrset_with`](crate::Provider::get_rrset_with),
+    /// [`Provider::list_rrsets_with`](crate::Provider::list_rrsets_with), and
+    /// [`Provider::set_rrset`](crate::Provider::set_rrset) or
+    /// [`Provider::delete_rrset`](crate::Provider::delete_rrset) of a set of that reading. Where
+    /// it is [`TxtBoundarySupport::NotKept`], each of them is
+    /// [`Error::Unsupported`](crate::Error::Unsupported) with the feature
+    /// [`Feature::TxtBoundariesKept`](crate::Feature::TxtBoundariesKept) before any request.
+    pub txt_boundaries: TxtBoundarySupport,
+    /// [`Provider::get_soa`](crate::Provider::get_soa) is offered.
+    pub get_soa: bool,
+    /// [`Provider::update_soa`](crate::Provider::update_soa) is offered.
+    pub update_soa: bool,
+    /// The fields `update_soa` can change; empty exactly where `update_soa` is false. A named
+    /// field outside the list is [`Error::Unsupported`](crate::Error::Unsupported) with the
+    /// feature [`Feature::SoaField`](crate::Feature::SoaField) before any request.
+    pub soa_fields: &'static [SoaField],
+    /// The fields of `soa_fields` the provider takes only on some plans of an account. A write
+    /// of such a field that the account's plan does not allow is refused by the provider
+    /// ([`Error::Rejected`](crate::Error::Rejected)), or found by the read after the write.
+    pub soa_fields_by_plan: &'static [SoaField],
+    /// Who moves the SOA serial when the zone changes.
+    pub soa_serial: SoaSerial,
+    /// Whether [`Provider::set_rrset`](crate::Provider::set_rrset) can write the NS rrset at the
+    /// zone apex.
+    pub apex_ns: ApexNs,
+}
+
+/// Whether a client reads and writes TXT records as their character-strings
+/// ([`Capabilities::txt_boundaries`]).
+///
+/// # Unknown variants
+///
+/// The enum is `#[non_exhaustive]`; an application reads an unknown variant as `NotKept`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TxtBoundarySupport {
+    /// The client writes each string as given and reads each as listed, and the provider was
+    /// seen to store, list and serve them as written. A string form not seen is
+    /// [`Error::InvalidInput`](crate::Error::InvalidInput) after the read and before any write;
+    /// the provider's notes in `PROVIDERS.md` list the forms.
+    Kept,
+    /// The kept reading is not offered; every operation of it is
+    /// [`Error::Unsupported`](crate::Error::Unsupported) before any request.
+    NotKept,
+}
+
+/// Who moves the SOA serial of a zone ([`Capabilities::soa_serial`]).
+///
+/// # Unknown variants
+///
+/// The enum is `#[non_exhaustive]`; an application reads an unknown variant as `Unknown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SoaSerial {
+    /// The provider advances it with every change of the zone.
+    Provider,
+    /// The provider never changes it; an application that serves secondaries sets it with
+    /// [`Provider::update_soa`](crate::Provider::update_soa) (where
+    /// [`SoaField::Serial`] is in [`Capabilities::soa_fields`]).
+    Application,
+    /// The crate does not state it: the sources do not say, it depends on the server (RFC
+    /// 2136), or it is not recorded for the provider yet.
+    Unknown,
+}
+
+/// Whether the NS rrset at the zone apex can be written ([`Capabilities::apex_ns`]).
+///
+/// The apex NS set says which servers answer for the zone. A wrong set can make the zone
+/// unreachable, and the crate never compares it with the delegation in the parent zone, which
+/// is not the provider's. Where it is writable, [`Provider::set_rrset`](crate::Provider::set_rrset)
+/// writes it only under [`Expect::Matches`](crate::Expect::Matches);
+/// [`Provider::delete_rrset`](crate::Provider::delete_rrset) of it is
+/// [`Error::InvalidInput`](crate::Error::InvalidInput) at every provider.
+///
+/// # Unknown variants
+///
+/// The enum is `#[non_exhaustive]`; an application reads an unknown variant as `NotWritable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ApexNs {
+    /// `set_rrset` of it is [`Error::Unsupported`](crate::Error::Unsupported) with the feature
+    /// [`Feature::ApexNs`](crate::Feature::ApexNs) before any request.
+    NotWritable,
+    /// `set_rrset` replaces it, under `Expect::Matches`; `Expect::Any` and `Expect::Absent` are
+    /// [`Error::InvalidInput`](crate::Error::InvalidInput) before any request.
+    Writable,
+    /// As `Writable`, and the set must keep the name servers the provider assigned to the zone;
+    /// a set without them is [`Error::InvalidInput`](crate::Error::InvalidInput) after the read
+    /// and before any write.
+    WritableKeepingProviderServers,
+}
+
+impl ApexNs {
+    /// A `set_rrset` of the apex NS rrset can be made (under `Expect::Matches`).
+    #[must_use]
+    pub const fn is_writable(self) -> bool {
+        !matches!(self, ApexNs::NotWritable)
+    }
 }
 
 /// A record the provider puts at a name of its own accord, when the client creates a record
@@ -436,7 +536,21 @@ impl Capabilities {
             Operation::AddTxtValue => self.add_txt_value,
             Operation::RemoveTxtValue => self.remove_txt_value,
             Operation::StagedState | Operation::SettleStaged => self.staged_changes,
+            Operation::GetSoa => self.get_soa,
+            Operation::UpdateSoa => self.update_soa,
         }
+    }
+
+    /// `update_soa` can change `field`: it is in [`Capabilities::soa_fields`].
+    #[must_use]
+    pub fn can_update_soa(&self, field: SoaField) -> bool {
+        self.update_soa && self.soa_fields.contains(&field)
+    }
+
+    /// TXT records can be read and written in the kept reading.
+    #[must_use]
+    pub fn keeps_txt_boundaries(&self) -> bool {
+        matches!(self.txt_boundaries, TxtBoundarySupport::Kept)
     }
 
     /// The record-level read operations accept this type: it is in `record_types` and is not a
@@ -654,11 +768,11 @@ pub enum ValueGuarantee {
 #[cfg(test)]
 mod tests {
     use super::{
-        Capabilities, FieldConstraint, FieldKind, Preconditions, ProviderDefaultTtl, TtlSupport,
-        TypeSet, ValueGuarantee,
+        ApexNs, Capabilities, FieldConstraint, FieldKind, Preconditions, ProviderDefaultTtl,
+        SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet, ValueGuarantee,
     };
     use crate::error::Operation;
-    use crate::record::{RecordType, RrsetTtl};
+    use crate::record::{RecordType, RrsetTtl, SoaField};
 
     const CAPS: Capabilities = Capabilities {
         list_zones: true,
@@ -682,6 +796,13 @@ mod tests {
         check_and_list_zones_cancel_safe: true,
         staged_changes: false,
         provider_added_records: &[],
+        txt_boundaries: TxtBoundarySupport::NotKept,
+        get_soa: true,
+        update_soa: true,
+        soa_fields: &[SoaField::Minimum, SoaField::Ttl],
+        soa_fields_by_plan: &[],
+        soa_serial: SoaSerial::Unknown,
+        apex_ns: ApexNs::NotWritable,
     };
 
     #[test]
@@ -728,6 +849,29 @@ mod tests {
         assert!(!CAPS.supports(Operation::SetRrset));
         assert!(CAPS.supports(Operation::AddTxtValue));
         assert!(!CAPS.supports(Operation::RemoveTxtValue));
+        assert!(CAPS.supports(Operation::GetSoa));
+        assert!(CAPS.supports(Operation::UpdateSoa));
+        assert!(!CAPS.supports(Operation::StagedState));
+    }
+
+    #[test]
+    fn soa_fields_and_the_other_extras() {
+        assert!(CAPS.can_update_soa(SoaField::Minimum));
+        assert!(!CAPS.can_update_soa(SoaField::Serial));
+        let off = Capabilities {
+            update_soa: false,
+            ..CAPS
+        };
+        assert!(!off.can_update_soa(SoaField::Minimum));
+        assert!(!CAPS.keeps_txt_boundaries());
+        let kept = Capabilities {
+            txt_boundaries: TxtBoundarySupport::Kept,
+            ..CAPS
+        };
+        assert!(kept.keeps_txt_boundaries());
+        assert!(!ApexNs::NotWritable.is_writable());
+        assert!(ApexNs::Writable.is_writable());
+        assert!(ApexNs::WritableKeepingProviderServers.is_writable());
     }
 
     #[test]

@@ -201,6 +201,57 @@ that mapping notices a kind added by a newer version. `Error::detail` returns th
 without the prefix of its kind, for the kinds that carry one: bounded, without control characters,
 and scrubbed of the client's secrets.
 
+### TXT strings, the SOA and the apex NS
+
+A TXT record is its joined value by default: `"ab" "cd"` and `"abcd"` are the same value, as every
+DNS-01, SPF or DKIM use means it. A record whose strings are its meaning, such as a DNS-SD attribute
+list (RFC 6763 section 6), is written and read in the kept reading, where the provider offers it
+(`Capabilities::txt_boundaries`); elsewhere such a call is `Error::Unsupported` before any request.
+The SOA of a zone is read with `get_soa` and changed field by field with `update_soa`, where
+`Capabilities::soa_fields` names the field; the call reads the fields again after the write and
+reports a field the provider did not take.
+
+```rust,no_run
+use zonewright::{
+    CharacterStrings, DomainName, Expect, Provider, RecordType, RrSet, SetOutcome, SoaField,
+    SoaFields, TxtBoundaries,
+};
+
+async fn printer_and_soa(
+    provider: &impl Provider,
+    zone: &DomainName,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let caps = provider.capabilities();
+    if caps.keeps_txt_boundaries() {
+        let name = DomainName::parse("printer._ipp._tcp.example.org")?;
+        let attributes = CharacterStrings::new(["txtvers=1", "rp=printers/1", "note=2nd floor"])?;
+        let set = RrSet::new_txt_kept(name.clone(), None, [attributes])?;
+        provider.set_rrset(zone, &set, Expect::Any).await?;
+        let read = provider
+            .get_rrset_with(zone, &name, RecordType::TXT, TxtBoundaries::Kept)
+            .await?;
+        assert!(read.is_some_and(|read| read.same_records(&set)));
+    }
+    if caps.can_update_soa(SoaField::Minimum) {
+        let before = provider.get_soa(zone).await?;
+        println!("negative answers are cached for {:?} s", before.minimum);
+        let update = SoaFields {
+            minimum: Some(300),
+            ..SoaFields::default()
+        };
+        let outcome = provider.update_soa(zone, &update).await?;
+        assert!(matches!(outcome, SetOutcome::Replaced | SetOutcome::Unchanged));
+    }
+    Ok(())
+}
+```
+
+The NS rrset at the zone apex says which servers answer for the zone; a wrong set can make the zone
+unreachable, and the crate does not compare it with the delegation in the parent zone. It is written
+with `set_rrset` only where `Capabilities::apex_ns` allows it, and only under `Expect::Matches` of
+the set as read; elsewhere the write is `Error::Unsupported`, and a delete of it is always
+`Error::InvalidInput`. The SOA rrset is never written with `set_rrset`.
+
 ### Inspector
 
 With the `inspector` feature, `zonewright::inspector::Inspector` discovers the authoritative name

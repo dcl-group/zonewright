@@ -31,8 +31,8 @@
 mod common;
 
 use zonewright::{
-    AnyProvider, Expect, Provider, ProviderId, RecordData, RecordType, RrSet, StopSignal,
-    Stoppable, Txt,
+    AnyProvider, Expect, Provider, ProviderId, RecordData, RecordType, RrSet, SoaFields,
+    StopSignal, Stoppable, Txt, TxtBoundaries,
 };
 
 /// Most bytes of the future of a method of `AnyProvider`: four times the 64 measured. It covers
@@ -52,14 +52,16 @@ const VIEW_BOUND: usize = 512;
 /// the work, or a request future held twice, passes it.
 const CLIENT_BOUND: usize = 8192;
 
-/// The size of the future of each of the eight operations of `client`, never polled.
-fn sizes<P: Provider>(client: &P) -> [(&'static str, usize); 8] {
+/// The size of the future of each of the twelve methods of `client` that take arguments to
+/// work on, never polled.
+fn sizes<P: Provider>(client: &P) -> [(&'static str, usize); 12] {
     let zone = common::dn("example.org");
     let name = common::dn("_acme-challenge.example.org");
     let value = Txt::new("v").unwrap();
     let data = RecordData::parse(RecordType::TXT, "\"v\"").unwrap();
     let rrset = RrSet::new(name.clone(), RecordType::TXT, None, [data]).unwrap();
     let zones = vec![zone.clone()];
+    let soa = SoaFields::default();
     [
         ("check", size_of_val(&client.check(&zones))),
         ("list_zones", size_of_val(&client.list_zones())),
@@ -84,11 +86,21 @@ fn sizes<P: Provider>(client: &P) -> [(&'static str, usize); 8] {
             "remove_txt_value",
             size_of_val(&client.remove_txt_value(&zone, &name, &value)),
         ),
+        (
+            "list_rrsets_with",
+            size_of_val(&client.list_rrsets_with(&zone, TxtBoundaries::Kept)),
+        ),
+        (
+            "get_rrset_with",
+            size_of_val(&client.get_rrset_with(&zone, &name, RecordType::TXT, TxtBoundaries::Kept)),
+        ),
+        ("get_soa", size_of_val(&client.get_soa(&zone))),
+        ("update_soa", size_of_val(&client.update_soa(&zone, &soa))),
     ]
 }
 
 /// The sizes of the futures of a view of a stop over `client`.
-fn view_sizes<P: Provider>(client: &P) -> [(&'static str, usize); 8] {
+fn view_sizes<P: Provider>(client: &P) -> [(&'static str, usize); 12] {
     sizes(&Stoppable::new(client, StopSignal::new()))
 }
 
@@ -107,7 +119,7 @@ macro_rules! client_sizes {
     };
 }
 
-fn client_of(any: &AnyProvider) -> [(&'static str, usize); 8] {
+fn client_of(any: &AnyProvider) -> [(&'static str, usize); 12] {
     client_sizes!(any, sizes,
         "acme_dns" => AcmeDns,
         "azure_dns" => AzureDns,
@@ -137,7 +149,7 @@ fn client_of(any: &AnyProvider) -> [(&'static str, usize); 8] {
 }
 
 /// The sizes of the futures of a view over the client inside `any`.
-fn view_of(any: &AnyProvider) -> [(&'static str, usize); 8] {
+fn view_of(any: &AnyProvider) -> [(&'static str, usize); 12] {
     client_sizes!(any, view_sizes,
         "acme_dns" => AcmeDns,
         "azure_dns" => AzureDns,

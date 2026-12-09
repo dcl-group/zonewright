@@ -13,6 +13,7 @@ use super::{
     NotAsked, NsSource, Question, Until, ask_for,
 };
 use crate::name::DomainName;
+use crate::record::{RecordData, RecordType, TxtBoundaries, is_joined_text};
 
 /// Most questions of one round in flight at the same time; each holds one socket.
 pub(crate) const QUESTIONS_AT_ONCE: usize = InspectorConfig::QUESTIONS_IN_FLIGHT;
@@ -194,6 +195,44 @@ pub(crate) fn holds(condition: &Condition, answer: &Answer) -> bool {
     }
 }
 
+/// True when `answer` satisfies `expectation`: [`holds`] of its condition, in the reading of
+/// TXT values it states. In the kept reading a TXT answer from a server is the records as served
+/// ([`TxtStrings::strings`](super::TxtStrings::strings)); an answer without served strings (one
+/// an application built with `Answer::records`) is its records, each the default split of its
+/// value.
+pub(crate) fn satisfied(expectation: &Expectation, answer: &Answer) -> bool {
+    let kept = expectation
+        .txt_boundaries
+        .for_type(expectation.question.rtype)
+        != TxtBoundaries::Joined;
+    match answer {
+        Answer::Records {
+            ttl, served_txt, ..
+        } if kept && !served_txt.is_empty() => {
+            let mut records: Vec<RecordData> = served_txt
+                .iter()
+                .map(|served| {
+                    served
+                        .strings()
+                        .to_data()
+                        .unwrap_or_else(|_| served.value.clone())
+                })
+                .collect();
+            records.sort();
+            records.dedup();
+            holds(
+                &expectation.condition,
+                &Answer::Records {
+                    ttl: *ttl,
+                    records,
+                    served_txt: Vec::new(),
+                },
+            )
+        }
+        _ => holds(&expectation.condition, answer),
+    }
+}
+
 /// Checks the questions of a call: 1 to `max_questions`, every name within the zone, every
 /// type askable.
 fn validate_questions<'a>(
@@ -237,10 +276,20 @@ fn validate_values(expectation: &Expectation) -> Result<(), InspectorError> {
         ));
     }
     let rtype = expectation.question.rtype;
+    let joined_txt = rtype == RecordType::TXT
+        && expectation.txt_boundaries.for_type(rtype) == TxtBoundaries::Joined;
     for value in values {
         if !value.is_canonical() {
             return Err(InspectorError::invalid(
                 "an expected value is not canonical",
+            ));
+        }
+        // A value of the kept reading in a joined expectation would never be seen: a server's
+        // answer is read joined.
+        if joined_txt && !is_joined_text(value.as_str()) {
+            return Err(InspectorError::invalid(
+                "an expected TXT value has character-strings of its own; compare it in the kept \
+                 reading (Expectation::with_txt_boundaries)",
             ));
         }
         // A value that has no wire form for the type can never be seen at a server.
@@ -563,7 +612,7 @@ impl<T: Transport> Engine<T> {
                 let satisfied = expectations
                     .iter()
                     .zip(&answers)
-                    .all(|(expectation, answer)| holds(&expectation.condition, answer));
+                    .all(|(expectation, answer)| satisfied(expectation, answer));
                 if satisfied && first.is_none() {
                     *first = Some(elapsed);
                 }
@@ -698,6 +747,82 @@ mod tests {
             .iter()
             .map(|v| rec(name(), RecordType::TXT, 60, &format!("\"{v}\"")))
             .collect())
+    }
+
+    /// An answer of two TXT records with one joined value, served in these strings.
+    fn served(strings: &[&[&str]]) -> Answer {
+        let records: Vec<_> = strings
+            .iter()
+            .map(|parts| crate::inspector::testing::txt_in(name(), 60, parts))
+            .collect();
+        let ask = ask_for(&question(), false).unwrap();
+        crate::inspector::answer::classify(ok(records), &ask, Mode::Server { require_aa: false })
+            .0
+            .answer
+    }
+
+    fn kept(parts: &[&str]) -> RecordData {
+        crate::record::CharacterStrings::new(parts.iter().map(|p| p.as_bytes()))
+            .unwrap()
+            .to_data()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_kept_expectation_reads_the_served_strings() {
+        let answer = served(&[&["a", "b"], &["ab"]]);
+        let expectation = |condition: Condition, txt: TxtBoundaries| {
+            Expectation::new(question(), condition).with_txt_boundaries(txt)
+        };
+        // Joined: one value.
+        assert!(satisfied(
+            &expectation(Condition::Exact(vec![txt("ab")]), TxtBoundaries::Joined),
+            &answer
+        ));
+        // Kept: two records.
+        let both = vec![kept(&["a", "b"]), kept(&["ab"])];
+        assert!(satisfied(
+            &expectation(Condition::Exact(both.clone()), TxtBoundaries::Kept),
+            &answer
+        ));
+        assert!(!satisfied(
+            &expectation(Condition::Exact(vec![txt("ab")]), TxtBoundaries::Kept),
+            &answer
+        ));
+        assert!(satisfied(
+            &expectation(
+                Condition::Absent(vec![kept(&["a", "", "b"])]),
+                TxtBoundaries::Kept
+            ),
+            &answer
+        ));
+        // An answer an application built: its records, each the default split.
+        assert!(satisfied(
+            &expectation(Condition::Exact(vec![txt("ab")]), TxtBoundaries::Kept),
+            &records(&["ab"])
+        ));
+        // Another type than TXT reads the same in both.
+        let a = Expectation::new(
+            Question::new(DomainName::parse(name()).unwrap(), RecordType::A),
+            Condition::Exact(Vec::new()),
+        )
+        .with_txt_boundaries(TxtBoundaries::Kept);
+        assert!(satisfied(&a, &Answer::NoData));
+    }
+
+    #[test]
+    fn a_joined_expectation_refuses_a_value_with_strings_of_its_own() {
+        let joined = Expectation::new(question(), Condition::Present(vec![kept(&["a", "b"])]));
+        assert!(matches!(
+            validate_values(&joined),
+            Err(InspectorError::InvalidInput { .. })
+        ));
+        assert!(validate_values(&joined.clone().with_txt_boundaries(TxtBoundaries::Kept)).is_ok());
+        let default_split = Expectation::new(
+            question(),
+            Condition::Present(vec![kept(&[&"x".repeat(255), "y"])]),
+        );
+        assert!(validate_values(&default_split).is_ok());
     }
 
     #[test]

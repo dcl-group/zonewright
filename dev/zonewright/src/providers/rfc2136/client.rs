@@ -369,6 +369,41 @@ impl Provider for Rfc2136 {
             .observe(self, || self.list_zone(zone))
             .await
     }
+
+    async fn list_rrsets_with(
+        &self,
+        zone: &DomainName,
+        txt: crate::record::TxtBoundaries,
+    ) -> Result<ZoneListing, Error> {
+        Call::list_rrsets(zone)
+            .joined(self, txt, || Provider::list_rrsets(self, zone))
+            .await
+    }
+
+    async fn get_rrset_with(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        txt: crate::record::TxtBoundaries,
+    ) -> Result<Option<RrSet>, Error> {
+        Call::get_rrset(zone, name, rtype)
+            .joined(self, txt, || Provider::get_rrset(self, zone, name, rtype))
+            .await
+    }
+
+    async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
+        Call::get_soa(zone).unsupported(self).await
+    }
+
+    async fn update_soa(
+        &self,
+        zone: &DomainName,
+        update: &crate::record::SoaFields,
+    ) -> Result<SetOutcome, Error> {
+        let _ = update;
+        Call::update_soa(zone).unsupported(self).await
+    }
 }
 
 /// Builds the client from stored configuration: deserializes both objects and calls

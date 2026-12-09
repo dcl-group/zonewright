@@ -36,14 +36,14 @@ for which it is still open (the item's text has what was settled for the others)
 | 3    | Honest outcomes                               | Settled        | -                                         |
 | 4    | Default resolvers of the inspector            | Settled        | -                                         |
 | 5    | Iterative resolution from the root            | Settled        | -                                         |
-| 6    | TXT character-string boundaries               | Open: decision | -                                         |
-| 7    | SOA and apex NS not writable                  | Open: decision | -                                         |
+| 6    | TXT character-string boundaries               | Settled        | -                                         |
+| 7    | SOA and apex NS not writable                  | Settled        | -                                         |
 | 8    | Beget POST for credentials                    | Open: live run | Beget                                     |
 | 9    | Order of record-level work                    | Settled        | -                                         |
 | 10   | Trust anchors                                 | Settled        | -                                         |
 | 11   | Strict settings                               | Settled        | -                                         |
 | 12   | Timeweb Cloud v2 endpoints                    | Settled        | Timeweb Cloud                             |
-| 13   | Typed views for more types                    | Open: decision | -                                         |
+| 13   | Typed views for more types                    | Settled        | -                                         |
 | 14   | Hard rule 2 outside the process               | Settled        | Selectel v2, Beget, Cloud.ru              |
 | 15   | Proxy                                         | Settled        | -                                         |
 | 16   | Private name-server addresses                 | Settled        | -                                         |
@@ -1154,19 +1154,29 @@ value and drops both when it removes or replaces it
 
 #### Open: needs the maintainer's decision
 
-Questions of policy or scope.
-
-**6.** **TXT character-string boundaries are not preserved.** Records whose meaning depends on the
-boundaries (DNS-SD attribute lists) cannot be written faithfully through this crate.
-
-**7.** **SOA and apex NS are not writable** (section 3.4). Say if a consumer needs either.
-
-**13.** **Typed views for more record types** (SSHFP, SOA) exist as canonical forms only. Typed
-structs are added on request.
+Questions of policy or scope. None open.
 
 #### Settled
 
 Decided by the maintainer or settled in the code.
+
+**6.** **TXT character-string boundaries.** Records whose meaning depends on the boundaries (DNS-SD
+attribute lists) could not be written faithfully. Settled by the maintainer on 2026-12-08: a TXT
+record that keeps its boundaries is a `RecordData` value of the kept reading, the joined form stays
+the default, and the kept reading is offered only where it was observed live (section 4.4; section
+13.3, decisions 138 and 139). The shared core is in place; which providers offer it is decided per
+provider by the observations of the design of items 6, 7 and 13.
+
+**7.** **SOA and apex NS writes** (section 3.4). Settled by the maintainer on 2026-12-08: every
+provider is studied; `get_soa` and `update_soa` with a per-field capability and a read after the
+write; the apex NS through `set_rrset` under `Expect::Matches` where the provider allows it; live
+writes at an apex only in a throwaway zone that is not delegated, or on a local server, except the
+reg.ru SOA timers (TTL and minimum) on its test zone, changed and restored (sections 3.4 and 3.10;
+section 13.3, decisions 140 to 142). The shared core is in place; every provider answers
+`Unsupported` until its piece implements what its row of the design decides.
+
+**13.** **Typed views for more record types.** Settled by the maintainer on 2026-12-08: `Soa` and
+`Sshfp` are public typed views (section 2.3; section 13.3, decision 144).
 
 **1.** **MSRV: decided by the maintainer on 2026-11-14 — 1.99** (section 13.1).
 

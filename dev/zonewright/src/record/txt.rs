@@ -1,6 +1,10 @@
 //! TXT data (design section 4.4).
 
 use super::data::Rdata;
+#[cfg(feature = "__txt_dialect")]
+use super::strings::CharacterStrings;
+#[cfg(feature = "__txt_dialect")]
+use super::text::Reading;
 use super::text::{self, Token, syntax};
 use super::wire::{self, Reader};
 use super::{RecordData, RecordError, RecordType};
@@ -9,12 +13,14 @@ use super::{RecordData, RecordError, RecordType};
 /// length octet, in 65535 octets.
 const MAX_TXT: usize = 65_279;
 /// The length of a character-string.
-const CHUNK: usize = 255;
+pub(super) const CHUNK: usize = 255;
 
 /// TXT data as one byte string: the concatenation of the record's character-strings.
 ///
 /// Where the boundaries between character-strings fall is not part of the value. The canonical
-/// text cuts the data into 255-octet chunks, each quoted, separated by one space.
+/// text cuts the data into 255-octet chunks, each quoted, separated by one space. This is the
+/// joined reading of TXT data, the default of every operation (design section 4.4);
+/// [`CharacterStrings`](crate::CharacterStrings) is the record as its strings.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Txt(Vec<u8>);
 
@@ -27,6 +33,21 @@ impl Txt {
             return Err(RecordError::TooLong);
         }
         Ok(Txt(data))
+    }
+
+    /// Joined data of character-strings, which is never over the bound: the strings of one
+    /// RDATA hold at most 65279 octets. Cut to the bound all the same, so that the call cannot
+    /// fail.
+    pub(super) fn from_joined(mut data: Vec<u8>) -> Txt {
+        data.truncate(MAX_TXT);
+        Txt(data)
+    }
+
+    /// Empty data.
+    // The inspector's fallback for a served record it cannot split (`TxtStrings::strings`).
+    #[cfg_attr(not(feature = "inspector"), allow(dead_code))]
+    pub(crate) fn empty() -> Txt {
+        Txt(Vec::new())
     }
 
     /// The data.
@@ -54,7 +75,11 @@ impl Txt {
         Rdata::Txt(self.clone()).into_data()
     }
 
-    /// Reads canonical TXT data; `NotCanonical` for raw provider text.
+    /// Reads canonical TXT data; `NotCanonical` for raw provider text. Data of the kept reading
+    /// (strings cut elsewhere than the default split, [`CharacterStrings::to_data`]) is read as
+    /// its joined value.
+    ///
+    /// [`CharacterStrings::to_data`]: crate::CharacterStrings::to_data
     pub fn from_data(data: &RecordData) -> Result<Txt, RecordError> {
         match data.rdata(RecordType::TXT)? {
             Rdata::Txt(txt) => Ok(txt),
@@ -171,6 +196,31 @@ impl TxtDialect {
         }
     }
 
+    /// Decodes provider text in the kept reading ([`TxtBoundaries::Kept`]): the strings as the
+    /// text spells them. `Presentation` reads quoted strings in the provider reading of design
+    /// section 4.1, a string over 255 octets being `None` (a client that has seen its provider
+    /// serve such a string in cuts maps it itself); `Raw` is one string, `None` over 255 octets;
+    /// `Auto` picks by the leading quote. `None`: the caller keeps the text as non-canonical
+    /// data.
+    ///
+    /// [`TxtBoundaries::Kept`]: crate::TxtBoundaries::Kept
+    // Used through `RecordData::from_provider_kept`, the extension point of the kept clients,
+    // which no client uses in this version yet.
+    #[allow(dead_code)]
+    pub(crate) fn read_strings(self, text: &str) -> Option<CharacterStrings> {
+        match self {
+            TxtDialect::Presentation => CharacterStrings::parse_as(text, Reading::Provider).ok(),
+            TxtDialect::Raw => CharacterStrings::new([text.as_bytes()]).ok(),
+            TxtDialect::Auto => {
+                if text.trim_start().starts_with('"') {
+                    TxtDialect::Presentation.read_strings(text)
+                } else {
+                    TxtDialect::Raw.read_strings(text)
+                }
+            }
+        }
+    }
+
     /// Encodes a value for the provider. `None` when this dialect cannot carry the value: in
     /// `Raw`, data that is not valid UTF-8; `Auto` is not a writing rule and always gives `None`.
     /// A client that is not known to pass other values through unchanged accepts only
@@ -228,6 +278,25 @@ mod tests {
         assert_eq!(d.read("v=spf1 -all"), Some(txt("v=spf1 -all")));
         assert_eq!(d.read(r#""broken"#), None);
         assert_eq!(d.read(r#""a""b""#), Some(txt("ab")));
+    }
+
+    #[test]
+    fn the_strings_reader_keeps_the_strings() {
+        use crate::record::CharacterStrings;
+        let kept = |parts: &[&str]| CharacterStrings::new(parts.iter().map(|p| p.as_bytes())).ok();
+        let d = TxtDialect::Presentation;
+        assert_eq!(d.read_strings(r#""a" "" "b""#), kept(&["a", "", "b"]));
+        assert_eq!(d.read_strings(r#""a""b""#), kept(&["a", "b"]));
+        assert_eq!(d.read_strings("plain"), kept(&["plain"]));
+        assert_eq!(d.read_strings("two words"), None);
+        assert_eq!(d.read_strings(&format!("\"{}\"", "a".repeat(256))), None);
+        assert_eq!(TxtDialect::Raw.read_strings("a b"), kept(&["a b"]));
+        assert_eq!(TxtDialect::Raw.read_strings(&"a".repeat(256)), None);
+        assert_eq!(
+            TxtDialect::Auto.read_strings(r#""x" "y""#),
+            kept(&["x", "y"])
+        );
+        assert_eq!(TxtDialect::Auto.read_strings("x y"), kept(&["x y"]));
     }
 
     #[test]

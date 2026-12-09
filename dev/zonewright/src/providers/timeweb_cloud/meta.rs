@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use crate::id::ProviderId;
 use crate::meta::{
-    AddedWhen, Capabilities, ConfigField, FieldKind, Preconditions, ProviderAddedRecord,
-    ProviderDefaultTtl, ProviderMeta, TtlSupport, TypeSet, ValueGuarantee,
+    AddedWhen, ApexNs, Capabilities, ConfigField, FieldKind, Preconditions, ProviderAddedRecord,
+    ProviderDefaultTtl, ProviderMeta, SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet,
+    ValueGuarantee,
 };
 use crate::record::RecordType;
 
@@ -177,4 +178,13 @@ const CAPABILITIES: Capabilities = Capabilities {
         data: Some("\"v=spf1 include:_spf.timeweb.ru ~all\""),
         when: AddedWhen::NewSubdomain,
     }],
+    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
+    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    txt_boundaries: TxtBoundarySupport::NotKept,
+    get_soa: false,
+    update_soa: false,
+    soa_fields: &[],
+    soa_fields_by_plan: &[],
+    soa_serial: SoaSerial::Unknown,
+    apex_ns: ApexNs::NotWritable,
 };

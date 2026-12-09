@@ -2650,12 +2650,13 @@ async fn google_cloud_protected_sets_send_nothing() {
                 .unwrap_err(),
             ErrorKind::UnsupportedRecordType,
         ),
+        // `Unsupported` since 0.5 (design section 3.4), `InvalidInput` before.
         (
             client
                 .set_rrset(&zone(), &apex_ns, Expect::Any)
                 .await
                 .unwrap_err(),
-            ErrorKind::InvalidInput,
+            ErrorKind::Unsupported,
         ),
         (
             client
@@ -4423,11 +4424,14 @@ async fn assumptions_steps(
     // limits of `write_content` are checked after the operation's read).
     // A name outside the zone has an error kind of its own, `NameOutsideZone`, also sent nothing.
     let refused_kind = |outcome: &Result<SetOutcome, Error>| {
+        // An apex NS write the provider does not offer is `Unsupported` since 0.5 (design section
+        // 3.4).
         matches!(outcome, Err(e) if matches!(
             e.kind(),
             ErrorKind::InvalidInput
                 | ErrorKind::UnsupportedRecordType
                 | ErrorKind::NameOutsideZone
+                | ErrorKind::Unsupported
         ))
     };
     let refused_txt = |text: &str| txt_set(refused_name.clone(), &[txt(text)]);

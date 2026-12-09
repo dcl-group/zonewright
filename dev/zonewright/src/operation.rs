@@ -25,10 +25,10 @@ use std::time::Instant;
 
 use tracing::field;
 
-use crate::error::{Error, Operation};
+use crate::error::{Error, Feature, Operation};
 use crate::name::DomainName;
 use crate::provider::Provider;
-use crate::record::{RecordType, RrSet};
+use crate::record::{RecordType, RrSet, TxtBoundaries};
 
 /// The target of the operation event.
 const TARGET: &str = "zonewright::operation";
@@ -145,6 +145,59 @@ impl<'a> Call<'a> {
             operation: Operation::SettleStaged,
             subject: Subject::Zone(zone),
         }
+    }
+
+    /// `get_soa` of `zone`: the SOA rrset at the zone's name.
+    pub(crate) fn get_soa(zone: &'a DomainName) -> Call<'a> {
+        Call {
+            operation: Operation::GetSoa,
+            subject: Subject::Rrset(zone, zone, RecordType::SOA),
+        }
+    }
+
+    /// `update_soa` of `zone`: the SOA rrset at the zone's name; the fields are not part of the
+    /// call.
+    pub(crate) fn update_soa(zone: &'a DomainName) -> Call<'a> {
+        Call {
+            operation: Operation::UpdateSoa,
+            subject: Subject::Rrset(zone, zone, RecordType::SOA),
+        }
+    }
+
+    /// The method of this call in the TXT reading `txt`, at a client that reads only the joined
+    /// one (`get_rrset_with`, `list_rrsets_with` of a client whose `txt_boundaries` is not
+    /// `Kept`). The joined reading, and for `get_rrset_with` a type other than TXT, is the
+    /// method without the reading, which `read` builds and which reports itself. The kept
+    /// reading is `Error::Unsupported` (with the feature where the operation is offered),
+    /// reported as this call, before any request.
+    pub(crate) async fn joined<P, T, M, F>(
+        self,
+        client: &P,
+        txt: TxtBoundaries,
+        read: M,
+    ) -> Result<T, Error>
+    where
+        P: Provider + ?Sized,
+        M: FnOnce() -> F,
+        F: Future<Output = Result<T, Error>>,
+    {
+        let reading = match self.subject {
+            Subject::Rrset(_, _, rtype) => txt.for_type(rtype),
+            Subject::Account | Subject::Zones(_) | Subject::Zone(_) => txt,
+        };
+        if reading == TxtBoundaries::Joined {
+            return read().await;
+        }
+        let provider = client.id();
+        let operation = self.operation;
+        let feature = client
+            .capabilities()
+            .supports(operation)
+            .then_some(Feature::TxtBoundariesKept);
+        self.observe(client, move || async move {
+            Err(Error::unsupported_for(provider, operation, feature))
+        })
+        .await
     }
 
     /// Runs the future `work` builds, the body of this method of `client`, and emits the

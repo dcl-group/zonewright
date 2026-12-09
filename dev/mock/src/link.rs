@@ -21,17 +21,21 @@
 //! zone that holds no records by then is not served (queries into it are refused). A zone removed
 //! from the provider mock keeps being served, without records.
 //!
-//! The types converted from zone-file text to wire form are A, AAAA, TXT, CNAME, NS, MX and CAA;
-//! a name inside a value must be fully qualified, with the trailing dot. A change of another type
+//! The types converted from zone-file text to wire form are A, AAAA, TXT, CNAME, NS, MX, CAA and
+//! SOA; a name inside a value must be fully qualified, with the trailing dot, and the times of an
+//! SOA are decimal seconds (`<mname> <rname> <serial> <refresh> <retry> <expire> <minimum>`, the
+//! canonical text of `zonewright`). A change of another type
 //! is skipped, and so is a value that cannot be read or whose wire form would be over 65 535
 //! octets; both are counted in [`Link::skipped`]. The other values of a set are applied. An rrset
 //! whose owner name cannot be written on the wire (a label over 63 octets, or over 255 octets in
 //! all) is skipped as a whole and counted once. The TTL of the records is the set's TTL, or
 //! [`DEFAULT_TTL`] when the provider has none.
 //!
-//! A linked zone has no SOA record, so its negative answers have an empty authority section; a
-//! test that needs one adds it with `DnsMock::add(zone, TYPE_SOA, ttl, Data::Soa { .. })`. The
-//! link never touches it.
+//! A linked zone has an SOA record only where the provider mock publishes one (a mock that keeps
+//! the SOA as zone settings publishes it with [`ZoneSoa::publish`](crate::soa::ZoneSoa::publish));
+//! otherwise its negative answers have an empty authority section, and a test that needs one adds
+//! it with `DnsMock::add(zone, TYPE_SOA, ttl, Data::Soa { .. })`, which the link then leaves alone
+//! unless the provider mock reports an SOA change of its own.
 //!
 //! The link is deterministic for tests without sleeps: [`Link::settled`] waits until what was
 //! written has reached the [`DnsMock`], and [`Link::hold`] keeps changes back until
@@ -48,8 +52,8 @@ use tokio::time::Instant;
 
 use crate::changes::{Change, ChangeSource, Changes, Published};
 use crate::dns::{
-    Data, DnsMock, Handle, TYPE_A, TYPE_AAAA, TYPE_CAA, TYPE_CNAME, TYPE_MX, TYPE_NS, TYPE_TXT,
-    encodable,
+    Data, DnsMock, Handle, TYPE_A, TYPE_AAAA, TYPE_CAA, TYPE_CNAME, TYPE_MX, TYPE_NS, TYPE_SOA,
+    TYPE_TXT, encodable,
 };
 
 /// The TTL of linked records whose provider holds none for their set.
@@ -366,6 +370,7 @@ fn type_code(rtype: &str) -> Option<u16> {
         "NS" => TYPE_NS,
         "MX" => TYPE_MX,
         "CAA" => TYPE_CAA,
+        "SOA" => TYPE_SOA,
         _ => return None,
     })
 }
@@ -393,6 +398,24 @@ fn read(rtype: u16, text: &str) -> Option<Data> {
             Some(Data::txt(&refs))
         }
         TYPE_CNAME | TYPE_NS => absolute(text).map(|name| Data::Name(name.to_owned())),
+        TYPE_SOA => {
+            // RFC 1035 section 3.3.13, in the canonical text of `zonewright`: two absolute names
+            // and five decimal numbers.
+            let fields: Vec<&str> = text.split_whitespace().collect();
+            let [mname, rname, serial, refresh, retry, expire, minimum] = fields.as_slice() else {
+                return None;
+            };
+            let number = |field: &str| field.parse::<u32>().ok();
+            Some(Data::Soa {
+                mname: absolute(mname)?.to_owned(),
+                rname: absolute(rname)?.to_owned(),
+                serial: number(serial)?,
+                refresh: number(refresh)?,
+                retry: number(retry)?,
+                expire: number(expire)?,
+                minimum: number(minimum)?,
+            })
+        }
         TYPE_MX => {
             let (preference, exchange) = text.split_once(char::is_whitespace)?;
             let preference = preference.parse::<u16>().ok()?;
@@ -583,6 +606,29 @@ mod tests {
             Some(Data::Mx(10, "mail.example.test.".into()))
         );
         assert_eq!(data(TYPE_MX, "0 ."), Some(Data::Mx(0, ".".into())));
+        assert_eq!(
+            data(
+                TYPE_SOA,
+                "ns1.example.test. hostmaster.example.test. 4294967295 7200 900 1209600 300"
+            ),
+            Some(Data::Soa {
+                mname: "ns1.example.test.".into(),
+                rname: "hostmaster.example.test.".into(),
+                serial: 4_294_967_295,
+                refresh: 7200,
+                retry: 900,
+                expire: 1_209_600,
+                minimum: 300,
+            })
+        );
+        for refused in [
+            "ns1.example.test hostmaster.example.test. 1 2 3 4 5",
+            "ns1.example.test. hostmaster.example.test. 1 2 3 4",
+            "ns1.example.test. hostmaster.example.test. 1 2h 3 4 5",
+            "ns1.example.test. hostmaster.example.test. 4294967296 2 3 4 5",
+        ] {
+            assert_eq!(data(TYPE_SOA, refused), None, "{refused}");
+        }
 
         for (rtype, text) in [
             (TYPE_A, "192.0.2"),
@@ -634,6 +680,50 @@ mod tests {
         ));
         link.settled().await;
         assert!(handle.serves("new.test"));
+        assert_eq!(link.skipped(), 0);
+    }
+
+    /// The SOA a provider mock keeps as zone settings is served, and follows its changes.
+    #[tokio::test]
+    async fn a_published_soa_is_served_and_follows_changes() {
+        use crate::soa::{SerialPolicy, ZoneSoa};
+        let mut soa = ZoneSoa::new(
+            "ns1.example.test",
+            "hostmaster.example.test",
+            SerialPolicy::Advances,
+        );
+        let mut published = Published::new();
+        soa.publish(&mut published, "example.test");
+        let source = Source {
+            changes: Changes::new(),
+            published,
+        };
+        let dns = DnsMock::start(Role::Authoritative).await;
+        let link = link(&source, &dns, LinkOptions::new());
+        let handle = dns.handle();
+        let served = |handle: &Handle| handle.rrset("example.test", TYPE_SOA);
+        assert_eq!(served(&handle).len(), 1);
+        assert_eq!(served(&handle)[0].ttl, 3600);
+        assert!(matches!(
+            served(&handle)[0].data,
+            Data::Soa { serial: 1, .. }
+        ));
+        soa.minimum = 60;
+        soa.updated(None);
+        let mut after = Published::new();
+        soa.publish(&mut after, "example.test");
+        source
+            .changes
+            .emit_diff(&source.published, &after, Origin::Api);
+        link.settled().await;
+        assert!(matches!(
+            served(&handle)[0].data,
+            Data::Soa {
+                serial: 2,
+                minimum: 60,
+                ..
+            }
+        ));
         assert_eq!(link.skipped(), 0);
     }
 

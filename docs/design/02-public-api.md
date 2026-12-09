@@ -137,8 +137,28 @@ So a set read from a provider and written back unchanged keeps its TTL in every 
 that number, the provider's default stays the default and never acquires a number, and an unstated
 TTL is left as the provider has it.
 
-`RrSet == RrSet` compares name, type, members and TTL. `RrSet::new` does not check DNS rules that
-span rrsets (CNAME next to other data, records at the apex); the provider is the judge of those.
+`RrSet == RrSet` compares name, type, members, TTL and reading of TXT data; `same_records` compares
+name, type and members. `RrSet::new` does not check DNS rules that span rrsets (CNAME next to other
+data, records at the apex); the provider is the judge of those.
+
+- `CharacterStrings`, `TxtBoundaries` — `src/record/strings.rs` (section 4.4; decision 138).
+
+A TXT record has two readings. The joined one, `TxtBoundaries::Joined`, is the default of every
+operation and of every constructor that existed in 0.4 (`Txt`, `RecordData::parse`,
+`RecordData::from_wire`): the record is its joined octets, written in 255-octet strings. The kept
+one, `TxtBoundaries::Kept`, is asked for explicitly: the record is its character-strings,
+`CharacterStrings` (at least one string, each of 0 to 255 octets, at most 65535 octets of RDATA;
+`new`, `from_txt`, `strings`, `joined`, `is_default_split`, `parse`, `to_data`, `from_data`).
+Canonical TXT text spells its strings exactly as the wire form holds them, so the text of every
+joined value is unchanged and a value of the kept reading has other cuts only where it was built or
+read in that reading.
+
+An rrset states its reading: `RrSet::txt_boundaries()` is `Kept` for a set built with
+`RrSet::new_txt_kept(name, ttl, records)`, turned with `with_txt_boundaries`, or read in the kept
+reading, and `Joined` for every other set and every other type. `RrSet::new` of TXT refuses a
+canonical member whose strings are not the default split (`RecordError::KeptStringsInJoinedSet`).
+Serde adds `"txt_boundaries": "kept"` for a kept set only, so a joined set serializes exactly as in
+0.4; a stored set may state `"joined"`.
 
 ### 2.3 Typed records
 
@@ -152,8 +172,15 @@ TLSA are fixed by their RFCs, so these structs are exhaustive.
 - `Caa` — `src/record/caa.rs`.
 - `Tlsa` — `src/record/tlsa.rs`.
 - `Svcb`, `SvcParam` — `src/record/svcb.rs`.
+- `Soa`, and the fields of a zone's SOA for `get_soa` and `update_soa`, `SoaFields` (each field
+  optional, the TTL of the SOA rrset among them) and `SoaField` — `src/record/soa.rs` (section 3.10;
+  decisions 140 and 144).
+- `Sshfp` — `src/record/sshfp.rs` (decision 144).
 
-Each has `to_data` and `from_data`. `SvcParam` is `#[non_exhaustive]`.
+Each has `to_data` and `from_data`. `SvcParam` is `#[non_exhaustive]`. `Soa`, `SoaFields`,
+`SoaField` and `Sshfp` are exhaustive, like the other typed records: RFC 1035 and RFC 4255 fix their
+fields. `Sshfp` checks neither the length of the fingerprint against its type nor the numbers, as
+`Tlsa`.
 
 `to_data` fails only for field values that have no valid encoding (a CAA tag with a character that
 is not an ASCII letter or digit, duplicate SVCB parameter keys, data too long). `from_data` fails
@@ -208,7 +235,7 @@ configuration form or decide what to offer for a provider whose client is not co
 
 - `ProviderMeta`, `ConfigField`, `FieldKind`, `JsonShape`, `FieldConstraint`, `Capabilities`,
   `TypeSet`, `Preconditions`, `TtlSupport`, `ProviderDefaultTtl`, `ValueGuarantee`,
-  `ProviderAddedRecord`, `AddedWhen` — `src/meta.rs`.
+  `ProviderAddedRecord`, `AddedWhen`, `TxtBoundarySupport`, `SoaSerial`, `ApexNs` — `src/meta.rs`.
 - `Operation` — `src/error.rs`.
 
 What the metadata gives an application that generates its account form (section 13.3, decisions 115
@@ -231,6 +258,15 @@ to 118 and 120):
   application reads the name after a create and removes what it does not want. Empty for every
   provider but Timeweb Cloud, whose new subdomains get the TXT record
   `v=spf1 include:_spf.timeweb.ru ~all` (section 13.3, decisions 129 and 131).
+- The record-level extras of 0.5 (decisions 139 to 142): `txt_boundaries`
+  (`TxtBoundarySupport::Kept` where the provider was seen to store, list and serve character-strings
+  as written, else `NotKept`); `get_soa` and `update_soa`; `soa_fields`, the fields `update_soa`
+  changes (empty exactly where `update_soa` is false), and `soa_fields_by_plan`, those of them the
+  provider takes on some plans only; `soa_serial`, who moves the serial (`Provider`, `Application`,
+  `Unknown`); and `apex_ns`, whether `set_rrset` writes the NS rrset at the zone apex
+  (`NotWritable`, `Writable`, `WritableKeepingProviderServers`).
+  `Capabilities::can_update_soa(field)` and `keeps_txt_boundaries()` answer for every variant of the
+  version. A conformance test holds the values of every provider to a table with the reason.
 - Every `#[non_exhaustive]` enum here documents, under "Unknown variants", how an application reads
   a variant added by a later version.
 
@@ -249,11 +285,13 @@ provider without record-level operations in this crate (acme-dns, Beget) has `li
 and so on. They are the same whether or not the provider's feature is enabled.
 
 An unsupported operation is reported in exactly one way:
-`Err(Error::Unsupported { provider, operation })`, or
+`Err(Error::Unsupported { provider, operation, feature: None })`, or
 `Err(Error::UnsupportedRecordType { provider, rtype })` for a type outside `record_types` or a write
-to a read-only type. Both are returned before any network request. A client never panics on an
-unsupported call and never answers it with a success value. A conformance test calls every operation
-whose capability flag is false and asserts the error and zero requests (section 12.3).
+to a read-only type. An unsupported part of an offered operation (the kept reading of TXT, a write
+of the apex NS rrset, an SOA field) is `Error::Unsupported` with `feature: Some(Feature::…)`. Both
+are returned before any network request. A client never panics on an unsupported call and never
+answers it with a success value. A conformance test calls every operation whose capability flag is
+false and asserts the error and zero requests (section 12.3).
 
 ### 2.6 The provider trait
 
@@ -272,11 +310,25 @@ with a default body is not a breaking change; adding a required method is (secti
 
 - `Expect`, `SetOutcome`, `DeleteOutcome`, `AddOutcome`, `RemoveOutcome`, `CheckReport`,
   `ZoneCheck`, `ZoneInfo`, `ZoneListing`, `SkippedRrset`, `SkipReason` — `src/provider.rs`.
+
+The methods with a default body added in 0.5: `get_rrset_with(zone, name, rtype, txt)` and
+`list_rrsets_with(zone, txt)`, the reads in a given reading of TXT, whose defaults call `get_rrset`
+and `list_rrsets` for `TxtBoundaries::Joined` (and for a type other than TXT) and refuse `Kept` with
+`Error::Unsupported` (feature `TxtBoundariesKept`); `get_soa(zone) -> SoaFields` and
+`update_soa(zone, &SoaFields) -> SetOutcome` (section 3.10), whose defaults are
+`Error::Unsupported`. `set_rrset` and `delete_rrset` keep their signatures: the reading of a write
+is that of its `RrSet` (for `delete_rrset`, of `Expect::Matches`). Every client of the crate
+implements all four in its `impl Provider`, through the operation event (section 5.6): a client that
+reads only the joined reading answers the two reads through `Call::…(..).joined`, which reports a
+refused kept reading as the operation.
+
 - `StopSignal`, `Stoppable` — `src/stop.rs` (section 3.9; decision 137). `StopSignal::new`,
   `StopSignal::after(Duration)`, `within(&self, Duration)`, `with_grace(&self, Duration)`,
   `stop(&self)`, `is_stopped`, `remaining`, `grace`; `Stoppable::new(&P, StopSignal)`, `client`,
-  `stop_signal`, and `impl Provider for Stoppable<'_, P>`, which forwards all ten methods inside the
-  stop's scope. A free constructor rather than a provided method of `Provider`, so that no name can
+  `stop_signal`, and `impl Provider for Stoppable<'_, P>`, which forwards all fourteen methods that
+  take arguments, and `id` and `capabilities`, inside the stop's scope; a conformance test reads the
+  trait and both wrappers (`AnyProvider`, `Stoppable`) and fails on a method one of them leaves to
+  the default. A free constructor rather than a provided method of `Provider`, so that no name can
   collide with a method of another trait an application has in scope. Only `std::time::Duration`
   appears in the signatures; the deadline is kept on `tokio`'s clock.
 
@@ -405,10 +457,14 @@ Rules that hold for every provider module:
 
 ### 2.9 Errors
 
-- `Error`, `ErrorKind`, `Operation`, `ProviderCode`, `StopCause` — `src/error.rs`. A call ended by
-  its `StopSignal` is `Error::Stopped { cause, unsettled, detail, maybe_applied }`, kind `stopped`,
-  retryable; `Error::stop_cause()` and the constructor `Error::stopped(cause, unsettled, detail)`
-  (section 3.9).
+- `Error`, `ErrorKind`, `Operation`, `ProviderCode`, `StopCause`, `Feature` — `src/error.rs`.
+  `Error::Unsupported` has a field `feature: Option<Feature>` (`TxtBoundariesKept`, `ApexNs`,
+  `SoaField(field)`) for a part of an offered operation, read with `Error::unsupported_feature()`
+  and built with `Error::unsupported_for(provider, operation, feature)`; its `Display` names the
+  feature (decision 143). `Operation` has `GetSoa` and `UpdateSoa` (`get_soa`, `update_soa`). A call
+  ended by its `StopSignal` is `Error::Stopped { cause, unsettled, detail, maybe_applied }`, kind
+  `stopped`, retryable; `Error::stop_cause()` and the constructor
+  `Error::stopped(cause, unsettled, detail)` (section 3.9).
 - `Detail` — `src/redact.rs`.
 
 Properties:

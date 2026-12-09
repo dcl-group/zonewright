@@ -809,9 +809,15 @@ mod tests {
     type Shared = Arc<Mutex<Store>>;
 
     fn decode(text: &str) -> Option<Txt> {
-        // Text starting with "!" stands for a value the client's dialect cannot decode.
+        // Text starting with "!" stands for a value the client's dialect cannot decode; text
+        // starting with a quote, for a record another writer stored in character-strings of its
+        // own, read in the joined reading as every client reads TXT for this layer.
         if text.starts_with('!') {
             None
+        } else if text.starts_with('"') {
+            crate::record::CharacterStrings::parse(text)
+                .ok()
+                .map(|strings| strings.joined())
         } else {
             Txt::new(text.as_bytes()).ok()
         }
@@ -1132,6 +1138,13 @@ mod tests {
             check_and_list_zones_cancel_safe: true,
             staged_changes: false,
             provider_added_records: &[],
+            txt_boundaries: crate::meta::TxtBoundarySupport::NotKept,
+            get_soa: false,
+            update_soa: false,
+            soa_fields: &[],
+            soa_fields_by_plan: &[],
+            soa_serial: crate::meta::SoaSerial::Unknown,
+            apex_ns: crate::meta::ApexNs::NotWritable,
         }
     }
 
@@ -2055,5 +2068,35 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Protocol);
+    }
+
+    /// The value layer reads TXT in the joined reading: a foreign record whose strings are cut
+    /// elsewhere than the crate cuts them is its joined value. Adding that value finds it there;
+    /// removing it removes every record whose joined value it is, and no other; a foreign record
+    /// of another value keeps its strings (design section 2.4 of the 0.5 changes, decision 9).
+    #[tokio::test]
+    async fn foreign_records_of_other_cuts_are_their_joined_values() {
+        for shape in SHAPES {
+            let env = Env::new(shape);
+            env.seed("\"tok\" \"en\"", 600);
+            env.seed("\"other\" \"value\"", 600);
+            assert_eq!(
+                env.add(&txt("token"), None).await.unwrap(),
+                AddOutcome::AlreadyPresent,
+                "{shape:?}"
+            );
+            if shape != Shape::ValueCalls {
+                // A second record of the same joined value, cut differently.
+                env.seed("token", 600);
+            }
+            let removed = env.remove(&txt("token")).await.unwrap();
+            assert_eq!(removed, RemoveOutcome::Removed, "{shape:?}");
+            assert_eq!(env.texts(), ["\"other\" \"value\""], "{shape:?}");
+            assert_eq!(
+                env.remove(&txt("token")).await.unwrap(),
+                RemoveOutcome::NotPresent,
+                "{shape:?}"
+            );
+        }
     }
 }

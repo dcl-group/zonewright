@@ -8,6 +8,37 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ### Added
 
+- TXT records as their character-strings, on request (the kept reading; design section 4.4,
+  decisions 138 and 139). `CharacterStrings` (`new`, `from_txt`, `strings`, `joined`,
+  `is_default_split`, `parse`, `to_data`, `from_data`) and `TxtBoundaries` (`Joined`, the default of
+  every operation, and `Kept`). `RrSet::new_txt_kept`, `RrSet::txt_boundaries`,
+  `RrSet::with_txt_boundaries`; a set of the kept reading serializes with
+  `"txt_boundaries": "kept"`. `Provider::get_rrset_with` and `Provider::list_rrsets_with` read in a
+  given reading; `set_rrset` and `delete_rrset` write and compare in the reading of their set and
+  `Expect::Matches`. `Capabilities::txt_boundaries` (`TxtBoundarySupport`) says where the kept
+  reading is offered: in this version no provider offers it yet, and every kept call is
+  `Error::Unsupported` before any request. The inspector compares an `Expectation` of the kept
+  reading (`Expectation::txt_boundaries`, `with_txt_boundaries`) with the strings each record was
+  served in (`TxtStrings::strings`). `RecordError::KeptStringsInJoinedSet`.
+- The SOA of a zone: `Provider::get_soa(zone) -> SoaFields` and
+  `Provider::update_soa(zone, &SoaFields) -> SetOutcome`, which changes the named fields only,
+  answers `Unchanged` when they already hold, checks a named serial in serial-number arithmetic (RFC
+  1982), reads the fields again after the write and reports a field the provider did not take as
+  `Error::Rejected` with `maybe_applied` true (design section 3.10, decisions 140 and 141).
+  Serialized with every write at the zone's name; stoppable at the safe points of a write.
+  `SoaFields`, `SoaField`, `Operation::GetSoa`, `Operation::UpdateSoa`, and the capabilities
+  `get_soa`, `update_soa`, `soa_fields`, `soa_fields_by_plan` and `soa_serial` (`SoaSerial`). In
+  this version every provider answers `Error::Unsupported`; the providers are added one by one.
+- `Capabilities::apex_ns` (`ApexNs`): whether `set_rrset` writes the NS rrset at the zone apex, and
+  then only under `Expect::Matches` (decision 142). No provider writes it yet.
+- `Feature` and the field `feature` of `Error::Unsupported`, for a part of an offered operation that
+  a provider does not offer (the kept reading, an apex NS write, an SOA field), with
+  `Error::unsupported_for` and `Error::unsupported_feature`; `Display` names the feature.
+- Typed views for SOA and SSHFP: `Soa` and `Sshfp`, with `to_data` and `from_data` (decision 144).
+- `zonewright-mock`: the link converts SOA records, and `soa::ZoneSoa` (with `SerialPolicy`) keeps
+  the SOA of a zone as zone settings for the mocks of providers that keep it so, published as a
+  record for the link.
+
 - A cooperative stop for every call of every client: `StopSignal` (a signal, an optional deadline
   given as a `Duration`, an optional grace period; `new`, `after`, `within`, `with_grace`, `stop`,
   `is_stopped`, `remaining`, `grace`; clones share the signal) and the view `Stoppable<'_, P>`
@@ -69,6 +100,18 @@ All notable changes to this crate are recorded in this file. The format follows
   settled with what the runs of 2026-12-08 observed).
 
 ### Changed
+
+- Breaking: a `set_rrset` of the NS rrset at the zone apex is `Error::Unsupported` with the feature
+  `ApexNs` instead of `Error::InvalidInput` at every provider whose `Capabilities::apex_ns` is
+  `NotWritable`, which is every provider in this version. Where a later version makes it writable,
+  `Expect::Any` and `Expect::Absent` stay `Error::InvalidInput`. A `delete_rrset` of it stays
+  `Error::InvalidInput`.
+- Canonical TXT text spells its character-strings as the wire form holds them, and
+  `RecordData::to_wire` encodes those strings. The text and the wire form of every value of the
+  joined reading are unchanged; only values built or read in the kept reading have other cuts.
+- `Stoppable` and `AnyProvider` forward the four new methods of `Provider`; an application's own
+  forwarding wrapper answers them with the trait's defaults until it forwards them too.
+- `RrSet`'s `==` also compares the reading of TXT data; `same_records` does not.
 
 - nic.ru boxes the work of each call (one allocation per call). Without the box, an application's
   `async fn` that awaited a nic.ru write through `Stoppable`, or joined the reads and writes of a

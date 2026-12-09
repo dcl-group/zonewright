@@ -2,14 +2,19 @@
 //!
 //! Record values are carried as zone-file text (RFC 1035 section 5) in one canonical spelling
 //! per type, so a value read from a provider and a value seen on the wire compare equal exactly
-//! when they are the same record. Typed views exist for TXT, MX, SRV, CAA, TLSA and SVCB/HTTPS.
+//! when they are the same record. Typed views exist for TXT, MX, SRV, CAA, TLSA, SVCB/HTTPS, SOA
+//! and SSHFP. A TXT record is read as its joined value by default and as its character-strings
+//! on request ([`TxtBoundaries`], [`CharacterStrings`]).
 
 mod caa;
 mod data;
 mod mx;
 mod rrset;
 mod rtype;
+mod soa;
 mod srv;
+mod sshfp;
+mod strings;
 mod svcb;
 mod text;
 mod tlsa;
@@ -25,7 +30,13 @@ pub use rrset::RrSet;
 #[cfg(feature = "__rrsets")]
 pub(crate) use rrset::singleton;
 pub use rtype::RecordType;
+pub use soa::{Soa, SoaField, SoaFields};
 pub use srv::Srv;
+pub use sshfp::Sshfp;
+// The inspector refuses a joined expectation with a value of the kept reading.
+#[cfg(feature = "inspector")]
+pub(crate) use strings::is_joined_text;
+pub use strings::{CharacterStrings, TxtBoundaries};
 pub use svcb::{SvcParam, Svcb};
 pub use tlsa::Tlsa;
 pub use ttl::{RrsetTtl, Ttl};
@@ -72,4 +83,9 @@ pub enum RecordError {
     /// An operation that needs canonical data got raw provider text.
     #[error("the record data is not in canonical form")]
     NotCanonical,
+    /// [`RrSet::new`] of TXT got a canonical member whose character-strings are not the default
+    /// split of its joined value: a record of the kept reading, which only a set of that reading
+    /// holds ([`RrSet::new_txt_kept`], [`TxtBoundaries`]).
+    #[error("a TXT record with its own character-strings belongs in a set of the kept reading")]
+    KeptStringsInJoinedSet,
 }

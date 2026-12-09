@@ -14,9 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use zonewright::{
-    AddedWhen, AnyProvider, CheckReport, Detail, DomainName, Error, ErrorKind, Expect,
-    FieldConstraint, FieldKind, JsonShape, Operation, Preconditions, Provider, ProviderDefaultTtl,
-    ProviderId, RecordData, RecordType, RrSet, RrsetTtl, Ttl, TtlSupport, Txt, TypeSet,
+    AddedWhen, AnyProvider, ApexNs, CharacterStrings, CheckReport, Detail, DomainName, Error,
+    ErrorKind, Expect, Feature, FieldConstraint, FieldKind, JsonShape, Operation, Preconditions,
+    Provider, ProviderDefaultTtl, ProviderId, RecordData, RecordType, RrSet, RrsetTtl, SoaField,
+    SoaFields, SoaSerial, Ttl, TtlSupport, Txt, TxtBoundaries, TxtBoundarySupport, TypeSet,
     ValueGuarantee, ZoneCheck,
 };
 
@@ -516,6 +517,279 @@ fn capabilities_are_consistent() {
         if caps.preconditions == Preconditions::Atomic && caps.set_rrset {
             assert!(caps.atomic_rrset_write, "{id}");
         }
+        // Design 2.5: the record-level extras of 0.5.
+        assert_eq!(
+            caps.update_soa,
+            !caps.soa_fields.is_empty(),
+            "{id}: update_soa exactly where soa_fields is not empty"
+        );
+        for field in caps.soa_fields_by_plan {
+            assert!(caps.soa_fields.contains(field), "{id}: {field} by plan");
+        }
+        if caps.update_soa {
+            assert!(caps.get_soa, "{id}: update_soa reads the SOA first");
+        }
+        if caps.apex_ns.is_writable() {
+            assert!(
+                caps.set_rrset && caps.get_rrset && caps.can_write(RecordType::NS),
+                "{id}: an apex NS write is a set_rrset of NS under Matches"
+            );
+        }
+        if caps.keeps_txt_boundaries() {
+            assert!(caps.get_rrset && caps.can_read(RecordType::TXT), "{id}");
+        }
+    }
+}
+
+/// The record-level extras of each provider (design sections 2.6 and 3.6): whether TXT records
+/// are offered in the kept reading, `get_soa`, the SOA fields `update_soa` changes and those of
+/// them that depend on the account's plan, who moves the serial, and whether the apex NS rrset is
+/// written. Written out, so that a change is deliberate; the piece that implements a provider
+/// changes its row together with the reason.
+///
+/// (id, kept TXT, get_soa, soa_fields, soa_fields_by_plan, soa_serial, apex NS)
+type Extras = (
+    ProviderId,
+    TxtBoundarySupport,
+    bool,
+    &'static [SoaField],
+    &'static [SoaField],
+    SoaSerial,
+    ApexNs,
+);
+
+/// Every provider: not offered by this version of its client yet (the per-provider pieces of
+/// design section 8 implement them and change the row), the serial not stated yet.
+const EXTRAS: &[Extras] = &[
+    (
+        ProviderId::AcmeDns,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::AzureDns,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Beget,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::CloudRu,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Cloudflare,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Desec,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::DigitalOcean,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Dnsimple,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::EdgeCenter,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Gandi,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Gcore,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::GoogleCloud,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Hetzner,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Nicru,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Ovh,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Porkbun,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Regru,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Rfc2136,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Route53,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::SelectelV2,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::TimewebCloud,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::VkCloud,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::Yandex360,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+    (
+        ProviderId::YandexCloud,
+        TxtBoundarySupport::NotKept,
+        false,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
+];
+
+#[test]
+fn record_level_extras_are_the_listed_ones() {
+    assert_eq!(EXTRAS.len(), ProviderId::ALL.len());
+    for &(id, txt, get_soa, fields, by_plan, serial, apex) in EXTRAS {
+        let caps = &id.meta().capabilities;
+        assert_eq!(caps.txt_boundaries, txt, "{id}");
+        assert_eq!(caps.get_soa, get_soa, "{id}");
+        assert_eq!(caps.soa_fields, fields, "{id}");
+        assert_eq!(caps.soa_fields_by_plan, by_plan, "{id}");
+        assert_eq!(caps.soa_serial, serial, "{id}");
+        assert_eq!(caps.apex_ns, apex, "{id}");
     }
 }
 
@@ -1342,7 +1616,25 @@ fn config_deserializes(
 
 // ---- Behavior agrees with capabilities ---------------------------------------------------------
 
-const OPERATIONS: [Operation; 8] = [
+/// Every operation a client implements in its `impl Provider` block (design section 5.6); the
+/// two of staged changes are nic.ru's alone.
+const OPERATIONS: [Operation; 10] = [
+    Operation::Check,
+    Operation::ListZones,
+    Operation::ListRrsets,
+    Operation::GetRrset,
+    Operation::SetRrset,
+    Operation::DeleteRrset,
+    Operation::AddTxtValue,
+    Operation::RemoveTxtValue,
+    Operation::GetSoa,
+    Operation::UpdateSoa,
+];
+
+/// The operations whose absence asks a provider's test file for a test of its own
+/// (`<id>_unsupported_operations_send_nothing`); the SOA operations are covered for every
+/// provider here (`unsupported_operations_return_unsupported`).
+const BASE_OPERATIONS: [Operation; 8] = [
     Operation::Check,
     Operation::ListZones,
     Operation::ListRrsets,
@@ -1384,6 +1676,17 @@ async fn call(client: &AnyProvider, op: Operation) -> Result<(), Error> {
             .map(drop),
         Operation::RemoveTxtValue => client
             .remove_txt_value(&zone, &name, &value)
+            .await
+            .map(drop),
+        Operation::GetSoa => client.get_soa(&zone).await.map(drop),
+        Operation::UpdateSoa => client
+            .update_soa(
+                &zone,
+                &SoaFields {
+                    minimum: Some(300),
+                    ..SoaFields::default()
+                },
+            )
             .await
             .map(drop),
         _ => panic!("unknown operation {op}"),
@@ -1441,6 +1744,132 @@ async fn unsupported_operations_return_unsupported() {
                 other => panic!("{id} {op}: expected Unsupported, got {other:?}"),
             }
             assert_untouched(&format!("{id} {op}"));
+        }
+        refused_parts_send_nothing(&client, id).await;
+        assert_untouched(&format!("{id}: the parts of operations it does not offer"));
+    }
+}
+
+/// The parts of offered operations a provider does not offer are refused before any request:
+/// the kept reading of TXT, a write of the apex NS rrset, an SOA field (design sections 2.4, 3.3
+/// and 3.8).
+async fn refused_parts_send_nothing(client: &AnyProvider, id: ProviderId) {
+    let caps = client.capabilities();
+    let zone = dn("example.org");
+    let name = dn("_acme-challenge.example.org");
+    let feature_of = |e: &Error, op: Operation| match e {
+        Error::Unsupported {
+            provider,
+            operation,
+            feature,
+            ..
+        } => {
+            assert_eq!(*provider, id);
+            assert_eq!(*operation, op, "{id}");
+            *feature
+        }
+        other => panic!("{id} {op}: expected Unsupported, got {other:?}"),
+    };
+    let kept_feature = |op: Operation| caps.supports(op).then_some(Feature::TxtBoundariesKept);
+    if !caps.keeps_txt_boundaries() {
+        let kept = RrSet::new_txt_kept(
+            name.clone(),
+            None,
+            [CharacterStrings::new(["a", "b"]).unwrap()],
+        )
+        .unwrap();
+        let e = client
+            .get_rrset_with(&zone, &name, RecordType::TXT, TxtBoundaries::Kept)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            feature_of(&e, Operation::GetRrset),
+            kept_feature(Operation::GetRrset)
+        );
+        let e = client
+            .list_rrsets_with(&zone, TxtBoundaries::Kept)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            feature_of(&e, Operation::ListRrsets),
+            kept_feature(Operation::ListRrsets)
+        );
+        if caps.set_rrset && caps.can_write(RecordType::TXT) {
+            let e = client
+                .set_rrset(&zone, &kept, Expect::Any)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                feature_of(&e, Operation::SetRrset),
+                Some(Feature::TxtBoundariesKept)
+            );
+        }
+        if caps.delete_rrset && caps.can_write(RecordType::TXT) {
+            let e = client
+                .delete_rrset(&zone, &name, RecordType::TXT, Expect::Matches(&kept))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                feature_of(&e, Operation::DeleteRrset),
+                Some(Feature::TxtBoundariesKept)
+            );
+        }
+    }
+    if caps.set_rrset && caps.can_write(RecordType::NS) {
+        let apex = RrSet::new(
+            zone.clone(),
+            RecordType::NS,
+            None,
+            [RecordData::parse(RecordType::NS, "ns1.example.net.").unwrap()],
+        )
+        .unwrap();
+        if caps.apex_ns.is_writable() {
+            for expect in [Expect::Any, Expect::Absent] {
+                let e = client.set_rrset(&zone, &apex, expect).await.unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::InvalidInput, "{id}");
+            }
+        } else {
+            let e = client
+                .set_rrset(&zone, &apex, Expect::Matches(&apex))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                feature_of(&e, Operation::SetRrset),
+                Some(Feature::ApexNs),
+                "{id}"
+            );
+        }
+        if caps.delete_rrset {
+            let e = client
+                .delete_rrset(&zone, &zone, RecordType::NS, Expect::Matches(&apex))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{id}");
+        }
+    }
+    if caps.update_soa {
+        let host = zonewright::TargetName::parse("ns9.example.net.").unwrap();
+        for field in SoaField::ALL {
+            if caps.soa_fields.contains(&field) {
+                continue;
+            }
+            let mut update = SoaFields::default();
+            match field {
+                SoaField::Mname => update.mname = Some(host.clone()),
+                SoaField::Rname => update.rname = Some(host.clone()),
+                SoaField::Serial => update.serial = Some(1),
+                SoaField::Refresh => update.refresh = Some(3600),
+                SoaField::Retry => update.retry = Some(600),
+                SoaField::Expire => update.expire = Some(604_800),
+                SoaField::Minimum => update.minimum = Some(300),
+                SoaField::Ttl => update.ttl = Some(RrsetTtl::from_secs(3600).unwrap()),
+            }
+            let e = client.update_soa(&zone, &update).await.unwrap_err();
+            assert_eq!(
+                feature_of(&e, Operation::UpdateSoa),
+                Some(Feature::SoaField(field)),
+                "{id}"
+            );
         }
     }
 }
@@ -1753,6 +2182,11 @@ fn any_provider_futures_are_send(client: &AnyProvider, zone: &DomainName, value:
     send(client.add_txt_value(zone, zone, value, None));
     send(client.remove_txt_value(zone, zone, value));
     send(client.delete_rrset(zone, zone, RecordType::A, Expect::Absent));
+    send(client.list_rrsets_with(zone, TxtBoundaries::Kept));
+    send(client.get_rrset_with(zone, zone, RecordType::TXT, TxtBoundaries::Kept));
+    send(client.get_soa(zone));
+    let update = SoaFields::default();
+    send(client.update_soa(zone, &update));
 }
 
 /// The trait can be implemented outside the crate with the public constructors alone, and its
@@ -1873,6 +2307,8 @@ fn error_kind_identifiers_are_stable() {
         "delete_rrset",
         "add_txt_value",
         "remove_txt_value",
+        "get_soa",
+        "update_soa",
     ];
     for (op, text) in OPERATIONS.iter().zip(ops) {
         assert_eq!(op.to_string(), text);
@@ -2292,12 +2728,107 @@ fn provider_methods_emit_the_operation_event() {
                 Some(_) => {}
             }
         }
+        // The two methods with a TXT reading report as the operation they read for: through
+        // `Call::<operation>(..).observe` where the client offers the kept reading, through
+        // `Call::<operation>(..).joined` (the joined reading is the method without one, the kept
+        // one refused) where it does not.
+        let kept = id.meta().capabilities.keeps_txt_boundaries();
+        for (method, operation) in [
+            ("get_rrset_with", "get_rrset"),
+            ("list_rrsets_with", "list_rrsets"),
+        ] {
+            let ok = methods.get(method).is_some_and(|body| {
+                let body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+                body.contains(&format!("Call::{operation}("))
+                    && if kept {
+                        body.contains(".observe(self,")
+                    } else {
+                        body.contains(".joined(self,")
+                    }
+            });
+            if !ok {
+                missing.push(format!(
+                    "{}: fn {method} does not run through Call::{operation}(..).{}",
+                    path.display(),
+                    if kept {
+                        "observe(self, ..)"
+                    } else {
+                        "joined(self, ..)"
+                    }
+                ));
+            }
+        }
     }
     let forward = std::fs::read_to_string(manifest_dir().join("src/providers/mod.rs")).unwrap();
     if forward.contains("Call::") {
         missing.push("src/providers/mod.rs: AnyProvider must not emit an event of its own".into());
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+/// The names of the methods of the trait `Provider`, read from its source.
+fn trait_methods() -> BTreeSet<String> {
+    let text = std::fs::read_to_string(manifest_dir().join("src/provider.rs")).unwrap();
+    let start = text.find("pub trait Provider").unwrap();
+    let end = start + text[start..].find("\n}\n").unwrap();
+    text[start..end]
+        .lines()
+        .filter_map(|line| line.strip_prefix("    fn "))
+        .filter_map(|rest| rest.split(['(', '<']).next())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The names of the methods of the block that starts with the line `header`.
+fn block_methods(path: &str, header: &str) -> BTreeSet<String> {
+    let text = std::fs::read_to_string(manifest_dir().join(path)).unwrap();
+    let start = text
+        .find(header)
+        .unwrap_or_else(|| panic!("{path}: no {header}"));
+    let end = start + text[start..].find("\n}\n").unwrap();
+    text[start..end]
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("    async fn ")
+                .or_else(|| line.strip_prefix("    fn "))
+        })
+        .filter_map(|rest| rest.split(['(', '<']).next())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `AnyProvider` and `Stoppable` forward every method of the trait (design section 2.6): a
+/// method left to the trait's default would answer `Unsupported`, or read joined, whatever the
+/// client offers.
+#[test]
+fn the_wrappers_forward_every_method_of_the_trait() {
+    let methods = trait_methods();
+    for name in [
+        "get_rrset_with",
+        "list_rrsets_with",
+        "get_soa",
+        "update_soa",
+    ] {
+        assert!(methods.contains(name), "{name}");
+    }
+    assert_eq!(methods.len(), 16, "{methods:?}");
+    // `capabilities` has a default that reads the forwarded `id`.
+    let forwarded: BTreeSet<String> = methods
+        .iter()
+        .filter(|name| *name != "capabilities")
+        .cloned()
+        .collect();
+    for (path, header) in [
+        ("src/providers/mod.rs", "impl Provider for AnyProvider {"),
+        (
+            "src/stop.rs",
+            "impl<P: Provider> Provider for Stoppable<'_, P> {",
+        ),
+    ] {
+        let block = block_methods(path, header);
+        let missing: Vec<_> = forwarded.difference(&block).collect();
+        assert!(missing.is_empty(), "{path}: {missing:?}");
+    }
 }
 
 #[test]
@@ -2364,7 +2895,7 @@ fn provider_test_files_define_the_required_tests() {
             required.extend(["name_outside_zone_sends_nothing", "writes_are_sent_once"]);
         }
         // Design 2.5: an unsupported operation is `Unsupported` before any request.
-        if OPERATIONS.iter().any(|&op| !caps.supports(op)) {
+        if BASE_OPERATIONS.iter().any(|&op| !caps.supports(op)) {
             required.push("unsupported_operations_send_nothing");
         }
         // Design 3.8 and 12.3: a client that caches zone identifiers tests a stale one. Whether
@@ -2400,6 +2931,33 @@ fn provider_test_files_define_the_required_tests() {
         }
         if caps.list_rrsets {
             required.push("listing_reports_skipped_sets");
+        }
+        // Design 2.7: a provider that offers the kept reading tests it, with the forms not seen
+        // at the provider and the forms another writer stores.
+        if caps.keeps_txt_boundaries() {
+            required.extend([
+                "kept_txt_round_trip",
+                "kept_txt_refuses_unseen_forms",
+                "kept_read_of_foreign_forms",
+            ]);
+        }
+        // Design 3.10: the SOA and the apex NS rrset, each against its mock, and the mock twin
+        // of the apex test of a live run.
+        if caps.get_soa {
+            required.push("get_soa");
+        }
+        if caps.update_soa {
+            required.extend([
+                "update_soa_fields",
+                "update_soa_refusals",
+                "update_soa_read_back",
+            ]);
+        }
+        if caps.apex_ns.is_writable() {
+            required.push("apex_ns_replace");
+        }
+        if caps.update_soa || caps.apex_ns.is_writable() {
+            required.push("apex_steps_hold_against_the_mock");
         }
         let path = manifest_dir()
             .join("tests")

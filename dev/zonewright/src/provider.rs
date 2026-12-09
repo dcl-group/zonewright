@@ -2,11 +2,11 @@
 
 use std::future::Future;
 
-use crate::error::{Error, Operation};
+use crate::error::{Error, Feature, Operation};
 use crate::id::ProviderId;
 use crate::meta::Capabilities;
 use crate::name::DomainName;
-use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
+use crate::record::{RecordType, RrSet, RrsetTtl, SoaFields, Txt, TxtBoundaries};
 use crate::redact::Detail;
 use crate::staged::{Resolution, Settled, StagedState};
 
@@ -14,7 +14,9 @@ use crate::staged::{Resolution, Settled, StagedState};
 ///
 /// [`Provider::id`] and [`Provider::check`] are the only methods without a default body. Every
 /// other method has a default that returns [`Error::Unsupported`] for its operation, so a client
-/// implements exactly what its [`Capabilities`] announce. Implementations write `async fn`; the
+/// implements exactly what its [`Capabilities`] announce; the defaults of
+/// [`Provider::get_rrset_with`] and [`Provider::list_rrsets_with`] call `get_rrset` and
+/// `list_rrsets` for the joined reading and refuse the kept one. Implementations write `async fn`; the
 /// declared futures are `Send` by contract. There is no `dyn Provider`: the set of providers is
 /// dispatched through [`AnyProvider`](crate::AnyProvider).
 ///
@@ -89,7 +91,8 @@ pub trait Provider: Send + Sync {
         async move { Err(Error::unsupported(provider, Operation::ListZones)) }
     }
 
-    /// Every rrset of the zone, of every type the provider reports.
+    /// Every rrset of the zone, of every type the provider reports. TXT rrsets are of the joined
+    /// reading ([`TxtBoundaries::Joined`]).
     fn list_rrsets(
         &self,
         zone: &DomainName,
@@ -97,6 +100,28 @@ pub trait Provider: Send + Sync {
         let _ = zone;
         let provider = self.id();
         async move { Err(Error::unsupported(provider, Operation::ListRrsets)) }
+    }
+
+    /// `list_rrsets` in the given TXT reading; every TXT rrset of a kept listing is of the kept
+    /// reading ([`RrSet::txt_boundaries`]). [`TxtBoundaries::Joined`] is `list_rrsets`.
+    /// [`TxtBoundaries::Kept`] is [`Error::Unsupported`] (operation `ListRrsets`, feature
+    /// [`Feature::TxtBoundariesKept`]) before any request where
+    /// [`Capabilities::txt_boundaries`] is not
+    /// [`TxtBoundarySupport::Kept`](crate::TxtBoundarySupport::Kept).
+    ///
+    /// The default body calls `list_rrsets` for `Joined` and answers `Kept` with that error.
+    fn list_rrsets_with(
+        &self,
+        zone: &DomainName,
+        txt: TxtBoundaries,
+    ) -> impl Future<Output = Result<ZoneListing, Error>> + Send {
+        async move {
+            if txt == TxtBoundaries::Joined {
+                self.list_rrsets(zone).await
+            } else {
+                Err(kept_refused(self, Operation::ListRrsets))
+            }
+        }
     }
 
     /// The rrset of `name` and `rtype`, or `None`. For a type the client reads
@@ -116,8 +141,52 @@ pub trait Provider: Send + Sync {
         async move { Err(Error::unsupported(provider, Operation::GetRrset)) }
     }
 
+    /// `get_rrset` in the given TXT reading. [`TxtBoundaries::Kept`] returns a TXT rrset whose
+    /// records are the character-strings the provider stores ([`CharacterStrings`]), of the kept
+    /// reading, and is [`Error::Unsupported`] (operation `GetRrset`, feature
+    /// [`Feature::TxtBoundariesKept`]) before any request where
+    /// [`Capabilities::txt_boundaries`] is not
+    /// [`TxtBoundarySupport::Kept`](crate::TxtBoundarySupport::Kept). For a type other than
+    /// TXT, `Kept` reads as `Joined`, which is `get_rrset`.
+    ///
+    /// The default body calls `get_rrset` for `Joined` and for a type other than TXT, and
+    /// answers `Kept` with that error.
+    ///
+    /// [`CharacterStrings`]: crate::CharacterStrings
+    fn get_rrset_with(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> impl Future<Output = Result<Option<RrSet>, Error>> + Send {
+        async move {
+            if txt.for_type(rtype) == TxtBoundaries::Joined {
+                self.get_rrset(zone, name, rtype).await
+            } else {
+                Err(kept_refused(self, Operation::GetRrset))
+            }
+        }
+    }
+
     /// Makes the rrset at `rrset.name()` / `rrset.rtype()` equal to `rrset`, if `expect` holds
     /// for the rrset as it is at the provider.
+    ///
+    /// The reading of TXT data is the reading of `rrset` ([`RrSet::txt_boundaries`]): a set of
+    /// the kept reading is written string by string and compared so, and is
+    /// [`Error::Unsupported`] (feature [`Feature::TxtBoundariesKept`]) before any request where
+    /// [`Capabilities::txt_boundaries`] is not
+    /// [`TxtBoundarySupport::Kept`](crate::TxtBoundarySupport::Kept); an `Expect::Matches` set
+    /// of the other reading is `Error::InvalidInput` before any request. A write of the joined
+    /// reading never changes the strings of a record the provider holds and the set keeps.
+    ///
+    /// The NS rrset at the zone apex (`rrset.name()` equal to `zone`) is written only where
+    /// [`Capabilities::apex_ns`] allows it, and only under `Expect::Matches`: elsewhere
+    /// [`Error::Unsupported`] (feature [`Feature::ApexNs`]), with `Expect::Any` or
+    /// `Expect::Absent` `Error::InvalidInput`, both before any request. The apex NS set says which
+    /// servers answer for the zone: a wrong set can make the zone unreachable, and the crate does
+    /// not compare it with the delegation in the parent zone. The SOA rrset is never written
+    /// here ([`Error::UnsupportedRecordType`]); [`Provider::update_soa`] changes its fields.
     ///
     /// `rrset.ttl()` is what the write asks for the TTL: `None` keeps the TTL of an existing
     /// rrset and gives a new one the client's `ttl` setting; `Some(RrsetTtl::Explicit(n))` sets
@@ -165,7 +234,9 @@ pub trait Provider: Send + Sync {
     }
 
     /// Removes all published values of `name` and `rtype`, if `expect` holds. `Expect::Absent`
-    /// is `Error::InvalidInput`.
+    /// is `Error::InvalidInput`. An `Expect::Matches` set of the kept reading compares in that
+    /// reading (see [`Provider::set_rrset`]). The NS rrset at the zone apex is never deleted
+    /// (`Error::InvalidInput`), and the SOA rrset neither ([`Error::UnsupportedRecordType`]).
     ///
     /// Where [`Capabilities::atomic_rrset_write`] is false, the removal can take several
     /// requests. An error, or dropping the future, part-way can leave some of the values
@@ -212,6 +283,54 @@ pub trait Provider: Send + Sync {
         async move { Err(Error::unsupported(provider, Operation::RemoveTxtValue)) }
     }
 
+    /// The SOA fields of `zone` as the provider reports them: every field where the SOA is a
+    /// record, the fields its zone settings carry where it keeps them so (a field the provider
+    /// does not report is `None`). Where [`Capabilities::get_soa`] is false,
+    /// [`Error::Unsupported`] before any request. Reads only, takes no lock.
+    fn get_soa(&self, zone: &DomainName) -> impl Future<Output = Result<SoaFields, Error>> + Send {
+        let _ = zone;
+        let provider = self.id();
+        async move { Err(Error::unsupported(provider, Operation::GetSoa)) }
+    }
+
+    /// Changes the SOA fields `update` names, and nothing else.
+    ///
+    /// Reads the fields first. When every named field already has the named value, nothing is
+    /// written and the result is [`SetOutcome::Unchanged`]. Otherwise the write carries the named
+    /// fields and, where the provider's request carries more, every other field as read; then
+    /// the fields are read again, and a named field that does not have the named value is
+    /// [`Error::Rejected`] with [`Error::maybe_applied`] true and a detail naming the field (a
+    /// provider that answers success and keeps another value, as a plan can make it do, is found
+    /// so). The result is [`SetOutcome::Replaced`].
+    ///
+    /// The serial: a named serial must be greater than the serial as read in serial-number
+    /// arithmetic (RFC 1982); an equal one is no change of that field; a smaller one (or one
+    /// exactly 2^31 away, which RFC 1982 leaves undefined) is `Error::InvalidInput` after the
+    /// read and before any write. Where the update names none, what happens to it is
+    /// [`Capabilities::soa_serial`].
+    ///
+    /// Before any request: [`Error::Unsupported`] (operation `UpdateSoa`) where
+    /// [`Capabilities::update_soa`] is false; `Error::Unsupported` with
+    /// [`Feature::SoaField`] for a named field outside [`Capabilities::soa_fields`];
+    /// `Error::InvalidInput` for an empty update, a TTL the provider does not accept, a value
+    /// outside a bound the provider documents, a root or wildcard zone. A field in
+    /// [`Capabilities::soa_fields_by_plan`] that the account's plan does not allow is refused by
+    /// the provider (`Error::Rejected` with its code) or found by the read after the write.
+    /// Serialized with every other write at the zone's own name (the per-name lock of the zone
+    /// name); repeating it converges. Under a [`StopSignal`](crate::StopSignal) the call stops at
+    /// the safe points of a write (design section 3.9): after the first read and before the
+    /// write; the read after the write is a read, and a stop there ends the call with
+    /// `maybe_applied` true.
+    fn update_soa(
+        &self,
+        zone: &DomainName,
+        update: &SoaFields,
+    ) -> impl Future<Output = Result<SetOutcome, Error>> + Send {
+        let _ = (zone, update);
+        let provider = self.id();
+        async move { Err(Error::unsupported(provider, Operation::UpdateSoa)) }
+    }
+
     /// Whether `zone` holds staged, uncommitted changes, and the mark this context holds for
     /// it ([`StagedState`]). Reads only: it settles nothing, takes no lock of the zone, and
     /// may be dropped at any point. Where [`Capabilities::staged_changes`] is false,
@@ -254,6 +373,16 @@ pub trait Provider: Send + Sync {
         let provider = self.id();
         async move { Err(Error::unsupported(provider, Operation::SettleStaged)) }
     }
+}
+
+/// The refusal of the kept reading by a default body: `Unsupported` of `operation`, with the
+/// feature where the operation itself is offered.
+fn kept_refused<P: Provider + ?Sized>(client: &P, operation: Operation) -> Error {
+    let feature = client
+        .capabilities()
+        .supports(operation)
+        .then_some(Feature::TxtBoundariesKept);
+    Error::unsupported_for(client.id(), operation, feature)
 }
 
 /// Precondition of a write, evaluated against the rrset as it is at the provider.

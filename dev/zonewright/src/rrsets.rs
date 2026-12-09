@@ -65,6 +65,31 @@
 //! is sent and a refusal by the provider is mapped as any other refusal. No request is made only
 //! to find out.
 //!
+//! # The two readings of TXT data
+//!
+//! Every operation reads TXT data in one reading ([`TxtBoundaries`], design section 4.4): a write
+//! in the reading of its set ([`RrSet::txt_boundaries`]), a delete in that of its
+//! `Expect::Matches` set, a read in the one asked for (`get_whole_set_with`,
+//! `get_per_record_with`, [`Listing::new_with`]). The joined reading is every client's; the kept
+//! one is offered where [`Capabilities::txt_boundaries`] says so, and refused with
+//! `Error::Unsupported` (feature `TxtBoundariesKept`) before any request elsewhere. A client that
+//! offers it implements `read_with` of its shape (the default reads joined) and builds each TXT
+//! value of a kept read with `RecordData::from_provider_kept`; the records it is asked to send
+//! are then canonical text of the kept reading, which its [`RrsetBase::can_send`] accepts only in
+//! the forms seen at the provider, and which its write encodes string by string. Comparison is
+//! textual, within one reading; an `Expect::Matches` set of the other reading is
+//! `Error::InvalidInput` before any request.
+//!
+//! # The NS rrset at the zone apex
+//!
+//! [`Capabilities::apex_ns`] decides: a write where it is `NotWritable` is `Error::Unsupported`
+//! (feature `ApexNs`) before any request; elsewhere only `Expect::Matches` is accepted. A delete
+//! is `Error::InvalidInput` at every provider. A client whose capability is
+//! `WritableKeepingProviderServers` refuses a set without the provider's servers in
+//! [`WholeSet::check_write`] or [`PerRecord::check_plan`], after the read and before any write.
+//! The per-record order above (creates before deletes) keeps an NS record at the apex
+//! throughout.
+//!
 //! # Rules a client keeps when it implements a trait
 //!
 //! - A read is complete or it fails, and returns every record of the name and type, disabled ones
@@ -113,13 +138,13 @@
 
 use std::future::Future;
 
-use crate::error::{Error, Operation};
+use crate::error::{Error, Feature, Operation};
 use crate::id::ProviderId;
 use crate::locks::NameLocks;
 use crate::meta::{Capabilities, Preconditions};
 use crate::name::DomainName;
 use crate::provider::{DeleteOutcome, Expect, SetOutcome, SkipReason, SkippedRrset, ZoneListing};
-use crate::record::{RecordData, RecordType, RrSet, RrsetTtl, singleton};
+use crate::record::{RecordData, RecordType, RrSet, RrsetTtl, TxtBoundaries, singleton};
 use crate::redact::Detail;
 use crate::stop;
 use crate::values::ttl_refusal;
@@ -288,6 +313,21 @@ pub(crate) trait WholeSet: RrsetBase {
         rtype: RecordType,
     ) -> impl Future<Output = WholeRead<Self>> + Send;
 
+    /// [`WholeSet::read`] in the TXT reading `txt`, which is `Kept` only for TXT and only at a
+    /// client whose capabilities offer it. The default is `read`: the joined reading. A client
+    /// that offers the kept one reads each TXT value of it with `RecordData::from_provider_kept`
+    /// (module documentation, "The two readings of TXT data").
+    fn read_with(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> impl Future<Output = WholeRead<Self>> + Send {
+        let _ = txt;
+        self.read(zone, name, rtype)
+    }
+
     /// Writes the rrset with exactly `members`. `prior` is the rrset as read (`None`: there was
     /// none, the write creates it); an atomic client makes the write conditional on it, also on
     /// its absence.
@@ -423,6 +463,18 @@ pub(crate) trait PerRecord: RrsetBase {
         name: &DomainName,
         rtype: RecordType,
     ) -> impl Future<Output = Result<RecordsRead<Self::Handle, Self::Context>, Error>> + Send;
+
+    /// [`PerRecord::read`] in the TXT reading `txt`, as [`WholeSet::read_with`].
+    fn read_with(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> impl Future<Output = Result<RecordsRead<Self::Handle, Self::Context>, Error>> + Send {
+        let _ = txt;
+        self.read(zone, name, rtype)
+    }
 
     /// Creates one record. Always canonical data that [`RrsetBase::can_send`] accepted.
     fn create(
@@ -587,13 +639,15 @@ fn precondition_failed(text: &'static str) -> Error {
 /// Checks 1 to 3 of design section 3.1 for an operation on one name and type. A query or meta
 /// type is `InvalidInput` (design section 2.2) whatever the capabilities say, so the type check of
 /// step 1 leaves it to step 2. SOA is never writable (design section 3.4), whatever a provider's
-/// type set says.
+/// type set says. `txt` is the reading the operation reads and compares TXT data in; the kept
+/// one where the capabilities do not offer it is `Unsupported` in step 1.
 fn check_target<B: RrsetBase>(
     backend: &B,
     operation: Operation,
     zone: &DomainName,
     name: &DomainName,
     rtype: RecordType,
+    txt: TxtBoundaries,
 ) -> Result<(), Error> {
     let caps = backend.capabilities();
     if !caps.supports(operation) {
@@ -607,6 +661,13 @@ fn check_target<B: RrsetBase>(
         if !accepted {
             return Err(Error::unsupported_record_type(backend.provider(), rtype));
         }
+    }
+    if txt.for_type(rtype) != TxtBoundaries::Joined && !caps.keeps_txt_boundaries() {
+        return Err(Error::unsupported_for(
+            backend.provider(),
+            operation,
+            Some(Feature::TxtBoundariesKept),
+        ));
     }
     check_zone(zone)?;
     if rtype.is_meta() {
@@ -627,25 +688,66 @@ fn check_zone(zone: &DomainName) -> Result<(), Error> {
     Ok(())
 }
 
-/// Check 4 shared by writes: the apex NS set belongs to the provider (design section 3.4), and
-/// an `Expect::Matches` set must be about the operation's name and type.
-fn check_write(
+/// Check 4 shared by writes: the apex NS set is written only where the capabilities allow it and
+/// only under `Expect::Matches`, and never deleted (design section 3.4); an `Expect::Matches` set
+/// must be about the operation's name and type and, for a set, of the written set's reading.
+fn check_write<B: RrsetBase>(
+    backend: &B,
+    operation: Operation,
     zone: &DomainName,
     name: &DomainName,
     rtype: RecordType,
     expect: Expect<'_>,
+    reading: TxtBoundaries,
 ) -> Result<(), Error> {
     if rtype == RecordType::NS && name == zone {
-        return Err(invalid("the NS rrset at the zone apex is not writable"));
+        if operation != Operation::SetRrset {
+            return Err(invalid("the NS rrset at the zone apex is never deleted"));
+        }
+        if !backend.capabilities().apex_ns.is_writable() {
+            return Err(Error::unsupported_for(
+                backend.provider(),
+                operation,
+                Some(Feature::ApexNs),
+            ));
+        }
+        if !matches!(expect, Expect::Matches(_)) {
+            return Err(invalid(
+                "the NS rrset at the zone apex is written only under Expect::Matches",
+            ));
+        }
     }
-    if let Expect::Matches(prev) = expect
-        && (prev.name() != name || prev.rtype() != rtype)
-    {
-        return Err(invalid(
-            "the expected rrset has another name or type than the operation",
-        ));
+    if let Expect::Matches(prev) = expect {
+        if prev.name() != name || prev.rtype() != rtype {
+            return Err(invalid(
+                "the expected rrset has another name or type than the operation",
+            ));
+        }
+        if prev.txt_boundaries() != reading {
+            return Err(invalid(
+                "the expected rrset is of another TXT reading than the written one",
+            ));
+        }
     }
     Ok(())
+}
+
+/// The reading an `Expect` is compared in: that of its set, else the joined one.
+fn expect_reading(expect: Expect<'_>) -> TxtBoundaries {
+    match expect {
+        Expect::Matches(set) => set.txt_boundaries(),
+        _ => TxtBoundaries::Joined,
+    }
+}
+
+/// The reading of a write: the kept one when the set or its expectation is of it, so that a
+/// provider that does not offer it refuses either in step 1.
+fn write_reading(rrset: &RrSet, expect: Expect<'_>) -> TxtBoundaries {
+    if rrset.txt_boundaries() == TxtBoundaries::Joined {
+        expect_reading(expect)
+    } else {
+        rrset.txt_boundaries()
+    }
 }
 
 fn check_set<B: RrsetBase>(
@@ -655,8 +757,17 @@ fn check_set<B: RrsetBase>(
     expect: Expect<'_>,
 ) -> Result<(), Error> {
     let (name, rtype) = (rrset.name(), rrset.rtype());
-    check_target(backend, Operation::SetRrset, zone, name, rtype)?;
-    check_write(zone, name, rtype, expect)?;
+    let reading = write_reading(rrset, expect);
+    check_target(backend, Operation::SetRrset, zone, name, rtype, reading)?;
+    check_write(
+        backend,
+        Operation::SetRrset,
+        zone,
+        name,
+        rtype,
+        expect,
+        rrset.txt_boundaries(),
+    )?;
     check_ttl(backend.capabilities(), rrset.ttl())?;
     if backend
         .max_records()
@@ -705,19 +816,46 @@ fn check_delete<B: RrsetBase>(
     rtype: RecordType,
     expect: Expect<'_>,
 ) -> Result<(), Error> {
-    check_target(backend, Operation::DeleteRrset, zone, name, rtype)?;
+    let reading = expect_reading(expect);
+    check_target(backend, Operation::DeleteRrset, zone, name, rtype, reading)?;
     if matches!(expect, Expect::Absent) {
         return Err(invalid("Expect::Absent has no meaning for a delete"));
     }
-    check_write(zone, name, rtype, expect)
+    check_write(
+        backend,
+        Operation::DeleteRrset,
+        zone,
+        name,
+        rtype,
+        expect,
+        reading,
+    )
 }
 
 /// The checks of `list_rrsets` (design section 3.1, steps 1 and 2).
 pub(crate) fn check_list<B: RrsetBase>(backend: &B, zone: &DomainName) -> Result<(), Error> {
-    if !backend.capabilities().supports(Operation::ListRrsets) {
+    check_list_with(backend, zone, TxtBoundaries::Joined)
+}
+
+/// The checks of `list_rrsets_with`: those of `list_rrsets`, and the kept reading only where the
+/// capabilities offer it.
+pub(crate) fn check_list_with<B: RrsetBase>(
+    backend: &B,
+    zone: &DomainName,
+    txt: TxtBoundaries,
+) -> Result<(), Error> {
+    let caps = backend.capabilities();
+    if !caps.supports(Operation::ListRrsets) {
         return Err(Error::unsupported(
             backend.provider(),
             Operation::ListRrsets,
+        ));
+    }
+    if txt != TxtBoundaries::Joined && !caps.keeps_txt_boundaries() {
+        return Err(Error::unsupported_for(
+            backend.provider(),
+            Operation::ListRrsets,
+            Some(Feature::TxtBoundariesKept),
         ));
     }
     check_zone(zone)
@@ -725,15 +863,16 @@ pub(crate) fn check_list<B: RrsetBase>(backend: &B, zone: &DomainName) -> Result
 
 // ---- Evaluation ----------------------------------------------------------------------------------
 
-/// The published rrset: the enabled records, with `ttl`. `None` when no record is enabled. A set
-/// the model cannot hold (two records of a singleton type) is `Error::Protocol`; a per-record
-/// write sees it through [`published_for_write`] instead and repairs it; a whole-set read or
-/// write ends here.
+/// The published rrset: the enabled records, with `ttl`, in the reading `txt`. `None` when no
+/// record is enabled. A set the model cannot hold (two records of a singleton type, a TXT value
+/// of the kept reading in a joined read) is `Error::Protocol`; a per-record write sees it through
+/// [`published_for_write`] instead and repairs it; a whole-set read or write ends here.
 pub(crate) fn published<H>(
     name: &DomainName,
     rtype: RecordType,
     ttl: Option<RrsetTtl>,
     records: &[Stored<H>],
+    txt: TxtBoundaries,
 ) -> Result<Option<RrSet>, Error> {
     let data: Vec<RecordData> = records
         .iter()
@@ -743,7 +882,7 @@ pub(crate) fn published<H>(
     if data.is_empty() {
         return Ok(None);
     }
-    RrSet::new(name.clone(), rtype, ttl, data)
+    RrSet::with_reading(name.clone(), rtype, ttl, data, txt)
         .map(Some)
         .map_err(|_| Error::Protocol {
             detail: Detail::constant("the provider returned an rrset the record model cannot hold"),
@@ -784,17 +923,18 @@ fn published_for_write<H>(
     rtype: RecordType,
     ttl: Option<RrsetTtl>,
     records: &[Stored<H>],
+    txt: TxtBoundaries,
 ) -> Result<Seen, Error> {
     let mut enabled = records.iter().filter(|record| record.enabled);
     if singleton(rtype) && enabled.clone().nth(1).is_some() {
         // Each record must be one the model could hold alone; anything else stays a read the
         // client cannot interpret.
         enabled.try_for_each(|record| {
-            published(name, rtype, ttl, std::slice::from_ref(record)).map(|_| ())
+            published(name, rtype, ttl, std::slice::from_ref(record), txt).map(|_| ())
         })?;
         return Ok(Seen::Surplus);
     }
-    Ok(match published(name, rtype, ttl, records)? {
+    Ok(match published(name, rtype, ttl, records, txt)? {
         Some(set) => Seen::Set(set),
         None => Seen::Absent,
     })
@@ -935,9 +1075,21 @@ pub(crate) async fn get_whole_set<B: WholeSet>(
     name: &DomainName,
     rtype: RecordType,
 ) -> Result<Option<RrSet>, Error> {
-    check_target(backend, Operation::GetRrset, zone, name, rtype)?;
-    match backend.read(zone, name, rtype).await?.found {
-        Some(found) => published(name, rtype, found.ttl, &found.records),
+    get_whole_set_with(backend, zone, name, rtype, TxtBoundaries::Joined).await
+}
+
+/// `get_rrset_with` for a [`WholeSet`] provider. Takes no lock.
+pub(crate) async fn get_whole_set_with<B: WholeSet>(
+    backend: &B,
+    zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    txt: TxtBoundaries,
+) -> Result<Option<RrSet>, Error> {
+    let txt = txt.for_type(rtype);
+    check_target(backend, Operation::GetRrset, zone, name, rtype, txt)?;
+    match backend.read_with(zone, name, rtype, txt).await?.found {
+        Some(found) => published(name, rtype, found.ttl, &found.records, txt),
         None => Ok(None),
     }
 }
@@ -1016,10 +1168,11 @@ async fn set_whole_set_once<B: WholeSet>(
     expect: Expect<'_>,
 ) -> Result<SetOutcome, Error> {
     let (name, rtype) = (wanted.name(), wanted.rtype());
-    let current = backend.read(zone, name, rtype).await?;
+    let txt = wanted.txt_boundaries();
+    let current = backend.read_with(zone, name, rtype, txt).await?;
     let found = current.found.as_ref();
     let published = match found {
-        Some(found) => published(name, rtype, found.ttl, &found.records)?,
+        Some(found) => published(name, rtype, found.ttl, &found.records, txt)?,
         None => None,
     };
     evaluate(expect, published.as_ref())?;
@@ -1055,7 +1208,7 @@ async fn set_whole_set_once<B: WholeSet>(
         members: &members,
     };
     backend.check_write(zone, name, rtype, context, &change)?;
-    reread_unchanged(backend, zone, name, rtype, prior).await?;
+    reread_unchanged(backend, zone, name, rtype, txt, prior).await?;
     stop::point(stop::at::WRITE)?;
     backend
         .write(zone, name, rtype, context, prior, &members, ttl)
@@ -1097,12 +1250,13 @@ async fn delete_whole_set_once<B: WholeSet>(
     rtype: RecordType,
     expect: Expect<'_>,
 ) -> Result<DeleteOutcome, Error> {
-    let current = backend.read(zone, name, rtype).await?;
+    let txt = expect_reading(expect);
+    let current = backend.read_with(zone, name, rtype, txt).await?;
     let Some(found) = current.found.as_ref() else {
         evaluate(expect, None)?;
         return Ok(DeleteOutcome::NotPresent);
     };
-    let published = published(name, rtype, found.ttl, &found.records)?;
+    let published = published(name, rtype, found.ttl, &found.records, txt)?;
     evaluate(expect, published.as_ref())?;
     if published.is_none() {
         return Ok(DeleteOutcome::NotPresent);
@@ -1125,7 +1279,7 @@ async fn delete_whole_set_once<B: WholeSet>(
         }
     };
     backend.check_write(zone, name, rtype, context, &change)?;
-    reread_unchanged(backend, zone, name, rtype, Some(prior)).await?;
+    reread_unchanged(backend, zone, name, rtype, txt, Some(prior)).await?;
     stop::point(stop::at::WRITE)?;
     if disabled.is_empty() {
         backend.delete(zone, name, rtype, context, prior).await?;
@@ -1144,13 +1298,14 @@ async fn reread_unchanged<B: WholeSet>(
     zone: &DomainName,
     name: &DomainName,
     rtype: RecordType,
+    txt: TxtBoundaries,
     prior: Option<&B::Snapshot>,
 ) -> Result<(), Error> {
     if !backend.reread_before_write() {
         return Ok(());
     }
     stop::point(stop::at::WRITE)?;
-    let again = backend.read(zone, name, rtype).await?;
+    let again = backend.read_with(zone, name, rtype, txt).await?;
     let same = match (prior, again.found.as_ref()) {
         (None, None) => true,
         (Some(prior), Some(found)) => backend.same_snapshot(prior, &found.snapshot),
@@ -1176,9 +1331,21 @@ pub(crate) async fn get_per_record<B: PerRecord>(
     name: &DomainName,
     rtype: RecordType,
 ) -> Result<Option<RrSet>, Error> {
-    check_target(backend, Operation::GetRrset, zone, name, rtype)?;
-    let read = backend.read(zone, name, rtype).await?;
-    published(name, rtype, smallest_ttl(&read.records), &read.records)
+    get_per_record_with(backend, zone, name, rtype, TxtBoundaries::Joined).await
+}
+
+/// `get_rrset_with` for a [`PerRecord`] provider. Takes no lock.
+pub(crate) async fn get_per_record_with<B: PerRecord>(
+    backend: &B,
+    zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    txt: TxtBoundaries,
+) -> Result<Option<RrSet>, Error> {
+    let txt = txt.for_type(rtype);
+    check_target(backend, Operation::GetRrset, zone, name, rtype, txt)?;
+    let read = backend.read_with(zone, name, rtype, txt).await?;
+    published(name, rtype, smallest_ttl(&read.records), &read.records, txt)
 }
 
 /// `set_rrset` for a [`PerRecord`] provider (see the module documentation for the order of the
@@ -1277,10 +1444,11 @@ async fn set_per_record_once<B: PerRecord>(
     expect: Expect<'_>,
 ) -> Result<SetOutcome, Error> {
     let (name, rtype) = (wanted.name(), wanted.rtype());
-    let read = backend.read(zone, name, rtype).await?;
+    let txt = wanted.txt_boundaries();
+    let read = backend.read_with(zone, name, rtype, txt).await?;
     let context = &read.context;
     let current_ttl = smallest_ttl(&read.records);
-    let seen = published_for_write(name, rtype, current_ttl, &read.records)?;
+    let seen = published_for_write(name, rtype, current_ttl, &read.records, txt)?;
     evaluate_seen(expect, &seen)?;
     if unchanged(seen.rrset(), wanted, &read.records, true) {
         return Ok(SetOutcome::Unchanged);
@@ -1488,8 +1656,9 @@ pub(crate) async fn delete_per_record<B: PerRecord>(
 ) -> Result<DeleteOutcome, Error> {
     check_delete(backend, zone, name, rtype, expect)?;
     let _guard = backend.locks().lock(name).await?;
-    let read = backend.read(zone, name, rtype).await?;
-    let seen = published_for_write(name, rtype, smallest_ttl(&read.records), &read.records)?;
+    let txt = expect_reading(expect);
+    let read = backend.read_with(zone, name, rtype, txt).await?;
+    let seen = published_for_write(name, rtype, smallest_ttl(&read.records), &read.records, txt)?;
     evaluate_seen(expect, &seen)?;
     if !seen.exists() {
         return Ok(DeleteOutcome::NotPresent);
@@ -1515,15 +1684,24 @@ pub(crate) struct Listing<'z> {
     zone: &'z DomainName,
     rrsets: Vec<RrSet>,
     skipped: Vec<SkippedRrset>,
+    txt: TxtBoundaries,
 }
 
 impl<'z> Listing<'z> {
-    /// An empty listing of `zone`.
+    /// An empty listing of `zone`, in the joined reading.
     pub(crate) fn new(zone: &'z DomainName) -> Listing<'z> {
+        Listing::new_with(zone, TxtBoundaries::Joined)
+    }
+
+    /// An empty listing of `zone` in the TXT reading `txt`: every TXT rrset pushed is of that
+    /// reading, its values read by the client in it (`RecordData::from_provider_kept` for the
+    /// kept one). The caller has checked the reading with [`check_list_with`].
+    pub(crate) fn new_with(zone: &'z DomainName, txt: TxtBoundaries) -> Listing<'z> {
         Listing {
             zone,
             rrsets: Vec::new(),
             skipped: Vec::new(),
+            txt,
         }
     }
 
@@ -1570,7 +1748,7 @@ impl<'z> Listing<'z> {
         if rtype.is_meta() {
             return self.skip(name, type_name, SkipReason::NotPlainRecords);
         }
-        match RrSet::new(name.clone(), rtype, ttl, records) {
+        match RrSet::with_reading(name.clone(), rtype, ttl, records, self.txt) {
             Ok(set) => self.rrsets.push(set),
             Err(_) => self.skip(name, type_name, SkipReason::NotPlainRecords),
         }
@@ -1627,7 +1805,7 @@ mod tests {
         Current, Found, Listing, Member, Neighbors, PerRecord, RecordUpdate, RecordsRead,
         RrsetBase, SetTtl, Step, Stored, WholeChange, WholeRead, WholeSet, check_ttl,
     };
-    use crate::error::{Error, ErrorKind};
+    use crate::error::{Error, ErrorKind, Feature};
     use crate::id::ProviderId;
     use crate::locks::NameLocks;
     use crate::meta::{
@@ -1635,7 +1813,7 @@ mod tests {
     };
     use crate::name::DomainName;
     use crate::provider::{DeleteOutcome, Expect, SetOutcome, SkipReason};
-    use crate::record::{RecordData, RecordType, RrSet, RrsetTtl};
+    use crate::record::{RecordData, RecordType, RrSet, RrsetTtl, TxtBoundaries};
 
     /// The TTL the fake gives a new rrset when the client sends none.
     const DEFAULT_TTL: u32 = 300;
@@ -1695,6 +1873,13 @@ mod tests {
             check_and_list_zones_cancel_safe: true,
             staged_changes: false,
             provider_added_records: &[],
+            txt_boundaries: crate::meta::TxtBoundarySupport::NotKept,
+            get_soa: false,
+            update_soa: false,
+            soa_fields: &[],
+            soa_fields_by_plan: &[],
+            soa_serial: crate::meta::SoaSerial::Unknown,
+            apex_ns: crate::meta::ApexNs::NotWritable,
         }
     }
 
@@ -1773,24 +1958,45 @@ mod tests {
 
     impl Store {
         fn insert(&mut self, rtype: RecordType, text: &str, enabled: bool, ttl: u32) -> u64 {
+            self.insert_at(&name(), rtype, text, enabled, ttl)
+        }
+
+        fn insert_at(
+            &mut self,
+            owner: &DomainName,
+            rtype: RecordType,
+            text: &str,
+            enabled: bool,
+            ttl: u32,
+        ) -> u64 {
             self.next_id += 1;
             let id = self.next_id;
-            self.sets.entry((name(), rtype)).or_default().push(Rec {
-                id,
-                text: text.to_owned(),
-                enabled,
-                ttl,
-            });
+            self.sets
+                .entry((owner.clone(), rtype))
+                .or_default()
+                .push(Rec {
+                    id,
+                    text: text.to_owned(),
+                    enabled,
+                    ttl,
+                });
             id
         }
 
-        fn recs(&self, rtype: RecordType) -> Vec<Rec> {
-            self.sets.get(&(name(), rtype)).cloned().unwrap_or_default()
+        fn recs_at(&self, owner: &DomainName, rtype: RecordType) -> Vec<Rec> {
+            self.sets
+                .get(&(owner.clone(), rtype))
+                .cloned()
+                .unwrap_or_default()
         }
 
         fn texts(&self, rtype: RecordType) -> Vec<(String, bool, u32)> {
+            self.texts_at(&name(), rtype)
+        }
+
+        fn texts_at(&self, owner: &DomainName, rtype: RecordType) -> Vec<(String, bool, u32)> {
             let mut texts: Vec<_> = self
-                .recs(rtype)
+                .recs_at(owner, rtype)
                 .into_iter()
                 .map(|r| (r.text, r.enabled, r.ttl))
                 .collect();
@@ -1827,9 +2033,10 @@ mod tests {
             Ok(())
         }
 
-        fn tidy(&mut self, rtype: RecordType) {
-            if self.sets.get(&(name(), rtype)).is_some_and(Vec::is_empty) {
-                self.sets.remove(&(name(), rtype));
+        fn tidy(&mut self, owner: &DomainName, rtype: RecordType) {
+            let key = (owner.clone(), rtype);
+            if self.sets.get(&key).is_some_and(Vec::is_empty) {
+                self.sets.remove(&key);
             }
         }
 
@@ -1880,9 +2087,18 @@ mod tests {
         }
     }
 
-    fn stored(rtype: RecordType, rec: &Rec) -> Stored<Rec> {
+    /// A record as a client reads it in the reading `txt`: TXT text in the kept reading is the
+    /// strings it spells, as `RecordData::from_provider_kept` reads them.
+    fn stored_in(rtype: RecordType, rec: &Rec, txt: TxtBoundaries) -> Stored<Rec> {
+        let data = if txt.for_type(rtype) == TxtBoundaries::Kept {
+            crate::record::CharacterStrings::parse(&rec.text)
+                .and_then(|strings| strings.to_data())
+                .unwrap_or_else(|_| RecordData::non_canonical(&rec.text))
+        } else {
+            data(rtype, &rec.text)
+        };
         Stored {
-            data: data(rtype, &rec.text),
+            data,
             enabled: rec.enabled,
             ttl: Some(rrset_ttl(rec.ttl)),
             handle: rec.clone(),
@@ -1954,9 +2170,20 @@ mod tests {
 
         async fn read(
             &self,
+            zone: &DomainName,
+            name: &DomainName,
+            rtype: RecordType,
+        ) -> WholeRead<Self> {
+            self.read_with(zone, name, rtype, TxtBoundaries::Joined)
+                .await
+        }
+
+        async fn read_with(
+            &self,
             _zone: &DomainName,
             name: &DomainName,
             rtype: RecordType,
+            txt: TxtBoundaries,
         ) -> WholeRead<Self> {
             let mut store = self.0.store.lock().unwrap();
             store.log.push("read".into());
@@ -1965,7 +2192,7 @@ mod tests {
             Ok(Current {
                 context: (),
                 found: recs.map(|recs| Found {
-                    records: recs.iter().map(|r| stored(rtype, r)).collect(),
+                    records: recs.iter().map(|r| stored_in(rtype, r, txt)).collect(),
                     ttl: recs.first().map(|r| rrset_ttl(r.ttl)),
                     snapshot: recs,
                 }),
@@ -2087,13 +2314,28 @@ mod tests {
 
         async fn read(
             &self,
-            _zone: &DomainName,
-            _name: &DomainName,
+            zone: &DomainName,
+            name: &DomainName,
             rtype: RecordType,
+        ) -> Result<RecordsRead<Rec, ()>, Error> {
+            self.read_with(zone, name, rtype, TxtBoundaries::Joined)
+                .await
+        }
+
+        async fn read_with(
+            &self,
+            _zone: &DomainName,
+            name: &DomainName,
+            rtype: RecordType,
+            txt: TxtBoundaries,
         ) -> Result<RecordsRead<Rec, ()>, Error> {
             let mut store = self.0.store.lock().unwrap();
             store.log.push("read".into());
-            let records = store.recs(rtype).iter().map(|r| stored(rtype, r)).collect();
+            let records = store
+                .recs_at(name, rtype)
+                .iter()
+                .map(|r| stored_in(rtype, r, txt))
+                .collect();
             store.after_read(rtype);
             Ok(RecordsRead {
                 context: (),
@@ -2104,7 +2346,7 @@ mod tests {
         async fn create(
             &self,
             _zone: &DomainName,
-            _name: &DomainName,
+            name: &DomainName,
             rtype: RecordType,
             _context: &(),
             data: &RecordData,
@@ -2114,14 +2356,14 @@ mod tests {
             let mut store = self.0.store.lock().unwrap();
             store.before_write(rtype)?;
             store.log.push(format!("create {}", data.as_str()));
-            store.insert(rtype, data.as_str(), true, ttl_secs(ttl));
+            store.insert_at(name, rtype, data.as_str(), true, ttl_secs(ttl));
             Ok(())
         }
 
         async fn update(
             &self,
             _zone: &DomainName,
-            _name: &DomainName,
+            name: &DomainName,
             rtype: RecordType,
             _context: &(),
             record: &Stored<Rec>,
@@ -2133,7 +2375,7 @@ mod tests {
             store.log.push(format!("update {}", record.handle.text));
             if let Some(rec) = store
                 .sets
-                .get_mut(&(name(), rtype))
+                .get_mut(&(name.clone(), rtype))
                 .and_then(|recs| recs.iter_mut().find(|r| r.id == record.handle.id))
             {
                 rec.enabled |= update.enable;
@@ -2150,7 +2392,7 @@ mod tests {
         async fn delete(
             &self,
             _zone: &DomainName,
-            _name: &DomainName,
+            name: &DomainName,
             rtype: RecordType,
             _context: &(),
             record: &Stored<Rec>,
@@ -2159,10 +2401,10 @@ mod tests {
             let mut store = self.0.store.lock().unwrap();
             store.before_write(rtype)?;
             store.log.push(format!("delete {}", record.handle.text));
-            if let Some(recs) = store.sets.get_mut(&(name(), rtype)) {
+            if let Some(recs) = store.sets.get_mut(&(name.clone(), rtype)) {
                 recs.retain(|r| r.id != record.handle.id);
             }
-            store.tidy(rtype);
+            store.tidy(name, rtype);
             Ok(())
         }
 
@@ -2402,9 +2644,12 @@ mod tests {
                 [RecordData::parse(RecordType::NS, "ns1.example.net.").unwrap()],
             )
             .unwrap();
+            // Not writable here (design section 3.4; until 0.4 `InvalidInput`).
+            let e = shape.set(&apex_ns, Expect::Matches(&apex_ns)).await;
             assert_eq!(
-                kind(shape.set(&apex_ns, Expect::Any).await),
-                ErrorKind::InvalidInput
+                e.unwrap_err().unsupported_feature(),
+                Some(Feature::ApexNs),
+                "{label}"
             );
             assert_eq!(
                 kind(shape.delete(&zone(), RecordType::NS, Expect::Any).await),
@@ -4274,9 +4519,15 @@ mod tests {
             handle: (),
         };
         assert_eq!(
-            super::published_for_write(&name(), RecordType::CNAME, None, &[good, bad])
-                .unwrap_err()
-                .kind(),
+            super::published_for_write(
+                &name(),
+                RecordType::CNAME,
+                None,
+                &[good, bad],
+                TxtBoundaries::Joined,
+            )
+            .unwrap_err()
+            .kind(),
             ErrorKind::Protocol
         );
     }
@@ -4461,5 +4712,430 @@ mod tests {
             ErrorKind::UnsupportedRecordType
         );
         assert_eq!(store(&fake.0).log.len(), 0);
+    }
+
+    // ---- The apex NS rrset ---------------------------------------------------------------------
+
+    /// The three shapes with the apex NS writable.
+    fn apex_shapes(apex_ns: crate::meta::ApexNs) -> Vec<Shape> {
+        let with = |mut caps: Capabilities| {
+            caps.apex_ns = apex_ns;
+            caps
+        };
+        vec![
+            Shape::Rtw(WholeFake(base(with(caps(
+                Preconditions::ReadThenWrite,
+                true,
+            ))))),
+            Shape::Atomic(WholeFake(base(with(caps(Preconditions::Atomic, true))))),
+            Shape::Records(RecordFake(
+                base(with(caps(Preconditions::ReadThenWrite, false))),
+                true,
+            )),
+        ]
+    }
+
+    fn apex_ns(targets: &[&str]) -> RrSet {
+        RrSet::new(
+            zone(),
+            RecordType::NS,
+            None,
+            targets
+                .iter()
+                .map(|t| RecordData::parse(RecordType::NS, t).unwrap()),
+        )
+        .unwrap()
+    }
+
+    fn apex_texts(shape: &Shape) -> Vec<String> {
+        store(shape.base())
+            .texts_at(&zone(), RecordType::NS)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn apex_ns_is_written_only_where_offered_and_only_under_matches() {
+        let old = apex_ns(&["ns1.example.net.", "ns2.example.net."]);
+        let new = apex_ns(&["ns1.example.net.", "ns3.example.net."]);
+        // Not writable: refused before any request, whatever the expectation.
+        for shape in apex_shapes(crate::meta::ApexNs::NotWritable) {
+            for expect in [Expect::Any, Expect::Absent, Expect::Matches(&old)] {
+                let e = shape.set_at(&zone(), &new, expect).await.unwrap_err();
+                assert!(
+                    matches!(
+                        e,
+                        Error::Unsupported {
+                            operation: crate::error::Operation::SetRrset,
+                            feature: Some(Feature::ApexNs),
+                            ..
+                        }
+                    ),
+                    "{}: {e:?}",
+                    shape.label()
+                );
+            }
+            assert_eq!(shape.requests(), 0);
+        }
+        for apex in [
+            crate::meta::ApexNs::Writable,
+            crate::meta::ApexNs::WritableKeepingProviderServers,
+        ] {
+            for shape in apex_shapes(apex) {
+                let label = shape.label();
+                for text in ["ns1.example.net.", "ns2.example.net."] {
+                    store(shape.base()).insert_at(&zone(), RecordType::NS, text, true, 3600);
+                }
+                // `Any` and `Absent`: refused before any request; a delete always.
+                for expect in [Expect::Any, Expect::Absent] {
+                    assert_eq!(
+                        kind(shape.set_at(&zone(), &new, expect).await),
+                        ErrorKind::InvalidInput,
+                        "{label}"
+                    );
+                }
+                assert_eq!(
+                    kind(
+                        shape
+                            .delete(&zone(), RecordType::NS, Expect::Matches(&old))
+                            .await
+                    ),
+                    ErrorKind::InvalidInput,
+                    "{label}"
+                );
+                assert_eq!(shape.requests(), 0, "{label}");
+                // `Matches` that does not hold: nothing written.
+                assert_eq!(
+                    kind(shape.set_at(&zone(), &new, Expect::Matches(&new)).await),
+                    ErrorKind::PreconditionFailed,
+                    "{label}"
+                );
+                // `Matches` that holds: written; a repeat is `Unchanged`.
+                assert_eq!(
+                    shape
+                        .set_at(&zone(), &new, Expect::Matches(&old))
+                        .await
+                        .unwrap(),
+                    SetOutcome::Replaced,
+                    "{label}"
+                );
+                assert_eq!(
+                    apex_texts(&shape),
+                    ["ns1.example.net.", "ns3.example.net."],
+                    "{label}"
+                );
+                assert_eq!(
+                    shape
+                        .set_at(&zone(), &new, Expect::Matches(&new))
+                        .await
+                        .unwrap(),
+                    SetOutcome::Unchanged,
+                    "{label}"
+                );
+                // An NS rrset below the apex is an ordinary rrset.
+                let delegation = set(RecordType::NS, None, &["ns.example.net."]);
+                assert_eq!(
+                    shape.set(&delegation, Expect::Any).await.unwrap(),
+                    SetOutcome::Created,
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    /// A per-record replacement of the apex NS creates before it deletes, so that the apex has an
+    /// NS record whichever request fails; a repeat converges.
+    #[tokio::test]
+    async fn per_record_apex_ns_keeps_a_record_whichever_step_fails() {
+        let old = apex_ns(&["ns1.example.net.", "ns2.example.net."]);
+        let new = apex_ns(&["ns3.example.net.", "ns4.example.net."]);
+        // Two creates, then two deletes.
+        for failing in 1..=4 {
+            let shape = apex_shapes(crate::meta::ApexNs::Writable).pop().unwrap();
+            for text in ["ns1.example.net.", "ns2.example.net."] {
+                store(shape.base()).insert_at(&zone(), RecordType::NS, text, true, 3600);
+            }
+            store(shape.base()).fail_write = Some(failing);
+            assert_eq!(
+                kind(shape.set_at(&zone(), &new, Expect::Matches(&old)).await),
+                ErrorKind::Transient,
+                "step {failing}"
+            );
+            assert!(!apex_texts(&shape).is_empty(), "step {failing}");
+            let writes = store(shape.base()).writes_logged().join(", ");
+            assert!(
+                !writes.contains("delete") || writes.matches("create").count() == 2,
+                "step {failing}: a delete before both creates: {writes}"
+            );
+            store(shape.base()).fail_write = None;
+            let now = apex_ns(
+                &apex_texts(&shape)
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            );
+            shape
+                .set_at(&zone(), &new, Expect::Matches(&now))
+                .await
+                .unwrap();
+            assert_eq!(
+                apex_texts(&shape),
+                ["ns3.example.net.", "ns4.example.net."],
+                "step {failing}"
+            );
+        }
+    }
+
+    // ---- The kept reading of TXT -------------------------------------------------------------
+
+    fn strings(parts: &[&str]) -> crate::record::CharacterStrings {
+        crate::record::CharacterStrings::new(parts.iter().map(|p| p.as_bytes())).unwrap()
+    }
+
+    fn kept(records: &[&[&str]]) -> RrSet {
+        RrSet::new_txt_kept(name(), None, records.iter().map(|r| strings(r))).unwrap()
+    }
+
+    /// The shapes with the kept reading offered.
+    fn kept_shapes() -> Vec<Shape> {
+        let with = |mut caps: Capabilities| {
+            caps.txt_boundaries = crate::meta::TxtBoundarySupport::Kept;
+            caps.txt_plain_only = false;
+            caps
+        };
+        vec![
+            Shape::Rtw(WholeFake(base(with(caps(
+                Preconditions::ReadThenWrite,
+                true,
+            ))))),
+            Shape::Atomic(WholeFake(base(with(caps(Preconditions::Atomic, true))))),
+            Shape::Records(RecordFake(
+                base(with(caps(Preconditions::ReadThenWrite, false))),
+                true,
+            )),
+        ]
+    }
+
+    impl Shape {
+        async fn get_with(
+            &self,
+            rtype: RecordType,
+            txt: TxtBoundaries,
+        ) -> Result<Option<RrSet>, Error> {
+            match self {
+                Shape::Rtw(f) | Shape::Atomic(f) => {
+                    super::get_whole_set_with(f, &zone(), &name(), rtype, txt).await
+                }
+                Shape::Records(f) => {
+                    super::get_per_record_with(f, &zone(), &name(), rtype, txt).await
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_kept_reading_is_refused_before_any_request_where_it_is_not_offered() {
+        let kept_set = kept(&[&["a", "b"]]);
+        let joined = set(RecordType::TXT, None, &["\"ab\""]);
+        for shape in Shape::all() {
+            let label = shape.label();
+            let refused = |e: Error| {
+                assert_eq!(
+                    e.unsupported_feature(),
+                    Some(Feature::TxtBoundariesKept),
+                    "{label}: {e:?}"
+                );
+            };
+            refused(shape.set(&kept_set, Expect::Any).await.unwrap_err());
+            refused(
+                shape
+                    .set(&joined, Expect::Matches(&kept_set))
+                    .await
+                    .unwrap_err(),
+            );
+            refused(
+                shape
+                    .delete(&name(), RecordType::TXT, Expect::Matches(&kept_set))
+                    .await
+                    .unwrap_err(),
+            );
+            refused(
+                shape
+                    .get_with(RecordType::TXT, TxtBoundaries::Kept)
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(shape.requests(), 0, "{label}");
+            // Another type reads as joined.
+            assert_eq!(
+                shape
+                    .get_with(RecordType::A, TxtBoundaries::Kept)
+                    .await
+                    .unwrap(),
+                None
+            );
+            // So does a listing of the zone.
+            let zone = zone();
+            let e = super::check_list_with(shape.base(), &zone, TxtBoundaries::Kept).unwrap_err();
+            refused(e);
+            super::check_list_with(shape.base(), &zone, TxtBoundaries::Joined).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn kept_reads_writes_and_comparisons() {
+        for shape in kept_shapes() {
+            let label = shape.label();
+            // A foreign record with its own cuts, and one with the same joined value.
+            shape.insert(RecordType::TXT, "\"a\" \"b\"", true, 600);
+            shape.insert(RecordType::TXT, "\"ab\"", true, 600);
+            // Joined: one value.
+            let joined = shape
+                .get_with(RecordType::TXT, TxtBoundaries::Joined)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(joined.txt_boundaries(), TxtBoundaries::Joined);
+            assert_eq!(joined, shape.get(RecordType::TXT).await.unwrap().unwrap());
+            assert_eq!(
+                joined
+                    .records()
+                    .iter()
+                    .map(RecordData::as_str)
+                    .collect::<Vec<_>>(),
+                ["\"ab\""],
+                "{label}"
+            );
+            // Kept: two records.
+            let read = shape
+                .get_with(RecordType::TXT, TxtBoundaries::Kept)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(read.txt_boundaries(), TxtBoundaries::Kept);
+            assert!(read.same_records(&kept(&[&["a", "b"], &["ab"]])), "{label}");
+            // A `Matches` of the other reading: refused before any request.
+            let before = shape.requests();
+            let wanted = kept(&[&["a", "b"], &["c", "", "d"]]);
+            assert_eq!(
+                kind(shape.set(&wanted, Expect::Matches(&joined)).await),
+                ErrorKind::InvalidInput,
+                "{label}"
+            );
+            assert_eq!(shape.requests(), before, "{label}");
+            // A kept write against a kept expectation: the strings as given.
+            assert_eq!(
+                shape.set(&wanted, Expect::Matches(&read)).await.unwrap(),
+                SetOutcome::Replaced,
+                "{label}"
+            );
+            let texts: Vec<String> = shape
+                .texts(RecordType::TXT)
+                .into_iter()
+                .map(|(text, _, _)| text)
+                .collect();
+            assert_eq!(texts, ["\"a\" \"b\"", "\"c\" \"\" \"d\""], "{label}");
+            // A repeat is `Unchanged`, in the kept reading.
+            assert_eq!(
+                shape.set(&wanted, Expect::Matches(&wanted)).await.unwrap(),
+                SetOutcome::Unchanged,
+                "{label}"
+            );
+            // A change of the cuts alone is a change.
+            let recut = kept(&[&["ab"], &["c", "", "d"]]);
+            assert_eq!(
+                shape.set(&recut, Expect::Any).await.unwrap(),
+                SetOutcome::Replaced,
+                "{label}"
+            );
+            // A joined write that keeps the value keeps the strings the provider holds.
+            shape.insert(RecordType::TXT, "\"x\" \"y\"", true, 600);
+            let keep = set(RecordType::TXT, None, &["\"ab\"", "\"cd\"", "\"xy\""]);
+            assert_eq!(
+                shape.set(&keep, Expect::Any).await.unwrap(),
+                SetOutcome::Unchanged,
+                "{label}"
+            );
+            let more = set(
+                RecordType::TXT,
+                None,
+                &["\"ab\"", "\"cd\"", "\"xy\"", "\"z\""],
+            );
+            assert_eq!(
+                shape.set(&more, Expect::Any).await.unwrap(),
+                SetOutcome::Replaced,
+                "{label}"
+            );
+            let texts: Vec<String> = shape
+                .texts(RecordType::TXT)
+                .into_iter()
+                .map(|(text, _, _)| text)
+                .collect();
+            assert_eq!(
+                texts,
+                ["\"ab\"", "\"c\" \"\" \"d\"", "\"x\" \"y\"", "\"z\""],
+                "{label}"
+            );
+            // A delete against a kept expectation compares in that reading.
+            let now = shape
+                .get_with(RecordType::TXT, TxtBoundaries::Kept)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                kind(
+                    shape
+                        .delete(&name(), RecordType::TXT, Expect::Matches(&wanted))
+                        .await
+                ),
+                ErrorKind::PreconditionFailed,
+                "{label}"
+            );
+            assert_eq!(
+                shape
+                    .delete(&name(), RecordType::TXT, Expect::Matches(&now))
+                    .await
+                    .unwrap(),
+                DeleteOutcome::Deleted,
+                "{label}"
+            );
+            assert!(shape.texts(RecordType::TXT).is_empty(), "{label}");
+        }
+    }
+
+    /// A kept listing builds kept TXT sets and leaves every other type as it is.
+    #[test]
+    fn a_kept_listing_holds_kept_txt_sets() {
+        let zone = zone();
+        let mut listing = Listing::new_with(&zone, TxtBoundaries::Kept);
+        listing.push(
+            Some(name()),
+            "TXT",
+            None,
+            vec![strings(&["a", "b"]).to_data().unwrap()],
+        );
+        listing.push(
+            Some(name()),
+            "A",
+            None,
+            vec![RecordData::parse(RecordType::A, "192.0.2.1").unwrap()],
+        );
+        let listing = listing.finish(ProviderId::SelectelV2).unwrap();
+        assert_eq!(listing.rrsets.len(), 2);
+        assert_eq!(listing.rrsets[0].txt_boundaries(), TxtBoundaries::Joined);
+        assert_eq!(listing.rrsets[1].txt_boundaries(), TxtBoundaries::Kept);
+        assert_eq!(listing.rrsets[1].records()[0].as_str(), "\"a\" \"b\"");
+        // In a joined listing a kept value is a set the model cannot hold there.
+        let mut joined = Listing::new(&zone);
+        joined.push(
+            Some(name()),
+            "TXT",
+            None,
+            vec![strings(&["a", "b"]).to_data().unwrap()],
+        );
+        let joined = joined.finish(ProviderId::SelectelV2).unwrap();
+        assert!(joined.rrsets.is_empty());
+        assert_eq!(joined.skipped.len(), 1);
     }
 }

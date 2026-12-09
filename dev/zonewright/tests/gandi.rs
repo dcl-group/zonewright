@@ -630,7 +630,12 @@ async fn gandi_invalid_input_sends_nothing() {
         )
         .await
         .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    // Unsupported since 0.5 (design section 3.4), `InvalidInput` before.
+    assert_eq!(
+        e.unsupported_feature(),
+        Some(zonewright::Feature::ApexNs),
+        "{e:?}"
+    );
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 }
 

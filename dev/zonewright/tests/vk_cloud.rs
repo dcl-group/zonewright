@@ -2172,7 +2172,12 @@ async fn vk_cloud_record_refusals_send_nothing() {
         .set_rrset(&zone(), &apex_ns, Expect::Any)
         .await
         .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    // Unsupported since 0.5 (design section 3.4), `InvalidInput` before.
+    assert_eq!(
+        e.unsupported_feature(),
+        Some(zonewright::Feature::ApexNs),
+        "{e:?}"
+    );
     let e = client
         .delete_rrset(&zone(), &zone(), RecordType::NS, Expect::Any)
         .await

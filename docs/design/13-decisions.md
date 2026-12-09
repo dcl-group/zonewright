@@ -19,9 +19,10 @@ Raising it later is a one-line change and, before 1.0, a minor-version event.
 Before 1.0 a breaking change raises the second number. To keep that rare:
 
 - `#[non_exhaustive]` enums: `ProviderId`, `Error` and each of its variants, `ErrorKind`,
-  `Operation`, `NameError`, `RecordError`, `RrsetTtl`, `FieldKind`, `JsonShape`, `FieldConstraint`,
-  `TypeSet`, `Preconditions`, `TtlSupport`, `ProviderDefaultTtl`, `ValueGuarantee`, `SkipReason`,
-  `Expect`, `SetOutcome`, `DeleteOutcome`, `AddOutcome`, `RemoveOutcome`, `SvcParam`, `AnyProvider`,
+  `Operation`, `Feature`, `NameError`, `RecordError`, `RrsetTtl`, `TxtBoundaries`, `FieldKind`,
+  `JsonShape`, `FieldConstraint`, `TypeSet`, `Preconditions`, `TtlSupport`, `ProviderDefaultTtl`,
+  `ValueGuarantee`, `TxtBoundarySupport`, `SoaSerial`, `ApexNs`, `SkipReason`, `Expect`,
+  `SetOutcome`, `DeleteOutcome`, `AddOutcome`, `RemoveOutcome`, `SvcParam`, `AnyProvider`,
   `CnameError`, and in the inspector `Answer` and its variant `Records`, `ChainEnd` and its
   variants, `Condition`, `NsDiscovery`, `NsSource`, `IpFamilies`, `NotAsked`, `AddressRefusal`,
   `DiscoveryFailure`, `InspectorError` and each of its variants.
@@ -30,7 +31,8 @@ Before 1.0 a breaking change raises the second number. To keep that rare:
   `…Config` and `…Credentials`, `yandex_cloud::AuthorizedKey`, `CnameChain`, `InspectorConfig`,
   `NameServer`, `WaitOptions`, `ServerReport`, `Report`, `Question`, `Expectation`, `Resolution`,
   `ChainLink`.
-- Exhaustive on purpose: `Mx`, `Srv`, `Caa`, `Tlsa`, `Svcb`.
+- Exhaustive on purpose: `Mx`, `Srv`, `Caa`, `Tlsa`, `Svcb`, `Soa`, `Sshfp`, `SoaFields`, `SoaField`
+  (RFC 1035 and RFC 4255 fix their fields), and `CharacterStrings`, whose inside is private.
 - `zonewright-mock`: `Seed`, `Record` and similar data structs are exhaustive on purpose, so tests
   can write them as literals; a new field is a breaking change of the mock and, with the shared
   version, a minor release of both crates.
@@ -48,6 +50,15 @@ Before 1.0 a breaking change raises the second number. To keep that rare:
   not breaking.
 - Changing a type from "generic form" to its own canonical form (section 4.7) changes how existing
   values of that type are written. It is listed in the changelog and treated as breaking.
+- 0.5.0: breaking, a `set_rrset` of the NS rrset at the zone apex is `Error::Unsupported` (feature
+  `ApexNs`) instead of `Error::InvalidInput` where the provider cannot write it, and stays
+  `InvalidInput` with `Expect::Any` or `Expect::Absent` where it can (decision 142);
+  `zonewright-mock` gains SOA conversion in its link and the zone-settings helper `soa::ZoneSoa`.
+  Not breaking: the trait methods with default bodies (`get_rrset_with`, `list_rrsets_with`,
+  `get_soa`, `update_soa`; an application's forwarding wrapper does not forward them until it adds
+  them), the capability fields, `Operation::GetSoa` and `UpdateSoa`, `Error::Unsupported::feature`,
+  `RecordError::KeptStringsInJoinedSet`, `Expectation::txt_boundaries`, the new public types, and
+  canonical TXT text that spells other cuts (values of the kept reading only).
 - Third-party types in public signatures: `secrecy::SecretString` (credentials), and the `serde`
   traits as implemented for public types. Nothing from `reqwest`, `rustls`, `hickory`, `jiff`,
   `serde_json`, `tokio` or `bytes`.
@@ -114,7 +125,9 @@ Names and records:
     text is what an application stores and compares; a tagged union of typed records would close the
     set that decision 4 opens.
 17. **A TXT value is the joined byte string; character-string boundaries are not preserved.**
-    Section 4.4. Rejected: keeping boundaries, which no two providers preserve alike.
+    Section 4.4. Rejected: keeping boundaries, which no two providers preserve alike. Amended by
+    decision 138 (2026-12-08): the joined value is the default reading, and the kept reading exists
+    on request where a provider was seen to keep the strings.
 18. **Unquoted TXT text containing whitespace is rejected by the parser.** Section 4.4.
 19. **Provider text that does not parse is kept as non-canonical data instead of failing the
     listing.** Section 4.9.
@@ -154,7 +167,9 @@ Operations:
 29. **Capabilities and metadata are static per provider and present in every build.** An application
     can describe a provider it did not compile in.
 30. **SOA and the apex NS set are not writable in this version.** A guard rail, lifted when a
-    consumer needs it.
+    consumer needs it. Replaced by decisions 140 to 142 (2026-12-08): `get_soa` and `update_soa`
+    with a read after the write; the apex NS through `set_rrset` under `Expect::Matches` where
+    `Capabilities::apex_ns` allows it.
 31. **Settings are strict (`deny_unknown_fields`).** A typo in a key is an error at construction,
     not a silently ignored setting.
 32. **Automatic retries follow the letter of the engineering rule: idempotent requests only, also
@@ -1118,7 +1133,11 @@ Added later:
       duplicates a call for one diagnosis; a derived `PartialEq` that compares the field, which
       would make an answer built with `Answer::records` differ from the one the inspector reads;
       boundaries inside `RecordData`, which settled decision 9 excludes. The price of the
-      hand-written `PartialEq`: an `Answer` constant can no longer be used as a pattern.
+      hand-written `PartialEq`: an `Answer` constant can no longer be used as a pattern. Amended on
+      2026-12-08 (decision 138): the maintainer decided that a TXT record that keeps its boundaries
+      is a `RecordData` value of the kept reading, the joined form staying the default; the
+      `served_txt` of an answer is what an `Expectation` of the kept reading compares with
+      (`TxtStrings::strings`), and `Answer`'s `PartialEq` is unchanged.
 
 135.  **Discovery from the root remembers the delegations it follows below the top-level domains,
       and still asks the root first.** 2026-12-07, revised after four reviews and a design of the
@@ -1283,5 +1302,62 @@ Added later:
       reach the token cache as well, and the crate does not know how many calls an application runs
       through one client. nic.ru boxes its work, and every method of `Stoppable` boxes the client's
       future (decision 108, amended).
+
+138.  **A TXT record that keeps its character-strings is a `RecordData` value of the kept reading;
+      the joined value stays the default.** 2026-12-08, the maintainer's decision on open point 6
+      (question 1 of the design of items 6, 7 and 13). Section 4.4. A caller who means the strings
+      (DNS-SD, RFC 6763 section 6) can write exact strings, read them back, get `Unchanged` on a
+      repeat, use `Expect::Matches`, list a zone and wait at the name servers in that reading; a
+      caller who does not see no difference, and provider values still equal inspector values
+      (decision 9) in the joined reading. The design, by the lead: `CharacterStrings` and
+      `TxtBoundaries`; canonical TXT text spells its strings exactly (unchanged for every joined
+      value); an `RrSet` states its reading and compares within it (`==` includes it, `same_records`
+      does not); the reads take a reading (`get_rrset_with`, `list_rrsets_with`), a write the
+      reading of its set; the TXT value operations are unchanged. Rejected: the kept form as the
+      only canonical form, which would make a DKIM key built with `Txt` differ from the same key
+      stored in other cuts and would change the text of existing values (breaking); separate types
+      and operations outside `RecordData`, which duplicate `RrSet`, `Expect` and the outcomes; side
+      information beside joined values, which a write would have to compare after all; a per-client
+      setting, since the reading is the meaning of a call, not of an account.
+139.  **The kept reading is offered only where it was observed live.** 2026-12-08, the maintainer's
+      decision (question 2). `Capabilities::txt_boundaries` is `Kept` only for a provider whose
+      storing, listing and serving of the strings was seen in a live run (or, for RFC 2136, against
+      local BIND, Knot and PowerDNS); a string form not seen is `Error::InvalidInput` after the read
+      and before any write. In this version of the shared core no client offers it yet; the
+      per-provider pieces switch it on with the observation.
+140.  **`get_soa` and `update_soa(zone, &SoaFields)` with a per-field capability and a read after
+      the write.** 2026-12-08, the maintainer's decision on open point 7 (questions 3 and 4), the
+      design by the lead. Section 3.10. Several providers keep the SOA as zone settings, own parts
+      of it or take fields on some plans only, so "after the call the SOA is exactly this record"
+      cannot be promised: the update names fields, `soa_fields` says which a provider changes and
+      `soa_fields_by_plan` which depend on the plan, and the read after the write turns a field the
+      provider did not take into `Error::Rejected` with `maybe_applied` true. A named serial follows
+      RFC 1982; an equal one is no change. The layer is shared (`src/soa.rs`, a private trait per
+      client, the zone name's lock, the safe points of section 3.9). Rejected: `set_rrset` of the
+      SOA rrset, which is never `Unchanged` where the provider moves the serial, ignores fields
+      silently and has no rrset at the zone-setting providers; an `Expect` argument, since the
+      zone-setting providers cannot read a whole SOA record to compare with and a partial update
+      that compares the named fields already converges.
+141.  **`Capabilities::soa_serial` says who moves the serial.** 2026-12-08. Section 2.5. `Provider`,
+      `Application` or `Unknown`; an application that serves secondaries needs to know whether to
+      set it. `Unknown` is also the value of a provider whose source the crate has not recorded yet.
+142.  **The apex NS rrset is written by `set_rrset` under `Expect::Matches`, where `apex_ns`
+      allows.** 2026-12-08, the lead's decision on question 5. Section 3.4. A wrong set can cut the
+      zone off, which the crate cannot see (the parent is not the provider's), so the caller must
+      state the set it replaces; `Any` and `Absent` are `InvalidInput`, a delete always is.
+      `WritableKeepingProviderServers` refuses a set without the servers the provider assigned
+      (Azure DNS). Where not writable, `Error::Unsupported` (feature `ApexNs`) replaces the
+      `InvalidInput` of 0.4: the request is valid, the provider cannot do it (breaking, section
+      13.2). Rejected: a dedicated operation, which would mean nothing `set_rrset` does not.
+143.  **`Error::Unsupported` names the part of an operation that is not offered: `Feature`.**
+      2026-12-08. Section 2.9. The kept reading, an apex NS write and an SOA field are parts of
+      offered operations; one error kind with a field keeps an application's mapping of kinds
+      unchanged and lets it tell "not here" from "not this part". Rejected: new error kinds, which
+      an application that maps kinds would have to learn for a refusal of the same nature.
+144.  **Typed views for SOA and SSHFP.** 2026-12-08, the maintainer's decision on open point 13.
+      Section 2.3. The private structs of the parser became public, exhaustive, with `to_data` and
+      `from_data`; canonical texts do not change. No length check of the fingerprint and no
+      constants for the numbers, as `Tlsa`. Views over canonical text (decision 9), no closed type
+      set (decision 4).
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

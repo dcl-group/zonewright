@@ -19,7 +19,9 @@ use zonewright::inspector::{
     InspectorConfig, InspectorError, IpFamilies, NameServer, NotAsked, NsDiscovery, NsSource,
     Question, ROOT_SERVERS, Report, WaitOptions,
 };
-use zonewright::{DomainName, RecordData, RecordType, TargetName};
+use zonewright::{
+    CharacterStrings, DomainName, RecordData, RecordType, Soa, Sshfp, TargetName, TxtBoundaries,
+};
 use zonewright_mock::dns::{
     Action, Change, Data, DnsMock, Fault, NOTIMP, NXDOMAIN, Proto, REFUSED, Role, SERVFAIL, TYPE_A,
     TYPE_AAAA, TYPE_CAA, TYPE_CNAME, TYPE_HTTPS, TYPE_MX, TYPE_NS, TYPE_PTR, TYPE_SOA, TYPE_SRV,
@@ -264,6 +266,173 @@ async fn values_seen_in_dns_equal_the_parsed_canonical_values() {
             .unwrap_or_else(|err| panic!("{label}: the provider text does not parse: {err}"));
         assert_eq!(records(&answer), &[expected], "{label}");
     }
+}
+
+/// SOA and SSHFP data seen at a server read through their typed views as the values a provider
+/// client returns (design section 4.3).
+#[tokio::test]
+async fn soa_and_sshfp_read_through_their_typed_views() {
+    let mock = authoritative().await;
+    mock.add(
+        ZONE,
+        TYPE_SOA,
+        300,
+        Data::Soa {
+            mname: "ns1.example.test".to_owned(),
+            rname: "hostmaster.example.test".to_owned(),
+            serial: 4_294_967_295,
+            refresh: 7200,
+            retry: 900,
+            expire: 1_209_600,
+            minimum: 60,
+        },
+    );
+    let sshfp_owner = format!("host.{ZONE}");
+    mock.add(&sshfp_owner, 44, 300, Data::Raw(vec![1, 2, 0xde, 0xad]));
+    let inspector = static_inspector(&[mock.addr()]);
+    let answer = inspector
+        .query_server(mock.addr(), &question(ZONE, RecordType::SOA))
+        .await;
+    let soa = Soa::from_data(&records(&answer)[0]).unwrap();
+    assert_eq!(soa.mname, TargetName::parse("ns1.example.test.").unwrap());
+    assert_eq!(soa.rname.as_str(), "hostmaster.example.test.");
+    assert_eq!(
+        (soa.serial, soa.refresh, soa.retry, soa.expire, soa.minimum),
+        (4_294_967_295, 7200, 900, 1_209_600, 60)
+    );
+    assert_eq!(soa.to_data().unwrap(), records(&answer)[0]);
+    let answer = inspector
+        .query_server(mock.addr(), &question(&sshfp_owner, RecordType::SSHFP))
+        .await;
+    let sshfp = Sshfp::from_data(&records(&answer)[0]).unwrap();
+    assert_eq!(
+        sshfp,
+        Sshfp {
+            algorithm: 1,
+            fingerprint_type: 2,
+            fingerprint: vec![0xde, 0xad],
+        }
+    );
+}
+
+/// An expectation of the kept reading compares its values with the character-strings each record
+/// was served in; the joined reading sees one value, and refuses a value with strings of its
+/// own (design section 8.6).
+#[tokio::test]
+async fn kept_expectations_compare_the_strings_each_record_was_served_in() {
+    let mock = authoritative().await;
+    let owner = format!("printer._ipp._tcp.{ZONE}");
+    mock.add(
+        &owner,
+        TYPE_TXT,
+        300,
+        Data::txt(&[b"txtvers=1", b"rp=printers/1"]),
+    );
+    mock.add(
+        &owner,
+        TYPE_TXT,
+        300,
+        Data::txt(&[b"txtvers=1rp=printers/1"]),
+    );
+    let kept = |parts: &[&str]| {
+        CharacterStrings::new(parts.iter().map(|p| p.as_bytes()))
+            .unwrap()
+            .to_data()
+            .unwrap()
+    };
+    let attributes = kept(&["txtvers=1", "rp=printers/1"]);
+    let whole = kept(&["txtvers=1rp=printers/1"]);
+    let inspector = static_inspector(&[mock.addr()]);
+    // Joined: one value, the two records as served beside it.
+    let answer = inspector
+        .query_server(mock.addr(), &question(&owner, RecordType::TXT))
+        .await;
+    assert_eq!(records(&answer), std::slice::from_ref(&whole));
+    let Answer::Records { served_txt, .. } = &answer else {
+        panic!("expected records");
+    };
+    let mut served: Vec<RecordData> = served_txt
+        .iter()
+        .map(|s| s.strings().to_data().unwrap())
+        .collect();
+    served.sort();
+    let mut both = vec![attributes.clone(), whole.clone()];
+    both.sort();
+    assert_eq!(served, both);
+    assert!(
+        served_txt
+            .iter()
+            .any(|s| s.strings().strings() == [b"txtvers=1".to_vec(), b"rp=printers/1".to_vec()])
+    );
+    let mut options = WaitOptions::new(Duration::from_secs(5));
+    options.interval = WaitOptions::MIN_INTERVAL;
+    options.jitter_percent = 0;
+    let expect = |condition: Condition, txt: TxtBoundaries| {
+        Expectation::new(question(&owner, RecordType::TXT), condition).with_txt_boundaries(txt)
+    };
+    // Kept: both records, each in its strings.
+    for condition in [
+        Condition::Exact(both.clone()),
+        Condition::Present(vec![attributes.clone()]),
+        Condition::Absent(vec![kept(&["txtvers=1rp=", "printers/1"])]),
+    ] {
+        let report = inspector
+            .wait(
+                &name(ZONE),
+                &[expect(condition.clone(), TxtBoundaries::Kept)],
+                &options,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{condition:?}: {e:?}"));
+        assert!(report.servers.iter().all(|s| s.satisfied));
+    }
+    // Joined: one value, whatever its strings.
+    let report = inspector
+        .wait(
+            &name(ZONE),
+            &[expect(
+                Condition::Exact(vec![whole.clone()]),
+                TxtBoundaries::Joined,
+            )],
+            &options,
+        )
+        .await
+        .unwrap();
+    assert!(report.servers.iter().all(|s| s.satisfied));
+    // Kept: other cuts of the same value are not there.
+    let mut once = WaitOptions::new(Duration::ZERO);
+    once.interval = WaitOptions::MIN_INTERVAL;
+    let result = inspector
+        .wait(
+            &name(ZONE),
+            &[expect(
+                Condition::Present(vec![kept(&["txtvers=1rp=", "printers/1"])]),
+                TxtBoundaries::Kept,
+            )],
+            &once,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(InspectorError::Timeout { .. })),
+        "{result:?}"
+    );
+    // A joined expectation with a value of the kept reading: refused, nothing asked.
+    let before = mock.log().len();
+    let result = inspector
+        .wait(
+            &name(ZONE),
+            &[expect(
+                Condition::Present(vec![attributes]),
+                TxtBoundaries::Joined,
+            )],
+            &options,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(InspectorError::InvalidInput { .. })),
+        "{result:?}"
+    );
+    assert_eq!(mock.log().len(), before);
 }
 
 #[tokio::test]
