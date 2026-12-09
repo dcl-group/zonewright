@@ -13,8 +13,9 @@
 #   live/scripts/live-probe-050-gcore.sh apex      P7 in a throwaway zone that no parent delegates
 #                                            (ZONEWRIGHT_LIVE_GCORE_APEX_ZONE, or
 #                                            `<prefix>-p050-<hex>.com` when unset; refused when it
-#                                            equals, contains or lies within the test zone, or when the
-#                                            public DNS delegates it): created (the warnings kept);
+#                                            equals, contains or lies within the test zone, when the
+#                                            public DNS delegates it, or when the account holds a zone
+#                                            of that name already): created (the warnings kept);
 #                                            the zone object read and its SOA and NS asked at the
 #                                            zone's servers; each SOA member changed by a `PUT` of the
 #                                            zone with every input member as read, read back and
@@ -22,15 +23,19 @@
 #                                            reset?); `contact` in two forms; the apex NS rrset
 #                                            widened, set without the provider's servers and put back;
 #                                            then the zone deleted and read again
-#   live/scripts/live-probe-050-gcore.sh cleanup   deletes every rrset of the test zone with a label
-#                                            that begins with `<prefix>-p050-` (DS first), and every
-#                                            zone named `<prefix>-p050-<hex>.com`
+#   live/scripts/live-probe-050-gcore.sh cleanup   deletes every rrset of the test zone whose name
+#                                            holds, as one whole label, exactly
+#                                            `<prefix>-p050-<8 hex digits>` (DS first), and every zone
+#                                            named exactly `<prefix>-p050-<8 hex digits>.com`
 #
 # Variables come from $ZW_LIVE_ENV (default ~/.env, mode 600): ZONEWRIGHT_LIVE_GCORE_CREDENTIALS,
 # _ZONE, _PREFIX, and optionally _APEX_ZONE. Every rrset of the test zone is written below one label
 # `<prefix>-p050-<8 hex digits>`, never at the zone itself, and deleted by name and type at exit; a
-# throwaway zone this run created is deleted at exit whatever happened. The token goes to curl on
-# stdin. PROBE_DNS_TIMEOUT (seconds, default 120) bounds each wait for a name server.
+# throwaway zone this run created is deleted at exit whatever happened, and one whose create got
+# no answer is read by its exact name and deleted when found (`MAY EXIST` in the log when the read
+# cannot tell). After a rate refusal (429) nothing more is sent, not even the cleanup: the log
+# lists what is left for removal by hand. The token goes to curl on stdin. PROBE_DNS_TIMEOUT
+# (seconds, default 120) bounds each wait for a name server.
 #
 # Never add `set -x` here: it would print the token.
 set -uo pipefail
@@ -40,7 +45,7 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 envfile="${ZW_LIVE_ENV:-$HOME/.env}"
 logdir="${ZW_LIVE_LOGS:-$repo/live-logs}"
 mode="${1:-}"
-case "$mode" in ds | apex | cleanup) ;; *) sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
+case "$mode" in ds | apex | cleanup) ;; *) sed -n '2,39p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
 die() { echo "probe: $*" >&2; exit 2; }
 [ "$(stat -c %a "$envfile")" = 600 ] || die "env file must be mode 600"
 eval "$(grep -E "^ZONEWRIGHT_LIVE_GCORE_[A-Z_]+='.*'\$" "$envfile" | sed 's/^/export /')"
@@ -62,9 +67,23 @@ say "# gcore probe 0.5.0 $mode, zone $zone, label $label, ${#nss[@]} name server
 h() { jq -rn '"Authorization: APIKey " + ($ENV.ZONEWRIGHT_LIVE_GCORE_CREDENTIALS|fromjson).api_token'; }
 # Removes members that may identify the account from an answer.
 scrub() { jq -c 'walk(if type == "object" then del(.client_id, .clientId, .account_id) else . end)' 2>/dev/null || cat; }
-# req METHOD PATH [BODY]: sets $status and $body (scrubbed), and logs both.
+# A rate refusal ends the run (TESTING_PROVIDERS.md, section 10, rule 4): `req` and `rrsets` send
+# nothing after it, not even the cleanup, which prints instead what is left for removal by hand.
+# The flag is set in this shell; the marker file carries a refusal met in a command substitution
+# (a subshell, whose variables never reach this shell).
+ratedir="$(mktemp -d "${TMPDIR:-/tmp}/zwprobe.XXXXXX")"
+trap 'rm -rf "$ratedir"' EXIT
+rate_stop=0
+exiting=0
+rate_refused() { [ "$rate_stop" = 1 ] || { [ -e "$ratedir/refused" ] && rate_stop=1; }; }
+refuse() { rate_stop=1; : >"$ratedir/refused"; say "   RATE REFUSED: no further request" >&2; }
+
+# req METHOD PATH [BODY]: sets $status and $body (scrubbed), and logs both. After a rate refusal
+# it sends nothing: the run ends there, or, inside the exit cleanup, the call returns 1 with
+# $status empty.
 req() {
   local out
+  if rate_refused; then status=""; body=""; [ "$exiting" = 1 ] || exit 3; return 1; fi
   sleep 1
   if [ $# -ge 3 ]; then
     out="$(h | curl -sS --max-time 40 -H @- -H 'Content-Type: application/json' -X "$1" -d "$3" -w '\n%{http_code}' "$api$2" 2>&1)"
@@ -75,58 +94,112 @@ req() {
   body="$(sed '$d' <<<"$out" | scrub)"
   say "   $1 $2${3:+ body $(cut -c1-1500 <<<"$3")}"
   say "      -> $status $(cut -c1-2500 <<<"$body")"
+  if [ "$status" = 429 ]; then refuse; [ "$exiting" = 1 ] || exit 3; return 1; fi
 }
 
 created=()   # "name type" of the rrsets this run created in the test zone
 newzone=""   # the name of a throwaway zone this run created, until it is deleted
+newname=""   # the name of the throwaway zone, set before the create
+zone_pending=0  # 1 while a create of $newname may have been applied and nothing says whether
 summary="$mode: did not finish"
 
-# The rrsets of the test zone with a label that begins with $1, as `name type`, DS first.
+# rrsets: the test zone's rrset listing on stdout, not logged (a plain request like `req`'s, and
+# like it never sent after a rate refusal).
+rrsets() {
+  local out
+  rate_refused && return 0
+  out="$(h | curl -sS --max-time 40 -H @- -w '\n%{http_code}' "$api/zones/$zone/rrsets?limit=1000" 2>/dev/null)"
+  if [ "${out##*$'\n'}" = 429 ]; then refuse; return 0; fi
+  printf '%s' "${out%$'\n'*}"
+}
+# The rrsets of the test zone whose name holds a label below the zone that matches the regex $1 as
+# a whole (`^...$`), as `name type`, DS first.
 matching() {
   local out
-  out="$(h | curl -sS --max-time 40 -H @- "$api/zones/$zone/rrsets?limit=1000" 2>/dev/null)"
-  jq -r --arg p "$1" '.rrsets[]? | select(.name|ascii_downcase|split(".")|any(startswith($p))) | "\(if .type == "DS" then 0 else 1 end) \(.name) \(.type)"' <<<"$out" 2>/dev/null | sort -n | cut -d' ' -f2-
+  out="$(rrsets)"
+  jq -r --arg re "$1" --arg z "${zone,,}" '
+    def labels: ascii_downcase | rtrimstr(".") | if . == $z then [] else rtrimstr("." + $z) | split(".") end;
+    .rrsets[]? | select(.name | labels | any(test($re))) | "\(if .type == "DS" then 0 else 1 end) \(.name) \(.type)"' <<<"$out" 2>/dev/null | sort -n | cut -d' ' -f2-
 }
 
 delete_zone() {
   say ""; say "# P7b: delete the throwaway zone $newzone"
-  req DELETE "/zones/$newzone"
-  req GET "/zones/$newzone"
+  req DELETE "/zones/$newzone" || return 0
+  req GET "/zones/$newzone" || return 0
   [ "$status" = 404 ] && newzone=""
 }
 
+# lookup_zone: after a create of $newname that got no clear answer, the zone read by that exact
+# name. Found (200 and the same name): it goes to $newzone. 404: nothing was created. Anything
+# else: the zone may exist, and $zone_pending stays set.
+lookup_zone() {
+  say ""; say "# the create of $newname got no clear answer: the zone read by its exact name"
+  req GET "/zones/$newname" || return 0
+  case "$status" in
+    200) [ "$(jq -r '.name // empty' <<<"$body" 2>/dev/null)" = "$newname" ] && { newzone="$newname"; zone_pending=0; } ;;
+    404) say "   no zone of that name: the create was not applied"; zone_pending=0 ;;
+  esac
+}
+
 cleanup() {
-  local i
-  if [ "${#created[@]}" -gt 0 ]; then
+  exiting=1
+  local i left=() leftover="" list
+  if [ "${#created[@]}" -gt 0 ] && ! rate_refused; then
     say ""; say "# cleanup: delete what this run created, the last first"
     for ((i = ${#created[@]} - 1; i >= 0; i--)); do
       set -- ${created[$i]}
-      req DELETE "/zones/$zone/$1/$2"
+      req DELETE "/zones/$zone/$1/$2" || break
+      created=("${created[@]:0:i}")
     done
-    created=()
-    say "# left under $label: $(matching "$label" | tr '\n' ',')"
+    if ! rate_refused; then
+      list="$(matching "^$label\$" | tr '\n' ',')"
+      rate_refused || say "# left under $label: $list"
+    fi
   fi
-  [ -z "$newzone" ] || delete_zone
-  say "summary: $summary${newzone:+; THE THROWAWAY ZONE $newzone WAS NOT DELETED}"
+  if ! rate_refused && [ -z "$newzone" ] && [ "$zone_pending" = 1 ]; then lookup_zone; fi
+  if ! rate_refused && [ -n "$newzone" ]; then delete_zone; fi
+  if rate_refused; then
+    say ""; say "# STOPPED BY A RATE REFUSAL: nothing more is sent; remove by hand once the refusal has ended:"
+    for ((i = ${#created[@]} - 1; i >= 0; i--)); do left+=("rrset ${created[$i]}"); done
+    [ -z "$newzone" ] || left+=("the throwaway zone $newzone (its rrsets go with it)")
+    for i in "${left[@]}"; do say "   LEFT: $i"; done
+    [ "$mode" != cleanup ] || summary="cleanup: stopped after ${n:-0} rrsets and ${z:-0} zones deleted; run it again once the refusal has ended"
+    list="nothing listed"
+    [ "${#left[@]}" = 0 ] || { list="$(printf '%s, ' "${left[@]}")"; list="${list%, }"; }
+    leftover="; stopped by a rate refusal; left for removal by hand: $list"
+  elif [ -n "$newzone" ]; then
+    leftover="; THE THROWAWAY ZONE $newzone WAS NOT DELETED"
+  fi
+  if [ -z "$newzone" ] && [ "$zone_pending" = 1 ]; then
+    say "   MAY EXIST: $newname (delete it by hand)"
+    leftover+="; MAY EXIST: $newname (delete it by hand)"
+  fi
+  say "summary: $summary$leftover"
+  rm -rf "$ratedir"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 case "$mode" in
 cleanup)
+  # The prefix is one label of [a-z0-9-] (checked above): it holds no regex metacharacter, and `-`
+  # is literal outside brackets. A name matches only with the exact label of a probe run.
+  say "# cleanup mode: rrsets whose name holds the label $prefix-p050-<8 hex digits> (DS first), and zones named exactly $prefix-p050-<8 hex digits>.com"
   n=0
+  found="$(matching "^$prefix-p050-[0-9a-f]{8}\$")"
   while read -r name type; do
     [ -n "$name" ] || continue
     req DELETE "/zones/$zone/$name/$type"; n=$((n + 1))
-  done < <(matching "$prefix-p050-")
+  done <<<"$found"
   req GET "/zones?limit=1000"
   z=0
   while read -r name; do
     [ -n "$name" ] || continue
-    [[ "$name" =~ ^$prefix-p050-[0-9a-f]+\.com$ ]] || continue
+    [[ "$name" =~ ^$prefix-p050-[0-9a-f]{8}\.com$ ]] || continue
     req DELETE "/zones/$name"; z=$((z + 1))
   done < <(jq -r '.zones[]?.name' <<<"$body")
-  summary="cleanup: $n rrsets and $z zones deleted; left: $(matching "$prefix-p050-" | tr '\n' ',')"
+  remaining="$(matching "^$prefix-p050-[0-9a-f]{8}\$" | tr '\n' ',')"
+  summary="cleanup: $n rrsets and $z zones deleted; left: $remaining"
   ;;
 
 ds)
@@ -164,7 +237,8 @@ ds)
   wr deleg DS "$ds"
   req GET "/zones/$zone/deleg.$label.$zone/DS"
   say ""; say "# as the listing states them"
-  out="$(h | curl -sS --max-time 40 -H @- "$api/zones/$zone/rrsets?limit=1000" 2>/dev/null)"
+  out="$(rrsets)"
+  rate_refused && exit 3
   jq -c --arg l "$label" '.rrsets[]? | select(.name|contains($l)) | {name, type, ttl, records: [.resource_records[]? | .content]}' <<<"$out" 2>/dev/null \
     | while IFS= read -r r; do say "   LISTED $r"; done
   say ""; say "# DS at each name server, and the referral"
@@ -191,9 +265,22 @@ apex)
   grep -qiE "^$apex\.[[:space:]]+[0-9]+[[:space:]]+IN[[:space:]]+NS" <<<"$a" && die "the parent of $apex delegates it: refused"
   say "   not delegated"
 
+  # A create whose answer is lost is settled by a read of the name at exit; a zone of that name
+  # there before the create would be taken for this run's.
+  say ""; say "# P7a: no zone named $apex in the account yet"
+  req GET "/zones/$apex"
+  [ "$status" = 404 ] || die "a zone named $apex is in the account already, or the read failed ($status): refused"
+
   say ""; say "# P7a: create the zone $apex"
+  newname="$apex"; zone_pending=1
   req POST "/zones" "$(jq -cn --arg n "$apex" '{name:$n}')"
-  case "$status" in 200 | 201) newzone="$apex" ;; *) summary="apex: the zone was not created: $status"; exit 0 ;; esac
+  # A 4xx answer created nothing; any other answer that is not a success (none, a timeout, a 5xx)
+  # leaves the zone to the read at exit.
+  case "$status" in
+    200 | 201) newzone="$apex"; zone_pending=0 ;;
+    4[0-9][0-9]) zone_pending=0; summary="apex: the zone was not created: $status"; exit 0 ;;
+    *) summary="apex: the create got no clear answer ($status)"; exit 0 ;;
+  esac
   say "   warnings: $(jq -c '.warnings' <<<"$body")"
   req GET "/zones/$apex"
   z0="$body"

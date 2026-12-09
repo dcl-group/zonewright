@@ -18,8 +18,9 @@
 #                                            times are set back at exit whatever happened, unless a
 #                                            rate refusal stopped the run (then the log says what to
 #                                            set back)
-#   live/scripts/live-probe-050-regru.sh cleanup   removes every record with a label that begins with
-#                                            `<prefix>-p050-` (the mode `soa` writes none)
+#   live/scripts/live-probe-050-regru.sh cleanup   removes every record whose name holds, as one whole
+#                                            label, exactly `<prefix>-p050-<8 hex digits>` (the
+#                                            mode `soa` writes none)
 #
 # Variables: the ZONEWRIGHT_LIVE_REGRU_* lines of $ZW_LIVE_ENV (default ~/.env, mode 600), loaded with
 # eval and never printed (SETTINGS, CREDENTIALS, ZONE, PREFIX). One call every 3.2 s. The password
@@ -32,7 +33,7 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 envfile="${ZW_LIVE_ENV:-$HOME/.env}"
 logdir="${ZW_LIVE_LOGS:-$repo/live-logs}"
 mode="${1:-}"
-case "$mode" in soa | cleanup) ;; *) sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
+case "$mode" in soa | cleanup) ;; *) sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
 die() { echo "probe: $*" >&2; exit 2; }
 [ -f "$envfile" ] || die "$envfile does not exist"
 [ "$(stat -c %a "$envfile")" = 600 ] || die "$envfile must be mode 600"
@@ -103,6 +104,9 @@ trap finish EXIT
 say "# regru probe 0.5.0 $mode, zone $zone, $(date -u +%FT%TZ)"
 
 if [ "$mode" = cleanup ]; then
+  # The prefix is one label of [a-z0-9-] (checked above): it holds no regex metacharacter, and `-`
+  # is literal outside brackets. A name matches only with the exact label of a probe run.
+  say "# cleanup mode: records whose name holds the label $prefix-p050-<8 hex digits>"
   call zone/get_resource_records
   n=0
   while IFS= read -r rec; do
@@ -110,7 +114,7 @@ if [ "$mode" = cleanup ]; then
     sub="$(jq -r .subname <<<"$rec")"; rt="$(jq -r .rectype <<<"$rec")"; content="$(jq -r '.content // ""' <<<"$rec")"
     call zone/remove_record ".subdomain=$(j "$sub") | .record_type=$(j "$rt") | .content=$(j "$content")"
     n=$((n + 1))
-  done < <(jq -c --arg p "$prefix-p050-" '.answer.domains[0].rrs // [] | .[] | select((.subname // "") | ascii_downcase | split(".") | any(startswith($p)))' <<<"$body")
+  done < <(jq -c --arg re "^$prefix-p050-[0-9a-f]{8}\$" '.answer.domains[0].rrs // [] | .[] | select((.subname // "") | ascii_downcase | split(".") | any(test($re)))' <<<"$body")
   summary="cleanup: $n records removed"
   exit 0
 fi

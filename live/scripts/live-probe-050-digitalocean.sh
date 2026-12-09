@@ -9,7 +9,8 @@
 #                                                  delegates (ZONEWRIGHT_LIVE_DIGITALOCEAN_APEX_ZONE,
 #                                                  or `<prefix>-p050-<hex>.com` when unset; refused
 #                                                  when it equals, contains or lies within the test
-#                                                  zone, or when the public DNS delegates it): created;
+#                                                  zone, when the public DNS delegates it, or when the
+#                                                  account holds a domain of that name already): created;
 #                                                  its records, zone file and the answers of the
 #                                                  assigned servers read; the SOA record's TTL changed
 #                                                  by PUT and by PATCH, its data and a delete tried,
@@ -18,13 +19,15 @@
 #                                                  and created again; then the domain deleted and
 #                                                  read again
 #   live/scripts/live-probe-050-digitalocean.sh cleanup  deletes every domain of the account named
-#                                                  `<prefix>-p050-<hex>.com` (the test zone is not
-#                                                  written by this script)
+#                                                  exactly `<prefix>-p050-<8 hex digits>.com` (the
+#                                                  test zone is not written by this script)
 #
 # Variables come from $ZW_LIVE_ENV (default ~/.env, mode 600): ZONEWRIGHT_LIVE_DIGITALOCEAN_CREDENTIALS,
 # _ZONE, _PREFIX, and optionally _APEX_ZONE. A throwaway domain this run created is deleted at exit
-# whatever happened. The token goes to curl as a header on standard input only, and every line
-# written passes `mask`.
+# whatever happened, and one whose create got no answer is read by its exact name and deleted when
+# found (`MAY EXIST` in the log when the read cannot tell). After a rate refusal (429) nothing more
+# is sent, not even the cleanup: the log lists what is left for removal by hand. The token goes to
+# curl as a header on standard input only, and every line written passes `mask`.
 #
 # Never add `set -x` here: it would print the token.
 set -uo pipefail
@@ -32,7 +35,7 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 envfile="${ZW_LIVE_ENV:-$HOME/.env}"
 logdir="${ZW_LIVE_LOGS:-$repo/live-logs}"
 mode="${1:-}"
-case "$mode" in apex | cleanup) ;; *) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
+case "$mode" in apex | cleanup) ;; *) sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
 die() { echo "probe: $*" >&2; exit 2; }
 [ "$(stat -c %a "$envfile")" = 600 ] || die "env file must be mode 600"
 eval "$(grep -E "^ZONEWRIGHT_LIVE_DIGITALOCEAN_[A-Z_]+='.*'\$" "$envfile" | sed 's/^/export /')"
@@ -52,9 +55,23 @@ mask() {
 say() { printf '%s\n' "$*" | mask | tee -a "$log"; }
 hdr() { jq -rn '"Authorization: Bearer " + ($ENV.ZONEWRIGHT_LIVE_DIGITALOCEAN_CREDENTIALS|fromjson).api_token'; }
 
-# req <method> <path> [JSON body]: sets $status and $body, and logs both.
+# A rate refusal ends the run (TESTING_PROVIDERS.md, section 10, rule 4): `req` sends nothing after
+# it, not even the cleanup, which prints instead what is left for removal by hand. The flag is set
+# in this shell; the marker file carries a refusal met in a command substitution (a subshell, whose
+# variables never reach this shell).
+ratedir="$(mktemp -d "${TMPDIR:-/tmp}/zwprobe.XXXXXX")"
+trap 'rm -rf "$ratedir"' EXIT
+rate_stop=0
+exiting=0
+rate_refused() { [ "$rate_stop" = 1 ] || { [ -e "$ratedir/refused" ] && rate_stop=1; }; }
+refuse() { rate_stop=1; : >"$ratedir/refused"; say "   RATE REFUSED: no further request" >&2; }
+
+# req <method> <path> [JSON body]: sets $status and $body, and logs both. After a rate refusal it
+# sends nothing: the run ends there, or, inside the exit cleanup, the call returns 1 with $status
+# empty.
 req() {
   local out
+  if rate_refused; then status=""; body=""; [ "$exiting" = 1 ] || exit 3; return 1; fi
   if [ $# -ge 3 ]; then
     out="$(hdr | curl -sS --max-time 40 -H @- -H 'Content-Type: application/json' -X "$1" \
       -d "$3" -w '\n%{http_code}' "$api$2" 2>&1)"
@@ -65,32 +82,66 @@ req() {
   body="$(sed '$d' <<<"$out")"
   say "   $1 $2${3:+ body $3}"
   say "      -> $status $(jq -c . <<<"$body" 2>/dev/null | cut -c1-2500)"
+  if [ "$status" = 429 ]; then refuse; [ "$exiting" = 1 ] || exit 3; return 1; fi
   sleep 0.3
 }
 
 say "# digitalocean probe 0.5.0 $mode, $(date -u +%FT%TZ)"
-newzone=""
+newzone=""      # the name of a throwaway domain this run created, until it is deleted
+newname=""      # the name of the throwaway domain, set before the create
+zone_pending=0  # 1 while a create of $newname may have been applied and nothing says whether
 summary="$mode: did not finish"
 delete_domain() {
   say ""; say "# P7b: delete the throwaway domain $newzone"
-  req DELETE "/domains/$newzone"
-  req GET "/domains/$newzone"
+  req DELETE "/domains/$newzone" || return 0
+  req GET "/domains/$newzone" || return 0
   [ "$status" = 404 ] && newzone=""
 }
+# lookup_domain: after a create of $newname that got no clear answer, the domain read by that exact
+# name. Found (200 and the same name): it goes to $newzone. 404: nothing was created. Anything
+# else: the domain may exist, and $zone_pending stays set.
+lookup_domain() {
+  say ""; say "# the create of $newname got no clear answer: the domain read by its exact name"
+  req GET "/domains/$newname" || return 0
+  case "$status" in
+    200) [ "$(jq -r '.domain.name // empty' <<<"$body" 2>/dev/null)" = "$newname" ] && { newzone="$newname"; zone_pending=0; } ;;
+    404) say "   no domain of that name: the create was not applied"; zone_pending=0 ;;
+  esac
+}
 cleanup() {
-  [ -z "$newzone" ] || delete_domain
-  say "summary: $summary${newzone:+; THE THROWAWAY DOMAIN $newzone WAS NOT DELETED}"
+  exiting=1
+  local leftover=""
+  if ! rate_refused && [ -z "$newzone" ] && [ "$zone_pending" = 1 ]; then lookup_domain; fi
+  if ! rate_refused && [ -n "$newzone" ]; then delete_domain; fi
+  if rate_refused; then
+    say ""; say "# STOPPED BY A RATE REFUSAL: nothing more is sent; remove by hand once the refusal has ended:"
+    [ -z "$newzone" ] || say "   LEFT: the throwaway domain $newzone (its records go with it)"
+    [ "$mode" != cleanup ] || summary="cleanup: stopped after ${z:-0} domains deleted; run it again once the refusal has ended"
+    leftover="; stopped by a rate refusal; left for removal by hand: ${newzone:+the throwaway domain $newzone}"
+    [ -n "$newzone" ] || leftover+="nothing listed"
+  elif [ -n "$newzone" ]; then
+    leftover="; THE THROWAWAY DOMAIN $newzone WAS NOT DELETED"
+  fi
+  if [ -z "$newzone" ] && [ "$zone_pending" = 1 ]; then
+    say "   MAY EXIST: $newname (delete it by hand)"
+    leftover+="; MAY EXIST: $newname (delete it by hand)"
+  fi
+  say "summary: $summary$leftover"
+  rm -rf "$ratedir"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 case "$mode" in
 cleanup)
+  # The prefix is one label of [a-z0-9-] (checked above): it holds no regex metacharacter, and `-`
+  # is literal outside brackets. A name matches only with the exact form of a probe run.
+  say "# cleanup mode: domains named exactly $prefix-p050-<8 hex digits>.com"
   req GET "/domains?per_page=200"
   z=0
   while read -r name; do
     [ -n "$name" ] || continue
-    [[ "$name" =~ ^$prefix-p050-[0-9a-f]+\.com$ ]] || continue
+    [[ "$name" =~ ^$prefix-p050-[0-9a-f]{8}\.com$ ]] || continue
     req DELETE "/domains/$name"; z=$((z + 1))
   done < <(jq -r '.domains[]?.name' <<<"$body")
   summary="cleanup: $z domains deleted"
@@ -113,9 +164,22 @@ apex)
   grep -qiE "^$apex\.[[:space:]]+[0-9]+[[:space:]]+IN[[:space:]]+NS" <<<"$a" && die "the parent of $apex delegates it: refused"
   say "   not delegated"
 
+  # A create whose answer is lost is settled by a read of the name at exit; a domain of that name
+  # there before the create would be taken for this run's.
+  say ""; say "# P7a: no domain named $apex in the account yet"
+  req GET "/domains/$apex"
+  [ "$status" = 404 ] || die "a domain named $apex is in the account already, or the read failed ($status): refused"
+
   say ""; say "# P7a: create the domain $apex"
+  newname="$apex"; zone_pending=1
   req POST "/domains" "$(jq -cn --arg n "$apex" '{name:$n}')"
-  case "$status" in 200 | 201) newzone="$apex" ;; *) summary="apex: the domain was not created: $status"; exit 0 ;; esac
+  # A 4xx answer created nothing; any other answer that is not a success (none, a timeout, a 5xx)
+  # leaves the domain to the read at exit.
+  case "$status" in
+    200 | 201) newzone="$apex"; zone_pending=0 ;;
+    4[0-9][0-9]) zone_pending=0; summary="apex: the domain was not created: $status"; exit 0 ;;
+    *) summary="apex: the create got no clear answer ($status)"; exit 0 ;;
+  esac
   sleep 5
   req GET "/domains/$apex"
   say "   ZONE FILE: $(jq -r '.domain.zone_file // empty' <<<"$body" | tr '\n' '|' | tr -s ' \t' ' ')"
