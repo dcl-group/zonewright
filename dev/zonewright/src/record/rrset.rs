@@ -269,9 +269,9 @@ fn kept_text(record: &RecordData) -> bool {
 }
 
 /// The serialized value of `txt_boundaries` of a set of the kept reading.
-const KEPT: &str = "kept";
+const KEPT: &str = TxtBoundaries::Kept.as_str();
 /// The value of the joined reading, accepted when a stored set states it.
-const JOINED: &str = "joined";
+const JOINED: &str = TxtBoundaries::Joined.as_str();
 
 /// Serialized shape of an rrset.
 #[derive(serde::Serialize)]

@@ -142,12 +142,17 @@ const CAPABILITIES: Capabilities = Capabilities {
     staged_changes: false,
     provider_added_records: &[],
     // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset. Who
+    // moves the serial is a fact of the provider, stated below.
     txt_boundaries: TxtBoundarySupport::NotKept,
     get_soa: false,
     update_soa: false,
     soa_fields: &[],
     soa_fields_by_plan: &[],
-    soa_serial: SoaSerial::Unknown,
+    // deSEC's documentation (`docs/dns/rrsets.rst` of desec-stack,
+    // https://desec.readthedocs.io/en/latest/dns/rrsets.html): "Upon zone changes, the backend
+    // automatically takes care of updating the SOA record accordingly", and "(The SOA record is
+    // managed automatically.)".
+    soa_serial: SoaSerial::Provider,
     apex_ns: ApexNs::NotWritable,
 };

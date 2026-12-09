@@ -55,6 +55,8 @@ use super::config::{self, DnsimpleConfig, DnsimpleCredentials};
 /// A listing of records is read in full, page by page, before anything is written; a listing
 /// whose pages do not add up to the totals it states is `Error::Protocol`.
 pub struct Dnsimple {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: DnsimpleConfig,
     /// The API.
     pub(super) api: Api,
@@ -99,6 +101,7 @@ impl Dnsimple {
             .rate_reset_unix("x-ratelimit-reset")
             .build()?;
         Ok(Dnsimple {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(http, settings.api, settings.account_id),
             locks: ctx.locks().clone(),
             ttl: settings.ttl,
@@ -141,9 +144,29 @@ impl Dnsimple {
     }
 }
 
+impl crate::admission::Admitted for Dnsimple {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // A single-record replacement from its delete: the delete and the create or update, each
+        // with the read or lookup after an unclear answer (`records.rs`).
+        crate::bounds::Timing::new(&self.admission).sections(4, 4)
+    }
+}
+
 impl Provider for Dnsimple {
     fn id(&self) -> ProviderId {
         ProviderId::Dnsimple
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Reads the token's identity, which exercises the token on every call, checks the account

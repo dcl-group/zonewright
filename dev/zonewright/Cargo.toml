@@ -80,7 +80,7 @@ __txt_dialect = []
 __record_text = ["__txt_dialect"]
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 secrecy = { version = "0.10.3", features = ["serde"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
 thiserror = "2.0.21"

@@ -11,7 +11,7 @@ no network request if one fails. Token requests count as network requests.
 
 1. The operation is supported (`Error::Unsupported`), and for record-level operations the type can
    be read or written (`Error::UnsupportedRecordType`). A part of the operation the provider does
-   not offer is `Error::Unsupported` with its `Feature`: the kept reading of TXT (a set or an
+   not offer is `Error::Unsupported` with its `OperationPart`: the kept reading of TXT (a set or an
    `Expect::Matches` of that reading, a kept read), and a field of `update_soa` outside
    `soa_fields`. A write of the apex NS rrset where `apex_ns` is `NotWritable` is refused the same
    way, at check 4.
@@ -197,8 +197,8 @@ changed after the read and the result is `Error::Conflict` (sections 3.5 and 3.8
 TXT data is read and compared in one reading per operation (section 4.4): a write in the reading of
 its set, a delete in that of its `Expect::Matches`, a read in the one asked for. A set or an
 expectation of the kept reading at a provider whose `txt_boundaries` is not `Kept` is
-`Error::Unsupported` (feature `TxtBoundariesKept`) before any request; an `Expect::Matches` set of
-the other reading than the written one is `Error::InvalidInput` before any request. Comparison stays
+`Error::Unsupported` (part `TxtBoundariesKept`) before any request; an `Expect::Matches` set of the
+other reading than the written one is `Error::InvalidInput` before any request. Comparison stays
 textual, within the reading. A write of the joined reading never changes the strings of a record the
 provider holds and the set keeps: such a member is written back as read (section 4.9). A kept write
 sends exactly the requested strings or nothing; a string form the client has not seen the provider
@@ -210,7 +210,7 @@ Guard rails, as `read_only_types` or explicit refusals:
   provider's type set says): the provider owns parts of it and a whole-record write cannot promise
   the result. Its fields are changed by `update_soa` (section 3.10).
 - The NS rrset at the zone apex is written by `set_rrset` only where `Capabilities::apex_ns` allows
-  it, and only under `Expect::Matches`: where it is `NotWritable`, `Error::Unsupported` (feature
+  it, and only under `Expect::Matches`: where it is `NotWritable`, `Error::Unsupported` (part
   `ApexNs`; until 0.4 every write was `Error::InvalidInput`); with `Expect::Any` or
   `Expect::Absent`, `Error::InvalidInput`; both before any request. Where it is
   `WritableKeepingProviderServers` the client refuses a set without the provider's own servers after
@@ -464,25 +464,41 @@ when every poll is told to wait; the rustdoc of the five settings states the fig
 process with other calls is not bounded by that sum: the per-name lock, nic.ru's zone lock, the
 pacing gate and the token cache queue it behind any number of other calls, each with its own bound.
 
-What the crate guarantees is the bound a stop enforces (section 3.9; section 13.3, decision 26): a
-call under a `StopSignal` that fires a time `D` after the call started returns by `D + g + T`, `g`
-the grace period and `T` the longest single attempt (`request_timeout`;
-`connect_timeout + request_timeout` for RFC 2136). Lock queues, pacing, token waits, repeats and
-their waits, polling and paging are cut by the stop or happen before it. Without a grace period, `g`
-is replaced by the client's longest settling section, the tail below.
+What the crate guarantees is the bound a stop enforces (section 3.9; section 13.3, decisions 26, 137
+and 145): a call under a `StopSignal` that fires a time `D` after the call started returns by
+`D + g + T`, `g` the grace period and `T` the longest single attempt (`request_timeout`;
+`connect_timeout + request_timeout` for RFC 2136). The queue of the cap on calls at a time, lock
+queues, pacing, token waits, repeats and their waits, polling and paging are cut by the stop or
+happen before it. Without a grace period, `g` is replaced by the client's longest settling section,
+the tail below.
 
-The bounds in isolation and the tails after a stop without a grace period are computed by a private
-calculator from the constants the code uses (`src/bounds.rs`, nic.ru's chains in
-`src/providers/nicru/bounds.rs`), held to the code by a request-count test that forces the worst
-path of an operation against the mock and compares the requests per endpoint with the calculator's
-chain, and rendered into the table below, which a test compares with this document. Terms: `T`
-`request_timeout`; `P` the client's pacing interval; `a = P + T`, one attempt; `w` the two waits
-between three attempts, the longest back-off (0.625 s and 1.25 s, 1.875 s together) or, when the
-provider states waits, 30 s each; `A = 3a + w`, a request the transport repeats; `F = A`, a token
-exchange. nic.ru: `G` a listing and `N` a request sent once (an edit, a commit, a rollback); with
-the cached token valid `G = A` and `N = a`; strictly a token exchange can happen inside every send
-and a listing answered with error 4097 is sent once more with a new token, so `G = 2(F + A)` and
-`N = F + a`. Lock queues and pacing contention are excluded. Figures at the defaults (`T` 30 s, `P`
+`Provider::time_bound(operation, grace)` gives these bounds for each operation of each client, as a
+function of the settings: `T`, the client's pacing interval `I`, the cap `N`
+(`ContextOptions::max_concurrent_calls`) and `g`. The figures follow from the crate's own algorithm
+(attempts, waits, settling sections) and those settings, never from how fast a provider answers.
+`TimeBound::after_stop` is the time from the fire instant to the return; `TimeBound::whole_call` the
+time of a call from its admission to its return without a stop, a figure only where the number of
+requests does not depend on the zone (nic.ru's `add_txt_value`, reads, `list_zones` and `check`, at
+a cap of one where the call takes a lock); `TimeBound::under_deadline(budget)` the whole call under
+a deadline, `budget` plus `after_stop`. A bound that does not follow from the settings is
+`Bound::Unbounded` with the reason (`NoConcurrencyCap`, `BehindOtherCalls`, `StepsNotCounted`;
+`NotStated` for an implementation outside the crate). Every figure counts the worst case: a token
+exchange inside every request where the client exchanges tokens, the longest stated wait before
+every repeat, every other call the cap admits queued ahead at the pacing gate and the token cache.
+
+The bounds in isolation and the tails after a stop without a grace period are computed by the
+calculator behind `Provider::time_bound` from the constants the code uses (`src/bounds.rs`, nic.ru's
+chains in `src/providers/nicru/bounds.rs`), held to the code by a request-count test that forces the
+worst path of an operation against the mock and compares the requests per endpoint with the
+calculator's chain, and rendered into the table below, which a test compares with this document.
+Terms: `T` `request_timeout`; `P` the client's pacing interval; `a = P + T`, one attempt; `w` the
+two waits between three attempts, the longest back-off (0.625 s and 1.25 s, 1.875 s together) or,
+when the provider states waits, 30 s each; `A = 3a + w`, a request the transport repeats; `F = A`, a
+token exchange. nic.ru: `G` a listing and `N` a request sent once (an edit, a commit, a rollback);
+with the cached token valid `G = A` and `N = a`; strictly a token exchange can happen inside every
+send and a listing answered with error 4097 is sent once more with a new token, so `G = 2(F + A)`
+and `N = F + a`. Lock queues and pacing contention are excluded: the figures are those of a call
+alone, which `Provider::time_bound` gives at a cap of one. Figures at the defaults (`T` 30 s, `P`
 500 ms):
 
 <!-- bounds:nicru:begin -->
@@ -498,7 +514,7 @@ and a listing answered with error 4097 is sent once more with a new token, so `G
 | `list_zones`                           | `G`                                      | 93.4 s (1 min 33 s)    | 151.5 s (2 min 32 s)       | 373.5 s (6 min 14 s)   | 606.0 s (10 min 6 s)   |
 | `check`                                | `F + G`                                  | 186.8 s (3 min 7 s)    | 303.0 s (5 min 3 s)        | 466.9 s (7 min 47 s)   | 757.5 s (12 min 38 s)  |
 | Tail after a stop, TXT                 | `2G + 7N + 1.2 s`                        | 401.5 s (6 min 42 s)   | 517.7 s (8 min 38 s)       | 1615.3 s (26 min 55 s) | 2487.2 s (41 min 27 s) |
-| Tail after a stop, record level        | `max(2G + 4N + 0.6 s, G + 7N + 1.2 s)`   | 309.4 s (5 min 9 s)    | 425.6 s (7 min 6 s)        | 1243.1 s (20 min 43 s) | 1940.6 s (32 min 21 s) |
+| Tail after a stop, record level        | `max(2G + 5N + 0.6 s, G + 8N + 1.2 s)`   | 339.9 s (5 min 40 s)   | 456.1 s (7 min 36 s)       | 1367.0 s (22 min 47 s) | 2122.6 s (35 min 23 s) |
 
 <!-- bounds:nicru:end -->
 
@@ -512,29 +528,51 @@ three attempts), and, at an asynchronous provider, the looks at the provider-sid
 waits between them (`max_polls` looks, `max_polls − 1` waits of at most `max(interval, 30 s)`). RFC
 2136 counts `connect_timeout + request_timeout` per attempt, and its read is two steps when it finds
 records: the query and the prerequisite-only UPDATE that tells records at the name from a wildcard's
-answer (section 13.4, item 23), a read that is cut in flight. After a stop without a grace period a
-call of these clients returns within the attempt in flight (`T`), except where a settling section
-follows: the replacement of a record of a single-record type by a delete and a create (reg.ru: the
-delete with its read-back and the create, `3(P + T)`), OVHcloud's closing refresh (the write in
-flight and the refresh, which the transport repeats: `T + 3(P + T) + w`), and Timeweb Cloud's create
-at a new subdomain (the subdomain and the create: `2(P + T)`). With a grace period the bound is
-`D + g + T`, except that the single-record replacement, once its delete has started, completes its
-create whatever the grace period (rule 6). These terms count the section's own requests. Inside a
-section the stop does not cut (any settling without a grace period, the single-record replacement
-past it), an attempt also waits, uncut, at the client's pacing gate (section 5.7) behind the
-requests of the client's other calls queued there, and for a token another call is exchanging (up to
-three attempts, paced the same way). A call sends one request at a time, so with at most `c` calls
-of one client at a time each such attempt waits up to `(c − 1) × I` more at the gate, `I` the
-client's `min_request_interval_ms` (deSEC: `min_write_interval_ms`, per domain; reg.ru 3 s by
-default: 27 s per attempt with ten calls at once), and, at a client that exchanges a token (nic.ru),
-for up to `c − 1` exchanges of other calls, each of up to three attempts paced the same way. The
-crate does not bound `c`: an application that needs a bounded tail limits the calls it makes at once
-through one client. Letting the uncut requests pass the queue was considered and not done: the token
-exchange such a request may wait for is another call's and queues at the same gate, so a priority
-lane would have to reach the token cache too, and cutting these waits would bring back the name left
-without its record that rule 6 exists to prevent. Every client but nic.ru is cancel-safe: an
-application may as well bound its calls from outside, by a timeout around the call, and repeat the
-call later.
+answer (section 13.4, item 23), a read that is cut in flight. The number of steps depends on the
+zone and the records, so `Provider::time_bound` gives no whole-call figure for these clients
+(`Unbounded::StepsNotCounted`); a deadline bounds the call.
+
+After a stop without a grace period a call of these clients returns within the attempt in flight
+(`T`), except where a settling section follows. `Provider::time_bound` counts each section's
+requests as requests the transport repeats, each attempt with every wait the stop does not cut:
+
+| Client        | Requests of the longest section after the attempt in flight | Of them past a grace period | Why                                                                                               |
+| ------------- | ----------------------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------- |
+| acme-dns      | 1                                                           | 0                           | the store of `add_txt_value`                                                                      |
+| Cloudflare    | 6                                                           | 6                           | single-record replacement: delete and create or update, each with a zone lookup and a read        |
+| DigitalOcean  | 3                                                           | 3                           | single-record replacement: delete with its read, create or update                                 |
+| DNSimple      | 4                                                           | 4                           | single-record replacement: delete and create or update, each with a read or lookup                |
+| OVHcloud      | 5                                                           | 4                           | single-record replacement (4), then the closing refresh of every write (1)                        |
+| Porkbun       | 4                                                           | 4                           | single-record replacement: delete and create, each with a read                                    |
+| reg.ru        | 4                                                           | 4                           | single-record replacement: delete and create, each with its read                                  |
+| Timeweb Cloud | 7                                                           | 7                           | single-record replacement: delete at two paths with a read, create with lookup, subdomain, create |
+| VK Cloud      | 4                                                           | 4                           | single-record replacement: delete and create, each with a read                                    |
+| Yandex 360    | 4                                                           | 4                           | single-record replacement: delete and create, each with a read                                    |
+
+The section applies to the writes (`set_rrset`, `delete_rrset`, `add_txt_value`, `remove_txt_value`,
+`update_soa`), the part past the grace period to `set_rrset` and `update_soa`; the other clients
+have no settling section. The counts assume at most one record of a single-record type at the name
+before the write, as a zone holds; a surplus record the provider kept adds its delete. With a grace
+period the bound is `g + T`, or `g` and the part past the grace period when the operation can
+replace a single-record type (rule 6 of section 3.9), whichever is longer; `Provider::time_bound`
+gives the smaller of that and the bound without a grace period.
+
+Inside a section the stop does not cut (any settling without a grace period, the single-record
+replacement past it), an attempt also waits, uncut, at the client's pacing gate (section 5.7) behind
+the requests of the client's other calls queued there, and for a token another call is exchanging. A
+call sends one request at a time, and under the cap at most `N − 1` other calls of the client run,
+so such an attempt costs `a = T + N × I` (deSEC: `min_write_interval_ms`, per domain, of which
+`N × I` is an upper bound tight only when every call writes to one domain), and, at a client that
+exchanges tokens, also up to `N` exchanges (its own and those of the others queued ahead at the
+token cache), each a repeated request paced the same way. Without a cap (`max_concurrent_calls`
+`None`, the default) the number of other calls has no bound, and neither have these waits:
+`after_stop` is `Unbounded::NoConcurrencyCap` for an operation that can run such a section at a
+client that paces or exchanges tokens. Letting the uncut requests pass the queue was considered and
+not done: the token exchange such a request may wait for is another call's and queues at the same
+gate, so a priority lane would have to reach the token cache too, and cutting these waits would
+bring back the name left without its record that rule 6 exists to prevent. Every client but nic.ru
+is cancel-safe: an application may as well bound its calls from outside, by a timeout around the
+call, and repeat the call later.
 
 ### 3.8 Zone identifiers and stale caches
 
@@ -596,14 +634,15 @@ the earlier of the two. A _write_ is a request whose `Request::changes_state()` 
 2136 UPDATE. A _settling section_ is a region a client enters where an interruption would leave a
 state it does not accept at its next call, or half done a change it has committed itself to; the
 list is closed (below). A _safe point_ is a place where a call checks the stop and may end: outside
-settling sections, the start of the call; every wait the crate makes (the per-name lock, nic.ru's
-zone lock, the pacing gate, the wait for a token, the back-off and stated waits before a repeat, the
-waits between two looks at a provider-side operation, a client's own pauses); every attempt in
-flight of a request that only reads, which is abandoned; the check before every attempt of a request
-in the transport; and the explicit points the layers place: after the read and before the write
-(before Cloud.ru's re-read and after it; in `update_soa`, after its first read), before each delete
-of a per-record removal, before each step of a per-record replacement of a type other than a
-singleton, before the re-run after a conflict (in `update_soa` too).
+settling sections, the start of the call; every wait the crate makes (the queue of the client's cap
+on calls at a time, the per-name lock, nic.ru's zone lock, the pacing gate, the wait for a token,
+the back-off and stated waits before a repeat, the waits between two looks at a provider-side
+operation, a client's own pauses); every attempt in flight of a request that only reads, which is
+abandoned; the check before every attempt of a request in the transport; and the explicit points the
+layers place: after the read and before the write (before Cloud.ru's re-read and after it; in
+`update_soa`, after its first read), before each delete of a per-record removal, before each step of
+a per-record replacement of a type other than a singleton, before the re-run after a conflict (in
+`update_soa` too).
 
 Rules:
 
@@ -633,15 +672,14 @@ Rules:
    type by a delete and a create (`stop::finishing`): its delete is not started once the grace
    period has passed, but once started, the delete and the create run to their end, so that a stop
    never leaves the name without its CNAME, DNAME or SOA, and their waits at the client's pacing
-   gate and for its token are not cut either: they include the client's other calls queued ahead
-   (section 3.7 bounds them by the number of calls of one client at a time: `(c − 1) × I` at the
-   gate per attempt and, at nic.ru, up to `c − 1` token exchanges of other calls). At nic.ru the
-   edits then stay staged and the commit is cut like any other, which `unsettled` reports; nothing
-   is published half done. A Timeweb Cloud section cut by the grace period can leave the subdomain
-   without its record, which a repeat creates. Every wait of the crate for another call (the name
-   and zone locks, the pacing gate, the token cache's slot, a lookup another call is making) goes
-   through `stop::interruptible`; a conformance scan (`every_wait_of_the_crate_is_a_safe_point`)
-   fails on one that does not.
+   gate and for its token are not cut either: they include the client's other calls queued ahead, at
+   most `N − 1` under a cap of `N` (section 3.7; `Provider::time_bound` counts them, and is
+   unbounded without a cap). At nic.ru the edits then stay staged and the commit is cut like any
+   other, which `unsettled` reports; nothing is published half done. A Timeweb Cloud section cut by
+   the grace period can leave the subdomain without its record, which a repeat creates. Every wait
+   of the crate for another call (the name and zone locks, the pacing gate, the token cache's slot,
+   a lookup another call is making) goes through `stop::interruptible`; a conformance scan
+   (`every_wait_of_the_crate_is_a_safe_point`) fails on one that does not.
 7. `unsettled` is true only when the call returns with changes of its own that the provider holds
    unpublished and neither committed nor discarded: at nic.ru, a mark this call set is still in the
    context; at OVHcloud, a write operation whose closing refresh was cut by the grace period or
@@ -662,6 +700,17 @@ Rules:
 11. A view polled inside another view's call observes both: either signal, the earlier deadline, the
     shorter grace period.
 12. An implementation of `Provider` outside the crate observes only rule 10.
+13. Under `ContextOptions::max_concurrent_calls` (decision 145) every call of a client of the crate
+    takes a place under the client's cap in `Call::observe`, the one admission point all clients
+    pass, before its work starts, and holds it until the work returns or the future is dropped. The
+    wait is FIFO (tokio's fair semaphore) and a safe point: a call stopped there returns `Stopped`
+    with `maybe_applied` false, having sent nothing. Order of the waits, outermost first: the cap,
+    the per-name lock, nic.ru's zone lock, then the token cache's slot and the pacing gate around
+    each request; a call never waits for its place while it holds a lock, and no public call of a
+    client makes another observed call, so it never waits for a second place of its own. A
+    crate-private trait (`admission::Admitted`) makes every client provide its admission state and
+    the timing its bounds are computed from. `AnyProvider` and `Stoppable` take no place of their
+    own; an implementation outside the crate is not capped.
 
 Settling sections (the closed list):
 
@@ -699,6 +748,13 @@ published: at nic.ru the next operation in the zone in this process settles them
 and the next write operation in the zone of any client publishes them. Repeating the call converges
 (section 3.2).
 
+The inspector observes the same signal through its view `Within` (`Within::with_stop`,
+`Inspector::with_stop`), by the same mechanism (`stop::run_all`, the scope of a call with several
+signals): at the start of a call, before each question and while it is in flight, in a discovery,
+before each round of a wait and in the pause between rounds, and before each name of a chain. Its
+calls only read, so rules 1, 3, 4, 6, 7 and 9 have nothing to act on; a stopped call returns
+`InspectorError::Stopped` with what it gathered (section 8.15).
+
 Cost without a view: one thread-local read per wait, per attempt and per explicit point. With a
 view: an allocation per call for its scope and per wait for the race.
 
@@ -711,31 +767,44 @@ provider keeps it so. `update_soa(zone, &update)` changes the fields `update` na
 trait a client implements (`SoaBackend`: `read_soa`, `write_soa`, optionally `check_soa`):
 
 1. The checks before any request: the operation is offered (`Error::Unsupported`), every named field
-   is in `Capabilities::soa_fields` (`Error::Unsupported` with `Feature::SoaField`), the zone is
-   neither the root nor a wildcard, the update names a field, its TTL is one the provider accepts,
-   and the client's documented bounds (`Error::InvalidInput`).
+   is in `Capabilities::soa_fields` (`Error::Unsupported` with `OperationPart::SoaField`), the zone
+   is neither the root nor a wildcard, the update names a field, its TTL is one the provider
+   accepts, and the client's documented bounds (`Error::InvalidInput`).
 2. The lock of the zone's name (section 3.3): an SOA update is serialized with every other write at
    the apex, an apex NS write included. No TXT value operation is involved.
 3. The read. When every named field already has its value: `SetOutcome::Unchanged`, nothing written.
    A named serial is compared in serial-number arithmetic (RFC 1982): an equal one is no change of
-   that field, a greater one is written, a smaller one, or one exactly 2^31 away, is
+   that field and is taken out of the update (so a read-modify-write of `get_soa`'s fields does not
+   name it at the write), a greater one is written, a smaller one, or one exactly 2^31 away, is
    `Error::InvalidInput` after the read and before any write. Where the update names no serial, what
    happens to it is the provider's (`Capabilities::soa_serial`); the RFC 2136 client sends the
    serial as read plus one, because a server ignores an SOA whose serial is not greater (RFC 2136
    section 3.4.2.2).
 4. A safe point of a stop (section 3.9), then the write with the fields as read, the target (the
-   fields as read with the named ones changed) and the update. A provider whose request carries
-   every field sends every field as read with the named ones changed: whether a field a request
-   omits is reset is not established for the zone-setting providers. A conditional write (Azure
-   `If-Match`, the old SOA in a Route 53, Google or Yandex Cloud change, an RFC 2136 prerequisite)
-   is conditional on what was read; at such a provider a write refused as changed runs once more
-   from the read, after a safe point, as in the record layer.
+   fields as read with the named ones changed, and the serial only when it is named) and the update.
+   A provider whose request carries every field sends every field as read with the named ones
+   changed: whether a field a request omits is reset is not established for the zone-setting
+   providers. It sends a serial only when one is named: the lock of the zone's name does not
+   serialize the update with writes at other names, which a provider can count as changes of the
+   zone, and the serial as read, sent back, would undo the advance they made (the review of the
+   core, 2026-12-09). A provider whose request requires a serial says so, with its source. A
+   conditional write (Azure `If-Match`, the old SOA in a Route 53, Google or Yandex Cloud change, an
+   RFC 2136 prerequisite) is conditional on what was read; at such a provider a write refused as
+   changed runs once more from the read, after a safe point, as in the record layer.
 5. The read after the write: a named field that does not have its value is `Error::Rejected` with
    `maybe_applied` true and a detail naming the field, so a provider that answers success and keeps
    another value (a plan can make it do that) is found; a field the provider no longer reports is
    `Error::Protocol`, also with `maybe_applied` true. A stop may end this read like any read; the
    call then ends `Stopped` with `maybe_applied` true. Otherwise the result is
    `SetOutcome::Replaced`.
+
+The TTL of the SOA rrset is set as a number; asking for the provider's default is
+`Error::InvalidInput` before any request. A read reports it as a record's TTL is reported:
+`RrsetTtl::ProviderDefault` where the SOA rrset has no TTL of its own, so an update of a number
+compares with that and is written, and the read after the write compares the number. `read_soa` and
+`write_soa` call the client's own requests, never a method of `Provider` or of the record layer,
+which would wait for the lock of the zone's name or a second permit of the client's cap that the
+update already holds.
 
 Repeating an `update_soa` converges: its read finds the fields written and answers `Unchanged`. A
 field of `soa_fields_by_plan` that the account's plan does not allow is refused by the provider

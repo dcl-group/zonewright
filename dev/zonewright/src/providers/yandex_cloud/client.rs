@@ -61,6 +61,8 @@ const NOT_CONFIGURED: &str = "the zone is not in zone_ids, and no folder_id is c
 /// Zone identifiers are cached for the life of the client; a stale one is detected and resolved
 /// again.
 pub struct YandexCloud {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: YandexCloudConfig,
     /// The APIs.
     pub(super) api: Api,
@@ -139,6 +141,7 @@ impl YandexCloud {
             poll_interval(Some(config.operation_poll_ms), DEFAULT_POLL_MS),
         );
         Ok(YandexCloud {
+            admission: crate::admission::Admission::new(ctx),
             api,
             zones: ZoneCache::new(),
             locks: ctx.locks().clone(),
@@ -240,9 +243,28 @@ enum Lookup {
     Ambiguous,
 }
 
+impl crate::admission::Admitted for YandexCloud {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // No settling section: the token exchanges do not reach the bound after a stop.
+        crate::bounds::Timing::new(&self.admission).tokens()
+    }
+}
+
 impl Provider for YandexCloud {
     fn id(&self) -> ProviderId {
         ProviderId::YandexCloud
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Exchanges a newly signed JWT for a new token (which verifies the key) and looks every

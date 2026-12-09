@@ -68,7 +68,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 serde_json = { version = "1.0.157", optional = true }
 
 # acme_dns, selectel_v2, vk_cloud
-serde = { version = "1.0.229", features = ["derive"], optional = true }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
 
 # google_cloud, ovh, rfc2136, route53, yandex_cloud: the mock's own check of a signature
 aws-lc-rs = { version = "1.19.0", optional = true }

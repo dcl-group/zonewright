@@ -47,11 +47,11 @@
 
 use std::future::Future;
 
-use crate::error::{Error, Feature, Operation};
+use crate::error::{Error, Operation, OperationPart};
 use crate::meta::Preconditions;
 use crate::name::DomainName;
 use crate::provider::SetOutcome;
-use crate::record::{SoaField, SoaFields};
+use crate::record::{RrsetTtl, SoaField, SoaFields};
 use crate::redact::Detail;
 use crate::rrsets::RrsetBase;
 use crate::stop;
@@ -62,25 +62,39 @@ use crate::values::ttl_refusal;
 const ATOMIC_ATTEMPTS: usize = 2;
 
 /// The SOA of a zone as a client's API reads and writes it.
+///
+/// `update_soa` holds the lock of the zone's name while it calls `read_soa` and `write_soa`, and
+/// the lock is not reentrant: both call the client's own requests (its API calls, its own rrset
+/// write of the SOA record), never a `Provider` method nor a function of the record layer
+/// (`rrsets::set_*`, `rrsets::delete_*`), which would wait for that lock, or for a second permit
+/// of the client's cap on calls, for ever.
 pub(crate) trait SoaBackend: RrsetBase {
     /// What the read hands to the write: the zone identifier, an etag, the SOA record or the
     /// zone settings object as read.
     type SoaContext: Send + Sync;
 
     /// The fields of the zone's SOA, every field the provider reports, and what a write needs.
-    /// A zone without an SOA is `Error::Protocol`.
+    /// A zone without an SOA is `Error::Protocol`. The TTL is reported as a record's TTL is
+    /// (`rrsets::Stored::ttl`): `Some(RrsetTtl::Explicit(n))` for a number,
+    /// `Some(RrsetTtl::ProviderDefault)` where the SOA rrset has no TTL of its own, `None` where
+    /// the read does not tell.
     fn read_soa(
         &self,
         zone: &DomainName,
     ) -> impl Future<Output = Result<(SoaFields, Self::SoaContext), Error>> + Send;
 
-    /// Writes `target`: the fields as read (`current`) with the fields `update` names changed.
-    /// A provider whose request carries every field sends `target` whole; one that takes the
-    /// named fields alone sends those of `update`. A conditional write is conditional on
-    /// `context` or `current` and answers a change since the read with `Error::Conflict`. Where
-    /// the provider moves the serial itself or needs it moved (RFC 2136: the serial as read plus
-    /// one when `update` names none), the client does that here. A write the provider completes
-    /// asynchronously is waited for here.
+    /// Writes `target`: the fields as read (`current`) with the fields `update` names changed,
+    /// except the serial, which `target` holds only when `update` names it. `update` never
+    /// names a serial equal to the one read: the layer takes such a serial out, since it is no
+    /// change. A provider whose request carries every field sends `target` whole, and sends a
+    /// serial only when `target` has one, so that a serial the provider advanced since the read
+    /// is never sent back; a provider whose request requires a serial says so, with its source,
+    /// where it implements this. One that takes the named fields alone sends those of `update`.
+    /// A conditional write is conditional on `context` or `current` and answers a change since
+    /// the read with `Error::Conflict`. Where the provider moves the serial itself or needs it
+    /// moved (RFC 2136: the serial as read plus one when `update` names none, under the
+    /// prerequisite of the SOA as read), the client does that here. A write the provider
+    /// completes asynchronously is waited for here.
     fn write_soa(
         &self,
         zone: &DomainName,
@@ -141,17 +155,24 @@ fn check_update<B: SoaBackend>(
         return Err(Error::unsupported_for(
             backend.provider(),
             Operation::UpdateSoa,
-            Some(Feature::SoaField(field)),
+            Some(OperationPart::SoaField(field)),
         ));
     }
     check_zone(zone)?;
     if update.is_empty() {
         return Err(invalid("the SOA update names no field"));
     }
-    if let Some(ttl) = update.ttl
-        && !caps.accepts_ttl(ttl)
-    {
-        return Err(invalid(ttl_refusal(caps, ttl)));
+    match update.ttl {
+        // The TTL of the SOA rrset is set as a number. No source establishes how a provider
+        // turns it into its default, and a read could not tell the two apart everywhere.
+        Some(RrsetTtl::ProviderDefault) => {
+            return Err(invalid(
+                "the TTL of the SOA rrset is set as a number; the provider's default cannot be \
+                 requested for it",
+            ));
+        }
+        Some(ttl) if !caps.accepts_ttl(ttl) => return Err(invalid(ttl_refusal(caps, ttl))),
+        _ => {}
     }
     backend.check_soa(zone, update)
 }
@@ -207,10 +228,28 @@ async fn update_soa_once<B: SoaBackend>(
             ));
         }
     }
+    // A named serial equal to the one read is no change of that field: it is not named at the
+    // write, where it would be sent as the serial (which an RFC 2136 server ignores the SOA
+    // for, RFC 2136 section 3.4.2.2) or checked after a provider advanced it.
+    let trimmed;
+    let update = if update.serial.is_some() && update.serial == current.serial {
+        trimmed = SoaFields {
+            serial: None,
+            ..update.clone()
+        };
+        &trimmed
+    } else {
+        update
+    };
     if update.named().all(|field| current.same(update, field)) {
         return Ok(SetOutcome::Unchanged);
     }
-    let target = current.updated_by(update);
+    // The serial is sent only when named (decision of the review of 2026-12-09): the serial as
+    // read, sent back, would undo an advance the provider made since the read.
+    let target = SoaFields {
+        serial: update.serial,
+        ..current.updated_by(update)
+    };
     stop::point(stop::at::WRITE)?;
     backend
         .write_soa(zone, &context, &current, &target, update)
@@ -275,7 +314,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{SoaBackend, serial_follows};
-    use crate::error::{Error, ErrorKind, Feature, Operation};
+    use crate::error::{Error, ErrorKind, Operation, OperationPart};
     use crate::id::ProviderId;
     use crate::locks::NameLocks;
     use crate::meta::{
@@ -284,7 +323,7 @@ mod tests {
     };
     use crate::name::{DomainName, TargetName};
     use crate::provider::SetOutcome;
-    use crate::record::{RecordData, RecordType, RrSet, RrsetTtl, SoaField, SoaFields};
+    use crate::record::{RecordType, RrsetTtl, SoaField, SoaFields};
     use crate::rrsets::RrsetBase;
 
     fn caps(preconditions: Preconditions, fields: &'static [SoaField]) -> Capabilities {
@@ -343,6 +382,13 @@ mod tests {
         fail_write: bool,
         /// The last update the write was given.
         sent: Option<SoaFields>,
+        /// A server that follows RFC 2136 section 3.4.2.2 (an SOA whose serial is not greater
+        /// is ignored), behind a client that follows the `write_soa` contract (the serial as read
+        /// plus one where `update` names none, else the named one).
+        rfc2136: bool,
+        /// Another write at another name of the zone, which the provider counts as a change of
+        /// the zone, lands between the read and the write (the serial advances).
+        bump_before_write: bool,
     }
 
     struct Fake {
@@ -389,7 +435,17 @@ mod tests {
             let mut state = self.state.lock().unwrap();
             state.log.push("write");
             assert_eq!(context, current);
-            assert_eq!(*target, current.updated_by(update));
+            assert_eq!(
+                *target,
+                SoaFields {
+                    serial: update.serial,
+                    ..current.updated_by(update)
+                }
+            );
+            assert!(update.serial.is_none() || update.serial != current.serial);
+            if std::mem::take(&mut state.bump_before_write) {
+                state.fields.serial = state.fields.serial.map(|s| s.wrapping_add(1));
+            }
             state.sent = Some(update.clone());
             if std::mem::take(&mut state.conflict_next_write) {
                 return Err(Error::conflict("the SOA changed"));
@@ -397,7 +453,22 @@ mod tests {
             if self.caps.preconditions == Preconditions::Atomic && state.fields != *context {
                 return Err(Error::conflict("the SOA changed"));
             }
-            let mut written = target.clone();
+            // The provider keeps every field the request does not carry.
+            let mut written = state.fields.updated_by(target);
+            if state.rfc2136 {
+                let sent = match update.serial {
+                    Some(_) => target.serial,
+                    None => current.serial.map(|s| s.wrapping_add(1)),
+                };
+                let (Some(sent), Some(stored)) = (sent, state.fields.serial) else {
+                    return Err(Error::protocol("no serial"));
+                };
+                if !super::serial_follows(sent, stored) {
+                    // Ignored by the server, answered with success (RFC 2136 3.4.2.2).
+                    return Ok(());
+                }
+                written.serial = Some(sent);
+            }
             if let Some(field) = state.ignores {
                 written = written.updated_by(&only(&state.fields, field));
             }
@@ -522,7 +593,7 @@ mod tests {
             e,
             Error::Unsupported {
                 operation: Operation::GetSoa,
-                feature: None,
+                part: None,
                 ..
             }
         ));
@@ -535,13 +606,13 @@ mod tests {
     async fn every_refusal_comes_before_any_request() {
         let fake = soa_fake(Preconditions::ReadThenWrite, SOME);
         let none = SoaFields::default();
-        let cases: Vec<(SoaFields, DomainName, ErrorKind, Option<Feature>)> = vec![
+        let cases: Vec<(SoaFields, DomainName, ErrorKind, Option<OperationPart>)> = vec![
             // A field outside `soa_fields`.
             (
                 update(|u| u.serial = Some(1)),
                 zone(),
                 ErrorKind::Unsupported,
-                Some(Feature::SoaField(SoaField::Serial)),
+                Some(OperationPart::SoaField(SoaField::Serial)),
             ),
             (
                 update(|u| {
@@ -550,7 +621,7 @@ mod tests {
                 }),
                 zone(),
                 ErrorKind::Unsupported,
-                Some(Feature::SoaField(SoaField::Mname)),
+                Some(OperationPart::SoaField(SoaField::Mname)),
             ),
             // An empty update, a root or wildcard zone.
             (none.clone(), zone(), ErrorKind::InvalidInput, None),
@@ -587,10 +658,10 @@ mod tests {
                 None,
             ),
         ];
-        for (update, zone, kind, feature) in cases {
+        for (update, zone, kind, part) in cases {
             let e = super::update_soa(&fake, &zone, &update).await.unwrap_err();
             assert_eq!(e.kind(), kind, "{update:?}");
-            assert_eq!(e.unsupported_feature(), feature, "{update:?}");
+            assert_eq!(e.unsupported_part(), part, "{update:?}");
             assert!(!e.maybe_applied());
         }
         // Not offered at all.
@@ -605,7 +676,7 @@ mod tests {
             e,
             Error::Unsupported {
                 operation: Operation::UpdateSoa,
-                feature: None,
+                part: None,
                 ..
             }
         ));
@@ -777,7 +848,9 @@ mod tests {
         assert_eq!(fake.log(), ["read", "write"]);
     }
 
-    /// The update takes the lock of the zone's name, which a `set_rrset` at the apex takes too.
+    /// The update takes the lock of the zone's name, the key a write of the record layer at the
+    /// apex takes too (`rrsets::set_*` lock the owner name, the zone's name at the apex): a guard
+    /// of that key held elsewhere holds the update back.
     #[tokio::test(start_paused = true)]
     async fn the_lock_of_the_zone_name_serializes_it_with_writes_at_the_apex() {
         let fake = soa_fake(Preconditions::ReadThenWrite, ALL);
@@ -802,15 +875,6 @@ mod tests {
             super::update_soa(&fake, &zone(), &again).await.unwrap(),
             SetOutcome::Replaced
         );
-        // The apex NS of the record layer, for the record: written at the same name.
-        let ns = RrSet::new(
-            zone(),
-            RecordType::NS,
-            None,
-            [RecordData::parse(RecordType::NS, "ns1.example.net.").unwrap()],
-        )
-        .unwrap();
-        assert_eq!(ns.name(), &zone());
     }
 
     #[tokio::test]
@@ -930,5 +994,186 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Transient);
         assert!(e.maybe_applied());
         assert_eq!(fake.log(), ["read", "write"]);
+    }
+
+    /// A named serial equal to the one read is no change: it is not named at the write. An RFC
+    /// 2136 client that follows the contract then moves the serial itself, and the change is
+    /// taken (the review of 2026-12-09, M1: the equal serial was named, the server ignored the
+    /// SOA, and the call reported a field not taken).
+    #[tokio::test]
+    async fn an_equal_serial_is_not_named_at_the_write() {
+        let current = initial().serial.unwrap();
+        let fake = soa_fake(Preconditions::ReadThenWrite, ALL);
+        fake.with(|s| s.rfc2136 = true);
+        // Without a serial: the client moves it, the minimum is taken.
+        assert_eq!(
+            super::update_soa(&fake, &zone(), &update(|u| u.minimum = Some(60)))
+                .await
+                .unwrap(),
+            SetOutcome::Replaced
+        );
+        let current = current + 1;
+        assert_eq!(fake.fields().serial, Some(current));
+        // The serial as read named beside a change, as a read-modify-write of `get_soa` names it.
+        let mut fields = super::get_soa(&fake, &zone()).await.unwrap();
+        fields.minimum = Some(120);
+        assert_eq!(
+            super::update_soa(&fake, &zone(), &fields).await.unwrap(),
+            SetOutcome::Replaced
+        );
+        assert_eq!(
+            fake.state.lock().unwrap().sent.as_ref().unwrap().serial,
+            None
+        );
+        assert_eq!(fake.fields().minimum, Some(120));
+        assert_eq!(fake.fields().serial, Some(current + 1));
+        // The same fields again: nothing to do.
+        let again = super::get_soa(&fake, &zone()).await.unwrap();
+        assert_eq!(
+            super::update_soa(&fake, &zone(), &again).await.unwrap(),
+            SetOutcome::Unchanged
+        );
+    }
+
+    /// The serial is sent only when named: one the provider advanced between the read and the
+    /// write (a change at another name of the zone) is not sent back (the review of 2026-12-09,
+    /// S1).
+    #[tokio::test]
+    async fn the_serial_as_read_is_not_sent_back() {
+        let current = initial().serial.unwrap();
+        let fake = soa_fake(Preconditions::ReadThenWrite, ALL);
+        fake.with(|s| s.bump_before_write = true);
+        assert_eq!(
+            super::update_soa(&fake, &zone(), &update(|u| u.minimum = Some(60)))
+                .await
+                .unwrap(),
+            SetOutcome::Replaced
+        );
+        assert_eq!(fake.fields().serial, Some(current + 1));
+        assert_eq!(fake.fields().minimum, Some(60));
+    }
+
+    /// The TTL of the SOA rrset: the provider's default cannot be requested, and a read that
+    /// reports it (an SOA rrset without a TTL of its own) does not stand in the way of an update
+    /// of a number or of another field.
+    #[tokio::test]
+    async fn the_provider_default_ttl_of_the_soa() {
+        let mut caps = caps(Preconditions::ReadThenWrite, ALL);
+        caps.provider_default_ttl = crate::meta::ProviderDefaultTtl::Requestable;
+        let fake = Fake {
+            caps,
+            ..soa_fake(Preconditions::ReadThenWrite, ALL)
+        };
+        let e = super::update_soa(
+            &fake,
+            &zone(),
+            &update(|u| u.ttl = Some(RrsetTtl::ProviderDefault)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput);
+        assert!(fake.log().is_empty());
+        fake.with(|s| s.fields.ttl = Some(RrsetTtl::ProviderDefault));
+        assert_eq!(
+            super::update_soa(&fake, &zone(), &update(|u| u.minimum = Some(60)))
+                .await
+                .unwrap(),
+            SetOutcome::Replaced
+        );
+        assert_eq!(fake.fields().ttl, Some(RrsetTtl::ProviderDefault));
+        assert_eq!(
+            super::update_soa(&fake, &zone(), &update(|u| u.ttl = Some(ttl(600))))
+                .await
+                .unwrap(),
+            SetOutcome::Replaced
+        );
+        assert_eq!(fake.fields().ttl, Some(ttl(600)));
+    }
+
+    /// Calls of a client run through `Call::observe`, which takes a permit of the client's cap.
+    /// The layer takes no second one: three updates at a cap of one all complete.
+    #[tokio::test(start_paused = true)]
+    async fn updates_at_a_cap_of_one_do_not_wait_for_each_other_for_ever() {
+        use crate::admission::{Admission, Admitted};
+        use crate::operation::Call;
+        use crate::provider::{CheckReport, Provider};
+
+        struct Capped(Fake, Admission);
+        impl RrsetBase for Capped {
+            fn provider(&self) -> ProviderId {
+                self.0.provider()
+            }
+            fn capabilities(&self) -> &Capabilities {
+                self.0.capabilities()
+            }
+            fn locks(&self) -> &NameLocks {
+                self.0.locks()
+            }
+        }
+        impl SoaBackend for Capped {
+            type SoaContext = SoaFields;
+            async fn read_soa(&self, zone: &DomainName) -> Result<(SoaFields, SoaFields), Error> {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                self.0.read_soa(zone).await
+            }
+            async fn write_soa(
+                &self,
+                zone: &DomainName,
+                context: &SoaFields,
+                current: &SoaFields,
+                target: &SoaFields,
+                update: &SoaFields,
+            ) -> Result<(), Error> {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                self.0
+                    .write_soa(zone, context, current, target, update)
+                    .await
+            }
+        }
+        impl Admitted for Capped {
+            fn admission(&self) -> &Admission {
+                &self.1
+            }
+            fn timing(&self) -> crate::bounds::Timing {
+                crate::bounds::Timing::new(&self.1)
+            }
+        }
+        impl Provider for Capped {
+            fn id(&self) -> ProviderId {
+                ProviderId::Rfc2136
+            }
+            async fn check<'a>(
+                &self,
+                _zones: impl IntoIterator<Item = &'a DomainName> + Send,
+            ) -> Result<CheckReport, Error> {
+                Ok(CheckReport::new(true, Vec::new()))
+            }
+        }
+        let client = Capped(
+            soa_fake(Preconditions::ReadThenWrite, ALL),
+            Admission::with(
+                std::num::NonZeroUsize::new(1),
+                Duration::from_secs(30),
+                Duration::from_secs(10),
+            ),
+        );
+        let apex = zone();
+        let run = |minimum: u32| {
+            let (client, apex) = (&client, &apex);
+            async move {
+                let wanted = update(|u| u.minimum = Some(minimum));
+                Call::update_soa(apex)
+                    .observe(client, || super::update_soa(client, apex, &wanted))
+                    .await
+            }
+        };
+        let all = async { tokio::join!(run(60), run(120), run(180)) };
+        let (a, b, c) = tokio::time::timeout(Duration::from_secs(3600), all)
+            .await
+            .expect("an update did not return at a cap of one");
+        for result in [a, b, c] {
+            assert_eq!(result.unwrap(), SetOutcome::Replaced);
+        }
+        assert_eq!(client.0.log().len(), 9);
     }
 }

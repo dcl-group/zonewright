@@ -46,9 +46,9 @@ source file under `dev/zonewright/src/inspector/`:
 
 - `src/inspector/mod.rs`:
   - `Inspector` with `new`, `name_servers`, `discover`, `discover_zone_of`, `resolve`,
-    `query_server`, `query_recursive`, `observe`, `observe_at`, `wait`, `wait_at` and `within`
-    (section 8.11 for `discover`, the two `_at` calls and `within`; section 8.13 for
-    `discover_zone_of`; section 8.14 for `resolve`).
+    `query_server`, `query_recursive`, `observe`, `observe_at`, `wait`, `wait_at`, `within` and
+    `with_stop` (section 8.11 for `discover`, the two `_at` calls and `within`; section 8.13 for
+    `discover_zone_of`; section 8.14 for `resolve`; section 8.15 for `with_stop`).
   - `Question` (`new`), `Answer` (`records`), `Condition`, `Expectation` (`new`). `Question` and
     `Expectation` are `#[non_exhaustive]` structs with public fields: an application builds them
     with `new` and reads the fields. `Answer::Records` is a `#[non_exhaustive]` variant;
@@ -56,8 +56,9 @@ source file under `dev/zonewright/src/inspector/`:
     own code. Its field `served_txt` holds `TxtStrings` (`value`, `lengths`), the character-strings
     of each TXT record as served (section 8.5); `Answer`'s `PartialEq` does not compare it.
   - `InspectorError` (variants `Config`, `InvalidInput`, `NoNameServers`, `TooManyNameServers`,
-    `Timeout`, each `#[non_exhaustive]`) with `is_retryable`. The errors are produced by the
-    inspector only, so they have no public constructors.
+    `Timeout`, `Stopped`, each `#[non_exhaustive]`) with `is_retryable`. `Answer::Stopped` and
+    `InspectorError::Stopped` are the results of a stop (section 8.15). The errors are produced by
+    the inspector only, so they have no public constructors.
 - `src/inspector/config.rs`:
   - `InspectorConfig` and its `Default`. Every field carries its default and its range in its
     rustdoc; the limits of the section 8.8 table are the fields `resolvers`, `query_timeout`,
@@ -82,9 +83,9 @@ source file under `dev/zonewright/src/inspector/`:
     (section 8.12), and `no_route_ignored` (section 8.6); `ServerReport` has `servfail_retries`, the
     repeats after SERVFAIL sent to the server in the last round (section 8.6).
 - `src/inspector/within.rs`:
-  - `Within` with `remaining`, `name_servers`, `discover`, `discover_zone_of`, `resolve`,
-    `query_server`, `query_recursive`, `observe`, `observe_at`, `wait` and `wait_at`, and
-    `impl crate::dns01::CnameLookup for Within<'_>`.
+  - `Within` (`Clone`) with `with_stop`, `is_stopped`, `remaining`, `name_servers`, `discover`,
+    `discover_zone_of`, `resolve`, `query_server`, `query_recursive`, `observe`, `observe_at`,
+    `wait` and `wait_at`, and `impl crate::dns01::CnameLookup for Within<'_>`.
 - `src/inspector/chain.rs`:
   - `Resolution` (`name`, `answers`, `servers_agree`), `ChainLink` (`zone`, `source`,
     `servers_agree`) and `ChainEnd`, the result of `resolve` (section 8.14). They are produced by
@@ -108,6 +109,7 @@ change of the configuration, the request or the zone's delegation:
 | `NoNameServers`      | yes, unless the cause is `NotDelegated`; failures are not cached (but see 8.12) |
 | `TooManyNameServers` | no: the delegation or the limits have to change                                 |
 | `Timeout`            | yes, unless the report holds a server that was waited for and is not asked      |
+| `Stopped`            | yes: the application stopped the call (section 8.15)                            |
 
 `NoNameServers` carries, beside the detail for a person, a `cause` for code, a `DiscoveryFailure`,
 `remembered`, which is `Some(age)` when the call asked nothing because the inspector remembered that
@@ -1521,6 +1523,7 @@ and the target followed) and a `ChainEnd`:
 | `Conflict`      | the servers of the last name answer with different CNAME targets                          |
 | `InvalidTarget` | a target cannot be an owner name                                                          |
 | `Failed`        | the zone or servers of a name were not found; holds the error of `discover_zone_of` there |
+| `Stopped`       | the `StopSignal` of the view fired; the links walked are kept (section 8.15)              |
 
 One walker. The rules of the chain are those of `dns01::follow_cname`, which `resolve` runs with a
 private `CnameLookup` that does the asking and keeps the rows: a chain of exactly `max_cname_links`
@@ -1557,3 +1560,90 @@ before it are kept.
 
 With a static stub every question of the walk goes to the stub: the zone of each name is asked of
 the static list (section 8.13) and so is the question.
+
+### 8.15 Stopping a call at a safe point
+
+The inspector observes the crate's cooperative stop (section 3.9; decided by the maintainer on
+2026-12-09). An application that stops its provider calls on shutdown through a `StopSignal` gives
+the inspector the same signal, so that one shutdown also ends a wait for propagation, which is the
+longest call of the crate (its length is `WaitOptions::timeout`, with no ceiling), and keeps what
+the call had gathered. Before, the application could only drop the future, which loses the rows of
+the last round and the links of a chain, or bound the call with `Inspector::within`, whose deadline
+is fixed when the view is made and cannot be brought forward.
+
+**API.** `Within::with_stop(self, StopSignal) -> Within` adds a signal to a view, and
+`Inspector::with_stop(&self, StopSignal) -> Within` is a view with a signal and without a deadline
+of its own; `inspector.within(budget).with_stop(signal)` gives both. `Within::is_stopped` says
+whether a signal of the view has fired. A view given several signals observes each. The view takes
+the signal by value, as `Stoppable::new` does, so `Within` is `Clone` and no longer `Copy` (a handle
+of a signal is an `Arc`). Rejected: a `StoppableInspector` type that repeats every method (`Within`
+already carries a bound through every call and implements `CnameLookup`); a parameter on every
+method (a breaking change to each); borrowing the signal (it would tie the view to the scope of the
+signal, unlike `Stoppable`). The grace period of a signal changes nothing: the inspector only reads
+and has nothing to settle.
+
+**Mechanism.** That of the clients (`src/stop.rs`): every call of a view with signals runs inside
+`stop::run_all`, which puts a scope in the thread-local slot around each poll of the call's future;
+the inspector hands no work to another task (`buffered`, `join_all` and `FuturesUnordered` run in
+the task of the call), so the code inside sees it. Without a signal nothing changes: no scope, and
+every check is a no-op.
+
+**Safe points.** Every one is a read, so there is no settling section, nothing is "maybe applied"
+and nothing is left half done:
+
+1. the start of the call (rule 10 of section 3.9): a call whose first poll finds the stop fired
+   sends nothing;
+2. before each question (`Engine::ask_reply`, an explicit point): the question is not sent and is
+   `Answer::Stopped`, without a query event; this is also the point before each step of a discovery
+   from the root, whose steps are questions asked one at a time;
+3. each question in flight, raced against the signal (`stop::interruptible`): it is abandoned, its
+   socket closed, and its query event says `canceled`, as for a dropped question;
+4. each discovery (`Engine::within_bounds`), raced against the signal like the discovery timeout: it
+   is abandoned and nothing of it is cached. A stop that fires inside the poll of a step makes the
+   walk's own test of the end (`Descent::expired`) true, so the walk remembers neither an
+   unreachable root nor the failure of a remembered cut on the strength of questions it did not
+   send;
+5. before each round of a wait (an explicit point) and the pause between two rounds, which ends at
+   once;
+6. before each name of a chain of `resolve` (an explicit point), and for `follow_cname` over a view,
+   the start of each link's lookup.
+
+The explicit points are on the list of `every_explicit_point_is_on_the_list` (`src/stop.rs`), and
+`a_stop_at_each_explicit_point_ends_the_call_there` (`src/inspector/stop_tests.rs`) stops a wait and
+a chain at each of them in turn.
+
+**Results.** A question the stop cut is `Answer::Stopped`, a new variant (`Answer` is
+`#[non_exhaustive]`): not `Timeout`, because a stopped question says nothing about the server, and a
+reader of a row has to tell the two apart without knowing how the call ended. It satisfies nothing.
+A call whose questions all had their answers before the stop returns what it would have returned
+without it (rule 5 of section 3.9), a satisfied wait included. Otherwise:
+
+| Call                                           | Stopped result                                                                |
+| ---------------------------------------------- | ----------------------------------------------------------------------------- |
+| `wait`, `wait_at`                              | `InspectorError::Stopped` with `report`: the last round's, or the cut round's |
+| `observe`, `observe_at`                        | `InspectorError::Stopped` with `rows`: those of the cut round                 |
+| `discover`, `discover_zone_of`, `name_servers` | `InspectorError::Stopped`                                                     |
+| `resolve`                                      | `Ok` with `ChainEnd::Stopped` (name, cause, detail) and the links walked      |
+| `query_server`, `query_recursive`              | `Answer::Stopped` for each question without an answer                         |
+| CNAME lookup                                   | a `LookupError` that says the lookup was stopped                              |
+
+`InspectorError::Stopped { cause, detail, report, rows }` is a new variant of a `#[non_exhaustive]`
+enum. `cause` is the crate's `StopCause`; `detail` a constant naming the safe point; `report` is
+`None` when the wait stopped before its first round ended; `Report::deadline_reached` is false in
+it. `is_retryable` is true, as for `Error::Stopped`. The error of a call that observed a stop is
+`Stopped` whatever the code after the safe point made of it (a discovery that failed for want of the
+answers the stop cut), the rule of `stop::conclude` for the clients. `ChainEnd::Stopped` keeps the
+walk in its `Ok` form, as the deadline does: when the stop cut the round of a name, that name is the
+last link, with the answers that arrived; when it came before the name was asked, the name is the
+target of the last link. `Error::Stopped` is not reused: the inspector's calls return
+`InspectorError`, and the inspector has no `maybe_applied` or `unsettled` to report.
+
+**The deadline of the view and the stop compose.** The earlier of the view's deadline
+(`Inspector::within`) and the signal's deadline, or the signal fired before either, ends the call.
+The view's deadline ends it as section 8.11 describes (`Timeout` rows, `deadline_reached`, a
+discovery `TimedOut`); the signal ends it as above, with the cause `Deadline` for its deadline. At
+the same instant the stop wins, as it wins a tie at a wait of a client. `Within::remaining` counts
+the view's own deadline only.
+
+**A dropped future** stays what it was: every inspector future is cancel-safe, a stop only ends the
+call earlier and in the same state, and a signal that fires after the drop reaches nothing.

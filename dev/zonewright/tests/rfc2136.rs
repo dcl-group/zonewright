@@ -2617,8 +2617,8 @@ async fn rfc2136_record_soa_and_apex_ns_are_not_writable() {
     // delete stays `InvalidInput`.
     let err = set(&client, &ns, Expect::Any).await.unwrap_err();
     assert_eq!(
-        err.unsupported_feature(),
-        Some(zonewright::Feature::ApexNs),
+        err.unsupported_part(),
+        Some(zonewright::OperationPart::ApexNs),
         "{err:?}"
     );
     let err = delete(&client, "example.org", RecordType::NS, Expect::Any)

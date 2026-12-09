@@ -48,6 +48,8 @@ use super::config::{self, AzureDnsConfig, AzureDnsCredentials};
 /// repeated after a short wait; a write is not, and the operation ends with
 /// `Error::RateLimited` carrying the wait.
 pub struct AzureDns {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: AzureDnsConfig,
     /// The API.
     pub(super) api: Api,
@@ -96,6 +98,7 @@ impl AzureDns {
             .build()?;
         let grant = api::grant(&config.client_id, &config.scope, &credentials.client_secret);
         Ok(AzureDns {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(
                 http,
                 settings.management,
@@ -143,9 +146,28 @@ impl AzureDns {
     }
 }
 
+impl crate::admission::Admitted for AzureDns {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // No settling section: the token exchanges do not reach the bound after a stop.
+        crate::bounds::Timing::new(&self.admission).tokens()
+    }
+}
+
 impl Provider for AzureDns {
     fn id(&self) -> ProviderId {
         ProviderId::AzureDns
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Obtains a new token and lists the zones of the resource group. A principal that may

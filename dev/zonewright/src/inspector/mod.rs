@@ -21,7 +21,9 @@
 //!   ([`Inspector::wait`]) and reports per server ([`Report`]), also under the deadline of a
 //!   check ([`Within::wait`]);
 //! - implements [`CnameLookup`](crate::dns01::CnameLookup) over the resolvers with a quorum of
-//!   two, for [`follow_cname`](crate::dns01::follow_cname).
+//!   two, for [`follow_cname`](crate::dns01::follow_cname);
+//! - ends a call early when the application's [`StopSignal`] fires, with
+//!   what the call gathered so far ([`Inspector::with_stop`], [`Within::with_stop`]).
 //!
 //! Values are [`RecordData`] in the crate's canonical text, built from the wire through the same
 //! code that parses provider text, so a value a provider client returned compares directly with
@@ -60,6 +62,8 @@ mod exchange;
 mod harness;
 mod iterative;
 #[cfg(test)]
+mod stop_tests;
+#[cfg(test)]
 mod testing;
 mod wait;
 mod within;
@@ -84,14 +88,36 @@ use answer::{Classified, Mode, classify};
 use discovery::NsCache;
 use exchange::{Ask, NetTransport, Reply, Transport, bounded};
 
+use crate::error::StopCause;
 use crate::name::{DomainName, TargetName};
 use crate::record::{CharacterStrings, RecordData, RecordType, Ttl, Txt, TxtBoundaries};
+use crate::stop::{self, StopSignal};
 
 /// The `tracing` target of the inspector's events.
 const TARGET: &str = "zonewright::inspector";
 
 /// The deadline of a call made through [`Inspector::within`]; `None` for a call without one.
 pub(crate) type Until = Option<Instant>;
+
+/// Where a call made under a [`StopSignal`] stopped (design section 8.15): the details of
+/// [`InspectorError::Stopped`] and [`ChainEnd::Stopped`]. Constants, so that a detail names the
+/// place and nothing of a question. A call stopped at its first poll has the detail of the view
+/// of `src/stop.rs`.
+pub(crate) mod at {
+    /// The check before a question is sent.
+    pub(crate) const QUESTION: &str = "stopped before a question was sent";
+    /// A question in flight, abandoned.
+    pub(crate) const IN_FLIGHT: &str = "stopped while a question was in flight; it was abandoned";
+    /// A discovery of name servers or of the zone of a name, abandoned.
+    pub(crate) const DISCOVERY: &str =
+        "stopped while the name servers were being discovered; nothing of it was cached";
+    /// The check before a round of a wait.
+    pub(crate) const ROUND: &str = "stopped before a round of the wait";
+    /// The pause between two rounds of a wait.
+    pub(crate) const PAUSE: &str = "stopped in the pause between two rounds of the wait";
+    /// The check before the next name of a chain is asked.
+    pub(crate) const LINK: &str = "stopped before the next name of the chain was asked";
+}
 
 /// The kind of answer in the event of a question that was dropped before it had an answer. Not
 /// the name of an [`Answer`] variant: nothing was returned.
@@ -215,6 +241,11 @@ pub enum Answer {
     /// question of such a round that could not be sent to a server that is asked
     /// ([`NotAsked::NoRoute`]).
     NotAsked(NotAsked),
+    /// The call was stopped before this question had an answer: the [`StopSignal`] it ran under
+    /// ([`Within::with_stop`]) fired while the question was in flight, which was abandoned, or
+    /// before it was sent. It says nothing about the server and satisfies nothing. Only in the
+    /// result of a call made under a signal (design section 8.15).
+    Stopped,
 }
 
 impl Answer {
@@ -245,6 +276,7 @@ impl Answer {
             Answer::Timeout => "timeout",
             Answer::Failed(_) => "failed",
             Answer::NotAsked(_) => "not_asked",
+            Answer::Stopped => "stopped",
         }
     }
 }
@@ -269,7 +301,8 @@ impl PartialEq for Answer {
             | (Answer::Refused, Answer::Refused)
             | (Answer::ServFail, Answer::ServFail)
             | (Answer::NotAuthoritative, Answer::NotAuthoritative)
-            | (Answer::Timeout, Answer::Timeout) => true,
+            | (Answer::Timeout, Answer::Timeout)
+            | (Answer::Stopped, Answer::Stopped) => true,
             // Every variant is named, so that a new one cannot be forgotten above.
             (
                 Answer::Records { .. }
@@ -281,7 +314,8 @@ impl PartialEq for Answer {
                 | Answer::NotAuthoritative
                 | Answer::Timeout
                 | Answer::Failed(_)
-                | Answer::NotAsked(_),
+                | Answer::NotAsked(_)
+                | Answer::Stopped,
                 _,
             ) => false,
         }
@@ -540,6 +574,32 @@ pub enum InspectorError {
         /// The report of the last round.
         report: Report,
     },
+    /// The [`StopSignal`] the call ran under ([`Inspector::with_stop`], [`Within::with_stop`])
+    /// fired, or its deadline passed, before the call completed (design section 8.15). The call
+    /// only read DNS, so nothing is left to settle; no question of it is in flight any more, and
+    /// nothing a stopped discovery found was cached.
+    #[error("the call was stopped ({cause}): {detail}")]
+    #[non_exhaustive]
+    Stopped {
+        /// What ended the call: the signal, or the deadline of the signal. The deadline of
+        /// [`Inspector::within`] is not a stop: when it comes first, the call ends as described
+        /// at [`Within`].
+        cause: StopCause,
+        /// Where the call stopped, for a person.
+        detail: String,
+        /// From [`Inspector::wait`] and [`Inspector::wait_at`] once a round has run: the report
+        /// of the last round, as [`InspectorError::Timeout`] carries it. When the stop cut that
+        /// round, the questions without an answer by then are [`Answer::Stopped`] and the
+        /// answers that arrived are kept. [`Report::deadline_reached`] is false. `None` when
+        /// the wait stopped before its first round ended (in discovery, or at its start), and
+        /// from every other call.
+        report: Option<Report>,
+        /// From [`Inspector::observe`] and [`Inspector::observe_at`] when the stop cut the
+        /// round: one row per name server, as the call returns them, with the answers that
+        /// arrived and [`Answer::Stopped`] for the others. Empty when the call stopped before
+        /// the round, and for every other call.
+        rows: Vec<(NameServer, Vec<Answer>)>,
+    },
 }
 
 impl InspectorError {
@@ -570,6 +630,8 @@ impl InspectorError {
     ///   and that a question could not be sent to ([`NotAsked::NoRoute`], with
     ///   [`InspectorConfig::report_no_route`]) does not count as one that cannot be asked
     ///   here: the host's route can come back.
+    /// - [`Stopped`](InspectorError::Stopped): true, as for a stopped call of a provider client:
+    ///   the application stopped the call, and the same call made later can complete.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
@@ -579,6 +641,7 @@ impl InspectorError {
             InspectorError::NoNameServers { cause, .. } => {
                 !matches!(cause, DiscoveryFailure::NotDelegated)
             }
+            InspectorError::Stopped { .. } => true,
             InspectorError::Timeout { report } => {
                 let unasked = report
                     .servers
@@ -604,6 +667,50 @@ impl InspectorError {
     fn invalid(detail: &str) -> InspectorError {
         InspectorError::InvalidInput {
             detail: bounded(detail),
+        }
+    }
+
+    /// The error of a call stopped at `at` for `cause`, with nothing gathered.
+    fn stopped(cause: StopCause, at: &str) -> InspectorError {
+        InspectorError::Stopped {
+            cause,
+            detail: bounded(at),
+            report: None,
+            rows: Vec::new(),
+        }
+    }
+
+    /// The error of a call stopped at a safe point that returned `error` (an `Error::Stopped`
+    /// of `src/stop.rs`).
+    fn stopped_by(error: &crate::Error) -> InspectorError {
+        InspectorError::stopped(
+            error.stop_cause().unwrap_or(StopCause::Signal),
+            error
+                .detail()
+                .map_or(at::QUESTION, |detail| detail.as_str()),
+        )
+    }
+
+    /// `self`, or the stop the call being polled observed in its place: the error of a call
+    /// that observed a stop is [`InspectorError::Stopped`], whatever error the code after the
+    /// safe point made of it (the rule of `stop::conclude` for the clients). The report of a
+    /// timeout is kept. Outside a call under a signal, `self`.
+    fn or_stopped(self) -> InspectorError {
+        if matches!(self, InspectorError::Stopped { .. }) {
+            return self;
+        }
+        let Some((cause, at)) = stop::first_observed() else {
+            return self;
+        };
+        let report = match self {
+            InspectorError::Timeout { report } => Some(report),
+            _ => None,
+        };
+        InspectorError::Stopped {
+            cause,
+            detail: bounded(at),
+            report,
+            rows: Vec::new(),
         }
     }
 
@@ -885,6 +992,47 @@ impl Inspector {
         Within::new(self, budget)
     }
 
+    /// The same calls under `stop`, without a deadline of the view's own: a [`Within`] whose
+    /// every call ends at its next safe point once the signal fires or its deadline passes
+    /// ([`Within::with_stop`], design section 8.15). The application gives the inspector the
+    /// [`StopSignal`] it gives its provider clients through [`Stoppable`](crate::Stoppable),
+    /// so one shutdown ends both. [`Inspector::within`] followed by [`Within::with_stop`] gives
+    /// a view both a budget and a stop.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use zonewright::inspector::{
+    ///     Condition, Expectation, Inspector, InspectorConfig, InspectorError, Question, WaitOptions,
+    /// };
+    /// use zonewright::{DomainName, RecordData, RecordType, StopSignal};
+    ///
+    /// # async fn check() -> Result<(), Box<dyn std::error::Error>> {
+    /// let inspector = Inspector::new(InspectorConfig::default())?;
+    /// // Fired by the service's stop handler.
+    /// let shutdown = StopSignal::new();
+    /// let zone = DomainName::parse("example.org")?;
+    /// let name = DomainName::parse("_acme-challenge.example.org")?;
+    /// let expected = Expectation::new(
+    ///     Question::new(name, RecordType::TXT),
+    ///     Condition::Present(vec![RecordData::parse(RecordType::TXT, "\"token\"")?]),
+    /// );
+    /// let options = WaitOptions::new(Duration::from_secs(600));
+    /// match inspector.with_stop(shutdown.clone()).wait(&zone, &[expected], &options).await {
+    ///     Ok(report) => println!("published after {} rounds", report.rounds),
+    ///     Err(InspectorError::Stopped { report, .. }) => {
+    ///         // Shutting down: the rows of the last round, if one ran.
+    ///         let _ = report;
+    ///     }
+    ///     Err(other) => return Err(other.into()),
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_stop(&self, stop: StopSignal) -> Within<'_> {
+        Within::unbounded(self).with_stop(stop)
+    }
+
     /// One question to one server, recursion not desired. A type that cannot be asked
     /// (ALIAS, ANAME, OPT, the query and meta types) is answered [`Answer::Failed`] without a
     /// query. The address is the caller's choice: no address policy applies, as for a static
@@ -1070,6 +1218,10 @@ impl<T: Transport> Engine<T> {
         if until.is_some_and(|at| at <= now) {
             return (Classified::of(Answer::Timeout), None);
         }
+        // Under a fired stop the question is not sent, and emits no event (design section 8.15).
+        if stop::point(at::QUESTION).is_err() {
+            return (Classified::of(Answer::Stopped), None);
+        }
         // An instant that cannot be represented is one the other bound ends first.
         let limit = match (now.checked_add(self.config.query_timeout), until) {
             (Some(own), Some(at)) => Some(own.min(at)),
@@ -1082,12 +1234,19 @@ impl<T: Transport> Engine<T> {
             started: Instant::now(),
             armed: true,
         };
-        let exchange = self.transport.exchange(server, ask);
-        let outcome = match limit {
-            Some(at) => tokio::time::timeout_at(at, exchange).await,
-            None => tokio::time::timeout(self.config.query_timeout, exchange).await,
-        }
-        .unwrap_or(Err(exchange::Failure::Timeout));
+        let exchange = async {
+            let exchange = self.transport.exchange(server, ask);
+            match limit {
+                Some(at) => tokio::time::timeout_at(at, exchange).await,
+                None => tokio::time::timeout(self.config.query_timeout, exchange).await,
+            }
+            .unwrap_or(Err(exchange::Failure::Timeout))
+        };
+        // A stop while the question is in flight abandons it; `unanswered` is still armed, so
+        // its event says `canceled`, as for a dropped question.
+        let Ok(outcome) = stop::interruptible(at::IN_FLIGHT, exchange).await else {
+            return (Classified::of(Answer::Stopped), None);
+        };
         unanswered.armed = false;
         let (classified, reply) = classify(outcome, ask, mode);
         let referral = descent

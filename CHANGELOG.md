@@ -6,38 +6,31 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
-### Added
+Incompatible changes of this release (0.5.0 of both crates; each is described below):
 
-- TXT records as their character-strings, on request (the kept reading; design section 4.4,
-  decisions 138 and 139). `CharacterStrings` (`new`, `from_txt`, `strings`, `joined`,
-  `is_default_split`, `parse`, `to_data`, `from_data`) and `TxtBoundaries` (`Joined`, the default of
-  every operation, and `Kept`). `RrSet::new_txt_kept`, `RrSet::txt_boundaries`,
-  `RrSet::with_txt_boundaries`; a set of the kept reading serializes with
-  `"txt_boundaries": "kept"`. `Provider::get_rrset_with` and `Provider::list_rrsets_with` read in a
-  given reading; `set_rrset` and `delete_rrset` write and compare in the reading of their set and
-  `Expect::Matches`. `Capabilities::txt_boundaries` (`TxtBoundarySupport`) says where the kept
-  reading is offered: in this version no provider offers it yet, and every kept call is
-  `Error::Unsupported` before any request. The inspector compares an `Expectation` of the kept
-  reading (`Expectation::txt_boundaries`, `with_txt_boundaries`) with the strings each record was
-  served in (`TxtStrings::strings`). `RecordError::KeptStringsInJoinedSet`.
-- The SOA of a zone: `Provider::get_soa(zone) -> SoaFields` and
-  `Provider::update_soa(zone, &SoaFields) -> SetOutcome`, which changes the named fields only,
-  answers `Unchanged` when they already hold, checks a named serial in serial-number arithmetic (RFC
-  1982), reads the fields again after the write and reports a field the provider did not take as
-  `Error::Rejected` with `maybe_applied` true (design section 3.10, decisions 140 and 141).
-  Serialized with every write at the zone's name; stoppable at the safe points of a write.
-  `SoaFields`, `SoaField`, `Operation::GetSoa`, `Operation::UpdateSoa`, and the capabilities
-  `get_soa`, `update_soa`, `soa_fields`, `soa_fields_by_plan` and `soa_serial` (`SoaSerial`). In
-  this version every provider answers `Error::Unsupported`; the providers are added one by one.
-- `Capabilities::apex_ns` (`ApexNs`): whether `set_rrset` writes the NS rrset at the zone apex, and
-  then only under `Expect::Matches` (decision 142). No provider writes it yet.
-- `Feature` and the field `feature` of `Error::Unsupported`, for a part of an offered operation that
-  a provider does not offer (the kept reading, an apex NS write, an SOA field), with
-  `Error::unsupported_for` and `Error::unsupported_feature`; `Display` names the feature.
-- Typed views for SOA and SSHFP: `Soa` and `Sshfp`, with `to_data` and `from_data` (decision 144).
-- `zonewright-mock`: the link converts SOA records, and `soa::ZoneSoa` (with `SerialPolicy`) keeps
-  the SOA of a zone as zone settings for the mocks of providers that keep it so, published as a
-  record for the link.
+- A `set_rrset` of the NS rrset at the zone apex is `Error::Unsupported` (part `ApexNs`) instead of
+  `Error::InvalidInput` where the provider cannot write it, which is every provider in this version.
+- `inspector::Within` is `Clone` and no longer `Copy`.
+- New variants of `#[non_exhaustive]` enums, which a `match` with a wildcard arm absorbs:
+  `Error::Stopped` and `ErrorKind::Stopped` (identifier `stopped`), `Operation::StagedState`,
+  `SettleStaged`, `GetSoa` and `UpdateSoa`, `RecordError::KeptStringsInJoinedSet`, and the
+  inspector's `Answer::Stopped`, `InspectorError::Stopped` and `ChainEnd::Stopped`; new fields of
+  `#[non_exhaustive]` variants: `Error::Rejected::reason`, `Error::Unsupported::part`.
+- `Provider` gains methods with default bodies: `time_bound`, `staged_state`, `settle_staged`,
+  `get_rrset_with`, `list_rrsets_with`, `get_soa` and `update_soa`. An application's own wrapper
+  that forwards to a client answers them with the defaults (`TimeBound::NOT_STATED`,
+  `Error::Unsupported`, the joined read) until it forwards them; a type with a method of one of
+  these names from another trait in scope names the trait at the call.
+- `RrSet`'s `==` also compares the reading of TXT data.
+- `zonewright-mock`: the public enums that will gain variants are `#[non_exhaustive]`, and the link
+  serves the SOA records a provider mock publishes.
+
+Unchanged by default: `ContextOptions::max_concurrent_calls` is `None`, no cap, as before. Without a
+cap, `Provider::time_bound` gives the bound after a stop as `Unbounded::NoConcurrencyCap` at a
+client whose uncut tail can wait behind its other calls (at its request pacing, or for a token), and
+the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's chains.
+
+### Added
 
 - A cooperative stop for every call of every client: `StopSignal` (a signal, an optional deadline
   given as a `Duration`, an optional grace period; `new`, `after`, `within`, `with_grace`, `stop`,
@@ -53,18 +46,41 @@ All notable changes to this crate are recorded in this file. The format follows
   `Error::stopped()` for test doubles). A call under a signal that fires a time `D` after it started
   returns by `D + g + T` (`g` the grace period, `T` the longest attempt), apart from the requests
   the stop does not cut (a CNAME or DNAME replacement past the grace period, settling without one),
-  whose waits at a client's request pacing also include the client's other calls queued ahead
-  (`(c − 1) × I` per attempt for `c` calls of one client at a time, `I` the interval) and, at
-  nic.ru, up to `c − 1` token exchanges of other calls of up to three attempts each (design section
-  3.7). With a grace period, a nic.ru call whose settling is cut leaves its edits staged and says
-  `unsettled`; `settle_staged` resolves them; a stopped OVHcloud write operation whose stored
-  changes still owe a zone refresh (its closing refresh cut by the grace period, or failed) says
-  `unsettled`, and the client's next operation in the zone refreshes. The operation event of a
-  stopped call has the outcome `stopped`.
+  whose waits at a client's request pacing and for its tokens also include the client's other calls;
+  `Provider::time_bound` gives the bound (below). With a grace period, a nic.ru call whose settling
+  is cut leaves its edits staged and says `unsettled`; `settle_staged` resolves them; a stopped
+  OVHcloud write operation whose stored changes still owe a zone refresh (its closing refresh cut by
+  the grace period, or failed) says `unsettled`, and the client's next operation in the zone
+  refreshes. The operation event of a stopped call has the outcome `stopped`.
 - The time bounds of nic.ru's operations in isolation and of the tail after a stop, at the default
   settings, in design section 3.7: computed from the constants of the code and held to it by a
   request-count test; the other clients by shape.
-
+- A cap on the calls of one client that run at a time: `ContextOptions::max_concurrent_calls`
+  (`Option<NonZeroUsize>`, default `None`: no cap, as before). With `Some(n)` every client of the
+  context admits at most `n` of its calls at a time and queues the rest in the order they were made;
+  a call holds its place from the start of its work to its return. The wait in the queue is a safe
+  point of a stop (a stopped call there has sent nothing) and counts toward a deadline and the
+  `elapsed_ms` of the operation event. It is what bounds the waits behind other calls that a stop
+  does not cut (design sections 3.7 and 3.9, decision 145).
+- `Provider::time_bound(operation, grace) -> TimeBound`: the guaranteed upper bounds of a call of an
+  operation at a client, before the call and without naming the provider: from the stop to the
+  return (`after_stop`), of the whole call from its admission (`whole_call`), and under a deadline
+  (`TimeBound::under_deadline`). Each is a `Bound` (`Within(Duration)`, or `Unbounded` with the
+  reason: `NoConcurrencyCap`, `BehindOtherCalls`, `StepsNotCounted`, `NotStated`). They follow from
+  the crate's algorithm and the settings (`request_timeout`, `connect_timeout` for RFC 2136, the
+  client's pacing, the cap, the grace period), not from the provider's speed; nic.ru's are its exact
+  chains, counted strictly; the other clients' the general formula. The trait's default, for an
+  implementation outside the crate, is `TimeBound::NOT_STATED`; `AnyProvider` and `Stoppable`
+  forward (design section 3.7, decision 145).
+- The inspector observes the crate's cooperative stop (design section 8.15).
+  `Inspector::with_stop(StopSignal)` and `Within::with_stop(StopSignal)` give a view whose calls end
+  at their next safe point once the signal fires or its deadline passes: at the start of a call,
+  before each question and while it is in flight, in a discovery (abandoned, nothing cached), before
+  each round of a wait and in the pause between rounds, and before each name of a chain.
+  `Within::is_stopped`. A stopped call returns `InspectorError::Stopped` (`cause`, `detail`, and
+  what it gathered: `report` of a wait, `rows` of an observation; retryable); `resolve` ends with
+  `ChainEnd::Stopped` and the links walked; a question the stop cut is `Answer::Stopped`. The
+  deadline of `Inspector::within` and that of the signal compose: the earlier ends the call.
 - Recovery of staged changes after a stop (nic.ru). `Provider::staged_state(zone)` reads whether a
   zone holds staged, uncommitted changes and the mark this `Context` holds for it (`StagedState`,
   `StagedMark`, `PendingResolution`), without settling or writing anything.
@@ -86,6 +102,41 @@ All notable changes to this crate are recorded in this file. The format follows
 - `Capabilities::check_and_list_zones_cancel_safe`: `check` and `list_zones` may be dropped at any
   point, true for every provider, nic.ru included (they exchange a token and list the zones, and
   touch neither staged changes nor marks). `Capabilities::cancel_safe` keeps its meaning.
+- TXT records as their character-strings, on request (the kept reading; design section 4.4,
+  decisions 138 and 139). `CharacterStrings` (`new`, `from_txt`, `strings`, `joined`,
+  `is_default_split`, `parse`, `to_data`, `from_data`) and `TxtBoundaries` (`Joined`, the default of
+  every operation, and `Kept`). `RrSet::new_txt_kept`, `RrSet::txt_boundaries`,
+  `RrSet::with_txt_boundaries`; a set of the kept reading serializes with
+  `"txt_boundaries": "kept"`. `Provider::get_rrset_with` and `Provider::list_rrsets_with` read in a
+  given reading; `set_rrset` and `delete_rrset` write and compare in the reading of their set and
+  `Expect::Matches`. `Capabilities::txt_boundaries` (`TxtBoundarySupport`) says where the kept
+  reading is offered: in this version no provider offers it yet, and every kept call is
+  `Error::Unsupported` before any request. The inspector compares an `Expectation` of the kept
+  reading (`Expectation::txt_boundaries`, `with_txt_boundaries`) with the strings each record was
+  served in (`TxtStrings::strings`). `RecordError::KeptStringsInJoinedSet`.
+- The SOA of a zone: `Provider::get_soa(zone) -> SoaFields` and
+  `Provider::update_soa(zone, &SoaFields) -> SetOutcome`, which changes the named fields only,
+  answers `Unchanged` when they already hold, checks a named serial in serial-number arithmetic (RFC
+  1982; an equal serial is no change and is not sent), sends the serial only when one is named,
+  reads the fields again after the write and reports a field the provider did not take as
+  `Error::Rejected` with `maybe_applied` true (design section 3.10, decisions 140 and 141). The TTL
+  of the SOA is set as a number; a read reports `RrsetTtl::ProviderDefault` where the SOA rrset has
+  none of its own. Serialized with every write at the zone's name; stoppable at the safe points of a
+  write. `SoaFields`, `SoaField`, `Operation::GetSoa`, `Operation::UpdateSoa`, and the capabilities
+  `get_soa`, `update_soa`, `soa_fields`, `soa_fields_by_plan` and `soa_serial` (`SoaSerial`;
+  `Provider` for deSEC, Cloud.ru and Timeweb Cloud, `Unknown` elsewhere for now). In this version
+  every provider answers `Error::Unsupported`; the providers are added one by one.
+- `Capabilities::apex_ns` (`ApexNs`): whether `set_rrset` writes the NS rrset at the zone apex, and
+  then only under `Expect::Matches` (decision 142). No provider writes it yet.
+- `OperationPart` and the field `part` of `Error::Unsupported`, for a part of an offered operation
+  that a provider does not offer (the kept reading, an apex NS write, an SOA field), with
+  `Error::unsupported_for` and `Error::unsupported_part`; `OperationPart::as_str` is a stable
+  identifier (`txt_boundaries_kept`, `apex_ns`, `soa_field:<field>`), and `Display` names the part
+  in prose. `TxtBoundaries::as_str` (`joined`, `kept`).
+- Typed views for SOA and SSHFP: `Soa` and `Sshfp`, with `to_data` and `from_data` (decision 144).
+- `zonewright-mock`: the link converts SOA records, and `soa::ZoneSoa` (with `SerialPolicy`) keeps
+  the SOA of a zone as zone settings for the mocks of providers that keep it so, published as a
+  record for the link.
 - `zonewright-mock`: the nic.ru mock serves the zone's versions (`GET …/revisions` and the zone file
   of the latest at `GET …/revisions/{n}`; the numbering and the file's layout are the mock's own)
   and `Control::unstage` takes a staged record away.
@@ -101,7 +152,23 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ### Changed
 
-- Breaking: a `set_rrset` of the NS rrset at the zone apex is `Error::Unsupported` with the feature
+- `Provider` gains the provided method `time_bound`: an implementation outside the crate compiles
+  unchanged; code that calls `time_bound` on a type with a method of that name from another trait in
+  scope names the trait at the call.
+- The bound of design section 3.7 is a function of the settings: the term `(c − 1) × I` for an
+  unknown number `c` of calls of a client at a time is replaced by the cap `N` (`N × I` at the
+  pacing per uncut attempt, `N` exchanges at the token cache), and without a cap the bound after a
+  stop is `Unbounded::NoConcurrencyCap` where such a wait can occur. The nic.ru row "Tail after a
+  stop, record level" counts the two edits of a single-record replacement, which run in one settling
+  section: `max(2G + 5N + 0.6 s, G + 8N + 1.2 s)` in place of
+  `max(2G + 4N + 0.6 s, G + 7N + 1.2 s)`.
+- Breaking: `inspector::Within` is `Clone` and no longer `Copy`: it can hold the `StopSignal` of
+  `Within::with_stop`, a handle of an `Arc` (design section 8.15). Code that used a `Within` after
+  moving it clones it or passes it by reference.
+- The inspector's `Answer`, `InspectorError` and `ChainEnd` gain the variants `Stopped`; all three
+  are `#[non_exhaustive]`, so a `match` with a wildcard arm compiles unchanged. A call made without
+  a signal never returns them.
+- Breaking: a `set_rrset` of the NS rrset at the zone apex is `Error::Unsupported` with the part
   `ApexNs` instead of `Error::InvalidInput` at every provider whose `Capabilities::apex_ns` is
   `NotWritable`, which is every provider in this version. Where a later version makes it writable,
   `Expect::Any` and `Expect::Absent` stay `Error::InvalidInput`. A `delete_rrset` of it stays
@@ -112,6 +179,10 @@ All notable changes to this crate are recorded in this file. The format follows
 - `Stoppable` and `AnyProvider` forward the four new methods of `Provider`; an application's own
   forwarding wrapper answers them with the trait's defaults until it forwards them too.
 - `RrSet`'s `==` also compares the reading of TXT data; `same_records` does not.
+- Both crates require `serde` 1.0.230 or later: 1.0.229, the minimum before, was yanked.
+- `zonewright-mock`: the link serves the SOA changes a provider mock reports. A test that added an
+  SOA to the `DnsMock` itself keeps it until the provider mock reports an SOA of the zone, which
+  then replaces it; the provider mocks of this release publish none.
 
 - nic.ru boxes the work of each call (one allocation per call). Without the box, an application's
   `async fn` that awaited a nic.ru write through `Stoppable`, or joined the reads and writes of a

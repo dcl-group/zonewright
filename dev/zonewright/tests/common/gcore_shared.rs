@@ -2162,8 +2162,8 @@ pub async fn protected_sets_send_nothing<F: Family>() {
         .unwrap_err();
     // Unsupported since 0.5 (design section 3.4), `InvalidInput` before.
     assert_eq!(
-        e.unsupported_feature(),
-        Some(zonewright::Feature::ApexNs),
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::ApexNs),
         "{e:?}"
     );
     let e = client

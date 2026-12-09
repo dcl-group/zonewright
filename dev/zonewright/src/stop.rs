@@ -52,6 +52,10 @@ use crate::staged::{Resolution, Settled, StagedState};
 pub(crate) mod at {
     /// The view found the stop fired at the first poll of the call.
     pub(crate) const START: &str = "the call was stopped before it started; nothing was sent";
+    /// A wait in the queue of the client's cap on calls at a time
+    /// (`ContextOptions::max_concurrent_calls`); nothing was sent.
+    pub(crate) const ADMISSION: &str =
+        "stopped while waiting for the client's cap on calls at a time; nothing was sent";
     /// A wait for the per-name lock or for nic.ru's zone lock.
     pub(crate) const LOCK: &str = "stopped while waiting for the lock of the name or the zone";
     /// A wait at the client's request pacing.
@@ -126,32 +130,32 @@ impl Shared {
 ///
 /// # The bound a stop gives
 ///
-/// A call under a signal that fires (by [`StopSignal::stop`] or by its deadline) a time `D`
-/// after the call started returns by `D + g + T`, where `g` is the grace period and `T` the
-/// longest single attempt of a request: the context's `request_timeout`, and
-/// `connect_timeout + request_timeout` for RFC 2136. Lock queues, request pacing, waits for a
-/// token (another call's exchange included), retries and their waits, polling and paging are cut
-/// by the stop or happen before it. One part runs past the grace period: the replacement of a
-/// record of a single-record type by a delete and a create (reg.ru, nic.ru), once its delete has
-/// started, completes its create, so that the name is never left without its record; that adds
-/// those requests, two or three attempts, to the bound. Without a grace period, `g` is replaced
-/// by what the call is still settling (design section 3.7): nothing beyond the attempt in flight
-/// at most clients, the closing zone refresh at OVHcloud (`T + 3(P + T) + w`), the subdomain and
-/// the record at Timeweb Cloud (`2(P + T)`), and at nic.ru the commit or rollback in progress,
-/// which at the default settings can take minutes.
+/// [`Provider::time_bound`] gives it, for each operation of each client: the time from the
+/// instant the signal fires (by [`StopSignal::stop`] or by its deadline) to the call's return,
+/// and a whole call under a deadline. It follows from the crate's algorithm and the
+/// application's settings (the context's timeouts, the client's pacing interval,
+/// [`ContextOptions::max_concurrent_calls`](crate::ContextOptions::max_concurrent_calls) and the
+/// grace period), not from how fast the provider answers.
 ///
-/// Those figures count the section's own requests. Inside a section the stop does not cut
-/// (every settling section without a grace period, and the single-record replacement past it),
-/// each attempt also waits, uncut, at the client's request pacing behind the requests of the
-/// client's other calls queued there, and for a token another call is exchanging (an exchange
-/// of up to three attempts, paced the same way). The clients that pace are reg.ru (3 s by
-/// default), Beget, Porkbun, nic.ru, EdgeCenter and Timeweb Cloud (`min_request_interval_ms`),
-/// and deSEC, whose writes are paced per domain (`min_write_interval_ms`). A call sends one
-/// request at a time, so with at most `c` calls of one client at a time an attempt waits at
-/// most `(c − 1) × I` more at the pacing, `I` the interval, and, at a client that exchanges a
-/// token (nic.ru), for up to `c − 1` exchanges of other calls, each of up to three attempts
-/// paced the same way; without a bound on the calls of one client, these waits have none. An application that needs the tail
-/// bounded limits the calls it makes at once through one client.
+/// Its shape (design section 3.7): a call returns by `D + g + T`, where `D` is when the signal
+/// fired after the call started, `g` the grace period and `T` the longest single attempt of a
+/// request (`request_timeout`; `connect_timeout + request_timeout` for RFC 2136). The queue of
+/// the cap, lock queues, request pacing, waits for a token (another call's exchange included),
+/// retries and their waits, polling and paging are cut by the stop or happen before it. One part
+/// runs past the grace period: the replacement of a record of a single-record type by a delete
+/// and a create, once its delete has started, completes its create, so that the name is never
+/// left without its record. Without a grace period, `g` is replaced by what the call is still
+/// settling: nothing beyond the attempt in flight at most clients, the closing zone refresh at
+/// OVHcloud, the subdomain and the record at Timeweb Cloud, a single-record replacement at a
+/// per-record client, and at nic.ru the commit or rollback in progress, which at the default
+/// settings can take minutes.
+///
+/// Inside a section the stop does not cut, each attempt also waits, uncut, at the client's
+/// request pacing behind the client's other calls and for tokens they are exchanging. Under a
+/// cap of `N` calls those are at most `N − 1`, which the bound counts (`N × I` at the pacing per
+/// attempt, `I` the interval); without a cap, the bound after a stop is
+/// [`Unbounded::NoConcurrencyCap`](crate::Unbounded::NoConcurrencyCap) wherever such a wait can
+/// occur (a client that paces or exchanges tokens and has a settling section).
 ///
 /// # Example
 ///
@@ -281,7 +285,8 @@ impl fmt::Debug for StopSignal {
 /// # Where a call stops
 ///
 /// Once the signal has fired, a call returns [`Error::Stopped`] at its next safe point: at its
-/// start; while it waits (for the lock of a name or a zone, at the client's request pacing, for
+/// start; while it waits (in the queue of the client's cap on calls at a time, for the lock of a
+/// name or a zone, at the client's request pacing, for
 /// a token, before a repeat, between two looks at a provider-side operation, in a pause of the
 /// client); while a request that only reads is in flight, which is abandoned; and before each
 /// step of the operation. A request that changes the provider's state is never abandoned while
@@ -402,6 +407,10 @@ impl<P: Provider> Provider for Stoppable<'_, P> {
 
     fn capabilities(&self) -> &'static crate::Capabilities {
         self.client.capabilities()
+    }
+
+    fn time_bound(&self, operation: crate::Operation, grace: Option<Duration>) -> crate::TimeBound {
+        self.client.time_bound(operation, grace)
     }
 
     async fn check<'a>(
@@ -792,13 +801,39 @@ where
     M: FnOnce() -> F,
     F: Future<Output = Result<T, Error>>,
 {
+    run_all(std::slice::from_ref(stop), make)
+        .await
+        .and_then(|result| result)
+}
+
+/// Runs the future `make` builds under every signal of `stops`, as [`run`] runs a call of a
+/// [`Stoppable`] under one, for a call whose output is not `Result<_, Error>`: the inspector's
+/// (design section 8.15). The call observes each signal, the earliest deadline and the shortest
+/// grace period, as nested views would (rule 11). `Err` is the stop found fired at the first
+/// poll (rule 10); nothing of the work was polled. Without signals the work runs as it is.
+pub(crate) async fn run_all<M, F>(stops: &[StopSignal], make: M) -> Result<F::Output, Error>
+where
+    M: FnOnce() -> F,
+    F: Future,
+{
+    if stops.is_empty() {
+        return Ok(make().await);
+    }
     let mut work = pin!(make());
     let mut scope: Option<Arc<Scope>> = None;
     poll_fn(|cx| {
         let entered = match &scope {
             Some(scope) => Arc::clone(scope),
             None => {
-                let created = Arc::new(Scope::for_call(stop, current().as_deref()));
+                let outer = current();
+                let mut nested: Option<Scope> = None;
+                for stop in stops {
+                    nested = Some(Scope::for_call(stop, nested.as_ref().or(outer.as_deref())));
+                }
+                let Some(nested) = nested else {
+                    return work.as_mut().poll(cx).map(Ok);
+                };
+                let created = Arc::new(nested);
                 if created.fired() {
                     return Poll::Ready(Err(created.stopped(at::START)));
                 }
@@ -807,7 +842,7 @@ where
             }
         };
         let _enter = Enter::new(entered);
-        work.as_mut().poll(cx)
+        work.as_mut().poll(cx).map(Ok)
     })
     .await
 }
@@ -974,6 +1009,32 @@ pub(crate) fn observed() -> Option<StopCause> {
         2 => Some(StopCause::Deadline),
         _ => None,
     })
+}
+
+/// The cause of the first stop the call being polled observed and where it stopped, if it
+/// observed one: what the inspector reports for a call it ends (design section 8.15).
+// Used by the inspector only.
+#[cfg(feature = "inspector")]
+pub(crate) fn first_observed() -> Option<(StopCause, &'static str)> {
+    let scope = current()?;
+    let cause = match scope.record.observed.load(Ordering::SeqCst) {
+        1 => StopCause::Signal,
+        2 => StopCause::Deadline,
+        _ => return None,
+    };
+    Some((
+        cause,
+        scope.record.first.get().copied().unwrap_or(at::REQUEST),
+    ))
+}
+
+/// True when the call being polled runs under a view whose stop has fired, outside a settling
+/// section. Records nothing: for code that must not draw conclusions from answers the stop cut
+/// (the inspector's discovery, design section 8.15).
+// Used by the inspector only.
+#[cfg(feature = "inspector")]
+pub(crate) fn fired() -> bool {
+    current().is_some_and(|scope| !scope.settling && scope.fired())
 }
 
 /// Reports that the call being polled leaves changes of its own staged and unsettled (nic.ru:
@@ -1473,12 +1534,15 @@ mod tests {
 
     /// The explicit safe points of the crate, file by file. Each file's points are stopped at
     /// one by one by its matrix test (`values.rs`, `rrsets.rs`, `soa.rs`, and the `stop_tests` modules of
-    /// nic.ru, Timeweb Cloud and acme-dns), which fails for a point no scenario reaches; this
+    /// nic.ru, Timeweb Cloud, acme-dns and the inspector), which fails for a point no scenario reaches; this
     /// list fails when a point is removed or added anywhere, so that the matrices and the
     /// documented list of safe points (design section 3.9) are looked at again.
     #[test]
     fn every_explicit_point_is_on_the_list() {
         const LISTED: &[(&str, usize)] = &[
+            ("inspector/chain.rs", 1),
+            ("inspector/mod.rs", 1),
+            ("inspector/wait.rs", 1),
             ("providers/acme_dns/client.rs", 1),
             ("providers/nicru/client.rs", 3),
             ("providers/timeweb_cloud/subdomains.rs", 1),

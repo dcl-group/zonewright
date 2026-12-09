@@ -49,6 +49,8 @@ const NOT_PRIMARY: &str = "the zone is not in primary mode; only primary zones c
 /// Zone identifiers are cached for the life of the client; a stale one is detected and
 /// resolved again.
 pub struct Hetzner {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: HetznerConfig,
     /// The API.
     pub(super) api: Api,
@@ -103,6 +105,7 @@ impl Hetzner {
             .code(api::error_code)
             .build()?;
         Ok(Hetzner {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(http, settings.api),
             zones: ZoneCache::new(),
             locks: ctx.locks().clone(),
@@ -164,9 +167,29 @@ impl Hetzner {
     }
 }
 
+impl crate::admission::Admitted for Hetzner {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // Unpaced, no token exchange, no settling section: a stop returns within the
+        // attempt in flight.
+        crate::bounds::Timing::new(&self.admission)
+    }
+}
+
 impl Provider for Hetzner {
     fn id(&self) -> ProviderId {
         ProviderId::Hetzner
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Makes an authenticated request (the token is static, so every call proves it afresh)

@@ -439,10 +439,11 @@ impl<'a, T: Transport> Descent<'a, T> {
         Ok((found, !from_delegation))
     }
 
-    /// True once the deadline of the call has passed. Questions are then no longer sent, so a
-    /// walk that fails says nothing about the servers it did not ask.
+    /// True once the deadline of the call has passed, or the stop the call runs under has
+    /// fired (design section 8.15). Questions are then no longer sent, so a walk that fails
+    /// says nothing about the servers it did not ask, and remembers nothing of them.
     fn expired(&self) -> bool {
-        self.until.is_some_and(|at| at <= Instant::now())
+        self.until.is_some_and(|at| at <= Instant::now()) || crate::stop::fired()
     }
 
     /// Step 1: the NS names of the zone, and whether they are the delegation's. The zone's own

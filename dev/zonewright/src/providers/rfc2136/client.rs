@@ -84,6 +84,8 @@ use super::wire::{Builder, TYPE_SOA, rcode};
 /// An unsigned NOTAUTH or REFUSED is reported as `Error::Auth` naming every cause, and a write
 /// answered so says that it may have been applied.
 pub struct Rfc2136 {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: Rfc2136Config,
     pub(super) transport: Transport,
     /// The per-name locks of the context.
@@ -113,6 +115,7 @@ impl Rfc2136 {
     ) -> Result<Rfc2136, Error> {
         let settings = config.validate(&credentials, ctx)?;
         Ok(Rfc2136 {
+            admission: crate::admission::Admission::new(ctx),
             transport: Transport::new(settings.server, settings.key, ctx),
             locks: ctx.locks().clone(),
             ttl: settings.ttl,
@@ -217,9 +220,28 @@ enum Checked {
     Unverified(ZoneCheck),
 }
 
+impl crate::admission::Admitted for Rfc2136 {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // No settling section: an UPDATE is one request (design section 3.9).
+        crate::bounds::Timing::new(&self.admission).connecting(&self.admission)
+    }
+}
+
 impl Provider for Rfc2136 {
     fn id(&self) -> ProviderId {
         ProviderId::Rfc2136
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// For each zone, sends a signed UPDATE that changes nothing (see `check_zone`); a verified

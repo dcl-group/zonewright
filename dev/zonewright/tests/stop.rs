@@ -27,7 +27,7 @@ mod cloudflare {
     use zonewright_mock::cloudflare::{CloudflareMock, Seed};
 
     use super::common::stop::{Allowed, completes_from, fire_on, judge};
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
 
     const NAME: &str = "_acme-challenge.example.org";
 
@@ -36,7 +36,7 @@ mod cloudflare {
         let mut config = CloudflareConfig::default();
         config.base_url = mock.base_url();
         let credentials = CloudflareCredentials::new(SecretString::from("cf-test-token"));
-        let client = Cloudflare::new(config, credentials, &context()).unwrap();
+        let client = Cloudflare::new(config, credentials, &capped_context(1)).unwrap();
         mock.control()
             .insert_record("example.org", NAME, "TXT", "\"foreign\"", 600);
         (mock, client)
@@ -72,9 +72,11 @@ mod cloudflare {
                 Some(k) => fire_on(mock.faults(), k, &stop),
                 None => stop.stop(),
             }
+            let started = std::time::Instant::now();
             let result = Stoppable::new(&client, stop)
                 .add_txt_value(&zone, &name, &ours, None)
                 .await;
+            crate::common::stop::returned_within("stop.rs", k, &client, None, started);
             judge(
                 "cloudflare add",
                 k,
@@ -121,9 +123,11 @@ mod cloudflare {
                 Some(k) => fire_on(mock.faults(), k, &stop),
                 None => stop.stop(),
             }
+            let started = std::time::Instant::now();
             let result = Stoppable::new(&client, stop)
                 .remove_txt_value(&zone, &name, &ours)
                 .await;
+            crate::common::stop::returned_within("stop.rs", k, &client, None, started);
             let stopped = judge(
                 "cloudflare remove",
                 k,
@@ -151,6 +155,30 @@ mod cloudflare {
     /// A deadline ends a read that takes too long, at the deadline, with the cause `Deadline`.
     #[tokio::test]
     async fn cloudflare_a_deadline_ends_a_slow_read() {
+        // A stop that fires while the read is at the provider (the mock fires it before it
+        // answers) abandons the read: nothing waits for the answer.
+        let (mock, client) = setup().await;
+        let stop = StopSignal::new();
+        let fire = stop.clone();
+        mock.faults().push(Fault::any().run(move || fire.stop()));
+        let e = Stoppable::new(&client, stop)
+            .add_txt_value(
+                &dn("example.org"),
+                &dn(NAME),
+                &Txt::new("ours").unwrap(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Stopped);
+        assert_eq!(e.stop_cause(), Some(StopCause::Signal));
+        assert!(e.detail().unwrap().as_str().contains("only reads"), "{e}");
+        assert!(!e.maybe_applied());
+        assert_eq!(mock.log().len(), 1);
+
+        // A deadline ends a read the provider holds back for an hour. Where the host is slow
+        // enough that the deadline passes before the read is sent, the call ends before it,
+        // which is as correct: at most the one read reached the provider, and nothing more.
         let (mock, client) = setup().await;
         mock.faults()
             .push(Fault::any().delay(Duration::from_secs(3600)));
@@ -168,7 +196,7 @@ mod cloudflare {
         assert_eq!(e.stop_cause(), Some(StopCause::Deadline));
         assert!(!e.maybe_applied());
         assert!(started.elapsed() < Duration::from_secs(60));
-        assert_eq!(mock.log().len(), 1);
+        assert!(mock.log().len() <= 1);
     }
 }
 
@@ -180,7 +208,7 @@ mod desec {
     use zonewright_mock::desec::{DesecMock, Seed};
 
     use super::common::stop::{Allowed, completes_from, fire_on, judge};
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
 
     const NAME: &str = "_acme-challenge.example.org";
 
@@ -189,7 +217,7 @@ mod desec {
         let mut config = DesecConfig::default();
         config.base_url = mock.base_url();
         let credentials = DesecCredentials::new(SecretString::from("test-only-token"));
-        let client = Desec::new(config, credentials, &context()).unwrap();
+        let client = Desec::new(config, credentials, &capped_context(1)).unwrap();
         mock.control()
             .insert_rrset("example.org", NAME, "TXT", 3600, &["\"foreign\""]);
         (mock, client)
@@ -244,8 +272,10 @@ mod desec {
                     None => stop.stop(),
                 }
                 let view = Stoppable::new(&client, stop);
+                let started = std::time::Instant::now();
                 if remove {
                     let result = view.remove_txt_value(&zone, &name, &ours).await;
+                    crate::common::stop::returned_within(label, k, &client, None, started);
                     judge(
                         label,
                         k,
@@ -261,6 +291,7 @@ mod desec {
                     ));
                 } else {
                     let result = view.add_txt_value(&zone, &name, &ours, None).await;
+                    crate::common::stop::returned_within(label, k, &client, None, started);
                     judge(
                         label,
                         k,
@@ -289,7 +320,7 @@ mod route53 {
     use zonewright_mock::route53::{Route53Mock, Seed};
 
     use super::common::stop::{Allowed, completes_from, fire_on, judge};
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
 
     const NAME: &str = "_acme-challenge.example.org";
 
@@ -304,7 +335,7 @@ mod route53 {
         let client = Route53::new(
             config,
             Route53Credentials::new(SecretString::from(secret)),
-            &context(),
+            &capped_context(1),
         )
         .unwrap();
         // Every change is answered `PENDING` twice: two looks and two waits before `INSYNC`.
@@ -327,7 +358,7 @@ mod route53 {
         let client = Route53::new(
             config,
             Route53Credentials::new(SecretString::from(secret)),
-            &context(),
+            &capped_context(1),
         )
         .unwrap();
         mock.control().set_pending_polls(5);
@@ -388,9 +419,11 @@ mod route53 {
                 Some(k) => fire_on(mock.faults(), k, &stop),
                 None => stop.stop(),
             }
+            let started = std::time::Instant::now();
             let result = Stoppable::new(&client, stop)
                 .add_txt_value(&zone, &name, &ours, None)
                 .await;
+            crate::common::stop::returned_within("stop.rs", k, &client, None, started);
             let held = mock.control().txt_values(NAME);
             let stopped = judge("route53 add", k, &result, mock.log().len(), &held, &allowed);
             if stopped && held == after {
@@ -425,7 +458,7 @@ mod ovh {
     use zonewright_mock::ovh::{OvhMock, Seed};
 
     use super::common::stop::fire_on;
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
 
     const ZONE: &str = "example.org";
     const NAME: &str = "_acme-challenge.example.org";
@@ -443,7 +476,7 @@ mod ovh {
             SecretString::from("test-only-as".to_owned()),
             SecretString::from("test-only-ck".to_owned()),
         );
-        let client = Ovh::new(config, credentials, &context()).unwrap();
+        let client = Ovh::new(config, credentials, &capped_context(1)).unwrap();
         mock.control()
             .insert_record(ZONE, NAME, "TXT", "\"foreign\"", Some(600));
         (mock, client)
@@ -596,7 +629,9 @@ mod ovh {
                     Some(k) => fire_on(mock.faults(), k, &stop),
                     None => stop.stop(),
                 }
+                let started = std::time::Instant::now();
                 let result = run(&Stoppable::new(&client, stop), op).await;
+                crate::common::stop::returned_within("stop.rs", k, &client, None, started);
                 let held = published(&mock);
                 let case = format!("{label}, stopped at request {k:?}");
                 assert!(!mock.control().pending(ZONE), "{case}: left unpublished");
@@ -642,16 +677,26 @@ mod ovh {
     /// With a grace period, a stop whose record write ends after the grace period has passed
     /// sends no refresh: the call returns `Stopped` with `unsettled` true, the change stored and
     /// not published. The client's next operation in the zone publishes it.
+    ///
+    /// The stop fires when the write arrives at the mock, which answers 300 ms later: the grace
+    /// period of 100 ms has passed when the answer is read, however slow the machine. (A
+    /// deadline of 300 ms from the start fired before the write under load, and the call stopped
+    /// at its first read.)
     #[tokio::test]
     async fn ovh_a_grace_period_cuts_the_refresh_and_says_unsettled() {
         let (mock, client) = setup().await;
+        let stop = StopSignal::new().with_grace(Duration::from_millis(100));
+        let fire = stop.clone();
         mock.faults().push(
             Fault::on("POST", RECORDS)
-                .delay(Duration::from_millis(800))
+                .run(move || {
+                    fire.stop();
+                    // Holds the answer, and with it the test's runtime, which the client and the
+                    // mock share: when the client reads the answer, the grace period has passed.
+                    std::thread::sleep(Duration::from_millis(300));
+                })
                 .pass(),
         );
-        let stop =
-            StopSignal::after(Duration::from_millis(300)).with_grace(Duration::from_millis(100));
         let e = Stoppable::new(&client, stop)
             .add_txt_value(&dn(ZONE), &dn(NAME), &Txt::new("ours").unwrap(), None)
             .await
@@ -660,7 +705,7 @@ mod ovh {
             matches!(
                 e,
                 Error::Stopped {
-                    cause: StopCause::Deadline,
+                    cause: StopCause::Signal,
                     unsettled: true,
                     ..
                 }
@@ -701,7 +746,7 @@ mod ovh {
                 SecretString::from("test-only-as".to_owned()),
                 SecretString::from("test-only-ck".to_owned()),
             ),
-            &context(),
+            &capped_context(1),
         )
         .unwrap();
         mock.control().set_read_lag(10);
@@ -711,7 +756,9 @@ mod ovh {
             .unwrap();
         let sent = mock.log().len();
         let started = Instant::now();
-        let e = Stoppable::new(&client, StopSignal::after(Duration::from_millis(300)))
+        // The three requests before the pause take far less than the deadline, also on a loaded
+        // machine (300 ms did not suffice there); the pause takes a minute.
+        let e = Stoppable::new(&client, StopSignal::after(Duration::from_secs(5)))
             .get_rrset(&dn(ZONE), &dn(NAME), RecordType::TXT)
             .await
             .unwrap_err();
@@ -740,7 +787,7 @@ mod timeweb_cloud {
     use zonewright_mock::timeweb_cloud::{SUBDOMAIN_SPF, Seed, TimewebCloudMock};
 
     use super::common::stop::{Allowed, fire_on, judge};
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
 
     /// A name that is not a subdomain yet: a create there adds the subdomain first.
     const WWW: &str = "www.example.org";
@@ -753,7 +800,7 @@ mod timeweb_cloud {
         config.base_url = mock.base_url();
         config.min_request_interval_ms = 0;
         let credentials = TimewebCloudCredentials::new(SecretString::from("test-only-token"));
-        let client = TimewebCloud::new(config, credentials, &context()).unwrap();
+        let client = TimewebCloud::new(config, credentials, &capped_context(1)).unwrap();
         (mock, client)
     }
 
@@ -806,7 +853,9 @@ mod timeweb_cloud {
                 Some(k) => fire_on(mock.faults(), k, &stop),
                 None => stop.stop(),
             }
+            let started = std::time::Instant::now();
             let result = add(&Stoppable::new(&client, stop)).await;
+            crate::common::stop::returned_within("stop.rs", k, &client, None, started);
             if k.is_some_and(|k| k >= subdomain_at) {
                 assert_eq!(result.as_ref().unwrap(), &AddOutcome::Created, "{k:?}");
             }
@@ -830,22 +879,31 @@ mod timeweb_cloud {
     /// With a grace period that passes while the subdomain is being added, the create is not
     /// sent: the call returns `Stopped`, saying that it may have changed something, and the
     /// subdomain stays without the record, as after a failed create; a repeat creates it.
+    ///
+    /// The stop fires when the subdomain's request arrives at the mock, which answers 300 ms
+    /// later, past the grace period of 100 ms however slow the machine. (A deadline of 300 ms
+    /// from the start fired before that request under load.)
     #[tokio::test]
     async fn timeweb_cloud_a_grace_period_ends_the_section_before_the_create() {
         let (mock, client) = setup().await;
+        let stop = StopSignal::new().with_grace(Duration::from_millis(100));
+        let fire = stop.clone();
         mock.faults().push(
             Fault::on("POST", ADD_SUBDOMAIN)
-                .delay(Duration::from_millis(800))
+                .run(move || {
+                    fire.stop();
+                    // Holds the answer, and with it the test's runtime, which the client and the
+                    // mock share: when the client reads the answer, the grace period has passed.
+                    std::thread::sleep(Duration::from_millis(300));
+                })
                 .pass(),
         );
-        let stop =
-            StopSignal::after(Duration::from_millis(300)).with_grace(Duration::from_millis(100));
         let e = add(&Stoppable::new(&client, stop)).await.unwrap_err();
         assert!(
             matches!(
                 e,
                 Error::Stopped {
-                    cause: StopCause::Deadline,
+                    cause: StopCause::Signal,
                     unsettled: false,
                     ..
                 }
@@ -882,7 +940,7 @@ mod acme_dns {
     use zonewright_mock::acme_dns::{AcmeDnsMock, Seed};
 
     use super::common::stop::fire_on;
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
 
     const ZONE: &str = "auth.example.org";
     const UPDATE: &str = "/update";
@@ -892,7 +950,7 @@ mod acme_dns {
         let client = AcmeDns::new(
             AcmeDnsConfig::new(mock.base_url()),
             AcmeDnsCredentials::new(SecretString::from(mock.control().registrations_text())),
-            &context(),
+            &capped_context(1),
         )
         .unwrap();
         (mock, client)
@@ -930,33 +988,41 @@ mod acme_dns {
         assert_eq!(e.kind(), ErrorKind::Stopped);
         assert!(!e.maybe_applied());
         assert_eq!(updates(&mock), 0);
-        assert_eq!(
-            add(&mock, &client, 'a').await.unwrap(),
-            AddOutcome::Accepted
-        );
-        assert_eq!(updates(&mock), 1);
 
-        // The next send to the name waits out the pace; a deadline ends the wait.
-        let started = Instant::now();
-        let e = add(
-            &mock,
-            &Stoppable::new(&client, StopSignal::after(Duration::from_millis(200))),
-            'b',
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Stopped);
-        assert_eq!(e.stop_cause(), Some(StopCause::Deadline));
-        assert!(e.detail().unwrap().as_str().contains("pacing"), "{e}");
-        assert!(!e.maybe_applied());
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(updates(&mock), 1);
+        // The next send to the name waits out the pace (1.1 s after the send before it,
+        // `acme_dns::state::PACE`); a deadline of 200 ms ends the wait. The deadline lands in
+        // the wait only when the stopped call starts less than 900 ms after the send before it
+        // began, which a loaded host may not give: the send is repeated, at a new character,
+        // until it does, so that the outcome does not depend on the host's load.
+        let deadline = Duration::from_millis(200);
+        let mut sent = 0;
+        for c in ['a', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] {
+            let began = Instant::now();
+            assert_eq!(add(&mock, &client, c).await.unwrap(), AddOutcome::Accepted);
+            sent += 1;
+            assert_eq!(updates(&mock), sent);
+            let view = Stoppable::new(&client, StopSignal::after(deadline));
+            if began.elapsed() + deadline >= Duration::from_millis(1100) {
+                continue;
+            }
+            let e = add(&mock, &view, 'b').await.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Stopped);
+            assert_eq!(e.stop_cause(), Some(StopCause::Deadline));
+            assert!(e.detail().unwrap().as_str().contains("pacing"), "{e}");
+            assert!(!e.maybe_applied());
+            assert_eq!(updates(&mock), sent);
+            break;
+        }
+        assert!(
+            sent < 8,
+            "the host never let a call start within 900 ms of a send"
+        );
         // The memory holds no send of the stopped call: the repeat is sent.
         assert_eq!(
             add(&mock, &client, 'b').await.unwrap(),
             AddOutcome::Accepted
         );
-        assert_eq!(updates(&mock), 2);
+        assert_eq!(updates(&mock), sent + 1);
         let subdomain = mock.control().subdomain(0);
         assert!(mock.control().values(&subdomain).contains(&"b".repeat(43)));
     }
@@ -1013,7 +1079,7 @@ mod regru {
     use zonewright_mock::Fault;
     use zonewright_mock::regru::{RegruMock, Seed};
 
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
 
     #[tokio::test]
     async fn regru_a_cname_replacement_is_not_cut_by_the_grace_period() {
@@ -1024,7 +1090,7 @@ mod regru {
         let client = Regru::new(
             config,
             RegruCredentials::new(SecretString::from("test-only-password")),
-            &context(),
+            &capped_context(1),
         )
         .unwrap();
         mock.control()

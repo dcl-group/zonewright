@@ -64,6 +64,8 @@ use super::config::{self, Yandex360Config, Yandex360Credentials};
 /// repeat a record, or hold another number of records than they state, is read again, three
 /// times in all, and is then `Error::Protocol`: never a shorter listing.
 pub struct Yandex360 {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: Yandex360Config,
     /// The API.
     pub(super) api: Api,
@@ -112,6 +114,7 @@ impl Yandex360 {
             .code(api::error_code)
             .build()?;
         Ok(Yandex360 {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(http, settings.api, settings.org_id),
             locks: ctx.locks().clone(),
             ttl: settings.ttl,
@@ -141,9 +144,29 @@ impl Yandex360 {
     }
 }
 
+impl crate::admission::Admitted for Yandex360 {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // A single-record replacement from its delete: the delete and the create, each with the
+        // read after an unclear answer (`records.rs`).
+        crate::bounds::Timing::new(&self.admission).sections(4, 4)
+    }
+}
+
 impl Provider for Yandex360 {
     fn id(&self) -> ProviderId {
         ProviderId::Yandex360
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Reads the organization's domains, which exercises the token on every call, then reads

@@ -25,7 +25,8 @@ use std::time::Instant;
 
 use tracing::field;
 
-use crate::error::{Error, Feature, Operation};
+use crate::admission::Admitted;
+use crate::error::{Error, Operation, OperationPart};
 use crate::name::DomainName;
 use crate::provider::Provider;
 use crate::record::{RecordType, RrSet, TxtBoundaries};
@@ -168,7 +169,7 @@ impl<'a> Call<'a> {
     /// one (`get_rrset_with`, `list_rrsets_with` of a client whose `txt_boundaries` is not
     /// `Kept`). The joined reading, and for `get_rrset_with` a type other than TXT, is the
     /// method without the reading, which `read` builds and which reports itself. The kept
-    /// reading is `Error::Unsupported` (with the feature where the operation is offered),
+    /// reading is `Error::Unsupported` (with the part where the operation is offered),
     /// reported as this call, before any request.
     pub(crate) async fn joined<P, T, M, F>(
         self,
@@ -177,7 +178,7 @@ impl<'a> Call<'a> {
         read: M,
     ) -> Result<T, Error>
     where
-        P: Provider + ?Sized,
+        P: Provider + Admitted + ?Sized,
         M: FnOnce() -> F,
         F: Future<Output = Result<T, Error>>,
     {
@@ -190,12 +191,12 @@ impl<'a> Call<'a> {
         }
         let provider = client.id();
         let operation = self.operation;
-        let feature = client
+        let part = client
             .capabilities()
             .supports(operation)
-            .then_some(Feature::TxtBoundariesKept);
+            .then_some(OperationPart::TxtBoundariesKept);
         self.observe(client, move || async move {
-            Err(Error::unsupported_for(provider, operation, feature))
+            Err(Error::unsupported_for(provider, operation, part))
         })
         .await
     }
@@ -217,12 +218,16 @@ impl<'a> Call<'a> {
     /// that the call was ever made. A future that is never polled has not started and emits
     /// nothing.
     ///
+    /// Before the work, the call takes its place under the client's cap on calls at a time
+    /// (`ContextOptions::max_concurrent_calls`, `crate::admission`) and holds it until the work
+    /// returns; the wait is a safe point of a stop, and its time is part of `elapsed_ms`.
+    ///
     /// Nothing is allocated for the event, and besides the work only the borrowed names, the
-    /// start time and two flags are held across the `.await`, so the future is `Send` whenever
-    /// `work` and its future are.
+    /// start time, the permit and two flags are held across the `.await`, so the future is
+    /// `Send` whenever `work` and its future are.
     pub(crate) async fn observe<P, T, M, F>(self, client: &P, work: M) -> Result<T, Error>
     where
-        P: Provider + ?Sized,
+        P: Provider + Admitted + ?Sized,
         M: FnOnce() -> F,
         F: Future<Output = Result<T, Error>>,
     {
@@ -232,7 +237,13 @@ impl<'a> Call<'a> {
             start: Instant::now(),
             armed: true,
         };
-        let (result, applied) = crate::applied::track(work).await;
+        // The one admission point of every call (`crate::admission`): the permit of the
+        // client's cap, held until the work has returned. Taken before the work starts, so
+        // before every lock the work takes; a call stopped in the queue sent nothing.
+        let (result, applied) = match client.admission().admit().await {
+            Ok(_permit) => crate::applied::track(work).await,
+            Err(stopped) => (Err(stopped), false),
+        };
         unfinished.armed = false;
         let result = result.map_err(|error| Call::settle(error, applied));
         // A call that observed a stop ends with `Error::Stopped` (design section 3.9).
@@ -271,7 +282,7 @@ impl<'a> Call<'a> {
     /// operation, reported like any other call.
     pub(crate) async fn unsupported<P, T>(self, client: &P) -> Result<T, Error>
     where
-        P: Provider + ?Sized,
+        P: Provider + Admitted + ?Sized,
     {
         let provider = client.id();
         let operation = self.operation;
@@ -345,6 +356,26 @@ mod tests {
 
     /// A client that does nothing: `Call::observe` only asks it for its ID.
     struct Double;
+
+    /// No cap: `Call::observe` admits every call at once.
+    static UNCAPPED: std::sync::LazyLock<crate::admission::Admission> =
+        std::sync::LazyLock::new(|| {
+            crate::admission::Admission::with(
+                None,
+                Duration::from_secs(30),
+                Duration::from_secs(10),
+            )
+        });
+
+    impl crate::admission::Admitted for Double {
+        fn admission(&self) -> &crate::admission::Admission {
+            &UNCAPPED
+        }
+
+        fn timing(&self) -> crate::bounds::Timing {
+            crate::bounds::Timing::new(&UNCAPPED)
+        }
+    }
 
     impl Provider for Double {
         fn id(&self) -> ProviderId {

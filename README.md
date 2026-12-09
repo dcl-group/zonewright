@@ -445,6 +445,45 @@ Ok(())
 }
 ```
 
+#### Stopping a check on shutdown
+
+The inspector observes the same `StopSignal` an application gives its provider clients through
+`Stoppable`: `inspector.with_stop(signal)`, or `inspector.within(budget).with_stop(signal)` for a
+budget too, is a view whose calls end at their next safe point once the signal fires or its deadline
+passes: at the start, before each question and while it is in flight, in a discovery (which caches
+nothing then), before each round of a wait and in the pause between rounds, and before each name of
+a chain. A stopped call keeps what it gathered:
+`InspectorError::Stopped { cause, report, rows, .. }` holds the last round of a wait (`report`) or
+the rows of an observation (`rows`), `resolve` ends with `ChainEnd::Stopped` and the links walked,
+and a question the stop cut is `Answer::Stopped`. Whichever comes first, the budget of `within` or
+the signal, ends the call, and the result says which.
+
+```rust,no_run
+use std::time::Duration;
+use zonewright::inspector::{
+    Condition, Expectation, Inspector, InspectorConfig, InspectorError, Question, WaitOptions,
+};
+use zonewright::{DomainName, RecordType, StopSignal, Txt};
+
+async fn wait_until_shutdown(shutdown: StopSignal) -> Result<(), Box<dyn std::error::Error>> {
+let inspector = Inspector::new(InspectorConfig::default())?;
+let zone = DomainName::parse("example.org")?;
+let expectation = Expectation::new(
+    Question::new(DomainName::parse("_acme-challenge.example.org")?, RecordType::TXT),
+    Condition::Present(vec![Txt::new("placeholder-challenge-digest")?.to_data()?]),
+);
+let check = inspector.within(Duration::from_secs(600)).with_stop(shutdown);
+match check.wait(&zone, &[expectation], &WaitOptions::new(Duration::from_secs(600))).await {
+    Ok(report) => println!("published after {} rounds", report.rounds),
+    Err(InspectorError::Stopped { cause, report, .. }) => {
+        println!("stopped ({cause}); last round: {:?}", report.map(|r| r.rounds));
+    }
+    Err(err) => return Err(err.into()),
+}
+Ok(())
+}
+```
+
 What one server said is an `Answer`, and its variants keep "there is no such record" apart from "no
 answer was obtained":
 
@@ -460,6 +499,7 @@ answer was obtained":
 | `Timeout`                      | no answer within `query_timeout`, or before the deadline of `within`                                                |
 | `Failed(text)`                 | another response code, a malformed message, a network error                                                         |
 | `NotAsked(reason)`             | the server was not asked (no address in the families, an address refused, or with `report_no_route` no route to it) |
+| `Stopped`                      | the call's `StopSignal` fired before the answer arrived (below)                                                     |
 
 Only the first three say something about the record; the rest satisfy no expectation, absence
 included. A TXT value is one value whatever character-strings it was served in; for diagnosis,
@@ -621,18 +661,41 @@ async fn add_within_budget(
 }
 ```
 
-How long a stop can take: a call under a signal that fires a time `D` after the call started returns
-by `D + g + T`, where `g` is the grace period and `T` the longest single attempt of a request
-(`request_timeout`; `connect_timeout + request_timeout` for RFC 2136). Lock queues, pacing, waits
-for a token (another call's exchange included), retries and polling are cut by the stop. One thing
-runs past the grace period: a CNAME or DNAME replaced by a delete and a create (reg.ru, nic.ru)
-whose delete has started sends its create, so that the name never loses its record; count two or
-three more attempts for it, and the waits behind other calls described under the table below.
-Without a grace period, `g` is replaced by what the call is still settling: the attempt in flight at
-most providers; three requests for a CNAME or DNAME replaced by a delete and a create; the closing
-zone refresh at OVHcloud (up to three attempts and their waits after the write in flight); the
-subdomain and the record at Timeweb Cloud (two requests); and at nic.ru the commit or rollback in
-progress, which at the default settings can take minutes.
+How long a stop can take: `Provider::time_bound(operation, grace)` says it for any client, before
+the call and without naming the provider. `after_stop` is the time from the stop to the call's
+return; `under_deadline(budget)` bounds a whole call under a deadline. The figures follow from the
+crate's own algorithm and the application's settings (`request_timeout`, `connect_timeout` for RFC
+2136, the client's pacing interval, `ContextOptions::max_concurrent_calls`, the grace period), never
+from how fast the provider answers; a bound that does not follow from them is `Bound::Unbounded`
+with the reason.
+
+```rust,no_run
+use std::time::Duration;
+use zonewright::{Bound, Operation, Provider};
+
+fn stop_budget(client: &impl Provider) -> Option<Duration> {
+    // How long can `add_txt_value` take after I signal a stop, with a grace period of 20 s?
+    match client
+        .time_bound(Operation::AddTxtValue, Some(Duration::from_secs(20)))
+        .after_stop
+    {
+        Bound::Within(bound) => Some(bound),
+        // For example `Unbounded::NoConcurrencyCap`: set `max_concurrent_calls`.
+        _ => None,
+    }
+}
+```
+
+Its shape: a call under a signal that fires a time `D` after the call started returns by
+`D + g + T`, where `g` is the grace period and `T` the longest single attempt of a request
+(`request_timeout`; `connect_timeout + request_timeout` for RFC 2136). The queue of the cap, lock
+queues, pacing, waits for a token (another call's exchange included), retries and polling are cut by
+the stop. One thing runs past the grace period: a CNAME or DNAME replaced by a delete and a create
+whose delete has started sends its create, so that the name never loses its record. Without a grace
+period, `g` is replaced by what the call is still settling: the attempt in flight at most providers;
+a CNAME or DNAME replaced by a delete and a create; the closing zone refresh at OVHcloud; the
+subdomain and the record at Timeweb Cloud; and at nic.ru the commit or rollback in progress, which
+at the default settings can take minutes.
 
 To bound a service's shutdown, keep one `StopSignal` for the process, give each job a handle made
 from it with `within` (the job's budget) and `with_grace`, and call `stop()` from the stop handler.
@@ -646,15 +709,14 @@ For a stop timeout `S`, choose `T` and `g` so that `g + T` stays below `S` with 
 
 The last column counts the call's own requests. A request the stop does not cut (the create of a
 CNAME or DNAME replacement past the grace period, and any settling without a grace period) also
-waits, uncut, at the client's request pacing behind the requests of the client's other calls queued
-there, and for a token another call is exchanging. The clients that pace are reg.ru (3 s between
-requests by default), Beget, Porkbun, nic.ru, EdgeCenter, Timeweb Cloud and deSEC's writes. With at
-most `c` calls of one client at a time, each such attempt waits up to `(c − 1) × I` more at the
-pacing, `I` the interval, and at a client that exchanges a token (nic.ru) up to `c − 1` token
-exchanges of other calls, each of up to three attempts paced the same way: with reg.ru's defaults
-and ten calls at once, 27 s per attempt, past the 30 s budget of the first row. Without a limit on
-the calls of one client this wait has no bound; to keep a stop within its budget, limit the calls
-made at once through one client, and size `S` for that limit.
+waits, uncut, at the client's request pacing and for its tokens behind the client's other calls. The
+clients that pace are reg.ru (3 s between requests by default), Beget, Porkbun, nic.ru, EdgeCenter,
+Timeweb Cloud and deSEC's writes. Only a cap on the calls of one client bounds those waits: with
+`ContextOptions::max_concurrent_calls` set to `N`, each such attempt waits at most `N × I` at the
+pacing (`I` the interval), and `time_bound` counts it; without a cap (the default) it says
+`Unbounded::NoConcurrencyCap` for an operation that can run such a section at such a client. A call
+beyond the cap waits in its client's queue, in order, sending nothing; a stop ends that wait at
+once.
 
 How large `g` must be for nic.ru to finish its settling comes from the table in design section 3.7:
 a commit or rollback that has just started takes up to `2G + 7N + 1.2 s` (`G` a listing of three
@@ -713,7 +775,8 @@ is still in flight at the provider: it keeps no state of a call that ended. The 
 for the call instead of dropping it, or reads the rrset (`get_rrset`) and repeats the write.
 
 The number of attempts of a request (three, for idempotent requests) is fixed, and the TLS
-configuration is the crate's own; `ContextOptions` lists what can be adjusted.
+configuration is the crate's own; `ContextOptions` lists what can be adjusted, the cap on calls at a
+time included.
 
 ### Futures and stack
 

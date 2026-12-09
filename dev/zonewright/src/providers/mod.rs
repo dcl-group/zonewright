@@ -410,6 +410,16 @@ impl Provider for AnyProvider {
         forward!(self, client => client.id())
     }
 
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        // Without a provider compiled in, the `match` has no arm and the arguments no use.
+        let _ = (&operation, &grace);
+        forward!(self, client => client.time_bound(operation, grace))
+    }
+
     async fn check<'a>(
         &self,
         zones: impl IntoIterator<Item = &'a DomainName> + Send,

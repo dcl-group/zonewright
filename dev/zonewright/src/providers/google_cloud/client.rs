@@ -57,6 +57,8 @@ const CONFIGURED_PRIVATE: &str = "the managed zone configured in managed_zones f
 /// configured by name. Managed zone identifiers are cached for the life of the client; a stale
 /// one is detected and resolved again.
 pub struct GoogleCloud {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: GoogleCloudConfig,
     /// The APIs.
     pub(super) api: Api,
@@ -130,6 +132,7 @@ impl GoogleCloud {
             poll_interval: poll_interval(Some(config.change_poll_ms), DEFAULT_POLL_MS),
         });
         Ok(GoogleCloud {
+            admission: crate::admission::Admission::new(ctx),
             api,
             zones: ZoneCache::new(),
             locks: ctx.locks().clone(),
@@ -230,9 +233,28 @@ enum Lookup {
     Ambiguous,
 }
 
+impl crate::admission::Admitted for GoogleCloud {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // No settling section: the token exchanges do not reach the bound after a stop.
+        crate::bounds::Timing::new(&self.admission).tokens()
+    }
+}
+
 impl Provider for GoogleCloud {
     fn id(&self) -> ProviderId {
         ProviderId::GoogleCloud
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Exchanges a newly signed JWT for a new token (which verifies the key) and looks every

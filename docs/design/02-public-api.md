@@ -285,11 +285,11 @@ provider without record-level operations in this crate (acme-dns, Beget) has `li
 and so on. They are the same whether or not the provider's feature is enabled.
 
 An unsupported operation is reported in exactly one way:
-`Err(Error::Unsupported { provider, operation, feature: None })`, or
+`Err(Error::Unsupported { provider, operation, part: None })`, or
 `Err(Error::UnsupportedRecordType { provider, rtype })` for a type outside `record_types` or a write
 to a read-only type. An unsupported part of an offered operation (the kept reading of TXT, a write
-of the apex NS rrset, an SOA field) is `Error::Unsupported` with `feature: Some(Feature::…)`. Both
-are returned before any network request. A client never panics on an unsupported call and never
+of the apex NS rrset, an SOA field) is `Error::Unsupported` with `part: Some(OperationPart::…)`.
+Both are returned before any network request. A client never panics on an unsupported call and never
 answers it with a success value. A conformance test calls every operation whose capability flag is
 false and asserts the error and zero requests (section 12.3).
 
@@ -314,7 +314,7 @@ with a default body is not a breaking change; adding a required method is (secti
 The methods with a default body added in 0.5: `get_rrset_with(zone, name, rtype, txt)` and
 `list_rrsets_with(zone, txt)`, the reads in a given reading of TXT, whose defaults call `get_rrset`
 and `list_rrsets` for `TxtBoundaries::Joined` (and for a type other than TXT) and refuse `Kept` with
-`Error::Unsupported` (feature `TxtBoundariesKept`); `get_soa(zone) -> SoaFields` and
+`Error::Unsupported` (part `TxtBoundariesKept`); `get_soa(zone) -> SoaFields` and
 `update_soa(zone, &SoaFields) -> SetOutcome` (section 3.10), whose defaults are
 `Error::Unsupported`. `set_rrset` and `delete_rrset` keep their signatures: the reading of a write
 is that of its `RrSet` (for `delete_rrset`, of `Expect::Matches`). Every client of the crate
@@ -457,14 +457,16 @@ Rules that hold for every provider module:
 
 ### 2.9 Errors
 
-- `Error`, `ErrorKind`, `Operation`, `ProviderCode`, `StopCause`, `Feature` — `src/error.rs`.
-  `Error::Unsupported` has a field `feature: Option<Feature>` (`TxtBoundariesKept`, `ApexNs`,
-  `SoaField(field)`) for a part of an offered operation, read with `Error::unsupported_feature()`
-  and built with `Error::unsupported_for(provider, operation, feature)`; its `Display` names the
-  feature (decision 143). `Operation` has `GetSoa` and `UpdateSoa` (`get_soa`, `update_soa`). A call
-  ended by its `StopSignal` is `Error::Stopped { cause, unsettled, detail, maybe_applied }`, kind
-  `stopped`, retryable; `Error::stop_cause()` and the constructor
-  `Error::stopped(cause, unsettled, detail)` (section 3.9).
+- `Error`, `ErrorKind`, `Operation`, `ProviderCode`, `StopCause`, `OperationPart` — `src/error.rs`.
+  `Error::Unsupported` has a field `part: Option<OperationPart>` (`TxtBoundariesKept`, `ApexNs`,
+  `SoaField(field)`) for a part of an offered operation, read with `Error::unsupported_part()` and
+  built with `Error::unsupported_for(provider, operation, part)`; `OperationPart::as_str` is its
+  stable identifier (`txt_boundaries_kept`, `apex_ns`, `soa_field:<field>`) and its `Display` names
+  it in prose (decision 143). `TxtBoundaries::as_str` is `joined` or `kept`. `Operation` has
+  `GetSoa` and `UpdateSoa` (`get_soa`, `update_soa`). A call ended by its `StopSignal` is
+  `Error::Stopped { cause, unsettled, detail, maybe_applied }`, kind `stopped`, retryable;
+  `Error::stop_cause()` and the constructor `Error::stopped(cause, unsettled, detail)` (section
+  3.9).
 - `Detail` — `src/redact.rs`.
 
 Properties:

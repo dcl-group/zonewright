@@ -48,6 +48,8 @@ use super::config::{self, BegetConfig, BegetCredentials};
 /// The API allows 60 requests a minute per user; the client spaces its requests by
 /// `min_request_interval_ms`.
 pub struct Beget {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: BegetConfig,
     /// The API.
     pub(super) api: Api,
@@ -93,6 +95,7 @@ impl Beget {
             http = http.pacing(Duration::from_millis(settings.interval_ms));
         }
         Ok(Beget {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(
                 http.build()?,
                 settings.api,
@@ -144,9 +147,29 @@ impl Beget {
     }
 }
 
+impl crate::admission::Admitted for Beget {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        crate::bounds::Timing::new(&self.admission).paced(std::time::Duration::from_millis(
+            self.config.min_request_interval_ms,
+        ))
+    }
+}
+
 impl Provider for Beget {
     fn id(&self) -> ProviderId {
         ProviderId::Beget
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Lists the account's domains, which exercises the credentials on every call even with no

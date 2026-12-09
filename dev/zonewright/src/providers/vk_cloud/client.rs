@@ -63,6 +63,8 @@ enum Lookup {
 /// Zone identifiers are cached for the life of the client; a stale one is detected and
 /// resolved again.
 pub struct VkCloud {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: VkCloudConfig,
     /// The API.
     pub(super) api: Api,
@@ -116,6 +118,7 @@ impl VkCloud {
             password,
         )?;
         Ok(VkCloud {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(http, settings.dns, keystone),
             zones: ZoneCache::new(),
             locks: ctx.locks().clone(),
@@ -183,9 +186,31 @@ fn match_zone(listed: &[Zone], zone: &DomainName) -> Result<Lookup, Error> {
     Ok(found.map_or(Lookup::Missing, Lookup::Found))
 }
 
+impl crate::admission::Admitted for VkCloud {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // A single-record replacement from its delete: the delete and the create, each with the
+        // read after an unclear answer (`records.rs`).
+        crate::bounds::Timing::new(&self.admission)
+            .tokens()
+            .sections(4, 4)
+    }
+}
+
 impl Provider for VkCloud {
     fn id(&self) -> ProviderId {
         ProviderId::VkCloud
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Obtains a token (which verifies the credentials) and looks every zone up afresh, in one

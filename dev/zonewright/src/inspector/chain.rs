@@ -3,12 +3,15 @@
 use std::sync::{Mutex, PoisonError};
 
 use super::exchange::Transport;
+use super::exchange::bounded;
 use super::{
-    Answer, Discovery, Engine, InspectorError, NameServer, NsSource, Question, Until, ask_for,
+    Answer, Discovery, Engine, InspectorError, NameServer, NsSource, Question, Until, ask_for, at,
 };
 use crate::dns01::{CnameError, CnameLookup, LookupError, follow_cname};
+use crate::error::StopCause;
 use crate::name::{DomainName, TargetName};
 use crate::record::RecordData;
+use crate::stop;
 
 /// A question asked at the authoritative servers and followed through CNAME links, also into
 /// other zones: the result of [`Inspector::resolve`](super::Inspector::resolve).
@@ -24,7 +27,8 @@ pub struct Resolution {
     /// The question that was asked.
     pub question: Question,
     /// The names asked, in order: the name of the question, then the target of each CNAME
-    /// that was followed. Empty only when the zone of the first name could not be found.
+    /// that was followed. Empty only when the zone of the first name could not be found, or
+    /// when a stop ended the walk before the first name was asked.
     pub links: Vec<ChainLink>,
     /// How the walk ended.
     pub end: ChainEnd,
@@ -77,8 +81,9 @@ pub struct ChainLink {
     pub answers: Vec<(NameServer, Answer)>,
     /// The CNAME target of this name, when its servers name one that is a valid owner name. On
     /// the last link it is `None` when the walk ended with `ChainEnd::Answered`, `Conflict` or
-    /// `InvalidTarget`; with `Loop`, `TooLong` or `Failed` the last link still names the target
-    /// that was not asked, or whose zone was not found.
+    /// `InvalidTarget`, and when a stop cut the round of the last link; with `Loop`, `TooLong`
+    /// or `Failed`, and with `Stopped` before the target was asked, the last link still names
+    /// the target that was not asked, or whose zone was not found.
     pub target: Option<DomainName>,
 }
 
@@ -155,6 +160,33 @@ pub enum ChainEnd {
         /// Why it was not found.
         error: Box<InspectorError>,
     },
+    /// The [`StopSignal`](crate::StopSignal) the walk ran under fired, or its deadline passed
+    /// ([`Within::with_stop`](super::Within::with_stop), design section 8.15). The links
+    /// walked before are kept. When the stop cut the round of a name, that name is the last
+    /// entry of `links`, with the answers that arrived and
+    /// [`Answer::Stopped`](super::Answer::Stopped) for the others; when it came before the name
+    /// was asked (its discovery included), the name is the target of the last entry, or the
+    /// name of the question with `links` empty.
+    #[non_exhaustive]
+    Stopped {
+        /// The name the walk was asking, or about to ask.
+        name: DomainName,
+        /// What ended the walk: the signal, or the deadline of the signal.
+        cause: StopCause,
+        /// Where the walk stopped, for a person.
+        detail: String,
+    },
+}
+
+impl ChainEnd {
+    /// The end of a walk stopped at `name` by the stop of a safe point that returned `error`.
+    pub(crate) fn stopped_by(name: &DomainName, error: &crate::Error) -> ChainEnd {
+        ChainEnd::Stopped {
+            name: name.clone(),
+            cause: error.stop_cause().unwrap_or(StopCause::Signal),
+            detail: bounded(error.detail().map_or(at::LINK, |detail| detail.as_str())),
+        }
+    }
 }
 
 /// What an answer says about a name, for comparing servers: nothing for an answer that says
@@ -217,18 +249,28 @@ impl<T: Transport> Walk<'_, T> {
 
     fn failed(&self, name: &DomainName, error: InspectorError) -> LookupError {
         let said = error.to_string();
-        self.end(
-            ChainEnd::Failed {
+        let end = match error {
+            InspectorError::Stopped { cause, detail, .. } => ChainEnd::Stopped {
+                name: name.clone(),
+                cause,
+                detail,
+            },
+            error => ChainEnd::Failed {
                 name: name.clone(),
                 error: Box::new(error),
             },
-            &said,
-        )
+        };
+        self.end(end, &said)
     }
 }
 
 impl<T: Transport> CnameLookup for Walk<'_, T> {
     async fn cname(&self, name: &DomainName) -> Result<Option<DomainName>, LookupError> {
+        // A safe point before each name of the chain (design section 8.15).
+        if let Err(stopped) = stop::point(at::LINK) {
+            let said = stopped.to_string();
+            return Err(self.end(ChainEnd::stopped_by(name, &stopped), &said));
+        }
         let servers = match self.engine.discovery_of(name, self.until).await {
             Ok(servers) => servers,
             Err(error) => return Err(self.failed(name, error)),
@@ -247,6 +289,37 @@ impl<T: Transport> CnameLookup for Walk<'_, T> {
                     (server, answer)
                 })
                 .collect::<Vec<_>>(),
+            // A round the stop cut: the name is a link, with the answers that arrived.
+            Err(InspectorError::Stopped {
+                cause,
+                detail,
+                rows,
+                ..
+            }) if !rows.is_empty() => {
+                let answers = rows
+                    .into_iter()
+                    .map(|(server, mut answers)| (server, answers.pop().unwrap_or(Answer::Stopped)))
+                    .collect();
+                self.kept
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .links
+                    .push(ChainLink {
+                        name: name.clone(),
+                        servers,
+                        answers,
+                        target: None,
+                    });
+                let said = detail.clone();
+                return Err(self.end(
+                    ChainEnd::Stopped {
+                        name: name.clone(),
+                        cause,
+                        detail,
+                    },
+                    &said,
+                ));
+            }
             Err(error) => return Err(self.failed(name, error)),
         };
         let (target, end) = match target_of(&answers) {

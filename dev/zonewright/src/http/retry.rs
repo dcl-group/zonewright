@@ -898,7 +898,6 @@ pub(crate) fn backoff(attempt: u32) -> Duration {
 
 /// The longest back-off before attempt `attempt + 1`, jitter included: what the time bounds of
 /// design section 3.7 count (`crate::bounds`).
-#[cfg(test)]
 pub(crate) fn backoff_bound(attempt: u32) -> Duration {
     let base = BACKOFF_STEP_MS.saturating_mul(u64::from(attempt));
     Duration::from_millis(base.saturating_add(base / 4))

@@ -158,6 +158,8 @@ use super::config::{self, TimewebCloudConfig, TimewebCloudCredentials};
 /// the provider keeps that binding through an update is not documented, and is left to a mock
 /// test by the maintainer's decision (2026-12-08: the account has no such application).
 pub struct TimewebCloud {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: TimewebCloudConfig,
     /// The API.
     pub(super) api: Api,
@@ -202,6 +204,7 @@ impl TimewebCloud {
             .pacing(settings.interval)
             .build()?;
         Ok(TimewebCloud {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(http, settings.api),
             locks: ctx.locks().clone(),
             ttl: settings.ttl,
@@ -210,9 +213,34 @@ impl TimewebCloud {
     }
 }
 
+impl crate::admission::Admitted for TimewebCloud {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // A single-record replacement from its delete: the delete (at two paths) with its read, and
+        // the create with the domain lookup, the subdomain and the create again (`records.rs`,
+        // `subdomains.rs`).
+        crate::bounds::Timing::new(&self.admission)
+            .paced(std::time::Duration::from_millis(
+                self.config.min_request_interval_ms,
+            ))
+            .sections(7, 7)
+    }
+}
+
 impl Provider for TimewebCloud {
     fn id(&self) -> ProviderId {
         ProviderId::TimewebCloud
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Reads one page of the account's domains, which exercises the token on every call without

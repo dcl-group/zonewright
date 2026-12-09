@@ -1,6 +1,7 @@
 //! The state shared by all clients of one process (design section 2.8).
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -76,9 +77,9 @@ impl Context {
         })
     }
 
-    /// The options the context was built with. Read by the HTTP transport's URL policy and the
-    /// RFC 2136 client.
-    #[cfg(any(feature = "__http", feature = "rfc2136"))]
+    /// The options the context was built with. Read by the HTTP transport's URL policy, the
+    /// RFC 2136 client and every client's admission (`crate::admission`).
+    #[cfg(any(feature = "__http", feature = "__provider"))]
     pub(crate) fn options(&self) -> &ContextOptions {
         &self.inner.options
     }
@@ -113,14 +114,15 @@ impl Context {
 
 /// Options of a [`Context`].
 ///
-/// What an application adjusts is here: the two timeouts, the trusted certificate authorities,
-/// the proxy and the user agent. Two things are not adjustable, by decision (design section
+/// What an application adjusts is here: the two timeouts, the cap on the calls of one client that
+/// run at a time, the trusted certificate authorities, the proxy and the user agent. Two things are not adjustable, by decision (design section
 /// 13.3, `docs/design/13-decisions.md` in the repository). The number of attempts of a request
 /// is a constant of the crate (three, counting the first, and only for idempotent requests); an
 /// application with a deadline of its own bounds a call by the timeouts here and by a
 /// [`StopSignal`](crate::StopSignal) with that deadline, given to the call through
-/// [`Stoppable`](crate::Stoppable): a call under it returns at most the grace period and one
-/// attempt after the deadline. Dropping the call is the other way (see
+/// [`Stoppable`](crate::Stoppable): a call under it returns within the bound
+/// [`Provider::time_bound`](crate::Provider::time_bound) gives after the deadline, which follows
+/// from these options, the client's pacing and the grace period. Dropping the call is the other way (see
 /// [`Capabilities::cancel_safe`] before dropping one).
 /// And the TLS configuration is the crate's own: no `rustls` configuration is accepted, the
 /// trust roots are chosen with [`trust_roots`](ContextOptions::trust_roots) and the fields
@@ -215,6 +217,36 @@ pub struct ContextOptions {
     ///
     /// Checked by [`Context::new`] in builds with an HTTP provider, the only ones that use it.
     pub proxy: Option<HttpProxy>,
+    /// The most calls of one client that run at a time. Default `None`: no cap, every call
+    /// starts at once, as in 0.4.
+    ///
+    /// With `Some(n)`, every client built from the context admits at most `n` of its calls at a
+    /// time; a call beyond them waits in a queue of its own client, in the order the calls were
+    /// made, until a running call of that client returns or its future is dropped. The cap is
+    /// per client, not per context: each client has its own `n`, and two clients of one context
+    /// do not wait for each other. A call holds its place from the start of its work to its
+    /// return, everything inside included: its lock waits, its requests, the polling of a
+    /// provider-side operation and, at nic.ru, the commit. A future that is never polled again
+    /// while it runs (parked in a `select!`, left in an unpolled set) holds its place as it holds
+    /// a lock. [`AnyProvider`](crate::AnyProvider) and [`Stoppable`](crate::Stoppable) take no
+    /// place of their own; an implementation of [`Provider`](crate::Provider) outside the crate is
+    /// not capped.
+    ///
+    /// The wait in the queue is a safe point of a stop: a call stopped there returns
+    /// [`Error::Stopped`] at once, having sent nothing. It counts toward a deadline of the call
+    /// ([`StopSignal::within`](crate::StopSignal::within)) and toward the `elapsed_ms` of the
+    /// operation event.
+    ///
+    /// What the cap is for: the requests a stop does not cut (a settling section without a grace
+    /// period, the create of a single-record replacement past it) wait at the client's request
+    /// pacing and for a token behind the client's other calls, and only a cap bounds how many
+    /// those are. [`Provider::time_bound`](crate::Provider::time_bound) gives the bound it yields
+    /// for each operation; at a client that paces or exchanges tokens and settles, the bound
+    /// after a stop is unbounded without a cap.
+    ///
+    /// At most `Semaphore::MAX_PERMITS` of `tokio` (`usize::MAX >> 3`); more is
+    /// [`Error::Config`].
+    pub max_concurrent_calls: Option<NonZeroUsize>,
 }
 
 impl Default for ContextOptions {
@@ -228,6 +260,7 @@ impl Default for ContextOptions {
             extra_root_certificates: Vec::new(),
             loopback_only: false,
             proxy: None,
+            max_concurrent_calls: None,
         }
     }
 }
@@ -418,6 +451,14 @@ impl ContextOptions {
         if self.request_timeout.is_zero() {
             return Err(config("request_timeout must be greater than zero"));
         }
+        if self
+            .max_concurrent_calls
+            .is_some_and(|cap| cap.get() > tokio::sync::Semaphore::MAX_PERMITS)
+        {
+            return Err(config(
+                "max_concurrent_calls must be at most usize::MAX >> 3",
+            ));
+        }
         Ok(())
     }
 }
@@ -444,6 +485,7 @@ mod tests {
         assert!(!options.loopback_only);
         assert_eq!(options.trust_roots, super::TrustRoots::Mozilla);
         assert!(!options.russian_trusted_root);
+        assert_eq!(options.max_concurrent_calls, None);
         let ctx = Context::new(options).unwrap();
         assert_eq!(ctx.inner.locks.len(), 0);
         let _clone = ctx.clone();
@@ -472,6 +514,16 @@ mod tests {
             ..ContextOptions::default()
         };
         assert_eq!(Context::new(zero).unwrap_err().kind(), ErrorKind::Config);
+        let huge = ContextOptions {
+            max_concurrent_calls: std::num::NonZeroUsize::new(usize::MAX),
+            ..ContextOptions::default()
+        };
+        assert_eq!(Context::new(huge).unwrap_err().kind(), ErrorKind::Config);
+        let most = ContextOptions {
+            max_concurrent_calls: std::num::NonZeroUsize::new(tokio::sync::Semaphore::MAX_PERMITS),
+            ..ContextOptions::default()
+        };
+        assert!(Context::new(most).is_ok());
     }
 
     #[test]

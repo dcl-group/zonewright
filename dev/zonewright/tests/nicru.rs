@@ -836,8 +836,8 @@ async fn nicru_unsupported_operations_send_nothing() {
         .await
         .unwrap_err();
     assert_eq!(
-        e.unsupported_feature(),
-        Some(zonewright::Feature::ApexNs),
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::ApexNs),
         "{e:?}"
     );
     let e = client

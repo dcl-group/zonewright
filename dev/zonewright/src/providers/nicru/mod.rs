@@ -22,9 +22,9 @@ pub(crate) mod meta;
 
 #[cfg(feature = "nicru")]
 mod api;
-// The time bounds of design section 3.7, held to the code by tests.
-#[cfg(all(test, feature = "nicru"))]
-mod bounds;
+// The time bounds of design section 3.7 (`Provider::time_bound`), held to the code by tests.
+#[cfg(feature = "nicru")]
+pub(crate) mod bounds;
 // The explicit safe points of the client, stopped at one by one (design section 3.9).
 #[cfg(feature = "nicru")]
 mod client;

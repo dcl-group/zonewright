@@ -49,6 +49,8 @@ static FLAVOR: Flavor = Flavor {
 ///
 /// The zone name is the key of every path, so there are no zone identifiers to cache.
 pub struct EdgeCenter {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: EdgeCenterConfig,
     core: Core,
 }
@@ -90,6 +92,7 @@ impl EdgeCenter {
             .pacing(settings.interval)
             .build()?;
         Ok(EdgeCenter {
+            admission: crate::admission::Admission::new(ctx),
             core: Core::new(
                 &FLAVOR,
                 http,
@@ -102,9 +105,29 @@ impl EdgeCenter {
     }
 }
 
+impl crate::admission::Admitted for EdgeCenter {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        crate::bounds::Timing::new(&self.admission).paced(std::time::Duration::from_millis(
+            self.config.min_request_interval_ms,
+        ))
+    }
+}
+
 impl Provider for EdgeCenter {
     fn id(&self) -> ProviderId {
         ProviderId::EdgeCenter
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Reads one page of the zone listing, which exercises the token on every call, and looks

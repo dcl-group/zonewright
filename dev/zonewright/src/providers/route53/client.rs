@@ -48,6 +48,8 @@ const AMBIGUOUS: &str = "several public hosted zones have this name; set hosted_
 /// Zones are public hosted zones found by exact name; hosted zone IDs are cached for the life
 /// of the client, and a stale one is detected and resolved again.
 pub struct Route53 {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: Route53Config,
     /// The API.
     pub(super) api: Api,
@@ -102,6 +104,7 @@ impl Route53 {
             Duration::from_millis(settings.change_poll_ms),
         )?;
         Ok(Route53 {
+            admission: crate::admission::Admission::new(ctx),
             api,
             zones: ZoneCache::new(),
             locks: ctx.locks().clone(),
@@ -215,9 +218,29 @@ enum Lookup {
     Unusable(&'static str),
 }
 
+impl crate::admission::Admitted for Route53 {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // Unpaced, no token exchange, no settling section: a stop returns within the
+        // attempt in flight.
+        crate::bounds::Timing::new(&self.admission)
+    }
+}
+
 impl Provider for Route53 {
     fn id(&self) -> ProviderId {
         ProviderId::Route53
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Makes a signed request on every call, which verifies the keys: one lookup per zone, or

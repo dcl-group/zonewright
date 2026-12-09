@@ -28,6 +28,18 @@ pub fn context() -> Context {
     Context::new(options).unwrap()
 }
 
+/// A context like [`context`] whose clients each run at most `n` calls at a time
+/// (`ContextOptions::max_concurrent_calls`). The stop matrices run at a cap of one: every
+/// operation they make, through `Stoppable` and directly, then passes the admission with no other
+/// call of the client admitted, so a call that waited for a second permit of its own client
+/// would hang the test.
+pub fn capped_context(n: usize) -> Context {
+    let mut options = ContextOptions::default();
+    options.loopback_only = true;
+    options.max_concurrent_calls = std::num::NonZeroUsize::new(n);
+    Context::new(options).unwrap()
+}
+
 /// A domain name from text that is known to be valid.
 pub fn dn(s: &str) -> DomainName {
     DomainName::parse(s).unwrap()

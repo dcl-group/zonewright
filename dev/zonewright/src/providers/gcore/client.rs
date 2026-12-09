@@ -47,6 +47,8 @@ static FLAVOR: Flavor = Flavor {
 ///
 /// The zone name is the key of every path, so there are no zone identifiers to cache.
 pub struct Gcore {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: GcoreConfig,
     core: Core,
 }
@@ -93,6 +95,7 @@ impl Gcore {
             .message(error_message)
             .build()?;
         Ok(Gcore {
+            admission: crate::admission::Admission::new(ctx),
             core: Core::new(
                 &FLAVOR,
                 http,
@@ -105,9 +108,29 @@ impl Gcore {
     }
 }
 
+impl crate::admission::Admitted for Gcore {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // Unpaced, no token exchange, no settling section: a stop returns within the
+        // attempt in flight.
+        crate::bounds::Timing::new(&self.admission)
+    }
+}
+
 impl Provider for Gcore {
     fn id(&self) -> ProviderId {
         ProviderId::Gcore
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Reads one page of the zone listing, which exercises the token on every call, and looks

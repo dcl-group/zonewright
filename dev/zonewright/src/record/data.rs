@@ -59,8 +59,11 @@ impl RecordData {
     }
 
     /// From uncompressed wire-format RDATA. Pseudo-types have no wire form. TXT data is joined
-    /// as by [`RecordData::parse`]; the strings are kept by reading the wire form's
-    /// character-strings, as the inspector's `TxtStrings::strings` does.
+    /// as by [`RecordData::parse`]. To keep the strings of wire data, parse its generic form:
+    /// `CharacterStrings::parse("\\# <length> <hex>")` ([`CharacterStrings`]); the inspector
+    /// reports the strings of a served record itself (`TxtStrings::strings`).
+    ///
+    /// [`CharacterStrings`]: crate::CharacterStrings
     ///
     /// Wire data that is malformed for `rtype` is an error and is never repaired. For SVCB and
     /// HTTPS that includes parameter keys, and the keys listed by `mandatory`, that are not in

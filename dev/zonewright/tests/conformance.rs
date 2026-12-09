@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 
 use zonewright::{
     AddedWhen, AnyProvider, ApexNs, CharacterStrings, CheckReport, Detail, DomainName, Error,
-    ErrorKind, Expect, Feature, FieldConstraint, FieldKind, JsonShape, Operation, Preconditions,
-    Provider, ProviderDefaultTtl, ProviderId, RecordData, RecordType, RrSet, RrsetTtl, SoaField,
-    SoaFields, SoaSerial, Ttl, TtlSupport, Txt, TxtBoundaries, TxtBoundarySupport, TypeSet,
-    ValueGuarantee, ZoneCheck,
+    ErrorKind, Expect, FieldConstraint, FieldKind, JsonShape, Operation, OperationPart,
+    Preconditions, Provider, ProviderDefaultTtl, ProviderId, RecordData, RecordType, RrSet,
+    RrsetTtl, SoaField, SoaFields, SoaSerial, Ttl, TtlSupport, Txt, TxtBoundaries,
+    TxtBoundarySupport, TypeSet, ValueGuarantee, ZoneCheck,
 };
 
 use common::{context, dn, sample_client};
@@ -537,6 +537,16 @@ fn capabilities_are_consistent() {
         }
         if caps.keeps_txt_boundaries() {
             assert!(caps.get_rrset && caps.can_read(RecordType::TXT), "{id}");
+            // A kept client reads the strings (design section 2.4): its reads take the reading
+            // and its values go through the kept reader. That it writes them string by string,
+            // not through `Txt::from_data` (which joins), is held by its required test
+            // `<id>_kept_txt_round_trip`.
+            for needle in ["fn read_with", "from_provider_kept", "Listing::new_with"] {
+                assert!(
+                    provider_sources_contain(id, needle),
+                    "{id}: offers the kept reading and its sources lack `{needle}`"
+                );
+            }
         }
     }
 }
@@ -559,7 +569,9 @@ type Extras = (
 );
 
 /// Every provider: not offered by this version of its client yet (the per-provider pieces of
-/// design section 8 implement them and change the row), the serial not stated yet.
+/// design section 8 implement them and change the row). The serial is the provider's where its
+/// documentation says so (deSEC, Cloud.ru) or a live run saw it advance (Timeweb Cloud), with the
+/// source in the provider's `meta.rs`; elsewhere not stated yet.
 const EXTRAS: &[Extras] = &[
     (
         ProviderId::AcmeDns,
@@ -594,7 +606,7 @@ const EXTRAS: &[Extras] = &[
         false,
         &[],
         &[],
-        SoaSerial::Unknown,
+        SoaSerial::Provider,
         ApexNs::NotWritable,
     ),
     (
@@ -612,7 +624,7 @@ const EXTRAS: &[Extras] = &[
         false,
         &[],
         &[],
-        SoaSerial::Unknown,
+        SoaSerial::Provider,
         ApexNs::NotWritable,
     ),
     (
@@ -747,7 +759,7 @@ const EXTRAS: &[Extras] = &[
         false,
         &[],
         &[],
-        SoaSerial::Unknown,
+        SoaSerial::Provider,
         ApexNs::NotWritable,
     ),
     (
@@ -781,7 +793,13 @@ const EXTRAS: &[Extras] = &[
 
 #[test]
 fn record_level_extras_are_the_listed_ones() {
-    assert_eq!(EXTRAS.len(), ProviderId::ALL.len());
+    // Every provider once: a repeated row cannot hide a missing one.
+    let ids: BTreeSet<ProviderId> = EXTRAS.iter().map(|row| row.0).collect();
+    assert_eq!(ids.len(), EXTRAS.len(), "a provider has two rows");
+    assert_eq!(
+        ids,
+        ProviderId::ALL.iter().copied().collect::<BTreeSet<_>>()
+    );
     for &(id, txt, get_soa, fields, by_plan, serial, apex) in EXTRAS {
         let caps = &id.meta().capabilities;
         assert_eq!(caps.txt_boundaries, txt, "{id}");
@@ -1761,16 +1779,19 @@ async fn refused_parts_send_nothing(client: &AnyProvider, id: ProviderId) {
         Error::Unsupported {
             provider,
             operation,
-            feature,
+            part,
             ..
         } => {
             assert_eq!(*provider, id);
             assert_eq!(*operation, op, "{id}");
-            *feature
+            *part
         }
         other => panic!("{id} {op}: expected Unsupported, got {other:?}"),
     };
-    let kept_feature = |op: Operation| caps.supports(op).then_some(Feature::TxtBoundariesKept);
+    let kept_part = |op: Operation| {
+        caps.supports(op)
+            .then_some(OperationPart::TxtBoundariesKept)
+    };
     if !caps.keeps_txt_boundaries() {
         let kept = RrSet::new_txt_kept(
             name.clone(),
@@ -1784,7 +1805,7 @@ async fn refused_parts_send_nothing(client: &AnyProvider, id: ProviderId) {
             .unwrap_err();
         assert_eq!(
             feature_of(&e, Operation::GetRrset),
-            kept_feature(Operation::GetRrset)
+            kept_part(Operation::GetRrset)
         );
         let e = client
             .list_rrsets_with(&zone, TxtBoundaries::Kept)
@@ -1792,7 +1813,7 @@ async fn refused_parts_send_nothing(client: &AnyProvider, id: ProviderId) {
             .unwrap_err();
         assert_eq!(
             feature_of(&e, Operation::ListRrsets),
-            kept_feature(Operation::ListRrsets)
+            kept_part(Operation::ListRrsets)
         );
         if caps.set_rrset && caps.can_write(RecordType::TXT) {
             let e = client
@@ -1801,7 +1822,7 @@ async fn refused_parts_send_nothing(client: &AnyProvider, id: ProviderId) {
                 .unwrap_err();
             assert_eq!(
                 feature_of(&e, Operation::SetRrset),
-                Some(Feature::TxtBoundariesKept)
+                Some(OperationPart::TxtBoundariesKept)
             );
         }
         if caps.delete_rrset && caps.can_write(RecordType::TXT) {
@@ -1811,7 +1832,7 @@ async fn refused_parts_send_nothing(client: &AnyProvider, id: ProviderId) {
                 .unwrap_err();
             assert_eq!(
                 feature_of(&e, Operation::DeleteRrset),
-                Some(Feature::TxtBoundariesKept)
+                Some(OperationPart::TxtBoundariesKept)
             );
         }
     }
@@ -1835,7 +1856,7 @@ async fn refused_parts_send_nothing(client: &AnyProvider, id: ProviderId) {
                 .unwrap_err();
             assert_eq!(
                 feature_of(&e, Operation::SetRrset),
-                Some(Feature::ApexNs),
+                Some(OperationPart::ApexNs),
                 "{id}"
             );
         }
@@ -1867,7 +1888,7 @@ async fn refused_parts_send_nothing(client: &AnyProvider, id: ProviderId) {
             let e = client.update_soa(&zone, &update).await.unwrap_err();
             assert_eq!(
                 feature_of(&e, Operation::UpdateSoa),
-                Some(Feature::SoaField(field)),
+                Some(OperationPart::SoaField(field)),
                 "{id}"
             );
         }
@@ -2728,6 +2749,17 @@ fn provider_methods_emit_the_operation_event() {
                 Some(_) => {}
             }
         }
+        // The time bounds are the client's own, computed from its timing (design section 3.7):
+        // the trait's default states none.
+        if !methods
+            .get("time_bound")
+            .is_some_and(|body| body.contains("crate::bounds::time_bound("))
+        {
+            missing.push(format!(
+                "{}: fn time_bound does not return crate::bounds::time_bound(..)",
+                path.display()
+            ));
+        }
         // The two methods with a TXT reading report as the operation they read for: through
         // `Call::<operation>(..).observe` where the client offers the kept reading, through
         // `Call::<operation>(..).joined` (the joined reading is the method without one, the kept
@@ -2808,10 +2840,11 @@ fn the_wrappers_forward_every_method_of_the_trait() {
         "list_rrsets_with",
         "get_soa",
         "update_soa",
+        "time_bound",
     ] {
         assert!(methods.contains(name), "{name}");
     }
-    assert_eq!(methods.len(), 16, "{methods:?}");
+    assert_eq!(methods.len(), 17, "{methods:?}");
     // `capabilities` has a default that reads the forwarded `id`.
     let forwarded: BTreeSet<String> = methods
         .iter()

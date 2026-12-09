@@ -38,6 +38,8 @@ use super::config::{self, GandiConfig, GandiCredentials};
 ///
 /// The zone name is the key of every path, so there are no zone identifiers to cache.
 pub struct Gandi {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: GandiConfig,
     pub(super) api: Api,
     pub(super) locks: NameLocks,
@@ -84,6 +86,7 @@ impl Gandi {
             .code(api::error_code)
             .build()?;
         Ok(Gandi {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(http, settings.api),
             locks: ctx.locks().clone(),
             ttl: settings.ttl,
@@ -119,9 +122,29 @@ impl Gandi {
     }
 }
 
+impl crate::admission::Admitted for Gandi {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // Unpaced, no token exchange, no settling section: a stop returns within the
+        // attempt in flight.
+        crate::bounds::Timing::new(&self.admission)
+    }
+}
+
 impl Provider for Gandi {
     fn id(&self) -> ProviderId {
         ProviderId::Gandi
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Reads one page of the domain listing, which exercises the token on every call, and looks

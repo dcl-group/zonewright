@@ -51,6 +51,8 @@ const AMBIGUOUS: &str = "the project has more than one public zone of this name 
 /// again. A record listing reads the whole zone; the service allows 500 records per zone by
 /// default, so that is a few pages of 100.
 pub struct CloudRu {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: CloudRuConfig,
     /// The API.
     pub(super) api: Api,
@@ -103,6 +105,7 @@ impl CloudRu {
             poll_interval(Some(config.operation_poll_ms), DEFAULT_POLL_MS),
         );
         Ok(CloudRu {
+            admission: crate::admission::Admission::new(ctx),
             api,
             zones: ZoneCache::new(),
             locks: ctx.locks().clone(),
@@ -212,9 +215,28 @@ enum Lookup {
     Ambiguous,
 }
 
+impl crate::admission::Admitted for CloudRu {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // No settling section: the token exchanges do not reach the bound after a stop.
+        crate::bounds::Timing::new(&self.admission).tokens()
+    }
+}
+
 impl Provider for CloudRu {
     fn id(&self) -> ProviderId {
         ProviderId::CloudRu
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Exchanges the access key for a new token (which verifies it), then looks every zone up

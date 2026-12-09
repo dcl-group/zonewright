@@ -54,6 +54,8 @@ const AMBIGUOUS: &str = "the token sees more than one active zone of this name a
 /// zone as not found with that reason, since the client has no setting that selects a zone. A
 /// token granted on one of the zones only resolves it.
 pub struct Cloudflare {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: CloudflareConfig,
     /// The API.
     pub(super) api: Api,
@@ -99,6 +101,7 @@ impl Cloudflare {
             .code(api::error_code)
             .build()?;
         Ok(Cloudflare {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(http, settings.api),
             zones: ZoneCache::new(),
             locks: ctx.locks().clone(),
@@ -218,9 +221,29 @@ enum Lookup {
     Ambiguous,
 }
 
+impl crate::admission::Admitted for Cloudflare {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // A single-record replacement from its delete: the delete and the create (or update), each
+        // with the zone lookup after a `403` and the read after an unclear answer (`records.rs`).
+        crate::bounds::Timing::new(&self.admission).sections(6, 6)
+    }
+}
+
 impl Provider for Cloudflare {
     fn id(&self) -> ProviderId {
         ProviderId::Cloudflare
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Makes an authenticated request (the token is static, so every call proves it afresh)

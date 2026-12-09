@@ -274,6 +274,8 @@ fn undone() {
 /// The zone listing and the record listing each arrive in one answer, bounded by the
 /// transport's 4 MiB limit. Zones are looked up afresh on every operation.
 pub struct Nicru {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: NicruConfig,
     /// The API.
     pub(super) api: Api,
@@ -324,6 +326,7 @@ impl Nicru {
             &credentials.client_secret,
         );
         Ok(Nicru {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(http.build()?, settings.api, &settings.token, grant),
             locks: ctx.locks().clone(),
             ctx: ctx.clone(),
@@ -1255,9 +1258,33 @@ fn refusal(text: &'static str, reason: Option<Rejection>) -> Error {
     }
 }
 
+impl crate::admission::Admitted for Nicru {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // nic.ru's chains (`bounds.rs`).
+        crate::bounds::Timing::new(&self.admission)
+            .paced(std::time::Duration::from_millis(
+                self.config.min_request_interval_ms,
+            ))
+            .tokens()
+            .nicru()
+    }
+}
+
 impl Provider for Nicru {
     fn id(&self) -> ProviderId {
         ProviderId::Nicru
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Exchanges the credentials for a new token, even when one is cached, and lists the zones

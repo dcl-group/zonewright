@@ -381,8 +381,8 @@ pub struct Capabilities {
     /// [`Provider::set_rrset`](crate::Provider::set_rrset) or
     /// [`Provider::delete_rrset`](crate::Provider::delete_rrset) of a set of that reading. Where
     /// it is [`TxtBoundarySupport::NotKept`], each of them is
-    /// [`Error::Unsupported`](crate::Error::Unsupported) with the feature
-    /// [`Feature::TxtBoundariesKept`](crate::Feature::TxtBoundariesKept) before any request.
+    /// [`Error::Unsupported`](crate::Error::Unsupported) with the part
+    /// [`OperationPart::TxtBoundariesKept`](crate::OperationPart::TxtBoundariesKept) before any request.
     pub txt_boundaries: TxtBoundarySupport,
     /// [`Provider::get_soa`](crate::Provider::get_soa) is offered.
     pub get_soa: bool,
@@ -390,7 +390,7 @@ pub struct Capabilities {
     pub update_soa: bool,
     /// The fields `update_soa` can change; empty exactly where `update_soa` is false. A named
     /// field outside the list is [`Error::Unsupported`](crate::Error::Unsupported) with the
-    /// feature [`Feature::SoaField`](crate::Feature::SoaField) before any request.
+    /// part [`OperationPart::SoaField`](crate::OperationPart::SoaField) before any request.
     pub soa_fields: &'static [SoaField],
     /// The fields of `soa_fields` the provider takes only on some plans of an account. A write
     /// of such a field that the account's plan does not allow is refused by the provider
@@ -456,8 +456,8 @@ pub enum SoaSerial {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApexNs {
-    /// `set_rrset` of it is [`Error::Unsupported`](crate::Error::Unsupported) with the feature
-    /// [`Feature::ApexNs`](crate::Feature::ApexNs) before any request.
+    /// `set_rrset` of it is [`Error::Unsupported`](crate::Error::Unsupported) with the part
+    /// [`OperationPart::ApexNs`](crate::OperationPart::ApexNs) before any request.
     NotWritable,
     /// `set_rrset` replaces it, under `Expect::Matches`; `Expect::Any` and `Expect::Absent` are
     /// [`Error::InvalidInput`](crate::Error::InvalidInput) before any request.

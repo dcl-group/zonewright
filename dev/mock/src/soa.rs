@@ -4,15 +4,13 @@
 //!
 //! A mock holds one [`ZoneSoa`] per zone, changes its fields as its API's requests say, calls
 //! [`ZoneSoa::zone_changed`] when the zone's records change, and publishes it with
-//! [`ZoneSoa::publish`], so that [`link`](crate::link) serves it at a [`DnsMock`] and the
-//! inspector can be asked for it. What a provider does with the serial is the mock's
+//! [`ZoneSoa::publish`], so that the link (`link::link`, feature `dns`) serves it at a `DnsMock`
+//! and the inspector can be asked for it. What a provider does with the serial is the mock's
 //! [`SerialPolicy`], chosen by what the provider's documentation says; each mock states its
 //! choice and its source next to it.
 //!
 //! The default timers of [`ZoneSoa::new`] are the mock's own (invented), not a provider's: a
 //! mock whose provider documents its defaults sets them.
-//!
-//! [`DnsMock`]: crate::dns::DnsMock
 
 use crate::changes::Published;
 

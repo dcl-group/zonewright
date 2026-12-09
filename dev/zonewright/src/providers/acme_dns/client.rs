@@ -68,6 +68,8 @@ const UNTESTED: &str = "the credentials were not tested: the only authenticated 
 ///
 /// The update request is sent once, whatever happens.
 pub struct AcmeDns {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: AcmeDnsConfig,
     api: Api,
     registrations: Vec<Registration>,
@@ -105,6 +107,7 @@ impl AcmeDns {
                 .secret(registration.password.expose_secret());
         }
         Ok(AcmeDns {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(http.build()?, endpoint),
             config,
             registrations,
@@ -267,9 +270,28 @@ fn invalid(text: &'static str) -> Error {
     }
 }
 
+impl crate::admission::Admitted for AcmeDns {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // The settling section of `add_txt_value` is its one store (design section 3.9).
+        crate::bounds::Timing::new(&self.admission).sections(1, 0)
+    }
+}
+
 impl Provider for AcmeDns {
     fn id(&self) -> ProviderId {
         ProviderId::AcmeDns
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Sends nothing and reports `credentials_verified: false`: the provider has no request that

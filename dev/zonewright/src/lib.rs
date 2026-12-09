@@ -132,10 +132,13 @@ mod soa;
 #[cfg(feature = "__http")]
 mod http;
 
-// The primitives of the time bounds of design section 3.7; the chains of a client live next to
-// it and are compiled for its tests.
-#[cfg(all(test, feature = "__http"))]
+// The time bounds of design section 3.7: the public `TimeBound`, and the primitives every
+// client's figures are built from; nic.ru's chains live next to it.
 mod bounds;
+
+// The cap on the calls of one client that run at a time; compiled with every provider client.
+#[cfg(feature = "__provider")]
+mod admission;
 
 #[cfg(feature = "__crypto")]
 mod crypto;
@@ -150,8 +153,9 @@ use rustls_platform_verifier as _;
 #[cfg(all(feature = "__xml", not(any(feature = "nicru", feature = "route53"))))]
 use roxmltree as _;
 
+pub use bounds::{Bound, TimeBound, Unbounded};
 pub use context::{Context, ContextOptions, HttpProxy, TrustRoots};
-pub use error::{Error, ErrorKind, Feature, Operation, ProviderCode, StopCause};
+pub use error::{Error, ErrorKind, Operation, OperationPart, ProviderCode, StopCause};
 pub use id::{ProviderId, UnknownProviderId};
 pub use meta::{
     AddedWhen, ApexNs, Capabilities, ConfigField, FieldConstraint, FieldKind, JsonShape,

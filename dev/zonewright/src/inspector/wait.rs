@@ -7,13 +7,15 @@ use futures_util::stream;
 use tokio::time::Instant;
 
 use super::answer::Mode;
+use super::exchange::bounded;
 use super::exchange::{Ask, Transport};
 use super::{
     Answer, Condition, Discovery, Engine, Expectation, InspectorConfig, InspectorError, NameServer,
-    NotAsked, NsSource, Question, Until, ask_for,
+    NotAsked, NsSource, Question, Until, ask_for, at,
 };
 use crate::name::DomainName;
 use crate::record::{RecordData, RecordType, TxtBoundaries, is_joined_text};
+use crate::stop;
 
 /// Most questions of one round in flight at the same time; each holds one socket.
 pub(crate) const QUESTIONS_AT_ONCE: usize = InspectorConfig::QUESTIONS_IN_FLIGHT;
@@ -157,8 +159,8 @@ pub struct Report {
     /// [`WaitOptions::timeout`] ([`Within::wait`](super::Within::wait),
     /// [`Within::wait_at`](super::Within::wait_at)): the deadline had passed when the last
     /// round ended, or it left no time for another round after the pause. Only in the report
-    /// of an [`InspectorError::Timeout`]; always false for a wait without such a deadline and
-    /// for a satisfied one.
+    /// of an [`InspectorError::Timeout`]; always false for a wait without such a deadline, for
+    /// a satisfied one and in the report of an [`InspectorError::Stopped`].
     ///
     /// The rows are those of the last round that ran. When the deadline passed during that
     /// round, a question of it without an answer by then is [`Answer::Timeout`], and so is
@@ -363,6 +365,25 @@ pub(crate) fn pause(
     Some(Duration::from_nanos(low.saturating_add(offset)).min(remaining))
 }
 
+/// The error of a wait stopped at a safe point that returned `stopped`, with the report of the
+/// last round when one ran.
+fn stopped_wait(stopped: &crate::Error, report: Option<super::Report>) -> InspectorError {
+    match InspectorError::stopped_by(stopped) {
+        InspectorError::Stopped {
+            cause,
+            detail,
+            rows,
+            ..
+        } => InspectorError::Stopped {
+            cause,
+            detail,
+            report,
+            rows,
+        },
+        other => other,
+    }
+}
+
 impl<T: Transport> Engine<T> {
     /// Every question at every server that is asked, at most [`QUESTIONS_AT_ONCE`] in flight.
     /// The answers of a server are in the order of `asks`; a server that is not asked gets
@@ -450,7 +471,8 @@ impl<T: Transport> Engine<T> {
             }
             repeats = repeats.saturating_add(1);
             match self.ask_row(addr, ask, mode, limit).await {
-                Answer::Timeout => break,
+                // A repeat cut by the stop keeps the SERVFAIL too: that is what the server said.
+                Answer::Timeout | Answer::Stopped => break,
                 other => answer = other,
             }
         }
@@ -534,11 +556,21 @@ impl<T: Transport> Engine<T> {
         let servers = discovery.servers();
         self.check_round_size(servers, asks.len())?;
         let answers = self.round(servers, discovery.source(), &asks, until).await;
-        Ok(servers
+        let rows: Vec<(NameServer, Vec<Answer>)> = servers
             .iter()
             .cloned()
             .zip(answers.into_iter().map(|(answers, _)| answers))
-            .collect())
+            .collect();
+        // A round the stop cut: the rows it has, in the error (design section 8.15).
+        if let Some((cause, at)) = stop::first_observed() {
+            return Err(InspectorError::Stopped {
+                cause,
+                detail: bounded(at),
+                report: None,
+                rows,
+            });
+        }
+        Ok(rows)
     }
 
     pub(crate) async fn wait(
@@ -597,7 +629,13 @@ impl<T: Transport> Engine<T> {
         let start = Instant::now();
         let mut first: Vec<Option<Duration>> = vec![None; servers.len()];
         let mut rounds: u32 = 0;
+        let mut last: Option<super::Report> = None;
         loop {
+            // A safe point before each round (design section 8.15); the stop of a pause is
+            // seen there.
+            if let Err(stopped) = stop::point(at::ROUND) {
+                return Err(stopped_wait(&stopped, last));
+            }
             rounds = rounds.saturating_add(1);
             let answers = self.round(servers, source, &asks, until).await;
             let elapsed = start.elapsed();
@@ -673,6 +711,16 @@ impl<T: Transport> Engine<T> {
                 }
                 return Ok(report);
             }
+            // A round the stop cut ends the wait with its rows; a stop that fired after the
+            // round ended is seen in the pause, at once.
+            if let Some((cause, at)) = stop::first_observed() {
+                return Err(InspectorError::Stopped {
+                    cause,
+                    detail: bounded(at),
+                    report: Some(report),
+                    rows: Vec::new(),
+                });
+            }
             // What the deadline of the call leaves. Once it has passed, this round was cut by
             // it or sent nothing, and no other can run.
             let budget = until.map(|at| at.saturating_duration_since(Instant::now()));
@@ -691,7 +739,10 @@ impl<T: Transport> Engine<T> {
                     report.deadline_reached = true;
                     return Err(InspectorError::Timeout { report });
                 }
-                Some(pause) => tokio::time::sleep(pause).await,
+                Some(pause) => match stop::pause(at::PAUSE, pause).await {
+                    Ok(()) => last = Some(report),
+                    Err(stopped) => return Err(stopped_wait(&stopped, Some(report))),
+                },
                 None => return Err(InspectorError::Timeout { report }),
             }
         }

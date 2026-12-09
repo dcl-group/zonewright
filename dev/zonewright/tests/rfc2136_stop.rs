@@ -28,7 +28,7 @@ use zonewright_mock::rfc2136::{
 };
 
 use common::stop::{Allowed, judge};
-use common::{context, dn};
+use common::{capped_context, dn};
 
 const NAME: &str = "_acme-challenge.example.org";
 const NAME_DOT: &str = "_acme-challenge.example.org.";
@@ -48,7 +48,7 @@ async fn setup() -> (Rfc2136Mock, Rfc2136) {
     let client = Rfc2136::new(
         Rfc2136Config::new(mock.server(), KEY.to_owned()),
         credentials,
-        &context(),
+        &capped_context(1),
     )
     .unwrap();
     mock.control().add_txt(NAME_DOT, "foreign", 600);
@@ -188,7 +188,9 @@ async fn rfc2136_stops_at_every_safe_point() {
                 Some(k) => fire_on(&mock, k, &stop),
                 None => stop.stop(),
             }
+            let started = std::time::Instant::now();
             let result = run(call, &Stoppable::new(&client, stop)).await;
+            crate::common::stop::returned_within("rfc2136_stop.rs", k, &client, None, started);
             let stopped = judge(&label, k, &result, requests(&mock), &held(&mock), &allowed);
             if !stopped {
                 completed += 1;
@@ -248,8 +250,12 @@ async fn rfc2136_reads_in_flight_are_abandoned() {
     }
 }
 
-/// A SERVFAIL is repeated after a back-off of at least 500 ms; a deadline inside it ends the
-/// call there, before the repeat is sent.
+/// A SERVFAIL is repeated after a back-off of at least 500 ms; a deadline of 200 ms ends the
+/// call before the repeat is sent. The deadline lands in the back-off, or, on a host slow enough
+/// that it passes while the first answer is still on its way, in the read in flight: both are
+/// safe points and neither sends the repeat, so the outcome does not depend on the host's load.
+/// That the back-off is a wait the stop ends is held by the scan of the conformance tests
+/// (`every_wait_of_the_crate_is_a_safe_point`).
 #[tokio::test]
 async fn rfc2136_a_stop_ends_the_back_off() {
     use zonewright_mock::rfc2136::Fault;
@@ -266,24 +272,31 @@ async fn rfc2136_a_stop_ends_the_back_off() {
                 .unwrap_err()
         };
         assert_eq!(e.kind(), ErrorKind::Stopped, "{transfer}: {e:?}");
+        assert_eq!(e.stop_cause(), Some(StopCause::Deadline), "{transfer}");
+        assert!(!e.maybe_applied(), "{transfer}");
+        let detail = e.detail().unwrap().as_str();
         assert!(
-            e.detail().unwrap().as_str().contains("repeat"),
+            detail.contains("repeat") || detail.contains("only reads"),
             "{transfer}: {e}"
         );
-        assert!(started.elapsed() < Duration::from_millis(450), "{transfer}");
+        assert!(started.elapsed() < Duration::from_secs(60), "{transfer}");
         assert_eq!(requests(&mock), 1, "{transfer}: no repeat after the stop");
     }
 }
 
-/// An update in flight when the deadline passes is waited for: the call returns its outcome,
-/// and the value is there.
+/// An update in flight when the stop fires is waited for: the call returns its outcome, and
+/// the value is there. The mock holds the update and fires the stop while it holds it, so the
+/// stop lands in flight whatever the host's load.
 #[tokio::test]
 async fn rfc2136_an_update_in_flight_is_not_abandoned() {
     use zonewright_mock::rfc2136::Fault;
     let (mock, client) = setup().await;
     let hold = Duration::from_millis(500);
-    mock.control().push(Fault::on_write().delay(hold));
-    let view = Stoppable::new(&client, StopSignal::after(Duration::from_millis(200)));
+    let stop = StopSignal::new();
+    let fire = stop.clone();
+    mock.control()
+        .push(Fault::on_write().delay(hold).run(move || fire.stop()));
+    let view = Stoppable::new(&client, stop);
     let started = Instant::now();
     let outcome = view
         .add_txt_value(&zone(), &dn(NAME), &Txt::new("ours").unwrap(), None)

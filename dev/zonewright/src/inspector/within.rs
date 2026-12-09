@@ -1,18 +1,22 @@
-//! One deadline for several calls (design section 8.11).
+//! One deadline and one stop for several calls (design sections 8.11 and 8.15).
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
+use super::exchange::Transport;
 use super::{
-    Answer, Discovery, Expectation, Inspector, InspectorError, NameServer, Question, Report,
-    Resolution, Until, WaitOptions,
+    Answer, ChainEnd, Discovery, Engine, Expectation, Inspector, InspectorError, NameServer,
+    Question, Report, Resolution, Until, WaitOptions,
 };
 use crate::dns01::{CnameLookup, LookupError};
 use crate::name::DomainName;
+use crate::stop::{self, StopSignal};
 
-/// An [`Inspector`] with a deadline: the result of [`Inspector::within`].
+/// An [`Inspector`] with a deadline, a stop, or both: the result of [`Inspector::within`] and
+/// [`Inspector::with_stop`].
 ///
 /// Every call made through one `Within` ends by the same instant, the budget given to
 /// [`Inspector::within`] counted from that call. That makes the budget one for a whole check:
@@ -41,11 +45,46 @@ use crate::name::DomainName;
 /// A wait keeps its own timeout and gets the deadline as a second bound: [`Within::wait`] and
 /// [`Within::wait_at`] end at whichever comes first, and the report says when it was the
 /// deadline ([`Report::deadline_reached`]).
-#[derive(Clone, Copy, Debug)]
+///
+/// # A stop
+///
+/// With a [`StopSignal`] ([`Within::with_stop`], [`Inspector::with_stop`]), every call made
+/// through the view also ends at its next safe point once the signal fires or the signal's
+/// deadline passes (design section 8.15): at its start; before each question, which is then
+/// not sent; while a question is in flight, which is abandoned; in a discovery, which is
+/// abandoned and caches nothing; before each round of a wait and in the pause between two
+/// rounds; and before each name of a chain of [`Within::resolve`] and each link that
+/// [`follow_cname`](crate::dns01::follow_cname) follows through the view. Every call only reads
+/// DNS: nothing is settled, nothing is left half done, and no question of the call is in
+/// flight once it has returned. A call whose questions all had their answers before the stop
+/// returns what it would have returned without it.
+///
+/// What a stopped call returns, by call:
+///
+/// - [`Within::wait`], [`Within::wait_at`], [`Within::observe`], [`Within::observe_at`],
+///   [`Within::discover`], [`Within::discover_zone_of`] and [`Within::name_servers`]:
+///   [`InspectorError::Stopped`] with the cause, and for a wait the report of its last round
+///   (`report`), for an observation the rows of its round (`rows`), when one ran;
+/// - [`Within::resolve`]: `Ok` with [`ChainEnd::Stopped`], the links walked before the stop
+///   and, when a round of the last name was cut, that name's link with the answers that
+///   arrived;
+/// - [`Within::query_server`] and [`Within::query_recursive`]: [`Answer::Stopped`] for every
+///   question without an answer;
+/// - the CNAME lookup: a [`LookupError`] that says the lookup was stopped.
+///
+/// A question the stop cut is [`Answer::Stopped`], never [`Answer::Timeout`]. The deadline of
+/// the view and the stop compose: the earlier of the view's deadline and the signal's
+/// deadline, or the signal fired before either, ends the call, and the result says which
+/// ([`Report::deadline_reached`] for the view's deadline, [`InspectorError::Stopped`] with its
+/// `cause` for the signal). At the same instant, the stop. [`Within::remaining`] counts the
+/// view's own deadline only; [`StopSignal::remaining`] counts the signal's.
+#[derive(Clone, Debug)]
 pub struct Within<'a> {
     inspector: &'a Inspector,
     /// `None` when the instant cannot be represented: such a deadline never comes.
     deadline: Until,
+    /// The signals every call observes; empty without a stop.
+    stops: Vec<StopSignal>,
 }
 
 impl<'a> Within<'a> {
@@ -53,10 +92,56 @@ impl<'a> Within<'a> {
         Within {
             inspector,
             deadline: Instant::now().checked_add(budget),
+            stops: Vec::new(),
         }
     }
 
-    /// The time left until the deadline; zero once it has passed.
+    /// A view without a deadline and without a stop.
+    pub(crate) fn unbounded(inspector: &'a Inspector) -> Within<'a> {
+        Within {
+            inspector,
+            deadline: None,
+            stops: Vec::new(),
+        }
+    }
+
+    /// The same view with every call also under `stop` (design section 8.15): it ends at its
+    /// next safe point once the signal fires or the signal's deadline passes, with what it
+    /// gathered so far (see "A stop" above). A view given several signals observes each of
+    /// them. The grace period of a signal changes nothing here: the inspector only reads, and
+    /// has nothing to settle.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use zonewright::StopSignal;
+    /// use zonewright::inspector::{Inspector, InspectorConfig};
+    ///
+    /// let inspector = Inspector::new(InspectorConfig::default())?;
+    /// let shutdown = StopSignal::new();
+    /// // Eight seconds for the check, and an end to it on shutdown.
+    /// let check = inspector.within(Duration::from_secs(8)).with_stop(shutdown.clone());
+    /// assert!(!check.is_stopped());
+    /// shutdown.stop();
+    /// assert!(check.is_stopped());
+    /// # Ok::<(), zonewright::inspector::InspectorError>(())
+    /// ```
+    #[must_use]
+    pub fn with_stop(mut self, stop: StopSignal) -> Within<'a> {
+        self.stops.push(stop);
+        self
+    }
+
+    /// True once a signal of the view has fired or its deadline has passed: every call made
+    /// through the view then stops at its start. The view's own deadline is not counted
+    /// ([`Within::remaining`]).
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stops.iter().any(StopSignal::is_stopped)
+    }
+
+    /// The time left until the deadline of the view; zero once it has passed. A view made by
+    /// [`Inspector::with_stop`] has none: [`Duration::MAX`]. The deadline of a
+    /// [`StopSignal`] is not counted here ([`StopSignal::remaining`]).
     #[must_use]
     pub fn remaining(&self) -> Duration {
         match self.deadline {
@@ -65,28 +150,34 @@ impl<'a> Within<'a> {
         }
     }
 
-    /// [`Inspector::name_servers`], ended by the deadline.
+    /// The calls at the level of the engine.
+    fn guard(&self) -> Guard<'_, super::exchange::NetTransport> {
+        Guard {
+            engine: &self.inspector.engine,
+            until: self.deadline,
+            stops: &self.stops,
+        }
+    }
+
+    /// [`Inspector::name_servers`], ended by the deadline or the stop.
     pub async fn name_servers(&self, zone: &DomainName) -> Result<Vec<NameServer>, InspectorError> {
         Ok(self.discover(zone).await?.into_servers())
     }
 
-    /// [`Inspector::discover`], ended by the deadline.
+    /// [`Inspector::discover`], ended by the deadline or the stop.
     pub async fn discover(&self, zone: &DomainName) -> Result<Discovery, InspectorError> {
-        self.inspector.engine.discovery(zone, self.deadline).await
+        self.guard().discover(zone).await
     }
 
-    /// [`Inspector::discover_zone_of`], ended by the deadline.
+    /// [`Inspector::discover_zone_of`], ended by the deadline or the stop.
     pub async fn discover_zone_of(&self, name: &DomainName) -> Result<Discovery, InspectorError> {
-        self.inspector
-            .engine
-            .discovery_of(name, self.deadline)
-            .await
+        self.guard().discover_zone_of(name).await
     }
 
     /// [`Inspector::resolve`], with the deadline over the whole walk: the discovery for every
-    /// name and every question share it.
+    /// name and every question share it. A stop ends the walk with [`ChainEnd::Stopped`].
     pub async fn resolve(&self, question: &Question) -> Result<Resolution, InspectorError> {
-        self.inspector.engine.resolve(question, self.deadline).await
+        self.guard().resolve(question).await
     }
 
     /// [`Inspector::wait`] under the deadline: discovery counts against it, and the wait
@@ -111,16 +202,18 @@ impl<'a> Within<'a> {
     ///
     /// When the wait's own timeout ends it first, the result is that of [`Inspector::wait`],
     /// and [`Report::deadline_reached`] is false.
+    ///
+    /// A stop ends the wait in [`InspectorError::Stopped`]: in the pause between two rounds
+    /// at once, with the report of the last round; in a round, with that round's report, the
+    /// questions without an answer being [`Answer::Stopped`]; in discovery, without a report.
+    /// A round whose answers satisfy every expectation still succeeds.
     pub async fn wait(
         &self,
         zone: &DomainName,
         expectations: &[Expectation],
         options: &WaitOptions,
     ) -> Result<Report, InspectorError> {
-        self.inspector
-            .engine
-            .wait_until(zone, expectations, options, self.deadline)
-            .await
+        self.guard().wait(zone, expectations, options).await
     }
 
     /// [`Inspector::wait_at`] under the deadline, as [`Within::wait`] without the discovery.
@@ -130,58 +223,205 @@ impl<'a> Within<'a> {
         expectations: &[Expectation],
         options: &WaitOptions,
     ) -> Result<Report, InspectorError> {
-        self.inspector
-            .engine
-            .wait_at(servers, expectations, options, self.deadline)
-            .await
+        self.guard().wait_at(servers, expectations, options).await
     }
 
-    /// [`Inspector::query_server`], ended by the deadline.
+    /// [`Inspector::query_server`], ended by the deadline, or by the stop with
+    /// [`Answer::Stopped`].
     pub async fn query_server(&self, server: SocketAddr, question: &Question) -> Answer {
-        self.inspector
-            .engine
-            .query_server(server, question, self.deadline)
-            .await
+        self.guard().query_server(server, question).await
     }
 
-    /// [`Inspector::query_recursive`], ended by the deadline.
+    /// [`Inspector::query_recursive`], ended by the deadline, or by the stop with
+    /// [`Answer::Stopped`] for each resolver without an answer.
     pub async fn query_recursive(&self, question: &Question) -> Vec<(SocketAddr, Answer)> {
-        self.inspector
-            .engine
-            .query_recursive(question, self.deadline)
-            .await
+        self.guard().query_recursive(question).await
     }
 
-    /// [`Inspector::observe`], discovery included, ended by the deadline.
+    /// [`Inspector::observe`], discovery included, ended by the deadline or the stop.
     pub async fn observe(
         &self,
         zone: &DomainName,
         questions: &[Question],
     ) -> Result<Vec<(NameServer, Vec<Answer>)>, InspectorError> {
-        self.inspector
-            .engine
-            .observe_until(zone, questions, self.deadline)
-            .await
+        self.guard().observe(zone, questions).await
     }
 
-    /// [`Inspector::observe_at`], ended by the deadline.
+    /// [`Inspector::observe_at`], ended by the deadline or the stop.
     pub async fn observe_at(
         &self,
         servers: &Discovery,
         questions: &[Question],
     ) -> Result<Vec<(NameServer, Vec<Answer>)>, InspectorError> {
-        self.inspector
-            .engine
-            .observe_at(servers, questions, self.deadline)
-            .await
+        self.guard().observe_at(servers, questions).await
     }
 }
 
 impl CnameLookup for Within<'_> {
-    /// The CNAME lookup of the [`Inspector`], ended by the deadline. A chain followed through
-    /// one `Within` shares the deadline over all of its links.
+    /// The CNAME lookup of the [`Inspector`], ended by the deadline or the stop. A chain
+    /// followed through one `Within` shares the deadline over all of its links, and a stop
+    /// ends it before its next link.
     async fn cname(&self, name: &DomainName) -> Result<Option<DomainName>, LookupError> {
-        self.inspector.engine.cname_until(name, self.deadline).await
+        self.guard().cname(name).await
+    }
+}
+
+/// The calls of a [`Within`] at the level of the engine, over any transport: the deadline, the
+/// signals, and what a call the stop ended returns (design section 8.15). The tests run it over
+/// the fake transport.
+pub(crate) struct Guard<'a, T> {
+    pub(crate) engine: &'a Engine<T>,
+    pub(crate) until: Until,
+    pub(crate) stops: &'a [StopSignal],
+}
+
+/// The text of a CNAME lookup the stop ended.
+fn lookup_stopped(cause: crate::StopCause, at: &str) -> LookupError {
+    LookupError::new(format!("the lookup was stopped ({cause}): {at}"))
+}
+
+impl<T: Transport> Guard<'_, T> {
+    /// Runs the future `make` builds under the signals; `Err` is a stop found at the start.
+    async fn under<F: Future>(&self, make: impl FnOnce() -> F) -> Result<F::Output, crate::Error> {
+        stop::run_all(self.stops, make).await
+    }
+
+    pub(crate) async fn discover(&self, zone: &DomainName) -> Result<Discovery, InspectorError> {
+        self.under(|| async {
+            self.engine
+                .discovery(zone, self.until)
+                .await
+                .map_err(InspectorError::or_stopped)
+        })
+        .await
+        .unwrap_or_else(|stopped| Err(InspectorError::stopped_by(&stopped)))
+    }
+
+    pub(crate) async fn discover_zone_of(
+        &self,
+        name: &DomainName,
+    ) -> Result<Discovery, InspectorError> {
+        self.under(|| async {
+            self.engine
+                .discovery_of(name, self.until)
+                .await
+                .map_err(InspectorError::or_stopped)
+        })
+        .await
+        .unwrap_or_else(|stopped| Err(InspectorError::stopped_by(&stopped)))
+    }
+
+    pub(crate) async fn resolve(&self, question: &Question) -> Result<Resolution, InspectorError> {
+        self.under(|| self.engine.resolve(question, self.until))
+            .await
+            .unwrap_or_else(|stopped| {
+                Ok(Resolution {
+                    question: question.clone(),
+                    links: Vec::new(),
+                    end: ChainEnd::stopped_by(&question.name, &stopped),
+                })
+            })
+    }
+
+    pub(crate) async fn wait(
+        &self,
+        zone: &DomainName,
+        expectations: &[Expectation],
+        options: &WaitOptions,
+    ) -> Result<Report, InspectorError> {
+        self.under(|| async {
+            self.engine
+                .wait_until(zone, expectations, options, self.until)
+                .await
+                .map_err(InspectorError::or_stopped)
+        })
+        .await
+        .unwrap_or_else(|stopped| Err(InspectorError::stopped_by(&stopped)))
+    }
+
+    pub(crate) async fn wait_at(
+        &self,
+        servers: &Discovery,
+        expectations: &[Expectation],
+        options: &WaitOptions,
+    ) -> Result<Report, InspectorError> {
+        self.under(|| async {
+            self.engine
+                .wait_at(servers, expectations, options, self.until)
+                .await
+                .map_err(InspectorError::or_stopped)
+        })
+        .await
+        .unwrap_or_else(|stopped| Err(InspectorError::stopped_by(&stopped)))
+    }
+
+    pub(crate) async fn query_server(&self, server: SocketAddr, question: &Question) -> Answer {
+        self.under(|| self.engine.query_server(server, question, self.until))
+            .await
+            .unwrap_or(Answer::Stopped)
+    }
+
+    pub(crate) async fn query_recursive(&self, question: &Question) -> Vec<(SocketAddr, Answer)> {
+        self.under(|| self.engine.query_recursive(question, self.until))
+            .await
+            .unwrap_or_else(|_| {
+                self.engine
+                    .config
+                    .resolvers
+                    .iter()
+                    .map(|resolver| (*resolver, Answer::Stopped))
+                    .collect()
+            })
+    }
+
+    pub(crate) async fn observe(
+        &self,
+        zone: &DomainName,
+        questions: &[Question],
+    ) -> Result<Vec<(NameServer, Vec<Answer>)>, InspectorError> {
+        self.under(|| async {
+            self.engine
+                .observe_until(zone, questions, self.until)
+                .await
+                .map_err(InspectorError::or_stopped)
+        })
+        .await
+        .unwrap_or_else(|stopped| Err(InspectorError::stopped_by(&stopped)))
+    }
+
+    pub(crate) async fn observe_at(
+        &self,
+        servers: &Discovery,
+        questions: &[Question],
+    ) -> Result<Vec<(NameServer, Vec<Answer>)>, InspectorError> {
+        self.under(|| async {
+            self.engine
+                .observe_at(servers, questions, self.until)
+                .await
+                .map_err(InspectorError::or_stopped)
+        })
+        .await
+        .unwrap_or_else(|stopped| Err(InspectorError::stopped_by(&stopped)))
+    }
+
+    pub(crate) async fn cname(&self, name: &DomainName) -> Result<Option<DomainName>, LookupError> {
+        self.under(|| async {
+            self.engine
+                .cname_until(name, self.until)
+                .await
+                .map_err(|error| match stop::first_observed() {
+                    Some((cause, at)) => lookup_stopped(cause, at),
+                    None => error,
+                })
+        })
+        .await
+        .unwrap_or_else(|stopped| {
+            let cause = stopped.stop_cause().unwrap_or(crate::StopCause::Signal);
+            let at = stopped
+                .detail()
+                .map_or(super::at::QUESTION, |detail| detail.as_str());
+            Err(lookup_stopped(cause, at))
+        })
     }
 }
 

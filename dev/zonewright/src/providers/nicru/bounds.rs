@@ -1,5 +1,6 @@
-//! The time bounds of the nic.ru client (design section 3.7): its worst chains, the table the
-//! design document publishes, and the tests that hold both to the code.
+//! The time bounds of the nic.ru client (design section 3.7): its worst chains, what
+//! [`Provider::time_bound`](crate::Provider::time_bound) computes from them, the table the design
+//! document publishes, and the tests that hold both to the code.
 //!
 //! Costs, from the primitives of `crate::bounds`:
 //!
@@ -10,38 +11,47 @@
 //! - `N`, an edit, a commit or a rollback: sent once. Strictly `N = F + a`; `N₀ = a`.
 //! - The pauses between the attempts of a commit or a rollback (`COMMIT_BACKOFF`).
 //!
+//! Under a cap of `N` calls (`Settings::contenders` = `N − 1`), each attempt also waits at the
+//! pacing gate behind the contenders (`a = T + N × I`), and each exchange of the strict count
+//! behind theirs at the token cache (`N × F` in place of `F`).
+//!
 //! A chain counts the listings and sends of the worst path of one operation, per endpoint, so
 //! that a request-count test can force that path against the mock and compare.
 
-use std::fmt::Write as _;
 use std::time::Duration;
 
-use crate::bounds::{Settings, Terms, seconds};
+use crate::bounds::{Settings, Terms};
+use crate::error::Operation;
 
 use super::client::{COMMIT_ATTEMPTS, COMMIT_BACKOFF};
+#[cfg(test)]
+use crate::bounds::seconds;
+#[cfg(test)]
+use std::fmt::Write as _;
 
-/// The costs of one request of each kind, in seconds.
+/// The costs of one request of each kind.
 #[derive(Clone, Copy, Debug)]
 struct Costs {
     /// `G`: a listing.
-    listing: f64,
+    listing: Duration,
     /// `N`: a request sent once.
-    send: f64,
+    send: Duration,
     /// `F`: a token exchange of its own (`check`).
-    exchange: f64,
+    exchange: Duration,
 }
 
 impl Costs {
-    /// The costs under `settings`; `strict` counts a token exchange inside every request and a
-    /// second send of every listing.
+    /// The costs under `settings`; `strict` counts a token exchange inside every request (and
+    /// the contenders' exchanges ahead of it) and a second send of every listing.
     fn new(settings: Settings, strict: bool) -> Costs {
         let terms = Terms::new(settings);
         let (a, repeated, exchange) = (terms.attempt, terms.repeated(), terms.exchange());
         if strict {
+            let exchanges = exchange.saturating_mul(settings.contenders.saturating_add(1));
             Costs {
-                listing: 2.0 * (exchange + repeated),
-                send: exchange + a,
-                exchange,
+                listing: exchanges.saturating_add(repeated).saturating_mul(2),
+                send: exchanges.saturating_add(a),
+                exchange: exchanges,
             }
         } else {
             Costs {
@@ -55,7 +65,7 @@ impl Costs {
 
 /// The requests and pauses of one path through the client, per endpoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Chain {
+pub(crate) struct Chain {
     /// Token exchanges of their own (`check`).
     exchanges: u32,
     /// `GET /zones`.
@@ -97,14 +107,17 @@ impl Chain {
         self.edits + self.commits + self.rollbacks
     }
 
-    fn time(&self, costs: Costs) -> f64 {
-        f64::from(self.exchanges) * costs.exchange
-            + f64::from(self.listings()) * costs.listing
-            + f64::from(self.sends()) * costs.send
-            + self.pauses.as_secs_f64()
+    fn time(&self, costs: Costs) -> Duration {
+        costs
+            .exchange
+            .saturating_mul(self.exchanges)
+            .saturating_add(costs.listing.saturating_mul(self.listings()))
+            .saturating_add(costs.send.saturating_mul(self.sends()))
+            .saturating_add(self.pauses)
     }
 
     /// The chain as a formula in `F`, `G` and `N`.
+    #[cfg(test)]
     fn formula(&self) -> String {
         let mut terms = Vec::new();
         let term = |n: u32, symbol: &str| match n {
@@ -119,6 +132,51 @@ impl Chain {
             terms.push(format!("{} s", self.pauses.as_secs_f64()));
         }
         terms.join(" + ")
+    }
+}
+
+/// The longest of `chains` under `settings`, counted strictly (a token exchange inside every
+/// request): the guaranteed figure.
+pub(crate) fn worst(settings: Settings, chains: &[Chain]) -> Duration {
+    let costs = Costs::new(settings, true);
+    chains
+        .iter()
+        .map(|chain| chain.time(costs))
+        .fold(Duration::ZERO, Duration::max)
+}
+
+/// What a call of `operation` can still run after a stop: the chains of the settling sections
+/// it can be in when the stop fires (empty: none, only the attempt in flight), and the
+/// single-record replacement that runs past a grace period once its delete has started.
+pub(crate) fn after_stop(operation: Operation) -> (Vec<Chain>, Option<Chain>) {
+    match operation {
+        Operation::AddTxtValue | Operation::RemoveTxtValue => (vec![txt_section()], None),
+        Operation::SetRrset | Operation::UpdateSoa => {
+            (record_level_tail().to_vec(), Some(EDIT.times(2)))
+        }
+        Operation::DeleteRrset => (record_level_tail().to_vec(), None),
+        // A read settles what an earlier operation left staged, and `settle_staged` settles
+        // what it is asked to: the commit or the rollback and the listing after them.
+        Operation::GetRrset
+        | Operation::ListRrsets
+        | Operation::GetSoa
+        | Operation::StagedState
+        | Operation::SettleStaged => (vec![commit_worst()], None),
+        // Nothing settles: only an attempt in flight (an exchange, a listing) remains.
+        Operation::Check | Operation::ListZones => (Vec::new(), None),
+    }
+}
+
+/// The chain of a whole call of `operation`, where the number of its requests does not depend
+/// on the zone: `None` where it does (the records a removal or a write touches) or where the
+/// crate has no chain for it.
+pub(crate) fn whole(operation: Operation) -> Option<Chain> {
+    match operation {
+        Operation::AddTxtValue => Some(add_txt_value()),
+        Operation::GetRrset | Operation::ListRrsets => Some(read_ending()),
+        Operation::ListZones => Some(ZONES),
+        Operation::Check => Some(EXCHANGE.then(ZONES)),
+        _ => None,
     }
 }
 
@@ -199,6 +257,7 @@ fn txt_section() -> Chain {
     EDIT.then(ZONES).then(commit_worst())
 }
 
+#[cfg(test)]
 /// A TXT edit section that goes on: the edit and its commit at the last attempt.
 fn txt_section_going_on() -> Chain {
     EDIT.then(commits())
@@ -209,23 +268,29 @@ fn add_txt_value() -> Chain {
     read_going_on().then(txt_section())
 }
 
+#[cfg(test)]
 fn remove_txt_value(records: u32) -> Chain {
     read_going_on()
         .then(txt_section_going_on().times(records.saturating_sub(1)))
         .then(txt_section())
 }
 
+#[cfg(test)]
 fn record_level(edits: u32) -> [Chain; 2] {
     let staged = read_going_on().then(EDIT.times(edits));
     [staged.then(discard_worst()), staged.then(commit_worst())]
 }
 
 /// The settling tail after a stop without a grace period: a TXT section just started, and a
-/// record-level edit in flight followed by the worst of the commit and the rollback.
+/// record-level write's edits that run on in a section (an edit in flight, or the delete and
+/// the create of a single-record replacement, one settling section) followed by the worst of
+/// the commit and the rollback.
 fn record_level_tail() -> [Chain; 2] {
-    [EDIT.then(discard_worst()), EDIT.then(commit_worst())]
+    let edits = EDIT.times(2);
+    [edits.then(discard_worst()), edits.then(commit_worst())]
 }
 
+#[cfg(test)]
 /// The settings the table is computed for: the context's defaults and the client's default
 /// pacing.
 fn defaults(stated_waits: bool) -> Settings {
@@ -233,9 +298,11 @@ fn defaults(stated_waits: bool) -> Settings {
         request_timeout: crate::ContextOptions::default().request_timeout,
         pacing: Duration::from_millis(super::config::DEFAULT_MIN_REQUEST_INTERVAL_MS),
         stated_waits,
+        contenders: 0,
     }
 }
 
+#[cfg(test)]
 /// One row of the table: the operation, its chains, and the cell with its formula.
 fn row(out: &mut String, operation: &str, chains: &[Chain]) {
     let formula = match chains {
@@ -255,12 +322,13 @@ fn row(out: &mut String, operation: &str, chains: &[Chain]) {
         let worst = chains
             .iter()
             .map(|chain| chain.time(costs))
-            .fold(0.0, f64::max);
-        cells.push(seconds(worst));
+            .fold(Duration::ZERO, Duration::max);
+        cells.push(seconds(worst.as_secs_f64()));
     }
     let _ = writeln!(out, "| {} |", cells.join(" | "));
 }
 
+#[cfg(test)]
 /// The table of design section 3.7, at the default settings.
 fn table() -> String {
     let mut out = String::new();
@@ -302,6 +370,7 @@ fn table() -> String {
     out
 }
 
+#[cfg(test)]
 /// The cells of a Markdown table row, trimmed; the separator row as dashes.
 fn cells(line: &str) -> Vec<String> {
     line.trim()
@@ -366,7 +435,11 @@ mod tests {
     fn the_headline_figures() {
         let chain = add_txt_value();
         assert_eq!(chain.formula(), "4G + 10N + 1.8 s");
-        let figure = |strict, stated| chain.time(Costs::new(defaults(stated), strict));
+        let figure = |strict, stated| {
+            chain
+                .time(Costs::new(defaults(stated), strict))
+                .as_secs_f64()
+        };
         assert!((figure(false, false) - 680.3).abs() < 1e-6);
         assert!((figure(false, true) - 912.8).abs() < 1e-6);
         assert!((figure(true, false) - 2734.55).abs() < 1e-6);
@@ -412,6 +485,7 @@ mod tests {
             request_timeout: Duration::from_millis(500),
             pacing: Duration::from_millis(20),
             stated_waits: false,
+            contenders: 0,
         };
         let seed = Seed::standard();
         let mock = NicruMock::start(seed.clone()).await;
@@ -510,7 +584,7 @@ mod tests {
             "token, zones, records, edits, commits, rollbacks"
         );
         // Within the bound for these settings, with room for a loaded machine.
-        let bound = chain.time(Costs::new(settings, false));
+        let bound = chain.time(Costs::new(settings, false)).as_secs_f64();
         assert!(
             elapsed <= bound + 5.0,
             "{elapsed} s against a bound of {bound} s"

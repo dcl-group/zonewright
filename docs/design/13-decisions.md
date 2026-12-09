@@ -19,10 +19,10 @@ Raising it later is a one-line change and, before 1.0, a minor-version event.
 Before 1.0 a breaking change raises the second number. To keep that rare:
 
 - `#[non_exhaustive]` enums: `ProviderId`, `Error` and each of its variants, `ErrorKind`,
-  `Operation`, `Feature`, `NameError`, `RecordError`, `RrsetTtl`, `TxtBoundaries`, `FieldKind`,
-  `JsonShape`, `FieldConstraint`, `TypeSet`, `Preconditions`, `TtlSupport`, `ProviderDefaultTtl`,
-  `ValueGuarantee`, `TxtBoundarySupport`, `SoaSerial`, `ApexNs`, `SkipReason`, `Expect`,
-  `SetOutcome`, `DeleteOutcome`, `AddOutcome`, `RemoveOutcome`, `SvcParam`, `AnyProvider`,
+  `Operation`, `OperationPart`, `NameError`, `RecordError`, `RrsetTtl`, `TxtBoundaries`,
+  `FieldKind`, `JsonShape`, `FieldConstraint`, `TypeSet`, `Preconditions`, `TtlSupport`,
+  `ProviderDefaultTtl`, `ValueGuarantee`, `TxtBoundarySupport`, `SoaSerial`, `ApexNs`, `SkipReason`,
+  `Expect`, `SetOutcome`, `DeleteOutcome`, `AddOutcome`, `RemoveOutcome`, `SvcParam`, `AnyProvider`,
   `CnameError`, and in the inspector `Answer` and its variant `Records`, `ChainEnd` and its
   variants, `Condition`, `NsDiscovery`, `NsSource`, `IpFamilies`, `NotAsked`, `AddressRefusal`,
   `DiscoveryFailure`, `InspectorError` and each of its variants.
@@ -1346,11 +1346,13 @@ Added later:
       zone off, which the crate cannot see (the parent is not the provider's), so the caller must
       state the set it replaces; `Any` and `Absent` are `InvalidInput`, a delete always is.
       `WritableKeepingProviderServers` refuses a set without the servers the provider assigned
-      (Azure DNS). Where not writable, `Error::Unsupported` (feature `ApexNs`) replaces the
+      (Azure DNS). Where not writable, `Error::Unsupported` (part `ApexNs`) replaces the
       `InvalidInput` of 0.4: the request is valid, the provider cannot do it (breaking, section
       13.2). Rejected: a dedicated operation, which would mean nothing `set_rrset` does not.
-143.  **`Error::Unsupported` names the part of an operation that is not offered: `Feature`.**
-      2026-12-08. Section 2.9. The kept reading, an apex NS write and an SOA field are parts of
+143.  **`Error::Unsupported` names the part of an operation that is not offered: `OperationPart`.**
+      2026-12-08, renamed on 2026-12-09 after the review of the core (it was `Feature`, which reads
+      as a cargo feature in a crate built around them), with a stable `as_str` like `ErrorKind` and
+      `Operation`. Section 2.9. The kept reading, an apex NS write and an SOA field are parts of
       offered operations; one error kind with a field keeps an application's mapping of kinds
       unchanged and lets it tell "not here" from "not this part". Rejected: new error kinds, which
       an application that maps kinds would have to learn for a refusal of the same nature.
@@ -1359,5 +1361,42 @@ Added later:
       `from_data`; canonical texts do not change. No length check of the fingerprint and no
       constants for the numbers, as `Tlsa`. Views over canonical text (decision 9), no closed type
       set (decision 4).
+145.  **A per-client cap on calls at a time, and the time bound as a public function of the
+      settings: `ContextOptions::max_concurrent_calls` and `Provider::time_bound`.** 2026-12-09, the
+      maintainer's decision on two linked tasks; amends decision 137 (its "no public calculator" and
+      its unbounded term `(c − 1) × I`). Sections 3.7 and 3.9 (rule 13). The bound after a stop
+      depended on `c`, the number of calls of one client at a time, which the crate did not bound,
+      and an application could not ask what the bound of a call was. Decided: (1) a cap in
+      `ContextOptions` (`Option<NonZeroUsize>`), one semaphore per client built from it, taken in
+      `Call::observe`, the one admission point every call of every client passes, before the work
+      and every lock, held to the work's return, FIFO, released on drop, a safe point of a stop
+      (`at::ADMISSION`); a crate-private trait (`admission::Admitted`) makes every client provide
+      its admission state and its timing. (2) `Provider::time_bound(operation, grace)` returns a
+      `TimeBound` (`after_stop`, `whole_call`, `under_deadline`) of `Bound`s, `Within(Duration)` or
+      `Unbounded` with a reason (`NoConcurrencyCap`, `BehindOtherCalls`, `StepsNotCounted`,
+      `NotStated`), all `#[non_exhaustive]`, `std::time` only: nic.ru's exact chains, the general
+      formula for the others with each client's settling sections counted in requests (section 3.7),
+      the worst case throughout (a token exchange inside every request, the longest stated waits,
+      every admitted call ahead at the pacing gate and the token cache). A provided method of
+      `Provider` with the default `NOT_STATED`, forwarded by `AnyProvider` and `Stoppable`, so that
+      an application asks any client without naming the provider; the name is specific enough that a
+      collision with a trait an application has in scope is unlikely, and the call can name the
+      trait if one occurs. The lead's choices: the default of the cap is `None`, no cap, as in 0.4:
+      a finite default would queue the calls of every application that runs more at once through one
+      client, whether or not it needs the bound (an ACME application that adds fifty challenge
+      values at once would see them serialized behind its pacing and lock waits), and the bound is
+      needed only at the clients that pace or exchange tokens and settle, where `time_bound` says
+      `NoConcurrencyCap` until a cap is set; the whole call is counted from the admission, since the
+      queue in front of it grows with what the application starts; a nested observed call takes no
+      second place because no public call of a client makes one, which a test at a cap of one over
+      every operation of every client holds (`tests/stop_admission.rs`, with the stop matrices run
+      at a cap of one). nic.ru's record-level tail counts the two edits of a single-record
+      replacement, which run in one settling section (the table of section 3.7 had one). Rejected: a
+      cap per client configuration (24 settings, metadata and tests for what one context option
+      does; an application that needs different caps builds a second context, at the price of
+      separate name locks); a cap per context shared by its clients (unrelated providers would queue
+      behind each other); skipping the admission of a nested call by a scoped flag (no client nests,
+      and the flag would hide one that started to); starting the event's clock after the admission
+      (the event reports the call as the application saw it).
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

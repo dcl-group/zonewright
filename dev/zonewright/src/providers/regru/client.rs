@@ -65,6 +65,8 @@ use super::config::{self, RegruConfig, RegruCredentials};
 /// A zone is read whole, in one answer, before anything is written; a zone whose records do not
 /// fit the transport's 4 MiB limit cannot be used and fails with `Error::Protocol`.
 pub struct Regru {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: RegruConfig,
     /// The API.
     pub(super) api: Api,
@@ -117,6 +119,7 @@ impl Regru {
         }
         let http = builder.build()?;
         Ok(Regru {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(
                 http,
                 settings.api,
@@ -143,9 +146,33 @@ impl Regru {
     }
 }
 
+impl crate::admission::Admitted for Regru {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // A single-record replacement from its delete: the delete and the create, each with the
+        // read after it (`records.rs`).
+        crate::bounds::Timing::new(&self.admission)
+            .paced(std::time::Duration::from_millis(
+                self.config.min_request_interval_ms,
+            ))
+            .sections(4, 4)
+    }
+}
+
 impl Provider for Regru {
     fn id(&self) -> ProviderId {
         ProviderId::Regru
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Calls `nop`, which authenticates and does nothing else, so the credentials are exercised

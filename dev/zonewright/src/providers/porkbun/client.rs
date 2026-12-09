@@ -65,6 +65,8 @@ use super::config::{self, PorkbunConfig, PorkbunCredentials};
 /// an add of a TXT value two (a read and a create), a replacement of an rrset one more per
 /// record created, changed or deleted.
 pub struct Porkbun {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: PorkbunConfig,
     /// The API.
     pub(super) api: Api,
@@ -117,6 +119,7 @@ impl Porkbun {
             config::config("api_key contains a character that cannot be sent in an HTTP header")
         })?;
         Ok(Porkbun {
+            admission: crate::admission::Admission::new(ctx),
             api,
             locks: ctx.locks().clone(),
             ttl: settings.ttl,
@@ -154,9 +157,33 @@ impl Porkbun {
     }
 }
 
+impl crate::admission::Admitted for Porkbun {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // A single-record replacement from its delete: the delete and the create, each with the
+        // read after an unclear answer (`records.rs`).
+        crate::bounds::Timing::new(&self.admission)
+            .paced(std::time::Duration::from_millis(
+                self.config.min_request_interval_ms,
+            ))
+            .sections(4, 4)
+    }
+}
+
 impl Provider for Porkbun {
     fn id(&self) -> ProviderId {
         ProviderId::Porkbun
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Pings with the keys, which exercises them on every call, and looks every zone up afresh.

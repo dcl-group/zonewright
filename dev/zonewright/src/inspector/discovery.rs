@@ -16,10 +16,11 @@ use super::exchange::{Ask, Reply, Transport};
 use super::iterative::{Descent, is_within};
 use super::{
     AddressRefusal, Answer, Engine, InspectorError, NameServer, NotAsked, NsDiscovery, NsSource,
-    TARGET, Until,
+    TARGET, Until, at,
 };
 use crate::name::{DomainName, TargetName};
 use crate::record::RecordType;
+use crate::stop;
 
 /// Most distinct NS names of one zone.
 pub(crate) const MAX_NS_NAMES: usize = 16;
@@ -838,6 +839,13 @@ impl<T: Transport> Engine<T> {
         let own = Instant::now().checked_add(self.config.discovery_timeout);
         let by_deadline = matches!((own, until), (Some(own), Some(at)) if at < own);
         let limit = if by_deadline { until } else { own.or(until) };
+        // Under a stop the whole discovery is raced against it and abandoned when it fires, as
+        // the bounds abandon it: nothing of it is cached (design section 8.15).
+        let discover = async {
+            stop::interruptible(at::DISCOVERY, discover)
+                .await
+                .unwrap_or_else(|stopped| Err(InspectorError::stopped_by(&stopped)))
+        };
         let found = match limit {
             Some(at) => tokio::time::timeout_at(at, discover).await,
             None => tokio::time::timeout(self.config.discovery_timeout, discover).await,
@@ -857,6 +865,13 @@ impl<T: Transport> Engine<T> {
         // discovery then fails for want of that answer in the same instant. What ended the
         // discovery is the deadline all the same, and the error says so.
         match found {
+            // A stop fired inside the poll of a step: the questions after it were not sent, and
+            // the discovery failed for want of their answers. What ended it is the stop.
+            Err(error @ InspectorError::NoNameServers { .. })
+                if stop::first_observed().is_some() =>
+            {
+                Err(error.or_stopped())
+            }
             Err(InspectorError::NoNameServers { .. })
                 if until.is_some_and(|at| at <= Instant::now()) =>
             {

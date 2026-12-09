@@ -72,7 +72,7 @@
 //! `Expect::Matches` set, a read in the one asked for (`get_whole_set_with`,
 //! `get_per_record_with`, [`Listing::new_with`]). The joined reading is every client's; the kept
 //! one is offered where [`Capabilities::txt_boundaries`] says so, and refused with
-//! `Error::Unsupported` (feature `TxtBoundariesKept`) before any request elsewhere. A client that
+//! `Error::Unsupported` (part `TxtBoundariesKept`) before any request elsewhere. A client that
 //! offers it implements `read_with` of its shape (the default reads joined) and builds each TXT
 //! value of a kept read with `RecordData::from_provider_kept`; the records it is asked to send
 //! are then canonical text of the kept reading, which its [`RrsetBase::can_send`] accepts only in
@@ -83,7 +83,7 @@
 //! # The NS rrset at the zone apex
 //!
 //! [`Capabilities::apex_ns`] decides: a write where it is `NotWritable` is `Error::Unsupported`
-//! (feature `ApexNs`) before any request; elsewhere only `Expect::Matches` is accepted. A delete
+//! (part `ApexNs`) before any request; elsewhere only `Expect::Matches` is accepted. A delete
 //! is `Error::InvalidInput` at every provider. A client whose capability is
 //! `WritableKeepingProviderServers` refuses a set without the provider's servers in
 //! [`WholeSet::check_write`] or [`PerRecord::check_plan`], after the read and before any write.
@@ -138,7 +138,7 @@
 
 use std::future::Future;
 
-use crate::error::{Error, Feature, Operation};
+use crate::error::{Error, Operation, OperationPart};
 use crate::id::ProviderId;
 use crate::locks::NameLocks;
 use crate::meta::{Capabilities, Preconditions};
@@ -666,7 +666,7 @@ fn check_target<B: RrsetBase>(
         return Err(Error::unsupported_for(
             backend.provider(),
             operation,
-            Some(Feature::TxtBoundariesKept),
+            Some(OperationPart::TxtBoundariesKept),
         ));
     }
     check_zone(zone)?;
@@ -708,7 +708,7 @@ fn check_write<B: RrsetBase>(
             return Err(Error::unsupported_for(
                 backend.provider(),
                 operation,
-                Some(Feature::ApexNs),
+                Some(OperationPart::ApexNs),
             ));
         }
         if !matches!(expect, Expect::Matches(_)) {
@@ -855,7 +855,7 @@ pub(crate) fn check_list_with<B: RrsetBase>(
         return Err(Error::unsupported_for(
             backend.provider(),
             Operation::ListRrsets,
-            Some(Feature::TxtBoundariesKept),
+            Some(OperationPart::TxtBoundariesKept),
         ));
     }
     check_zone(zone)
@@ -1805,7 +1805,7 @@ mod tests {
         Current, Found, Listing, Member, Neighbors, PerRecord, RecordUpdate, RecordsRead,
         RrsetBase, SetTtl, Step, Stored, WholeChange, WholeRead, WholeSet, check_ttl,
     };
-    use crate::error::{Error, ErrorKind, Feature};
+    use crate::error::{Error, ErrorKind, OperationPart};
     use crate::id::ProviderId;
     use crate::locks::NameLocks;
     use crate::meta::{
@@ -2647,8 +2647,8 @@ mod tests {
             // Not writable here (design section 3.4; until 0.4 `InvalidInput`).
             let e = shape.set(&apex_ns, Expect::Matches(&apex_ns)).await;
             assert_eq!(
-                e.unwrap_err().unsupported_feature(),
-                Some(Feature::ApexNs),
+                e.unwrap_err().unsupported_part(),
+                Some(OperationPart::ApexNs),
                 "{label}"
             );
             assert_eq!(
@@ -4768,7 +4768,7 @@ mod tests {
                         e,
                         Error::Unsupported {
                             operation: crate::error::Operation::SetRrset,
-                            feature: Some(Feature::ApexNs),
+                            part: Some(OperationPart::ApexNs),
                             ..
                         }
                     ),
@@ -4942,8 +4942,8 @@ mod tests {
             let label = shape.label();
             let refused = |e: Error| {
                 assert_eq!(
-                    e.unsupported_feature(),
-                    Some(Feature::TxtBoundariesKept),
+                    e.unsupported_part(),
+                    Some(OperationPart::TxtBoundariesKept),
                     "{label}: {e:?}"
                 );
             };

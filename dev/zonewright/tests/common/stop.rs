@@ -8,8 +8,9 @@
 //! before the call ([`fire_on`] is not used, the signal is stopped first) is the case `k = None`.
 
 use std::fmt::Debug;
+use std::time::{Duration, Instant};
 
-use zonewright::{Error, ErrorKind, StopSignal};
+use zonewright::{Bound, Error, ErrorKind, Operation, Provider, StopSignal};
 use zonewright_mock::{Fault, Faults, LoggedRequest};
 
 /// Has `faults` fire `stop` when request number `k + 1` arrives, while it is in flight.
@@ -87,4 +88,54 @@ pub fn judge<T: Debug, S: PartialEq + Debug>(
             true
         }
     }
+}
+
+/// Every operation of the trait, for the bound a client states for any of them.
+pub const OPERATIONS: [Operation; 12] = [
+    Operation::Check,
+    Operation::ListZones,
+    Operation::ListRrsets,
+    Operation::GetRrset,
+    Operation::SetRrset,
+    Operation::DeleteRrset,
+    Operation::AddTxtValue,
+    Operation::RemoveTxtValue,
+    Operation::StagedState,
+    Operation::SettleStaged,
+    Operation::GetSoa,
+    Operation::UpdateSoa,
+];
+
+/// The longest time from a stop to the return of any call of `client` under a stop with
+/// `grace`, as [`Provider::time_bound`] states it. Every client is bounded under a cap, which the
+/// stop matrices set ([`capped_context`](super::capped_context)).
+pub fn after_stop(client: &impl Provider, grace: Option<Duration>) -> Duration {
+    OPERATIONS
+        .iter()
+        .map(
+            |&operation| match client.time_bound(operation, grace).after_stop {
+                Bound::Within(bound) => bound,
+                other => panic!("{}: {operation} after a stop: {other:?}", client.id()),
+            },
+        )
+        .max()
+        .unwrap()
+}
+
+/// Asserts that a call that started at `started` and was stopped while it ran returned within
+/// the bound `client` states ([`after_stop`]): the time since the call started is at least the
+/// time since the stop.
+pub fn returned_within(
+    label: &str,
+    k: Option<usize>,
+    client: &impl Provider,
+    grace: Option<Duration>,
+    started: Instant,
+) {
+    let elapsed = started.elapsed();
+    let bound = after_stop(client, grace);
+    assert!(
+        elapsed <= bound,
+        "{label}, stopped at request {k:?}: returned after {elapsed:?}, the bound is {bound:?}"
+    );
 }

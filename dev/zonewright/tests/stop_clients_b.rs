@@ -83,11 +83,13 @@ macro_rules! every_stop {
                 Some(k) => crate::common::stop::fire_on(mock.faults(), k, &stop),
                 None => stop.stop(),
             }
+            let started = std::time::Instant::now();
             let result = {
                 let view = zonewright::Stoppable::new(&client, stop);
                 let $p = &view;
                 $call.await
             };
+            crate::common::stop::returned_within(label, k, &client, None, started);
             crate::common::stop::judge(label, k, &result, mock.log().len(), &held(&mock), &allowed);
             let repeat = {
                 let $p = &client;
@@ -177,7 +179,7 @@ mod google_cloud {
     use zonewright::{AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome};
     use zonewright_mock::google_cloud::{GoogleCloudMock, Seed, test_key};
 
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
     use super::shared::{A_BEFORE, NAME, REC, a_after, ours, sorted};
 
     const ZONE: &str = "example.org";
@@ -191,7 +193,7 @@ mod google_cloud {
         let key = Seed::standard().key_file(&test_key().private_pem);
         let credentials: GoogleCloudCredentials =
             serde_json::from_value(json!({ "service_account_key": key })).unwrap();
-        let client = GoogleCloud::new(config, credentials, &context()).unwrap();
+        let client = GoogleCloud::new(config, credentials, &capped_context(1)).unwrap();
         // Every change is answered `pending` twice: two looks and two waits before `done`.
         mock.control().set_change_polls(2);
         mock.control()
@@ -257,7 +259,7 @@ mod hetzner {
     use zonewright::{AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome};
     use zonewright_mock::hetzner::{HetznerMock, Seed};
 
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
     use super::shared::{A_BEFORE, NAME, a_after, ours, sorted};
 
     const RR: &str = "_acme-challenge";
@@ -268,7 +270,7 @@ mod hetzner {
         config.base_url = mock.base_url();
         config.action_poll_ms = 250;
         let credentials = HetznerCredentials::new(SecretString::from("test-only-token"));
-        let client = Hetzner::new(config, credentials, &context()).unwrap();
+        let client = Hetzner::new(config, credentials, &capped_context(1)).unwrap();
         // Every action is answered `running` once: two looks and a wait between them.
         mock.control().set_action_looks(2);
         mock.control()
@@ -335,7 +337,7 @@ mod porkbun {
     use zonewright::{AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome};
     use zonewright_mock::porkbun::{PorkbunMock, Seed};
 
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
     use super::shared::{
         A_BEFORE, ALIAS, NAME, REC, a_after, a_prefixes, cname_after, ours, sorted,
     };
@@ -349,7 +351,7 @@ mod porkbun {
             SecretString::from("pk1_test-only-key"),
             SecretString::from("sk1_test-only-secret"),
         );
-        let client = Porkbun::new(config, credentials, &context()).unwrap();
+        let client = Porkbun::new(config, credentials, &capped_context(1)).unwrap();
         let control = mock.control();
         control.insert_record("example.org", NAME, "TXT", "foreign", 600);
         for value in A_BEFORE {
@@ -429,7 +431,7 @@ mod regru {
     use zonewright::{AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome};
     use zonewright_mock::regru::{RegruMock, Seed};
 
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
     use super::shared::{A_BEFORE, NAME, a_after, a_prefixes, cname_after, ours, sorted};
 
     const SUB: &str = "_acme-challenge";
@@ -440,7 +442,7 @@ mod regru {
         config.base_url = mock.base_url();
         config.min_request_interval_ms = 0;
         let credentials = RegruCredentials::new(SecretString::from("test-only-password"));
-        let client = Regru::new(config, credentials, &context()).unwrap();
+        let client = Regru::new(config, credentials, &capped_context(1)).unwrap();
         let control = mock.control();
         control.add_record("example.org", SUB, "TXT", "foreign");
         for value in A_BEFORE {
@@ -512,7 +514,7 @@ mod selectel_v2 {
     use zonewright::{AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome};
     use zonewright_mock::selectel_v2::{Seed, SelectelV2Mock};
 
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
     use super::shared::{A_BEFORE, NAME, REC, a_after, ours, sorted};
 
     async fn setup() -> (SelectelV2Mock, SelectelV2) {
@@ -522,7 +524,7 @@ mod selectel_v2 {
         config.base_url = mock.base_url();
         config.auth_url = mock.auth_url();
         let credentials = SelectelV2Credentials::new(SecretString::from("test-only-password"));
-        let client = SelectelV2::new(config, credentials, &context()).unwrap();
+        let client = SelectelV2::new(config, credentials, &capped_context(1)).unwrap();
         mock.control()
             .insert_rrset("example.org", NAME, "TXT", 60, &["\"foreign\""]);
         mock.control()
@@ -595,7 +597,7 @@ mod vk_cloud {
     use zonewright::{AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome};
     use zonewright_mock::vk_cloud::{PROJECT, Seed, VkCloudMock};
 
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
     use super::shared::{A_BEFORE, NAME, a_after, a_prefixes, cname_after, ours, sorted};
 
     const ZONE: &str = "example.org";
@@ -607,7 +609,7 @@ mod vk_cloud {
         config.dns_url = mock.dns_url();
         config.identity_url = mock.identity_url();
         let credentials = VkCloudCredentials::new(SecretString::from("test-only-password"));
-        let client = VkCloud::new(config, credentials, &context()).unwrap();
+        let client = VkCloud::new(config, credentials, &capped_context(1)).unwrap();
         let control = mock.control();
         control.insert_txt(ZONE, REL, "foreign", 300);
         for value in A_BEFORE {
@@ -693,7 +695,7 @@ mod yandex_360 {
     use zonewright::{AddOutcome, Expect, Provider, RemoveOutcome, SetOutcome};
     use zonewright_mock::yandex_360::{ORG_ID, Seed, Yandex360Mock};
 
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
     use super::shared::{
         A_BEFORE, ALIAS, NAME, REC, a_after, a_prefixes, cname_after, ours, sorted,
     };
@@ -703,7 +705,7 @@ mod yandex_360 {
         let mut config = Yandex360Config::new(ORG_ID);
         config.base_url = mock.base_url();
         let credentials = Yandex360Credentials::new(SecretString::from("test-only-token"));
-        let client = Yandex360::new(config, credentials, &context()).unwrap();
+        let client = Yandex360::new(config, credentials, &capped_context(1)).unwrap();
         let control = mock.control();
         control.insert_record("example.org", NAME, "TXT", "foreign", 300);
         for value in A_BEFORE {
@@ -795,7 +797,7 @@ mod yandex_cloud {
     use zonewright_mock::yandex_cloud::{Seed, YandexCloudMock, test_key};
 
     use super::common::stop::{Allowed, fire_on, judge};
-    use super::common::{context, dn};
+    use super::common::{capped_context, dn};
     use super::shared::{A_BEFORE, NAME, REC, a_after, ours, sorted};
 
     const ZONE: &str = "example.org";
@@ -811,7 +813,7 @@ mod yandex_cloud {
         let key = Seed::standard().authorized_key(&test_key().private_pem);
         let credentials: YandexCloudCredentials =
             serde_json::from_value(json!({ "authorized_key": key })).unwrap();
-        let client = YandexCloud::new(config, credentials, &context()).unwrap();
+        let client = YandexCloud::new(config, credentials, &capped_context(1)).unwrap();
         // Every operation is answered not done twice: two looks and two waits before it is.
         mock.control().set_operation_polls(2);
         mock.control()
@@ -928,9 +930,11 @@ mod yandex_cloud {
                     stop.stop();
                 }
             }
+            let started = std::time::Instant::now();
             let result = Stoppable::new(&client, stop)
                 .add_txt_value(&zone, &name, &ours, None)
                 .await;
+            crate::common::stop::returned_within("stop_clients_b.rs", k, &client, None, started);
             // Before the call's own write, the state the call starts from: the other writer's
             // value is there once the first write has arrived.
             let before = if k.is_some_and(|k| k >= refused) {

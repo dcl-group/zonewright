@@ -151,6 +151,8 @@ use super::records::Unstated;
 /// clients) state no rate limit of the API, so four is the client's own choice of a small
 /// number; the first record read that fails ends the read.
 pub struct Ovh {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: OvhConfig,
     /// The API.
     pub(super) api: Api,
@@ -201,6 +203,7 @@ impl Ovh {
             .code(api::error_class)
             .build()?;
         Ok(Ovh {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(
                 http,
                 settings.api,
@@ -307,9 +310,30 @@ impl Ovh {
     }
 }
 
+impl crate::admission::Admitted for Ovh {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // A single-record replacement from its delete: the delete and the create or update, each
+        // with its read after an unclear answer (`records.rs`); and the closing refresh of every
+        // write, a settling section of its own (`client.rs`).
+        crate::bounds::Timing::new(&self.admission).sections(5, 4)
+    }
+}
+
 impl Provider for Ovh {
     fn id(&self) -> ProviderId {
         ProviderId::Ovh
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Lists the account's zones, which exercises the credentials, and reports each zone as

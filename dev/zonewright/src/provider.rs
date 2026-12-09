@@ -1,8 +1,12 @@
 //! The provider trait, write preconditions, outcomes and reports (design section 2.6).
 
 use std::future::Future;
+use std::time::Duration;
 
-use crate::error::{Error, Feature, Operation};
+use crate::bounds::TimeBound;
+#[cfg(doc)]
+use crate::bounds::{Bound, Unbounded};
+use crate::error::{Error, Operation, OperationPart};
 use crate::id::ProviderId;
 use crate::meta::Capabilities;
 use crate::name::DomainName;
@@ -73,6 +77,32 @@ pub trait Provider: Send + Sync {
         &self.id().meta().capabilities
     }
 
+    /// The guaranteed upper bounds of the time of a call of `operation` at this client, under a
+    /// [`StopSignal`](crate::StopSignal) with the grace period `grace` (design section 3.7):
+    /// from the stop to the call's return ([`TimeBound::after_stop`]), and of the whole call
+    /// ([`TimeBound::whole_call`], and [`TimeBound::under_deadline`] for a call under a
+    /// deadline). Asked before a call, of any client, without naming the provider: "how long
+    /// can `add_txt_value` take here after I signal a stop?"
+    ///
+    /// The figures follow from the crate's own algorithm and the application's settings: the
+    /// context's `request_timeout` (and `connect_timeout` for RFC 2136), the client's pacing
+    /// interval, [`ContextOptions::max_concurrent_calls`](crate::ContextOptions::max_concurrent_calls)
+    /// and `grace`; not from how fast the provider answers. nic.ru's are its exact chains (the
+    /// table of design section 3.7, counted strictly: a token exchange inside every request and
+    /// the longest stated waits); every other client's follow the general formula. A bound that
+    /// does not follow from the settings is [`Bound::Unbounded`] with the reason, for example
+    /// [`Unbounded::NoConcurrencyCap`] after a stop at a client that paces or exchanges tokens
+    /// and settles, while no cap is set.
+    ///
+    /// The bound holds for a call made through [`Stoppable`](crate::Stoppable) (the stop is not
+    /// observed otherwise) whose future is polled until it returns. The default, for an
+    /// implementation outside the crate, is [`TimeBound::NOT_STATED`]; every client of the crate,
+    /// [`AnyProvider`](crate::AnyProvider) and `Stoppable` give their own.
+    fn time_bound(&self, operation: Operation, grace: Option<Duration>) -> TimeBound {
+        let _ = (operation, grace);
+        TimeBound::NOT_STATED
+    }
+
     /// Verifies the credentials and reports, for each zone, whether it is visible and usable.
     ///
     /// `zones` is anything that yields zone names by reference: `[&zone]` for one zone, a slice
@@ -104,8 +134,8 @@ pub trait Provider: Send + Sync {
 
     /// `list_rrsets` in the given TXT reading; every TXT rrset of a kept listing is of the kept
     /// reading ([`RrSet::txt_boundaries`]). [`TxtBoundaries::Joined`] is `list_rrsets`.
-    /// [`TxtBoundaries::Kept`] is [`Error::Unsupported`] (operation `ListRrsets`, feature
-    /// [`Feature::TxtBoundariesKept`]) before any request where
+    /// [`TxtBoundaries::Kept`] is [`Error::Unsupported`] (operation `ListRrsets`, part
+    /// [`OperationPart::TxtBoundariesKept`]) before any request where
     /// [`Capabilities::txt_boundaries`] is not
     /// [`TxtBoundarySupport::Kept`](crate::TxtBoundarySupport::Kept).
     ///
@@ -143,8 +173,8 @@ pub trait Provider: Send + Sync {
 
     /// `get_rrset` in the given TXT reading. [`TxtBoundaries::Kept`] returns a TXT rrset whose
     /// records are the character-strings the provider stores ([`CharacterStrings`]), of the kept
-    /// reading, and is [`Error::Unsupported`] (operation `GetRrset`, feature
-    /// [`Feature::TxtBoundariesKept`]) before any request where
+    /// reading, and is [`Error::Unsupported`] (operation `GetRrset`, part
+    /// [`OperationPart::TxtBoundariesKept`]) before any request where
     /// [`Capabilities::txt_boundaries`] is not
     /// [`TxtBoundarySupport::Kept`](crate::TxtBoundarySupport::Kept). For a type other than
     /// TXT, `Kept` reads as `Joined`, which is `get_rrset`.
@@ -174,7 +204,7 @@ pub trait Provider: Send + Sync {
     ///
     /// The reading of TXT data is the reading of `rrset` ([`RrSet::txt_boundaries`]): a set of
     /// the kept reading is written string by string and compared so, and is
-    /// [`Error::Unsupported`] (feature [`Feature::TxtBoundariesKept`]) before any request where
+    /// [`Error::Unsupported`] (part [`OperationPart::TxtBoundariesKept`]) before any request where
     /// [`Capabilities::txt_boundaries`] is not
     /// [`TxtBoundarySupport::Kept`](crate::TxtBoundarySupport::Kept); an `Expect::Matches` set
     /// of the other reading is `Error::InvalidInput` before any request. A write of the joined
@@ -182,7 +212,7 @@ pub trait Provider: Send + Sync {
     ///
     /// The NS rrset at the zone apex (`rrset.name()` equal to `zone`) is written only where
     /// [`Capabilities::apex_ns`] allows it, and only under `Expect::Matches`: elsewhere
-    /// [`Error::Unsupported`] (feature [`Feature::ApexNs`]), with `Expect::Any` or
+    /// [`Error::Unsupported`] (part [`OperationPart::ApexNs`]), with `Expect::Any` or
     /// `Expect::Absent` `Error::InvalidInput`, both before any request. The apex NS set says which
     /// servers answer for the zone: a wrong set can make the zone unreachable, and the crate does
     /// not compare it with the delegation in the parent zone. The SOA rrset is never written
@@ -311,7 +341,7 @@ pub trait Provider: Send + Sync {
     ///
     /// Before any request: [`Error::Unsupported`] (operation `UpdateSoa`) where
     /// [`Capabilities::update_soa`] is false; `Error::Unsupported` with
-    /// [`Feature::SoaField`] for a named field outside [`Capabilities::soa_fields`];
+    /// [`OperationPart::SoaField`] for a named field outside [`Capabilities::soa_fields`];
     /// `Error::InvalidInput` for an empty update, a TTL the provider does not accept, a value
     /// outside a bound the provider documents, a root or wildcard zone. A field in
     /// [`Capabilities::soa_fields_by_plan`] that the account's plan does not allow is refused by
@@ -376,13 +406,13 @@ pub trait Provider: Send + Sync {
 }
 
 /// The refusal of the kept reading by a default body: `Unsupported` of `operation`, with the
-/// feature where the operation itself is offered.
+/// part where the operation itself is offered.
 fn kept_refused<P: Provider + ?Sized>(client: &P, operation: Operation) -> Error {
-    let feature = client
+    let part = client
         .capabilities()
         .supports(operation)
-        .then_some(Feature::TxtBoundariesKept);
-    Error::unsupported_for(client.id(), operation, feature)
+        .then_some(OperationPart::TxtBoundariesKept);
+    Error::unsupported_for(client.id(), operation, part)
 }
 
 /// Precondition of a write, evaluated against the rrset as it is at the provider.

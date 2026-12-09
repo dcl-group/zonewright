@@ -27,7 +27,7 @@ use zonewright_mock::Fault;
 use zonewright_mock::nicru::{NicruMock, Seed};
 
 use common::stop::fire_on;
-use common::{context, dn};
+use common::{capped_context, dn};
 
 const NAME: &str = "_acme-challenge.example.org";
 const REL: &str = "_acme-challenge";
@@ -64,7 +64,7 @@ async fn setup_with(request_timeout: Option<Duration>) -> (NicruMock, Nicru) {
             options.request_timeout = request_timeout;
             Context::new(options).unwrap()
         }
-        None => context(),
+        None => capped_context(1),
     };
     let client = Nicru::new(config, credentials, &ctx).unwrap();
     (mock, client)
@@ -197,9 +197,11 @@ async fn nicru_txt_operations_stop_at_every_safe_point_and_leave_nothing_staged(
             Some(k) => fire_on(mock.faults(), k, &stop),
             None => stop.stop(),
         }
+        let started = std::time::Instant::now();
         let result = Stoppable::new(&client, stop)
             .add_txt_value(&zone, &name, &ours, None)
             .await;
+        crate::common::stop::returned_within("nicru_stop.rs", k, &client, None, started);
         // A stop that arrives with the edit or the commit in flight is inside the settling
         // section: the call completes.
         if k.is_some_and(|k| k >= 3) {
@@ -246,9 +248,11 @@ async fn nicru_txt_operations_stop_at_every_safe_point_and_leave_nothing_staged(
             Some(k) => fire_on(mock.faults(), k, &stop),
             None => stop.stop(),
         }
+        let started = std::time::Instant::now();
         let result = Stoppable::new(&client, stop)
             .remove_txt_value(&zone, &name, &ours)
             .await;
+        crate::common::stop::returned_within("nicru_stop.rs", k, &client, None, started);
         let held = published_txt(&mock);
         if held == half {
             // The first deletion was committed and the stop came before the second.
@@ -328,9 +332,11 @@ async fn nicru_record_level_stop_rolls_back_its_own_edits() {
             Some(k) => fire_on(mock.faults(), k, &stop),
             None => stop.stop(),
         }
+        let started = std::time::Instant::now();
         let result = Stoppable::new(&client, stop)
             .set_rrset(&zone, &wanted, Expect::Any)
             .await;
+        crate::common::stop::returned_within("nicru_stop.rs", k, &client, None, started);
         let held = published_a(&mock);
         if let Err(e) = &result {
             // Stopped between two edits: the edits are rolled back, and the call says that
@@ -751,7 +757,7 @@ async fn nicru_a_cname_replacement_cut_by_the_grace_period_is_unsettled_not_lost
 async fn nicru_a_grace_cut_before_the_leftover_commit_keeps_its_mark() {
     let seed = Seed::standard();
     let mock = NicruMock::start(seed.clone()).await;
-    let ctx = context();
+    let ctx = capped_context(1);
     let client_with_pacing = |ms: u64| {
         let mut config = NicruConfig::new(seed.username.clone());
         config.base_url = mock.base_url();

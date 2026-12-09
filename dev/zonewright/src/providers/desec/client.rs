@@ -49,6 +49,8 @@ use super::config::{self, DesecConfig, DesecCredentials};
 ///
 /// The zone name is the key of every path, so there are no zone identifiers to cache.
 pub struct Desec {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: DesecConfig,
     /// The API.
     pub(super) api: Api,
@@ -94,6 +96,7 @@ impl Desec {
             .message(api::error_message)
             .build()?;
         Ok(Desec {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(http, settings.api, settings.write_interval),
             locks: ctx.locks().clone(),
             ttl: settings.ttl,
@@ -127,9 +130,29 @@ impl Desec {
     }
 }
 
+impl crate::admission::Admitted for Desec {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        crate::bounds::Timing::new(&self.admission).paced(std::time::Duration::from_millis(
+            self.config.min_write_interval_ms,
+        ))
+    }
+}
+
 impl Provider for Desec {
     fn id(&self) -> ProviderId {
         ProviderId::Desec
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Reads the first page of the domain listing, which verifies the token, and looks every

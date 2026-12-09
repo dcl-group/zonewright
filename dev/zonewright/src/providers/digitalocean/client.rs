@@ -101,6 +101,8 @@ use super::config::{self, DigitalOceanConfig, DigitalOceanCredentials};
 /// an empty value, a value with parameters (`ca.example.net; account=1`), and an `issue` or
 /// `issuewild` value that is not a domain name or ends with a dot.
 pub struct DigitalOcean {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: DigitalOceanConfig,
     /// The API.
     pub(super) api: Api,
@@ -155,6 +157,7 @@ impl DigitalOcean {
             .code(api::error_code)
             .build()?;
         Ok(DigitalOcean {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(http, settings.api),
             locks: ctx.locks().clone(),
             ttl: settings.ttl,
@@ -181,9 +184,29 @@ impl DigitalOcean {
     }
 }
 
+impl crate::admission::Admitted for DigitalOcean {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // A single-record replacement from its delete: the delete with its read after a `404`, and
+        // the create or update (`records.rs`).
+        crate::bounds::Timing::new(&self.admission).sections(3, 3)
+    }
+}
+
 impl Provider for DigitalOcean {
     fn id(&self) -> ProviderId {
         ProviderId::DigitalOcean
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Reads the account, which exercises the token on every call, and looks every zone up

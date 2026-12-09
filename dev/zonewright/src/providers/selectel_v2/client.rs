@@ -86,6 +86,8 @@ const AMBIGUOUS_FOREIGN: &str = "the API lists several zones of this name and th
 /// on the name is [`Error::Config`] and `check` reports the zone as not found with the reason:
 /// the client never picks one of them.
 pub struct SelectelV2 {
+    /// The client's place under the context's cap on calls at a time (`crate::admission`).
+    admission: crate::admission::Admission,
     config: SelectelV2Config,
     /// The API.
     pub(super) api: Api,
@@ -148,6 +150,7 @@ impl SelectelV2 {
             password,
         )?;
         Ok(SelectelV2 {
+            admission: crate::admission::Admission::new(ctx),
             api: Api::new(http, settings.api, keystone),
             zones: ZoneCache::new(),
             locks: ctx.locks().clone(),
@@ -275,9 +278,28 @@ enum Lookup {
     Ambiguous(&'static str),
 }
 
+impl crate::admission::Admitted for SelectelV2 {
+    fn admission(&self) -> &crate::admission::Admission {
+        &self.admission
+    }
+
+    fn timing(&self) -> crate::bounds::Timing {
+        // No settling section: the token exchanges do not reach the bound after a stop.
+        crate::bounds::Timing::new(&self.admission).tokens()
+    }
+}
+
 impl Provider for SelectelV2 {
     fn id(&self) -> ProviderId {
         ProviderId::SelectelV2
+    }
+
+    fn time_bound(
+        &self,
+        operation: crate::Operation,
+        grace: Option<std::time::Duration>,
+    ) -> crate::TimeBound {
+        crate::bounds::time_bound(crate::admission::Admitted::timing(self), operation, grace)
     }
 
     /// Obtains a token (which verifies the credentials) and looks every zone up afresh. A zone

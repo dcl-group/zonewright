@@ -37,7 +37,7 @@ use zonewright_mock::Fault;
 use zonewright_mock::timeweb_cloud::{Seed, TimewebCloudMock};
 
 use common::stop::{Allowed, completes_from, judge};
-use common::{context, dn};
+use common::{capped_context, dn};
 
 const ZONE: &str = "example.org";
 const NAME: &str = "_acme-challenge.example.org";
@@ -117,7 +117,7 @@ async fn prepare(values: &[&str], cnames: &[&str]) -> (TimewebCloudMock, Timeweb
     let client = TimewebCloud::new(
         config,
         TimewebCloudCredentials::new(SecretString::from("test-only-token")),
-        &context(),
+        &capped_context(1),
     )
     .unwrap();
     let control = mock.control();
@@ -218,7 +218,9 @@ async fn every_safe_point(label: &str, call: &Call, values: &[&str], cnames: &[&
         if k.is_none() {
             stop.stop();
         }
+        let started = std::time::Instant::now();
         let result = call.run(&Stoppable::new(&client, stop)).await;
+        crate::common::stop::returned_within("stop_timeweb_cloud.rs", k, &client, None, started);
         let held = state(&mock);
         if judge(label, k, &result, mock.log().len(), &held, &allowed) {
             stopped += 1;

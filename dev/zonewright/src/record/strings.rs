@@ -223,6 +223,16 @@ pub enum TxtBoundaries {
 }
 
 impl TxtBoundaries {
+    /// Stable snake_case identifier: `"joined"` or `"kept"`, the value a stored kept
+    /// [`RrSet`](crate::RrSet) carries under `txt_boundaries`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TxtBoundaries::Joined => "joined",
+            TxtBoundaries::Kept => "kept",
+        }
+    }
+
     /// The reading in which an operation on `rtype` reads: `Kept` only for TXT, every other type
     /// is read as `Joined` whatever was asked.
     pub(crate) fn for_type(self, rtype: RecordType) -> TxtBoundaries {
@@ -404,5 +414,7 @@ mod tests {
             TxtBoundaries::Joined
         );
         assert_eq!(TxtBoundaries::default(), TxtBoundaries::Joined);
+        assert_eq!(TxtBoundaries::Joined.as_str(), "joined");
+        assert_eq!(TxtBoundaries::Kept.as_str(), "kept");
     }
 }

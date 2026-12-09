@@ -220,7 +220,15 @@ mod harness {
             if k.is_none() {
                 stop.stop();
             }
+            let started = std::time::Instant::now();
             let result = call.run(&Stoppable::new(&setup.client, stop)).await;
+            crate::common::stop::returned_within(
+                "stop_clients_a.rs",
+                k,
+                &setup.client,
+                None,
+                started,
+            );
             let held = (setup.state)();
             if judge(label, k, &result, setup.mock.log().len(), &held, &allowed) {
                 stopped += 1;
@@ -257,7 +265,7 @@ mod azure_dns {
     use zonewright::providers::azure_dns::{AzureDns, AzureDnsConfig, AzureDnsCredentials};
     use zonewright_mock::azure_dns::{AzureDnsMock, Seed};
 
-    use super::common::context;
+    use super::common::capped_context;
     use super::harness::{Call, NAME, Probe, REC, Setup, every_safe_point, lines, two_members};
 
     async fn prepare(_: Probe, txt: serde_json::Value) -> Setup<AzureDnsMock, AzureDns> {
@@ -274,7 +282,7 @@ mod azure_dns {
         let client = AzureDns::new(
             config,
             AzureDnsCredentials::new(SecretString::from("test-only-secret")),
-            &context(),
+            &capped_context(1),
         )
         .unwrap();
         let control = mock.control().clone();
@@ -326,7 +334,7 @@ mod beget {
     use zonewright::providers::beget::{Beget, BegetConfig, BegetCredentials};
     use zonewright_mock::beget::{BegetMock, Seed};
 
-    use super::common::context;
+    use super::common::capped_context;
     use super::harness::{Call, NAME, Probe, Setup, every_safe_point, lines};
 
     async fn prepare(_: Probe, values: &[&str]) -> Setup<BegetMock, Beget> {
@@ -337,7 +345,7 @@ mod beget {
         let client = Beget::new(
             config,
             BegetCredentials::new(SecretString::from("test-only-password")),
-            &context(),
+            &capped_context(1),
         )
         .unwrap();
         let control = mock.control().clone();
@@ -380,7 +388,7 @@ mod cloud_ru {
     use zonewright::providers::cloud_ru::{CloudRu, CloudRuConfig, CloudRuCredentials};
     use zonewright_mock::cloud_ru::{CloudRuMock, Seed};
 
-    use super::common::context;
+    use super::common::capped_context;
     use super::harness::{
         Call, NAME, Probe, REC, Setup, ZONE, every_safe_point, lines, two_members,
     };
@@ -397,7 +405,7 @@ mod cloud_ru {
         let client = CloudRu::new(
             config,
             CloudRuCredentials::new(SecretString::from(seed.secret.clone())),
-            &context(),
+            &capped_context(1),
         )
         .unwrap();
         let control = mock.control().clone();
@@ -446,7 +454,7 @@ mod digitalocean {
     };
     use zonewright_mock::digitalocean::{DigitalOceanMock, Seed};
 
-    use super::common::context;
+    use super::common::capped_context;
     use super::harness::{
         ALIAS, Call, NAME, Probe, REC, Setup, ZONE, cname, every_safe_point, lines, two_members,
     };
@@ -458,7 +466,7 @@ mod digitalocean {
         let client = DigitalOcean::new(
             config,
             DigitalOceanCredentials::new(SecretString::from("test-only-token")),
-            &context(),
+            &capped_context(1),
         )
         .unwrap();
         let control = mock.control().clone();
@@ -510,7 +518,7 @@ mod dnsimple {
     use zonewright::providers::dnsimple::{Dnsimple, DnsimpleConfig, DnsimpleCredentials};
     use zonewright_mock::dnsimple::{DnsimpleMock, Seed};
 
-    use super::common::context;
+    use super::common::capped_context;
     use super::harness::{
         ALIAS, Call, NAME, Probe, REC, Setup, ZONE, cname, every_safe_point, lines, two_members,
     };
@@ -522,7 +530,7 @@ mod dnsimple {
         let client = Dnsimple::new(
             config,
             DnsimpleCredentials::new(SecretString::from("test-only-token")),
-            &context(),
+            &capped_context(1),
         )
         .unwrap();
         let control = mock.control().clone();
@@ -571,7 +579,7 @@ mod gandi {
     use zonewright::providers::gandi::{Gandi, GandiConfig, GandiCredentials};
     use zonewright_mock::gandi::{GandiMock, Seed};
 
-    use super::common::context;
+    use super::common::capped_context;
     use super::harness::{Call, Probe, Setup, ZONE, every_safe_point, lines, two_members};
 
     async fn prepare(_: Probe, values: &[&str]) -> Setup<GandiMock, Gandi> {
@@ -581,7 +589,7 @@ mod gandi {
         let client = Gandi::new(
             config,
             GandiCredentials::new(SecretString::from("test-only-token")),
-            &context(),
+            &capped_context(1),
         )
         .unwrap();
         let control = mock.control().clone();
@@ -641,7 +649,7 @@ macro_rules! gcore_family {
             use zonewright_mock::Fault;
             use zonewright_mock::$mock_module::{Record, Seed, $mock};
 
-            use super::common::context;
+            use super::common::capped_context;
             use super::harness::{
                 Call, NAME, Probe, REC, Setup, ZONE, every_safe_point, lines, two_members,
             };
@@ -657,7 +665,7 @@ macro_rules! gcore_family {
                 let client = $client::new(
                     config,
                     $credentials::new(SecretString::from("test-only-token")),
-                    &context(),
+                    &capped_context(1),
                 )
                 .unwrap();
                 let control = mock.control().clone();
