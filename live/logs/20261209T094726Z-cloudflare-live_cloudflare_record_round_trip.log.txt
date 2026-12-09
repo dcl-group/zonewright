@@ -1,0 +1,161 @@
+# date:     2026-12-09T09:47:26Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: cloudflare
+# test:     live_cloudflare_record_round_trip
+# command:  cargo test -p zonewright --features cloudflare,inspector --test cloudflare -- --ignored --exact live_cloudflare_record_round_trip --nocapture --test-threads=1
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.44s
+     Running tests/cloudflare.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/6b3288309279fe3a/out/cloudflare-6b3288309279fe3a)
+
+running 1 test
+test live_cloudflare_record_round_trip ... live: run: commit c8025ce7e358 tree clean
+live: record_round_trip: writes at _zw-live-b2d5470632b64fad.<zone>.
+2026-12-09T09:47:27.037796Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones" status=200 attempt=1 elapsed_ms=470
+2026-12-09T09:47:27.340659Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=302
+2026-12-09T09:47:27.638123Z DEBUG zonewright::http: provider request provider="cloudflare" method="POST" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=297
+2026-12-09T09:47:27.933674Z DEBUG zonewright::http: provider request provider="cloudflare" method="POST" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=295
+2026-12-09T09:47:27.933819Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="set_rrset" zone="<zone>." name="_zw-live-b2d5470632b64fad.<zone>." rtype=A outcome="ok" elapsed_ms=1367
+2026-12-09T09:47:28.266656Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=332
+2026-12-09T09:47:28.266880Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="get_rrset" zone="<zone>." name="_zw-live-b2d5470632b64fad.<zone>." rtype=A outcome="ok" elapsed_ms=333
+2026-12-09T09:47:28.319575Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=52
+2026-12-09T09:47:28.373920Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=54
+2026-12-09T09:47:28.374656Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=54
+2026-12-09T09:47:28.427649Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=52
+2026-12-09T09:47:28.427734Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=52
+2026-12-09T09:47:28.427799Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=52
+2026-12-09T09:47:28.427893Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=52
+2026-12-09T09:47:28.427956Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=52
+2026-12-09T09:47:28.428016Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=53
+2026-12-09T09:47:34.189508Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=55
+2026-12-09T09:47:34.189716Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=55
+2026-12-09T09:47:34.189831Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=56
+2026-12-09T09:47:34.190381Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=56
+2026-12-09T09:47:34.190466Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=56
+2026-12-09T09:47:34.191371Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=57
+live: dns: _zw-live-b2d5470632b64fad.<zone>. A is Exact([RecordData("192.0.2.1"), RecordData("192.0.2.2")]) at every name server after 5.816646387s (2 rounds)
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.816646387s) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")], served_txt: [] }] not_asked=None
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.816646387s) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")], served_txt: [] }] not_asked=None
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.816646387s) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")], served_txt: [] }] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.816646387s) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")], served_txt: [] }] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.816646387s) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")], served_txt: [] }] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.816646387s) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")], served_txt: [] }] not_asked=None
+2026-12-09T09:47:34.499831Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=308
+2026-12-09T09:47:34.500159Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="set_rrset" zone="<zone>." name="_zw-live-b2d5470632b64fad.<zone>." rtype=A outcome="ok" elapsed_ms=308
+2026-12-09T09:47:34.783215Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=282
+2026-12-09T09:47:35.106231Z DEBUG zonewright::http: provider request provider="cloudflare" method="POST" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=322
+2026-12-09T09:47:35.452604Z DEBUG zonewright::http: provider request provider="cloudflare" method="DELETE" path="/client/v4/zones/<id>/dns_records/<id>" status=200 attempt=1 elapsed_ms=346
+2026-12-09T09:47:35.452710Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="set_rrset" zone="<zone>." name="_zw-live-b2d5470632b64fad.<zone>." rtype=A outcome="ok" elapsed_ms=952
+2026-12-09T09:47:35.764264Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=311
+2026-12-09T09:47:35.764477Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="get_rrset" zone="<zone>." name="_zw-live-b2d5470632b64fad.<zone>." rtype=A outcome="ok" elapsed_ms=311
+2026-12-09T09:47:35.820320Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=55
+2026-12-09T09:47:35.873632Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=53
+2026-12-09T09:47:35.875995Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=55
+2026-12-09T09:47:35.928565Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=52
+2026-12-09T09:47:35.928666Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=52
+2026-12-09T09:47:35.928741Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=52
+2026-12-09T09:47:35.928848Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=52
+2026-12-09T09:47:35.929444Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=53
+2026-12-09T09:47:35.929949Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=53
+2026-12-09T09:47:41.256232Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=54
+2026-12-09T09:47:41.256811Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=55
+2026-12-09T09:47:41.256893Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=55
+2026-12-09T09:47:41.256967Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=55
+2026-12-09T09:47:41.257304Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=55
+2026-12-09T09:47:41.258076Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=56
+live: dns: _zw-live-b2d5470632b64fad.<zone>. A is Exact([RecordData("192.0.2.2"), RecordData("192.0.2.3")]) at every name server after 5.382013638s (2 rounds)
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.382013638s) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.382013638s) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.382013638s) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.382013638s) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.382013638s) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.382013638s) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+2026-12-09T09:47:41.599965Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=341
+2026-12-09T09:47:41.889226Z DEBUG zonewright::http: provider request provider="cloudflare" method="POST" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=289
+2026-12-09T09:47:41.889411Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="set_rrset" zone="<zone>." name="_zw-live-b2d5470632b64fad.<zone>." rtype=TXT outcome="ok" elapsed_ms=631
+2026-12-09T09:47:42.218680Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=329
+2026-12-09T09:47:42.219382Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=329
+2026-12-09T09:47:42.273424Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=53
+2026-12-09T09:47:42.326389Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=52
+2026-12-09T09:47:42.326496Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=52
+2026-12-09T09:47:42.379091Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=52
+2026-12-09T09:47:42.379203Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=52
+2026-12-09T09:47:42.379515Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=52
+2026-12-09T09:47:42.380307Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=53
+2026-12-09T09:47:42.380443Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=53
+2026-12-09T09:47:42.381304Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=54
+2026-12-09T09:47:46.905830Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=58
+2026-12-09T09:47:46.906055Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=58
+2026-12-09T09:47:46.906384Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=58
+2026-12-09T09:47:46.907087Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=59
+2026-12-09T09:47:46.907749Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=60
+2026-12-09T09:47:46.909171Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=61
+live: dns: _zw-live-b2d5470632b64fad.<zone>. TXT is Exact([RecordData("\"zw live record\"")]) at every name server after 4.582615052s (2 rounds)
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(4.582615052s) answers=[Records { ttl: Ttl(60), records: [RecordData("\"zw live record\"")], served_txt: [TxtStrings { value: RecordData("\"zw live record\""), lengths: [14] }] }] not_asked=None
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(4.582615052s) answers=[Records { ttl: Ttl(60), records: [RecordData("\"zw live record\"")], served_txt: [TxtStrings { value: RecordData("\"zw live record\""), lengths: [14] }] }] not_asked=None
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(4.582615052s) answers=[Records { ttl: Ttl(60), records: [RecordData("\"zw live record\"")], served_txt: [TxtStrings { value: RecordData("\"zw live record\""), lengths: [14] }] }] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(4.582615052s) answers=[Records { ttl: Ttl(60), records: [RecordData("\"zw live record\"")], served_txt: [TxtStrings { value: RecordData("\"zw live record\""), lengths: [14] }] }] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(4.582615052s) answers=[Records { ttl: Ttl(60), records: [RecordData("\"zw live record\"")], served_txt: [TxtStrings { value: RecordData("\"zw live record\""), lengths: [14] }] }] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(4.582615052s) answers=[Records { ttl: Ttl(60), records: [RecordData("\"zw live record\"")], served_txt: [TxtStrings { value: RecordData("\"zw live record\""), lengths: [14] }] }] not_asked=None
+2026-12-09T09:47:47.182427Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=273
+2026-12-09T09:47:47.462767Z DEBUG zonewright::http: provider request provider="cloudflare" method="DELETE" path="/client/v4/zones/<id>/dns_records/<id>" status=200 attempt=1 elapsed_ms=280
+2026-12-09T09:47:47.770555Z DEBUG zonewright::http: provider request provider="cloudflare" method="DELETE" path="/client/v4/zones/<id>/dns_records/<id>" status=200 attempt=1 elapsed_ms=307
+2026-12-09T09:47:47.770653Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="delete_rrset" zone="<zone>." name="_zw-live-b2d5470632b64fad.<zone>." rtype=A outcome="ok" elapsed_ms=861
+2026-12-09T09:47:48.079884Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=309
+2026-12-09T09:47:48.080012Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="get_rrset" zone="<zone>." name="_zw-live-b2d5470632b64fad.<zone>." rtype=A outcome="ok" elapsed_ms=309
+2026-12-09T09:47:48.146862Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=66
+2026-12-09T09:47:48.210623Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=63
+2026-12-09T09:47:48.210808Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=63
+2026-12-09T09:47:48.274066Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=63
+2026-12-09T09:47:48.274167Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=63
+2026-12-09T09:47:48.274922Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=63
+2026-12-09T09:47:48.275005Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=63
+2026-12-09T09:47:48.275109Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=64
+2026-12-09T09:47:48.275439Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=64
+2026-12-09T09:47:54.161940Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nodata" duration_ms=67
+2026-12-09T09:47:54.162031Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nodata" duration_ms=67
+2026-12-09T09:47:54.162656Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nodata" duration_ms=67
+2026-12-09T09:47:54.163379Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nodata" duration_ms=68
+2026-12-09T09:47:54.163812Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nodata" duration_ms=69
+2026-12-09T09:47:54.165050Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nodata" duration_ms=70
+live: dns: _zw-live-b2d5470632b64fad.<zone>. A is Exact([]) at every name server after 5.954188017s (2 rounds)
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.954188017s) answers=[NoData] not_asked=None
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.954188017s) answers=[NoData] not_asked=None
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.954188017s) answers=[NoData] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.954188017s) answers=[NoData] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.954188017s) answers=[NoData] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(5.954188017s) answers=[NoData] not_asked=None
+2026-12-09T09:47:54.486563Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=321
+2026-12-09T09:47:54.788758Z DEBUG zonewright::http: provider request provider="cloudflare" method="DELETE" path="/client/v4/zones/<id>/dns_records/<id>" status=200 attempt=1 elapsed_ms=301
+2026-12-09T09:47:54.788856Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="delete_rrset" zone="<zone>." name="_zw-live-b2d5470632b64fad.<zone>." rtype=TXT outcome="ok" elapsed_ms=623
+2026-12-09T09:47:54.846400Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=57
+2026-12-09T09:47:54.902273Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=55
+2026-12-09T09:47:54.905468Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=58
+2026-12-09T09:47:54.965212Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=59
+2026-12-09T09:47:54.965577Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=59
+2026-12-09T09:47:54.965700Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=60
+2026-12-09T09:47:54.965799Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=59
+2026-12-09T09:47:54.965965Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=60
+2026-12-09T09:47:54.970070Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=64
+2026-12-09T09:47:59.627093Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=52
+2026-12-09T09:47:59.627331Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=53
+2026-12-09T09:47:59.628142Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=53
+2026-12-09T09:47:59.628232Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=54
+2026-12-09T09:47:59.628469Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=54
+2026-12-09T09:47:59.629380Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=55
+live: dns: _zw-live-b2d5470632b64fad.<zone>. TXT is Exact([]) at every name server after 4.723860966s (2 rounds)
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(4.723860966s) answers=[NxDomain] not_asked=None
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(4.723860966s) answers=[NxDomain] not_asked=None
+  Some(TargetName("carol.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(4.723860966s) answers=[NxDomain] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(4.723860966s) answers=[NxDomain] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(4.723860966s) answers=[NxDomain] not_asked=None
+  Some(TargetName("hasslo.ns.cloudflare.com.")) Some(<ip>:53): satisfied=true after=Some(4.723860966s) answers=[NxDomain] not_asked=None
+2026-12-09T09:47:59.942078Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=312
+2026-12-09T09:47:59.942202Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="delete_rrset" zone="<zone>." name="_zw-live-b2d5470632b64fad.<zone>." rtype=A outcome="ok" elapsed_ms=312
+2026-12-09T09:48:00.257608Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=315
+2026-12-09T09:48:00.257759Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="delete_rrset" zone="<zone>." name="_zw-live-b2d5470632b64fad.<zone>." rtype=TXT outcome="ok" elapsed_ms=315
+live: record_round_trip: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 79 filtered out; finished in 33.69s
+
+# exit:     0

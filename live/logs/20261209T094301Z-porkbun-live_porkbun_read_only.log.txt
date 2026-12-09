@@ -1,0 +1,29 @@
+# date:     2026-12-09T09:43:01Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: porkbun
+# test:     live_porkbun_read_only
+# command:  cargo test -p zonewright --features porkbun,inspector --test porkbun -- --ignored --exact live_porkbun_read_only --nocapture --test-threads=1
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 19s
+     Running tests/porkbun.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/a7024cd87f835550/out/porkbun-a7024cd87f835550)
+
+running 1 test
+test live_porkbun_read_only ... live: run: commit c8025ce7e358 tree clean
+2026-12-09T09:44:22.128931Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/ping" status=200 attempt=1 elapsed_ms=1260
+2026-12-09T09:44:22.568117Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/domain/listAll" status=200 attempt=1 elapsed_ms=438
+2026-12-09T09:44:22.570525Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="check" zones=1 outcome="ok" elapsed_ms=1701
+live: read_only: the check sent 2 requests
+live: read_only: check: credentials_verified=true zone found=true detail=None
+2026-12-09T09:44:23.581420Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/domain/listAll" status=200 attempt=1 elapsed_ms=450
+2026-12-09T09:44:23.581730Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="list_zones" outcome="ok" elapsed_ms=1011
+live: read_only: the zone listing holds 5 zones, 1 requests
+2026-12-09T09:44:24.597972Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=464
+2026-12-09T09:44:24.598375Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=1016
+live: read_only: the record listing holds 1 rrsets (4 records), 0 skipped, 1 requests
+live: read_only: rrsets by type: {"NS": 1}
+live: read_only: 4 requests in all
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 59 filtered out; finished in 3.74s
+
+# exit:     0

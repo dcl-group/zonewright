@@ -1,0 +1,83 @@
+# date:     2026-12-09T09:44:22Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: digitalocean
+# test:     live_digitalocean_probes
+# command:  cargo test -p zonewright --features digitalocean,inspector --test digitalocean -- --ignored --exact live_digitalocean_probes --nocapture --test-threads=1
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 03s
+     Running tests/digitalocean.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/1a00725b22de0747/out/digitalocean-1a00725b22de0747)
+
+running 1 test
+test live_digitalocean_probes ... live: run: commit c8025ce7e358 tree clean
+live: probes: writes at v6.zwlive-a81984530455dfc0.<zone>.
+live: probes: writes at sub.zwlive-a81984530455dfc0.<zone>.
+live: probes: writes at ttl-min.zwlive-a81984530455dfc0.<zone>.
+live: probes: writes at ttl-max.zwlive-a81984530455dfc0.<zone>.
+2026-12-09T09:46:27.047482Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/account" status=200 attempt=1 elapsed_ms=441
+2026-12-09T09:46:27.278298Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/zw-live-5e56498f3d48686c.invalid" status=404 attempt=1 elapsed_ms=230
+2026-12-09T09:46:27.278378Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="check" zones=1 outcome="ok" elapsed_ms=672
+live: probes: check of a zone the account does not hold: Ok(CheckReport { credentials_verified: true, zones: [ZoneCheck { zone: DomainName("zw-live-5e56498f3d48686c.invalid."), found: false, detail: None }] })
+live: probes: missing zone sent Sent { method: "GET", path: "/v2/account", status: Some(200) }
+live: probes: missing zone sent Sent { method: "GET", path: "/v2/domains/zw-live-5e56498f3d48686c.invalid", status: Some(404) }
+2026-12-09T09:46:27.626808Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/zw-live-5e56498f3d48686c.invalid/records" status=404 attempt=1 elapsed_ms=348
+2026-12-09T09:46:27.626890Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="get_rrset" zone="zw-live-5e56498f3d48686c.invalid." name="zw-live-5e56498f3d48686c.invalid." rtype=A outcome="zone_not_found" elapsed_ms=348
+live: probes: read in a zone the account does not hold: Err(ZoneNotFound { zone: DomainName("zw-live-5e56498f3d48686c.invalid."), maybe_applied: false })
+live: probes: missing zone read sent Sent { method: "GET", path: "/v2/domains/zw-live-5e56498f3d48686c.invalid/records", status: Some(404) }
+2026-12-09T09:46:27.882905Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=255
+2026-12-09T09:46:28.108349Z DEBUG zonewright::http: provider request provider="digitalocean" method="POST" path="/v2/domains/<zone>/records" status=201 attempt=1 elapsed_ms=225
+2026-12-09T09:46:28.108445Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="set_rrset" zone="<zone>." name="v6.zwlive-a81984530455dfc0.<zone>." rtype=AAAA outcome="ok" elapsed_ms=481
+live: probes: a create of AAAA gave Ok(Created)
+live: probes: AAAA sent Sent { method: "GET", path: "/v2/domains/<zone>/records", status: Some(200) }
+live: probes: AAAA sent Sent { method: "POST", path: "/v2/domains/<zone>/records", status: Some(201) }
+2026-12-09T09:46:28.430834Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=322
+2026-12-09T09:46:28.431014Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="get_rrset" zone="<zone>." name="v6.zwlive-a81984530455dfc0.<zone>." rtype=AAAA outcome="ok" elapsed_ms=322
+live: probes: AAAA reads back as Some(RrSet { name: DomainName("v6.zwlive-a81984530455dfc0.<zone>."), rtype: RecordType(AAAA), ttl: Some(Explicit(Ttl(30))), records: [RecordData("2001:db8::10")] })
+2026-12-09T09:46:28.746291Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=315
+2026-12-09T09:46:29.066458Z DEBUG zonewright::http: provider request provider="digitalocean" method="POST" path="/v2/domains/<zone>/records" status=201 attempt=1 elapsed_ms=319
+2026-12-09T09:46:29.066544Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="set_rrset" zone="<zone>." name="sub.zwlive-a81984530455dfc0.<zone>." rtype=NS outcome="ok" elapsed_ms=635
+live: probes: a create of NS gave Ok(Created)
+live: probes: NS sent Sent { method: "GET", path: "/v2/domains/<zone>/records", status: Some(200) }
+live: probes: NS sent Sent { method: "POST", path: "/v2/domains/<zone>/records", status: Some(201) }
+2026-12-09T09:46:29.329794Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=263
+2026-12-09T09:46:29.329984Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="get_rrset" zone="<zone>." name="sub.zwlive-a81984530455dfc0.<zone>." rtype=NS outcome="ok" elapsed_ms=263
+live: probes: NS reads back as Some(RrSet { name: DomainName("sub.zwlive-a81984530455dfc0.<zone>."), rtype: RecordType(NS), ttl: Some(Explicit(Ttl(30))), records: [RecordData("ns.zw-live.example.net.")] })
+2026-12-09T09:46:29.629216Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=299
+2026-12-09T09:46:29.945204Z DEBUG zonewright::http: provider request provider="digitalocean" method="POST" path="/v2/domains/<zone>/records" status=201 attempt=1 elapsed_ms=315
+2026-12-09T09:46:29.945292Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="set_rrset" zone="<zone>." name="ttl-min.zwlive-a81984530455dfc0.<zone>." rtype=A outcome="ok" elapsed_ms=615
+live: probes: a create with TTL 30 gave Ok(Created)
+live: probes: TTL 30 sent Sent { method: "GET", path: "/v2/domains/<zone>/records", status: Some(200) }
+live: probes: TTL 30 sent Sent { method: "POST", path: "/v2/domains/<zone>/records", status: Some(201) }
+2026-12-09T09:46:30.177115Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=231
+2026-12-09T09:46:30.177289Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="get_rrset" zone="<zone>." name="ttl-min.zwlive-a81984530455dfc0.<zone>." rtype=A outcome="ok" elapsed_ms=231
+live: probes: written with TTL 30, read back with TTL Some(Some(Explicit(Ttl(30))))
+2026-12-09T09:46:30.412956Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=235
+2026-12-09T09:46:30.758606Z DEBUG zonewright::http: provider request provider="digitalocean" method="POST" path="/v2/domains/<zone>/records" status=201 attempt=1 elapsed_ms=345
+2026-12-09T09:46:30.758707Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="set_rrset" zone="<zone>." name="ttl-max.zwlive-a81984530455dfc0.<zone>." rtype=A outcome="ok" elapsed_ms=581
+live: probes: a create with TTL 2147483647 gave Ok(Created)
+live: probes: TTL 2147483647 sent Sent { method: "GET", path: "/v2/domains/<zone>/records", status: Some(200) }
+live: probes: TTL 2147483647 sent Sent { method: "POST", path: "/v2/domains/<zone>/records", status: Some(201) }
+2026-12-09T09:46:31.052662Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=293
+2026-12-09T09:46:31.052843Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="get_rrset" zone="<zone>." name="ttl-max.zwlive-a81984530455dfc0.<zone>." rtype=A outcome="ok" elapsed_ms=294
+live: probes: written with TTL 2147483647, read back with TTL Some(Some(Explicit(Ttl(2147483647))))
+2026-12-09T09:46:31.278825Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=225
+2026-12-09T09:46:31.526949Z DEBUG zonewright::http: provider request provider="digitalocean" method="DELETE" path="/v2/domains/<zone>/records/<id>" status=204 attempt=1 elapsed_ms=247
+2026-12-09T09:46:31.527040Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="delete_rrset" zone="<zone>." name="v6.zwlive-a81984530455dfc0.<zone>." rtype=AAAA outcome="ok" elapsed_ms=474
+2026-12-09T09:46:31.861568Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=334
+2026-12-09T09:46:32.183846Z DEBUG zonewright::http: provider request provider="digitalocean" method="DELETE" path="/v2/domains/<zone>/records/<id>" status=204 attempt=1 elapsed_ms=322
+2026-12-09T09:46:32.183913Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="delete_rrset" zone="<zone>." name="sub.zwlive-a81984530455dfc0.<zone>." rtype=NS outcome="ok" elapsed_ms=656
+2026-12-09T09:46:32.517842Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=333
+2026-12-09T09:46:32.854427Z DEBUG zonewright::http: provider request provider="digitalocean" method="DELETE" path="/v2/domains/<zone>/records/<id>" status=204 attempt=1 elapsed_ms=336
+2026-12-09T09:46:32.854495Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="delete_rrset" zone="<zone>." name="ttl-min.zwlive-a81984530455dfc0.<zone>." rtype=A outcome="ok" elapsed_ms=670
+2026-12-09T09:46:33.074497Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=219
+2026-12-09T09:46:33.435532Z DEBUG zonewright::http: provider request provider="digitalocean" method="DELETE" path="/v2/domains/<zone>/records/<id>" status=204 attempt=1 elapsed_ms=360
+2026-12-09T09:46:33.435605Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="delete_rrset" zone="<zone>." name="ttl-max.zwlive-a81984530455dfc0.<zone>." rtype=A outcome="ok" elapsed_ms=581
+live: probes: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in 6.83s
+
+# exit:     0

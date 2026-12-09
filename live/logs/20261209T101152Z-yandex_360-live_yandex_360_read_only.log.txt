@@ -1,0 +1,28 @@
+# date:     2026-12-09T10:11:52Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: yandex_360
+# test:     live_yandex_360_read_only
+# command:  cargo test -p zonewright --features yandex_360,inspector --test yandex_360 -- --ignored --exact live_yandex_360_read_only --nocapture --test-threads=1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running tests/yandex_360.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/a1ded07efea33c2a/out/yandex_360-a1ded07efea33c2a)
+
+running 1 test
+test live_yandex_360_read_only ... live: run: commit c8025ce7e358 tree clean
+2026-12-09T10:11:52.832460Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains" status=200 attempt=1 elapsed_ms=297
+2026-12-09T10:11:53.449691Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=617
+2026-12-09T10:11:53.449799Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="check" zones=1 outcome="ok" elapsed_ms=915
+live: read_only: the check sent 2 requests
+live: read_only: check: credentials_verified=true zone found=true detail=None
+2026-12-09T10:11:53.926819Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains" status=200 attempt=1 elapsed_ms=476
+2026-12-09T10:11:53.926960Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="list_zones" outcome="ok" elapsed_ms=477
+live: read_only: the zone listing holds 1 zones, 1 requests
+2026-12-09T10:11:54.529213Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=602
+2026-12-09T10:11:54.529763Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=602
+live: read_only: the record listing holds 8 rrsets (8 records), 0 skipped, 1 requests
+live: read_only: rrsets by type: {"CNAME": 1, "MX": 1, "SRV": 4, "TXT": 2}
+live: read_only: 4 requests in all
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 86 filtered out; finished in 2.00s
+
+# exit:     0

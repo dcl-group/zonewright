@@ -1,0 +1,200 @@
+# date:     2026-12-09T09:47:23Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: yandex_cloud
+# test:     live_yandex_cloud_record_round_trip
+# command:  cargo test -p zonewright --features yandex_cloud,inspector --test yandex_cloud -- --ignored --exact live_yandex_cloud_record_round_trip --nocapture --test-threads=1
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.15s
+     Running tests/yandex_cloud.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/ff0b3fa0c992d6e3/out/yandex_cloud-ff0b3fa0c992d6e3)
+
+running 1 test
+test live_yandex_cloud_record_round_trip ... live: run: commit c8025ce7e358 tree clean
+live: record_round_trip: writes at _zw-live-8d7cdacb39ffc0e4-rr.<zone>.
+live: record_round_trip: writes at _zw-live-8d7cdacb39ffc0e4-cn.<zone>.
+2026-12-09T09:47:26.624660Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/iam/v1/tokens" status=200 attempt=1 elapsed_ms=29
+2026-12-09T09:47:26.676073Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones" status=200 attempt=1 elapsed_ms=50
+2026-12-09T09:47:26.716419Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=40
+2026-12-09T09:47:27.017496Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=300
+2026-12-09T09:47:27.017641Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=A outcome="ok" elapsed_ms=467
+2026-12-09T09:47:27.056948Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=39
+2026-12-09T09:47:27.057183Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=A outcome="ok" elapsed_ms=39
+record-level probe: A read back as RrSet { name: DomainName("_zw-live-8d7cdacb39ffc0e4-rr.<zone>."), rtype: RecordType(A), ttl: Some(Explicit(Ttl(0))), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")] }
+2026-12-09T09:47:27.095981Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=38
+2026-12-09T09:47:27.096232Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=A outcome="ok" elapsed_ms=38
+2026-12-09T09:47:27.145806Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=49
+2026-12-09T09:47:27.189542Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=43
+2026-12-09T09:47:28.135230Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=945
+2026-12-09T09:47:28.135356Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=TXT outcome="ok" elapsed_ms=1039
+2026-12-09T09:47:28.169674Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=34
+2026-12-09T09:47:28.169887Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=TXT outcome="ok" elapsed_ms=34
+record-level probe: TXT read back as RrSet { name: DomainName("_zw-live-8d7cdacb39ffc0e4-rr.<zone>."), rtype: RecordType(TXT), ttl: Some(Explicit(Ttl(60))), records: [RecordData("\"zw-live 8d7cdacb39ffc0e4 with spaces; and a semicolon\""), RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"")] }
+2026-12-09T09:47:28.206773Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=36
+2026-12-09T09:47:28.207000Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=TXT outcome="ok" elapsed_ms=37
+2026-12-09T09:47:28.383791Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=176
+2026-12-09T09:47:28.417413Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=33
+2026-12-09T09:47:29.141546Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=723
+2026-12-09T09:47:29.141653Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=HTTPS outcome="ok" elapsed_ms=934
+2026-12-09T09:47:29.177496Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=35
+2026-12-09T09:47:29.177704Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=HTTPS outcome="ok" elapsed_ms=36
+record-level probe: HTTPS read back as RrSet { name: DomainName("_zw-live-8d7cdacb39ffc0e4-rr.<zone>."), rtype: RecordType(HTTPS), ttl: Some(Explicit(Ttl(60))), records: [RecordData("1 . alpn=\"h3,h2\" port=8443")] }
+2026-12-09T09:47:29.225271Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=47
+2026-12-09T09:47:29.225496Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=HTTPS outcome="ok" elapsed_ms=47
+2026-12-09T09:47:29.253756Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:listRecordSets" status=200 attempt=1 elapsed_ms=28
+2026-12-09T09:47:29.254254Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=28
+record-level probe: skipped []
+2026-12-09T09:47:29.317941Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=63
+2026-12-09T09:47:29.375657Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=57
+2026-12-09T09:47:29.375826Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=57
+2026-12-09T09:47:29.380424Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+2026-12-09T09:47:29.380554Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+live: dns: _zw-live-8d7cdacb39ffc0e4-rr.<zone>. A is Exact([RecordData("192.0.2.1"), RecordData("192.0.2.2")]) at every name server after 4.643111ms (1 rounds)
+  Some(TargetName("ns1.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.643111ms) answers=[Records { ttl: Ttl(0), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns2.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.643111ms) answers=[Records { ttl: Ttl(0), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")], served_txt: [] }] not_asked=None
+2026-12-09T09:47:29.441008Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=60
+2026-12-09T09:47:29.499457Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=58
+2026-12-09T09:47:29.500174Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=58
+2026-12-09T09:47:29.504069Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=3
+2026-12-09T09:47:29.504740Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=4
+live: dns: _zw-live-8d7cdacb39ffc0e4-rr.<zone>. TXT is Exact([RecordData("\"zw-live 8d7cdacb39ffc0e4 with spaces; and a semicolon\""), RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"")]) at every name server after 4.503888ms (1 rounds)
+  Some(TargetName("ns1.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.503888ms) answers=[Records { ttl: Ttl(60), records: [RecordData("\"zw-live 8d7cdacb39ffc0e4 with spaces; and a semicolon\""), RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"")], served_txt: [TxtStrings { value: RecordData("\"zw-live 8d7cdacb39ffc0e4 with spaces; and a semicolon\""), lengths: [53] }, TxtStrings { value: RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\""), lengths: [255, 45] }] }] not_asked=None
+  Some(TargetName("ns2.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.503888ms) answers=[Records { ttl: Ttl(60), records: [RecordData("\"zw-live 8d7cdacb39ffc0e4 with spaces; and a semicolon\""), RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"")], served_txt: [TxtStrings { value: RecordData("\"zw-live 8d7cdacb39ffc0e4 with spaces; and a semicolon\""), lengths: [53] }, TxtStrings { value: RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\""), lengths: [255, 45] }] }] not_asked=None
+2026-12-09T09:47:29.565577Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=60
+2026-12-09T09:47:29.629459Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=63
+2026-12-09T09:47:29.629599Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=63
+2026-12-09T09:47:29.634052Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=HTTPS recursion=false answer="records" duration_ms=4
+2026-12-09T09:47:29.637598Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=HTTPS recursion=false answer="records" duration_ms=7
+live: dns: _zw-live-8d7cdacb39ffc0e4-rr.<zone>. HTTPS is Exact([RecordData("1 . alpn=\"h3,h2\" port=8443")]) at every name server after 7.920111ms (1 rounds)
+  Some(TargetName("ns1.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(7.920111ms) answers=[Records { ttl: Ttl(60), records: [RecordData("1 . alpn=\"h3,h2\" port=8443")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns2.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(7.920111ms) answers=[Records { ttl: Ttl(60), records: [RecordData("1 . alpn=\"h3,h2\" port=8443")], served_txt: [] }] not_asked=None
+2026-12-09T09:47:29.679730Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=41
+2026-12-09T09:47:29.858517Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=178
+2026-12-09T09:47:29.858628Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=A outcome="ok" elapsed_ms=220
+2026-12-09T09:47:29.895214Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=36
+2026-12-09T09:47:29.895374Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=A outcome="ok" elapsed_ms=36
+2026-12-09T09:47:29.947256Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=51
+2026-12-09T09:47:29.999999Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=52
+2026-12-09T09:47:30.045440Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=98
+2026-12-09T09:47:30.047014Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:47:30.050015Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+2026-12-09T09:47:35.710170Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:47:35.712846Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+live: dns: _zw-live-8d7cdacb39ffc0e4-rr.<zone>. A is Exact([RecordData("192.0.2.3")]) at every name server after 5.667327514s (2 rounds)
+  Some(TargetName("ns1.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(5.667327514s) answers=[Records { ttl: Ttl(0), records: [RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns2.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(5.667327514s) answers=[Records { ttl: Ttl(0), records: [RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+2026-12-09T09:47:35.854499Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=141
+2026-12-09T09:47:36.368057Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=513
+2026-12-09T09:47:36.368186Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=A outcome="ok" elapsed_ms=655
+2026-12-09T09:47:36.408424Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=40
+2026-12-09T09:47:36.408566Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=A outcome="ok" elapsed_ms=40
+record-level probe: A after the TTL change reads Some(RrSet { name: DomainName("_zw-live-8d7cdacb39ffc0e4-rr.<zone>."), rtype: RecordType(A), ttl: Some(Explicit(Ttl(60))), records: [RecordData("192.0.2.3")] })
+2026-12-09T09:47:36.464138Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=55
+2026-12-09T09:47:36.517439Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=53
+2026-12-09T09:47:36.518272Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=54
+2026-12-09T09:47:36.519935Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:47:36.522686Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+live: dns: _zw-live-8d7cdacb39ffc0e4-rr.<zone>. A is Exact([RecordData("192.0.2.3")]) at every name server after 4.345278ms (1 rounds)
+  Some(TargetName("ns1.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.345278ms) answers=[Records { ttl: Ttl(0), records: [RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns2.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.345278ms) answers=[Records { ttl: Ttl(0), records: [RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+2026-12-09T09:47:36.710904Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=188
+2026-12-09T09:47:36.711084Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=A outcome="precondition_failed" elapsed_ms=188
+2026-12-09T09:47:36.750768Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=39
+2026-12-09T09:47:36.750933Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=A outcome="precondition_failed" elapsed_ms=39
+2026-12-09T09:47:36.784248Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=33
+2026-12-09T09:47:36.809305Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=24
+2026-12-09T09:47:37.185400Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=375
+2026-12-09T09:47:37.185507Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-cn.<zone>." rtype=CNAME outcome="ok" elapsed_ms=434
+2026-12-09T09:47:37.295216Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=109
+2026-12-09T09:47:37.295401Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-cn.<zone>." rtype=CNAME outcome="ok" elapsed_ms=109
+record-level probe: CNAME read back as RrSet { name: DomainName("_zw-live-8d7cdacb39ffc0e4-cn.<zone>."), rtype: RecordType(CNAME), ttl: Some(Explicit(Ttl(60))), records: [RecordData("_zw-live-8d7cdacb39ffc0e4-rr.<zone>.")] }
+2026-12-09T09:47:37.520791Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=225
+2026-12-09T09:47:37.520981Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-cn.<zone>." rtype=CNAME outcome="ok" elapsed_ms=225
+2026-12-09T09:47:37.581495Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=60
+2026-12-09T09:47:37.639855Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=58
+2026-12-09T09:47:37.639979Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=58
+2026-12-09T09:47:37.641808Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="records" duration_ms=1
+2026-12-09T09:47:37.644349Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="records" duration_ms=4
+live: dns: _zw-live-8d7cdacb39ffc0e4-cn.<zone>. CNAME is Exact([RecordData("_zw-live-8d7cdacb39ffc0e4-rr.<zone>.")]) at every name server after 4.313132ms (1 rounds)
+  Some(TargetName("ns1.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.313132ms) answers=[Records { ttl: Ttl(60), records: [RecordData("_zw-live-8d7cdacb39ffc0e4-rr.<zone>.")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns2.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.313132ms) answers=[Records { ttl: Ttl(60), records: [RecordData("_zw-live-8d7cdacb39ffc0e4-rr.<zone>.")], served_txt: [] }] not_asked=None
+2026-12-09T09:47:37.673132Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=28
+2026-12-09T09:47:38.710483Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=1037
+2026-12-09T09:47:38.710592Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="delete_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=A outcome="ok" elapsed_ms=1066
+2026-12-09T09:47:38.760458Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=49
+2026-12-09T09:47:38.788760Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=28
+2026-12-09T09:47:38.788852Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=A outcome="ok" elapsed_ms=78
+2026-12-09T09:47:38.841343Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=52
+2026-12-09T09:47:38.894170Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=52
+2026-12-09T09:47:38.896002Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=54
+2026-12-09T09:47:38.900399Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+2026-12-09T09:47:38.900516Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+2026-12-09T09:47:43.899131Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nodata" duration_ms=3
+2026-12-09T09:47:43.899887Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nodata" duration_ms=4
+live: dns: _zw-live-8d7cdacb39ffc0e4-rr.<zone>. A is Exact([]) at every name server after 5.003843447s (2 rounds)
+  Some(TargetName("ns1.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(5.003843447s) answers=[NoData] not_asked=None
+  Some(TargetName("ns2.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(5.003843447s) answers=[NoData] not_asked=None
+2026-12-09T09:47:43.938031Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=37
+2026-12-09T09:47:44.062517Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=124
+2026-12-09T09:47:44.062641Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="delete_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=TXT outcome="ok" elapsed_ms=162
+2026-12-09T09:47:44.109958Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=47
+2026-12-09T09:47:44.141502Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=31
+2026-12-09T09:47:44.141603Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=TXT outcome="ok" elapsed_ms=78
+2026-12-09T09:47:44.192829Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=51
+2026-12-09T09:47:44.244772Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=51
+2026-12-09T09:47:44.246462Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=53
+2026-12-09T09:47:44.250079Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=3
+2026-12-09T09:47:44.251257Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=4
+2026-12-09T09:47:49.095141Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=1
+2026-12-09T09:47:49.097834Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=4
+live: dns: _zw-live-8d7cdacb39ffc0e4-rr.<zone>. TXT is Exact([]) at every name server after 4.851315148s (2 rounds)
+  Some(TargetName("ns1.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.851315148s) answers=[NoData] not_asked=None
+  Some(TargetName("ns2.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.851315148s) answers=[NoData] not_asked=None
+2026-12-09T09:47:49.134463Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=36
+2026-12-09T09:47:49.249027Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=114
+2026-12-09T09:47:49.249185Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="delete_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=HTTPS outcome="ok" elapsed_ms=151
+2026-12-09T09:47:49.275564Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=26
+2026-12-09T09:47:49.307100Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=31
+2026-12-09T09:47:49.307208Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=HTTPS outcome="ok" elapsed_ms=57
+2026-12-09T09:47:49.372093Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=64
+2026-12-09T09:47:49.444602Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=72
+2026-12-09T09:47:49.445108Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=72
+2026-12-09T09:47:49.446843Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=HTTPS recursion=false answer="records" duration_ms=1
+2026-12-09T09:47:49.449783Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=HTTPS recursion=false answer="records" duration_ms=4
+2026-12-09T09:47:54.233898Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=HTTPS recursion=false answer="nxdomain" duration_ms=4
+2026-12-09T09:47:54.268328Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=HTTPS recursion=false answer="nxdomain" duration_ms=38
+live: dns: _zw-live-8d7cdacb39ffc0e4-rr.<zone>. HTTPS is Exact([]) at every name server after 4.823191967s (2 rounds)
+  Some(TargetName("ns1.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.823191967s) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns2.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.823191967s) answers=[NxDomain] not_asked=None
+2026-12-09T09:47:54.304475Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=35
+2026-12-09T09:47:54.421087Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=116
+2026-12-09T09:47:54.421209Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="delete_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-cn.<zone>." rtype=CNAME outcome="ok" elapsed_ms=152
+2026-12-09T09:47:54.452308Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=30
+2026-12-09T09:47:54.478219Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=25
+2026-12-09T09:47:54.478334Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-cn.<zone>." rtype=CNAME outcome="ok" elapsed_ms=57
+2026-12-09T09:47:54.537144Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=58
+2026-12-09T09:47:54.595116Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=57
+2026-12-09T09:47:54.633307Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=95
+2026-12-09T09:47:54.637977Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="records" duration_ms=4
+2026-12-09T09:47:54.709710Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="nxdomain" duration_ms=76
+2026-12-09T09:47:59.478115Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="nxdomain" duration_ms=4
+2026-12-09T09:47:59.478237Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="nxdomain" duration_ms=4
+live: dns: _zw-live-8d7cdacb39ffc0e4-cn.<zone>. CNAME is Exact([]) at every name server after 4.844845906s (2 rounds)
+  Some(TargetName("ns1.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(4.844845906s) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns2.yandexcloud.net.")) Some(<ip>:53): satisfied=true after=Some(76.342089ms) answers=[NxDomain] not_asked=None
+2026-12-09T09:47:59.509674Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=31
+2026-12-09T09:47:59.544969Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=35
+2026-12-09T09:47:59.545074Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=A outcome="ok" elapsed_ms=66
+2026-12-09T09:47:59.576660Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=31
+2026-12-09T09:47:59.607525Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=30
+2026-12-09T09:47:59.607632Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=TXT outcome="ok" elapsed_ms=62
+2026-12-09T09:47:59.642292Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=34
+2026-12-09T09:47:59.935611Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=293
+2026-12-09T09:47:59.935716Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-rr.<zone>." rtype=HTTPS outcome="ok" elapsed_ms=328
+2026-12-09T09:48:00.106934Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=171
+2026-12-09T09:48:00.138847Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=31
+2026-12-09T09:48:00.138944Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="_zw-live-8d7cdacb39ffc0e4-cn.<zone>." rtype=CNAME outcome="ok" elapsed_ms=203
+live: record_round_trip: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 85 filtered out; finished in 33.59s
+
+# exit:     0

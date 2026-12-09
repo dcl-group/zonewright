@@ -1,0 +1,111 @@
+# date:     2026-12-09T09:44:24Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: nicru
+# test:     live_nicru_probes
+# command:  cargo test -p zonewright --features nicru,inspector --test nicru -- --ignored --exact live_nicru_probes --nocapture --test-threads=1
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 01s
+     Running tests/nicru.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/67e0c67b6fcf4be1/out/nicru-67e0c67b6fcf4be1)
+
+running 1 test
+test live_nicru_probes ... live: run: commit c8025ce7e358 tree clean
+live: probes: writes at v6.zwlive-75f39c52b1c9a308.<zone>.
+live: probes: writes at sub.zwlive-75f39c52b1c9a308.<zone>.
+live: probes: writes at ttl-min.zwlive-75f39c52b1c9a308.<zone>.
+live: probes: writes at ttl-max.zwlive-75f39c52b1c9a308.<zone>.
+2026-12-09T09:46:27.378271Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/oauth/token" status=200 attempt=1 elapsed_ms=1347
+2026-12-09T09:46:27.518925Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=140
+2026-12-09T09:46:27.519122Z DEBUG zonewright::operation: provider operation provider="nicru" operation="check" zones=1 outcome="ok" elapsed_ms=1488
+live: probes: check of a zone the account does not hold: Ok(CheckReport { credentials_verified: true, zones: [ZoneCheck { zone: DomainName("zw-live-d8948dfd862c33da.invalid."), found: false, detail: None }] })
+live: probes: missing zone sent Sent { method: "POST", path: "/oauth/token", status: Some(200) }
+live: probes: missing zone sent Sent { method: "GET", path: "/dns-master/zones", status: Some(200) }
+2026-12-09T09:46:27.978721Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=98
+2026-12-09T09:46:27.978910Z DEBUG zonewright::operation: provider operation provider="nicru" operation="get_rrset" zone="zw-live-d8948dfd862c33da.invalid." name="zw-live-d8948dfd862c33da.invalid." rtype=A outcome="zone_not_found" elapsed_ms=459
+live: probes: read in a zone the account does not hold: Err(ZoneNotFound { zone: DomainName("zw-live-d8948dfd862c33da.invalid."), maybe_applied: false })
+live: probes: missing zone read sent Sent { method: "GET", path: "/dns-master/zones", status: Some(200) }
+2026-12-09T09:46:28.473591Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=92
+2026-12-09T09:46:29.050103Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=167
+2026-12-09T09:46:29.548341Z DEBUG zonewright::http: provider request provider="nicru" method="PUT" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=164
+2026-12-09T09:46:30.325837Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/dns-master/services/<zone>/zones/<zone>/commit" status=200 attempt=1 elapsed_ms=440
+2026-12-09T09:46:30.325957Z DEBUG zonewright::operation: provider operation provider="nicru" operation="set_rrset" zone="<zone>." name="v6.zwlive-75f39c52b1c9a308.<zone>." rtype=AAAA outcome="ok" elapsed_ms=2346
+live: probes: a create of AAAA gave Ok(Created)
+live: probes: AAAA sent Sent { method: "GET", path: "/dns-master/zones", status: Some(200) }
+live: probes: AAAA sent Sent { method: "GET", path: "/dns-master/services/<zone>/zones/<zone>/records", status: Some(200) }
+live: probes: AAAA sent Sent { method: "PUT", path: "/dns-master/services/<zone>/zones/<zone>/records", status: Some(200) }
+live: probes: AAAA sent Sent { method: "POST", path: "/dns-master/services/<zone>/zones/<zone>/commit", status: Some(200) }
+2026-12-09T09:46:30.498867Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=112
+2026-12-09T09:46:31.015175Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=127
+2026-12-09T09:46:31.016003Z DEBUG zonewright::operation: provider operation provider="nicru" operation="get_rrset" zone="<zone>." name="v6.zwlive-75f39c52b1c9a308.<zone>." rtype=AAAA outcome="ok" elapsed_ms=689
+live: probes: AAAA reads back as Some(RrSet { name: DomainName("v6.zwlive-75f39c52b1c9a308.<zone>."), rtype: RecordType(AAAA), ttl: Some(Explicit(Ttl(30))), records: [RecordData("2001:db8::10")] })
+2026-12-09T09:46:31.467524Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=79
+2026-12-09T09:46:31.986695Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=96
+2026-12-09T09:46:32.579969Z DEBUG zonewright::http: provider request provider="nicru" method="PUT" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=187
+2026-12-09T09:46:33.213858Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/dns-master/services/<zone>/zones/<zone>/commit" status=200 attempt=1 elapsed_ms=321
+2026-12-09T09:46:33.213985Z DEBUG zonewright::operation: provider operation provider="nicru" operation="set_rrset" zone="<zone>." name="sub.zwlive-75f39c52b1c9a308.<zone>." rtype=NS outcome="ok" elapsed_ms=2197
+live: probes: a create of NS gave Ok(Created)
+live: probes: NS sent Sent { method: "GET", path: "/dns-master/zones", status: Some(200) }
+live: probes: NS sent Sent { method: "GET", path: "/dns-master/services/<zone>/zones/<zone>/records", status: Some(200) }
+live: probes: NS sent Sent { method: "PUT", path: "/dns-master/services/<zone>/zones/<zone>/records", status: Some(200) }
+live: probes: NS sent Sent { method: "POST", path: "/dns-master/services/<zone>/zones/<zone>/commit", status: Some(200) }
+2026-12-09T09:46:33.518520Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=125
+2026-12-09T09:46:34.026878Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=131
+2026-12-09T09:46:34.028169Z DEBUG zonewright::operation: provider operation provider="nicru" operation="get_rrset" zone="<zone>." name="sub.zwlive-75f39c52b1c9a308.<zone>." rtype=NS outcome="ok" elapsed_ms=814
+live: probes: NS reads back as Some(RrSet { name: DomainName("sub.zwlive-75f39c52b1c9a308.<zone>."), rtype: RecordType(NS), ttl: Some(Explicit(Ttl(30))), records: [RecordData("ns.zw-live.example.net.")] })
+2026-12-09T09:46:34.494226Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=97
+2026-12-09T09:46:35.038702Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=140
+2026-12-09T09:46:35.540262Z DEBUG zonewright::http: provider request provider="nicru" method="PUT" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=141
+2026-12-09T09:46:36.222683Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/dns-master/services/<zone>/zones/<zone>/commit" status=200 attempt=1 elapsed_ms=322
+2026-12-09T09:46:36.222827Z DEBUG zonewright::operation: provider operation provider="nicru" operation="set_rrset" zone="<zone>." name="ttl-min.zwlive-75f39c52b1c9a308.<zone>." rtype=A outcome="ok" elapsed_ms=2194
+live: probes: a create with TTL 0 gave Ok(Created)
+live: probes: TTL 0 sent Sent { method: "GET", path: "/dns-master/zones", status: Some(200) }
+live: probes: TTL 0 sent Sent { method: "GET", path: "/dns-master/services/<zone>/zones/<zone>/records", status: Some(200) }
+live: probes: TTL 0 sent Sent { method: "PUT", path: "/dns-master/services/<zone>/zones/<zone>/records", status: Some(200) }
+live: probes: TTL 0 sent Sent { method: "POST", path: "/dns-master/services/<zone>/zones/<zone>/commit", status: Some(200) }
+2026-12-09T09:46:36.520511Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=120
+2026-12-09T09:46:37.012802Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=110
+2026-12-09T09:46:37.013670Z DEBUG zonewright::operation: provider operation provider="nicru" operation="get_rrset" zone="<zone>." name="ttl-min.zwlive-75f39c52b1c9a308.<zone>." rtype=A outcome="ok" elapsed_ms=790
+live: probes: written with TTL 0, read back with TTL Some(Some(Explicit(Ttl(0))))
+2026-12-09T09:46:37.487863Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=84
+2026-12-09T09:46:38.028834Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=123
+2026-12-09T09:46:38.512272Z DEBUG zonewright::http: provider request provider="nicru" method="PUT" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=105
+2026-12-09T09:46:39.249832Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/dns-master/services/<zone>/zones/<zone>/commit" status=200 attempt=1 elapsed_ms=341
+2026-12-09T09:46:39.249953Z DEBUG zonewright::operation: provider operation provider="nicru" operation="set_rrset" zone="<zone>." name="ttl-max.zwlive-75f39c52b1c9a308.<zone>." rtype=A outcome="ok" elapsed_ms=2236
+live: probes: a create with TTL 2147483647 gave Ok(Created)
+live: probes: TTL 2147483647 sent Sent { method: "GET", path: "/dns-master/zones", status: Some(200) }
+live: probes: TTL 2147483647 sent Sent { method: "GET", path: "/dns-master/services/<zone>/zones/<zone>/records", status: Some(200) }
+live: probes: TTL 2147483647 sent Sent { method: "PUT", path: "/dns-master/services/<zone>/zones/<zone>/records", status: Some(200) }
+live: probes: TTL 2147483647 sent Sent { method: "POST", path: "/dns-master/services/<zone>/zones/<zone>/commit", status: Some(200) }
+2026-12-09T09:46:39.509913Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:46:40.126278Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=216
+2026-12-09T09:46:40.127175Z DEBUG zonewright::operation: provider operation provider="nicru" operation="get_rrset" zone="<zone>." name="ttl-max.zwlive-75f39c52b1c9a308.<zone>." rtype=A outcome="ok" elapsed_ms=877
+live: probes: written with TTL 2147483647, read back with TTL Some(Some(Explicit(Ttl(2147483647))))
+2026-12-09T09:46:40.560520Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=149
+2026-12-09T09:46:41.020739Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=108
+2026-12-09T09:46:41.516958Z DEBUG zonewright::http: provider request provider="nicru" method="DELETE" path="/dns-master/services/<zone>/zones/<zone>/records/<id>" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:46:42.277714Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/dns-master/services/<zone>/zones/<zone>/commit" status=200 attempt=1 elapsed_ms=362
+2026-12-09T09:46:42.277832Z DEBUG zonewright::operation: provider operation provider="nicru" operation="delete_rrset" zone="<zone>." name="v6.zwlive-75f39c52b1c9a308.<zone>." rtype=AAAA outcome="ok" elapsed_ms=2150
+2026-12-09T09:46:42.518049Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:46:43.007772Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=90
+2026-12-09T09:46:43.512527Z DEBUG zonewright::http: provider request provider="nicru" method="DELETE" path="/dns-master/services/<zone>/zones/<zone>/records/<id>" status=200 attempt=1 elapsed_ms=94
+2026-12-09T09:46:44.225524Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/dns-master/services/<zone>/zones/<zone>/commit" status=200 attempt=1 elapsed_ms=306
+2026-12-09T09:46:44.225682Z DEBUG zonewright::operation: provider operation provider="nicru" operation="delete_rrset" zone="<zone>." name="sub.zwlive-75f39c52b1c9a308.<zone>." rtype=NS outcome="ok" elapsed_ms=1947
+2026-12-09T09:46:44.508599Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=88
+2026-12-09T09:46:45.053308Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=131
+2026-12-09T09:46:45.539379Z DEBUG zonewright::http: provider request provider="nicru" method="DELETE" path="/dns-master/services/<zone>/zones/<zone>/records/<id>" status=200 attempt=1 elapsed_ms=116
+2026-12-09T09:46:46.302762Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/dns-master/services/<zone>/zones/<zone>/commit" status=200 attempt=1 elapsed_ms=378
+2026-12-09T09:46:46.302888Z DEBUG zonewright::operation: provider operation provider="nicru" operation="delete_rrset" zone="<zone>." name="ttl-min.zwlive-75f39c52b1c9a308.<zone>." rtype=A outcome="ok" elapsed_ms=2077
+2026-12-09T09:46:46.540804Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=115
+2026-12-09T09:46:47.047768Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=122
+2026-12-09T09:46:47.555090Z DEBUG zonewright::http: provider request provider="nicru" method="DELETE" path="/dns-master/services/<zone>/zones/<zone>/records/<id>" status=200 attempt=1 elapsed_ms=128
+2026-12-09T09:46:48.217775Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/dns-master/services/<zone>/zones/<zone>/commit" status=200 attempt=1 elapsed_ms=289
+2026-12-09T09:46:48.220329Z DEBUG zonewright::operation: provider operation provider="nicru" operation="delete_rrset" zone="<zone>." name="ttl-max.zwlive-75f39c52b1c9a308.<zone>." rtype=A outcome="ok" elapsed_ms=1915
+live: probes: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 97 filtered out; finished in 22.20s
+
+# exit:     0

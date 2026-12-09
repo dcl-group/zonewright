@@ -1,0 +1,32 @@
+# date:     2026-12-09T09:44:20Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: gcore
+# test:     live_gcore_read_only
+# command:  cargo test -p zonewright --features gcore,inspector --test gcore -- --ignored --exact live_gcore_read_only --nocapture --test-threads=1
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 09s
+     Running tests/gcore.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/ef19ce1212394336/out/gcore-ef19ce1212394336)
+
+running 1 test
+test live_gcore_read_only ... live: run: commit c8025ce7e358 tree clean
+2026-12-09T09:45:30.783795Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones" status=200 attempt=1 elapsed_ms=624
+2026-12-09T09:45:30.895370Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=108
+2026-12-09T09:45:30.895586Z DEBUG zonewright::operation: provider operation provider="gcore" operation="check" zones=1 outcome="ok" elapsed_ms=736
+live: read_only: the check sent 2 requests
+live: read_only: check: credentials_verified=true zone found=true detail=None
+2026-12-09T09:45:31.015306Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones" status=200 attempt=1 elapsed_ms=119
+2026-12-09T09:45:31.123876Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones" status=200 attempt=1 elapsed_ms=107
+2026-12-09T09:45:31.124158Z DEBUG zonewright::operation: provider operation provider="gcore" operation="list_zones" outcome="ok" elapsed_ms=228
+live: read_only: the zone listing holds 10 zones, 2 requests
+2026-12-09T09:45:31.228890Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/rrsets" status=200 attempt=1 elapsed_ms=104
+2026-12-09T09:45:31.341045Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/rrsets" status=200 attempt=1 elapsed_ms=109
+2026-12-09T09:45:31.341397Z DEBUG zonewright::operation: provider operation provider="gcore" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=217
+live: read_only: the record listing holds 1 rrsets (2 records), 0 skipped, 2 requests
+live: read_only: rrsets by type: {"NS": 1}
+live: read_only: 6 requests in all
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 1.19s
+
+# exit:     0

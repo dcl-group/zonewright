@@ -1,0 +1,29 @@
+# date:     2026-12-09T09:47:26Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: selectel_v2
+# test:     live_selectel_v2_read_only
+# command:  cargo test -p zonewright --features selectel_v2,inspector --test selectel_v2 -- --ignored --exact live_selectel_v2_read_only --nocapture --test-threads=1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running tests/selectel_v2.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/62f077933a8ca07b/out/selectel_v2-62f077933a8ca07b)
+
+running 1 test
+test live_selectel_v2_read_only ... live: read_only: the settings name the project by project_id
+live: run: commit c8025ce7e358 tree clean
+2026-12-09T09:47:27.219548Z DEBUG zonewright::http: provider request provider="selectel_v2" method="POST" path="/identity/v3/auth/tokens" status=201 attempt=1 elapsed_ms=559
+2026-12-09T09:47:27.577722Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones" status=200 attempt=1 elapsed_ms=351
+2026-12-09T09:47:27.577870Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="check" zones=1 outcome="ok" elapsed_ms=918
+live: read_only: the check sent 2 requests
+live: read_only: check: credentials_verified=true zone found=true detail=None
+2026-12-09T09:47:27.927506Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones" status=200 attempt=1 elapsed_ms=349
+2026-12-09T09:47:27.927824Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="list_zones" outcome="ok" elapsed_ms=349
+live: read_only: the zone listing holds 10 zones, 1 requests
+2026-12-09T09:47:28.585211Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=657
+2026-12-09T09:47:28.585723Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=657
+live: read_only: the record listing holds 7 rrsets (11 records), 0 skipped, 1 requests
+live: read_only: rrsets by type: {"A": 1, "MX": 1, "NS": 1, "SOA": 1, "TXT": 3}
+live: read_only: 4 requests in all
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 94 filtered out; finished in 1.93s
+
+# exit:     0

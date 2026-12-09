@@ -1,0 +1,202 @@
+# date:     2026-12-09T09:45:31Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: gcore
+# test:     live_gcore_probes
+# command:  cargo test -p zonewright --features gcore,inspector --test gcore -- --ignored --exact live_gcore_probes --nocapture --test-threads=1
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 39s
+     Running tests/gcore.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/ef19ce1212394336/out/gcore-ef19ce1212394336)
+
+running 1 test
+test live_gcore_probes ... live: run: commit c8025ce7e358 tree clean
+live: probes: writes at v6.zwlive-1660c3d405fbbc62.<zone>.
+live: probes: writes at sub.zwlive-1660c3d405fbbc62.<zone>.
+live: probes: writes at ttl-min.zwlive-1660c3d405fbbc62.<zone>.
+live: probes: writes at ttl-plan.zwlive-1660c3d405fbbc62.<zone>.
+live: probes: writes at ttl-max.zwlive-1660c3d405fbbc62.<zone>.
+2026-12-09T09:47:11.956898Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones" status=200 attempt=1 elapsed_ms=901
+2026-12-09T09:47:12.056275Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/zw-live-b642a5a64ffee1f7.invalid" status=404 attempt=1 elapsed_ms=99
+2026-12-09T09:47:12.056344Z DEBUG zonewright::operation: provider operation provider="gcore" operation="check" zones=1 outcome="ok" elapsed_ms=1000
+live: probes: check of a zone the account does not hold: found=false detail=None, sent [GET 200, GET 404]
+2026-12-09T09:47:12.155731Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/zw-live-b642a5a64ffee1f7.invalid/zw-live-b642a5a64ffee1f7.invalid/A" status=404 attempt=1 elapsed_ms=99
+2026-12-09T09:47:12.254237Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/zw-live-b642a5a64ffee1f7.invalid" status=404 attempt=1 elapsed_ms=98
+2026-12-09T09:47:12.254307Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="zw-live-b642a5a64ffee1f7.invalid." name="zw-live-b642a5a64ffee1f7.invalid." rtype=A outcome="zone_not_found" elapsed_ms=197
+live: probes: read in a zone the account does not hold: Err(ZoneNotFound { zone: DomainName("zw-live-b642a5a64ffee1f7.invalid."), maybe_applied: false }), sent [GET 404, GET 404]
+2026-12-09T09:47:12.360348Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/v6.zwlive-1660c3d405fbbc62.<zone>/AAAA" status=404 attempt=1 elapsed_ms=105
+2026-12-09T09:47:12.460974Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=100
+2026-12-09T09:47:12.624426Z DEBUG zonewright::http: provider request provider="gcore" method="POST" path="/dns/v2/zones/<zone>/v6.zwlive-1660c3d405fbbc62.<zone>/AAAA" status=200 attempt=1 elapsed_ms=163
+2026-12-09T09:47:12.624502Z DEBUG zonewright::operation: provider operation provider="gcore" operation="set_rrset" zone="<zone>." name="v6.zwlive-1660c3d405fbbc62.<zone>." rtype=AAAA outcome="ok" elapsed_ms=370
+live: probes: create v6.zwlive-1660c3d405fbbc62.<zone>. AAAA: Ok(Created), sent [GET 404, GET 200, POST 200]
+2026-12-09T09:47:12.733392Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/v6.zwlive-1660c3d405fbbc62.<zone>/AAAA" status=200 attempt=1 elapsed_ms=108
+2026-12-09T09:47:12.733552Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="v6.zwlive-1660c3d405fbbc62.<zone>." rtype=AAAA outcome="ok" elapsed_ms=108
+live: probes: AAAA reads back as Some(RrSet { name: DomainName("v6.zwlive-1660c3d405fbbc62.<zone>."), rtype: RecordType(AAAA), ttl: Some(Explicit(Ttl(120))), records: [RecordData("2001:db8::10")] })
+2026-12-09T09:47:12.786337Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=52
+2026-12-09T09:47:12.839928Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=53
+2026-12-09T09:47:12.840286Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=53
+2026-12-09T09:47:12.920928Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="nxdomain" duration_ms=80
+2026-12-09T09:47:12.921048Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="nxdomain" duration_ms=80
+2026-12-09T09:47:12.923994Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="nxdomain" duration_ms=83
+2026-12-09T09:47:12.924488Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="nxdomain" duration_ms=83
+2026-12-09T09:47:18.037520Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="nxdomain" duration_ms=79
+2026-12-09T09:47:18.037689Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="nxdomain" duration_ms=79
+2026-12-09T09:47:18.038445Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="nxdomain" duration_ms=80
+2026-12-09T09:47:18.041507Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="nxdomain" duration_ms=83
+2026-12-09T09:47:23.502476Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="records" duration_ms=80
+2026-12-09T09:47:23.505526Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="records" duration_ms=83
+2026-12-09T09:47:23.505668Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="records" duration_ms=83
+2026-12-09T09:47:23.505777Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="records" duration_ms=83
+live: dns: v6.zwlive-1660c3d405fbbc62.<zone>. AAAA is Exact([RecordData("2001:db8::10")]) at every name server after 10.665430675s (3 rounds)
+  Some(TargetName("ns1.gcorelabs.net.")) Some(<ip>:53): satisfied=true after=Some(10.665430675s) answers=[Records { ttl: Ttl(120), records: [RecordData("2001:db8::10")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns1.gcorelabs.net.")) Some(<ip>:53): satisfied=true after=Some(10.665430675s) answers=[Records { ttl: Ttl(120), records: [RecordData("2001:db8::10")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns2.gcdn.services.")) Some(<ip>:53): satisfied=true after=Some(10.665430675s) answers=[Records { ttl: Ttl(120), records: [RecordData("2001:db8::10")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns2.gcdn.services.")) Some(<ip>:53): satisfied=true after=Some(10.665430675s) answers=[Records { ttl: Ttl(120), records: [RecordData("2001:db8::10")], served_txt: [] }] not_asked=None
+2026-12-09T09:47:23.610400Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/sub.zwlive-1660c3d405fbbc62.<zone>/NS" status=404 attempt=1 elapsed_ms=104
+2026-12-09T09:47:23.712459Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:47:23.856984Z DEBUG zonewright::http: provider request provider="gcore" method="POST" path="/dns/v2/zones/<zone>/sub.zwlive-1660c3d405fbbc62.<zone>/NS" status=200 attempt=1 elapsed_ms=144
+2026-12-09T09:47:23.857082Z DEBUG zonewright::operation: provider operation provider="gcore" operation="set_rrset" zone="<zone>." name="sub.zwlive-1660c3d405fbbc62.<zone>." rtype=NS outcome="ok" elapsed_ms=351
+live: probes: create sub.zwlive-1660c3d405fbbc62.<zone>. NS: Ok(Created), sent [GET 404, GET 200, POST 200]
+2026-12-09T09:47:23.959841Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/sub.zwlive-1660c3d405fbbc62.<zone>/NS" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:47:23.960025Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="sub.zwlive-1660c3d405fbbc62.<zone>." rtype=NS outcome="ok" elapsed_ms=102
+live: probes: NS reads back as Some(RrSet { name: DomainName("sub.zwlive-1660c3d405fbbc62.<zone>."), rtype: RecordType(NS), ttl: Some(Explicit(Ttl(120))), records: [RecordData("ns.zw-live.example.net.")] })
+live: dns: SKIPPED for sub.zwlive-1660c3d405fbbc62.<zone>. NS (a delegation is answered with a referral)
+2026-12-09T09:47:24.062053Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-min.zwlive-1660c3d405fbbc62.<zone>/A" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:47:24.163280Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:47:24.275354Z DEBUG zonewright::http: provider request provider="gcore" method="POST" path="/dns/v2/zones/<zone>/ttl-min.zwlive-1660c3d405fbbc62.<zone>/A" status=400 attempt=1 elapsed_ms=111
+2026-12-09T09:47:24.379906Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-min.zwlive-1660c3d405fbbc62.<zone>/A" status=404 attempt=1 elapsed_ms=104
+2026-12-09T09:47:24.483259Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:47:24.483518Z DEBUG zonewright::operation: provider operation provider="gcore" operation="set_rrset" zone="<zone>." name="ttl-min.zwlive-1660c3d405fbbc62.<zone>." rtype=A outcome="rejected" elapsed_ms=523
+live: probes: a create with TTL 1 gave Err(Rejected { status: Some(400), detail: "You can not use ttl values less than 120s on the Free plan.", code: None, maybe_applied: false, reason: None }), sent [GET 404, GET 200, POST 400, GET 404, GET 200]
+2026-12-09T09:47:24.584753Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-plan.zwlive-1660c3d405fbbc62.<zone>/A" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:47:24.684733Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=99
+2026-12-09T09:47:24.805472Z DEBUG zonewright::http: provider request provider="gcore" method="POST" path="/dns/v2/zones/<zone>/ttl-plan.zwlive-1660c3d405fbbc62.<zone>/A" status=200 attempt=1 elapsed_ms=120
+2026-12-09T09:47:24.805544Z DEBUG zonewright::operation: provider operation provider="gcore" operation="set_rrset" zone="<zone>." name="ttl-plan.zwlive-1660c3d405fbbc62.<zone>." rtype=A outcome="ok" elapsed_ms=321
+live: probes: a create with TTL 120 gave Ok(Created), sent [GET 404, GET 200, POST 200]
+2026-12-09T09:47:24.908840Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-plan.zwlive-1660c3d405fbbc62.<zone>/A" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:47:24.909018Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="ttl-plan.zwlive-1660c3d405fbbc62.<zone>." rtype=A outcome="ok" elapsed_ms=103
+live: probes: written with TTL 120, read back with TTL Some(Some(Explicit(Ttl(120))))
+2026-12-09T09:47:24.985563Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=76
+2026-12-09T09:47:25.044058Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=58
+2026-12-09T09:47:25.044419Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=58
+2026-12-09T09:47:25.124382Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=79
+2026-12-09T09:47:25.124546Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=79
+2026-12-09T09:47:25.124633Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=80
+2026-12-09T09:47:25.128010Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=83
+2026-12-09T09:47:29.994484Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=79
+2026-12-09T09:47:29.994608Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=79
+2026-12-09T09:47:29.997987Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=83
+2026-12-09T09:47:29.998182Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=83
+live: dns: ttl-plan.zwlive-1660c3d405fbbc62.<zone>. A is Exact([RecordData("192.0.2.30")]) at every name server after 4.953697865s (2 rounds)
+  Some(TargetName("ns1.gcorelabs.net.")) Some(<ip>:53): satisfied=true after=Some(4.953697865s) answers=[Records { ttl: Ttl(120), records: [RecordData("192.0.2.30")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns1.gcorelabs.net.")) Some(<ip>:53): satisfied=true after=Some(4.953697865s) answers=[Records { ttl: Ttl(120), records: [RecordData("192.0.2.30")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns2.gcdn.services.")) Some(<ip>:53): satisfied=true after=Some(4.953697865s) answers=[Records { ttl: Ttl(120), records: [RecordData("192.0.2.30")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns2.gcdn.services.")) Some(<ip>:53): satisfied=true after=Some(4.953697865s) answers=[Records { ttl: Ttl(120), records: [RecordData("192.0.2.30")], served_txt: [] }] not_asked=None
+2026-12-09T09:47:30.104671Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-max.zwlive-1660c3d405fbbc62.<zone>/A" status=404 attempt=1 elapsed_ms=106
+2026-12-09T09:47:30.205008Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=100
+2026-12-09T09:47:30.329748Z DEBUG zonewright::http: provider request provider="gcore" method="POST" path="/dns/v2/zones/<zone>/ttl-max.zwlive-1660c3d405fbbc62.<zone>/A" status=200 attempt=1 elapsed_ms=124
+2026-12-09T09:47:30.329820Z DEBUG zonewright::operation: provider operation provider="gcore" operation="set_rrset" zone="<zone>." name="ttl-max.zwlive-1660c3d405fbbc62.<zone>." rtype=A outcome="ok" elapsed_ms=331
+live: probes: a create with TTL 2147483647 gave Ok(Created), sent [GET 404, GET 200, POST 200]
+2026-12-09T09:47:30.433338Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-max.zwlive-1660c3d405fbbc62.<zone>/A" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:47:30.433512Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="ttl-max.zwlive-1660c3d405fbbc62.<zone>." rtype=A outcome="ok" elapsed_ms=103
+live: probes: written with TTL 2147483647, read back with TTL Some(Some(Explicit(Ttl(2147483647))))
+2026-12-09T09:47:30.494938Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=61
+2026-12-09T09:47:30.550635Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=55
+2026-12-09T09:47:30.552306Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=57
+2026-12-09T09:47:30.632626Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=80
+2026-12-09T09:47:30.635874Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=83
+2026-12-09T09:47:30.636001Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=83
+2026-12-09T09:47:30.636148Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=83
+live: dns: ttl-max.zwlive-1660c3d405fbbc62.<zone>. A is Exact([RecordData("192.0.2.30")]) at every name server after 83.776915ms (1 rounds)
+  Some(TargetName("ns1.gcorelabs.net.")) Some(<ip>:53): satisfied=true after=Some(83.776915ms) answers=[Records { ttl: Ttl(2147483647), records: [RecordData("192.0.2.30")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns1.gcorelabs.net.")) Some(<ip>:53): satisfied=true after=Some(83.776915ms) answers=[Records { ttl: Ttl(2147483647), records: [RecordData("192.0.2.30")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns2.gcdn.services.")) Some(<ip>:53): satisfied=true after=Some(83.776915ms) answers=[Records { ttl: Ttl(2147483647), records: [RecordData("192.0.2.30")], served_txt: [] }] not_asked=None
+  Some(TargetName("ns2.gcdn.services.")) Some(<ip>:53): satisfied=true after=Some(83.776915ms) answers=[Records { ttl: Ttl(2147483647), records: [RecordData("192.0.2.30")], served_txt: [] }] not_asked=None
+2026-12-09T09:47:30.744482Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/v6.zwlive-1660c3d405fbbc62.<zone>/AAAA" status=200 attempt=1 elapsed_ms=108
+2026-12-09T09:47:30.854839Z DEBUG zonewright::http: provider request provider="gcore" method="DELETE" path="/dns/v2/zones/<zone>/v6.zwlive-1660c3d405fbbc62.<zone>/AAAA" status=200 attempt=1 elapsed_ms=110
+2026-12-09T09:47:30.854929Z DEBUG zonewright::operation: provider operation provider="gcore" operation="delete_rrset" zone="<zone>." name="v6.zwlive-1660c3d405fbbc62.<zone>." rtype=AAAA outcome="ok" elapsed_ms=218
+live: probes: delete v6.zwlive-1660c3d405fbbc62.<zone>. AAAA: Ok(Deleted)
+2026-12-09T09:47:30.969311Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/v6.zwlive-1660c3d405fbbc62.<zone>/AAAA" status=404 attempt=1 elapsed_ms=114
+2026-12-09T09:47:31.072959Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:47:31.073120Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="v6.zwlive-1660c3d405fbbc62.<zone>." rtype=AAAA outcome="ok" elapsed_ms=218
+2026-12-09T09:47:31.134652Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=61
+2026-12-09T09:47:31.196604Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=61
+2026-12-09T09:47:31.203272Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=68
+2026-12-09T09:47:31.284178Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="nxdomain" duration_ms=80
+2026-12-09T09:47:31.287360Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="nxdomain" duration_ms=83
+2026-12-09T09:47:31.287431Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="nxdomain" duration_ms=83
+2026-12-09T09:47:31.287558Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=AAAA recursion=false answer="nxdomain" duration_ms=84
+live: dns: v6.zwlive-1660c3d405fbbc62.<zone>. AAAA is Exact([]) at every name server after 84.201068ms (1 rounds)
+  Some(TargetName("ns1.gcorelabs.net.")) Some(<ip>:53): satisfied=true after=Some(84.201068ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns1.gcorelabs.net.")) Some(<ip>:53): satisfied=true after=Some(84.201068ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns2.gcdn.services.")) Some(<ip>:53): satisfied=true after=Some(84.201068ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns2.gcdn.services.")) Some(<ip>:53): satisfied=true after=Some(84.201068ms) answers=[NxDomain] not_asked=None
+2026-12-09T09:47:31.389491Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/sub.zwlive-1660c3d405fbbc62.<zone>/NS" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:47:31.497753Z DEBUG zonewright::http: provider request provider="gcore" method="DELETE" path="/dns/v2/zones/<zone>/sub.zwlive-1660c3d405fbbc62.<zone>/NS" status=200 attempt=1 elapsed_ms=108
+2026-12-09T09:47:31.497825Z DEBUG zonewright::operation: provider operation provider="gcore" operation="delete_rrset" zone="<zone>." name="sub.zwlive-1660c3d405fbbc62.<zone>." rtype=NS outcome="ok" elapsed_ms=210
+live: probes: delete sub.zwlive-1660c3d405fbbc62.<zone>. NS: Ok(Deleted)
+2026-12-09T09:47:31.596714Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/sub.zwlive-1660c3d405fbbc62.<zone>/NS" status=404 attempt=1 elapsed_ms=98
+2026-12-09T09:47:31.707816Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=111
+2026-12-09T09:47:31.707970Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="sub.zwlive-1660c3d405fbbc62.<zone>." rtype=NS outcome="ok" elapsed_ms=210
+live: dns: SKIPPED for sub.zwlive-1660c3d405fbbc62.<zone>. NS (a delegation is answered with a referral)
+2026-12-09T09:47:31.811623Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-plan.zwlive-1660c3d405fbbc62.<zone>/A" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:47:31.920405Z DEBUG zonewright::http: provider request provider="gcore" method="DELETE" path="/dns/v2/zones/<zone>/ttl-plan.zwlive-1660c3d405fbbc62.<zone>/A" status=200 attempt=1 elapsed_ms=108
+2026-12-09T09:47:31.920480Z DEBUG zonewright::operation: provider operation provider="gcore" operation="delete_rrset" zone="<zone>." name="ttl-plan.zwlive-1660c3d405fbbc62.<zone>." rtype=A outcome="ok" elapsed_ms=212
+live: probes: delete ttl-plan.zwlive-1660c3d405fbbc62.<zone>. A: Ok(Deleted)
+2026-12-09T09:47:32.024254Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-plan.zwlive-1660c3d405fbbc62.<zone>/A" status=404 attempt=1 elapsed_ms=103
+2026-12-09T09:47:32.123559Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=99
+2026-12-09T09:47:32.123710Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="ttl-plan.zwlive-1660c3d405fbbc62.<zone>." rtype=A outcome="ok" elapsed_ms=203
+2026-12-09T09:47:32.178662Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=54
+2026-12-09T09:47:32.235195Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=56
+2026-12-09T09:47:32.248641Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=69
+2026-12-09T09:47:32.328747Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=79
+2026-12-09T09:47:32.332152Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=83
+2026-12-09T09:47:32.332233Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=83
+2026-12-09T09:47:32.332398Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=83
+live: dns: ttl-plan.zwlive-1660c3d405fbbc62.<zone>. A is Exact([]) at every name server after 83.69932ms (1 rounds)
+  Some(TargetName("ns1.gcorelabs.net.")) Some(<ip>:53): satisfied=true after=Some(83.69932ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns1.gcorelabs.net.")) Some(<ip>:53): satisfied=true after=Some(83.69932ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns2.gcdn.services.")) Some(<ip>:53): satisfied=true after=Some(83.69932ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns2.gcdn.services.")) Some(<ip>:53): satisfied=true after=Some(83.69932ms) answers=[NxDomain] not_asked=None
+2026-12-09T09:47:32.435368Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-max.zwlive-1660c3d405fbbc62.<zone>/A" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:47:32.543652Z DEBUG zonewright::http: provider request provider="gcore" method="DELETE" path="/dns/v2/zones/<zone>/ttl-max.zwlive-1660c3d405fbbc62.<zone>/A" status=200 attempt=1 elapsed_ms=108
+2026-12-09T09:47:32.543723Z DEBUG zonewright::operation: provider operation provider="gcore" operation="delete_rrset" zone="<zone>." name="ttl-max.zwlive-1660c3d405fbbc62.<zone>." rtype=A outcome="ok" elapsed_ms=211
+live: probes: delete ttl-max.zwlive-1660c3d405fbbc62.<zone>. A: Ok(Deleted)
+2026-12-09T09:47:32.647437Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-max.zwlive-1660c3d405fbbc62.<zone>/A" status=404 attempt=1 elapsed_ms=103
+2026-12-09T09:47:32.750570Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:47:32.750721Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="ttl-max.zwlive-1660c3d405fbbc62.<zone>." rtype=A outcome="ok" elapsed_ms=206
+2026-12-09T09:47:32.805249Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=54
+2026-12-09T09:47:32.860691Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=55
+2026-12-09T09:47:32.861549Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=56
+2026-12-09T09:47:32.942229Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=80
+2026-12-09T09:47:32.942340Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=80
+2026-12-09T09:47:32.944909Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=83
+2026-12-09T09:47:32.945002Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=83
+live: dns: ttl-max.zwlive-1660c3d405fbbc62.<zone>. A is Exact([]) at every name server after 83.402876ms (1 rounds)
+  Some(TargetName("ns1.gcorelabs.net.")) Some(<ip>:53): satisfied=true after=Some(83.402876ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns1.gcorelabs.net.")) Some(<ip>:53): satisfied=true after=Some(83.402876ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns2.gcdn.services.")) Some(<ip>:53): satisfied=true after=Some(83.402876ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns2.gcdn.services.")) Some(<ip>:53): satisfied=true after=Some(83.402876ms) answers=[NxDomain] not_asked=None
+2026-12-09T09:47:33.065558Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/v6.zwlive-1660c3d405fbbc62.<zone>/AAAA" status=404 attempt=1 elapsed_ms=120
+2026-12-09T09:47:33.167751Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:47:33.167947Z DEBUG zonewright::operation: provider operation provider="gcore" operation="delete_rrset" zone="<zone>." name="v6.zwlive-1660c3d405fbbc62.<zone>." rtype=AAAA outcome="ok" elapsed_ms=222
+2026-12-09T09:47:33.268303Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/sub.zwlive-1660c3d405fbbc62.<zone>/NS" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:47:33.369763Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:47:33.369908Z DEBUG zonewright::operation: provider operation provider="gcore" operation="delete_rrset" zone="<zone>." name="sub.zwlive-1660c3d405fbbc62.<zone>." rtype=NS outcome="ok" elapsed_ms=201
+2026-12-09T09:47:33.470528Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-min.zwlive-1660c3d405fbbc62.<zone>/A" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:47:33.583389Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=112
+2026-12-09T09:47:33.583555Z DEBUG zonewright::operation: provider operation provider="gcore" operation="delete_rrset" zone="<zone>." name="ttl-min.zwlive-1660c3d405fbbc62.<zone>." rtype=A outcome="ok" elapsed_ms=213
+2026-12-09T09:47:33.685445Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-plan.zwlive-1660c3d405fbbc62.<zone>/A" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:47:33.785325Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=99
+2026-12-09T09:47:33.785509Z DEBUG zonewright::operation: provider operation provider="gcore" operation="delete_rrset" zone="<zone>." name="ttl-plan.zwlive-1660c3d405fbbc62.<zone>." rtype=A outcome="ok" elapsed_ms=201
+2026-12-09T09:47:33.886296Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/ttl-max.zwlive-1660c3d405fbbc62.<zone>/A" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:47:33.985792Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=99
+2026-12-09T09:47:33.985938Z DEBUG zonewright::operation: provider operation provider="gcore" operation="delete_rrset" zone="<zone>." name="ttl-max.zwlive-1660c3d405fbbc62.<zone>." rtype=A outcome="ok" elapsed_ms=200
+live: probes: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 22.93s
+
+# exit:     0

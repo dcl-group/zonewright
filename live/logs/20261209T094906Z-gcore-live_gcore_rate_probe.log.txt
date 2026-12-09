@@ -1,0 +1,317 @@
+# date:     2026-12-09T09:49:06Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: gcore
+# test:     live_gcore_rate_probe
+# command:  cargo test -p zonewright --features gcore,inspector --test gcore -- --ignored --exact live_gcore_rate_probe --nocapture --test-threads=1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running tests/gcore.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/ef19ce1212394336/out/gcore-ef19ce1212394336)
+
+running 1 test
+test live_gcore_rate_probe ... live: run: commit c8025ce7e358 tree clean
+2026-12-09T09:49:06.671730Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=457
+2026-12-09T09:49:06.771299Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=99
+2026-12-09T09:49:06.771447Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=557
+2026-12-09T09:49:06.873852Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=102
+2026-12-09T09:49:06.977673Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:49:06.977807Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=206
+2026-12-09T09:49:07.077616Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=99
+2026-12-09T09:49:07.180948Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:49:07.181110Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:07.279782Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=98
+2026-12-09T09:49:07.377802Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=97
+2026-12-09T09:49:07.377941Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=196
+2026-12-09T09:49:07.479365Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:07.581313Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:07.581457Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:07.685473Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=103
+2026-12-09T09:49:07.789157Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:49:07.789297Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=207
+2026-12-09T09:49:07.895000Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=105
+2026-12-09T09:49:07.996643Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:07.996776Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=207
+2026-12-09T09:49:08.098393Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:08.203940Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=105
+2026-12-09T09:49:08.204084Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=207
+2026-12-09T09:49:08.306248Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=102
+2026-12-09T09:49:08.407274Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=100
+2026-12-09T09:49:08.407444Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:08.506896Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=99
+2026-12-09T09:49:08.607976Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=100
+2026-12-09T09:49:08.608112Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=200
+2026-12-09T09:49:08.711709Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=103
+2026-12-09T09:49:08.816664Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=104
+2026-12-09T09:49:08.816801Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=208
+2026-12-09T09:49:08.929708Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=112
+2026-12-09T09:49:09.031045Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:09.031180Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=214
+2026-12-09T09:49:09.132402Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:09.234449Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:09.234635Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:09.343696Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=108
+2026-12-09T09:49:09.447988Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=104
+2026-12-09T09:49:09.448191Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=213
+2026-12-09T09:49:09.558149Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=109
+2026-12-09T09:49:09.660840Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:09.660971Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=212
+2026-12-09T09:49:09.767746Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=106
+2026-12-09T09:49:09.869308Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:09.869454Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=208
+2026-12-09T09:49:09.969735Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:49:10.072704Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:10.072835Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:10.172704Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=99
+2026-12-09T09:49:10.276056Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:49:10.276217Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:10.378744Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=102
+2026-12-09T09:49:10.480981Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:10.481131Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=204
+2026-12-09T09:49:10.581853Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:49:10.682725Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=100
+2026-12-09T09:49:10.682856Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=201
+2026-12-09T09:49:10.781907Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=98
+2026-12-09T09:49:10.880795Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=98
+2026-12-09T09:49:10.880926Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=198
+2026-12-09T09:49:10.979453Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=98
+2026-12-09T09:49:11.093603Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=114
+2026-12-09T09:49:11.093759Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=212
+2026-12-09T09:49:11.201198Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=107
+2026-12-09T09:49:11.319811Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=118
+2026-12-09T09:49:11.319961Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=226
+2026-12-09T09:49:11.422282Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=102
+2026-12-09T09:49:11.523360Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=100
+2026-12-09T09:49:11.523504Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:11.622750Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=99
+2026-12-09T09:49:11.727663Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=104
+2026-12-09T09:49:11.727810Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=204
+2026-12-09T09:49:11.840328Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=112
+2026-12-09T09:49:11.940911Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=100
+2026-12-09T09:49:11.941051Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=213
+2026-12-09T09:49:12.043744Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=102
+2026-12-09T09:49:12.147171Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:49:12.147322Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=206
+2026-12-09T09:49:12.367713Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=220
+2026-12-09T09:49:12.469614Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:12.469797Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=322
+2026-12-09T09:49:12.577769Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=107
+2026-12-09T09:49:12.685703Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=107
+2026-12-09T09:49:12.685851Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=215
+2026-12-09T09:49:12.786180Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:49:12.886577Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=100
+2026-12-09T09:49:12.886737Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=200
+2026-12-09T09:49:12.990653Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=103
+2026-12-09T09:49:13.094932Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=104
+2026-12-09T09:49:13.095088Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=208
+2026-12-09T09:49:13.196509Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:13.299248Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:13.299392Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=204
+2026-12-09T09:49:13.399595Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:49:13.503785Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=104
+2026-12-09T09:49:13.503919Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=204
+2026-12-09T09:49:13.605070Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:13.721475Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=116
+2026-12-09T09:49:13.721608Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=217
+2026-12-09T09:49:13.823833Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=102
+2026-12-09T09:49:13.923920Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=99
+2026-12-09T09:49:13.924053Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=202
+2026-12-09T09:49:14.024914Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:49:14.131518Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=106
+2026-12-09T09:49:14.131672Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=207
+2026-12-09T09:49:14.233417Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:14.336285Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:14.336436Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=204
+2026-12-09T09:49:14.440844Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=104
+2026-12-09T09:49:14.542301Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:14.542459Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=205
+2026-12-09T09:49:14.645573Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=103
+2026-12-09T09:49:14.746103Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=100
+2026-12-09T09:49:14.746236Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:14.879798Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=133
+2026-12-09T09:49:14.981568Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:14.981733Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=235
+2026-12-09T09:49:15.081298Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=99
+2026-12-09T09:49:15.182935Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:15.183127Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=201
+2026-12-09T09:49:15.283986Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:49:15.386145Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:15.386277Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:15.489359Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=102
+2026-12-09T09:49:15.590868Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:15.591025Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=204
+2026-12-09T09:49:15.692926Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:15.807907Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=114
+2026-12-09T09:49:15.808100Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=217
+2026-12-09T09:49:15.909110Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:49:16.012002Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:16.012191Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=204
+2026-12-09T09:49:16.117777Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=105
+2026-12-09T09:49:16.224802Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=106
+2026-12-09T09:49:16.224985Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=212
+2026-12-09T09:49:16.326983Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:16.427512Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=100
+2026-12-09T09:49:16.427646Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=202
+2026-12-09T09:49:16.536305Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=108
+2026-12-09T09:49:16.643948Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=107
+2026-12-09T09:49:16.644089Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=216
+2026-12-09T09:49:16.746389Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=102
+2026-12-09T09:49:16.847589Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:16.847777Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:16.948663Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:49:17.048898Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=100
+2026-12-09T09:49:17.049085Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=201
+2026-12-09T09:49:17.149682Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:49:17.252003Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:17.252137Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:17.354233Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=102
+2026-12-09T09:49:17.460082Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=105
+2026-12-09T09:49:17.460241Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=208
+2026-12-09T09:49:17.561851Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:17.661285Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=99
+2026-12-09T09:49:17.661439Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=201
+2026-12-09T09:49:17.761262Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=99
+2026-12-09T09:49:17.871565Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=110
+2026-12-09T09:49:17.871715Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=210
+2026-12-09T09:49:17.974481Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=102
+2026-12-09T09:49:18.077305Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:18.077460Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=205
+2026-12-09T09:49:18.177815Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:49:18.279353Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:18.279490Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=201
+2026-12-09T09:49:18.383379Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=103
+2026-12-09T09:49:18.486262Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:18.486456Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=206
+2026-12-09T09:49:18.588295Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:18.689866Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:18.689999Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:18.790625Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=100
+2026-12-09T09:49:18.892988Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:18.893174Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=203
+2026-12-09T09:49:18.995767Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=102
+2026-12-09T09:49:19.103811Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=107
+2026-12-09T09:49:19.103945Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=210
+2026-12-09T09:49:19.205712Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:19.308417Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:19.308594Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=204
+2026-12-09T09:49:19.416880Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=108
+2026-12-09T09:49:19.521022Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=104
+2026-12-09T09:49:19.521165Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=212
+2026-12-09T09:49:19.625781Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=104
+2026-12-09T09:49:19.735575Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=109
+2026-12-09T09:49:19.735764Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=214
+2026-12-09T09:49:19.843768Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=107
+2026-12-09T09:49:19.948906Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=105
+2026-12-09T09:49:19.949093Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=213
+2026-12-09T09:49:20.052474Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=103
+2026-12-09T09:49:20.157804Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=105
+2026-12-09T09:49:20.157943Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=208
+2026-12-09T09:49:20.256758Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=98
+2026-12-09T09:49:20.366413Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=109
+2026-12-09T09:49:20.366555Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=208
+2026-12-09T09:49:20.466219Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=99
+2026-12-09T09:49:20.569342Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:49:20.569476Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=202
+2026-12-09T09:49:20.672789Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=103
+2026-12-09T09:49:20.774873Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:20.775021Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=205
+2026-12-09T09:49:20.880891Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=105
+2026-12-09T09:49:20.999825Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=118
+2026-12-09T09:49:20.999974Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=224
+2026-12-09T09:49:21.111958Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=111
+2026-12-09T09:49:21.214392Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:21.214528Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=214
+2026-12-09T09:49:21.321279Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=106
+2026-12-09T09:49:21.423247Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=101
+2026-12-09T09:49:21.423403Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=208
+2026-12-09T09:49:21.524650Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:21.631223Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=106
+2026-12-09T09:49:21.631396Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=207
+2026-12-09T09:49:21.740361Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=108
+2026-12-09T09:49:21.843492Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:49:21.843643Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=212
+2026-12-09T09:49:21.946415Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=102
+2026-12-09T09:49:22.053498Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=106
+2026-12-09T09:49:22.053638Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=209
+2026-12-09T09:49:22.158608Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=104
+2026-12-09T09:49:22.268839Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=110
+2026-12-09T09:49:22.268979Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=215
+2026-12-09T09:49:22.370063Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=101
+2026-12-09T09:49:22.476207Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=106
+2026-12-09T09:49:22.476375Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=207
+2026-12-09T09:49:22.596535Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=120
+2026-12-09T09:49:22.701787Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=105
+2026-12-09T09:49:22.701927Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=225
+2026-12-09T09:49:22.815877Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=113
+2026-12-09T09:49:22.932309Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=116
+2026-12-09T09:49:22.932449Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=230
+2026-12-09T09:49:23.042867Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=110
+2026-12-09T09:49:23.149932Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=106
+2026-12-09T09:49:23.150071Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=217
+2026-12-09T09:49:23.254774Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=104
+2026-12-09T09:49:23.374671Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=119
+2026-12-09T09:49:23.374809Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=224
+2026-12-09T09:49:23.502585Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=127
+2026-12-09T09:49:23.605816Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=103
+2026-12-09T09:49:23.605949Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=231
+2026-12-09T09:49:23.711683Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=105
+2026-12-09T09:49:23.823917Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=112
+2026-12-09T09:49:23.824065Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=218
+2026-12-09T09:49:23.932993Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=108
+2026-12-09T09:49:24.040022Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=106
+2026-12-09T09:49:24.040181Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=216
+2026-12-09T09:49:24.145916Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=105
+2026-12-09T09:49:24.258917Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=112
+2026-12-09T09:49:24.259048Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=218
+2026-12-09T09:49:24.373217Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=114
+2026-12-09T09:49:24.489868Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=116
+2026-12-09T09:49:24.489998Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=230
+2026-12-09T09:49:24.603112Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=113
+2026-12-09T09:49:24.795971Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=192
+2026-12-09T09:49:24.796103Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=306
+2026-12-09T09:49:24.906869Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=110
+2026-12-09T09:49:25.018036Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=111
+2026-12-09T09:49:25.018174Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=222
+2026-12-09T09:49:25.125535Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=107
+2026-12-09T09:49:25.230417Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=104
+2026-12-09T09:49:25.230557Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=212
+2026-12-09T09:49:25.353872Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=123
+2026-12-09T09:49:25.459086Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=105
+2026-12-09T09:49:25.459235Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=228
+2026-12-09T09:49:25.577853Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=118
+2026-12-09T09:49:25.699922Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=121
+2026-12-09T09:49:25.700056Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=240
+2026-12-09T09:49:25.818803Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=118
+2026-12-09T09:49:25.932193Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=113
+2026-12-09T09:49:25.932345Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=232
+2026-12-09T09:49:26.045894Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=113
+2026-12-09T09:49:26.159081Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=113
+2026-12-09T09:49:26.159228Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=226
+2026-12-09T09:49:26.264799Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=105
+2026-12-09T09:49:26.384425Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=119
+2026-12-09T09:49:26.384557Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=225
+2026-12-09T09:49:26.503645Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=119
+2026-12-09T09:49:26.609591Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=105
+2026-12-09T09:49:26.609723Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=225
+2026-12-09T09:49:26.717022Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=107
+2026-12-09T09:49:26.824667Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=107
+2026-12-09T09:49:26.824804Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=215
+2026-12-09T09:49:26.948790Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=123
+2026-12-09T09:49:27.062512Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=113
+2026-12-09T09:49:27.062646Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=237
+2026-12-09T09:49:27.173919Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=111
+2026-12-09T09:49:27.276998Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=102
+2026-12-09T09:49:27.277146Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=214
+2026-12-09T09:49:27.395252Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=118
+2026-12-09T09:49:27.505268Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=109
+2026-12-09T09:49:27.505428Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=228
+2026-12-09T09:49:27.614015Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=108
+2026-12-09T09:49:27.728595Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=114
+2026-12-09T09:49:27.728730Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=223
+2026-12-09T09:49:27.833687Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>/zw-live-d190115974798898-absent.<zone>/TXT" status=404 attempt=1 elapsed_ms=104
+2026-12-09T09:49:27.976759Z DEBUG zonewright::http: provider request provider="gcore" method="GET" path="/dns/v2/zones/<zone>" status=200 attempt=1 elapsed_ms=142
+2026-12-09T09:49:27.976906Z DEBUG zonewright::operation: provider operation provider="gcore" operation="get_rrset" zone="<zone>." name="zw-live-d190115974798898-absent.<zone>." rtype=TXT outcome="ok" elapsed_ms=248
+live: rate_probe: 100 reads in 21.763159081s (4.6 a second), statuses [(Some(200), 100), (Some(404), 100)]
+live: rate_probe: no refusal within 100 reads in a row
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 21.77s
+
+# exit:     0

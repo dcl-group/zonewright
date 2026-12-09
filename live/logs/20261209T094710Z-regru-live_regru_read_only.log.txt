@@ -1,0 +1,27 @@
+# date:     2026-12-09T09:47:10Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: regru
+# test:     live_regru_read_only
+# command:  cargo test -p zonewright --features regru,inspector --test regru -- --ignored --exact live_regru_read_only --nocapture --test-threads=1
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 16.29s
+     Running tests/regru.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/ff044c0ea547216c/out/regru-ff044c0ea547216c)
+
+running 1 test
+test live_regru_read_only ... live: run: commit c8025ce7e358 tree clean
+2026-12-09T09:47:26.934408Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/nop" status=200 attempt=1 elapsed_ms=418
+2026-12-09T09:47:29.566506Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/nop" status=200 attempt=1 elapsed_ms=48
+2026-12-09T09:47:29.566633Z DEBUG zonewright::operation: provider operation provider="regru" operation="check" zones=1 outcome="ok" elapsed_ms=3050
+live: read_only: the check sent 2 requests
+live: read_only: check: credentials_verified=true zone found=true detail=None
+live: read_only: the client offers no zone listing
+2026-12-09T09:47:32.844881Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/get_resource_records" status=200 attempt=1 elapsed_ms=326
+2026-12-09T09:47:32.845117Z DEBUG zonewright::operation: provider operation provider="regru" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=3278
+live: read_only: the record listing holds 2 rrsets (3 records), 0 skipped, 1 requests
+live: read_only: rrsets by type: {"NS": 1, "TXT": 1}
+live: read_only: 3 requests in all
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 78 filtered out; finished in 6.33s
+
+# exit:     0

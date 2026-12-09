@@ -1,0 +1,123 @@
+# date:     2026-12-09T10:01:12Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: nicru
+# test:     live_nicru_recovery
+# command:  cargo test -p zonewright --features nicru,inspector --test nicru -- --ignored --exact live_nicru_recovery --nocapture --test-threads=1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.85s
+     Running tests/nicru.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/67e0c67b6fcf4be1/out/nicru-67e0c67b6fcf4be1)
+
+running 1 test
+test live_nicru_recovery ... live: run: commit c8025ce7e358 tree clean
+live: recovery: writes at _zw-live-30ab4e014d293fdf.<zone>.
+2026-12-09T10:01:13.961148Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/oauth/token" status=200 attempt=1 elapsed_ms=184
+2026-12-09T10:01:14.422745Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=144
+2026-12-09T10:01:14.422972Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=646
+2026-12-09T10:01:14.537047Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/oauth/token" status=200 attempt=1 elapsed_ms=113
+2026-12-09T10:01:14.592572Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/oauth/token" status=200 attempt=1 elapsed_ms=168
+2026-12-09T10:01:15.028609Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=104
+2026-12-09T10:01:15.028813Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=605
+2026-12-09T10:01:16.196645Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=166
+2026-12-09T10:01:16.196881Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=167
+2026-12-09T10:01:17.321751Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=123
+2026-12-09T10:01:17.322025Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=123
+2026-12-09T10:01:18.421727Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=98
+2026-12-09T10:01:18.421939Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=98
+2026-12-09T10:01:19.520413Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=97
+2026-12-09T10:01:19.520646Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=97
+2026-12-09T10:01:19.631086Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=206
+2026-12-09T10:01:20.633807Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=112
+2026-12-09T10:01:20.633998Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=112
+2026-12-09T10:01:21.749294Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=114
+2026-12-09T10:01:21.749490Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=115
+2026-12-09T10:01:22.854972Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=103
+2026-12-09T10:01:22.855259Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=103
+2026-12-09T10:01:23.963362Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=106
+2026-12-09T10:01:23.963658Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=107
+2026-12-09T10:01:24.538613Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=113
+2026-12-09T10:01:25.077760Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=113
+2026-12-09T10:01:25.078065Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=113
+2026-12-09T10:01:26.254898Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=176
+2026-12-09T10:01:26.255198Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=176
+2026-12-09T10:01:27.385877Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=129
+2026-12-09T10:01:27.386183Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=129
+2026-12-09T10:01:28.509833Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=122
+2026-12-09T10:01:28.510145Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=122
+2026-12-09T10:01:29.622343Z DEBUG zonewright::http: provider request provider="nicru" method="PUT" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=193
+2026-12-09T10:01:29.642307Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=129
+2026-12-09T10:01:29.642605Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=130
+2026-12-09T10:01:29.642735Z DEBUG zonewright::operation: provider operation provider="nicru" operation="add_txt_value" zone="<zone>." name="_zw-live-30ab4e014d293fdf.<zone>." rtype=TXT outcome="canceled" elapsed_ms=15218
+2026-12-09T10:01:29.814885Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/oauth/token" status=200 attempt=1 elapsed_ms=170
+2026-12-09T10:01:30.328897Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=183
+2026-12-09T10:01:30.329213Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=685
+live: recovery: after the stopped add: StagedState { zone: DomainName("<zone>."), staged: true, mark: None }
+2026-12-09T10:01:30.863445Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=217
+2026-12-09T10:01:30.863676Z DEBUG zonewright::operation: provider operation provider="nicru" operation="add_txt_value" zone="<zone>." name="_zw-live-30ab4e014d293fdf.<zone>." rtype=TXT outcome="rejected" elapsed_ms=534
+2026-12-09T10:01:31.267205Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=120
+2026-12-09T10:01:31.785489Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=137
+2026-12-09T10:01:32.362003Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/revisions" status=200 attempt=1 elapsed_ms=212
+2026-12-09T10:01:32.786172Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/revisions/742" status=200 attempt=1 elapsed_ms=134
+2026-12-09T10:01:33.457111Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/dns-master/services/<zone>/zones/<zone>/commit" status=200 attempt=1 elapsed_ms=304
+2026-12-09T10:01:33.457285Z DEBUG zonewright::operation: provider operation provider="nicru" operation="settle_staged" zone="<zone>." outcome="ok" elapsed_ms=2593
+2026-12-09T10:01:33.748454Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=94
+2026-12-09T10:01:34.267906Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=113
+2026-12-09T10:01:34.269384Z DEBUG zonewright::operation: provider operation provider="nicru" operation="get_rrset" zone="<zone>." name="_zw-live-30ab4e014d293fdf.<zone>." rtype=TXT outcome="ok" elapsed_ms=812
+2026-12-09T10:01:34.414763Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/oauth/token" status=200 attempt=1 elapsed_ms=140
+2026-12-09T10:01:34.531501Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=102
+2026-12-09T10:01:34.858529Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=83
+2026-12-09T10:01:34.858804Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=584
+2026-12-09T10:01:35.960224Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=100
+2026-12-09T10:01:35.960433Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=100
+2026-12-09T10:01:37.053843Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=92
+2026-12-09T10:01:37.054039Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=92
+2026-12-09T10:01:38.148221Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=93
+2026-12-09T10:01:38.148429Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=93
+2026-12-09T10:01:39.257841Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=108
+2026-12-09T10:01:39.258118Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=108
+2026-12-09T10:01:39.552137Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=121
+2026-12-09T10:01:40.365266Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=106
+2026-12-09T10:01:40.365546Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=107
+2026-12-09T10:01:41.463883Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=96
+2026-12-09T10:01:41.464071Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=97
+2026-12-09T10:01:42.574704Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=109
+2026-12-09T10:01:42.574894Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=109
+2026-12-09T10:01:43.751812Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=175
+2026-12-09T10:01:43.752080Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=176
+2026-12-09T10:01:44.569276Z DEBUG zonewright::http: provider request provider="nicru" method="DELETE" path="/dns-master/services/<zone>/zones/<zone>/records/<id>" status=200 attempt=1 elapsed_ms=137
+2026-12-09T10:01:44.843180Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=90
+2026-12-09T10:01:44.843480Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=90
+2026-12-09T10:01:44.843581Z DEBUG zonewright::operation: provider operation provider="nicru" operation="remove_txt_value" zone="<zone>." name="_zw-live-30ab4e014d293fdf.<zone>." rtype=TXT outcome="canceled" elapsed_ms=10569
+2026-12-09T10:01:44.975992Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/oauth/token" status=200 attempt=1 elapsed_ms=131
+2026-12-09T10:01:45.496696Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=150
+2026-12-09T10:01:45.982187Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=135
+2026-12-09T10:01:46.567934Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/revisions" status=200 attempt=1 elapsed_ms=220
+2026-12-09T10:01:46.981665Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/revisions/743" status=200 attempt=1 elapsed_ms=133
+2026-12-09T10:01:46.982297Z DEBUG zonewright::operation: provider operation provider="nicru" operation="settle_staged" zone="<zone>." outcome="rejected" elapsed_ms=2137
+live: recovery: a conditional commit naming another change: provider rejected the request: the staged changes of the zone are not exactly the changes named, or the client could not read the staged or the published zone; nothing was committed
+2026-12-09T10:01:47.473877Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=123
+2026-12-09T10:01:47.474066Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=491
+2026-12-09T10:01:47.998420Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=147
+2026-12-09T10:01:48.444329Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/dns-master/services/<zone>/zones/<zone>/rollback" status=200 attempt=1 elapsed_ms=92
+2026-12-09T10:01:48.444488Z DEBUG zonewright::operation: provider operation provider="nicru" operation="settle_staged" zone="<zone>." outcome="ok" elapsed_ms=970
+2026-12-09T10:01:48.967578Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=114
+2026-12-09T10:01:48.967854Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=523
+2026-12-09T10:01:49.446468Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=91
+2026-12-09T10:01:49.986215Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=130
+2026-12-09T10:01:49.987032Z DEBUG zonewright::operation: provider operation provider="nicru" operation="get_rrset" zone="<zone>." name="_zw-live-30ab4e014d293fdf.<zone>." rtype=TXT outcome="ok" elapsed_ms=1019
+2026-12-09T10:01:50.471518Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=114
+2026-12-09T10:01:50.968715Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=111
+2026-12-09T10:01:51.501273Z DEBUG zonewright::http: provider request provider="nicru" method="DELETE" path="/dns-master/services/<zone>/zones/<zone>/records/<id>" status=200 attempt=1 elapsed_ms=142
+2026-12-09T10:01:52.203688Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/dns-master/services/<zone>/zones/<zone>/commit" status=200 attempt=1 elapsed_ms=342
+2026-12-09T10:01:52.203810Z DEBUG zonewright::operation: provider operation provider="nicru" operation="remove_txt_value" zone="<zone>." name="_zw-live-30ab4e014d293fdf.<zone>." rtype=TXT outcome="ok" elapsed_ms=2216
+2026-12-09T10:01:52.429748Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/oauth/token" status=200 attempt=1 elapsed_ms=149
+2026-12-09T10:01:52.893481Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=113
+2026-12-09T10:01:52.893748Z DEBUG zonewright::operation: provider operation provider="nicru" operation="staged_state" zone="<zone>." outcome="ok" elapsed_ms=613
+2026-12-09T10:01:53.012768Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/oauth/token" status=200 attempt=1 elapsed_ms=118
+2026-12-09T10:01:53.543950Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=149
+2026-12-09T10:01:53.995236Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=99
+2026-12-09T10:01:53.996076Z DEBUG zonewright::operation: provider operation provider="nicru" operation="remove_txt_value" zone="<zone>." name="_zw-live-30ab4e014d293fdf.<zone>." rtype=TXT outcome="ok" elapsed_ms=1102
+live: recovery: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 97 filtered out; finished in 40.22s
+
+# exit:     0

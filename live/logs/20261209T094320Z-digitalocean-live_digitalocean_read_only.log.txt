@@ -1,0 +1,29 @@
+# date:     2026-12-09T09:43:20Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: digitalocean
+# test:     live_digitalocean_read_only
+# command:  cargo test -p zonewright --features digitalocean,inspector --test digitalocean -- --ignored --exact live_digitalocean_read_only --nocapture --test-threads=1
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 00s
+     Running tests/digitalocean.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/1a00725b22de0747/out/digitalocean-1a00725b22de0747)
+
+running 1 test
+test live_digitalocean_read_only ... live: run: commit c8025ce7e358 tree clean
+2026-12-09T09:44:21.497841Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/account" status=200 attempt=1 elapsed_ms=571
+2026-12-09T09:44:21.833902Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>" status=200 attempt=1 elapsed_ms=335
+2026-12-09T09:44:21.834052Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="check" zones=1 outcome="ok" elapsed_ms=908
+live: read_only: the check sent 2 requests
+live: read_only: check: credentials_verified=true zone found=true detail=None
+2026-12-09T09:44:22.184987Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains" status=200 attempt=1 elapsed_ms=350
+2026-12-09T09:44:22.185198Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="list_zones" outcome="ok" elapsed_ms=351
+live: read_only: the zone listing holds 1 zones, 1 requests
+2026-12-09T09:44:22.497008Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=310
+2026-12-09T09:44:22.497409Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=311
+live: read_only: the record listing holds 2 rrsets (4 records), 0 skipped, 1 requests
+live: read_only: rrsets by type: {"NS": 1, "SOA": 1}
+live: read_only: 4 requests in all
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in 1.57s
+
+# exit:     0

@@ -1,0 +1,80 @@
+# date:     2026-12-09T09:47:28Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: selectel_v2
+# test:     live_selectel_v2_probes
+# command:  cargo test -p zonewright --features selectel_v2,inspector --test selectel_v2 -- --ignored --exact live_selectel_v2_probes --nocapture --test-threads=1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running tests/selectel_v2.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/62f077933a8ca07b/out/selectel_v2-62f077933a8ca07b)
+
+running 1 test
+test live_selectel_v2_probes ... live: run: commit c8025ce7e358 tree clean
+live: probes: writes at v6.zwlive-41973d9dbabf0eda.<zone>.
+live: probes: writes at sub.zwlive-41973d9dbabf0eda.<zone>.
+live: probes: writes at ttl-min.zwlive-41973d9dbabf0eda.<zone>.
+live: probes: writes at ttl-max.zwlive-41973d9dbabf0eda.<zone>.
+2026-12-09T09:47:29.128344Z DEBUG zonewright::http: provider request provider="selectel_v2" method="POST" path="/identity/v3/auth/tokens" status=201 attempt=1 elapsed_ms=386
+2026-12-09T09:47:29.359790Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones" status=200 attempt=1 elapsed_ms=224
+2026-12-09T09:47:29.359878Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="check" zones=1 outcome="ok" elapsed_ms=618
+live: probes: check of a zone the account does not hold: Ok(CheckReport { credentials_verified: true, zones: [ZoneCheck { zone: DomainName("zw-live-6198d7f5f99fa5be.invalid."), found: false, detail: None }] })
+live: probes: missing zone sent Sent { method: "POST", path: "/identity/v3/auth/tokens", status: Some(201) }
+live: probes: missing zone sent Sent { method: "GET", path: "/domains/v2/zones", status: Some(200) }
+2026-12-09T09:47:29.829182Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones" status=200 attempt=1 elapsed_ms=469
+2026-12-09T09:47:29.829281Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="zw-live-6198d7f5f99fa5be.invalid." name="zw-live-6198d7f5f99fa5be.invalid." rtype=A outcome="zone_not_found" elapsed_ms=469
+live: probes: read in a zone the account does not hold: Err(ZoneNotFound { zone: DomainName("zw-live-6198d7f5f99fa5be.invalid."), maybe_applied: false })
+live: probes: missing zone read sent Sent { method: "GET", path: "/domains/v2/zones", status: Some(200) }
+2026-12-09T09:47:30.223006Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones" status=200 attempt=1 elapsed_ms=393
+2026-12-09T09:47:30.423809Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=200
+2026-12-09T09:47:31.231531Z DEBUG zonewright::http: provider request provider="selectel_v2" method="POST" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=807
+2026-12-09T09:47:31.231605Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="v6.zwlive-41973d9dbabf0eda.<zone>." rtype=AAAA outcome="ok" elapsed_ms=1402
+live: probes: a create of AAAA gave Ok(Created)
+live: probes: AAAA sent Sent { method: "GET", path: "/domains/v2/zones", status: Some(200) }
+live: probes: AAAA sent Sent { method: "GET", path: "/domains/v2/zones/<id>/rrset", status: Some(200) }
+live: probes: AAAA sent Sent { method: "POST", path: "/domains/v2/zones/<id>/rrset", status: Some(200) }
+2026-12-09T09:47:31.522600Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=290
+2026-12-09T09:47:31.522836Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="<zone>." name="v6.zwlive-41973d9dbabf0eda.<zone>." rtype=AAAA outcome="ok" elapsed_ms=291
+live: probes: AAAA reads back as Some(RrSet { name: DomainName("v6.zwlive-41973d9dbabf0eda.<zone>."), rtype: RecordType(AAAA), ttl: Some(Explicit(Ttl(60))), records: [RecordData("2001:db8::10")] })
+2026-12-09T09:47:31.807928Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=284
+2026-12-09T09:47:32.988152Z DEBUG zonewright::http: provider request provider="selectel_v2" method="POST" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=1179
+2026-12-09T09:47:32.988226Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="sub.zwlive-41973d9dbabf0eda.<zone>." rtype=NS outcome="ok" elapsed_ms=1465
+live: probes: a create of NS gave Ok(Created)
+live: probes: NS sent Sent { method: "GET", path: "/domains/v2/zones/<id>/rrset", status: Some(200) }
+live: probes: NS sent Sent { method: "POST", path: "/domains/v2/zones/<id>/rrset", status: Some(200) }
+2026-12-09T09:47:33.200595Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=212
+2026-12-09T09:47:33.200857Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="<zone>." name="sub.zwlive-41973d9dbabf0eda.<zone>." rtype=NS outcome="ok" elapsed_ms=212
+live: probes: NS reads back as Some(RrSet { name: DomainName("sub.zwlive-41973d9dbabf0eda.<zone>."), rtype: RecordType(NS), ttl: Some(Explicit(Ttl(60))), records: [RecordData("ns.zw-live.example.net.")] })
+2026-12-09T09:47:33.468458Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=267
+2026-12-09T09:47:34.323340Z DEBUG zonewright::http: provider request provider="selectel_v2" method="POST" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=854
+2026-12-09T09:47:34.323435Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="ttl-min.zwlive-41973d9dbabf0eda.<zone>." rtype=A outcome="ok" elapsed_ms=1122
+live: probes: a create with TTL 5 gave Ok(Created)
+live: probes: TTL 5 sent Sent { method: "GET", path: "/domains/v2/zones/<id>/rrset", status: Some(200) }
+live: probes: TTL 5 sent Sent { method: "POST", path: "/domains/v2/zones/<id>/rrset", status: Some(200) }
+2026-12-09T09:47:34.567492Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=243
+2026-12-09T09:47:34.567756Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="<zone>." name="ttl-min.zwlive-41973d9dbabf0eda.<zone>." rtype=A outcome="ok" elapsed_ms=244
+live: probes: written with TTL 5, read back with TTL Some(Some(Explicit(Ttl(5))))
+2026-12-09T09:47:34.868595Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=300
+2026-12-09T09:47:35.176427Z DEBUG zonewright::http: provider request provider="selectel_v2" method="POST" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=307
+2026-12-09T09:47:35.176501Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="ttl-max.zwlive-41973d9dbabf0eda.<zone>." rtype=A outcome="ok" elapsed_ms=608
+live: probes: a create with TTL 604800 gave Ok(Created)
+live: probes: TTL 604800 sent Sent { method: "GET", path: "/domains/v2/zones/<id>/rrset", status: Some(200) }
+live: probes: TTL 604800 sent Sent { method: "POST", path: "/domains/v2/zones/<id>/rrset", status: Some(200) }
+2026-12-09T09:47:36.294380Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=1117
+2026-12-09T09:47:36.294667Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="<zone>." name="ttl-max.zwlive-41973d9dbabf0eda.<zone>." rtype=A outcome="ok" elapsed_ms=1118
+live: probes: written with TTL 604800, read back with TTL Some(Some(Explicit(Ttl(604800))))
+2026-12-09T09:47:37.485631Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=1190
+2026-12-09T09:47:37.894133Z DEBUG zonewright::http: provider request provider="selectel_v2" method="DELETE" path="/domains/v2/zones/<id>/rrset/<id>" status=204 attempt=1 elapsed_ms=408
+2026-12-09T09:47:37.894226Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="delete_rrset" zone="<zone>." name="v6.zwlive-41973d9dbabf0eda.<zone>." rtype=AAAA outcome="ok" elapsed_ms=1599
+2026-12-09T09:47:38.190409Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=295
+2026-12-09T09:47:38.398011Z DEBUG zonewright::http: provider request provider="selectel_v2" method="DELETE" path="/domains/v2/zones/<id>/rrset/<id>" status=204 attempt=1 elapsed_ms=207
+2026-12-09T09:47:38.398094Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="delete_rrset" zone="<zone>." name="sub.zwlive-41973d9dbabf0eda.<zone>." rtype=NS outcome="ok" elapsed_ms=503
+2026-12-09T09:47:38.622153Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=223
+2026-12-09T09:47:38.990812Z DEBUG zonewright::http: provider request provider="selectel_v2" method="DELETE" path="/domains/v2/zones/<id>/rrset/<id>" status=204 attempt=1 elapsed_ms=368
+2026-12-09T09:47:38.990884Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="delete_rrset" zone="<zone>." name="ttl-min.zwlive-41973d9dbabf0eda.<zone>." rtype=A outcome="ok" elapsed_ms=592
+2026-12-09T09:47:39.963922Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=972
+2026-12-09T09:47:40.391560Z DEBUG zonewright::http: provider request provider="selectel_v2" method="DELETE" path="/domains/v2/zones/<id>/rrset/<id>" status=204 attempt=1 elapsed_ms=427
+2026-12-09T09:47:40.391632Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="delete_rrset" zone="<zone>." name="ttl-max.zwlive-41973d9dbabf0eda.<zone>." rtype=A outcome="ok" elapsed_ms=1400
+live: probes: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 94 filtered out; finished in 11.65s
+
+# exit:     0

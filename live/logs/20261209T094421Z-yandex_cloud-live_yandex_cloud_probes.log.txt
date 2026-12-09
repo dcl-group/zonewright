@@ -1,0 +1,91 @@
+# date:     2026-12-09T09:44:21Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: yandex_cloud
+# test:     live_yandex_cloud_probes
+# command:  cargo test -p zonewright --features yandex_cloud,inspector --test yandex_cloud -- --ignored --exact live_yandex_cloud_probes --nocapture --test-threads=1
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 05s
+     Running tests/yandex_cloud.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/ff0b3fa0c992d6e3/out/yandex_cloud-ff0b3fa0c992d6e3)
+
+running 1 test
+test live_yandex_cloud_probes ... live: run: commit c8025ce7e358 tree clean
+live: probes: writes at v6.zwlive-2d1c6e7468624967.<zone>.
+live: probes: writes at sub.zwlive-2d1c6e7468624967.<zone>.
+live: probes: writes at ttl-min.zwlive-2d1c6e7468624967.<zone>.
+live: probes: writes at ttl-max.zwlive-2d1c6e7468624967.<zone>.
+2026-12-09T09:46:26.721024Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/iam/v1/tokens" status=200 attempt=1 elapsed_ms=27
+2026-12-09T09:46:26.765979Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones" status=200 attempt=1 elapsed_ms=43
+2026-12-09T09:46:26.766123Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="check" zones=1 outcome="ok" elapsed_ms=120
+live: probes: check of a zone the account does not hold: Ok(CheckReport { credentials_verified: true, zones: [ZoneCheck { zone: DomainName("zw-live-8e219b1af22b7aa7.invalid."), found: false, detail: None }] })
+live: probes: missing zone sent Sent { method: "POST", path: "/iam/v1/tokens", status: Some(200) }
+live: probes: missing zone sent Sent { method: "GET", path: "/dns/v1/zones", status: Some(200) }
+2026-12-09T09:46:26.813257Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones" status=200 attempt=1 elapsed_ms=46
+2026-12-09T09:46:26.813397Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="zw-live-8e219b1af22b7aa7.invalid." name="zw-live-8e219b1af22b7aa7.invalid." rtype=A outcome="zone_not_found" elapsed_ms=47
+live: probes: read in a zone the account does not hold: Err(ZoneNotFound { zone: DomainName("zw-live-8e219b1af22b7aa7.invalid."), maybe_applied: false })
+live: probes: missing zone read sent Sent { method: "GET", path: "/dns/v1/zones", status: Some(200) }
+2026-12-09T09:46:26.874626Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones" status=200 attempt=1 elapsed_ms=61
+2026-12-09T09:46:26.965303Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=90
+2026-12-09T09:46:27.110796Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=145
+2026-12-09T09:46:27.110903Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="v6.zwlive-2d1c6e7468624967.<zone>." rtype=AAAA outcome="ok" elapsed_ms=297
+live: probes: a create of AAAA gave Ok(Created)
+live: probes: AAAA sent Sent { method: "GET", path: "/dns/v1/zones", status: Some(200) }
+live: probes: AAAA sent Sent { method: "GET", path: "/dns/v1/zones/<id>:getRecordSet", status: Some(404) }
+live: probes: AAAA sent Sent { method: "POST", path: "/dns/v1/zones/<id>:updateRecordSets", status: Some(200) }
+2026-12-09T09:46:27.141459Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=30
+2026-12-09T09:46:27.141608Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="v6.zwlive-2d1c6e7468624967.<zone>." rtype=AAAA outcome="ok" elapsed_ms=30
+live: probes: AAAA reads back as Some(RrSet { name: DomainName("v6.zwlive-2d1c6e7468624967.<zone>."), rtype: RecordType(AAAA), ttl: Some(Explicit(Ttl(60))), records: [RecordData("2001:db8::10")] })
+2026-12-09T09:46:27.179984Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=38
+2026-12-09T09:46:27.212721Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=32
+2026-12-09T09:46:27.355798Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=142
+2026-12-09T09:46:27.355907Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="sub.zwlive-2d1c6e7468624967.<zone>." rtype=NS outcome="ok" elapsed_ms=214
+live: probes: a create of NS gave Ok(Created)
+live: probes: NS sent Sent { method: "GET", path: "/dns/v1/zones/<id>:getRecordSet", status: Some(404) }
+live: probes: NS sent Sent { method: "GET", path: "/dns/v1/zones/<id>", status: Some(200) }
+live: probes: NS sent Sent { method: "POST", path: "/dns/v1/zones/<id>:updateRecordSets", status: Some(200) }
+2026-12-09T09:46:27.408989Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=52
+2026-12-09T09:46:27.409157Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="sub.zwlive-2d1c6e7468624967.<zone>." rtype=NS outcome="ok" elapsed_ms=53
+live: probes: NS reads back as Some(RrSet { name: DomainName("sub.zwlive-2d1c6e7468624967.<zone>."), rtype: RecordType(NS), ttl: Some(Explicit(Ttl(60))), records: [RecordData("ns.zw-live.example.net.")] })
+2026-12-09T09:46:27.447717Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=38
+2026-12-09T09:46:27.476364Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=28
+2026-12-09T09:46:27.893707Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=417
+2026-12-09T09:46:27.893818Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="ttl-min.zwlive-2d1c6e7468624967.<zone>." rtype=A outcome="ok" elapsed_ms=484
+live: probes: a create with TTL 0 gave Ok(Created)
+live: probes: TTL 0 sent Sent { method: "GET", path: "/dns/v1/zones/<id>:getRecordSet", status: Some(404) }
+live: probes: TTL 0 sent Sent { method: "GET", path: "/dns/v1/zones/<id>", status: Some(200) }
+live: probes: TTL 0 sent Sent { method: "POST", path: "/dns/v1/zones/<id>:updateRecordSets", status: Some(200) }
+2026-12-09T09:46:27.930350Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=36
+2026-12-09T09:46:27.930507Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="ttl-min.zwlive-2d1c6e7468624967.<zone>." rtype=A outcome="ok" elapsed_ms=36
+live: probes: written with TTL 0, read back with TTL Some(Some(Explicit(Ttl(0))))
+2026-12-09T09:46:28.083775Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=404 attempt=1 elapsed_ms=153
+2026-12-09T09:46:28.142857Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>" status=200 attempt=1 elapsed_ms=58
+2026-12-09T09:46:28.353433Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=210
+2026-12-09T09:46:28.353539Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="set_rrset" zone="<zone>." name="ttl-max.zwlive-2d1c6e7468624967.<zone>." rtype=A outcome="ok" elapsed_ms=422
+live: probes: a create with TTL 2147483647 gave Ok(Created)
+live: probes: TTL 2147483647 sent Sent { method: "GET", path: "/dns/v1/zones/<id>:getRecordSet", status: Some(404) }
+live: probes: TTL 2147483647 sent Sent { method: "GET", path: "/dns/v1/zones/<id>", status: Some(200) }
+live: probes: TTL 2147483647 sent Sent { method: "POST", path: "/dns/v1/zones/<id>:updateRecordSets", status: Some(200) }
+2026-12-09T09:46:28.389835Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=36
+2026-12-09T09:46:28.390043Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="get_rrset" zone="<zone>." name="ttl-max.zwlive-2d1c6e7468624967.<zone>." rtype=A outcome="ok" elapsed_ms=36
+live: probes: written with TTL 2147483647, read back with TTL Some(Some(Explicit(Ttl(2147483647))))
+2026-12-09T09:46:28.440992Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=50
+2026-12-09T09:46:28.609371Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=168
+2026-12-09T09:46:28.609525Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="delete_rrset" zone="<zone>." name="v6.zwlive-2d1c6e7468624967.<zone>." rtype=AAAA outcome="ok" elapsed_ms=219
+2026-12-09T09:46:28.655085Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=45
+2026-12-09T09:46:28.997227Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=341
+2026-12-09T09:46:28.997342Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="delete_rrset" zone="<zone>." name="sub.zwlive-2d1c6e7468624967.<zone>." rtype=NS outcome="ok" elapsed_ms=387
+2026-12-09T09:46:29.032868Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=35
+2026-12-09T09:46:29.287110Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=254
+2026-12-09T09:46:29.287219Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="delete_rrset" zone="<zone>." name="ttl-min.zwlive-2d1c6e7468624967.<zone>." rtype=A outcome="ok" elapsed_ms=289
+2026-12-09T09:46:29.331378Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:getRecordSet" status=200 attempt=1 elapsed_ms=44
+2026-12-09T09:46:31.031015Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/dns/v1/zones/<id>:updateRecordSets" status=200 attempt=1 elapsed_ms=1699
+2026-12-09T09:46:31.031161Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="delete_rrset" zone="<zone>." name="ttl-max.zwlive-2d1c6e7468624967.<zone>." rtype=A outcome="ok" elapsed_ms=1743
+live: probes: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 85 filtered out; finished in 4.39s
+
+# exit:     0

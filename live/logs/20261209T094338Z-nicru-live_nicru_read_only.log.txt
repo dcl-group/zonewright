@@ -1,0 +1,30 @@
+# date:     2026-12-09T09:43:38Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: nicru
+# test:     live_nicru_read_only
+# command:  cargo test -p zonewright --features nicru,inspector --test nicru -- --ignored --exact live_nicru_read_only --nocapture --test-threads=1
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 42.04s
+     Running tests/nicru.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/67e0c67b6fcf4be1/out/nicru-67e0c67b6fcf4be1)
+
+running 1 test
+test live_nicru_read_only ... live: run: commit c8025ce7e358 tree clean
+2026-12-09T09:44:22.359912Z DEBUG zonewright::http: provider request provider="nicru" method="POST" path="/oauth/token" status=200 attempt=1 elapsed_ms=1402
+2026-12-09T09:44:22.444955Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=84
+2026-12-09T09:44:22.445296Z DEBUG zonewright::operation: provider operation provider="nicru" operation="check" zones=1 outcome="ok" elapsed_ms=1487
+live: read_only: the check sent 2 requests
+live: read_only: check: credentials_verified=true zone found=true detail=None
+2026-12-09T09:44:22.986996Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=119
+2026-12-09T09:44:22.987308Z DEBUG zonewright::operation: provider operation provider="nicru" operation="list_zones" outcome="ok" elapsed_ms=541
+live: read_only: the zone listing holds 1 zones, 1 requests
+2026-12-09T09:44:23.461581Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/zones" status=200 attempt=1 elapsed_ms=93
+2026-12-09T09:44:23.968951Z DEBUG zonewright::http: provider request provider="nicru" method="GET" path="/dns-master/services/<zone>/zones/<zone>/records" status=200 attempt=1 elapsed_ms=99
+2026-12-09T09:44:23.970681Z DEBUG zonewright::operation: provider operation provider="nicru" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=983
+live: read_only: the record listing holds 5 rrsets (15 records), 0 skipped, 2 requests
+live: read_only: rrsets by type: {"MX": 1, "NS": 1, "SOA": 1, "TXT": 2}
+live: read_only: 5 requests in all
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 97 filtered out; finished in 3.02s
+
+# exit:     0

@@ -1,0 +1,62 @@
+# date:     2026-12-09T09:47:32Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: regru
+# test:     live_regru_probes
+# command:  cargo test -p zonewright --features regru,inspector --test regru -- --ignored --exact live_regru_probes --nocapture --test-threads=1
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.53s
+     Running tests/regru.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/ff044c0ea547216c/out/regru-ff044c0ea547216c)
+
+running 1 test
+test live_regru_probes ... live: run: commit c8025ce7e358 tree clean
+live: probes: writes at v6.zwlive-300aacf12dcd248c.<zone>.
+live: probes: writes at sub.zwlive-300aacf12dcd248c.<zone>.
+2026-12-09T09:47:40.836041Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/nop" status=200 attempt=1 elapsed_ms=394
+2026-12-09T09:47:43.638376Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/nop" status=200 attempt=1 elapsed_ms=194
+2026-12-09T09:47:43.638484Z DEBUG zonewright::operation: provider operation provider="regru" operation="check" zones=1 outcome="ok" elapsed_ms=3196
+live: probes: check of a zone the account does not hold: Ok(CheckReport { credentials_verified: true, zones: [ZoneCheck { zone: DomainName("zw-live-7517308598233010.invalid."), found: false, detail: None }] })
+live: probes: missing zone sent Sent { method: "POST", path: "/api/regru2/nop", status: Some(200) }
+live: probes: missing zone sent Sent { method: "POST", path: "/api/regru2/zone/nop", status: Some(200) }
+2026-12-09T09:47:46.630676Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/get_resource_records" status=200 attempt=1 elapsed_ms=186
+2026-12-09T09:47:46.630789Z DEBUG zonewright::operation: provider operation provider="regru" operation="get_rrset" zone="zw-live-7517308598233010.invalid." name="zw-live-7517308598233010.invalid." rtype=A outcome="zone_not_found" elapsed_ms=2992
+live: probes: read in a zone the account does not hold: Err(ZoneNotFound { zone: DomainName("zw-live-7517308598233010.invalid."), maybe_applied: false })
+live: probes: missing zone read sent Sent { method: "POST", path: "/api/regru2/zone/get_resource_records", status: Some(200) }
+2026-12-09T09:47:49.531519Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/get_resource_records" status=200 attempt=1 elapsed_ms=86
+2026-12-09T09:47:52.828362Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/add_aaaa" status=200 attempt=1 elapsed_ms=382
+2026-12-09T09:47:55.732474Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/get_resource_records" status=200 attempt=1 elapsed_ms=284
+2026-12-09T09:47:55.732777Z DEBUG zonewright::operation: provider operation provider="regru" operation="set_rrset" zone="<zone>." name="v6.zwlive-300aacf12dcd248c.<zone>." rtype=AAAA outcome="ok" elapsed_ms=9101
+live: probes: a create of AAAA gave Ok(Created)
+live: probes: AAAA sent Sent { method: "POST", path: "/api/regru2/zone/get_resource_records", status: Some(200) }
+live: probes: AAAA sent Sent { method: "POST", path: "/api/regru2/zone/add_aaaa", status: Some(200) }
+live: probes: AAAA sent Sent { method: "POST", path: "/api/regru2/zone/get_resource_records", status: Some(200) }
+2026-12-09T09:47:58.842995Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/get_resource_records" status=200 attempt=1 elapsed_ms=394
+2026-12-09T09:47:58.843248Z DEBUG zonewright::operation: provider operation provider="regru" operation="get_rrset" zone="<zone>." name="v6.zwlive-300aacf12dcd248c.<zone>." rtype=AAAA outcome="ok" elapsed_ms=3110
+live: probes: AAAA reads back as Some(RrSet { name: DomainName("v6.zwlive-300aacf12dcd248c.<zone>."), rtype: RecordType(AAAA), ttl: Some(ProviderDefault), records: [RecordData("2001:db8::10")] })
+2026-12-09T09:48:01.534223Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/get_resource_records" status=200 attempt=1 elapsed_ms=85
+2026-12-09T09:48:04.715635Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/add_ns" status=200 attempt=1 elapsed_ms=265
+2026-12-09T09:48:07.569666Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/get_resource_records" status=200 attempt=1 elapsed_ms=118
+2026-12-09T09:48:07.569917Z DEBUG zonewright::operation: provider operation provider="regru" operation="set_rrset" zone="<zone>." name="sub.zwlive-300aacf12dcd248c.<zone>." rtype=NS outcome="ok" elapsed_ms=8726
+live: probes: a create of NS gave Ok(Created)
+live: probes: NS sent Sent { method: "POST", path: "/api/regru2/zone/get_resource_records", status: Some(200) }
+live: probes: NS sent Sent { method: "POST", path: "/api/regru2/zone/add_ns", status: Some(200) }
+live: probes: NS sent Sent { method: "POST", path: "/api/regru2/zone/get_resource_records", status: Some(200) }
+2026-12-09T09:48:10.523970Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/get_resource_records" status=200 attempt=1 elapsed_ms=71
+2026-12-09T09:48:10.524225Z DEBUG zonewright::operation: provider operation provider="regru" operation="get_rrset" zone="<zone>." name="sub.zwlive-300aacf12dcd248c.<zone>." rtype=NS outcome="ok" elapsed_ms=2954
+live: probes: NS reads back as Some(RrSet { name: DomainName("sub.zwlive-300aacf12dcd248c.<zone>."), rtype: RecordType(NS), ttl: Some(ProviderDefault), records: [RecordData("ns.zw-live.example.net.")] })
+2026-12-09T09:48:13.536681Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/get_resource_records" status=200 attempt=1 elapsed_ms=83
+2026-12-09T09:48:16.636267Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/remove_record" status=200 attempt=1 elapsed_ms=181
+2026-12-09T09:48:19.536810Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/get_resource_records" status=200 attempt=1 elapsed_ms=81
+2026-12-09T09:48:19.537007Z DEBUG zonewright::operation: provider operation provider="regru" operation="delete_rrset" zone="<zone>." name="v6.zwlive-300aacf12dcd248c.<zone>." rtype=AAAA outcome="ok" elapsed_ms=9012
+2026-12-09T09:48:22.525872Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/get_resource_records" status=200 attempt=1 elapsed_ms=69
+2026-12-09T09:48:25.597435Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/remove_record" status=200 attempt=1 elapsed_ms=139
+2026-12-09T09:48:28.550267Z DEBUG zonewright::http: provider request provider="regru" method="POST" path="/api/regru2/zone/get_resource_records" status=200 attempt=1 elapsed_ms=91
+2026-12-09T09:48:28.550477Z DEBUG zonewright::operation: provider operation provider="regru" operation="delete_rrset" zone="<zone>." name="sub.zwlive-300aacf12dcd248c.<zone>." rtype=NS outcome="ok" elapsed_ms=9013
+live: probes: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 78 filtered out; finished in 48.11s
+
+# exit:     0

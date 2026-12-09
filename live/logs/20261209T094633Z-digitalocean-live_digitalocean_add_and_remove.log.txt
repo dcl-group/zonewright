@@ -1,0 +1,81 @@
+# date:     2026-12-09T09:46:33Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: digitalocean
+# test:     live_digitalocean_add_and_remove
+# command:  cargo test -p zonewright --features digitalocean,inspector --test digitalocean -- --ignored --exact live_digitalocean_add_and_remove --nocapture --test-threads=1
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 37.40s
+     Running tests/digitalocean.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/1a00725b22de0747/out/digitalocean-1a00725b22de0747)
+
+running 1 test
+test live_digitalocean_add_and_remove ... live: run: commit c8025ce7e358 tree clean
+live: add_and_remove: writes at _zw-live-6141b0bed6f0e148.<zone>.
+2026-12-09T09:47:11.488862Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/account" status=200 attempt=1 elapsed_ms=404
+2026-12-09T09:47:11.793865Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>" status=200 attempt=1 elapsed_ms=304
+2026-12-09T09:47:11.793994Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="check" zones=1 outcome="ok" elapsed_ms=709
+2026-12-09T09:47:12.018523Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=224
+2026-12-09T09:47:12.270765Z DEBUG zonewright::http: provider request provider="digitalocean" method="POST" path="/v2/domains/<zone>/records" status=201 attempt=1 elapsed_ms=252
+2026-12-09T09:47:12.270854Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="add_txt_value" zone="<zone>." name="_zw-live-6141b0bed6f0e148.<zone>." rtype=TXT outcome="ok" elapsed_ms=476
+2026-12-09T09:47:12.507040Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=236
+2026-12-09T09:47:12.766833Z DEBUG zonewright::http: provider request provider="digitalocean" method="POST" path="/v2/domains/<zone>/records" status=201 attempt=1 elapsed_ms=259
+2026-12-09T09:47:12.766937Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="add_txt_value" zone="<zone>." name="_zw-live-6141b0bed6f0e148.<zone>." rtype=TXT outcome="ok" elapsed_ms=496
+2026-12-09T09:47:13.067296Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=300
+2026-12-09T09:47:13.067494Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="add_txt_value" zone="<zone>." name="_zw-live-6141b0bed6f0e148.<zone>." rtype=TXT outcome="ok" elapsed_ms=300
+2026-12-09T09:47:13.119268Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=51
+2026-12-09T09:47:13.171683Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=52
+2026-12-09T09:47:13.172060Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=52
+2026-12-09T09:47:13.173018Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=53
+2026-12-09T09:47:13.233235Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=60
+2026-12-09T09:47:13.233366Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=60
+2026-12-09T09:47:13.236447Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=63
+live: dns: _zw-live-6141b0bed6f0e148.<zone>. TXT is Exact([RecordData("\"zw-live-6141b0bed6f0e148-a\""), RecordData("\"zw-live-6141b0bed6f0e148-b\"")]) at every name server after 63.385835ms (1 rounds)
+  Some(TargetName("ns1.digitalocean.com.")) Some(<ip>:53): satisfied=true after=Some(63.385835ms) answers=[Records { ttl: Ttl(30), records: [RecordData("\"zw-live-6141b0bed6f0e148-a\""), RecordData("\"zw-live-6141b0bed6f0e148-b\"")], served_txt: [TxtStrings { value: RecordData("\"zw-live-6141b0bed6f0e148-b\""), lengths: [26] }, TxtStrings { value: RecordData("\"zw-live-6141b0bed6f0e148-a\""), lengths: [26] }] }] not_asked=None
+  Some(TargetName("ns2.digitalocean.com.")) Some(<ip>:53): satisfied=true after=Some(63.385835ms) answers=[Records { ttl: Ttl(30), records: [RecordData("\"zw-live-6141b0bed6f0e148-a\""), RecordData("\"zw-live-6141b0bed6f0e148-b\"")], served_txt: [TxtStrings { value: RecordData("\"zw-live-6141b0bed6f0e148-a\""), lengths: [26] }, TxtStrings { value: RecordData("\"zw-live-6141b0bed6f0e148-b\""), lengths: [26] }] }] not_asked=None
+  Some(TargetName("ns3.digitalocean.com.")) Some(<ip>:53): satisfied=true after=Some(63.385835ms) answers=[Records { ttl: Ttl(30), records: [RecordData("\"zw-live-6141b0bed6f0e148-a\""), RecordData("\"zw-live-6141b0bed6f0e148-b\"")], served_txt: [TxtStrings { value: RecordData("\"zw-live-6141b0bed6f0e148-a\""), lengths: [26] }, TxtStrings { value: RecordData("\"zw-live-6141b0bed6f0e148-b\""), lengths: [26] }] }] not_asked=None
+2026-12-09T09:47:13.837047Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=600
+2026-12-09T09:47:14.108912Z DEBUG zonewright::http: provider request provider="digitalocean" method="DELETE" path="/v2/domains/<zone>/records/<id>" status=204 attempt=1 elapsed_ms=271
+2026-12-09T09:47:14.108986Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="remove_txt_value" zone="<zone>." name="_zw-live-6141b0bed6f0e148.<zone>." rtype=TXT outcome="ok" elapsed_ms=872
+2026-12-09T09:47:14.401641Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=292
+2026-12-09T09:47:14.401814Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="remove_txt_value" zone="<zone>." name="_zw-live-6141b0bed6f0e148.<zone>." rtype=TXT outcome="ok" elapsed_ms=292
+2026-12-09T09:47:14.625488Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=223
+2026-12-09T09:47:14.870874Z DEBUG zonewright::http: provider request provider="digitalocean" method="DELETE" path="/v2/domains/<zone>/records/<id>" status=204 attempt=1 elapsed_ms=245
+2026-12-09T09:47:14.870941Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="remove_txt_value" zone="<zone>." name="_zw-live-6141b0bed6f0e148.<zone>." rtype=TXT outcome="ok" elapsed_ms=469
+2026-12-09T09:47:14.924930Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=53
+2026-12-09T09:47:14.980674Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=55
+2026-12-09T09:47:14.982276Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=57
+2026-12-09T09:47:14.983356Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=58
+2026-12-09T09:47:15.033858Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=50
+2026-12-09T09:47:15.037489Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=53
+2026-12-09T09:47:15.040148Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=56
+2026-12-09T09:47:21.022810Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=50
+2026-12-09T09:47:21.022920Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=50
+2026-12-09T09:47:21.026564Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=53
+2026-12-09T09:47:25.872017Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=49
+2026-12-09T09:47:25.872159Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=49
+2026-12-09T09:47:25.887976Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=65
+2026-12-09T09:47:31.928235Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=49
+2026-12-09T09:47:31.928532Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=49
+2026-12-09T09:47:31.937518Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=58
+2026-12-09T09:47:37.598220Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=49
+2026-12-09T09:47:37.607401Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=59
+2026-12-09T09:47:37.614729Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=66
+2026-12-09T09:47:42.210410Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=49
+2026-12-09T09:47:42.210568Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=50
+2026-12-09T09:47:42.218496Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=57
+2026-12-09T09:47:47.431572Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=57
+2026-12-09T09:47:47.431773Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=57
+2026-12-09T09:47:47.594975Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=220
+live: dns: _zw-live-6141b0bed6f0e148.<zone>. TXT is Exact([]) at every name server after 32.611582641s (7 rounds)
+  Some(TargetName("ns1.digitalocean.com.")) Some(<ip>:53): satisfied=true after=Some(32.611582641s) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns2.digitalocean.com.")) Some(<ip>:53): satisfied=true after=Some(32.611582641s) answers=[NxDomain] not_asked=None
+  Some(TargetName("ns3.digitalocean.com.")) Some(<ip>:53): satisfied=true after=Some(10.904559032s) answers=[NxDomain] not_asked=None
+2026-12-09T09:47:47.866744Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=271
+2026-12-09T09:47:47.866849Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="remove_txt_value" zone="<zone>." name="_zw-live-6141b0bed6f0e148.<zone>." rtype=TXT outcome="ok" elapsed_ms=271
+2026-12-09T09:47:48.099605Z DEBUG zonewright::http: provider request provider="digitalocean" method="GET" path="/v2/domains/<zone>/records" status=200 attempt=1 elapsed_ms=232
+2026-12-09T09:47:48.099710Z DEBUG zonewright::operation: provider operation provider="digitalocean" operation="remove_txt_value" zone="<zone>." name="_zw-live-6141b0bed6f0e148.<zone>." rtype=TXT outcome="ok" elapsed_ms=232
+live: add_and_remove: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in 37.02s
+
+# exit:     0

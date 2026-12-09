@@ -1,0 +1,84 @@
+# date:     2026-12-09T09:44:23Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: cloudflare
+# test:     live_cloudflare_probes
+# command:  cargo test -p zonewright --features cloudflare,inspector --test cloudflare -- --ignored --exact live_cloudflare_probes --nocapture --test-threads=1
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 02s
+     Running tests/cloudflare.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/6b3288309279fe3a/out/cloudflare-6b3288309279fe3a)
+
+running 1 test
+test live_cloudflare_probes ... live: run: commit c8025ce7e358 tree clean
+live: probes: writes at v6.zwlive-5610ed6b35d7c694.<zone>.
+live: probes: writes at sub.zwlive-5610ed6b35d7c694.<zone>.
+live: probes: writes at ttl-min.zwlive-5610ed6b35d7c694.<zone>.
+live: probes: writes at ttl-max.zwlive-5610ed6b35d7c694.<zone>.
+2026-12-09T09:46:25.954226Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones" status=200 attempt=1 elapsed_ms=480
+2026-12-09T09:46:26.257988Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones" status=200 attempt=1 elapsed_ms=303
+2026-12-09T09:46:26.258097Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="check" zones=1 outcome="ok" elapsed_ms=784
+live: probes: check of a zone the account does not hold: Ok(CheckReport { credentials_verified: true, zones: [ZoneCheck { zone: DomainName("zw-live-40bcc113df51aa91.invalid."), found: false, detail: None }] })
+live: probes: missing zone sent Sent { method: "GET", path: "/client/v4/zones", status: Some(200) }
+live: probes: missing zone sent Sent { method: "GET", path: "/client/v4/zones", status: Some(200) }
+2026-12-09T09:46:26.584344Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones" status=200 attempt=1 elapsed_ms=326
+2026-12-09T09:46:26.584442Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="get_rrset" zone="zw-live-40bcc113df51aa91.invalid." name="zw-live-40bcc113df51aa91.invalid." rtype=A outcome="zone_not_found" elapsed_ms=326
+live: probes: read in a zone the account does not hold: Err(ZoneNotFound { zone: DomainName("zw-live-40bcc113df51aa91.invalid."), maybe_applied: false })
+live: probes: missing zone read sent Sent { method: "GET", path: "/client/v4/zones", status: Some(200) }
+2026-12-09T09:46:26.897739Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones" status=200 attempt=1 elapsed_ms=313
+2026-12-09T09:46:27.201047Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=303
+2026-12-09T09:46:27.531590Z DEBUG zonewright::http: provider request provider="cloudflare" method="POST" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=330
+2026-12-09T09:46:27.531716Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="set_rrset" zone="<zone>." name="v6.zwlive-5610ed6b35d7c694.<zone>." rtype=AAAA outcome="ok" elapsed_ms=947
+live: probes: a create of AAAA gave Ok(Created)
+live: probes: AAAA sent Sent { method: "GET", path: "/client/v4/zones", status: Some(200) }
+live: probes: AAAA sent Sent { method: "GET", path: "/client/v4/zones/<id>/dns_records", status: Some(200) }
+live: probes: AAAA sent Sent { method: "POST", path: "/client/v4/zones/<id>/dns_records", status: Some(200) }
+2026-12-09T09:46:27.834871Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=302
+2026-12-09T09:46:27.835053Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="get_rrset" zone="<zone>." name="v6.zwlive-5610ed6b35d7c694.<zone>." rtype=AAAA outcome="ok" elapsed_ms=303
+live: probes: AAAA reads back as Some(RrSet { name: DomainName("v6.zwlive-5610ed6b35d7c694.<zone>."), rtype: RecordType(AAAA), ttl: Some(Explicit(Ttl(120))), records: [RecordData("2001:db8::10")] })
+2026-12-09T09:46:28.144559Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=309
+2026-12-09T09:46:28.458023Z DEBUG zonewright::http: provider request provider="cloudflare" method="POST" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=313
+2026-12-09T09:46:28.458150Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="set_rrset" zone="<zone>." name="sub.zwlive-5610ed6b35d7c694.<zone>." rtype=NS outcome="ok" elapsed_ms=623
+live: probes: a create of NS gave Ok(Created)
+live: probes: NS sent Sent { method: "GET", path: "/client/v4/zones/<id>/dns_records", status: Some(200) }
+live: probes: NS sent Sent { method: "POST", path: "/client/v4/zones/<id>/dns_records", status: Some(200) }
+2026-12-09T09:46:28.744652Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=286
+2026-12-09T09:46:28.744840Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="get_rrset" zone="<zone>." name="sub.zwlive-5610ed6b35d7c694.<zone>." rtype=NS outcome="ok" elapsed_ms=286
+live: probes: NS reads back as Some(RrSet { name: DomainName("sub.zwlive-5610ed6b35d7c694.<zone>."), rtype: RecordType(NS), ttl: Some(Explicit(Ttl(120))), records: [RecordData("ns.zw-live.example.net.")] })
+2026-12-09T09:46:29.017765Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=272
+2026-12-09T09:46:29.309516Z DEBUG zonewright::http: provider request provider="cloudflare" method="POST" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=291
+2026-12-09T09:46:29.309645Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="set_rrset" zone="<zone>." name="ttl-min.zwlive-5610ed6b35d7c694.<zone>." rtype=A outcome="ok" elapsed_ms=564
+live: probes: a create with TTL 60 gave Ok(Created)
+live: probes: TTL 60 sent Sent { method: "GET", path: "/client/v4/zones/<id>/dns_records", status: Some(200) }
+live: probes: TTL 60 sent Sent { method: "POST", path: "/client/v4/zones/<id>/dns_records", status: Some(200) }
+2026-12-09T09:46:29.593017Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=283
+2026-12-09T09:46:29.593191Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="get_rrset" zone="<zone>." name="ttl-min.zwlive-5610ed6b35d7c694.<zone>." rtype=A outcome="ok" elapsed_ms=283
+live: probes: written with TTL 60, read back with TTL Some(Some(Explicit(Ttl(60))))
+2026-12-09T09:46:29.913683Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=320
+2026-12-09T09:46:30.200486Z DEBUG zonewright::http: provider request provider="cloudflare" method="POST" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=286
+2026-12-09T09:46:30.200618Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="set_rrset" zone="<zone>." name="ttl-max.zwlive-5610ed6b35d7c694.<zone>." rtype=A outcome="ok" elapsed_ms=607
+live: probes: a create with TTL 86400 gave Ok(Created)
+live: probes: TTL 86400 sent Sent { method: "GET", path: "/client/v4/zones/<id>/dns_records", status: Some(200) }
+live: probes: TTL 86400 sent Sent { method: "POST", path: "/client/v4/zones/<id>/dns_records", status: Some(200) }
+2026-12-09T09:46:30.502029Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=301
+2026-12-09T09:46:30.502200Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="get_rrset" zone="<zone>." name="ttl-max.zwlive-5610ed6b35d7c694.<zone>." rtype=A outcome="ok" elapsed_ms=301
+live: probes: written with TTL 86400, read back with TTL Some(Some(Explicit(Ttl(86400))))
+2026-12-09T09:46:30.868305Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=365
+2026-12-09T09:46:31.156234Z DEBUG zonewright::http: provider request provider="cloudflare" method="DELETE" path="/client/v4/zones/<id>/dns_records/<id>" status=200 attempt=1 elapsed_ms=287
+2026-12-09T09:46:31.156345Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="delete_rrset" zone="<zone>." name="v6.zwlive-5610ed6b35d7c694.<zone>." rtype=AAAA outcome="ok" elapsed_ms=654
+2026-12-09T09:46:31.420923Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=264
+2026-12-09T09:46:31.700596Z DEBUG zonewright::http: provider request provider="cloudflare" method="DELETE" path="/client/v4/zones/<id>/dns_records/<id>" status=200 attempt=1 elapsed_ms=279
+2026-12-09T09:46:31.700692Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="delete_rrset" zone="<zone>." name="sub.zwlive-5610ed6b35d7c694.<zone>." rtype=NS outcome="ok" elapsed_ms=544
+2026-12-09T09:46:31.976968Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=276
+2026-12-09T09:46:32.275645Z DEBUG zonewright::http: provider request provider="cloudflare" method="DELETE" path="/client/v4/zones/<id>/dns_records/<id>" status=200 attempt=1 elapsed_ms=298
+2026-12-09T09:46:32.275744Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="delete_rrset" zone="<zone>." name="ttl-min.zwlive-5610ed6b35d7c694.<zone>." rtype=A outcome="ok" elapsed_ms=575
+2026-12-09T09:46:32.611192Z DEBUG zonewright::http: provider request provider="cloudflare" method="GET" path="/client/v4/zones/<id>/dns_records" status=200 attempt=1 elapsed_ms=335
+2026-12-09T09:46:32.927560Z DEBUG zonewright::http: provider request provider="cloudflare" method="DELETE" path="/client/v4/zones/<id>/dns_records/<id>" status=200 attempt=1 elapsed_ms=316
+2026-12-09T09:46:32.927670Z DEBUG zonewright::operation: provider operation provider="cloudflare" operation="delete_rrset" zone="<zone>." name="ttl-max.zwlive-5610ed6b35d7c694.<zone>." rtype=A outcome="ok" elapsed_ms=651
+live: probes: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 79 filtered out; finished in 7.46s
+
+# exit:     0

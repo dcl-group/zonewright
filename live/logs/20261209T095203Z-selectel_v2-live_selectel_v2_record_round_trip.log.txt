@@ -1,0 +1,357 @@
+# date:     2026-12-09T09:52:03Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: selectel_v2
+# test:     live_selectel_v2_record_round_trip
+# command:  cargo test -p zonewright --features selectel_v2,inspector --test selectel_v2 -- --ignored --exact live_selectel_v2_record_round_trip --nocapture --test-threads=1
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.06s
+     Running tests/selectel_v2.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/62f077933a8ca07b/out/selectel_v2-62f077933a8ca07b)
+
+running 1 test
+test live_selectel_v2_record_round_trip ... live: run: commit c8025ce7e358 tree clean
+live: record_round_trip: writes at rr.zwlive-27595851dc2ac47c.<zone>.
+live: record_round_trip: writes at cn.zwlive-27595851dc2ac47c.<zone>.
+2026-12-09T09:52:05.488886Z DEBUG zonewright::http: provider request provider="selectel_v2" method="POST" path="/identity/v3/auth/tokens" status=201 attempt=1 elapsed_ms=502
+2026-12-09T09:52:05.865818Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones" status=200 attempt=1 elapsed_ms=370
+2026-12-09T09:52:06.064067Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=198
+2026-12-09T09:52:06.738883Z DEBUG zonewright::http: provider request provider="selectel_v2" method="POST" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=674
+2026-12-09T09:52:06.738966Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=A outcome="ok" elapsed_ms=1752
+live: record_round_trip: create rr.zwlive-27595851dc2ac47c.<zone>. A: Ok(Created)
+2026-12-09T09:52:07.423879Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=684
+2026-12-09T09:52:07.424274Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=A outcome="ok" elapsed_ms=685
+live: record_round_trip: read rr.zwlive-27595851dc2ac47c.<zone>. A: Some(RrSet { name: DomainName("rr.zwlive-27595851dc2ac47c.<zone>."), rtype: RecordType(A), ttl: Some(Explicit(Ttl(60))), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")] })
+2026-12-09T09:52:07.626503Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=201
+2026-12-09T09:52:07.626933Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=A outcome="ok" elapsed_ms=202
+live: record_round_trip: repeat rr.zwlive-27595851dc2ac47c.<zone>. A: Ok(Unchanged), sent [GET 200]
+2026-12-09T09:52:07.807037Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=179
+2026-12-09T09:52:07.859247Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=52
+2026-12-09T09:52:07.859439Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=52
+2026-12-09T09:52:07.860486Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=53
+2026-12-09T09:52:07.893192Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=85
+2026-12-09T09:52:07.896408Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=2
+2026-12-09T09:52:07.896558Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=3
+2026-12-09T09:52:07.896648Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=3
+2026-12-09T09:52:07.898961Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=5
+live: dns: rr.zwlive-27595851dc2ac47c.<zone>. A is Exact([RecordData("192.0.2.1"), RecordData("192.0.2.2")]) at every name server after 5.66658ms (1 rounds)
+  Some(TargetName("a.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(5.66658ms) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")], served_txt: [] }] not_asked=None
+  Some(TargetName("b.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(5.66658ms) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")], served_txt: [] }] not_asked=None
+  Some(TargetName("c.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(5.66658ms) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")], served_txt: [] }] not_asked=None
+  Some(TargetName("d.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(5.66658ms) answers=[Records { ttl: Ttl(60), records: [RecordData("192.0.2.1"), RecordData("192.0.2.2")], served_txt: [] }] not_asked=None
+2026-12-09T09:52:08.062936Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=163
+2026-12-09T09:52:08.398106Z DEBUG zonewright::http: provider request provider="selectel_v2" method="POST" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=334
+2026-12-09T09:52:08.398274Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=TXT outcome="ok" elapsed_ms=499
+live: record_round_trip: create rr.zwlive-27595851dc2ac47c.<zone>. TXT: Ok(Created)
+2026-12-09T09:52:08.586610Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=186
+2026-12-09T09:52:08.586943Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=TXT outcome="ok" elapsed_ms=186
+live: record_round_trip: read rr.zwlive-27595851dc2ac47c.<zone>. TXT: Some(RrSet { name: DomainName("rr.zwlive-27595851dc2ac47c.<zone>."), rtype: RecordType(TXT), ttl: Some(Explicit(Ttl(60))), records: [RecordData("\"zw-live 27595851dc2ac47c with spaces\""), RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"")] })
+2026-12-09T09:52:08.757788Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=170
+2026-12-09T09:52:08.758139Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=TXT outcome="ok" elapsed_ms=171
+live: record_round_trip: repeat rr.zwlive-27595851dc2ac47c.<zone>. TXT: Ok(Unchanged), sent [GET 200]
+2026-12-09T09:52:08.814111Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=55
+2026-12-09T09:52:08.866066Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=51
+2026-12-09T09:52:08.866353Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=52
+2026-12-09T09:52:08.866815Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=52
+2026-12-09T09:52:08.900333Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=85
+2026-12-09T09:52:08.901471Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:08.901579Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:08.901643Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=1
+2026-12-09T09:52:08.901707Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=1
+2026-12-09T09:52:13.363544Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:13.363715Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:13.363801Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=1
+2026-12-09T09:52:13.363884Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=1
+2026-12-09T09:52:18.236351Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:18.236527Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:18.236633Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:18.236706Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:23.806547Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=1
+2026-12-09T09:52:23.806697Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=1
+2026-12-09T09:52:23.806858Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=1
+2026-12-09T09:52:23.806952Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=2
+2026-12-09T09:52:27.863425Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:27.863604Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:27.863677Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:27.863740Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:32.779283Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:32.779388Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:32.779483Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:32.779548Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:37.051766Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:37.051881Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:37.051946Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:37.052006Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:42.114966Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:42.115100Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:42.115197Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:42.115262Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:47.451542Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:47.451632Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:47.451724Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:47.451788Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:51.943271Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:51.943395Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:51.943459Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:51.943520Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:56.690208Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:56.690342Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:56.690414Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:52:56.690475Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:53:01.685236Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=1
+2026-12-09T09:53:01.685378Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:53:01.685478Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=1
+2026-12-09T09:53:01.685617Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=1
+2026-12-09T09:53:06.372310Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:53:06.372433Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:53:06.372526Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:53:06.372590Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nodata" duration_ms=0
+2026-12-09T09:53:12.200640Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=6
+2026-12-09T09:53:12.200821Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=6
+2026-12-09T09:53:12.200947Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=7
+2026-12-09T09:53:12.201080Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=7
+live: dns: rr.zwlive-27595851dc2ac47c.<zone>. TXT is Exact([RecordData("\"zw-live 27595851dc2ac47c with spaces\""), RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"")]) at every name server after 63.300654521s (14 rounds)
+  Some(TargetName("a.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(63.300654521s) answers=[Records { ttl: Ttl(60), records: [RecordData("\"zw-live 27595851dc2ac47c with spaces\""), RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"")], served_txt: [TxtStrings { value: RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\""), lengths: [255, 45] }, TxtStrings { value: RecordData("\"zw-live 27595851dc2ac47c with spaces\""), lengths: [36] }] }] not_asked=None
+  Some(TargetName("b.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(63.300654521s) answers=[Records { ttl: Ttl(60), records: [RecordData("\"zw-live 27595851dc2ac47c with spaces\""), RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"")], served_txt: [TxtStrings { value: RecordData("\"zw-live 27595851dc2ac47c with spaces\""), lengths: [36] }, TxtStrings { value: RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\""), lengths: [255, 45] }] }] not_asked=None
+  Some(TargetName("c.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(63.300654521s) answers=[Records { ttl: Ttl(60), records: [RecordData("\"zw-live 27595851dc2ac47c with spaces\""), RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"")], served_txt: [TxtStrings { value: RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\""), lengths: [255, 45] }, TxtStrings { value: RecordData("\"zw-live 27595851dc2ac47c with spaces\""), lengths: [36] }] }] not_asked=None
+  Some(TargetName("d.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(63.300654521s) answers=[Records { ttl: Ttl(60), records: [RecordData("\"zw-live 27595851dc2ac47c with spaces\""), RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"")], served_txt: [TxtStrings { value: RecordData("\"zw-live 27595851dc2ac47c with spaces\""), lengths: [36] }, TxtStrings { value: RecordData("\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\" \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\""), lengths: [255, 45] }] }] not_asked=None
+2026-12-09T09:53:12.532375Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=330
+2026-12-09T09:53:13.989816Z DEBUG zonewright::http: provider request provider="selectel_v2" method="POST" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=1456
+2026-12-09T09:53:13.989923Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="cn.zwlive-27595851dc2ac47c.<zone>." rtype=CNAME outcome="ok" elapsed_ms=1788
+live: record_round_trip: create cn.zwlive-27595851dc2ac47c.<zone>. CNAME: Ok(Created)
+2026-12-09T09:53:14.226080Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=235
+2026-12-09T09:53:14.226537Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="<zone>." name="cn.zwlive-27595851dc2ac47c.<zone>." rtype=CNAME outcome="ok" elapsed_ms=236
+live: record_round_trip: read cn.zwlive-27595851dc2ac47c.<zone>. CNAME: Some(RrSet { name: DomainName("cn.zwlive-27595851dc2ac47c.<zone>."), rtype: RecordType(CNAME), ttl: Some(Explicit(Ttl(60))), records: [RecordData("rr.zwlive-27595851dc2ac47c.<zone>.")] })
+2026-12-09T09:53:14.471773Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=244
+2026-12-09T09:53:14.472240Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="cn.zwlive-27595851dc2ac47c.<zone>." rtype=CNAME outcome="ok" elapsed_ms=245
+live: record_round_trip: repeat cn.zwlive-27595851dc2ac47c.<zone>. CNAME: Ok(Unchanged), sent [GET 200]
+2026-12-09T09:53:14.533285Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=60
+2026-12-09T09:53:14.595630Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=62
+2026-12-09T09:53:14.595796Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=62
+2026-12-09T09:53:14.595967Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=62
+2026-12-09T09:53:14.597299Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=63
+2026-12-09T09:53:14.603292Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="records" duration_ms=5
+2026-12-09T09:53:14.603589Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="records" duration_ms=6
+2026-12-09T09:53:14.603720Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="records" duration_ms=5
+2026-12-09T09:53:14.603832Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="records" duration_ms=6
+live: dns: cn.zwlive-27595851dc2ac47c.<zone>. CNAME is Exact([RecordData("rr.zwlive-27595851dc2ac47c.<zone>.")]) at every name server after 6.367075ms (1 rounds)
+  Some(TargetName("a.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(6.367075ms) answers=[Records { ttl: Ttl(60), records: [RecordData("rr.zwlive-27595851dc2ac47c.<zone>.")], served_txt: [] }] not_asked=None
+  Some(TargetName("b.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(6.367075ms) answers=[Records { ttl: Ttl(60), records: [RecordData("rr.zwlive-27595851dc2ac47c.<zone>.")], served_txt: [] }] not_asked=None
+  Some(TargetName("c.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(6.367075ms) answers=[Records { ttl: Ttl(60), records: [RecordData("rr.zwlive-27595851dc2ac47c.<zone>.")], served_txt: [] }] not_asked=None
+  Some(TargetName("d.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(6.367075ms) answers=[Records { ttl: Ttl(60), records: [RecordData("rr.zwlive-27595851dc2ac47c.<zone>.")], served_txt: [] }] not_asked=None
+2026-12-09T09:53:14.762267Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=158
+2026-12-09T09:53:14.781546Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=177
+live: record_round_trip: the listing holds 10 rrsets, skipped [], sent [GET 200]
+2026-12-09T09:53:15.019959Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=238
+2026-12-09T09:53:15.318596Z DEBUG zonewright::http: provider request provider="selectel_v2" method="PATCH" path="/domains/v2/zones/<id>/rrset/<id>" status=204 attempt=1 elapsed_ms=295
+2026-12-09T09:53:15.318671Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=A outcome="ok" elapsed_ms=536
+live: record_round_trip: replace rr.zwlive-27595851dc2ac47c.<zone>. A: Ok(Replaced)
+2026-12-09T09:53:15.500483Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=181
+2026-12-09T09:53:15.500772Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=A outcome="ok" elapsed_ms=182
+live: record_round_trip: after the replacement rr.zwlive-27595851dc2ac47c.<zone>. A reads RrSet { name: DomainName("rr.zwlive-27595851dc2ac47c.<zone>."), rtype: RecordType(A), ttl: Some(Explicit(Ttl(60))), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")] }
+2026-12-09T09:53:15.898547Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=397
+2026-12-09T09:53:15.899031Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=A outcome="precondition_failed" elapsed_ms=398
+live: record_round_trip: a stale expectation: PreconditionFailed
+2026-12-09T09:53:16.088554Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=189
+2026-12-09T09:53:16.145214Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=56
+2026-12-09T09:53:16.145364Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=56
+2026-12-09T09:53:16.145908Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=57
+2026-12-09T09:53:16.149710Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=60
+2026-12-09T09:53:16.151037Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:53:16.151169Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:16.152444Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=2
+2026-12-09T09:53:16.152601Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=2
+2026-12-09T09:53:20.509409Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:20.509541Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:20.509620Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:20.509697Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:24.919446Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:24.919612Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:24.919718Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:24.919823Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+live: dns: rr.zwlive-27595851dc2ac47c.<zone>. A is Exact([RecordData("192.0.2.2"), RecordData("192.0.2.3")]) at every name server after 8.769990624s (3 rounds)
+  Some(TargetName("a.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(4.359857189s) answers=[Records { ttl: Ttl(52), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("b.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(2.774548ms) answers=[Records { ttl: Ttl(52), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("c.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(2.774548ms) answers=[Records { ttl: Ttl(52), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("d.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(4.359857189s) answers=[Records { ttl: Ttl(52), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+2026-12-09T09:53:25.092191Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=172
+2026-12-09T09:53:25.969207Z DEBUG zonewright::http: provider request provider="selectel_v2" method="PATCH" path="/domains/v2/zones/<id>/rrset/<id>" status=204 attempt=1 elapsed_ms=876
+2026-12-09T09:53:25.969305Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="set_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=A outcome="ok" elapsed_ms=1049
+live: record_round_trip: TTL alone on rr.zwlive-27595851dc2ac47c.<zone>. A: Ok(Replaced)
+2026-12-09T09:53:26.176985Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=207
+2026-12-09T09:53:26.178164Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=A outcome="ok" elapsed_ms=208
+live: record_round_trip: after the TTL change rr.zwlive-27595851dc2ac47c.<zone>. A reads RrSet { name: DomainName("rr.zwlive-27595851dc2ac47c.<zone>."), rtype: RecordType(A), ttl: Some(Explicit(Ttl(120))), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")] }
+2026-12-09T09:53:26.358604Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=178
+2026-12-09T09:53:26.413547Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=54
+2026-12-09T09:53:26.413725Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=55
+2026-12-09T09:53:26.413847Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=54
+2026-12-09T09:53:26.414015Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=55
+2026-12-09T09:53:26.416477Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=2
+2026-12-09T09:53:26.416598Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=2
+2026-12-09T09:53:26.416700Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=2
+2026-12-09T09:53:26.416802Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=2
+2026-12-09T09:53:30.525983Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:30.526173Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:30.526264Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:53:30.526357Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:35.296609Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:35.296738Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:35.296815Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:35.296890Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:39.410527Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:39.410655Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:39.410740Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:39.410823Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:44.554258Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:44.554378Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:44.554486Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:44.554563Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:49.640482Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:49.640609Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:49.640689Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:49.640763Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:55.267243Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:55.267383Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:55.267505Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:55.267602Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:53:59.925305Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:59.925448Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:59.925525Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:53:59.925598Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:05.872285Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:54:05.872392Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:54:05.872468Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:54:05.872572Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:54:09.994637Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:09.994877Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:09.994998Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:09.995115Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:14.356567Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:14.357893Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=2
+2026-12-09T09:54:14.358024Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=2
+2026-12-09T09:54:14.358152Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=2
+2026-12-09T09:54:20.235769Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=3
+2026-12-09T09:54:20.235902Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+2026-12-09T09:54:20.238432Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=6
+2026-12-09T09:54:20.238527Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=6
+live: dns: rr.zwlive-27595851dc2ac47c.<zone>. A is Exact([RecordData("192.0.2.2"), RecordData("192.0.2.3")]) at every name server after 53.824396969s (12 rounds)
+  Some(TargetName("a.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(4.11222344s) answers=[Records { ttl: Ttl(120), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("b.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(2.672626ms) answers=[Records { ttl: Ttl(120), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("c.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(2.672626ms) answers=[Records { ttl: Ttl(120), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+  Some(TargetName("d.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(2.672626ms) answers=[Records { ttl: Ttl(120), records: [RecordData("192.0.2.2"), RecordData("192.0.2.3")], served_txt: [] }] not_asked=None
+2026-12-09T09:54:20.725866Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=487
+2026-12-09T09:54:21.122306Z DEBUG zonewright::http: provider request provider="selectel_v2" method="DELETE" path="/domains/v2/zones/<id>/rrset/<id>" status=204 attempt=1 elapsed_ms=396
+2026-12-09T09:54:21.122393Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="delete_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=A outcome="ok" elapsed_ms=883
+live: record_round_trip: delete rr.zwlive-27595851dc2ac47c.<zone>. A: Ok(Deleted)
+2026-12-09T09:54:21.354254Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=231
+2026-12-09T09:54:21.354569Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=A outcome="ok" elapsed_ms=232
+2026-12-09T09:54:21.605363Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=250
+2026-12-09T09:54:22.029577Z DEBUG zonewright::http: provider request provider="selectel_v2" method="DELETE" path="/domains/v2/zones/<id>/rrset/<id>" status=204 attempt=1 elapsed_ms=423
+2026-12-09T09:54:22.029649Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="delete_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=TXT outcome="ok" elapsed_ms=675
+live: record_round_trip: delete rr.zwlive-27595851dc2ac47c.<zone>. TXT: Ok(Deleted)
+2026-12-09T09:54:22.335696Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=305
+2026-12-09T09:54:22.335920Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=TXT outcome="ok" elapsed_ms=306
+2026-12-09T09:54:22.502543Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=166
+2026-12-09T09:54:23.054207Z DEBUG zonewright::http: provider request provider="selectel_v2" method="DELETE" path="/domains/v2/zones/<id>/rrset/<id>" status=204 attempt=1 elapsed_ms=551
+2026-12-09T09:54:23.054284Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="delete_rrset" zone="<zone>." name="cn.zwlive-27595851dc2ac47c.<zone>." rtype=CNAME outcome="ok" elapsed_ms=718
+live: record_round_trip: delete cn.zwlive-27595851dc2ac47c.<zone>. CNAME: Ok(Deleted)
+2026-12-09T09:54:23.223601Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=169
+2026-12-09T09:54:23.223809Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="get_rrset" zone="<zone>." name="cn.zwlive-27595851dc2ac47c.<zone>." rtype=CNAME outcome="ok" elapsed_ms=169
+2026-12-09T09:54:23.281812Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=57
+2026-12-09T09:54:23.337474Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=55
+2026-12-09T09:54:23.337775Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=55
+2026-12-09T09:54:23.337882Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=55
+2026-12-09T09:54:23.369978Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=87
+2026-12-09T09:54:23.371145Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:54:23.371306Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:54:23.371440Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:54:23.371559Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:29.039028Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:54:29.039130Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:54:29.039235Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:29.039326Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:54:33.452578Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:33.452766Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:33.452875Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:33.452984Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:38.754556Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=0
+2026-12-09T09:54:38.754752Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:38.754866Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:38.754993Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:44.216603Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:44.216792Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:44.216895Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:44.216995Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:48.906167Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:48.906391Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:48.906517Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:48.906634Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:54.015476Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:54.015717Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:54.015833Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:54.015944Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:54:59.893638Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+2026-12-09T09:54:59.893878Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+2026-12-09T09:54:59.894036Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+2026-12-09T09:54:59.897378Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=7
+2026-12-09T09:55:04.398052Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:55:04.398249Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:55:04.398372Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:55:04.398488Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:55:09.902924Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:55:09.903080Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:55:09.903192Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:55:09.903304Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=1
+2026-12-09T09:55:15.735640Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+2026-12-09T09:55:15.735820Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=3
+2026-12-09T09:55:15.735942Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+2026-12-09T09:55:15.736061Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="records" duration_ms=4
+2026-12-09T09:55:21.156620Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=7
+2026-12-09T09:55:21.156794Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=8
+2026-12-09T09:55:21.156907Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=8
+2026-12-09T09:55:21.157010Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=A recursion=false answer="nxdomain" duration_ms=8
+live: dns: rr.zwlive-27595851dc2ac47c.<zone>. A is Exact([]) at every name server after 57.786921965s (12 rounds)
+  Some(TargetName("a.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(57.786921965s) answers=[NxDomain] not_asked=None
+  Some(TargetName("b.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(57.786921965s) answers=[NxDomain] not_asked=None
+  Some(TargetName("c.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(57.786921965s) answers=[NxDomain] not_asked=None
+  Some(TargetName("d.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(57.786921965s) answers=[NxDomain] not_asked=None
+2026-12-09T09:55:21.216719Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=59
+2026-12-09T09:55:21.278385Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=61
+2026-12-09T09:55:21.278707Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=61
+2026-12-09T09:55:21.278831Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=61
+2026-12-09T09:55:21.280704Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=63
+2026-12-09T09:55:21.282301Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=1
+2026-12-09T09:55:21.282500Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=1
+2026-12-09T09:55:21.282681Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=1
+2026-12-09T09:55:21.282816Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=1
+live: dns: rr.zwlive-27595851dc2ac47c.<zone>. TXT is Exact([]) at every name server after 2.008405ms (1 rounds)
+  Some(TargetName("a.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(2.008405ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("b.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(2.008405ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("c.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(2.008405ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("d.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(2.008405ms) answers=[NxDomain] not_asked=None
+2026-12-09T09:55:21.343509Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=60
+2026-12-09T09:55:21.402830Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=58
+2026-12-09T09:55:21.403028Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=57
+2026-12-09T09:55:21.403217Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=58
+2026-12-09T09:55:21.403328Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=57
+2026-12-09T09:55:21.408629Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="nxdomain" duration_ms=4
+2026-12-09T09:55:21.408758Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="nxdomain" duration_ms=5
+2026-12-09T09:55:21.408841Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="nxdomain" duration_ms=5
+2026-12-09T09:55:21.408926Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=CNAME recursion=false answer="nxdomain" duration_ms=5
+live: dns: cn.zwlive-27595851dc2ac47c.<zone>. CNAME is Exact([]) at every name server after 5.523084ms (1 rounds)
+  Some(TargetName("a.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(5.523084ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("b.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(5.523084ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("c.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(5.523084ms) answers=[NxDomain] not_asked=None
+  Some(TargetName("d.ns.selectel.ru.")) Some(<ip>:53): satisfied=true after=Some(5.523084ms) answers=[NxDomain] not_asked=None
+2026-12-09T09:55:22.098261Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=688
+2026-12-09T09:55:22.098603Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="delete_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=A outcome="ok" elapsed_ms=689
+2026-12-09T09:55:22.338947Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=240
+2026-12-09T09:55:22.339339Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="delete_rrset" zone="<zone>." name="rr.zwlive-27595851dc2ac47c.<zone>." rtype=TXT outcome="ok" elapsed_ms=240
+2026-12-09T09:55:22.566795Z DEBUG zonewright::http: provider request provider="selectel_v2" method="GET" path="/domains/v2/zones/<id>/rrset" status=200 attempt=1 elapsed_ms=227
+2026-12-09T09:55:22.567625Z DEBUG zonewright::operation: provider operation provider="selectel_v2" operation="delete_rrset" zone="<zone>." name="cn.zwlive-27595851dc2ac47c.<zone>." rtype=CNAME outcome="ok" elapsed_ms=228
+live: record_round_trip: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 94 filtered out; finished in 197.59s
+
+# exit:     0

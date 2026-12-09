@@ -1,0 +1,76 @@
+# date:     2026-12-09T10:11:54Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: yandex_360
+# test:     live_yandex_360_probes
+# command:  cargo test -p zonewright --features yandex_360,inspector --test yandex_360 -- --ignored --exact live_yandex_360_probes --nocapture --test-threads=1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running tests/yandex_360.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/a1ded07efea33c2a/out/yandex_360-a1ded07efea33c2a)
+
+running 1 test
+test live_yandex_360_probes ... live: run: commit c8025ce7e358 tree clean
+live: probes: writes at v6.zwlive-65273b4df2d8b0df.<zone>.
+live: probes: writes at sub.zwlive-65273b4df2d8b0df.<zone>.
+live: probes: writes at ttl-min.zwlive-65273b4df2d8b0df.<zone>.
+live: probes: writes at ttl-max.zwlive-65273b4df2d8b0df.<zone>.
+2026-12-09T10:11:54.900838Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains" status=200 attempt=1 elapsed_ms=219
+2026-12-09T10:11:54.900982Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="check" zones=1 outcome="ok" elapsed_ms=219
+live: probes: check of a zone the account does not hold: Ok(CheckReport { credentials_verified: true, zones: [ZoneCheck { zone: DomainName("zw-live-874081c7d34a4540.invalid."), found: false, detail: None }] })
+live: probes: missing zone sent Sent { method: "GET", path: "/directory/v1/org/<id>/domains", status: Some(200) }
+2026-12-09T10:11:55.142656Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/zw-live-874081c7d34a4540.invalid/dns" status=404 attempt=1 elapsed_ms=241
+2026-12-09T10:11:55.142715Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="get_rrset" zone="zw-live-874081c7d34a4540.invalid." name="zw-live-874081c7d34a4540.invalid." rtype=A outcome="zone_not_found" elapsed_ms=241
+live: probes: read in a zone the account does not hold: Err(ZoneNotFound { zone: DomainName("zw-live-874081c7d34a4540.invalid."), maybe_applied: false })
+live: probes: missing zone read sent Sent { method: "GET", path: "/directory/v1/org/<id>/domains/zw-live-874081c7d34a4540.invalid/dns", status: Some(404) }
+2026-12-09T10:11:56.177487Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=1034
+2026-12-09T10:11:56.753930Z DEBUG zonewright::http: provider request provider="yandex_360" method="POST" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=576
+2026-12-09T10:11:56.754014Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="set_rrset" zone="<zone>." name="v6.zwlive-65273b4df2d8b0df.<zone>." rtype=AAAA outcome="ok" elapsed_ms=1611
+live: probes: a create of AAAA gave Ok(Created)
+live: probes: AAAA sent Sent { method: "GET", path: "/directory/v1/org/<id>/domains/<zone>/dns", status: Some(200) }
+live: probes: AAAA sent Sent { method: "POST", path: "/directory/v1/org/<id>/domains/<zone>/dns", status: Some(200) }
+2026-12-09T10:11:57.233258Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=479
+2026-12-09T10:11:57.233616Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="get_rrset" zone="<zone>." name="v6.zwlive-65273b4df2d8b0df.<zone>." rtype=AAAA outcome="ok" elapsed_ms=479
+live: probes: AAAA reads back as Some(RrSet { name: DomainName("v6.zwlive-65273b4df2d8b0df.<zone>."), rtype: RecordType(AAAA), ttl: Some(Explicit(Ttl(300))), records: [RecordData("2001:db8::10")] })
+2026-12-09T10:11:57.699517Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=465
+2026-12-09T10:11:58.294604Z DEBUG zonewright::http: provider request provider="yandex_360" method="POST" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=594
+2026-12-09T10:11:58.294689Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="set_rrset" zone="<zone>." name="sub.zwlive-65273b4df2d8b0df.<zone>." rtype=NS outcome="ok" elapsed_ms=1061
+live: probes: a create of NS gave Ok(Created)
+live: probes: NS sent Sent { method: "GET", path: "/directory/v1/org/<id>/domains/<zone>/dns", status: Some(200) }
+live: probes: NS sent Sent { method: "POST", path: "/directory/v1/org/<id>/domains/<zone>/dns", status: Some(200) }
+2026-12-09T10:11:58.669838Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=375
+2026-12-09T10:11:58.670204Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="get_rrset" zone="<zone>." name="sub.zwlive-65273b4df2d8b0df.<zone>." rtype=NS outcome="ok" elapsed_ms=375
+live: probes: NS reads back as Some(RrSet { name: DomainName("sub.zwlive-65273b4df2d8b0df.<zone>."), rtype: RecordType(NS), ttl: Some(Explicit(Ttl(300))), records: [RecordData("ns.zw-live.example.net.")] })
+2026-12-09T10:11:59.248666Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=578
+2026-12-09T10:11:59.638771Z DEBUG zonewright::http: provider request provider="yandex_360" method="POST" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=389
+2026-12-09T10:11:59.638855Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="set_rrset" zone="<zone>." name="ttl-min.zwlive-65273b4df2d8b0df.<zone>." rtype=A outcome="ok" elapsed_ms=968
+live: probes: a create with TTL 0 gave Ok(Created)
+live: probes: TTL 0 sent Sent { method: "GET", path: "/directory/v1/org/<id>/domains/<zone>/dns", status: Some(200) }
+live: probes: TTL 0 sent Sent { method: "POST", path: "/directory/v1/org/<id>/domains/<zone>/dns", status: Some(200) }
+2026-12-09T10:12:00.179708Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=540
+2026-12-09T10:12:00.180091Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="get_rrset" zone="<zone>." name="ttl-min.zwlive-65273b4df2d8b0df.<zone>." rtype=A outcome="ok" elapsed_ms=541
+live: probes: written with TTL 0, read back with TTL Some(Some(Explicit(Ttl(0))))
+2026-12-09T10:12:00.656758Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=476
+2026-12-09T10:12:01.137794Z DEBUG zonewright::http: provider request provider="yandex_360" method="POST" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=480
+2026-12-09T10:12:01.137904Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="set_rrset" zone="<zone>." name="ttl-max.zwlive-65273b4df2d8b0df.<zone>." rtype=A outcome="ok" elapsed_ms=957
+live: probes: a create with TTL 2147483647 gave Ok(Created)
+live: probes: TTL 2147483647 sent Sent { method: "GET", path: "/directory/v1/org/<id>/domains/<zone>/dns", status: Some(200) }
+live: probes: TTL 2147483647 sent Sent { method: "POST", path: "/directory/v1/org/<id>/domains/<zone>/dns", status: Some(200) }
+2026-12-09T10:12:01.605302Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=467
+2026-12-09T10:12:01.605902Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="get_rrset" zone="<zone>." name="ttl-max.zwlive-65273b4df2d8b0df.<zone>." rtype=A outcome="ok" elapsed_ms=467
+live: probes: written with TTL 2147483647, read back with TTL Some(Some(Explicit(Ttl(2147483647))))
+2026-12-09T10:12:02.109215Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=503
+2026-12-09T10:12:04.655973Z DEBUG zonewright::http: provider request provider="yandex_360" method="DELETE" path="/directory/v1/org/<id>/domains/<zone>/dns/<id>" status=200 attempt=1 elapsed_ms=2546
+2026-12-09T10:12:04.656077Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="delete_rrset" zone="<zone>." name="v6.zwlive-65273b4df2d8b0df.<zone>." rtype=AAAA outcome="ok" elapsed_ms=3050
+2026-12-09T10:12:05.979877Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=1323
+2026-12-09T10:12:07.819592Z DEBUG zonewright::http: provider request provider="yandex_360" method="DELETE" path="/directory/v1/org/<id>/domains/<zone>/dns/<id>" status=200 attempt=1 elapsed_ms=1839
+2026-12-09T10:12:07.819690Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="delete_rrset" zone="<zone>." name="sub.zwlive-65273b4df2d8b0df.<zone>." rtype=NS outcome="ok" elapsed_ms=3163
+2026-12-09T10:12:08.323002Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=503
+2026-12-09T10:12:08.879537Z DEBUG zonewright::http: provider request provider="yandex_360" method="DELETE" path="/directory/v1/org/<id>/domains/<zone>/dns/<id>" status=200 attempt=1 elapsed_ms=555
+2026-12-09T10:12:08.879695Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="delete_rrset" zone="<zone>." name="ttl-min.zwlive-65273b4df2d8b0df.<zone>." rtype=A outcome="ok" elapsed_ms=1059
+2026-12-09T10:12:09.457028Z DEBUG zonewright::http: provider request provider="yandex_360" method="GET" path="/directory/v1/org/<id>/domains/<zone>/dns" status=200 attempt=1 elapsed_ms=577
+2026-12-09T10:12:09.999128Z DEBUG zonewright::http: provider request provider="yandex_360" method="DELETE" path="/directory/v1/org/<id>/domains/<zone>/dns/<id>" status=200 attempt=1 elapsed_ms=538
+2026-12-09T10:12:09.999236Z DEBUG zonewright::operation: provider operation provider="yandex_360" operation="delete_rrset" zone="<zone>." name="ttl-max.zwlive-65273b4df2d8b0df.<zone>." rtype=A outcome="ok" elapsed_ms=1119
+live: probes: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 86 filtered out; finished in 15.33s
+
+# exit:     0

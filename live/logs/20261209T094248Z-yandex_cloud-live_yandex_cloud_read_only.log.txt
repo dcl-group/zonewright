@@ -1,0 +1,29 @@
+# date:     2026-12-09T09:42:48Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: yandex_cloud
+# test:     live_yandex_cloud_read_only
+# command:  cargo test -p zonewright --features yandex_cloud,inspector --test yandex_cloud -- --ignored --exact live_yandex_cloud_read_only --nocapture --test-threads=1
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 31s
+     Running tests/yandex_cloud.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/ff0b3fa0c992d6e3/out/yandex_cloud-ff0b3fa0c992d6e3)
+
+running 1 test
+test live_yandex_cloud_read_only ... live: run: commit c8025ce7e358 tree clean
+2026-12-09T09:44:21.053003Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="POST" path="/iam/v1/tokens" status=200 attempt=1 elapsed_ms=110
+2026-12-09T09:44:21.199026Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones" status=200 attempt=1 elapsed_ms=143
+2026-12-09T09:44:21.201572Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="check" zones=1 outcome="ok" elapsed_ms=397
+live: read_only: the check sent 2 requests
+live: read_only: check: credentials_verified=true zone found=true detail=None
+2026-12-09T09:44:21.231176Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones" status=200 attempt=1 elapsed_ms=29
+2026-12-09T09:44:21.233546Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="list_zones" outcome="ok" elapsed_ms=31
+live: read_only: the zone listing holds 2 zones, 1 requests
+2026-12-09T09:44:21.278227Z DEBUG zonewright::http: provider request provider="yandex_cloud" method="GET" path="/dns/v1/zones/<id>:listRecordSets" status=200 attempt=1 elapsed_ms=44
+2026-12-09T09:44:21.278679Z DEBUG zonewright::operation: provider operation provider="yandex_cloud" operation="list_rrsets" zone="<zone>." outcome="ok" elapsed_ms=45
+live: read_only: the record listing holds 2 rrsets (3 records), 0 skipped, 1 requests
+live: read_only: rrsets by type: {"NS": 1, "SOA": 1}
+live: read_only: 4 requests in all
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 85 filtered out; finished in 0.48s
+
+# exit:     0

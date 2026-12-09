@@ -1,0 +1,74 @@
+# date:     2026-12-09T09:46:52Z
+# commit:   c8025ce7e358fc50ec33becaadf4814d505577e8
+# provider: porkbun
+# test:     live_porkbun_add_and_remove
+# command:  cargo test -p zonewright --features porkbun,inspector --test porkbun -- --ignored --exact live_porkbun_add_and_remove --nocapture --test-threads=1
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 18.67s
+     Running tests/porkbun.rs (<home>/.cache/zonewright-targets/release/debug/build/zonewright/a7024cd87f835550/out/porkbun-a7024cd87f835550)
+
+running 1 test
+test live_porkbun_add_and_remove ... live: run: commit c8025ce7e358 tree clean
+live: add_and_remove: writes at _zw-live-9d7abc653e56bdb0.<zone>.
+2026-12-09T09:47:12.162589Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/ping" status=200 attempt=1 elapsed_ms=1016
+2026-12-09T09:47:12.609328Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/domain/listAll" status=200 attempt=1 elapsed_ms=446
+2026-12-09T09:47:12.609457Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="check" zones=1 outcome="ok" elapsed_ms=1463
+2026-12-09T09:47:13.635260Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=471
+2026-12-09T09:47:15.801336Z DEBUG zonewright::http: provider request provider="porkbun" method="POST" path="/api/json/v3/dns/create/<zone>" status=200 attempt=1 elapsed_ms=1636
+2026-12-09T09:47:15.801433Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="add_txt_value" zone="<zone>." name="_zw-live-9d7abc653e56bdb0.<zone>." rtype=TXT outcome="ok" elapsed_ms=3191
+2026-12-09T09:47:16.273775Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=472
+2026-12-09T09:47:18.495805Z DEBUG zonewright::http: provider request provider="porkbun" method="POST" path="/api/json/v3/dns/create/<zone>" status=200 attempt=1 elapsed_ms=1693
+2026-12-09T09:47:18.495898Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="add_txt_value" zone="<zone>." name="_zw-live-9d7abc653e56bdb0.<zone>." rtype=TXT outcome="ok" elapsed_ms=2694
+2026-12-09T09:47:18.951351Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=455
+2026-12-09T09:47:18.951698Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="add_txt_value" zone="<zone>." name="_zw-live-9d7abc653e56bdb0.<zone>." rtype=TXT outcome="ok" elapsed_ms=455
+2026-12-09T09:47:19.035010Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=83
+2026-12-09T09:47:19.087367Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=51
+2026-12-09T09:47:19.087500Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=52
+2026-12-09T09:47:19.087646Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=52
+2026-12-09T09:47:19.088364Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=53
+2026-12-09T09:47:19.141832Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=53
+2026-12-09T09:47:19.142474Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=53
+2026-12-09T09:47:19.142561Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=54
+2026-12-09T09:47:19.142646Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=53
+live: dns: _zw-live-9d7abc653e56bdb0.<zone>. TXT is Exact([RecordData("\"zw-live-9d7abc653e56bdb0-a\""), RecordData("\"zw-live-9d7abc653e56bdb0-b\"")]) at every name server after 54.186682ms (1 rounds)
+  Some(TargetName("curitiba.ns.porkbun.com.")) Some(<ip>:53): satisfied=true after=Some(54.186682ms) answers=[Records { ttl: Ttl(600), records: [RecordData("\"zw-live-9d7abc653e56bdb0-a\""), RecordData("\"zw-live-9d7abc653e56bdb0-b\"")], served_txt: [TxtStrings { value: RecordData("\"zw-live-9d7abc653e56bdb0-a\""), lengths: [26] }, TxtStrings { value: RecordData("\"zw-live-9d7abc653e56bdb0-b\""), lengths: [26] }] }] not_asked=None
+  Some(TargetName("fortaleza.ns.porkbun.com.")) Some(<ip>:53): satisfied=true after=Some(54.186682ms) answers=[Records { ttl: Ttl(600), records: [RecordData("\"zw-live-9d7abc653e56bdb0-a\""), RecordData("\"zw-live-9d7abc653e56bdb0-b\"")], served_txt: [TxtStrings { value: RecordData("\"zw-live-9d7abc653e56bdb0-a\""), lengths: [26] }, TxtStrings { value: RecordData("\"zw-live-9d7abc653e56bdb0-b\""), lengths: [26] }] }] not_asked=None
+  Some(TargetName("maceio.ns.porkbun.com.")) Some(<ip>:53): satisfied=true after=Some(54.186682ms) answers=[Records { ttl: Ttl(600), records: [RecordData("\"zw-live-9d7abc653e56bdb0-a\""), RecordData("\"zw-live-9d7abc653e56bdb0-b\"")], served_txt: [TxtStrings { value: RecordData("\"zw-live-9d7abc653e56bdb0-a\""), lengths: [26] }, TxtStrings { value: RecordData("\"zw-live-9d7abc653e56bdb0-b\""), lengths: [26] }] }] not_asked=None
+  Some(TargetName("salvador.ns.porkbun.com.")) Some(<ip>:53): satisfied=true after=Some(54.186682ms) answers=[Records { ttl: Ttl(600), records: [RecordData("\"zw-live-9d7abc653e56bdb0-a\""), RecordData("\"zw-live-9d7abc653e56bdb0-b\"")], served_txt: [TxtStrings { value: RecordData("\"zw-live-9d7abc653e56bdb0-a\""), lengths: [26] }, TxtStrings { value: RecordData("\"zw-live-9d7abc653e56bdb0-b\""), lengths: [26] }] }] not_asked=None
+2026-12-09T09:47:19.955473Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=459
+2026-12-09T09:47:21.162083Z DEBUG zonewright::http: provider request provider="porkbun" method="POST" path="/api/json/v3/dns/delete/<zone>/<id>" status=200 attempt=1 elapsed_ms=664
+2026-12-09T09:47:21.162173Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="remove_txt_value" zone="<zone>." name="_zw-live-9d7abc653e56bdb0.<zone>." rtype=TXT outcome="ok" elapsed_ms=2019
+2026-12-09T09:47:21.951881Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=453
+2026-12-09T09:47:21.952099Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="remove_txt_value" zone="<zone>." name="_zw-live-9d7abc653e56bdb0.<zone>." rtype=TXT outcome="ok" elapsed_ms=789
+2026-12-09T09:47:22.956071Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=456
+2026-12-09T09:47:24.054305Z DEBUG zonewright::http: provider request provider="porkbun" method="POST" path="/api/json/v3/dns/delete/<zone>/<id>" status=200 attempt=1 elapsed_ms=553
+2026-12-09T09:47:24.054407Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="remove_txt_value" zone="<zone>." name="_zw-live-9d7abc653e56bdb0.<zone>." rtype=TXT outcome="ok" elapsed_ms=2102
+2026-12-09T09:47:24.143233Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=NS recursion=true answer="records" duration_ms=88
+2026-12-09T09:47:24.210233Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=66
+2026-12-09T09:47:24.211059Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=67
+2026-12-09T09:47:24.213112Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=69
+2026-12-09T09:47:24.213592Z DEBUG zonewright::inspector: dns query server=1.1.1.1:53 rtype=A recursion=true answer="records" duration_ms=70
+2026-12-09T09:47:24.277085Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=63
+2026-12-09T09:47:24.277188Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=63
+2026-12-09T09:47:24.277296Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=63
+2026-12-09T09:47:24.278446Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="records" duration_ms=64
+2026-12-09T09:47:29.876104Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=54
+2026-12-09T09:47:29.876199Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=54
+2026-12-09T09:47:29.876302Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=54
+2026-12-09T09:47:29.877745Z DEBUG zonewright::inspector: dns query server=<ip>:53 rtype=TXT recursion=false answer="nxdomain" duration_ms=56
+live: dns: _zw-live-9d7abc653e56bdb0.<zone>. TXT is Exact([]) at every name server after 5.664072344s (2 rounds)
+  Some(TargetName("curitiba.ns.porkbun.com.")) Some(<ip>:53): satisfied=true after=Some(5.664072344s) answers=[NxDomain] not_asked=None
+  Some(TargetName("fortaleza.ns.porkbun.com.")) Some(<ip>:53): satisfied=true after=Some(5.664072344s) answers=[NxDomain] not_asked=None
+  Some(TargetName("maceio.ns.porkbun.com.")) Some(<ip>:53): satisfied=true after=Some(5.664072344s) answers=[NxDomain] not_asked=None
+  Some(TargetName("salvador.ns.porkbun.com.")) Some(<ip>:53): satisfied=true after=Some(5.664072344s) answers=[NxDomain] not_asked=None
+2026-12-09T09:47:30.325198Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=447
+2026-12-09T09:47:30.325413Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="remove_txt_value" zone="<zone>." name="_zw-live-9d7abc653e56bdb0.<zone>." rtype=TXT outcome="ok" elapsed_ms=447
+2026-12-09T09:47:31.347666Z DEBUG zonewright::http: provider request provider="porkbun" method="GET" path="/api/json/v3/dns/retrieve/<zone>" status=200 attempt=1 elapsed_ms=468
+2026-12-09T09:47:31.347837Z DEBUG zonewright::operation: provider operation provider="porkbun" operation="remove_txt_value" zone="<zone>." name="_zw-live-9d7abc653e56bdb0.<zone>." rtype=TXT outcome="ok" elapsed_ms=1022
+live: add_and_remove: cleanup removed everything the test wrote
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 59 filtered out; finished in 20.20s
+
+# exit:     0
