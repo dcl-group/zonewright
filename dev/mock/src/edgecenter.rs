@@ -74,7 +74,9 @@ pub(crate) static FLAVOR: Flavor = Flavor {
     zero_ttl_is_default: false,
     max_ttl: u32::MAX,
     gcore_observed: false,
-    // `InputZone` of the EdgeCenter spec, with `name` and `idn_name` required.
+    // `InputZone` of the EdgeCenter spec, with `name` and `idn_name` required as an earlier copy
+    // of the spec marked them; the current copy requires `name` only (invented now; the client
+    // always sends both, so none of its behavior depends on the refusal).
     zone_input: &[
         "contact",
         "enabled",

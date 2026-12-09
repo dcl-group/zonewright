@@ -16,7 +16,7 @@ use crate::meta::{
     ApexNs, Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
     SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet, ValueGuarantee,
 };
-use crate::record::RecordType;
+use crate::record::{RecordType, SoaField};
 
 /// The metadata of Gcore.
 pub(crate) static META: ProviderMeta = ProviderMeta {
@@ -143,17 +143,37 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading (two strings in one `content` were refused with
-    // `400` and quotes are text, observed against the live API of Gcore on 2026-12-07); the SOA,
-    // which the shared code reads and writes as the zone's settings (`PUT /v2/zones/{name}`,
-    // "Update DNS zone and SOA record.", the Gcore spec) but which waits for a probe in a
-    // throwaway zone; writes of the apex NS rrset, which wait for the same probe.
+    // Not offered (design section 2.6): TXT records in the kept reading (two strings in one
+    // `content` were refused with `400` and quotes are text, observed against the live API of
+    // Gcore on 2026-12-07).
     txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
-    update_soa: false,
-    soa_fields: &[],
+    // The SOA as the zone's settings, `GET` and `PUT /v2/zones/{name}` ("Update DNS zone and SOA
+    // record.", the Gcore spec). Observed against the live API of Gcore on 2026-12-09 in a
+    // throwaway zone that was never delegated (the shared `soa.rs` gives the observations):
+    // every field read back as the assigned name servers served it.
+    get_soa: true,
+    update_soa: true,
+    // REFRESH, RETRY and EXPIRE (`refresh`, `retry`, `expiry`) were taken, read back and served
+    // one at a time; `nx_ttl` was taken from 1 to 3600 and served as MINIMUM and as the SOA's
+    // TTL at once, so `Minimum` and `Ttl` are changed only together, with one value (the
+    // client refuses an update naming one alone before any request). Not offered: MNAME and
+    // RNAME (`primary_server` and `contact`), refused on the Free plan with `400` ("… editing is
+    // prohibited by the tariff"), with the form a plan that allows them stores and serves not
+    // observed; the serial, which every write sets to the current Unix time whatever is sent.
+    soa_fields: &[
+        SoaField::Refresh,
+        SoaField::Retry,
+        SoaField::Expire,
+        SoaField::Minimum,
+        SoaField::Ttl,
+    ],
     soa_fields_by_plan: &[],
-    soa_serial: SoaSerial::Unknown,
-    apex_ns: ApexNs::NotWritable,
+    // Every `PUT` of the zone and every rrset write set the serial to the current Unix time
+    // (observed on 2026-12-09, the shared `soa.rs`).
+    soa_serial: SoaSerial::Provider,
+    // Observed against the live API of Gcore on 2026-12-09 in the throwaway zone: a `PUT` of the
+    // apex NS rrset with a third name server, with that name server alone (without the
+    // provider's own) and back to the provider's two was each answered `200`, read back and
+    // served by both name servers as written. The API keeps nothing of its own in the set.
+    apex_ns: ApexNs::Writable,
 };

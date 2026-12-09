@@ -20,7 +20,7 @@ use zonewright::providers::digitalocean::{
 use zonewright::{
     AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
     Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome,
-    SkipReason, Txt,
+    SkipReason, SoaField, SoaFields, TargetName, Txt,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum;
@@ -1805,7 +1805,8 @@ async fn digitalocean_set_any_replaces_and_delete_converges() {
     );
 }
 
-/// Refusals before any request: SOA and the apex NS set are not writable, a type outside the
+/// Refusals before any request: SOA is not writable as an rrset and the apex NS set only under
+/// `Expect::Matches`, a type outside the
 /// list is `UnsupportedRecordType` for every operation, a TTL below 30 and an
 /// expectation about another name or type are `InvalidInput`, a name outside the zone is
 /// `NameOutsideZone`.
@@ -1834,12 +1835,8 @@ async fn digitalocean_record_refusals_send_nothing() {
         .set_rrset(&zone(), &apex_ns, Expect::Any)
         .await
         .unwrap_err();
-    // Unsupported since 0.5 (design section 3.4), `InvalidInput` before.
-    assert_eq!(
-        e.unsupported_part(),
-        Some(zonewright::OperationPart::ApexNs),
-        "{e:?}"
-    );
+    // Written since 0.5, under `Expect::Matches` only (design section 3.4).
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
     let e = client
         .delete_rrset(&zone(), &zone(), RecordType::NS, Expect::Any)
         .await
@@ -3018,49 +3015,338 @@ async fn digitalocean_secret_echo_record_level() {
 
 // ---- SOA (design section 3.10) ------------------------------------------------------------------
 
-/// The SOA and the apex NS rrset wait for the probe in a throwaway zone: `get_soa` and
-/// `update_soa` are `Unsupported`, and a write of the apex NS rrset is `Unsupported` with the part
-/// `ApexNs`, each before any request.
-#[tokio::test]
-async fn digitalocean_soa_waits_for_the_probe() {
+/// The domain path, for the request log and faults.
+const EXAMPLE_DOMAIN: &str = "/v2/domains/example.org";
+
+/// The mock with the domain as the provider creates one (the SOA record and the three apex NS
+/// records), and the client.
+async fn apex_setup() -> (DigitalOceanMock, DigitalOcean) {
     let (mock, client) = setup().await;
-    let caps = ProviderId::DigitalOcean.meta().capabilities;
-    assert!(!caps.get_soa && !caps.update_soa && caps.soa_fields.is_empty());
-    assert!(!caps.apex_ns.is_writable());
+    mock.control().insert_zone_defaults("example.org");
+    mock.log().clear();
+    (mock, client)
+}
+
+fn secs(n: u32) -> Option<RrsetTtl> {
+    Some(RrsetTtl::from_secs(n).unwrap())
+}
+
+/// The SOA record of the mock's domain: (`ttl`, `data`).
+fn soa_record(mock: &DigitalOceanMock) -> (u32, String) {
+    let soa = mock.control().records_at("example.org", "SOA").remove(0);
+    (soa.ttl, soa.data)
+}
+
+/// `get_soa`: the SOA record's TTL, MNAME, RNAME and the four times from the zone file, no
+/// serial (the servers serve 0, observed on 2026-12-09); one read of the SOA record and one of
+/// the domain. A zone file without an SOA line reports the TTL alone; a domain without an SOA
+/// record is `Protocol`; a missing domain is `ZoneNotFound`.
+#[tokio::test]
+async fn digitalocean_get_soa() {
+    let (mock, client) = apex_setup().await;
+    let read = client.get_soa(&zone()).await.unwrap();
+    assert_eq!(
+        read,
+        SoaFields {
+            mname: Some(TargetName::parse("ns1.digitalocean.test.").unwrap()),
+            rname: Some(TargetName::parse("hostmaster.example.org.").unwrap()),
+            serial: None,
+            refresh: Some(10800),
+            retry: Some(3600),
+            expire: Some(604_800),
+            minimum: Some(1800),
+            ttl: secs(1800),
+        }
+    );
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 1);
+    assert_eq!(mock.log().count(Some("GET"), EXAMPLE_DOMAIN), 1);
+    assert_eq!(mock.log().len(), 2);
+
+    mock.faults().push(Fault::on("GET", EXAMPLE_DOMAIN).respond(
+        200,
+        r#"{"domain":{"name":"example.org","ttl":1800,"zone_file":""}}"#,
+    ));
+    assert_eq!(
+        client.get_soa(&zone()).await.unwrap(),
+        SoaFields {
+            ttl: secs(1800),
+            ..SoaFields::default()
+        }
+    );
+
+    let e = client.get_soa(&dn("missing.example")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+    let (mock, client) = setup().await;
     let e = client.get_soa(&zone()).await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
-    let update = zonewright::SoaFields {
-        ttl: Some(RrsetTtl::from_secs(3600).unwrap()),
-        ..zonewright::SoaFields::default()
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    drop(mock);
+}
+
+/// MINIMUM and the TTL together: one `PATCH` of the SOA record with the type and the `ttl`
+/// alone, read back as both, the zone file's `$TTL` too; nothing else moves; a repeat is
+/// `Unchanged` with the two reads and no write.
+#[tokio::test]
+async fn digitalocean_update_soa_fields() {
+    let (mock, client) = apex_setup().await;
+    for value in [3600, 300, 7200] {
+        let read = client.get_soa(&zone()).await.unwrap();
+        let update = SoaFields {
+            minimum: Some(value),
+            ttl: secs(value),
+            ..SoaFields::default()
+        };
+        mock.log().clear();
+        assert_eq!(
+            client.update_soa(&zone(), &update).await.unwrap(),
+            SetOutcome::Replaced,
+            "{value}"
+        );
+        let patches = mock.log().matching(Some("PATCH"), RECORD);
+        assert_eq!(patches.len(), 1, "{value}");
+        assert_eq!(
+            patches[0].body_json().unwrap(),
+            serde_json::json!({"type": "SOA", "ttl": value})
+        );
+        assert_eq!(record_writes(&mock), 1);
+        let after = client.get_soa(&zone()).await.unwrap();
+        assert_eq!(
+            after,
+            SoaFields {
+                minimum: Some(value),
+                ttl: secs(value),
+                ..read
+            },
+            "{value}"
+        );
+        assert_eq!(soa_record(&mock), (value, value.to_string()));
+        mock.log().clear();
+        assert_eq!(
+            client.update_soa(&zone(), &update).await.unwrap(),
+            SetOutcome::Unchanged
+        );
+        assert_eq!(record_writes(&mock), 0);
+    }
+}
+
+/// Refused before any request: every field but MINIMUM and the TTL (not offered); one of the
+/// two alone, the two with different values, a value below 300 (observed refused on
+/// 2026-12-09), an empty update. A refusal of the write is `Rejected` with the provider's
+/// message; a write whose answer is lost says `maybe_applied` and is sent once.
+#[tokio::test]
+async fn digitalocean_update_soa_refusals() {
+    let (mock, client) = apex_setup().await;
+    for field in [
+        SoaField::Mname,
+        SoaField::Rname,
+        SoaField::Serial,
+        SoaField::Refresh,
+        SoaField::Retry,
+        SoaField::Expire,
+    ] {
+        let mut update = SoaFields::default();
+        match field {
+            SoaField::Mname => update.mname = TargetName::parse("ns.example.net.").ok(),
+            SoaField::Rname => update.rname = TargetName::parse("h.example.net.").ok(),
+            SoaField::Serial => update.serial = Some(1),
+            SoaField::Refresh => update.refresh = Some(3600),
+            SoaField::Retry => update.retry = Some(3600),
+            _ => update.expire = Some(3600),
+        }
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(
+            e.unsupported_part(),
+            Some(zonewright::OperationPart::SoaField(field)),
+            "{e:?}"
+        );
+    }
+    for update in [
+        SoaFields::default(),
+        SoaFields {
+            minimum: Some(3600),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            ttl: secs(3600),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            minimum: Some(3600),
+            ttl: secs(7200),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            minimum: Some(299),
+            ttl: secs(299),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            minimum: Some(3600),
+            ttl: Some(RrsetTtl::ProviderDefault),
+            ..SoaFields::default()
+        },
+    ] {
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{update:?}: {e:?}");
+    }
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+
+    let update = SoaFields {
+        minimum: Some(3600),
+        ttl: secs(3600),
+        ..SoaFields::default()
     };
+    mock.faults().push(Fault::on("PATCH", RECORD).respond(
+        422,
+        r#"{"id":"unprocessable_entity","message":"TTL for SOA must be at most 1 day"}"#,
+    ));
     let e = client.update_soa(&zone(), &update).await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
-    let ns = RrSet::new(
-        zone(),
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.to_string().contains("TTL for SOA"), "{e}");
+    mock.log().clear();
+    mock.faults()
+        .push(Fault::on("PATCH", RECORD).respond(500, r#"{"id":"server_error","message":"x"}"#));
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(mock.log().count(Some("PATCH"), RECORD), 1, "sent once");
+    assert_eq!(soa_record(&mock).0, 1800);
+}
+
+/// A write answered `200` that the provider did not apply (as it answered a change of `data`,
+/// observed on 2026-12-09) is found by the read after the write: `Rejected`, `maybe_applied`.
+#[tokio::test]
+async fn digitalocean_update_soa_read_back() {
+    let (mock, client) = apex_setup().await;
+    let update = SoaFields {
+        minimum: Some(3600),
+        ttl: secs(3600),
+        ..SoaFields::default()
+    };
+    mock.faults().push(Fault::on("PATCH", RECORD).respond(
+        200,
+        r#"{"domain_record":{"id":1,"type":"SOA","name":"@","data":"1800","ttl":1800}}"#,
+    ));
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(soa_record(&mock).0, 1800);
+}
+
+/// The apex NS rrset, record by record under `Expect::Matches`: another name server added (a
+/// create at `@`), a set without the provider's own (creates first, then the deletes of the
+/// provider's records, observed taken on 2026-12-09), and back; the set is never empty;
+/// `Any`, `Absent` and a delete are `InvalidInput` before any request.
+#[tokio::test]
+async fn digitalocean_apex_ns_replace() {
+    let (mock, client) = apex_setup().await;
+    let original = client
+        .get_rrset(&zone(), &zone(), RecordType::NS)
+        .await
+        .unwrap()
+        .unwrap();
+    let provider = [
+        "ns1.digitalocean.test.",
+        "ns2.digitalocean.test.",
+        "ns3.digitalocean.test.",
+    ];
+    let wider = rr(
+        "example.org",
         RecordType::NS,
-        None,
-        [RecordData::parse(RecordType::NS, "ns1.example.net.").unwrap()],
-    )
-    .unwrap();
+        Some(1800),
+        &[provider[0], provider[1], provider[2], "ns-zw.example.net."],
+    );
+    let alone = rr(
+        "example.org",
+        RecordType::NS,
+        Some(1800),
+        &["ns-zw.example.net."],
+    );
+    mock.log().clear();
+    for refused in [
+        client.set_rrset(&zone(), &wider, Expect::Any).await,
+        client.set_rrset(&zone(), &wider, Expect::Absent).await,
+    ] {
+        assert_eq!(refused.unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
     let e = client
-        .set_rrset(&zone(), &ns, Expect::Matches(&ns))
+        .delete_rrset(&zone(), &zone(), RecordType::NS, Expect::Matches(&original))
         .await
         .unwrap_err();
-    assert_eq!(
-        e.unsupported_part(),
-        Some(zonewright::OperationPart::ApexNs),
-        "{e:?}"
-    );
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+
+    let mut read = original.clone();
+    for (set, creates, deletes) in [(&wider, 1, 0), (&alone, 0, 3), (&original, 3, 1)] {
+        mock.log().clear();
+        let outcome = client
+            .set_rrset(&zone(), set, Expect::Matches(&read))
+            .await
+            .unwrap();
+        assert_eq!(outcome, SetOutcome::Replaced, "{set:?}");
+        let log = mock.log();
+        assert_eq!(log.count(Some("POST"), RECORDS), creates, "{set:?}");
+        assert_eq!(log.count(Some("DELETE"), RECORD), deletes, "{set:?}");
+        for post in log.matching(Some("POST"), RECORDS) {
+            assert_eq!(post.body_json().unwrap()["name"], "@", "{set:?}");
+        }
+        read = client
+            .get_rrset(&zone(), &zone(), RecordType::NS)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(read.same_records(set), "{read:?}");
+    }
+    assert_eq!(stored(&mock, "example.org", "NS").len(), 3);
+}
+
+/// The steps of `live_digitalocean_apex` against the mock (`common::apex::twin`), and the
+/// restore of the live test after a body that stopped half-way.
+#[tokio::test]
+async fn digitalocean_apex_steps_hold_against_the_mock() {
+    let (mock, client) = apex_setup().await;
+    let log = mock.log().clone();
+    common::apex::twin(&client, &zone(), move || log.len()).await;
 }
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
+
+/// The apex test (`TESTING_PROVIDERS.md`, section 14) in the throwaway domain
+/// `ZONEWRIGHT_LIVE_DIGITALOCEAN_APEX_ZONE`, a domain of the account that no parent delegates:
+/// refused when it equals, contains or lies within the zone of the series, or when the public
+/// DNS delegates it; the steps of `common::apex::apex_steps`; everything they changed put back
+/// afterwards, also when the body failed. `get_soa`; MINIMUM and the TTL changed together (the
+/// client refuses one alone), read back and repeated; every other field refused before any
+/// request (not offered); the apex NS rrset widened by one name server under `Expect::Matches`
+/// (one create at `@`) and put back (one delete). The probe of 2026-12-09 took every step this
+/// test makes: about 25 requests. The name servers converge on a change within a minute or two;
+/// the test asks only the API.
+///
+/// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`, section
+/// 4, rule 5).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_digitalocean_apex() {
+    common::live::apex(ProviderId::DigitalOcean).await;
+}
 
 /// The connection check and the listings; writes nothing (`common::live::read_only`).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_digitalocean_read_only() {
     common::live::read_only(ProviderId::DigitalOcean).await;
+}
+
+/// The steps of `live_digitalocean_read_only` against the mock, `get_soa` among them (the SOA
+/// record and the zone file of a new domain, as observed on 2026-12-09): no write.
+#[tokio::test]
+async fn digitalocean_read_only_holds_against_the_mock() {
+    let (mock, client) = apex_setup().await;
+    let log = mock.log().clone();
+    common::live::read_only_at(&client, &zone(), move || log.len()).await;
+    let entries = mock.log().entries();
+    assert!(
+        entries.iter().all(|entry| entry.method.as_str() == "GET"),
+        "{entries:?}"
+    );
 }
 
 /// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL

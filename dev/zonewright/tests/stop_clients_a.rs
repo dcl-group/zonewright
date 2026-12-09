@@ -514,9 +514,12 @@ mod digitalocean {
     };
     use zonewright_mock::digitalocean::{DigitalOceanMock, Seed};
 
+    use zonewright::{RrsetTtl, SoaFields};
+
     use super::common::capped_context;
     use super::harness::{
-        ALIAS, Call, NAME, Probe, REC, Setup, ZONE, cname, every_safe_point, lines, two_members,
+        ALIAS, Call, NAME, Probe, REC, Setup, ZONE, apex_ns, cname, every_safe_point, lines,
+        two_members,
     };
 
     async fn prepare(_: Probe, values: &[&str]) -> Setup<DigitalOceanMock, DigitalOcean> {
@@ -569,6 +572,21 @@ mod digitalocean {
         })
         .await;
         every_safe_point("digitalocean cname", &cname(), |p| prepare(p, &["foreign"])).await;
+        // MINIMUM and the TTL of the SOA: the SOA record's read, the domain's read, the
+        // `PATCH` and the two reads after it.
+        let soa = Call::Soa(SoaFields {
+            minimum: Some(3600),
+            ttl: Some(RrsetTtl::from_secs(3600).unwrap()),
+            ..SoaFields::default()
+        });
+        every_safe_point("digitalocean update_soa", &soa, |p| {
+            prepare(p, &["foreign"])
+        })
+        .await;
+        // The apex NS rrset widened by one record: the read and the create.
+        let setup = prepare(Probe::idle(), &["foreign"]).await;
+        let apex = apex_ns(&setup.client).await;
+        every_safe_point("digitalocean apex NS", &apex, |p| prepare(p, &["foreign"])).await;
     }
 }
 
@@ -729,7 +747,7 @@ macro_rules! gcore_family {
 
             use super::common::capped_context;
             use super::harness::{
-                Call, NAME, Probe, REC, Setup, ZONE, every_safe_point, lines, two_members,
+                Call, NAME, Probe, REC, Setup, ZONE, apex_ns, every_safe_point, lines, two_members,
             };
 
             /// The replacement of the TXT rrset.
@@ -771,9 +789,25 @@ macro_rules! gcore_family {
                             });
                         }));
                 }
+                // The NS rrset at the apex, where the client writes it (Gcore: a new zone holds
+                // it, observed on 2026-12-09).
+                if client.capabilities().apex_ns.is_writable() {
+                    control.insert_rrset(
+                        ZONE,
+                        ZONE,
+                        "NS",
+                        3600,
+                        &[json!(["ns1.example.net"]), json!(["ns2.example.net"])],
+                    );
+                }
                 let state = Arc::new(move || {
-                    // The zone's SOA settings, and every record.
-                    let soa = format!("SOA {:?}", control.soa(ZONE));
+                    // The zone's SOA settings but the serial (Gcore sets it to the Unix time
+                    // of a write, observed on 2026-12-09), and every record.
+                    let soa = control.soa(ZONE).map(|mut soa| {
+                        soa.serial = 0;
+                        soa
+                    });
+                    let soa = format!("SOA {soa:?}");
                     lines(
                         control
                             .rrsets()
@@ -837,6 +871,15 @@ macro_rules! gcore_family {
                         ..SoaFields::default()
                     });
                     every_safe_point(concat!($label, " update_soa"), &soa, |p| {
+                        prepare(p, &["foreign"], false)
+                    })
+                    .await;
+                }
+                // The apex NS rrset, where the client writes it: its read and its `PUT`.
+                let setup = prepare(Probe::idle(), &["foreign"], false).await;
+                if setup.client.capabilities().apex_ns.is_writable() {
+                    let apex = apex_ns(&setup.client).await;
+                    every_safe_point(concat!($label, " apex NS"), &apex, |p| {
                         prepare(p, &["foreign"], false)
                     })
                     .await;

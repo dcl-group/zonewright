@@ -336,8 +336,10 @@ impl Api {
     /// once, like every write of this client.
     // Source: the Gcore spec, `PUT /v2/zones/{name}` (operationId `UpdateZone`, "Update DNS zone
     // and SOA record.", body `InputZone`); the EdgeCenter spec, `PUT /v2/zones/{name}`
-    // (`UpdateZone`, "Changes the details of your DNS zone.", body `InputZone` with `name` and
-    // `idn_name` required; `200`, `400`, `401`, `403`, `404`).
+    // (`UpdateZone`, "Changes the details of your DNS zone.", body `InputZone`; `200`, `400`,
+    // `401`, `403`, `404`). `name` is required; the copy the client was written from also marked
+    // `idn_name` required, the current `swagger-en.yaml` does not (the review of 0.5.0, N3), and
+    // the client resends it as read either way.
     pub(super) async fn update_zone(
         &self,
         zone: &DomainName,

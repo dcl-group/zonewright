@@ -7,7 +7,8 @@
 //!
 //! This version offers `check`, `list_zones`, the record-level operations (`list_rrsets`,
 //! `get_rrset`, `set_rrset`, `delete_rrset`) for A, AAAA, CAA, CNAME, MX, NS, SRV and TXT, with
-//! SOA read-only, and the TXT value operations. The API's unit is the individual
+//! SOA read-only and the NS rrset at the apex written under `Expect::Matches`, `get_soa`,
+//! `update_soa` of MINIMUM and the SOA's TTL together, and the TXT value operations. The API's unit is the individual
 //! record: the TXT value operations create and delete single records and never write a foreign
 //! value (see [`ValueGuarantee::PerValue`](crate::ValueGuarantee::PerValue)); replacing an rrset
 //! is several requests, creates before deletes, without a condition the provider checks (see
@@ -23,6 +24,8 @@ mod client;
 mod config;
 #[cfg(feature = "digitalocean")]
 mod records;
+#[cfg(feature = "digitalocean")]
+mod soa;
 #[cfg(feature = "digitalocean")]
 mod txt;
 

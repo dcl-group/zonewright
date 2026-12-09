@@ -84,6 +84,15 @@
 //!   imitate: it publishes the octets as stored;
 //! - an update and a delete of a record identifier the domain does not have: `404`, "Resource
 //!   not found" and "The resource you were accessing could not be found.";
+//! - the SOA (2026-12-09, a throwaway domain): listed as `name` `@`, `data` and `ttl` the same
+//!   number; an update of its `ttl` sets `data`, the zone file's `$TTL` and the SOA line's
+//!   MINIMUM to it, a `ttl` below 300 is `422`, "TTL for SOA must be at least 300 seconds", an
+//!   update of its `data` is answered `200` and ignored; a delete is `422`, "SOA records are not
+//!   eligible for deletion"; the zone file (`GET /v2/domains/{name}`, `zone_file`) is `$TTL`,
+//!   then `<domain>. IN SOA <mname> hostmaster.<domain>. <serial> 10800 3600 604800 <minimum>`
+//!   on one line, then the NS records; its serial moves with every change through the API;
+//! - the NS records at the apex (2026-12-09): created at `@` and deleted by identifier one at a
+//!   time, the provider's own included;
 //! - every answer carries `ratelimit-limit: 5000`, `ratelimit-remaining` (counting down per
 //!   answer) and `ratelimit-reset` (a Unix time; the value is the mock's); the mock refuses
 //!   nothing for its rate: [`rate_refusal`] builds the observed `429` (the body
@@ -101,7 +110,11 @@
 //! - `name` is not required for MX (its schema does not list it) and defaults to `@`: a create
 //!   without it would write at the zone apex, which no probe does;
 //! - an update that changes the type is refused with `422` (observed; the text is the mock's),
-//!   and so is a change of an SOA record but its `ttl`, and a delete of an SOA record;
+//!   and so is a change of an SOA record's `name` or per-type fields (not tried);
+//! - the domain's `zone_file` holds `$TTL`, the SOA line and the apex NS records only; a listing
+//!   of domains answers it `null`; the SOA is not published (a DNS server for the zone answers
+//!   its own: the provider's servers were observed serving serial 0, which the mock does not
+//!   imitate);
 //! - the texts of the refusals not quoted above, the `request_id` of an error body, and
 //!   `per_page` or `page` that is not a number (`422`);
 //! - the three NS records [`Control::insert_zone_defaults`] seeds at the apex next to the SOA
@@ -136,6 +149,7 @@
 
 #![allow(clippy::result_large_err)]
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -152,6 +166,10 @@ use crate::{Faults, MockServer, RequestLog};
 
 /// Path of the API below the server's base URL.
 pub const API_PATH: &str = "/v2";
+
+/// The zone file's serial of a domain no change has touched: a Unix time, as observed on
+/// 2026-12-09 (the value is the mock's).
+const ZONE_FILE_SERIAL: u32 = 1_796_600_000;
 
 /// Largest `per_page` the API accepts.
 const MAX_PER_PAGE: usize = 200;
@@ -239,6 +257,8 @@ struct Inner {
     caa_domain_without_dot: bool,
     /// Answers given so far, for `ratelimit-remaining`.
     answered: u64,
+    /// The changes of each domain through the API, which move its zone file's serial.
+    serials: BTreeMap<String, u32>,
 }
 
 impl Inner {
@@ -257,7 +277,56 @@ impl Inner {
             apex_target_as_at: true,
             caa_domain_without_dot: true,
             answered: 0,
+            serials: BTreeMap::new(),
         }
+    }
+
+    /// A change of `domain` through the API: its zone file's serial moves (observed on
+    /// 2026-12-09, a change of the SOA record's `ttl`, of a `data` the API ignored, and a create
+    /// below the apex).
+    fn touched(&mut self, domain: &str) {
+        let serial = self
+            .serials
+            .entry(domain.to_owned())
+            .or_insert(ZONE_FILE_SERIAL);
+        *serial = serial.wrapping_add(1);
+    }
+
+    /// The domain's zone file, as observed on 2026-12-09: `$TTL` and the SOA line from the SOA
+    /// record's `ttl`, the zone file's serial, the NS records at the apex. Empty without an SOA
+    /// record (as the answer to a domain's create held it). The MNAME is the mock's first name
+    /// server of [`Control::insert_zone_defaults`], RNAME and the times those observed for a new
+    /// domain; the other records of the zone file are left out (invented).
+    fn zone_file(&self, domain: &str) -> String {
+        let at_domain = |r: &&Record| r.domain == domain && r.name == "@";
+        let Some(soa) = self
+            .records
+            .iter()
+            .filter(at_domain)
+            .find(|r| r.rtype == "SOA")
+        else {
+            return String::new();
+        };
+        let serial = self
+            .serials
+            .get(domain)
+            .copied()
+            .unwrap_or(ZONE_FILE_SERIAL);
+        let mut text = format!(
+            "$TTL {ttl}\n{domain}. IN SOA ns1.digitalocean.test. hostmaster.{domain}. {serial} \
+             10800 3600 604800 {ttl}\n",
+            ttl = soa.ttl
+        );
+        for ns in self
+            .records
+            .iter()
+            .filter(at_domain)
+            .filter(|r| r.rtype == "NS")
+        {
+            let host = ns.data.trim_end_matches('.');
+            text.push_str(&format!("{domain}. {} IN NS {host}.\n", ns.ttl));
+        }
+        text
     }
 
     /// What a DNS server for the mock's domains would answer (module documentation).
@@ -840,10 +909,14 @@ async fn domain_get(
     if let Err(response) = authorize(&state, &headers) {
         return response;
     }
-    if !lock(&state).domains.contains(&domain) {
+    let inner = lock(&state);
+    if !inner.domains.contains(&domain) {
         return not_found();
     }
-    axum::Json(json!({"domain": domain_json(&domain)})).into_response()
+    let mut answer = domain_json(&domain);
+    answer["zone_file"] = json!(inner.zone_file(&domain));
+    drop(inner);
+    axum::Json(json!({"domain": answer})).into_response()
 }
 
 fn record_json(record: &Record, inner: &Inner) -> Value {
@@ -1160,6 +1233,7 @@ async fn record_create(
     let created = record_json(&record, &inner);
     let before = inner.published();
     inner.records.push(record);
+    inner.touched(&domain);
     inner.report(&before, Origin::Api);
     (
         StatusCode::CREATED,
@@ -1204,12 +1278,33 @@ async fn record_update(
         Err(response) => return response,
     };
     let given = |key: &str| body.get(key).is_some_and(|v| !v.is_null());
-    if rtype == "SOA"
-        && ["name", "data", "priority", "port", "weight", "flags", "tag"]
+    if rtype == "SOA" {
+        // Observed on 2026-12-09: a `ttl` below 300 is refused so; a `data` is answered `200`
+        // and ignored (the serial moves); the `ttl` sets the record's `data` too (and MINIMUM
+        // and `$TTL` of the zone file, which the mock makes from it). The other fields were
+        // not tried: refused (invented).
+        if ["name", "priority", "port", "weight", "flags", "tag"]
             .iter()
             .any(|k| given(k))
-    {
-        return unprocessable("only the ttl of an SOA record can change");
+        {
+            return unprocessable("only the ttl of an SOA record can change");
+        }
+        if ttl < 300 {
+            return unprocessable("TTL for SOA must be at least 300 seconds");
+        }
+        let updated = Record {
+            data: ttl.to_string(),
+            ttl,
+            ..current
+        };
+        let answer = record_json(&updated, &inner);
+        let before = inner.published();
+        if let Some(slot) = inner.records.get_mut(index) {
+            *slot = updated;
+        }
+        inner.touched(&domain);
+        inner.report(&before, Origin::Api);
+        return axum::Json(json!({"domain_record": answer})).into_response();
     }
     let fields = match body_fields(&body, current.fields.clone()) {
         Ok(fields) => fields,
@@ -1243,6 +1338,7 @@ async fn record_update(
     if let Some(slot) = inner.records.get_mut(index) {
         *slot = updated;
     }
+    inner.touched(&domain);
     inner.report(&before, Origin::Api);
     axum::Json(json!({"domain_record": answer})).into_response()
 }
@@ -1267,14 +1363,15 @@ async fn record_delete(
     else {
         return delete_not_found();
     };
-    // The API's record type table: SOA "Can only have ttl changed, cannot be deleted". The
-    // status is the mock's choice, as for the other refusals of an SOA record.
+    // The API's record type table: SOA "Can only have ttl changed, cannot be deleted"; the
+    // answer observed on 2026-12-09.
     if held.rtype == "SOA" {
-        return unprocessable("SOA records cannot be deleted");
+        return unprocessable("SOA records are not eligible for deletion");
     }
     inner
         .records
         .retain(|r| !(r.domain == domain && r.id == id));
+    inner.touched(&domain);
     inner.report(&published, Origin::Api);
     StatusCode::NO_CONTENT.into_response()
 }

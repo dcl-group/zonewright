@@ -15,7 +15,7 @@ use crate::meta::{
     ApexNs, Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
     SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet, ValueGuarantee,
 };
-use crate::record::RecordType;
+use crate::record::{RecordType, SoaField};
 
 /// The metadata of DigitalOcean.
 pub(crate) static META: ProviderMeta = ProviderMeta {
@@ -168,17 +168,27 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading (the API carries a value as one string,
-    // observed 2026-12-06/07); the SOA, which the API's type table says "Can only have ttl
-    // changed" and whose listed form (`data` 1800, observed on 2026-12-08) does not say which
-    // TTL that is; and writes of the apex NS rrset, whose rules no source states. Both wait for
-    // the probe in a throwaway zone.
+    // Not offered (design section 2.6): TXT records in the kept reading (the API carries a
+    // value as one string, observed 2026-12-06/07).
     txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
-    update_soa: false,
-    soa_fields: &[],
+    // The SOA record and the domain's zone file (`soa.rs`). Observed against the live API of
+    // DigitalOcean on 2026-12-09 in a throwaway domain that was never delegated: the SOA
+    // record's `ttl` is the one writable member ("Can only have ttl changed", the API's record
+    // type table), and it set the SOA rrset's TTL, MINIMUM and the zone file's `$TTL` at once,
+    // read back and served (at least 300: 30 was refused with `422`); changes of `data` were
+    // answered `200` and ignored.
+    get_soa: true,
+    update_soa: true,
+    // MINIMUM and the TTL, only together with one value: the client refuses an update naming
+    // one alone before any request, since it would change the other unnamed.
+    soa_fields: &[SoaField::Minimum, SoaField::Ttl],
     soa_fields_by_plan: &[],
-    soa_serial: SoaSerial::Unknown,
-    apex_ns: ApexNs::NotWritable,
+    // The zone file's serial moved with every change of the domain (an SOA `ttl` change and an
+    // A record created below the apex), observed on 2026-12-09; the name servers served the
+    // SOA with serial 0 throughout, and `get_soa` reports no serial (`soa.rs`).
+    soa_serial: SoaSerial::Provider,
+    // Observed on 2026-12-09 in the same domain (`records.rs`, "The zone apex"): NS records at
+    // the apex created and deleted one at a time, the provider's own included, each taken and
+    // served. Written per record under `Expect::Matches`, creates before deletes.
+    apex_ns: ApexNs::Writable,
 };

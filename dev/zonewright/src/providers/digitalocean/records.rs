@@ -233,11 +233,25 @@
 //! does not carry; per-record TTLs are the one, and the layer keeps them: a write without a TTL
 //! leaves every record's own, a write with one sets it on every record (design section 3.6).
 //!
-//! SOA: "Can only have ttl changed, cannot be deleted" (the API's record type table): read only.
+//! SOA: "Can only have ttl changed, cannot be deleted" (the API's record type table): read only
+//! as an rrset; `soa.rs` changes its TTL through `update_soa`.
+//!
+//! # The zone apex
+//!
 //! The NS rrset at the apex holds the provider's name servers ("NS records pointing at
 //! DigitalOcean's name servers are automatically created",
-//! <https://docs.digitalocean.com/products/networking/dns/how-to/manage-records/>); the record
-//! layer refuses writes to it before any request. DS, TLSA and the other types are not documented
+//! <https://docs.digitalocean.com/products/networking/dns/how-to/manage-records/>), as ordinary
+//! records. Observed against the live API of DigitalOcean on 2026-12-09 in a throwaway domain
+//! that was never delegated: a create of `{"type":"NS","name":"@","data":"<host>.","ttl":1800}`
+//! was answered `201`, listed as a fourth NS record at `@` (`data` without the final dot) and
+//! served; its delete by identifier was answered `204`; the delete of one of the provider's own
+//! three records was answered `204`, the listing then held two and the servers converged on
+//! them; the same record created again was answered `201` with a new identifier. So the record
+//! layer writes the set under `Expect::Matches` (`Capabilities::apex_ns`), creates first and
+//! deletes last, so the set is never empty; an NS record at the apex is created with the name
+//! `@`, the form observed. Nothing keeps the provider's servers in the set.
+//!
+//! DS, TLSA and the other types are not documented
 //! for the API: a listing carries them, they cannot be read alone or written. Observed against
 //! the live API of DigitalOcean on 2026-12-08 (a probe of plain requests): a create of TLSA, DS,
 //! HTTPS, SSHFP, ALIAS, of an unknown type and without a type was refused (`422`, "Record type
@@ -737,9 +751,16 @@ impl PerRecord for DigitalOcean {
             | SetTtl::Existing(None | Some(RrsetTtl::ProviderDefault)) => None,
         };
         let type_name = rtype.to_string();
+        // An NS record at the apex is created at `@`, the form the probe of 2026-12-09 used
+        // (module documentation, "The zone apex"); every other record at its absolute name.
+        let owner = if name == zone && rtype == RecordType::NS {
+            "@"
+        } else {
+            name.as_str()
+        };
         let record = NewRecord {
             rtype: &type_name,
-            name: name.as_str(),
+            name: owner,
             data: &encoded.data,
             ttl: Some(create_ttl(chosen, self.ttl)),
             extra: encoded.extra(),

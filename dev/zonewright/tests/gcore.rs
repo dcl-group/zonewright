@@ -21,8 +21,10 @@ use secrecy::SecretString;
 use zonewright::providers::gcore::{Gcore, GcoreConfig, GcoreCredentials};
 use zonewright::{
     AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
-    Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome, Txt,
+    Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome,
+    SoaField, SoaFields, TargetName, Txt,
 };
+use zonewright_mock::Fault;
 use zonewright_mock::gcore::{Control, GcoreMock, Seed};
 
 use common::dn;
@@ -283,34 +285,395 @@ async fn gcore_concurrent_sets_are_serialized() {
 
 // ---- Gcore's own cases -------------------------------------------------------------------------
 
-/// The SOA is not offered at Gcore yet: the shared code reads and writes the zone's settings as
-/// at EdgeCenter, but the capability waits for the probe in a throwaway zone. Both operations
-/// are `Unsupported` before any request.
-#[tokio::test]
-async fn gcore_soa_waits_for_the_probe() {
+// ---- The SOA and the apex NS rrset (observed against the live API on 2026-12-09) ---------------
+
+/// The zone's settings path, for the request log and faults.
+const ZONE_PATH: &str = "/dns/v2/zones/example.org";
+
+/// The client, the mock with the zone `example.org` as a new Gcore zone is (its SOA settings,
+/// and the NS rrset at its apex).
+async fn soa_setup() -> (GcoreMock, Gcore) {
+    use common::gcore_shared::Family as _;
     let mock = GcoreMock::start(Seed::standard()).await;
-    let client = <Family as gcore_shared::Family>::client(
-        mock.base_url(),
-        "test-only-token",
-        &common::context(),
+    gcore_shared::insert_gcore_apex_ns::<Family>(&mock);
+    let client = Family::client(mock.base_url(), "test-only-token", &common::context());
+    mock.log().clear();
+    (mock, client)
+}
+
+/// Requests of the zone's settings the mock received: (reads, writes).
+fn zone_requests(mock: &GcoreMock) -> (usize, usize) {
+    let log = mock.log();
+    (
+        log.count(Some("GET"), ZONE_PATH),
+        log.count(Some("PUT"), ZONE_PATH),
+    )
+}
+
+fn secs(n: u32) -> Option<RrsetTtl> {
+    Some(RrsetTtl::from_secs(n).unwrap())
+}
+
+/// The fields of a new zone, as observed on 2026-12-09, but the serial (the Unix time).
+fn new_zone_fields(serial: Option<u32>) -> SoaFields {
+    SoaFields {
+        mname: Some(TargetName::parse("ns1.gcorelabs.net.").unwrap()),
+        rname: Some(TargetName::parse("hostmaster.example.net.").unwrap()),
+        serial,
+        refresh: Some(5400),
+        retry: Some(3600),
+        expire: Some(1_209_600),
+        minimum: Some(300),
+        ttl: secs(300),
+    }
+}
+
+/// `get_soa` reads the zone's settings once: MNAME, RNAME from the e-mail `contact`, the serial,
+/// the timers, and the TTL, which is `nx_ttl` (observed on 2026-12-09); the mock serves the
+/// same SOA, at the TTL `nx_ttl`. A missing zone is `ZoneNotFound`; a `contact` of a form whose
+/// serving was not observed is no RNAME.
+#[tokio::test]
+async fn gcore_get_soa() {
+    let (mock, client) = soa_setup().await;
+    let read = client.get_soa(&dn("example.org")).await.unwrap();
+    assert!(read.serial.is_some());
+    assert_eq!(read, new_zone_fields(read.serial));
+    assert_eq!(zone_requests(&mock), (1, 0));
+    assert_eq!(mock.log().len(), 1);
+    use zonewright_mock::changes::ChangeSource as _;
+    let published = mock.published();
+    let soa = published
+        .rrsets
+        .iter()
+        .find(|change| change.rtype == "SOA")
+        .and_then(|change| change.rrset.clone())
+        .unwrap();
+    assert_eq!(soa.ttl, Some(300));
+    assert_eq!(
+        soa.values,
+        [format!(
+            "ns1.gcorelabs.net. hostmaster.example.net. {} 5400 3600 1209600 300",
+            read.serial.unwrap()
+        )]
     );
-    let caps = ProviderId::Gcore.meta().capabilities;
-    assert!(!caps.get_soa && !caps.update_soa && caps.soa_fields.is_empty());
-    let e = client
-        .get_soa(&common::dn("example.org"))
-        .await
-        .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
-    let update = zonewright::SoaFields {
-        refresh: Some(7200),
-        ..zonewright::SoaFields::default()
-    };
-    let e = client
-        .update_soa(&common::dn("example.org"), &update)
-        .await
-        .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+
+    let e = client.get_soa(&dn("missing.example")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+
+    // A `contact` in the name form (which the API's validation takes, observed on 2026-12-09,
+    // but whose serving was not observed) and one with a dot in the local part.
+    for contact in ["hostmaster.example.net", "first.last@example.net"] {
+        let zone = serde_json::json!({
+            "name": "example.org", "enabled": true, "primary_server": "ns1.gcorelabs.net",
+            "contact": contact, "serial": 7, "refresh": 5400, "retry": 3600,
+            "expiry": 1_209_600, "nx_ttl": 300
+        });
+        mock.faults()
+            .push(Fault::on("GET", ZONE_PATH).respond(200, zone.to_string()));
+        let read = client.get_soa(&dn("example.org")).await.unwrap();
+        assert_eq!(read.rname, None, "{contact}");
+        assert_eq!(read.minimum, Some(300), "{contact}");
+    }
+}
+
+/// REFRESH, RETRY and EXPIRE are changed one at a time, MINIMUM and the TTL together; each is
+/// read back, nothing else moves but the provider's serial, and a repeat is `Unchanged` with
+/// one read and no write. The `PUT` carries every member as read (Gcore resets one left out),
+/// never the serial; a disabled zone stays disabled.
+#[tokio::test]
+async fn gcore_update_soa_fields() {
+    let (mock, client) = soa_setup().await;
+    let zone = dn("example.org");
+    mock.control().set_zone_enabled("example.org", false);
+    let updates = [
+        SoaFields {
+            refresh: Some(9000),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            retry: Some(4200),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            expire: Some(1_296_000),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            minimum: Some(600),
+            ttl: secs(600),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            minimum: Some(3600),
+            ttl: secs(3600),
+            refresh: Some(7200),
+            ..SoaFields::default()
+        },
+    ];
+    for update in updates {
+        let read = client.get_soa(&zone).await.unwrap();
+        mock.log().clear();
+        assert_eq!(
+            client.update_soa(&zone, &update).await.unwrap(),
+            SetOutcome::Replaced,
+            "{update:?}"
+        );
+        assert_eq!(zone_requests(&mock), (2, 1), "{update:?}");
+        let put = mock.log().matching(Some("PUT"), ZONE_PATH).remove(0);
+        let body = put.body_json().unwrap();
+        let mut expected = SoaFields {
+            refresh: update.refresh.or(read.refresh),
+            retry: update.retry.or(read.retry),
+            expire: update.expire.or(read.expire),
+            minimum: update.minimum.or(read.minimum),
+            ttl: update.ttl.or(read.ttl),
+            ..read.clone()
+        };
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "name": "example.org", "enabled": false, "meta": {},
+                "contact": "hostmaster@example.net", "primary_server": "ns1.gcorelabs.net",
+                "refresh": expected.refresh, "retry": expected.retry,
+                "expiry": expected.expire, "nx_ttl": expected.minimum
+            }),
+            "{update:?}"
+        );
+        let after = client.get_soa(&zone).await.unwrap();
+        // The serial is the provider's (the Unix time of the write).
+        expected.serial = after.serial;
+        assert_eq!(after, expected, "{update:?}");
+        mock.log().clear();
+        assert_eq!(
+            client.update_soa(&zone, &update).await.unwrap(),
+            SetOutcome::Unchanged,
+            "{update:?}"
+        );
+        assert_eq!(zone_requests(&mock), (1, 0), "{update:?}");
+    }
+    let soa = mock.control().soa("example.org").unwrap();
+    assert_eq!(
+        (soa.refresh, soa.retry, soa.expire, soa.minimum),
+        (7200, 4200, 1_296_000, 3600)
+    );
+    assert!(!mock.control().zones()[0].enabled);
+}
+
+/// Refused before any request: MNAME, RNAME and the serial (not offered); MINIMUM or the TTL
+/// alone, the two with different values, or outside 1 to 3600; a REFRESH of 0 (which the
+/// provider replaces by its default, observed on 2026-12-09); an empty update. A refusal of the
+/// write is `Rejected` with the provider's message, a `404` is `ZoneNotFound`, and a failed
+/// write is sent once.
+#[tokio::test]
+async fn gcore_update_soa_refusals() {
+    let (mock, client) = soa_setup().await;
+    let zone = dn("example.org");
+    for (update, field) in [
+        (
+            SoaFields {
+                mname: Some(TargetName::parse("ns-zw.example.org.").unwrap()),
+                ..SoaFields::default()
+            },
+            SoaField::Mname,
+        ),
+        (
+            SoaFields {
+                rname: Some(TargetName::parse("hostmaster.example.org.").unwrap()),
+                ..SoaFields::default()
+            },
+            SoaField::Rname,
+        ),
+        (
+            SoaFields {
+                serial: Some(u32::MAX),
+                ..SoaFields::default()
+            },
+            SoaField::Serial,
+        ),
+    ] {
+        let e = client.update_soa(&zone, &update).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+        assert_eq!(
+            e.unsupported_part(),
+            Some(zonewright::OperationPart::SoaField(field))
+        );
+    }
+    for update in [
+        SoaFields::default(),
+        SoaFields {
+            minimum: Some(600),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            ttl: secs(600),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            minimum: Some(600),
+            ttl: secs(900),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            minimum: Some(3601),
+            ttl: secs(3601),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            minimum: Some(0),
+            ttl: Some(RrsetTtl::ProviderDefault),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            refresh: Some(0),
+            ..SoaFields::default()
+        },
+    ] {
+        let e = client.update_soa(&zone, &update).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{update:?}: {e:?}");
+    }
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+
+    let update = SoaFields {
+        refresh: Some(7200),
+        ..SoaFields::default()
+    };
+    // The observed form of a validation refusal.
+    mock.faults().push(Fault::on("PUT", ZONE_PATH).respond(
+        400,
+        r#"{"exception":"validation_error","message":"validation error","error":"refresh is out of range","validation":[{"field":"refresh","message":"refresh is out of range"}]}"#,
+    ));
+    let e = client.update_soa(&zone, &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.to_string().contains("refresh is out of range"), "{e}");
+    mock.faults()
+        .push(Fault::on("PUT", ZONE_PATH).respond(404, r#"{"error":"zone is not found"}"#));
+    let e = client.update_soa(&zone, &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ZoneNotFound, "{e:?}");
+    mock.log().clear();
+    mock.faults()
+        .push(Fault::on("PUT", ZONE_PATH).respond(500, r#"{"error":"internal"}"#));
+    let e = client.update_soa(&zone, &update).await.unwrap_err();
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(zone_requests(&mock).1, 1, "a write is sent once");
+    assert_eq!(mock.control().soa("example.org").unwrap().refresh, 5400);
+}
+
+/// A write answered `200` that the provider did not apply (as Gcore answered a REFRESH of 0 and
+/// kept its default, observed on 2026-12-09) is found by the read after the write: `Rejected`,
+/// `maybe_applied`. A read after the write that fails says `maybe_applied` too.
+#[tokio::test]
+async fn gcore_update_soa_read_back() {
+    let (mock, client) = soa_setup().await;
+    let zone = dn("example.org");
+    let update = SoaFields {
+        retry: Some(4200),
+        ..SoaFields::default()
+    };
+    mock.faults()
+        .push(Fault::on("PUT", ZONE_PATH).respond(200, "{}"));
+    let e = client.update_soa(&zone, &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(zone_requests(&mock), (2, 1));
+    assert_eq!(mock.control().soa("example.org").unwrap().retry, 3600);
+    mock.faults().push(
+        Fault::on("GET", ZONE_PATH)
+            .skip(1)
+            .respond(400, r#"{"error":"try later"}"#),
+    );
+    let e = client.update_soa(&zone, &update).await.unwrap_err();
+    assert!(e.maybe_applied(), "{e:?}");
+}
+
+/// The apex NS rrset is replaced by one `PUT` under `Expect::Matches`, with another name server
+/// added and with a set without the provider's own (both taken as observed on 2026-12-09), and
+/// put back; `Any`, `Absent` and a delete are `InvalidInput` before any request.
+#[tokio::test]
+async fn gcore_apex_ns_replace() {
+    let (mock, client) = soa_setup().await;
+    let zone = dn("example.org");
+    let original = client
+        .get_rrset(&zone, &zone, RecordType::NS)
+        .await
+        .unwrap()
+        .unwrap();
+    let ns = |targets: &[&str]| {
+        RrSet::new(
+            zone.clone(),
+            RecordType::NS,
+            secs(3600),
+            targets
+                .iter()
+                .map(|t| RecordData::parse(RecordType::NS, t).unwrap()),
+        )
+        .unwrap()
+    };
+    let wider = ns(&[
+        "ns1.gcorelabs.net.",
+        "ns2.gcdn.services.",
+        "ns-zw.example.net.",
+    ]);
+    let alone = ns(&["ns-zw.example.net."]);
+    mock.log().clear();
+    for refused in [
+        client.set_rrset(&zone, &wider, Expect::Any).await,
+        client.set_rrset(&zone, &wider, Expect::Absent).await,
+    ] {
+        assert_eq!(refused.unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+    let e = client
+        .delete_rrset(&zone, &zone, RecordType::NS, Expect::Matches(&original))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+
+    let mut read = original.clone();
+    for set in [&wider, &alone, &original] {
+        mock.log().clear();
+        let outcome = client
+            .set_rrset(&zone, set, Expect::Matches(&read))
+            .await
+            .unwrap();
+        assert_eq!(outcome, SetOutcome::Replaced, "{set:?}");
+        let put = mock
+            .log()
+            .matching(Some("PUT"), "/dns/v2/zones/example.org/example.org/NS");
+        assert_eq!(put.len(), 1, "{:?}", mock.log().entries());
+        read = client
+            .get_rrset(&zone, &zone, RecordType::NS)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(read.same_records(set), "{read:?}");
+        assert_eq!(
+            client
+                .set_rrset(&zone, set, Expect::Matches(&read))
+                .await
+                .unwrap(),
+            SetOutcome::Unchanged
+        );
+    }
+    let contents: Vec<_> = mock
+        .control()
+        .contents("example.org", "NS")
+        .into_iter()
+        .map(|(content, _)| content)
+        .collect();
+    assert_eq!(
+        contents,
+        [
+            serde_json::json!(["ns1.gcorelabs.net"]),
+            serde_json::json!(["ns2.gcdn.services"])
+        ]
+    );
+}
+
+/// The steps of `live_gcore_apex` against the mock (`common::apex::twin`), and the restore of
+/// the live test after a body that stopped half-way.
+#[tokio::test]
+async fn gcore_apex_steps_hold_against_the_mock() {
+    gcore_shared::apex_steps_hold_against_the_mock::<Family>().await;
 }
 
 /// SOA is not a type of the Gcore client: observed against the live API of Gcore on 2026-12-07
@@ -511,6 +874,22 @@ async fn live_observe(
 #[ignore = "live API: run only by the maintainer"]
 async fn live_gcore_read_only() {
     common::live::read_only(ID).await;
+}
+
+/// The steps of `live_gcore_read_only` against the mock, `get_soa` among them (the zone's
+/// settings): no write.
+#[tokio::test]
+async fn gcore_read_only_holds_against_the_mock() {
+    use common::gcore_shared::Family as _;
+    let mock = GcoreMock::start(Seed::standard()).await;
+    let client = Family::client(mock.base_url(), "test-only-token", &common::context());
+    let log = mock.log().clone();
+    common::live::read_only_at(&client, &dn("example.org"), move || log.len()).await;
+    let entries = mock.log().entries();
+    assert!(
+        entries.iter().all(|entry| entry.method.as_str() == "GET"),
+        "{entries:?}"
+    );
 }
 
 /// Two TXT values under `_zw-live-<random>` with the value operations, every outcome, and the
@@ -2777,6 +3156,25 @@ async fn live_gcore_rate_probe() {
 #[ignore = "live API: run only by the maintainer"]
 async fn live_gcore_paging() {
     gcore_shared::live_paging::<Family>().await;
+}
+
+/// The apex test (`TESTING_PROVIDERS.md`, section 14) in the throwaway zone
+/// `ZONEWRIGHT_LIVE_GCORE_APEX_ZONE`, a zone of the account that no parent delegates: refused
+/// when it equals, contains or lies within the zone of the series, or when the public DNS
+/// delegates it; the steps of `common::apex::apex_steps`; everything they changed put back
+/// afterwards, also when the body failed. `get_soa`; REFRESH, RETRY and EXPIRE each changed,
+/// read back and repeated; MINIMUM and the TTL changed together (the client refuses one alone);
+/// MNAME, RNAME and the serial refused before any request (not offered); the apex NS rrset
+/// widened by one name server under `Expect::Matches` and put back. The probe of 2026-12-09
+/// (`PUT` of the zone per field, the apex NS replaced three times) took every step this test
+/// makes, on the Free plan: about 30 requests.
+///
+/// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`, section
+/// 4, rule 5).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_gcore_apex() {
+    common::live::apex(ProviderId::Gcore).await;
 }
 
 #[cfg(feature = "inspector")]

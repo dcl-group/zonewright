@@ -24,7 +24,7 @@ use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
 
-use super::super::gcore_shared::{Core, Flavor, TxtForm, error_message};
+use super::super::gcore_shared::{Core, Flavor, SoaForm, TxtForm, error_message};
 use super::config::{self, EdgeCenterConfig, EdgeCenterCredentials};
 
 /// EdgeCenter's identity for the shared code.
@@ -35,8 +35,9 @@ static FLAVOR: Flavor = Flavor {
     // not observed, and only plain strings are written (the shared `content.rs`).
     txt: TxtForm::Plain,
     // Source: the EdgeCenter spec, `InputZone` (`contact`, `enabled`, `expiry`, `idn_name`,
-    // `meta`, `name`, `nx_ttl`, `primary_server`, `refresh`, `retry`, `serial`; `name` and
-    // `idn_name` required).
+    // `meta`, `name`, `nx_ttl`, `primary_server`, `refresh`, `retry`, `serial`; `name` required,
+    // and `idn_name` in the copy the client was written from, not in the current
+    // `swagger-en.yaml` (the review of 0.5.0, N3); resent as read either way).
     zone_input: &[
         "contact",
         "enabled",
@@ -50,6 +51,9 @@ static FLAVOR: Flavor = Flavor {
         "retry",
         "serial",
     ],
+    // Gcore's observations of its zone settings (2026-12-09) are not assumed to hold here:
+    // EdgeCenter's API was not observed (the shared `soa.rs`).
+    soa: SoaForm::Documented,
 };
 
 /// The EdgeCenter DNS client (DNS API v2).

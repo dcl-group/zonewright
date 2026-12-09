@@ -273,6 +273,32 @@ impl Api {
         Ok(Some(one.domain.name))
     }
 
+    /// `GET /domains/{name}`: the domain's `zone_file` (empty where the answer has none), or
+    /// `None` for `404`.
+    // Source: Domains, "Get Domain": `zone_file`, "the zone file for the selected domain". Its
+    // form, observed against the live API of DigitalOcean on 2026-12-09, is in `soa.rs`.
+    pub(super) async fn zone_file(&self, zone: &DomainName) -> Result<Option<String>, Error> {
+        #[derive(Deserialize)]
+        struct One {
+            domain: WithZoneFile,
+        }
+        #[derive(Deserialize)]
+        struct WithZoneFile {
+            #[serde(default)]
+            zone_file: Option<String>,
+        }
+        let url = self.domain_url(zone).build()?;
+        let response = self.http.send(&Request::get(url)).await?;
+        if response.status() == 404 {
+            return Ok(None);
+        }
+        if !response.is_success() {
+            return Err(self.refusal(&response));
+        }
+        let one: One = response.json("the provider's domain answer is not in the expected form")?;
+        Ok(Some(one.domain.zone_file.unwrap_or_default()))
+    }
+
     /// Every domain of the account, all pages.
     // Source: Domains, "List Domains": `domains`, `links`, `meta` (required).
     pub(super) async fn domains(&self) -> Result<Vec<Domain>, Error> {

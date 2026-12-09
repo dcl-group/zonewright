@@ -34,14 +34,15 @@ pub struct ApexReport {
     pub apex_ns_refused: Option<ErrorKind>,
 }
 
-/// A time of the SOA changed to another whole number of hours: an hour less, or an hour more
-/// where the time is an hour or less. Whole hours, because one provider takes nothing else
-/// (reg.ru, `src/providers/regru/soa.rs`).
+/// A time of the SOA changed to another whole number of hours: an hour less; two hours where the
+/// time is one hour; one hour where it is less. Whole hours, because one provider takes nothing
+/// else (reg.ru, `src/providers/regru/soa.rs`); never above an hour from below it, because one
+/// provider takes MINIMUM up to an hour only (Gcore, `src/providers/gcore_shared/soa.rs`).
 fn other_time(secs: u32) -> u32 {
-    if secs > 3600 {
-        secs - 3600
-    } else {
-        secs + 3600
+    match secs {
+        0..3600 => 3600,
+        3600 => 7200,
+        _ => secs - 3600,
     }
 }
 
@@ -79,6 +80,47 @@ fn changed(fields: &SoaFields, field: SoaField, zone: &DomainName) -> Option<Soa
         }
     }
     (!update.is_empty()).then_some(update)
+}
+
+/// `update`, which names MINIMUM or the TTL of the SOA rrset alone, with the other named too and
+/// given the same value: for a provider that sets both from one value and takes an update only
+/// with both (Gcore's `nx_ttl`, DigitalOcean's SOA `ttl`; their clients refuse one alone with
+/// `InvalidInput` before any request). `None` where `update` names neither, or both, or the
+/// other is not offered.
+fn paired(caps: &zonewright::Capabilities, update: &SoaFields) -> Option<SoaFields> {
+    let mut pair = update.clone();
+    match (update.minimum, update.ttl) {
+        (Some(minimum), None) if caps.can_update_soa(SoaField::Ttl) => {
+            pair.ttl = Some(RrsetTtl::from_secs(minimum).ok()?);
+        }
+        (None, Some(ttl)) if caps.can_update_soa(SoaField::Minimum) => {
+            pair.minimum = Some(ttl.explicit()?.as_secs());
+        }
+        _ => return None,
+    }
+    Some(pair)
+}
+
+/// `update_soa` of `update`; where the client refuses it before any request with
+/// `InvalidInput` and [`paired`] gives a pair, `update_soa` of the pair instead. The update
+/// sent last, and its result.
+async fn update_or_pair(
+    client: &impl Provider,
+    zone: &DomainName,
+    update: SoaFields,
+    label: &str,
+    requests: &impl Fn() -> usize,
+) -> (SoaFields, Result<SetOutcome, Error>) {
+    let sent = requests();
+    let result = client.update_soa(zone, &update).await;
+    match (&result, paired(client.capabilities(), &update)) {
+        (Err(e), Some(pair)) if e.kind() == ErrorKind::InvalidInput && requests() == sent => {
+            eprintln!("{label}: {e}; MINIMUM and the TTL are sent together");
+            let result = client.update_soa(zone, &pair).await;
+            (pair, result)
+        }
+        _ => (update, result),
+    }
 }
 
 /// An update of `field` alone with some valid value, for a refusal before any request.
@@ -198,13 +240,18 @@ async fn soa_steps(
             assert_eq!(requests(), sent, "{label}: {field}: refused with a request");
             continue;
         }
+        if report.taken.contains(&field) {
+            eprintln!("{label}: {field} was changed with the other of its pair");
+            continue;
+        }
         super::live::stop_if_rate_refused(label);
         let current = client.get_soa(zone).await.unwrap();
         let Some(update) = changed(&current, field, zone) else {
             eprintln!("{label}: {field} is not reported, so it is not changed");
             continue;
         };
-        match client.update_soa(zone, &update).await {
+        let (update, result) = update_or_pair(client, zone, update, label, requests).await;
+        match result {
             Ok(outcome) => {
                 assert_eq!(outcome, SetOutcome::Replaced, "{label}: {field}");
                 let after = client.get_soa(zone).await.unwrap();
@@ -217,7 +264,7 @@ async fn soa_steps(
                 // serial as read plus one where the update names none at RFC 2136; a provider
                 // may move it).
                 for other in SoaField::ALL {
-                    if other != field && other != SoaField::Serial {
+                    if !update.named().any(|named| named == other) && other != SoaField::Serial {
                         assert!(
                             same(&current, &after, other),
                             "{label}: {other} moved with an update of {field}"
@@ -230,7 +277,7 @@ async fn soa_steps(
                 );
                 let again = client.update_soa(zone, &update).await.unwrap();
                 assert_eq!(again, SetOutcome::Unchanged, "{label}: {field} repeated");
-                report.taken.push(field);
+                report.taken.extend(update.named());
             }
             Err(e) => {
                 super::live::note(&e);
@@ -397,8 +444,8 @@ pub async fn twin(client: &impl Provider, zone: &DomainName, requests: impl Fn()
             .filter(|field| **field != SoaField::Serial)
             .find_map(|field| changed(soa, *field, zone))
     {
-        let outcome = client.update_soa(zone, &update).await.unwrap();
-        assert_eq!(outcome, SetOutcome::Replaced);
+        let (_, outcome) = update_or_pair(client, zone, update, "mock", &requests).await;
+        assert_eq!(outcome.unwrap(), SetOutcome::Replaced);
     }
     if let Some(ns) = &original.ns {
         let wider = RrSet::new(

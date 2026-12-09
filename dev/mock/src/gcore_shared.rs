@@ -48,8 +48,9 @@
 //! - a TTL below the plan's minimum (`min_ttl` of the limits, 1 unless set with
 //!   [`Control::set_min_ttl`]) is `400` (at Gcore observed as 120 on the Free plan, with its own
 //!   text);
-//! - a write to the SOA rrset or to the NS rrset at the apex is `400` (a test never writes at the
-//!   apex of a live zone, so this stays unobserved);
+//! - a write to the SOA rrset is `400`, and so is any write to the NS rrset at the apex but, at
+//!   Gcore, its replacement by `PUT`, which is taken with any set (observed on 2026-12-09 in a
+//!   throwaway zone); a create and a delete of the apex NS rrset stay unobserved;
 //! - the default page size is [`Seed::page_size`] (100 unless set), and `limit` is capped there
 //!   (Gcore answered pages of 10 without `limit`, a `limit` of 1000 with every rrset of a small
 //!   zone, and an `offset` past the end with no rrsets and `total_amount` null);
@@ -69,19 +70,36 @@
 //! is checked only for being a non-empty array.
 //!
 //! The zone's settings (`GET` and `PUT /v2/zones/{name}`, `OutputZone` and `InputZone` in both
-//! specs) carry the zone's SOA (`crate::soa::ZoneSoa`): `primary_server`, `contact` (answered
-//! in the name form of EdgeCenter's example, `support.edgecenter.online.`), `serial`, `refresh`,
-//! `retry`, `expiry` and `nx_ttl`. A `PUT` sets each of them it carries and `enabled` and `meta`,
-//! and answers `200` with `{}` (both specs list `200`; the body is invented). Invented, because
-//! neither spec says it: a member outside the flavor's `InputZone` is `400`, as is a body without
-//! `name` (and, at EdgeCenter, `idn_name`, which its spec marks required) or with another zone's
-//! name; a member the request leaves out keeps its value; the serial changes only when a request
-//! names it ([`SerialPolicy::SetByRequest`]); a new zone's timers are the EdgeCenter spec's
-//! examples. A changed `primary_server` on a plan that does not allow it
-//! ([`Control::set_can_edit_primary_ns`]) is answered `200` and the server kept: an assumption
+//! specs) carry the zone's SOA (`crate::soa::ZoneSoa`): `primary_server`, `contact`, `serial`,
+//! `refresh`, `retry`, `expiry` and `nx_ttl`. A `PUT` sets each of them it carries and `enabled`
+//! and `meta`, and answers `200` with `{}` (both specs list `200`; the body is Gcore's, observed
+//! on 2026-12-09, and invented at EdgeCenter). Invented at both, because neither spec says it: a
+//! member outside the flavor's `InputZone` is `400`, as is a body without `name` (and, at
+//! EdgeCenter, `idn_name`, which an earlier copy of its spec marked required and the current one
+//! does not; the client always sends it) or with another zone's name; `enabled`
+//! and `meta` left out keep their values. The SOA is published at the zone's name, so a `link`
+//! serves it.
+//!
+//! At EdgeCenter, all invented: `contact` is answered in the name form of EdgeCenter's example
+//! (`support.edgecenter.online.`); a member the request leaves out keeps its value; the serial
+//! changes only when a request names it ([`SerialPolicy::SetByRequest`]); a new zone's timers are
+//! the EdgeCenter spec's examples; a changed `primary_server` on a plan that does not allow it
+//! ([`Control::set_can_edit_primary_ns`]) is answered `200` and the server kept, an assumption
 //! from the warning "Your primary server has been set to default.", which Gcore's Terraform guide
-//! quotes as an answer of the API; not observed. The SOA is published at the zone's name, so a
-//! `link` serves it.
+//! quotes as an answer of the API; the SOA's TTL is the mock's own.
+//!
+//! At Gcore, as observed against the live API on 2026-12-09 in a throwaway zone on the Free plan
+//! (`crate::gcore` lists the answers): a new zone's SOA is `nx_ttl` 300, `refresh` 5400, `retry`
+//! 3600, `expiry` 1209600, the provider's `contact` and primary server; `contact` is an e-mail
+//! address, served as RNAME with its `@` as a dot; `nx_ttl` is served as MINIMUM and as the TTL of
+//! the SOA rrset; a member a `PUT` leaves out is reset to the new zone's value; `nx_ttl` outside
+//! 1 to 3600 is `400`; a `refresh` of 0 is taken as 5400; a changed `contact` or
+//! `primary_server` is `400` (the Free plan's refusal), a `contact` ending with a dot fails
+//! validation, and both resent unchanged are taken; every `PUT` of the zone and every change of
+//! its records sets the serial to the current Unix time, whatever the request says. Not observed,
+//! and so not modelled: a plan that lets `contact` or `primary_server` be changed. A new Gcore
+//! zone holds an NS rrset at its apex (observed); the mock holds one only where a test inserts
+//! it.
 //!
 //! Error texts are invented, except those of Gcore's observed answers.
 
@@ -277,7 +295,14 @@ impl Inner {
         for zone in &self.zones {
             out.zone(&zone.name);
             if let Some(soa) = self.soas.get(&zone.name) {
-                soa.publish(&mut out, &zone.name);
+                if self.flavor.gcore_observed {
+                    // `nx_ttl` is served as the SOA's TTL too (observed on 2026-12-09).
+                    let mut served = soa.clone();
+                    served.ttl = served.minimum;
+                    served.publish(&mut out, &zone.name);
+                } else {
+                    soa.publish(&mut out, &zone.name);
+                }
             }
         }
         for rrset in &self.rrsets {
@@ -310,9 +335,16 @@ impl Inner {
                 .map(|change| format!("{} {} {:?}", change.name, change.rtype, change.rrset))
                 .collect()
         };
+        let gcore = self.flavor.gcore_observed;
         for (zone, soa) in &mut self.soas {
             if records(before, zone) != records(&after, zone) {
-                soa.zone_changed();
+                if gcore {
+                    // Every rrset write sets the serial to the Unix time (observed on
+                    // 2026-12-09).
+                    soa.serial = unix_now();
+                } else {
+                    soa.zone_changed();
+                }
             }
         }
         self.changes.emit_diff(before, &self.published(), origin);
@@ -750,7 +782,25 @@ fn page<T>(
 /// of the EdgeCenter spec's examples (`refresh` 5400, `retry` 3600, `expiry` 1209600, `nx_ttl`
 /// 600; `OutputZone`), and a serial set only by a request that names it (invented: neither spec
 /// says who moves it).
+///
+/// At Gcore, the observed answer to a zone's create (2026-12-09): `contact` the provider's
+/// [`GCORE_CONTACT`], `nx_ttl` 300, the other timers as above, a serial that is the Unix time
+/// (set by every change, [`unix_now`]).
 fn new_soa(flavor: &Flavor, zone: &str) -> ZoneSoa {
+    if flavor.gcore_observed {
+        let mut soa = ZoneSoa::new(
+            flavor.primary_server,
+            &rname_of_contact(GCORE_CONTACT),
+            SerialPolicy::Stays,
+        );
+        soa.refresh = GCORE_REFRESH;
+        soa.retry = GCORE_RETRY;
+        soa.expire = GCORE_EXPIRY;
+        soa.minimum = GCORE_NX_TTL;
+        soa.ttl = GCORE_NX_TTL;
+        soa.serial = unix_now();
+        return soa;
+    }
     let mut soa = ZoneSoa::new(
         flavor.primary_server,
         &format!("hostmaster.{zone}."),
@@ -763,6 +813,47 @@ fn new_soa(flavor: &Flavor, zone: &str) -> ZoneSoa {
     soa
 }
 
+/// The `contact` of a new zone: an e-mail address of the provider's, observed on 2026-12-09, here
+/// replaced by a synthetic one of the same form.
+const GCORE_CONTACT: &str = "hostmaster@example.net";
+/// Gcore's `refresh` of a new zone, and what a `refresh` of 0 or none becomes (observed on
+/// 2026-12-09).
+const GCORE_REFRESH: u32 = 5400;
+/// Gcore's `retry` of a new zone (observed on 2026-12-09).
+const GCORE_RETRY: u32 = 3600;
+/// Gcore's `expiry` of a new zone (observed on 2026-12-09).
+const GCORE_EXPIRY: u32 = 1_209_600;
+/// Gcore's `nx_ttl` of a new zone (observed on 2026-12-09).
+const GCORE_NX_TTL: u32 = 300;
+
+/// The current Unix time, as Gcore sets the serial (observed on 2026-12-09); whether two changes
+/// within one second give two serials was not observed.
+fn unix_now() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u32::try_from(d.as_secs()).ok())
+        .unwrap_or(u32::MAX)
+}
+
+/// RNAME as Gcore serves `contact` `local@domain`: `local.domain.` (observed on 2026-12-09).
+fn rname_of_contact(contact: &str) -> String {
+    match contact.split_once('@') {
+        Some((local, domain)) => format!("{local}.{}.", domain.trim_end_matches('.')),
+        None => format!("{}.", contact.trim_end_matches('.')),
+    }
+}
+
+/// `contact` as Gcore answers it for RNAME `rname`: the first label, `@`, the rest without the
+/// final dot (the inverse of [`rname_of_contact`]).
+fn contact_of_rname(rname: &str) -> String {
+    let rname = rname.trim_end_matches('.');
+    match rname.split_once('.') {
+        Some((local, domain)) => format!("{local}@{domain}"),
+        None => rname.to_owned(),
+    }
+}
+
 fn zone_json(inner: &Inner, zone: &Zone) -> Value {
     let mut out = json!({
         "name": zone.name,
@@ -773,9 +864,16 @@ fn zone_json(inner: &Inner, zone: &Zone) -> Value {
         out["idn_name"] = json!(zone.name);
     }
     if let Some(soa) = inner.soas.get(&zone.name) {
-        // `contact` in the form of EdgeCenter's example (`support.edgecenter.online.`).
-        out["primary_server"] = json!(soa.mname);
-        out["contact"] = json!(soa.rname);
+        // `contact` in the form of EdgeCenter's example (`support.edgecenter.online.`), and at
+        // Gcore as the e-mail address it was observed to be; `primary_server` at Gcore without
+        // the final dot, as observed.
+        if inner.flavor.gcore_observed {
+            out["primary_server"] = json!(soa.mname.trim_end_matches('.'));
+            out["contact"] = json!(contact_of_rname(&soa.rname));
+        } else {
+            out["primary_server"] = json!(soa.mname);
+            out["contact"] = json!(soa.rname);
+        }
         out["serial"] = json!(soa.serial);
         out["refresh"] = json!(soa.refresh);
         out["retry"] = json!(soa.retry);
@@ -902,6 +1000,79 @@ impl ZoneUpdate {
     }
 }
 
+/// Gcore's answer to the SOA members of a zone's `PUT`, as observed against the live API on
+/// 2026-12-09 in a throwaway zone on the Free plan (module documentation): checks first, nothing
+/// changed on a refusal; then every SOA member set from the request or, left out, reset to the
+/// new zone's value, and the serial set to the Unix time whatever the request names.
+fn gcore_zone_update(
+    soa: &mut ZoneSoa,
+    flavor: &Flavor,
+    update: &ZoneUpdate,
+) -> Result<(), Response> {
+    /// The observed form of a validation refusal (`400`).
+    fn validation(field: &str, text: &str) -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "exception": "validation_error",
+                "message": "validation error",
+                "error": text,
+                "validation": [{"field": field, "message": text}],
+            })),
+        )
+            .into_response()
+    }
+    if let Some(nx_ttl) = update.nx_ttl
+        && !(1..=3600).contains(&nx_ttl)
+    {
+        return Err(validation(
+            "nx_ttl",
+            "ttl of zone must be in range 1 to 3600 seconds",
+        ));
+    }
+    if let Some(contact) = &update.contact {
+        if contact.ends_with('.') {
+            return Err(validation(
+                "contact",
+                &format!("contact must be either fqdn or valid email address, got: \"{contact}\""),
+            ));
+        }
+        if *contact != contact_of_rname(&soa.rname) {
+            return Err(validation(
+                "contact",
+                "contact editing is prohibited by the tariff",
+            ));
+        }
+    }
+    if let Some(primary) = &update.primary_server
+        && !primary
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(soa.mname.trim_end_matches('.'))
+    {
+        // The observed answer names `contact` as the field.
+        return Err(validation(
+            "contact",
+            "primary NS editing is prohibited by the tariff",
+        ));
+    }
+    // A member left out is reset (observed for `retry` and `expiry`; `contact` and
+    // `primary_server` were at their defaults, which a Free plan cannot change).
+    if update.primary_server.is_none() {
+        soa.mname = format!("{}.", flavor.primary_server.trim_end_matches('.'));
+    }
+    soa.rname = rname_of_contact(update.contact.as_deref().unwrap_or(GCORE_CONTACT));
+    soa.refresh = match update.refresh {
+        None | Some(0) => GCORE_REFRESH,
+        Some(n) => n,
+    };
+    soa.retry = update.retry.unwrap_or(GCORE_RETRY);
+    soa.expire = update.expiry.unwrap_or(GCORE_EXPIRY);
+    soa.minimum = update.nx_ttl.unwrap_or(GCORE_NX_TTL);
+    soa.ttl = soa.minimum;
+    soa.serial = unix_now();
+    Ok(())
+}
+
 /// `PUT /v2/zones/{name}`: the zone's settings, the SOA among them (module documentation).
 async fn zone_update(
     State(app): State<App>,
@@ -941,8 +1112,20 @@ async fn zone_update(
         Err(response) => return response,
     };
     let before = inner.published();
+    if app.flavor.gcore_observed {
+        let Some(soa) = inner.soas.get_mut(&zone) else {
+            return not_found("zone not found");
+        };
+        if let Err(response) = gcore_zone_update(soa, app.flavor, &update) {
+            return response;
+        }
+    }
     let can_edit_primary_ns = inner.can_edit_primary_ns;
-    if let Some(soa) = inner.soas.get_mut(&zone) {
+    if let Some(soa) = inner
+        .soas
+        .get_mut(&zone)
+        .filter(|_| !app.flavor.gcore_observed)
+    {
         if let Some(primary) = update.primary_server
             && can_edit_primary_ns
         {
@@ -1039,6 +1222,12 @@ async fn rrset_get(
 /// The rrset is the provider's: SOA, and NS at the apex.
 fn protected(zone: &str, name: &str, rtype: &str) -> bool {
     rtype == "SOA" || (rtype == "NS" && name == zone)
+}
+
+/// A replacement of the rrset is refused: a protected rrset, but the apex NS rrset at Gcore,
+/// whose `PUT` was observed taken with any set on 2026-12-09 (module documentation).
+fn replacement_refused(flavor: &Flavor, zone: &str, name: &str, rtype: &str) -> bool {
+    protected(zone, name, rtype) && !(flavor.gcore_observed && rtype == "NS" && name == zone)
 }
 
 /// One record of a write body: its content, `enabled` and `meta`.
@@ -1271,7 +1460,7 @@ async fn rrset_replace(
     if let Err(response) = address(&inner, &zone, &name) {
         return response;
     }
-    if protected(&zone, &name, &rtype) {
+    if replacement_refused(app.flavor, &zone, &name, &rtype) {
         return bad_request("this record set cannot be edited");
     }
     let min_ttl = inner.min_ttl;
@@ -1677,6 +1866,87 @@ mod tests {
             ttl_of(edgecenter, Some(&json!(4_294_967_295_u32)), 1),
             Ok(4_294_967_295)
         );
+    }
+
+    /// A zone's `PUT` at Gcore, as observed on 2026-12-09: a member left out is reset, a
+    /// `refresh` of 0 becomes the default, the serial is the Unix time whatever is named, and
+    /// `nx_ttl` out of range, a changed `contact` or `primary_server` and a `contact` with the
+    /// final dot are refused without a change.
+    #[cfg(feature = "gcore")]
+    #[test]
+    fn gcore_zone_put_is_answered_as_observed() {
+        use super::{GCORE_CONTACT, ZoneUpdate, contact_of_rname, gcore_zone_update, new_soa};
+        let flavor = &crate::gcore::FLAVOR;
+        let fresh = new_soa(flavor, "example.org");
+        assert_eq!(
+            (
+                fresh.refresh,
+                fresh.retry,
+                fresh.expire,
+                fresh.minimum,
+                fresh.ttl
+            ),
+            (5400, 3600, 1_209_600, 300, 300)
+        );
+        assert_eq!(contact_of_rname(&fresh.rname), GCORE_CONTACT);
+        let update = |f: &dyn Fn(&mut ZoneUpdate)| {
+            let mut update = ZoneUpdate {
+                enabled: None,
+                primary_server: Some(flavor.primary_server.trim_end_matches('.').to_owned()),
+                contact: Some(GCORE_CONTACT.to_owned()),
+                serial: None,
+                refresh: Some(9000),
+                retry: Some(4200),
+                expiry: Some(1_296_000),
+                nx_ttl: Some(600),
+            };
+            f(&mut update);
+            update
+        };
+        let mut soa = fresh.clone();
+        soa.serial = 1;
+        gcore_zone_update(&mut soa, flavor, &update(&|_| {})).unwrap();
+        assert_eq!(
+            (soa.refresh, soa.retry, soa.expire, soa.minimum, soa.ttl),
+            (9000, 4200, 1_296_000, 600, 600)
+        );
+        assert!(soa.serial > 1_700_000_000, "{}", soa.serial);
+        // A named serial is replaced by the Unix time.
+        gcore_zone_update(&mut soa, flavor, &update(&|u| u.serial = Some(7))).unwrap();
+        assert_ne!(soa.serial, 7);
+        // Left out: reset; `refresh` 0: the default.
+        gcore_zone_update(
+            &mut soa,
+            flavor,
+            &update(&|u| {
+                u.retry = None;
+                u.expiry = None;
+                u.nx_ttl = None;
+                u.refresh = Some(0);
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            (soa.refresh, soa.retry, soa.expire, soa.minimum),
+            (5400, 3600, 1_209_600, 300)
+        );
+        let before = soa.clone();
+        for refused in [
+            update(&|u| u.nx_ttl = Some(0)),
+            update(&|u| u.nx_ttl = Some(3601)),
+            update(&|u| u.contact = Some("zw-admin@example.net".into())),
+            update(&|u| u.contact = Some("zw-admin.example.net".into())),
+            update(&|u| u.contact = Some("zw-admin.example.net.".into())),
+            update(&|u| u.primary_server = Some("ns1.example.net".into())),
+        ] {
+            assert!(gcore_zone_update(&mut soa, flavor, &refused).is_err());
+            assert_eq!(soa, before);
+        }
+        // `nx_ttl` 1 and 3600 are taken.
+        for n in [1, 3600] {
+            gcore_zone_update(&mut soa, flavor, &update(&|u| u.nx_ttl = Some(n))).unwrap();
+            assert_eq!((soa.minimum, soa.ttl), (n, n));
+        }
     }
 
     /// The forms observed at Gcore on 2026-12-07.

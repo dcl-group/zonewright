@@ -6,9 +6,10 @@
 //! both with one client, `providers/dns/internal/gcore`, with another base URL for EdgeCenter
 //! (`providers/dns/edgecenter/edgecenter.go`). Their published specifications differ in a few
 //! places; this code reads every such difference in a form both providers' answers fit, and
-//! [`Flavor`] carries the provider's identity and capabilities, and the one difference that is not
-//! read in such a form, the treatment of TXT strings ([`TxtForm`]: escapes observed at Gcore,
-//! not assumed at EdgeCenter). The other differences:
+//! [`Flavor`] carries the provider's identity and capabilities, and the two differences that are
+//! not read in such a form: the treatment of TXT strings ([`TxtForm`]: escapes observed at Gcore,
+//! not assumed at EdgeCenter) and how the zone's settings make the SOA ([`SoaForm`]: observed at
+//! Gcore in a throwaway zone, documented only at EdgeCenter). The other differences:
 //!
 //! - what a create of an rrset that exists is answered with is not documented with a meaning at
 //!   either (EdgeCenter lists `409` for a create and for a replacement, without saying what it
@@ -21,7 +22,7 @@
 //! The layout follows the provider modules (described in the Selectel v2 client): `api.rs` (the
 //! HTTP API), `content.rs` (record content per type), `records.rs` (the record layer's
 //! `WholeSet` shape and the listing), `txt.rs` (the value layer's `WholeSet` shape), `soa.rs`
-//! (the SOA layer's backend over the zone's settings) and this file
+//! (the SOA layer's backend over the zone's settings, [`SoaForm`]) and this file
 //! (the shared client core, [`Core`]: zone checks, the rrset primitives both layers use). The
 //! provider modules hold the metadata, the configuration types, the client type and its
 //! `impl Provider`, which calls into [`Core`].
@@ -61,6 +62,24 @@ pub(super) struct Flavor {
     /// The members of the provider's `InputZone`: what an update of the zone's settings sends
     /// back as read (`soa.rs`).
     pub(super) zone_input: &'static [&'static str],
+    /// How the zone's settings make the SOA (`soa.rs`).
+    pub(super) soa: SoaForm,
+}
+
+/// How a provider's zone settings are known to make the SOA (`soa.rs` gives the rules and their
+/// sources).
+// A build with one of the two providers constructs only its own variant.
+#[cfg_attr(not(all(feature = "gcore", feature = "edgecenter")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SoaForm {
+    /// As the specification describes the members, nothing observed: no RNAME and no TTL are
+    /// read, and the client's checks are the layer's. EdgeCenter's.
+    Documented,
+    /// As observed against Gcore's live API on 2026-12-09 in a throwaway zone: `nx_ttl` is the
+    /// MINIMUM and the TTL of the served SOA at once, RNAME is `contact` with its `@` turned into
+    /// a dot, `nx_ttl` is taken from 1 to 3600 and a REFRESH of 0 is replaced by the provider's
+    /// default. Gcore's.
+    GcoreObserved,
 }
 
 /// How a provider's API is known to treat the one string of TXT `content` (`content.rs` gives

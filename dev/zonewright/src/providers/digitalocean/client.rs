@@ -100,6 +100,14 @@ use super::config::{self, DigitalOceanConfig, DigitalOceanCredentials};
 /// `set_rrset` and before any write, because the API refuses them or no source shows their form:
 /// an empty value, a value with parameters (`ca.example.net; account=1`), and an `issue` or
 /// `issuewild` value that is not a domain name or ends with a dot.
+///
+/// # The zone apex
+///
+/// The NS rrset at the apex is a set of ordinary records: `set_rrset` replaces it under
+/// `Expect::Matches` only, creates before deletes, so that the set is never empty; the provider
+/// takes a set without its own name servers too (observed on 2026-12-09), and the crate does not
+/// compare it with the parent's delegation: a wrong set can make the zone unreachable. The SOA:
+/// [`Provider::get_soa`] and [`Provider::update_soa`] say what is read and written.
 pub struct DigitalOcean {
     /// The client's place under the context's cap on calls at a time (`crate::admission`).
     admission: crate::admission::Admission,
@@ -336,17 +344,27 @@ impl Provider for DigitalOcean {
             .await
     }
 
+    /// The SOA: the TTL from the SOA record, MNAME, RNAME and the four times from the domain's
+    /// zone file; no serial, since the name servers serve 0 whatever the zone file says
+    /// (observed against the live API on 2026-12-09; `soa.rs`).
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        Call::get_soa(zone)
+            .observe(self, || crate::soa::get_soa(self, zone))
+            .await
     }
 
+    /// Changes MINIMUM and the TTL of the SOA rrset, together: the provider sets both (and the
+    /// zone file's `$TTL`) from the SOA record's one writable member, its `ttl`. An update names
+    /// both with one value of at least 300, or it is `Error::InvalidInput` before any request
+    /// (observed against the live API on 2026-12-09; `soa.rs`).
     async fn update_soa(
         &self,
         zone: &DomainName,
         update: &crate::record::SoaFields,
     ) -> Result<SetOutcome, Error> {
-        let _ = update;
-        Call::update_soa(zone).unsupported(self).await
+        Call::update_soa(zone)
+            .observe(self, || crate::soa::update_soa(self, zone, update))
+            .await
     }
 }
 

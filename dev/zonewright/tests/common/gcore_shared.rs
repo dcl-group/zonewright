@@ -2141,7 +2141,7 @@ pub async fn escapes_and_non_canonical_data<F: Family>() {
 }
 
 /// The provider's own rrsets: SOA is not writable and the apex NS set is refused, before any
-/// request; types outside the capabilities are `UnsupportedRecordType`, and nothing is sent.
+/// request (at Gcore, which writes it, only under another expectation than `Matches`); types outside the capabilities are `UnsupportedRecordType`, and nothing is sent.
 pub async fn protected_sets_send_nothing<F: Family>() {
     let (mock, client) = setup::<F>().await;
     let soa = rrset(
@@ -2160,12 +2160,17 @@ pub async fn protected_sets_send_nothing<F: Family>() {
         .set_rrset(&zone(), &apex_ns, Expect::Any)
         .await
         .unwrap_err();
-    // Unsupported since 0.5 (design section 3.4), `InvalidInput` before.
-    assert_eq!(
-        e.unsupported_part(),
-        Some(zonewright::OperationPart::ApexNs),
-        "{e:?}"
-    );
+    if F::ID.meta().capabilities.apex_ns.is_writable() {
+        // Gcore: written, under `Expect::Matches` only (design section 3.4).
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    } else {
+        // Unsupported since 0.5 (design section 3.4), `InvalidInput` before.
+        assert_eq!(
+            e.unsupported_part(),
+            Some(zonewright::OperationPart::ApexNs),
+            "{e:?}"
+        );
+    }
     let e = client
         .delete_rrset(&zone(), &zone(), RecordType::NS, Expect::Any)
         .await
@@ -2540,8 +2545,6 @@ pub async fn update_soa_fields<F: Family>() {
             "{field}: {body}"
         );
         assert_eq!(body["contact"], json!("hostmaster.example.org."), "{field}");
-        let after = client.get_soa(&zone()).await.unwrap();
-        assert!(holds(&after, &update), "{field}: {after:?}");
         // Only the named field changed.
         let mut expected = read.clone();
         match field {
@@ -2553,6 +2556,46 @@ pub async fn update_soa_fields<F: Family>() {
             SoaField::Minimum => expected.minimum = update.minimum,
             SoaField::Rname | SoaField::Ttl => panic!("{field} is not offered"),
         }
+        // Every SOA member goes out, the named one changed and the others exactly as read, so
+        // that the body does not lean on the mock keeping a member the request leaves out (the
+        // mock's rule, not a documented one); the body holds no other member.
+        let mname = expected.mname.as_ref().unwrap().as_str();
+        assert_eq!(body["primary_server"], json!(mname), "{field}: {body}");
+        assert_eq!(body["refresh"], json!(expected.refresh), "{field}: {body}");
+        assert_eq!(body["retry"], json!(expected.retry), "{field}: {body}");
+        assert_eq!(body["expiry"], json!(expected.expire), "{field}: {body}");
+        assert_eq!(body["nx_ttl"], json!(expected.minimum), "{field}: {body}");
+        if field == SoaField::Serial {
+            assert_eq!(body["serial"], json!(expected.serial), "{field}: {body}");
+        }
+        let mut members: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        let mut wanted = vec![
+            "contact",
+            "enabled",
+            "expiry",
+            "meta",
+            "name",
+            "nx_ttl",
+            "primary_server",
+            "refresh",
+            "retry",
+        ];
+        if F::ID == ProviderId::EdgeCenter {
+            wanted.push("idn_name");
+        }
+        if field == SoaField::Serial {
+            wanted.push("serial");
+        }
+        wanted.sort_unstable();
+        assert_eq!(members, wanted, "{field}: {body}");
+        let after = client.get_soa(&zone()).await.unwrap();
+        assert!(holds(&after, &update), "{field}: {after:?}");
         assert_eq!(after, expected, "{field}");
         mock.log().clear();
         assert_eq!(
@@ -2700,11 +2743,28 @@ pub async fn update_soa_read_back<F: Family>() {
     assert!(e.maybe_applied(), "{e:?}");
 }
 
+/// The NS rrset a new Gcore zone holds at its apex, as observed against the live API of Gcore on
+/// 2026-12-09 (TTL 3600, the two default name servers of "Gcore automatically adds the default NS
+/// records", <https://docs.gcore.com/dns/manage-a-dns-zone>); the mock holds it only where a test
+/// inserts it.
+pub fn insert_gcore_apex_ns<F: Family>(mock: &F::Mock) {
+    F::control(mock).insert_rrset(
+        "example.org",
+        "example.org",
+        "NS",
+        3600,
+        &[json!(["ns1.gcorelabs.net"]), json!(["ns2.gcdn.services"])],
+    );
+}
+
 /// The apex steps against the mock (`common::apex::twin`), and the restore of the live test
-/// after a body that stopped half-way.
+/// after a body that stopped half-way. At Gcore with the apex NS rrset of a new zone.
 pub async fn apex_steps_hold_against_the_mock<F: Family>() {
     let (mock, client) = setup::<F>().await;
     seed_soa::<F>(&mock);
+    if F::ID == ProviderId::Gcore {
+        insert_gcore_apex_ns::<F>(&mock);
+    }
     let log = mock.log().clone();
     super::apex::twin(&client, &zone(), move || log.len()).await;
 }

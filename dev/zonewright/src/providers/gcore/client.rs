@@ -24,7 +24,7 @@ use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
 use crate::{rrsets, values};
 
-use super::super::gcore_shared::{Core, Flavor, TxtForm, error_message};
+use super::super::gcore_shared::{Core, Flavor, SoaForm, TxtForm, error_message};
 use super::config::{self, GcoreConfig, GcoreCredentials};
 
 /// Gcore's identity for the shared code.
@@ -47,6 +47,9 @@ static FLAVOR: Flavor = Flavor {
         "retry",
         "serial",
     ],
+    // The zone's settings as observed against the live API on 2026-12-09 in a throwaway zone
+    // (the shared `soa.rs`).
+    soa: SoaForm::GcoreObserved,
 };
 
 /// The Gcore Managed DNS client (DNS API v2).
@@ -58,6 +61,10 @@ static FLAVOR: Flavor = Flavor {
 /// and that write can lose its change (`Preconditions::ReadThenWrite`,
 /// `ValueGuarantee::ReadThenWrite`). An rrset that selects its answers per query (pickers,
 /// rrset metadata) is never written; disabled records and per-record metadata are kept.
+///
+/// The NS rrset at the zone apex is written by `set_rrset` under `Expect::Matches` only; the
+/// provider takes any set, also one without its own name servers, and the crate does not compare
+/// it with the parent's delegation: a wrong set can make the zone unreachable.
 ///
 /// The zone name is the key of every path, so there are no zone identifiers to cache.
 pub struct Gcore {
@@ -265,17 +272,24 @@ impl Provider for Gcore {
             .await
     }
 
-    /// Not offered yet: the zone's settings carry the SOA (`PUT /v2/zones/{name}`, "Update DNS
-    /// zone and SOA record.", the Gcore spec), and the shared code reads and writes them as it
-    /// does for EdgeCenter, but the capability waits for the probe in a throwaway zone; until
-    /// then the SOA layer answers `Error::Unsupported` before any request.
+    /// The SOA from the zone's settings (`GET /v2/zones/{name}`): MNAME (`primary_server`),
+    /// RNAME (`contact`, an e-mail address of the observed form only, else `None`), the serial,
+    /// REFRESH, RETRY, EXPIRE (`expiry`) and MINIMUM (`nx_ttl`), and the TTL of the SOA rrset,
+    /// which is `nx_ttl` as well (observed against the live API on 2026-12-09; the shared
+    /// `soa.rs`).
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
         Call::get_soa(zone)
             .observe(self, || crate::soa::get_soa(&self.core, zone))
             .await
     }
 
-    /// Not offered yet, as `get_soa` says.
+    /// Changes REFRESH, RETRY and EXPIRE, and MINIMUM and the TTL of the SOA rrset together
+    /// (one member, `nx_ttl`, sets both: an update names both with one value from 1 to 3600, or
+    /// neither; anything else is `Error::InvalidInput` before any request). A REFRESH of 0,
+    /// which the provider replaces by its default, is refused before any request. The `PUT` of
+    /// the zone resends every member as read, because the provider resets a member it leaves
+    /// out; the provider sets the serial to the current Unix time with it (the shared
+    /// `soa.rs`).
     async fn update_soa(
         &self,
         zone: &DomainName,

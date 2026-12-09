@@ -31,7 +31,12 @@
 //! (<https://docs.gcore.com/dns/dns-records/manage-dns-records-non-advanced-interface-mode>).
 //! At EdgeCenter SOA is read-only in the capabilities; Gcore's API lists no SOA and answers a
 //! read of it with `404` (observed against the live API of Gcore on 2026-12-07), so SOA is not
-//! among Gcore's types. The record layer refuses writes to the apex NS set before any request.
+//! among Gcore's types; the SOA is the zone's settings (`soa.rs`). The apex NS set: at
+//! EdgeCenter the record layer refuses its writes before any request (no source says it can be
+//! replaced); at Gcore it is replaced by the `PUT` of any other rrset, under `Expect::Matches`
+//! (`Capabilities::apex_ns`). Observed against the live API of Gcore on 2026-12-09 in a
+//! throwaway zone: a `PUT` of `<zone>/<zone>/NS` with a third name server, with that one alone
+//! and with the provider's two again was each answered `200`, read back and served as written.
 
 use crate::error::Error;
 use crate::id::ProviderId;
