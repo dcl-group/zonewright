@@ -687,16 +687,23 @@ Behavior that the design fixes because the generic sections cannot:
     and the client talks to any server, so `soa_serial` stays `Unknown`. PowerDNS answers NXRRSET to
     a value prerequisite naming the SOA it serves once an UPDATE replaced that SOA, until another
     change advances the serial (it stores the replaced SOA in a text form its prerequisite check
-    does not match; RFC 2136 section 3.2.3 has the prerequisite hold). On NXRRSET the client
-    therefore reads the SOA again: when its RDATA and TTL are those read before, it sends the update
-    once more without the prerequisite, conditional on the serial alone (section 3.4.2.2). Without a
-    named serial that is as safe as the prerequisite at these servers, which all move the serial on
-    every other change, so a change by another writer turns the update into a no-op that the read
-    after the write reports; with a named serial, an SOA another writer stores in the round trip
-    between the second read and the update is replaced when its serial is lower than the one named.
-    When the SOA read again differs, the answer stands as `Conflict`. The mock fails the
-    prerequisite the same way by default (`Control::lenient_soa_prerequisite`) and advances the
-    serial by one on every other change.
+    does not match; RFC 2136 section 3.2.3 has the prerequisite hold). With the zone metadata
+    `SOA-EDIT` it serves an SOA whose serial differs from the stored one while the stored serial is
+    below what `SOA-EDIT` computes, and checks the prerequisite against the stored SOA, so it
+    answers NXRRSET until the two agree (`tests/rfc2136_servers.rs`, `pdns_soa_edit`). On NXRRSET
+    the client reads the SOA again: when it differs, another writer changed it, and the answer
+    stands as `Conflict`; when its RDATA and TTL are those read before, the answer is `Conflict` as
+    well, with a hint that names these causes, and nothing is written. The update is never sent
+    without the prerequisite (decision 149 (2)): such a resend is conditional on the serial alone
+    (section 3.4.2.2), and at a server that serves another SOA than it stores it overwrote an SOA
+    another writer stored through UPDATE in the round trip before it (observed at PowerDNS 4.9.20
+    with `SOA-EDIT` on 2026-12-09), as it would overwrite an SOA a writer outside UPDATE stores with
+    the same or a lower serial at any server. At PowerDNS with its default settings `update_soa`
+    therefore succeeds once after each change of another record, and a second one in a row is
+    `Conflict`; the capability is the client's, not the server's, and the client does not probe the
+    server for it. The mock fails the prerequisite the way PowerDNS does by default
+    (`Control::lenient_soa_prerequisite` turns that off) and advances the serial by one on every
+    other change.
   - The NS rrset at the apex (`ApexNs::Writable`, under `Expect::Matches` only): a server ignores
     the deletion of the apex NS RRset (section 3.4.2.3) and of its last NS RR (3.4.2.4), so the
     replacement is one UPDATE with "RRset exists (value dependent)" on every RR read, the adds of

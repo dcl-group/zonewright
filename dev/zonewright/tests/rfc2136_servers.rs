@@ -31,7 +31,8 @@
 //!   Knot DNS add one, PowerDNS moves it to the date form `YYYYMMDDnn`. Every SOA field and the TTL
 //!   are written and read back at all three. PowerDNS fails (NXRRSET) a value prerequisite
 //!   naming the SOA it serves once an UPDATE replaced that SOA, until another change advances the
-//!   serial; the client then sends the update without the prerequisite
+//!   serial, and with the zone metadata `SOA-EDIT` while it serves another serial than it stores;
+//!   the client then answers `Error::Conflict` and writes nothing
 //!   (`src/providers/rfc2136/soa.rs`);
 //! - the apex NS rrset is replaced and put back at all three; a delete of its last RR or of the
 //!   rrset, a delete of the SOA, and a class-ANY delete at the apex leave SOA and NS (sections
@@ -70,6 +71,7 @@ use zonewright::{
     RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome, Txt, TxtBoundaries,
 };
 
+use common::apex::UpdatedByNamed as _;
 use common::{context, dn};
 
 const NAMED: &str = "/usr/sbin/named";
@@ -320,6 +322,11 @@ impl Server {
     /// Starts `kind` with a fresh directory and keys; `None`, after saying why, when a binary is
     /// absent.
     async fn start(kind: Kind) -> Option<Server> {
+        Server::start_with(kind, None).await
+    }
+
+    /// [`Server::start`]; for PowerDNS, `soa_edit` is the zone's `SOA-EDIT` metadata.
+    async fn start_with(kind: Kind, soa_edit: Option<&str>) -> Option<Server> {
         if let Some(missing) = kind.missing() {
             eprintln!(
                 "SKIPPED: {kind:?} needs {missing}, which is not installed; nothing was checked"
@@ -334,7 +341,7 @@ impl Server {
         let args: Vec<String> = match kind {
             Kind::Bind => bind_setup(&dir, port, &keys),
             Kind::Knot => knot_setup(&dir, port, &keys),
-            Kind::Pdns => pdns_setup(&dir, port, &keys),
+            Kind::Pdns => pdns_setup(&dir, port, &keys, soa_edit),
         };
         let log = std::fs::File::create(dir.join("server.log")).unwrap();
         let mut command = Command::new(program);
@@ -489,7 +496,7 @@ fn knot_setup(dir: &Path, port: u16, keys: &Keys) -> Vec<String> {
     vec!["-c".into(), format!("{d}/knot.conf")]
 }
 
-fn pdns_setup(dir: &Path, port: u16, keys: &Keys) -> Vec<String> {
+fn pdns_setup(dir: &Path, port: u16, keys: &Keys, soa_edit: Option<&str>) -> Vec<String> {
     let d = dir.display();
     let database = dir.join("pdns.sqlite3");
     run(
@@ -524,6 +531,9 @@ fn pdns_setup(dir: &Path, port: u16, keys: &Keys) -> Vec<String> {
     }
     for key in keys.writers().into_iter().chain([&keys.kq]) {
         util(&["add-meta", ZONE, "TSIG-ALLOW-AXFR", key.name]);
+    }
+    if let Some(soa_edit) = soa_edit {
+        util(&["set-meta", ZONE, "SOA-EDIT", soa_edit]);
     }
     vec![config_dir]
 }
@@ -1868,11 +1878,13 @@ per_server!(soa_and_apex_ns:
 /// the server advances the serial itself when a record changes. The zone is the server's own
 /// synthetic `zw.test`, delegated nowhere.
 ///
-/// Observed on 2026-12-09: every field is taken at all three servers, each update carrying the
-/// serial as read plus one, which the server keeps. At PowerDNS 4.9.20 every update after the
-/// first goes through the path for its failed prerequisite (`src/providers/rfc2136/soa.rs`). A
-/// record change advances the serial: by one at BIND 9.20.30 and Knot DNS 3.4.6, to the date form
-/// at PowerDNS (`SoaSerial::Unknown`: the crate does not state it for every server).
+/// Observed on 2026-12-09: every field is taken at BIND 9.20.30 and Knot DNS 3.4.6, each update
+/// carrying the serial as read plus one, which the server keeps. PowerDNS 4.9.20 takes the first
+/// field and fails the prerequisite of every later update, since an UPDATE replaced the SOA
+/// (`src/providers/rfc2136/soa.rs`): the client answers `Error::Conflict` and writes nothing.
+/// After a change of another record each of those fields is taken there too. A record change
+/// advances the serial: by one at BIND and Knot DNS, to the date form at PowerDNS
+/// (`SoaSerial::Unknown`: the crate does not state it for every server).
 async fn soa_and_apex_ns(kind: Kind) {
     let Some(server) = Server::start(kind).await else {
         return;
@@ -1896,17 +1908,165 @@ async fn soa_and_apex_ns(kind: Kind) {
         .unwrap();
     let after = bounded(client.get_soa(&zone())).await.unwrap().serial;
     eprintln!("{kind:?} serial around a record change: {before:?} -> {after:?}");
-    assert!(report.refused.is_empty(), "{kind:?}: {report:?}");
-    assert_eq!(
-        report.taken,
-        client.capabilities().soa_fields,
-        "{kind:?}: {report:?}"
-    );
+    let offered = client.capabilities().soa_fields;
     assert!(report.apex_ns_replaced, "{kind:?}: {report:?}");
     let (before, after) = (before.unwrap(), after.unwrap());
     match kind {
-        Kind::Bind | Kind::Knot => assert_eq!(after, before.wrapping_add(1), "{kind:?}"),
-        Kind::Pdns => assert!(after > before, "{kind:?}: {before} -> {after}"),
+        Kind::Bind | Kind::Knot => {
+            assert!(report.refused.is_empty(), "{kind:?}: {report:?}");
+            assert_eq!(report.taken, offered, "{kind:?}: {report:?}");
+            assert_eq!(after, before.wrapping_add(1), "{kind:?}");
+        }
+        Kind::Pdns => {
+            assert_eq!(report.taken, offered[..1], "{kind:?}: {report:?}");
+            let refused: Vec<_> = report.refused.iter().map(|(field, _)| *field).collect();
+            assert_eq!(refused, offered[1..], "{kind:?}: {report:?}");
+            assert!(
+                report
+                    .refused
+                    .iter()
+                    .all(|(_, kind)| *kind == ErrorKind::Conflict),
+                "{kind:?}: {report:?}"
+            );
+            assert!(after > before, "{kind:?}: {before} -> {after}");
+            // Each refused field once more, after a change of another record.
+            for (i, field) in refused.into_iter().enumerate() {
+                let bump = rrset(
+                    &format!("soa-bump-{i}.zw.test"),
+                    RecordType::A,
+                    300,
+                    &["192.0.2.8"],
+                );
+                bounded(client.set_rrset(&zone(), &bump, Expect::Absent))
+                    .await
+                    .unwrap();
+                let current = bounded(client.get_soa(&zone())).await.unwrap();
+                let update = common::apex::changed(&current, field, &zone()).unwrap();
+                let result = bounded(client.update_soa(&zone(), &update)).await;
+                eprintln!("{kind:?} update_soa {field} after a record change: {result:?}");
+                assert_eq!(result.unwrap(), SetOutcome::Replaced, "{kind:?} {field}");
+                let now = bounded(client.get_soa(&zone())).await.unwrap();
+                assert_eq!(
+                    now.updated_by_named(&update),
+                    now,
+                    "{kind:?} {field} reads back"
+                );
+            }
+        }
+    }
+}
+
+/// PowerDNS 4.9.20 with the zone metadata `SOA-EDIT` (`INCEPTION-INCREMENT`), unsigned: it serves
+/// an SOA whose serial is not the one it stores while the stored serial is below the date form,
+/// and checks a value prerequisite against the stored SOA, so the prerequisite naming the SOA as
+/// served fails NXRRSET. The client answers `Error::Conflict`, `maybe_applied` false, and nothing
+/// is written. Then, by `nsupdate` (a probe of the server, not of the client), what an update
+/// without the prerequisite would do there: another writer's SOA with the stored serial plus one
+/// is taken while the served serial stays, and an SOA with the served serial plus one sent after
+/// it without a prerequisite replaces it (the review of 0.5.0, M1). Last, a change of another
+/// record moves the stored serial to the date form; where the served serial then equals it, the
+/// client's update is taken.
+///
+/// Observed on 2026-12-09 with PowerDNS 4.9.20: the zone as loaded (serial 1) served with
+/// `2026120301`, the update refused; after the record change served with `2026120901`, the
+/// update taken (so the prerequisite matched what the server stores). The review's runs of the same day saw the overwrite also on a signed zone and
+/// with `INCEPTION-EPOCH`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a DNS server implementation on 127.0.0.1; run with --ignored"]
+async fn pdns_soa_edit() {
+    let kind = Kind::Pdns;
+    if !Path::new(NSUPDATE).exists() {
+        eprintln!("SKIPPED: {kind:?}: {NSUPDATE} is not installed; nothing was checked");
+        return;
+    }
+    let Some(server) = Server::start_with(kind, Some("INCEPTION-INCREMENT")).await else {
+        return;
+    };
+    let client = server.client(&server.keys.k256);
+    let soa = || async { bounded(client.get_soa(&zone())).await.unwrap() };
+    let served = soa().await;
+    eprintln!("{kind:?} SOA-EDIT: served {served:?}");
+    // The zone file's serial is 1 (`zone_file`); the served one is of the date form.
+    assert_ne!(served.serial, Some(1), "{kind:?}: SOA-EDIT not in effect");
+    let refresh = |refresh: u32| zonewright::SoaFields {
+        refresh: Some(refresh),
+        ..zonewright::SoaFields::default()
+    };
+    let rdata = |f: &zonewright::SoaFields, serial: u32, refresh: u32| {
+        format!(
+            "{} {} {serial} {refresh} {} {} {}",
+            f.mname.as_ref().unwrap(),
+            f.rname.as_ref().unwrap(),
+            f.retry.unwrap(),
+            f.expire.unwrap(),
+            f.minimum.unwrap()
+        )
+    };
+    let refused = |step: &'static str| {
+        let client = &client;
+        async move {
+            let before = bounded(client.get_soa(&zone())).await.unwrap();
+            let result = bounded(client.update_soa(&zone(), &refresh(1111))).await;
+            eprintln!("{kind:?} SOA-EDIT update_soa, {step}: {result:?}");
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Conflict, "{step}: {err:?}");
+            assert!(!err.maybe_applied(), "{step}");
+            let after = bounded(client.get_soa(&zone())).await.unwrap();
+            assert_eq!(after, before, "{step}: nothing written");
+        }
+    };
+    refused("on the zone as loaded").await;
+
+    // What a resend without the prerequisite would do: another writer's SOA with the stored
+    // serial plus one (the zone file's 1, `zone_file`) is taken, the served serial unchanged;
+    // an SOA with the served serial plus one, without a prerequisite, then replaces it.
+    let other = server.nsupdate(&format!(
+        "update add zw.test. 300 IN SOA {}",
+        rdata(&served, 2, 2222)
+    ));
+    let taken = soa().await;
+    eprintln!("{kind:?} SOA-EDIT another writer's SOA, serial 2: {other}; served {taken:?}");
+    assert_eq!(other, "NOERROR");
+    assert_eq!(
+        (taken.serial, taken.refresh),
+        (served.serial, Some(2222)),
+        "the other writer's SOA is taken; the served serial stays"
+    );
+    let resend = server.nsupdate(&format!(
+        "update add zw.test. 300 IN SOA {}",
+        rdata(&served, served.serial.unwrap().wrapping_add(1), 1111)
+    ));
+    let after = soa().await;
+    eprintln!("{kind:?} SOA-EDIT resend without the prerequisite: {resend}; served {after:?}");
+    assert_eq!(resend, "NOERROR");
+    assert_eq!(
+        after.refresh,
+        Some(1111),
+        "the resend replaced the other writer's SOA"
+    );
+
+    // After a change of another record.
+    let bump = rrset("soa-edit-bump.zw.test", RecordType::A, 300, &["192.0.2.8"]);
+    bounded(client.set_rrset(&zone(), &bump, Expect::Absent))
+        .await
+        .unwrap();
+    let before = soa().await;
+    let result = bounded(client.update_soa(&zone(), &refresh(1234))).await;
+    let after = soa().await;
+    eprintln!("{kind:?} SOA-EDIT update_soa after a record change: {before:?} -> {result:?}");
+    eprintln!("{kind:?} SOA-EDIT served after: {after:?}");
+    // Whether the served serial then equals the stored one depends on the stored serial and the
+    // date (`SOA-EDIT` computes it from both): taken, or refused with nothing written.
+    match result {
+        Ok(outcome) => {
+            assert_eq!(outcome, SetOutcome::Replaced);
+            assert_eq!(after.refresh, Some(1234));
+        }
+        Err(e) => {
+            assert_eq!(e.kind(), ErrorKind::Conflict, "{e:?}");
+            assert!(!e.maybe_applied());
+            assert_eq!(after, before, "nothing written");
+        }
     }
 }
 

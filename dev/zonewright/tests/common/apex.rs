@@ -58,7 +58,7 @@ fn other_name(label: &str, zone: &DomainName, current: Option<&TargetName>) -> O
 
 /// `field` of `fields` changed to a distinct value of the same kind; `None` for a field the
 /// current SOA does not report.
-fn changed(fields: &SoaFields, field: SoaField, zone: &DomainName) -> Option<SoaFields> {
+pub fn changed(fields: &SoaFields, field: SoaField, zone: &DomainName) -> Option<SoaFields> {
     let mut update = SoaFields::default();
     match field {
         SoaField::Mname => update.mname = other_name("ns-zw-mname", zone, fields.mname.as_ref()),
@@ -504,7 +504,7 @@ pub fn same(a: &SoaFields, b: &SoaFields, field: SoaField) -> bool {
 }
 
 /// The fields `update` names, compared without the crate-private helpers.
-trait UpdatedByNamed {
+pub trait UpdatedByNamed {
     fn updated_by_named(&self, update: &SoaFields) -> SoaFields;
 }
 

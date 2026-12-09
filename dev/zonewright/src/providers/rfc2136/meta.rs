@@ -146,7 +146,10 @@ const CAPABILITIES: Capabilities = Capabilities {
     // new SOA RR, which replaces the zone's when its serial is greater (RFC 2136 section
     // 3.4.2.2); every field of the RR travels in the RR (design section 3.6). Every field was
     // written and read back at BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS 4.9.20 (observed on
-    // 2026-12-09; PowerDNS through the path of `soa.rs` for its failed prerequisite).
+    // 2026-12-09). The write is offered per client, not per server: PowerDNS 4.9.20 with its
+    // default settings fails the prerequisite on an SOA an UPDATE wrote until another record of
+    // the zone changes, and with `SOA-EDIT` while it serves another serial than it stores; the
+    // client then answers `Error::Conflict` and writes nothing (`soa.rs`).
     get_soa: true,
     update_soa: true,
     // The TTL of the SOA rrset is not offered: BIND 9.20.30 and Knot DNS 3.4.6 take the TTL of

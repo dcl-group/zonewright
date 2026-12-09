@@ -1536,41 +1536,59 @@ Added later:
       client's rustdoc and `PROVIDERS.md` say so. Rejected: offering neither, which leaves fields
       the API writes unreachable through the crate; offering one alone, which breaks the contract; a
       capability for pairs, which would change the public `Capabilities` for two providers (a later
-      minor release can add one). (2) **RFC 2136: an update without the prerequisite only with the
-      serial as read plus one.** PowerDNS 4.9.20 fails the value prerequisite on an SOA an UPDATE
-      replaced; the client then reads again and, when nothing changed, sends the update without the
-      prerequisite. Another writer's SOA taken in that round trip carries a serial greater than the
-      read's, so an SOA with the read's plus one is ignored (RFC 2136 section 3.4.2.2) and nothing
-      of the other writer is overwritten, as hard rule 2 and `Preconditions::Atomic` require; a
-      caller-named serial further ahead could be greater and would overwrite it, so such an update
-      is `Error::Conflict` there, nothing sent without the prerequisite. Rejected: resending any
-      named serial (a lost update within one round trip, against what the capabilities say);
-      dropping the path (every second SOA update at PowerDNS would fail). (3) **DigitalOcean's
-      `get_soa` reports no serial**: the zone file's serial moves, while the name servers serve 0; a
-      reported serial that no server serves would mislead a caller that compares it with the
-      inspector. `soa_serial` is `Provider` (the zone file's serial). (4) **Gcore reads RNAME only
-      in the one form seen served** (`contact` of the form `<label>@<domain>`), and offers neither
-      MNAME nor RNAME (refused by the Free plan, the only plan observed); the serial is not offered
-      (replaced by the Unix time). (5) **Cloudflare offers no `get_soa`**: the zone settings report
-      no serial and a `ttl` that is not the served one. (6) **DS without an NS rrset**: Porkbun's
-      client refuses the create itself, since its read sees every record at the name and the API's
-      refusal names no reason; Cloudflare's client returns the API's code 9210 as `InvalidInput`,
-      since its read covers only the name and type written. Gcore writes it as before (taken and
-      served without NS). (7) **Kept TXT forms are generalized per position, not per sample**:
-      Yandex Cloud writes an empty string with a non-empty one on both sides, Selectel v2 one
-      followed by a non-empty one, so `"a" "" "b" "" "c"` is written though only `"a" "" "b"` was
-      tried; every observed empty string had that neighborhood, and the forms with an empty string
-      last or two in a row stay refused. (8) **nic.ru's kept limit is 254 octets of record text**
-      (the strings joined by `" "`, a quote or backslash counted twice), not 255: a 255-octet string
-      alone was never seen served. The joined writer is not changed: the rule derived from the
-      probes predicts that a value cut below 255 octets (a cut moved back for a space or a character
-      of several octets) can be served with a space added, which no joined write has shown (item
-      60); a live run decides before the client of a verified provider changes. (9) **reg.ru's
-      MINIMUM is not restricted to the values seen applied** (`1h`, `2h`, `3h`): which values the
-      API drops is not established, and the read after the write reports a drop as `Rejected` with
-      `maybe_applied` true. (10) **Route 53 reads the SOA and writes neither it nor the apex NS
-      rrset** until a live run shows which request the service takes (the review of 0.5.0, M3; item
-      48). (11) **Observations of the probes go to a provider's notes**, never into the "Verified"
-      column of `PROVIDERS.md`, which records the maintainer's final series.
+      minor release can add one). (2) **RFC 2136: the SOA update is never sent without its
+      prerequisite.** PowerDNS 4.9.20 fails the value prerequisite on an SOA an UPDATE replaced,
+      until another change advances the serial. First tried (5c9a2e4): on NXRRSET the client read
+      the SOA again and, when it was unchanged, sent the update once more without the prerequisite,
+      only with the serial as read plus one, on the argument that another writer's SOA taken in that
+      round trip carries a greater serial, so the resend would be ignored (RFC 2136 section
+      3.4.2.2). Withdrawn after the second review of 0.5.0: the argument holds only where the server
+      serves the SOA it stores and every other writer goes through UPDATE. PowerDNS 4.9.20 with the
+      zone metadata `SOA-EDIT` (`INCEPTION-INCREMENT` and `INCEPTION-EPOCH`, signed and unsigned)
+      serves another serial than it stores while the stored one is below the form `SOA-EDIT`
+      computes (the zone as loaded, serial 1), and then fails the prerequisite on the served SOA;
+      there another writer's SOA with the stored serial plus one was taken in the window, and the
+      resend with the served serial plus one, without the prerequisite, overwrote it (observed on
+      2026-12-09 with the client's sequence sent by `nsupdate`, repeated by `pdns_soa_edit` in
+      `tests/rfc2136_servers.rs`). A writer outside UPDATE (an HTTP API, a zone reload) can store an
+      SOA with the same or a lower serial at any server, which the resend would overwrite too. Hard
+      rule 2 allows a guarantee within one process only where the API offers no conditional write,
+      and RFC 2136 has one. Decided: when the second read finds the SOA unchanged, the answer is
+      `Error::Conflict`, nothing written, with a hint that names the likely causes (a server that
+      serves another SOA than it stores, such as PowerDNS with `SOA-EDIT` or BIND with inline
+      signing; a server that does not match a prerequisite on an SOA an UPDATE wrote, such as
+      PowerDNS until another record changes). At PowerDNS with its default settings an `update_soa`
+      right after another one is therefore `Conflict` until a record of the zone changes; the
+      capability is per client, so this is documented, not probed. Rejected: the resend with the
+      serial as read plus one (above); resending only when the SOA read is the one this client last
+      wrote, which still overwrites an SOA a writer outside UPDATE stores with the same serial in
+      the window; a probe of the server's behavior, which would make a capability depend on a server
+      setting the client cannot read. (3) **DigitalOcean's `get_soa` reports no serial**: the zone
+      file's serial moves, while the name servers serve 0; a reported serial that no server serves
+      would mislead a caller that compares it with the inspector. `soa_serial` is `Provider` (the
+      zone file's serial). (4) **Gcore reads RNAME only in the one form seen served** (`contact` of
+      the form `<label>@<domain>`), and offers neither MNAME nor RNAME (refused by the Free plan,
+      the only plan observed); the serial is not offered (replaced by the Unix time). (5)
+      **Cloudflare offers no `get_soa`**: the zone settings report no serial and a `ttl` that is not
+      the served one. (6) **DS without an NS rrset**: Porkbun's client refuses the create itself,
+      since its read sees every record at the name and the API's refusal names no reason;
+      Cloudflare's client returns the API's code 9210 as `InvalidInput`, since its read covers only
+      the name and type written. Gcore writes it as before (taken and served without NS). (7) **Kept
+      TXT forms are generalized per position, not per sample**: Yandex Cloud writes an empty string
+      with a non-empty one on both sides, Selectel v2 one followed by a non-empty one, so
+      `"a" "" "b" "" "c"` is written though only `"a" "" "b"` was tried; every observed empty string
+      had that neighborhood, and the forms with an empty string last or two in a row stay refused.
+      (8) **nic.ru's kept limit is 254 octets of record text** (the strings joined by `" "`, a quote
+      or backslash counted twice), not 255: a 255-octet string alone was never seen served. The
+      joined writer is not changed: the rule derived from the probes predicts that a value cut below
+      255 octets (a cut moved back for a space or a character of several octets) can be served with
+      a space added, which no joined write has shown (item 60); a live run decides before the client
+      of a verified provider changes. (9) **reg.ru's MINIMUM is not restricted to the values seen
+      applied** (`1h`, `2h`, `3h`): which values the API drops is not established, and the read
+      after the write reports a drop as `Rejected` with `maybe_applied` true. (10) **Route 53 reads
+      the SOA and writes neither it nor the apex NS rrset** until a live run shows which request the
+      service takes (the review of 0.5.0, M3; item 48). (11) **Observations of the probes go to a
+      provider's notes**, never into the "Verified" column of `PROVIDERS.md`, which records the
+      maintainer's final series.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

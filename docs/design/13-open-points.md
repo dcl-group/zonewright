@@ -1240,14 +1240,13 @@ the RFCs; on 2026-12-09 the ignored tests of `tests/rfc2136_servers.rs` ran them
   the rustdoc of `rfc2136/meta.rs` and `soa.rs`. PowerDNS answers NXRRSET to a value prerequisite on
   the SOA it serves once an UPDATE replaced that SOA, until another change advances the serial (its
   database holds the replaced SOA with trailing dots that its own prerequisite check does not
-  match). The client therefore reads the SOA again after such an NXRRSET and, when it is unchanged,
-  sends the update without the prerequisite, conditional on the serial alone (`rfc2136/soa.rs`), and
-  only when the new SOA carries the serial as read plus one: an update that names another serial is
-  `Error::Conflict` there, since it could overwrite an SOA another writer wrote in that round trip
-  (decision 149 (2)); the mock reproduces PowerDNS by default (`Control::lenient_soa_prerequisite`).
-  PowerDNS replaces the SOA's data and keeps its TTL, which BIND and Knot DNS take from the added
-  RR; no UPDATE changes it there (the deletion of the SOA rrset is ignored), so `SoaField::Ttl` is
-  withheld from `soa_fields`.
+  match). The client reads the SOA again after such an NXRRSET and, when it is unchanged, answers
+  `Error::Conflict` with nothing written (`rfc2136/soa.rs`; decision 149 (2): the update is never
+  sent without its prerequisite). At PowerDNS the first field is taken and the next ones are
+  `Conflict`; each of them is taken after a change of another record. The mock reproduces PowerDNS
+  by default (`Control::lenient_soa_prerequisite`). PowerDNS replaces the SOA's data and keeps its
+  TTL, which BIND and Knot DNS take from the added RR; no UPDATE changes it there (the deletion of
+  the SOA rrset is ignored), so `SoaField::Ttl` is withheld from `soa_fields`.
 - `apex_ns_replacements`: a disjoint replacement and back, and an NS RR another writer adds after
   the read (`PreconditionFailed`, nothing written), on all three. Knot DNS answers NOERROR to an NS
   RR the apex holds added again with another TTL and keeps the TTL (BIND and PowerDNS take it), so a
@@ -1262,11 +1261,14 @@ the RFCs; on 2026-12-09 the ignored tests of `tests/rfc2136_servers.rs` ran them
   and PowerDNS (the client refuses it before any request).
 
 PowerDNS runs there with `security-poll-suffix=` empty: by default it queries the system's resolver
-for its security status when it starts. Not run: a server that serves another SOA than it stores
-(PowerDNS with `SOA-EDIT`, BIND with inline signing; the review's N7), for which `soa.rs` says what
-the client sends. Decision 147 (3) offered the kept reading ahead of the runs; the runs now hold
-every form it offers, so decision 139's condition is met for RFC 2136 as for the other kept clients
-(decision 149).
+for its security status when it starts. `pdns_soa_edit` (after the second review of 0.5.0, M1):
+PowerDNS with `SOA-EDIT` `INCEPTION-INCREMENT` serves another serial than it stores while the stored
+one is below the date form, and fails the prerequisite on the served SOA (`Conflict`, nothing
+written); an update without the prerequisite overwrites an SOA another writer stored in between,
+which is why the client sends none. Not run: BIND with inline signing (inferred to fail the
+prerequisite the same way). Decision 147 (3) offered the kept reading ahead of the runs; the runs
+now hold every form it offers, so decision 139's condition is met for RFC 2136 as for the other kept
+clients (decision 149).
 
 **47.** **Apex probes in a throwaway zone** at Cloudflare, Gcore, Yandex Cloud and DigitalOcean
 (item 7; section 12.5). Each client's SOA and apex NS code (Gcore's in `gcore_shared/soa.rs`) or

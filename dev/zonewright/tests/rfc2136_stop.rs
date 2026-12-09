@@ -255,10 +255,8 @@ async fn apex(client: &impl Provider, op: &Apex) -> Result<(), Error> {
     }
 }
 
-/// A mock whose zone holds an SOA and two NS records at its apex. `replaced`: the SOA was then
-/// replaced by an UPDATE, so that the mock, as PowerDNS 4.9.20, fails the next value prerequisite
-/// on it (`Control::lenient_soa_prerequisite`), and the requests are forgotten.
-async fn apex_setup(replaced: bool) -> (Rfc2136Mock, Rfc2136) {
+/// A mock whose zone holds an SOA and two NS records at its apex.
+async fn apex_setup() -> (Rfc2136Mock, Rfc2136) {
     let (mock, client) = setup().await;
     mock.control().add_record(apex_record(
         RecordType::SOA,
@@ -268,26 +266,16 @@ async fn apex_setup(replaced: bool) -> (Rfc2136Mock, Rfc2136) {
         mock.control()
             .add_record(apex_record(RecordType::NS, target));
     }
-    if replaced {
-        let retry = SoaFields {
-            retry: Some(1800),
-            ..SoaFields::default()
-        };
-        client.update_soa(&zone(), &retry).await.unwrap();
-        mock.control().clear_calls();
-    }
     (mock, client)
 }
 
-/// An update of the SOA (a query, one conditional UPDATE, the query after it), the same after an
-/// SOA replacement at a server that then fails the prerequisite (a query, the UPDATE answered
-/// NXRRSET, a query, the UPDATE without the prerequisite, the query after it), and a replacement
+/// An update of the SOA (a query, one conditional UPDATE, the query after it) and a replacement
 /// of the apex NS rrset (a query, one conditional UPDATE that adds before it deletes): a stop
 /// with each message in flight leaves the apex as before or after, an UPDATE in flight is not
 /// abandoned, and a repeat converges.
 #[tokio::test]
 async fn rfc2136_apex_writes_stop_at_every_safe_point() {
-    let (_mock, client) = apex_setup(false).await;
+    let (_mock, client) = apex_setup().await;
     let from = client
         .get_rrset(&zone(), &zone(), RecordType::NS)
         .await
@@ -308,27 +296,15 @@ async fn rfc2136_apex_writes_stop_at_every_safe_point() {
         refresh: Some(7300),
         ..SoaFields::default()
     });
-    let soa_again = Apex::Soa(SoaFields {
-        refresh: Some(7300),
-        ..SoaFields::default()
-    });
-    for (label, replaced, op) in [
-        ("rfc2136 update_soa", false, soa),
-        (
-            "rfc2136 update_soa after a failed prerequisite",
-            true,
-            soa_again,
-        ),
-        ("rfc2136 apex NS", false, Apex::Ns(from, to)),
+    for (label, op) in [
+        ("rfc2136 update_soa", soa),
+        ("rfc2136 apex NS", Apex::Ns(from, to)),
     ] {
-        let (mock, client) = apex_setup(replaced).await;
+        let (mock, client) = apex_setup().await;
         let before = apex_held(&mock);
         apex(&client, &op).await.unwrap();
         let (after, n) = (apex_held(&mock), requests(&mock));
         assert_ne!(before, after, "{label}");
-        if replaced {
-            assert_eq!(n, 5, "{label}: query, UPDATE, query, UPDATE, query");
-        }
         // The UPDATE, once in flight, completes the call when nothing but its answer follows it.
         let calls = mock.control().calls();
         let completes_from = if calls.last().is_some_and(|c| c.op == Op::Update) {
@@ -343,7 +319,7 @@ async fn rfc2136_apex_writes_stop_at_every_safe_point() {
             completes_from,
         };
         for k in (0..n).map(Some).chain([None]) {
-            let (mock, client) = apex_setup(replaced).await;
+            let (mock, client) = apex_setup().await;
             let stop = StopSignal::new();
             match k {
                 Some(k) => fire_on(&mock, k, &stop),

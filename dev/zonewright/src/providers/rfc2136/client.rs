@@ -79,6 +79,14 @@ use super::wire::{Builder, TYPE_SOA, rcode};
 /// set can make the zone unreachable. A DS RRset is read and written at the name of a
 /// delegation, where a server answers for it from the parent side (RFC 4035 section 3.1.4.1).
 ///
+/// `update_soa` sends one UPDATE whose prerequisite names the SOA as read, and never sends it
+/// without that prerequisite. A server that fails the prerequisite although its SOA is unchanged
+/// gets nothing written, and the call is `Error::Conflict` with a hint. Observed with PowerDNS
+/// 4.9.20 (2026-12-09): with its default settings an `update_soa` right after another one fails
+/// so until a change of another record of the zone advances the serial; with the zone metadata
+/// `SOA-EDIT` it can serve another SOA than it stores, and `update_soa` then fails so until the
+/// two agree. BIND with inline signing is expected to fail it as well (not run).
+///
 /// TXT records can be read and written in the kept reading (`TxtBoundaries::Kept`): RDATA carries
 /// the character-strings themselves (RFC 1035 section 3.3.14), and the client sends and reads
 /// them as they are.
@@ -446,9 +454,9 @@ impl Provider for Rfc2136 {
     /// SOA rrset cannot, since PowerDNS 4.9.20 keeps it (`meta.rs`). Where the update names no
     /// serial, the new RR carries the serial as read plus one, since a server ignores an SOA
     /// whose serial is not greater; what the server does with the serial afterwards is its own
-    /// (`SoaSerial::Unknown`). A server that fails the prerequisite although its SOA is unchanged
-    /// (PowerDNS 4.9.20 after an SOA replacement) gets the update once more without it
-    /// (`soa.rs`).
+    /// (`SoaSerial::Unknown`). The update is never sent without the prerequisite: a server that
+    /// fails it although its SOA is unchanged (PowerDNS 4.9.20 after an SOA replacement, or with
+    /// `SOA-EDIT`) gets nothing written, and the call is `Error::Conflict` (`soa.rs`).
     async fn update_soa(&self, zone: &DomainName, update: &SoaFields) -> Result<SetOutcome, Error> {
         Call::update_soa(zone)
             .observe(self, || soa::update_soa(self, zone, update))

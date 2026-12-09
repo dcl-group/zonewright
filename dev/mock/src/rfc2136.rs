@@ -2151,8 +2151,9 @@ fn with_serial(rdata: &[u8], serial: u32) -> Option<Vec<u8>> {
 /// 4.9.20 were observed to do around it (2026-12-09, `tests/rfc2136_servers.rs`):
 ///
 /// - an update that changes the zone and does not replace its SOA advances the serial. BIND and
-///   Knot DNS add one; PowerDNS (by default) moves it to the date form `YYYYMMDDnn`, or adds one
-///   where that is not greater. The mock adds one. An update that replaces the SOA keeps the
+///   Knot DNS add one; PowerDNS (by default) moves it to the date form `YYYYMMDDnn` (seen from a
+///   serial below that form; what it does from a serial already at or above it was not run). The
+///   mock adds one. An update that replaces the SOA keeps the
 ///   serial it names, and one that changes nothing keeps the serial;
 /// - unless [`Control::lenient_soa_prerequisite`] is on, a value prerequisite on the SOA of a
 ///   zone that still holds the SOA an UPDATE wrote fails NXRRSET, as at PowerDNS.

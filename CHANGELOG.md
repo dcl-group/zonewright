@@ -278,12 +278,13 @@ where a bullet says observed, plain requests of a probe saw it:
   DS rrset at the name of a delegation is read and written as any other set. From the RFCs, and run
   on 2026-12-09 against local BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS 4.9.20
   (`tests/rfc2136_servers.rs`): every kept form, every SOA field offered, full and TTL-only apex NS
-  replacements and DS at a delegation agree on all three. PowerDNS fails a value prerequisite on the
-  SOA it serves once an UPDATE replaced that SOA; on such an NXRRSET the client reads the SOA again
-  and, when it is unchanged and the new SOA carries the serial as read plus one, sends the update
-  once more without the prerequisite, conditional on the serial alone; an update that names another
-  serial is `Error::Conflict` there, nothing written, since without the prerequisite it could
-  overwrite an SOA another writer wrote in between (decision 149). The ignored tests also record,
+  replacements and DS at a delegation agree on all three. The SOA update is never sent without its
+  prerequisite. PowerDNS fails a value prerequisite on the SOA it serves once an UPDATE replaced
+  that SOA, until another change of the zone advances the serial, and with the zone metadata
+  `SOA-EDIT` while it serves another serial than it stores; on such an NXRRSET the client reads the
+  SOA again and, when it is unchanged, answers `Error::Conflict` with a hint naming these causes,
+  nothing written (decision 149). At PowerDNS with its default settings a second `update_soa` in a
+  row is therefore `Conflict` until a record of the zone changes. The ignored tests also record,
   through `nsupdate`, what the servers do with updates the client never sends (SOA serials lower,
   equal or greater, a stale SOA prerequisite, deletes at the apex, DS at the apex), and start
   PowerDNS without its security poll, which queried the system's resolver. Knot DNS keeps the TTL of

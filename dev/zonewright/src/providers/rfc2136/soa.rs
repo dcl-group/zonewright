@@ -16,32 +16,39 @@
 //!   3.7). The prerequisite makes the server refuse the update when the SOA changed after the
 //!   read (NXRRSET, `Error::Conflict`); the layer then runs the update once more from the read
 //!   (`Preconditions::Atomic`). The update is sent exactly once (`Transport::send_once`), as
-//!   every write of the client.
-//! - a prerequisite the server fails although its SOA did not change: PowerDNS Authoritative
-//!   Server 4.9.20 answers NXRRSET to a value prerequisite naming the SOA it serves once an
-//!   UPDATE replaced that SOA, until an update of another record advances the serial (observed
-//!   on 2026-12-09 with `pdns-backend-sqlite3` 4.9.20, `tests/rfc2136_servers.rs`; its log says
-//!   "Failed PreRequisites check (RRs differ)", and the database holds the replaced SOA with the
-//!   trailing dots that a zone file loaded by `pdnsutil` and its own serial increase leave out).
-//!   RFC 2136 section 3.2.3 has the prerequisite hold: the RRs are equal. On NXRRSET the write
-//!   reads the SOA again; when the RDATA and the TTL are those read before, nothing changed, and
-//!   the update is sent once more without the prerequisite, but only when the new SOA carries the
-//!   serial as read plus one (the update names none, or names exactly that one). It is then
-//!   conditional on the serial alone (section 3.4.2.2): a server ignores the new SOA when the
-//!   zone's serial is not lower. Another writer's SOA that the server took after the second read
-//!   carries a serial greater than the read's, so at least the read's plus one, and the update is
-//!   ignored; BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS 4.9.20 also advance the serial with every
-//!   other change of the zone (observed on 2026-12-09), so a change of a record has the same
-//!   effect. The layer's read after the write reports such a no-op as `Error::Rejected`. An
-//!   update that names any other serial could be greater than another writer's SOA written in
-//!   that window of one round trip and overwrite it, so it is not sent without the prerequisite:
-//!   it is `Error::Conflict`, nothing written (the lead's choice, design section 11.3). When the
-//!   SOA read again differs, the NXRRSET is a change by another writer: `Error::Conflict`.
-//! - a server that answers queries with another SOA than it stores (PowerDNS with `SOA-EDIT`, BIND
-//!   with inline signing) fails every prerequisite naming the SOA as served; the path above then
-//!   sends the update with the served serial plus one, which such a server takes or ignores by its
-//!   own rule, and an update that names another serial is `Error::Conflict`. Not run against such
-//!   a server.
+//!   every write of the client, and never without its prerequisite.
+//! - a prerequisite the server fails although its SOA did not change. On NXRRSET the write reads
+//!   the SOA again. When it differs, another writer changed it: `Error::Conflict`, and the layer
+//!   runs the update once more from a new read. When the RDATA and the TTL are those read before,
+//!   the server failed a prerequisite that names the SOA it serves: `Error::Conflict` as well,
+//!   with a hint naming the likely causes, and nothing is written (the layer's run from a new read
+//!   meets the same refusal). Two such servers were observed on 2026-12-09
+//!   (`tests/rfc2136_servers.rs`):
+//!   - PowerDNS Authoritative Server 4.9.20 (`pdns-backend-sqlite3` 4.9.20) with its default
+//!     settings answers NXRRSET to a value prerequisite naming the SOA it serves once an UPDATE
+//!     replaced that SOA, until an update of another record advances the serial (its log says
+//!     "Failed PreRequisites check (RRs differ)", and the database holds the replaced SOA with
+//!     the trailing dots that a zone file loaded by `pdnsutil` and its own serial increase leave
+//!     out). RFC 2136 section 3.2.3 has the prerequisite hold: the RRs are equal. So an
+//!     `update_soa` right after another one fails there until a record of the zone changes.
+//!   - PowerDNS 4.9.20 with the zone metadata `SOA-EDIT` serves an SOA whose serial differs
+//!     from the stored one while the stored serial is below what `SOA-EDIT` computes, and checks
+//!     the prerequisite against the stored SOA, so `update_soa` fails there until the two agree
+//!     (`INCEPTION-INCREMENT`: the zone as loaded with serial 1, served as `2026120301`, refused;
+//!     after a record change moved the stored serial to the date form, served as stored, taken).
+//!     BIND with inline signing, which serves the signed zone's serial and applies UPDATE to the
+//!     raw zone, is expected to fail it as well (inferred, not run).
+//!
+//!   The update is not sent again without the prerequisite. Such a resend is conditional on the
+//!   serial alone (section 3.4.2.2), which does not protect another writer's SOA: at a server
+//!   that serves another SOA than it stores, an SOA another writer stored through UPDATE between
+//!   the second read and the resend was overwritten by the resend (observed on 2026-12-09 at
+//!   PowerDNS 4.9.20 with `SOA-EDIT` `INCEPTION-INCREMENT` and `INCEPTION-EPOCH`, signed and
+//!   unsigned, the client's former sequence sent by `nsupdate`; `pdns_soa_edit` in
+//!   `tests/rfc2136_servers.rs` repeats it), and a writer
+//!   outside UPDATE (an HTTP API, a zone reload) can store an SOA with the same or a lower serial
+//!   at any server. Hard rule 2 and `Preconditions::Atomic` hold only with the prerequisite
+//!   (design section 11.3, decision 149).
 //!
 //! Who moves the serial is the server's (`SoaSerial::Unknown`). BIND 9.20.30 and Knot DNS 3.4.6
 //! add one, and PowerDNS 4.9.20 moves it to the date form `YYYYMMDDnn` (its default
@@ -162,31 +169,22 @@ impl SoaBackend for Rfc2136 {
         match self.send_update(zone, zone, message, false).await {
             Err(conflict @ Error::Conflict { .. }) => {
                 // NXRRSET, or YXRRSET, which no server was seen to answer here: whether the SOA
-                // changed (module documentation; PowerDNS 4.9.20, observed on 2026-12-09).
+                // changed (module documentation). Nothing is sent without the prerequisite.
                 let (fields, now) = self.read_soa(zone).await?;
                 if now.rdata != context.rdata || fields.ttl != current.ttl {
                     return Err(conflict);
                 }
-                // Without the prerequisite only the serial guards the write: a serial of the read
-                // plus one is never greater than that of an SOA another writer wrote in between,
-                // which the server took because its serial was greater than the read's; any other
-                // named serial could be, and would overwrite that SOA (module documentation).
-                if Some(serial) != current.serial.map(|read| read.wrapping_add(1)) {
-                    return Err(Error::Conflict {
-                        detail: Detail::constant(
-                            "the server failed the prerequisite on the SOA as read although a new \
-                             read finds it unchanged (PowerDNS does so once an UPDATE replaced \
-                             the SOA); an update that names a serial other than the read's plus \
-                             one is not sent without the prerequisite: name no serial, or change \
-                             a record of the zone first, which makes the server advance the serial",
-                        ),
-                        maybe_applied: false,
-                    });
-                }
-                // The transport's check before the request is the safe point of a stop here.
-                let mut message = Builder::update(zone);
-                message.add(zone, TYPE_SOA, ttl, &rdata)?;
-                self.send_update(zone, zone, message, false).await
+                Err(Error::Conflict {
+                    detail: Detail::constant(
+                        "the server failed the prerequisite on the SOA as read although a new read \
+                         finds it unchanged, and the update is not sent without it; nothing was \
+                         written. Likely causes: the server serves another SOA than it stores \
+                         (PowerDNS with SOA-EDIT, BIND with inline signing), or it does not match \
+                         a prerequisite on an SOA an UPDATE wrote (PowerDNS, until another change \
+                         of the zone advances the serial; change a record of the zone first)",
+                    ),
+                    maybe_applied: false,
+                })
             }
             result => result,
         }

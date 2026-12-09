@@ -6843,10 +6843,12 @@ async fn rfc2136_update_soa_read_back() {
 /// across the wrap of 2^32; a named one equal to the one read is no change and the update
 /// carries the serial read plus one; one exactly 2^31 away or smaller is refused after the
 /// read. An SOA changed by another writer between the read and the write fails the
-/// prerequisite, and the update runs once more from the read.
+/// prerequisite, and the update runs once more from the read. The mock matches the prerequisite
+/// on an SOA an UPDATE wrote, as BIND and Knot DNS do.
 #[tokio::test]
 async fn rfc2136_update_soa_serial_rules() {
     let (mock, client) = setup().await;
+    mock.control().lenient_soa_prerequisite(true);
     seed_apex(&mock, 0xffff_fff0);
     let serial = |serial: u32| SoaFields {
         serial: Some(serial),
@@ -6910,12 +6912,12 @@ async fn rfc2136_update_soa_serial_rules() {
 
 /// A server that fails the prerequisite on the SOA it serves once an UPDATE replaced it, as
 /// PowerDNS 4.9.20 does (observed on 2026-12-09, `tests/rfc2136_servers.rs`; the mock's default):
-/// the second update reads the SOA again, finds it as read, and sends the update without the
-/// prerequisite, but only with the serial as read plus one: an update that names another serial
-/// is `Conflict`, nothing written. A record change advances the serial, after which the
-/// prerequisite holds again.
-/// An SOA another writer changed is still a conflict, and the update runs once more from a new
-/// read.
+/// the second update reads the SOA again, finds it as read, and answers `Conflict` with nothing
+/// written; the update is never sent without its prerequisite (design section 11.3, decision
+/// 149). The layer runs it once more from a new read, which meets the same refusal; a named
+/// serial changes nothing. A record change advances the serial, after which the prerequisite
+/// holds again. An SOA another writer changed is still a conflict, and the update runs once more
+/// from a new read.
 #[tokio::test]
 async fn rfc2136_update_soa_after_a_prerequisite_the_server_fails() {
     let (mock, client) = setup().await;
@@ -6929,58 +6931,49 @@ async fn rfc2136_update_soa_after_a_prerequisite_the_server_fails() {
         SetOutcome::Replaced
     );
     assert_eq!(stored_soa(&mock).0.serial, 101);
-    mock.control().clear_calls();
-    assert_eq!(
-        update_soa(&client, &refresh(7202)).await.unwrap(),
-        SetOutcome::Replaced
-    );
-    let (soa, _) = stored_soa(&mock);
-    assert_eq!((soa.serial, soa.refresh), (102, 7202));
-    // Read, the UPDATE the server fails, read again, the UPDATE without the prerequisite, read
-    // back.
-    assert_eq!(
-        ops_without_probes(&mock),
-        [Op::Query, Op::Update, Op::Query, Op::Update, Op::Query]
-    );
-    let calls = update_calls(&mock);
-    assert_eq!(calls[0].rcode, Some(NXRRSET));
-    assert_eq!(calls[0].prereqs.len(), 1);
-    assert!(calls[1].prereqs.is_empty());
-    assert_eq!(calls[1].updates, calls[0].updates);
-    assert_eq!(calls[1].rcode, Some(NOERROR));
-
-    // A named serial other than the read's plus one is not sent without the prerequisite: it
-    // could be greater than another writer's SOA written in between (design section 11.3). The
-    // layer runs the update once more from a new read, and the conflict stands; nothing is
-    // written. The read's plus one, named, goes through as above.
-    mock.control().clear_calls();
-    let named = SoaFields {
-        refresh: Some(7204),
-        serial: Some(110),
-        ..SoaFields::default()
-    };
-    let err = update_soa(&client, &named).await.unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Conflict, "{err:?}");
-    assert!(!err.maybe_applied());
-    let calls = update_calls(&mock);
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    assert!(calls.iter().all(|call| call.prereqs.len() == 1));
-    assert!(calls.iter().all(|call| call.rcode == Some(NXRRSET)));
-    let (soa, _) = stored_soa(&mock);
-    assert_eq!((soa.serial, soa.refresh), (102, 7202));
-    mock.control().clear_calls();
-    let next = SoaFields {
-        refresh: Some(7204),
-        serial: Some(103),
-        ..SoaFields::default()
-    };
-    assert_eq!(
-        update_soa(&client, &next).await.unwrap(),
-        SetOutcome::Replaced
-    );
-    assert_eq!(updates(&mock), 2);
-    let (soa, _) = stored_soa(&mock);
-    assert_eq!((soa.serial, soa.refresh), (103, 7204));
+    for update in [
+        refresh(7202),
+        SoaFields {
+            refresh: Some(7202),
+            serial: Some(102),
+            ..SoaFields::default()
+        },
+        SoaFields {
+            refresh: Some(7202),
+            serial: Some(110),
+            ..SoaFields::default()
+        },
+    ] {
+        mock.control().clear_calls();
+        let err = update_soa(&client, &update).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Conflict, "{update:?}: {err:?}");
+        assert!(!err.maybe_applied(), "{update:?}");
+        assert!(
+            err.detail().unwrap().as_str().contains("SOA-EDIT"),
+            "{update:?}: {err}"
+        );
+        // Read, the UPDATE the server fails, read again; once more from a new read.
+        assert_eq!(
+            ops_without_probes(&mock),
+            [
+                Op::Query,
+                Op::Update,
+                Op::Query,
+                Op::Query,
+                Op::Update,
+                Op::Query
+            ],
+            "{update:?}"
+        );
+        let calls = update_calls(&mock);
+        assert!(
+            calls.iter().all(|call| call.prereqs.len() == 1),
+            "{calls:?}"
+        );
+        assert!(calls.iter().all(|call| call.rcode == Some(NXRRSET)));
+        let (soa, _) = stored_soa(&mock);
+        assert_eq!((soa.serial, soa.refresh), (101, 7201), "{update:?}");
+    }
 
     // A record change advances the serial: the prerequisite holds again.
     set(
@@ -6990,14 +6983,14 @@ async fn rfc2136_update_soa_after_a_prerequisite_the_server_fails() {
     )
     .await
     .unwrap();
-    assert_eq!(stored_soa(&mock).0.serial, 104);
+    assert_eq!(stored_soa(&mock).0.serial, 102);
     mock.control().clear_calls();
     assert_eq!(
         update_soa(&client, &refresh(7203)).await.unwrap(),
         SetOutcome::Replaced
     );
     assert_eq!(updates(&mock), 1);
-    assert_eq!(stored_soa(&mock).0.serial, 105);
+    assert_eq!(stored_soa(&mock).0.serial, 103);
 
     // Another writer changes the SOA between the read and the write: the second read differs,
     // the conflict stands, and the layer runs the update once more from a new read.
@@ -7030,6 +7023,57 @@ async fn rfc2136_update_soa_after_a_prerequisite_the_server_fails() {
     );
     let (soa, _) = stored_soa(&mock);
     assert_eq!((soa.serial, soa.retry, soa.refresh), (151, 1800, 3000));
+}
+
+/// The window the review of 0.5.0 named (M1): at a server that fails the prerequisite on an SOA it
+/// holds unchanged, another writer outside UPDATE stores an SOA that keeps the serial (REFRESH
+/// 2222) after the client's second read and before its next write attempt. No UPDATE without the
+/// prerequisite is ever sent, so that SOA is not overwritten: the layer's run from a new read
+/// fails its prerequisite on it and reads it changed, `Conflict`, nothing written; the other
+/// writer's SOA stands. A write the client sent without the prerequisite in that window would
+/// have replaced it, since its serial is greater.
+#[tokio::test]
+async fn rfc2136_update_soa_keeps_a_soa_written_after_the_second_read() {
+    let (mock, client) = setup().await;
+    seed_apex(&mock, 100);
+    let refresh = |refresh: u32| SoaFields {
+        refresh: Some(refresh),
+        ..SoaFields::default()
+    };
+    assert_eq!(
+        update_soa(&client, &refresh(7201)).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    let foreign = mock_record(
+        "example.org",
+        RecordType::SOA,
+        3600,
+        "ns1.example.org. admin.example.org. 101 2222 1800 1209600 300",
+    );
+    // The first write is failed by the server (the SOA an UPDATE wrote); its hook queues the
+    // other writer's change for the next write, which is the layer's run from a new read. The
+    // change lands after that read: the next attempt's prerequisite names what the client read.
+    let control = mock.control().clone();
+    mock.control().push(Fault::on_write().run(move || {
+        control.push(
+            Fault::on_write()
+                .foreign_delete("example.org.", RecordType::SOA.code().unwrap())
+                .foreign_record(foreign.clone()),
+        );
+    }));
+    mock.control().clear_calls();
+    let err = update_soa(&client, &refresh(7202)).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Conflict, "{err:?}");
+    assert!(!err.maybe_applied());
+    let calls = update_calls(&mock);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls.iter().all(|call| call.prereqs.len() == 1),
+        "{calls:?}"
+    );
+    assert!(calls.iter().all(|call| call.rcode == Some(NXRRSET)));
+    let (soa, _) = stored_soa(&mock);
+    assert_eq!((soa.serial, soa.refresh), (101, 2222));
 }
 
 /// A new TTL for the apex NS rrset while one of its records stays is refused after the read and
@@ -7211,10 +7255,13 @@ async fn rfc2136_apex_ns_replace_is_exact() {
 
 /// The apex steps of `tests/common/apex.rs` (the local-server runs use the same function) hold
 /// against the mock, every step taken, and the restore of the live helpers puts back what a body
-/// that stopped half-way changed (`common::apex::twin`).
+/// that stopped half-way changed (`common::apex::twin`). The mock matches the prerequisite on an
+/// SOA an UPDATE wrote, as BIND and Knot DNS do; what the client does at a server that does not
+/// is `rfc2136_update_soa_after_a_prerequisite_the_server_fails`.
 #[tokio::test]
 async fn rfc2136_apex_steps_hold_against_the_mock() {
     let (mock, client) = setup().await;
+    mock.control().lenient_soa_prerequisite(true);
     seed_apex(&mock, 2_026_120_901);
     let control = mock.control();
     common::apex::twin(&client, &zone(), move || control.calls().len()).await;
