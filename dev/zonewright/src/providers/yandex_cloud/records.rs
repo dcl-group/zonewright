@@ -186,11 +186,13 @@
 //!   servers): `"a" "" "b"` was listed as sent and served as the strings `a`, ``, `b`; one quoted
 //!   string of exactly 255 octets was listed as sent and served as one string; and the two
 //!   elements `"ab"` and `"a" "b"` in one set, one joined value in two cuts, were taken (no
-//!   duplicate refusal), listed in that order and served as two records. So an empty string
-//!   between two others is sent, and so is a new element whose joined value another element of
-//!   the set holds in other cuts. An empty string first or last among several, or two in a row,
-//!   was not seen and is not sent ([`kept_form_seen`]). An element over 1024 characters is not
-//!   sent ([`write_content`]).
+//!   duplicate refusal), listed in that order and served as two records. So the form of three
+//!   strings with an empty one between two that are not empty is sent, and so is a new element
+//!   whose joined value another element of the set holds in other cuts. Every other form with an
+//!   empty string beside others (first or last, two in a row, or two or more strings around one,
+//!   such as `"a" "" "b" "" "c"` or `"a" "b" "" "c"`) was not seen and is not sent
+//!   ([`kept_form_seen`]; decision 149 (7)). An element over 1024 characters is not sent
+//!   ([`write_content`]).
 //!
 //! # Attributes the model does not carry
 //!
@@ -343,23 +345,19 @@ pub(super) fn read_content_with(
 }
 
 /// A TXT value of the kept reading is sent only in a form seen at the API (module
-/// documentation, "TXT records in the kept reading"): an empty string beside other strings only
-/// between two strings that are not empty. One empty string alone is the joined reading's form
-/// of the empty value and passes, and so does every other type and the joined reading (whose
-/// canonical form never has an empty string beside others).
+/// documentation, "TXT records in the kept reading"; decision 149 (7)): strings that are not
+/// empty, or the one form seen with an empty string beside others, three strings with the empty
+/// one in the middle (`"a" "" "b"`). One empty string alone is the joined reading's form of the
+/// empty value and passes, and so does every other type and the joined reading (whose canonical
+/// form never has an empty string beside others).
 fn kept_form_seen(rtype: RecordType, data: &RecordData) -> bool {
     if rtype != RecordType::TXT {
         return true;
     }
-    CharacterStrings::from_data(data).is_ok_and(|kept| {
-        let strings = kept.strings();
-        strings.len() == 1
-            || strings.iter().enumerate().all(|(at, string)| {
-                !string.is_empty()
-                    || (at > 0
-                        && strings.get(at - 1).is_some_and(|before| !before.is_empty())
-                        && strings.get(at + 1).is_some_and(|after| !after.is_empty()))
-            })
+    CharacterStrings::from_data(data).is_ok_and(|kept| match kept.strings() {
+        [_] => true,
+        [a, empty, b] if empty.is_empty() => !a.is_empty() && !b.is_empty(),
+        strings => strings.iter().all(|string| !string.is_empty()),
     })
 }
 
@@ -727,15 +725,16 @@ mod tests {
             .unwrap()
     }
 
-    /// The kept forms seen on 2026-12-09 are sent; an empty string first or last among several,
-    /// or two in a row, is not.
+    /// The kept forms seen on 2026-12-09 are sent; every other form with an empty string beside
+    /// others is not.
     #[test]
     fn kept_forms_not_seen_are_not_sent() {
         let txt = RecordType::TXT;
         assert!(kept_form_seen(txt, &kept(&[b""])));
         assert!(kept_form_seen(txt, &kept(&[b"a", b"b"])));
         assert!(kept_form_seen(txt, &kept(&[b"a", b"", b"b"])));
-        assert!(kept_form_seen(txt, &kept(&[b"a", b"", b"b", b"", b"c"])));
+        assert!(!kept_form_seen(txt, &kept(&[b"a", b"", b"b", b"", b"c"])));
+        assert!(!kept_form_seen(txt, &kept(&[b"a", b"b", b"", b"c"])));
         assert!(kept_form_seen(txt, &kept(&[&[b'x'; 255]])));
         assert!(kept_form_seen(txt, &kept(&[&[b'x'; 255], b"y"])));
         assert!(!kept_form_seen(txt, &kept(&[b"", b"x"])));

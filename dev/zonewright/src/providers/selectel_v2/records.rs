@@ -164,15 +164,18 @@
 //!
 //! - Reading ([`read_content_with`]): content is read in the provider reading with its strings
 //!   kept; a listed string longer than 255 octets (another writer's, or one written before) reads
-//!   as its cuts of 255 octets, as the name servers were seen to serve it. Unquoted content is
-//!   non-canonical data, as in the joined reading.
+//!   as its cuts of 255 octets, as the name servers were seen to serve it. Unquoted content, and
+//!   strings of a form not seen at the API ([`kept_form_seen`]), are non-canonical data, since
+//!   how the name servers serve them was not seen.
 //! - Writing: canonical text of the kept reading is quoted strings separated by one space (the
 //!   API refuses two spaces between strings, observed on 2026-12-08, and `"a""b"`, observed on
-//!   2026-12-06), so it is sent as it is, each string as written: an empty string first or
-//!   between two others, strings of 255 octets alone or in a row, and a space at the end of a
-//!   string, each seen on 2026-12-09. A form not seen at the API is not sent
-//!   ([`kept_form_seen`]): an empty string last among several, or two empty strings in a row. An
-//!   rrset that holds such a record already keeps it, written back exactly as read.
+//!   2026-12-06), so it is sent as it is, each string as written: strings that are not empty, of
+//!   255 octets alone or in a row, a space at the end of a string, and the two forms with an
+//!   empty string seen on 2026-12-09, `"" "x"` and `"a" "" "b"`. Every other form with an empty
+//!   string beside others (last, two in a row, or with more strings around it, such as
+//!   `"" "a" "b"` or `"a" "" "b" "" "c"`) was not seen and is not sent ([`kept_form_seen`];
+//!   decision 149 (7)). An rrset that holds such a record already keeps it, written back exactly
+//!   as read.
 //!
 //! # Disabled records and attributes the model does not carry
 //!
@@ -272,28 +275,33 @@ pub(super) fn read_content_with(
 
 /// TXT content in the kept reading (module documentation, "TXT records in the kept reading"):
 /// quoted strings in the provider reading, each kept; a string longer than 255 octets as its
-/// cuts of 255 octets. Unquoted content, and content the provider reading refuses, is
-/// non-canonical data.
+/// cuts of 255 octets. Unquoted content, content the provider reading refuses, and strings of a
+/// form not seen at the API ([`kept_form_seen`]) are non-canonical data.
 // Observed against the live API of Selectel on 2026-12-06 (creates of TXT rrsets, the listing,
 // and the answers of the zone's name servers): `"a" "b"` listed byte for byte and served as two
 // strings; one quoted string of 300 octets listed as one string and served as two strings of
 // 255 and 45 octets; `"<255>" "<45>"` listed and served as written; `""` served as one empty
 // string. Observed against the live API of Selectel on 2026-12-09 (a probe of plain requests,
 // the same steps): `"a" "" "b"`, `"" "x"`, `"<255>"` alone, `"<255>" "<255>" "x"` and `"a " "b"`
-// were each listed byte for byte and served string for string, so an empty string between or
-// before others is read as one empty string (one after the others, not seen, is read alike).
+// were each listed byte for byte and served string for string, so an empty string in those two
+// forms is read as one empty string; an empty string in any other form was not seen served.
 pub(super) fn read_txt_kept(content: &str) -> RecordData {
     if !content.trim_start().starts_with('"') {
         return RecordData::non_canonical(content);
     }
     let read =
         RecordData::from_provider_kept(RecordType::TXT, content, None, TxtDialect::Presentation);
-    if read.is_canonical() {
-        return read;
+    let read = if read.is_canonical() {
+        read
+    } else {
+        served_cuts(content)
+            .and_then(|strings| strings.to_data().ok())
+            .unwrap_or(read)
+    };
+    if read.is_canonical() && !kept_form_seen(RecordType::TXT, &read) {
+        return RecordData::non_canonical(content);
     }
-    served_cuts(content)
-        .and_then(|strings| strings.to_data().ok())
-        .unwrap_or(read)
+    read
 }
 
 /// The strings the name servers serve for quoted content whose strings may be longer than 255
@@ -335,21 +343,21 @@ fn closing_quote(text: &str) -> Option<usize> {
     None
 }
 
-/// A TXT value of the kept reading is sent only in a form seen at the API (module
-/// documentation, "TXT records in the kept reading"): an empty string beside other strings only
-/// where a string that is not empty follows it (first, or between two others). One empty string
-/// alone is the joined reading's form of the empty value and passes, and so does every other
-/// type and the joined reading (whose canonical form never has an empty string beside others).
+/// A TXT value of the kept reading is sent, and read as canonical, only in a form seen at the
+/// API (module documentation, "TXT records in the kept reading"; decision 149 (7)): strings that
+/// are not empty, or one of the two forms seen with an empty string beside others, `"" "x"` and
+/// `"a" "" "b"`. One empty string alone is the joined reading's form of the empty value and
+/// passes, and so does every other type and the joined reading (whose canonical form never has
+/// an empty string beside others).
 fn kept_form_seen(rtype: RecordType, data: &RecordData) -> bool {
     if rtype != RecordType::TXT {
         return true;
     }
-    CharacterStrings::from_data(data).is_ok_and(|kept| {
-        let strings = kept.strings();
-        strings.len() == 1
-            || strings.iter().enumerate().all(|(at, string)| {
-                !string.is_empty() || strings.get(at + 1).is_some_and(|next| !next.is_empty())
-            })
+    CharacterStrings::from_data(data).is_ok_and(|kept| match kept.strings() {
+        [_] => true,
+        [empty, x] if empty.is_empty() => !x.is_empty(),
+        [a, empty, b] if empty.is_empty() => !a.is_empty() && !b.is_empty(),
+        strings => strings.iter().all(|string| !string.is_empty()),
     })
 }
 
@@ -793,6 +801,14 @@ mod tests {
             kept(&[b"in\"ner", b"\xc3\xa9"])
         );
         assert_eq!(read_txt_kept(r#""""#), kept(&[b""]));
+        assert_eq!(read_txt_kept(r#""" "x""#), kept(&[b"", b"x"]));
+        assert_eq!(read_txt_kept(r#""a" "" "b""#), kept(&[b"a", b"", b"b"]));
+        // Forms with an empty string not seen served: non-canonical data, as listed.
+        for raw in [r#""x" """#, r#""a" "" "" "b""#, r#""a" "" "b" "" "c""#] {
+            let read = read_txt_kept(raw);
+            assert!(!read.is_canonical(), "{raw}");
+            assert_eq!(read.as_str(), raw);
+        }
         let long = "x".repeat(300);
         assert_eq!(
             read_txt_kept(&format!("\"{long}\" \"y\"")),
@@ -815,8 +831,8 @@ mod tests {
         );
     }
 
-    /// An empty string last among several, or two in a row, is not sent; the forms seen on
-    /// 2026-12-09 and every other kept form are, as canonical text.
+    /// Every form with an empty string beside others but the two seen on 2026-12-09 is not
+    /// sent; those two and every form without an empty string are, as canonical text.
     #[test]
     fn kept_forms_not_seen_are_not_sent() {
         assert!(kept_form_seen(RecordType::TXT, &kept(&[b"a", b"b"])));
@@ -839,6 +855,15 @@ mod tests {
             &kept(&[b"a", b"", b"", b"b"])
         ));
         assert!(!kept_form_seen(RecordType::TXT, &kept(&[b"", b""])));
+        assert!(!kept_form_seen(RecordType::TXT, &kept(&[b"", b"a", b"b"])));
+        assert!(!kept_form_seen(
+            RecordType::TXT,
+            &kept(&[b"a", b"", b"b", b"", b"c"])
+        ));
+        assert!(!kept_form_seen(
+            RecordType::TXT,
+            &kept(&[b"a", b"b", b"", b"c"])
+        ));
         assert_eq!(
             write_content(RecordType::TXT, &kept(&[b"a", b"b"])).as_deref(),
             Some(r#""a" "b""#)

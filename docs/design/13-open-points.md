@@ -1191,31 +1191,33 @@ it as non-canonical).
 Selectel v2, probe of 2026-12-09 (plain requests, each form at a name of its own, read by its
 identifier, listed and asked at the zone's four name servers): `"a" "" "b"`, `"" "x"`, one string of
 255 alone, `"<255>" "<255>" "x"` and `"a " "b"` were taken, listed byte for byte and served string
-for string. The client writes them since; still not observed and refused: an empty string last among
-several (`"x" ""`) and two empty strings in a row. Yandex Cloud, probe of the same day (plain
-requests, `getRecordSet`, the listing, both name servers): `"a" "" "b"` and one quoted string of
-exactly 255 were taken, listed as sent and served as written; one quoted string of 256 was stored
-cut, 255 and 1, and served so; `"ab"` with `"a" "b"` in one `data` list was taken, listed in that
-order and served as two records (the duplicate rule compares strings, not joined values). The client
-writes the first and the pair since (its refusal of the pair is gone); a kept string over 255 is
-never written. Still not observed and refused there: an empty string first or last among several,
-and two in a row.
+for string. The client writes them since; still not observed and refused, and read as non-canonical
+data: every other form with an empty string beside others, `"x" ""`, two in a row and more strings
+around one included (decision 149 (7), narrowed after the second review of 0.5.0). Yandex Cloud,
+probe of the same day (plain requests, `getRecordSet`, the listing, both name servers): `"a" "" "b"`
+and one quoted string of exactly 255 were taken, listed as sent and served as written; one quoted
+string of 256 was stored cut, 255 and 1, and served so; `"ab"` with `"a" "b"` in one `data` list was
+taken, listed in that order and served as two records (the duplicate rule compares strings, not
+joined values). The client writes the first and the pair since (its refusal of the pair is gone); a
+kept string over 255 is never written. Still not observed and refused there: every other form with
+an empty string beside others (decision 149 (7)).
 
 Cloudflare, probe of 2026-12-09 (plain requests, read by identifier, listed, both name servers):
 `"a" "" "b"` was taken, listed and served as three strings; `"a""b"` was stored and listed as
 `"a" "b"` and served as two strings; UTF-8 in two strings of 254 and 46 octets was listed with
 `\DDD` escapes, cuts kept, and served so; unquoted content of 300 octets was listed as one word and
-served as 255 and 45. The client writes an empty string between two others since, and reads listed
-unquoted content over 255 in cuts of 255. Porkbun, probe of the same day: `"a" "" "b"` and three
-strings of 255 were taken, listed as sent and served string by string; `"a""b"` was listed verbatim
-and served as two strings. The client writes the first two since and reads all three so. nic.ru,
-probe of the same day (four records committed, listed and asked at the five name servers): every
-record was listed as sent, and 255 + 255 + `x`, 254 + `x` and `x` + 255 were served cut otherwise
-(255, `""`, 252, `aaa`, `x`; 254, `" "`, `x`; `x`, 251, 4), one string of 510 as 255 + 255. With the
-earlier observations, every served form is the strings joined by `" "` and cut into quoted pieces of
-255 octets (section 11.3), so the client writes and reads as listed only a record whose text is at
-most 254 octets, and reads one listed string over 255 octets of ASCII in cuts of 255. What these
-probes left open is item 60.
+served as 255 and 45. The client writes `"a" "" "b"` since (no other form with an empty string,
+decision 149 (7)), and reads listed unquoted content over 255 in cuts of 255. Porkbun, probe of the
+same day: `"a" "" "b"` and three strings of 255 were taken, listed as sent and served string by
+string; `"a""b"` was listed verbatim and served as two strings. The client writes the first two
+since and reads all three so. nic.ru, probe of the same day (four records committed, listed and
+asked at the five name servers): every record was listed as sent, and 255 + 255 + `x`, 254 + `x` and
+`x` + 255 were served cut otherwise (255, `""`, 252, `aaa`, `x`; 254, `" "`, `x`; `x`, 251, 4), one
+string of 510 as 255 + 255. With the earlier observations, every served form is the strings joined
+by `" "` and cut into quoted pieces of 255 octets (section 11.3). The client writes and reads as
+listed only the forms seen served so (decision 149 (8), narrowed after the second review of 0.5.0):
+one string of at most 254 octets of text and two strings of at most 19, and reads one listed string
+over 255 octets of ASCII in cuts of 255. What these probes left open is item 60.
 
 **46.** **RFC 2136 extras against local servers: settled in the code on 2026-12-09** (decision 147).
 Kept TXT, `get_soa`, `update_soa`, the apex NS replacement and DS at a delegation were offered from
@@ -1490,19 +1492,21 @@ Cloudflare: any SOA field taken (the account is Free; every change within the bo
 whether a paid plan takes each field and whether `soa.ttl` then becomes the served SOA TTL, so
 `get_soa` and `update_soa` stay not offered; whether the apex NS record would be served later than
 15 s after its create. At Cloudflare and Porkbun: an empty string first or last in a kept record
-(`"" "x"`, `"x" ""`), refused before any write and read as non-canonical data; two records of one
-joined value in other strings in one set, refused before any write. At nic.ru: kept records whose
-text (the strings joined by `" "`) is between 20 and 254 octets, served as listed by the rule that
-gives every observation but not tried; a string with a quote or a backslash near the limit, and one
-string over 255 octets outside ASCII (whether the cut counts octets or characters); and, by the same
-rule, the joined reading: a value the client writes in strings that are not all of 255 octets (a cut
-moved back for a space or a character of several octets) gives a record text in which a cut can fall
-inside a `" "`, which the name servers would serve with a space added or the strings broken (as
-254 + `x` was served with a string of one space); the joined writes of 2026-12-08 that were served
-in full used cuts of exactly 255, where the rule keeps every `" "` whole. A live run of such a value
-decides whether the joined writer must cut at exactly 255 octets. At reg.ru: which values of
-`minimum_ttl` the API applies beyond `1h`, `2h` and `3h` (and `1d` for `ttl`), `4h` answered
-`success` and dropped; whether a change of a record moves the serial.
+(`"" "x"`, `"x" ""`), refused before any write and read as non-canonical data, and two in a row or
+with more strings around one, refused before any write; two records of one joined value in other
+strings in one set, refused before any write. At nic.ru: kept records of two strings whose text
+(joined by `" "`) is between 20 and 254 octets, and of three strings or more, served as listed by
+the rule that gives every observation but not tried, so refused (decision 149 (8)); a string with a
+quote or a backslash near the limit, and one string over 255 octets outside ASCII (whether the cut
+counts octets or characters); and, by the same rule, the joined reading: a value the client writes
+in strings that are not all of 255 octets (a cut moved back for a space or a character of several
+octets) gives a record text in which a cut can fall inside a `" "`, which the name servers would
+serve with a space added or the strings broken (as 254 + `x` was served with a string of one space);
+the joined writes of 2026-12-08 that were served in full used cuts of exactly 255, where the rule
+keeps every `" "` whole. A live run of such a value decides whether the joined writer must cut at
+exactly 255 octets. At reg.ru: which values of `minimum_ttl` the API applies beyond `1h`, `2h` and
+`3h` (and `1d` for `ttl`), `4h` answered `success` and dropped; whether a change of a record moves
+the serial.
 
 #### Open: needs the maintainer's decision
 

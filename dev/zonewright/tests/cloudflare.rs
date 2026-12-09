@@ -6522,10 +6522,11 @@ async fn cloudflare_kept_txt_round_trip() {
     assert!(mock.control().records_of(REC, "TXT").is_empty());
 }
 
-/// A kept record whose first or last string is empty, alone or beside others, is refused after
-/// the read and before any write: the API refuses empty content (code 9007, observed on
-/// 2026-12-07), and an empty string first or last beside others was not tried (an empty string
-/// between two others is written, [`cloudflare_kept_txt_empty_string_between_others`]). A kept
+/// A kept record with an empty string in any form but `"a" "" "b"` (decision 149 (7)) is refused
+/// after the read and before any write: the API refuses empty content (code 9007, observed on
+/// 2026-12-07), and an empty string first or last beside others, two in a row, or with more
+/// strings around it was not tried (`"a" "" "b"` is written,
+/// [`cloudflare_kept_txt_empty_string_between_others`]). A kept
 /// `Expect::Matches` against a joined write is `InvalidInput` before any request.
 #[tokio::test]
 async fn cloudflare_kept_txt_refuses_unseen_forms() {
@@ -6535,6 +6536,9 @@ async fn cloudflare_kept_txt_refuses_unseen_forms() {
         &[&[b"a"], &[b"", b"x"]],
         &[&[b"x", b""]],
         &[&[b"", b"", b"x"]],
+        &[&[b"a", b"", b"", b"b"]],
+        &[&[b"a", b"", b"b", b"", b"c"]],
+        &[&[b"a", b"b", b"", b"c"]],
     ] {
         let set = kept_set(REC, records);
         let before = record_writes(&mock);

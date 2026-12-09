@@ -89,7 +89,8 @@ pub async fn tells_cuts_apart(client: &impl Provider, zone: &DomainName, label: 
 }
 
 /// Runs the second check in `zone` under the name `<label>`, and deletes the set afterwards: a
-/// record of the strings `txtvers=1` and `rp=printers/1` (a DNS-SD record, RFC 6763 section 6)
+/// record of the strings `txtvers=1` and `pdl=a/b` (a DNS-SD record, RFC 6763 section 6; a record
+/// text of 19 octets, which every kept client writes, nic.ru included)
 /// is created in the kept reading; then, each in the joined reading, the TTL of the set alone is
 /// changed under `Expect::Matches`, a value is added by `set_rrset`, and a value is added and
 /// removed by the TXT value operations where they are offered. After each, the kept read still
@@ -97,7 +98,7 @@ pub async fn tells_cuts_apart(client: &impl Provider, zone: &DomainName, label: 
 pub async fn joined_writes_keep_cuts(client: &impl Provider, zone: &DomainName, label: &str) {
     assert!(client.capabilities().keeps_txt_boundaries());
     let name = zone.prepend(label).unwrap();
-    let dns_sd = CharacterStrings::new(["txtvers=1", "rp=printers/1"]).unwrap();
+    let dns_sd = CharacterStrings::new(["txtvers=1", "pdl=a/b"]).unwrap();
     let ttl = |secs| Some(RrsetTtl::from_secs(secs).unwrap());
     let set = RrSet::new_txt_kept(name.clone(), ttl(3600), [dns_sd.clone()]).unwrap();
     assert_eq!(

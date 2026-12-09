@@ -4288,17 +4288,21 @@ async fn yandex_cloud_kept_txt_round_trip() {
     assert!(mock.control().rrset(ZONE, REC, "TXT").is_none());
 }
 
-/// Kept forms not seen at the API are refused after the read and before any write: an empty
-/// string first or last among several, and two empty strings in a row. A record of such a form
-/// another writer stored is kept as it is when the set is written.
+/// Kept forms not seen at the API are refused after the read and before any write: every form
+/// with an empty string beside others but `"a" "" "b"` (decision 149 (7)): an empty string first
+/// or last among several, two empty strings in a row, two empty strings each between others, and
+/// one empty string with more than one string on a side. A record of such a form another writer
+/// stored is kept as it is when the set is written.
 #[tokio::test]
 async fn yandex_cloud_kept_txt_refuses_unseen_forms() {
     let (mock, client) = setup().await;
-    let forms: [&[&[u8]]; 4] = [
+    let forms: [&[&[u8]]; 6] = [
         &[b"", b"x"],
         &[b"x", b""],
         &[b"a", b"", b"", b"b"],
         &[b"", b""],
+        &[b"a", b"", b"b", b"", b"c"],
+        &[b"a", b"b", b"", b"c"],
     ];
     for strings in forms {
         let set = kept_set(REC, &[strings]);

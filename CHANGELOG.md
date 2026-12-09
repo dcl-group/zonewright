@@ -196,23 +196,24 @@ run through the client against the provider's live API, except reg.ru's MINIMUM 
 where a bullet says observed, plain requests of a probe saw it:
 
 - The kept reading of TXT at Cloudflare, Porkbun and nic.ru, in the forms observed there (live runs
-  and probes of 2026-12-06 to 2026-12-09). Written as given at Cloudflare and Porkbun: an empty
-  string between two others, strings of 255 octets in a row (Porkbun: three), UTF-8 cut anywhere
-  (Cloudflare). Refused after the read and before any write: a record whose first or last string is
-  empty (not tried) at Cloudflare and Porkbun, and a set in which a record to be created or changed
-  holds the joined value of another record of the set in other strings (not observed); at nic.ru an
-  empty string, a string that ends with a space or holds two spaces in a row, and a record whose
-  text, its strings joined by `" "` with a quote or backslash counted twice, is over 254 octets:
-  nic.ru lists the strings as sent, but its name servers serve a longer record cut again (observed
-  on 2026-12-09 for 254 and `x`, `x` and 255, and 255, 255 and `x`; on 2026-12-08 for 255 and
-  another), which covers more than the earlier refusal of a string of 255 octets. A record another
-  writer stored reads as the name servers serve it (Porkbun: quoted strings and bare words one
-  string each, an empty quoted string between two others one string, `"a""b"` as two, longer ones in
-  cuts of 255; nic.ru: the `string` elements of a record whose text is at most 254 octets one string
-  each, one element over 255 octets of ASCII without a quote or backslash in cuts of 255, every
-  other record as non-canonical data; Cloudflare: unquoted content in cuts of 255 (300 octets were
-  served as 255 and 45), quoted content with nothing between two strings or with an empty string
-  first or last as non-canonical data).
+  and probes of 2026-12-06 to 2026-12-09). Written as given at Cloudflare and Porkbun: `"a" "" "b"`,
+  strings of 255 octets in a row (Porkbun: three), UTF-8 cut anywhere (Cloudflare). Refused after
+  the read and before any write: at Cloudflare and Porkbun a record with an empty string in any
+  other form (first or last, two in a row, or more strings around it; not tried), and a set in which
+  a record to be created or changed holds the joined value of another record of the set in other
+  strings (not observed); at nic.ru every form but the two seen served as listed, one string of at
+  most 254 octets of record text and two strings of at most 19 (the strings joined by `" "`, a quote
+  or backslash counted twice), and an empty string, a string that ends with a space or holds two
+  spaces in a row: nic.ru lists the strings as sent, but its name servers serve a longer record cut
+  again (observed on 2026-12-09 for 254 and `x`, `x` and 255, and 255, 255 and `x`; on 2026-12-08
+  for 255 and another), and records of several strings between 20 and 254 octets were not tried
+  (decision 149). A record another writer stored reads as the name servers serve it (Porkbun: quoted
+  strings and bare words one string each, an empty quoted string between two others one string,
+  `"a""b"` as two, longer ones in cuts of 255; nic.ru: the `string` elements of a record of a form
+  it writes one string each, one element over 255 octets of ASCII without a quote or backslash in
+  cuts of 255, every other record as non-canonical data; Cloudflare: unquoted content in cuts of 255
+  (300 octets were served as 255 and 45), quoted content with nothing between two strings or with an
+  empty string first or last as non-canonical data).
 - DS at Cloudflare and Porkbun (`record_types` lists `DS`), written at a name with an NS rrset, a
   delegation, as both were observed to take and serve it on 2026-12-09. Cloudflare: written from its
   fields (`data`), read with the digest the API lists in upper case; at a name without an NS rrset
@@ -224,15 +225,15 @@ where a bullet says observed, plain requests of a probe saw it:
   zone settings report no serial, and an apex NS record was taken and listed but not served.
   `soa_serial` is `Provider`: Cloudflare moved the served serial on its own.
 - The kept reading of TXT at Selectel v2 and Yandex Cloud, in the forms observed there (live runs
-  and probes of 2026-12-06 to 2026-12-09). Written as given: an empty string between two others at
-  both, and at Selectel v2 also first; strings of 255 octets alone or in a row; a string that ends
-  in a space; at Yandex Cloud also two records of one joined value in other cuts in one set (the API
-  compares the strings of its records, not their joined values). Refused after the read and before
-  any write: an empty string last among several or two in a row at both, and at Yandex Cloud also
-  first. A record another writer stored reads as the name servers serve it (Selectel v2: quoted
-  strings, a longer one in cuts of 255; Yandex Cloud: the strings of the master-file reading, a
-  quoted string over 255 octets as the API stores it, already cut, data it leaves undecided as
-  non-canonical data).
+  and probes of 2026-12-06 to 2026-12-09). Written as given: `"a" "" "b"` at both, and at Selectel
+  v2 also `"" "x"`; strings of 255 octets alone or in a row; a string that ends in a space; at
+  Yandex Cloud also two records of one joined value in other cuts in one set (the API compares the
+  strings of its records, not their joined values). Refused after the read and before any write:
+  every other form with an empty string beside others (not observed; decision 149). A record another
+  writer stored reads as the name servers serve it (Selectel v2: quoted strings, a longer one in
+  cuts of 255, a record with an empty string in a form not seen as non-canonical data; Yandex Cloud:
+  the strings of the master-file reading, a quoted string over 255 octets as the API stores it,
+  already cut, data it leaves undecided as non-canonical data).
 - Yandex Cloud: `get_soa` and `update_soa` of every field of the SOA record set, MNAME and its TTL
   included, as one strict `updateRecordSets` that deletes the set as read and adds the new one (the
   serial sent as read where the update names none); `soa_serial` is `Application`: the provider

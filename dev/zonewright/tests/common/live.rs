@@ -1243,9 +1243,8 @@ pub fn kept_txt_name(base: &DomainName) -> DomainName {
 
 /// The records of item 12 of the assumptions test: a DNS-SD attribute list of two strings
 /// (RFC 6763 section 6), three one-octet strings, and a string of `long` octets followed by
-/// another. `long` is 255 where the client writes a string of 255 octets followed by another, and
-/// 247 at nic.ru, whose client writes a record only while its strings joined by `" "` hold at most
-/// 254 octets (design section 11.3).
+/// another. `long` is 255 where the client writes a string of 255 octets followed by another. The
+/// nic.ru client writes fewer forms (decision 149 (8)); its test passes its own.
 pub fn kept_txt_forms(long: usize) -> Vec<CharacterStrings> {
     vec![
         CharacterStrings::new(["txtvers=1", "rp=printers/1"]).unwrap(),

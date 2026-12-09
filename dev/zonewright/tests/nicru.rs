@@ -5932,8 +5932,8 @@ async fn live_observe(
 ///    different contexts adding the same value at a name of its own at once; each asked at the
 ///    name servers. Then the TXT strings kept (section 6, item 12; `common::live::kept_txt`) at
 ///    `txt-kept` below the label: a set of the kept reading with a DNS-SD attribute list of two
-///    strings, three one-octet strings, and a string of 254 octets followed by another (one of
-///    255 the client does not write), read back string for string, `Unchanged` on a repeat,
+///    strings of 19 octets of record text and one string of 254 octets (the forms the client
+///    writes, decision 149 (8)), read back string for string, `Unchanged` on a repeat,
 ///    listed in the kept reading and served string for string; its TTL changed in the joined
 ///    reading with every record's strings kept (each record re-created, as nic.ru has no edit
 ///    call); a change of the cuts alone written, read back and served; deleted.
@@ -6863,16 +6863,19 @@ async fn nicru_assumptions(run: NicruRun) {
             }
 
             // 8a. The TXT strings kept (`TESTING_PROVIDERS.md`, section 6, item 12), at a name
-            // of their own, deleted by the step. A record whose text is over 254 octets is not
-            // written (`kept_txt_strings`): the longest first string is 247, so that 247, `" "`
-            // and `tail` make 254 (a record text between 20 and 254 octets is served as
-            // listed by the rule of `records.rs`, note 3; this step is its first observation).
+            // of their own, deleted by the step. The client writes only the forms seen served as
+            // listed (`kept_form_seen` in `records.rs`, note 3; decision 149 (8)): one string of
+            // at most 254 octets and two strings of a record text of at most 19 octets.
+            let kept_forms = [
+                zonewright::CharacterStrings::new(["txtvers=1", "pdl=a/b"]).unwrap(),
+                zonewright::CharacterStrings::new(["x".repeat(254)]).unwrap(),
+            ];
             for finding in common::live::kept_txt(
                 TEST,
                 &client,
                 &zone,
                 &common::live::kept_txt_name(&base),
-                &common::live::kept_txt_forms(247),
+                &kept_forms,
                 (LIVE_TTL, RAISED_TTL),
                 dns,
                 || requests.mark(),
@@ -7541,9 +7544,10 @@ fn served(mock: &NicruMock, name: &str) -> Vec<String> {
 #[tokio::test]
 async fn nicru_kept_txt_round_trip() {
     let (mock, client) = setup().await;
-    // 246 octets, `" "` and ` tail`: a record text of 254 octets, the longest offered.
-    let long = [b'x'; 246];
-    let set = kept_set(KEPT, &[&[b"part one", b"part two"], &[&long, b" tail"]]);
+    // The forms seen served as listed (decision 149 (8)): two strings of a record text of 19
+    // octets, and one string of 254 octets, the longest offered for one string.
+    let long = [b'x'; 254];
+    let set = kept_set(KEPT, &[&[b"part one", b"part two"], &[&long]]);
     assert_eq!(
         client
             .set_rrset(&zone(), &set, Expect::Absent)
@@ -7551,12 +7555,12 @@ async fn nicru_kept_txt_round_trip() {
             .unwrap(),
         SetOutcome::Created
     );
-    let long_text = "x".repeat(246);
+    let long_text = "x".repeat(254);
     assert_eq!(
         kept_published(&mock),
         [
             vec!["part one".to_owned(), "part two".to_owned()],
-            vec![long_text.clone(), " tail".to_owned()],
+            vec![long_text.clone()],
         ]
     );
     let mut texts: Vec<String> = set
@@ -7603,7 +7607,7 @@ async fn nicru_kept_txt_round_trip() {
             .any(|r| Txt::from_data(r).unwrap().as_bytes() == b"part onepart two")
     );
 
-    let recut = kept_set(KEPT, &[&[b"part", b" onepart two"], &[&long, b" tail"]]);
+    let recut = kept_set(KEPT, &[&[b"part", b" onepart two"], &[&long]]);
     assert_eq!(
         client
             .set_rrset(&zone(), &recut, Expect::Matches(&set))
@@ -7633,10 +7637,12 @@ async fn nicru_kept_txt_round_trip() {
     assert!(kept_published(&mock).is_empty());
 }
 
-/// Refused after the read and before any write, in the kept reading: a record whose text (the
-/// strings joined by `" "`, a quote or a backslash counted twice) is over 254 octets, which the
-/// name servers serve cut otherwise than listed (observed on 2026-12-08 and 2026-12-09: 255 and
-/// another, 254 and `x`, `x` and 255, 255, 255 and `x`), an empty string (the API refuses it,
+/// Refused after the read and before any write, in the kept reading: a form not seen served as
+/// listed (decision 149 (8)): a record of one string whose text (a quote or a backslash counted
+/// twice) is over 254 octets, of two strings whose text (joined by `" "`) is over 19, and of
+/// three strings or more; the name servers serve some of them cut otherwise than listed
+/// (observed on 2026-12-08 and 2026-12-09: 255 and another, 254 and `x`, `x` and 255, 255, 255
+/// and `x`), the others were not tried. An empty string (the API refuses it,
 /// code 4305), a string with a space at its end or two in a row (the API rewrites them), a tab,
 /// and octets that are not UTF-8; the joined reading of the same values is not affected by the
 /// record-text rule. A kept `Expect::Matches` against a joined write is `InvalidInput` before
@@ -7657,8 +7663,11 @@ async fn nicru_kept_txt_refuses_unseen_forms() {
         &[&[&full, &full, b"y"]],
         &[&[&x254, b"y"]],
         &[&[&x126, &x126]],
+        &[&[&x247, b"tail"]],
         &[&[&x247, b"tail "]],
-        &[&[&x247, b"tails"]],
+        &[&[b"part one", b"part two!"]],
+        &[&[b"txtvers=1", b"rp=printers/1"]],
+        &[&[b"a", b"b", b"c"]],
         &[&[&quotes, b"y"]],
         &[&[b"end ", b"x"]],
         &[&[b"two  spaces"]],
@@ -7706,11 +7715,13 @@ async fn nicru_kept_txt_refuses_unseen_forms() {
 }
 
 /// Records another writer stored, read in the kept reading as the name servers serve them: the
-/// elements of a record whose text is at most 254 octets one string each, one element over 255
-/// octets as its cuts of 255 (300, 510 and 1000 octets were served so); a record whose text is
-/// longer reads as non-canonical data, its text joined, since the name servers serve it cut
-/// otherwise than listed (observed on 2026-12-08 and 2026-12-09); the joined reading of each is
-/// its joined value. A joined value added next to them keeps them.
+/// elements of a record of a form seen served as listed (two strings of at most 19 octets of
+/// record text) one string each, one element over 255 octets as its cuts of 255 (300, 510 and
+/// 1000 octets were served so); a record whose text is longer reads as non-canonical data, its
+/// text joined, since the name servers serve it cut otherwise than listed (observed on
+/// 2026-12-08 and 2026-12-09), and so do two strings of more than 19 octets and three strings,
+/// not seen served (decision 149 (8)); the joined reading of each is its joined value. A joined
+/// value added next to them keeps them.
 #[tokio::test]
 async fn nicru_kept_read_of_foreign_forms() {
     let (mock, client) = setup().await;
@@ -7734,6 +7745,8 @@ async fn nicru_kept_read_of_foreign_forms() {
         vec!["before".to_owned(), z510.clone()],
         vec![w510.clone()],
         vec![v254.clone(), "x".to_owned()],
+        vec!["txtvers=1".to_owned(), "rp=printers/1".to_owned()],
+        vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
     ] {
         control.insert_raw("example.org", KEPT_REL, "TXT", &element(&strings), None);
     }
@@ -7775,6 +7788,8 @@ async fn nicru_kept_read_of_foreign_forms() {
         format!("{y255}after"),
         format!("before{z510}"),
         format!("{v254}x"),
+        "txtvers=1rp=printers/1".to_owned(),
+        "abc".to_owned(),
     ];
     expected_raw.sort();
     assert_eq!(raw, expected_raw);
@@ -7785,7 +7800,7 @@ async fn nicru_kept_read_of_foreign_forms() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(joined.records().len(), 6);
+    assert_eq!(joined.records().len(), 8);
     assert!(joined.records().iter().all(RecordData::is_canonical));
 
     let before = control.published_all("example.org").len();
@@ -7800,7 +7815,7 @@ async fn nicru_kept_read_of_foreign_forms() {
             .iter()
             .filter(|r| r.name == KEPT_REL && r.raw.is_some())
             .count(),
-        6
+        8
     );
 }
 

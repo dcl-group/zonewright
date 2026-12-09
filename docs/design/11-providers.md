@@ -456,26 +456,28 @@ Behavior that the design fixes because the generic sections cannot:
   set is still in the context; the next operation in the zone in this process refuses it
   (`Rejection::OwnStagedChangesUnknown`), and `settle_staged` resolves it in any process. Bounds:
   section 3.7. TXT records in the kept reading (design section 4.4), with limits: each string of a
-  record is one `string` element; the API lists the elements as sent, and the name servers serve
-  them as listed only while the record's text fits one piece of 255 octets. Every observation
-  (2026-12-07 to 2026-12-09: `part one`, `part two` served as listed; one element of 300, 510 and
-  1000 octets in cuts of 255; 255 and ` second` as 255, an empty string and ` second`; 255, 255 and
-  `x` as 255, an empty string, 252, `aaa` and `x`; 254 and `x` as 254, a space and `x`; `x` and 255
-  as `x`, 251 and 4) is what comes out when the elements are joined into one text with `" "` between
-  two of them and the text is cut into quoted pieces of 255 octets. So a kept write refuses a record
-  whose text (a quote or backslash counted twice, three octets between two elements) is over 254
-  octets, and a kept read takes such a listed record as non-canonical data, except one element over
-  255 octets of ASCII without a quote or backslash, read as its cuts of 255; a kept write also
-  refuses an empty string (code 4305) and a string that ends with a space or holds two spaces in a
-  row (rewritten by the API). Records whose text is between 20 and 254 octets were not observed
-  (section 13.4, item 45). The operation keeps the reading of its read, in which its writes encode
-  TXT records. `get_soa` reads the SOA record of the zone's listing (`GET …/zones/{zone}/records`,
-  documentation 4.5.1 and the example of 4.5.2; the `<soa>` element of 4.6.1) with the request the
-  record layer sends, and reports every field and its TTL (the provider's default where the record
-  has none), since reading needs no apex write (decision 147). `update_soa` is not offered: the
-  `<soa>` element is documented as a request form only and no write of it is; who moves the serial
-  is not documented (`Unknown`). The apex NS set is not written (the commit checks NS targets,
-  observed on 2026-12-06).
+  record is one `string` element; the API lists the elements as sent, and the name servers were seen
+  to serve them as listed for short records and cut otherwise for records of 258 octets of text or
+  more. Every observation (2026-12-07 to 2026-12-09: `part one`, `part two` served as listed; one
+  element of 300, 510 and 1000 octets in cuts of 255; 255 and ` second` as 255, an empty string and
+  ` second`; 255, 255 and `x` as 255, an empty string, 252, `aaa` and `x`; 254 and `x` as 254, a
+  space and `x`; `x` and 255 as `x`, 251 and 4) is what comes out when the elements are joined into
+  one text with `" "` between two of them and the text is cut into quoted pieces of 255 octets. A
+  kept write sends only the forms seen served as listed (decision 149 (8)): one string whose text (a
+  quote or backslash counted twice) is at most 254 octets, and two strings whose text (three octets
+  between them) is at most 19 octets, `part one`, `part two` being the longest seen; a kept read
+  takes every other listed record as non-canonical data, except one element over 255 octets of ASCII
+  without a quote or backslash, read as its cuts of 255; a kept write also refuses an empty string
+  (code 4305) and a string that ends with a space or holds two spaces in a row (rewritten by the
+  API). Two strings of 20 to 254 octets of text and three strings or more were not observed and are
+  refused (section 13.4, item 45). The operation keeps the reading of its read, in which its writes
+  encode TXT records. `get_soa` reads the SOA record of the zone's listing
+  (`GET …/zones/{zone}/records`, documentation 4.5.1 and the example of 4.5.2; the `<soa>` element
+  of 4.6.1) with the request the record layer sends, and reports every field and its TTL (the
+  provider's default where the record has none), since reading needs no apex write (decision 147).
+  `update_soa` is not offered: the `<soa>` element is documented as a request form only and no write
+  of it is; who moves the serial is not documented (`Unknown`). The apex NS set is not written (the
+  commit checks NS targets, observed on 2026-12-06).
 - `regru`. `check` calls the API's no-operation request, which the documentation describes as
   requiring valid credentials, on every call; `credentials_verified` is always true. No function
   sets a TTL and the listing states none: every set reads with the provider's default, which a write
@@ -834,11 +836,11 @@ Behavior that the design fixes because the generic sections cannot:
   API refuses two); a kept read takes quoted content in the provider reading with its strings, and a
   listed string over 255 octets as its cuts of 255, as it was served. The probe of 2026-12-09 saw
   `"a" "" "b"`, `"" "x"`, one string of 255 octets, `"<255>" "<255>" "x"` and `"a " "b"` taken,
-  listed byte for byte and served string for string, so these forms are written; an empty string
-  last among several or two in a row was not tried and is not written. `get_soa` reads the SOA
-  record of the listing (the form seen on 2026-12-08); the SOA "cannot be edited", so `update_soa`
-  is not offered, and its serial is the provider's ("changes when the zone is updated"). The apex NS
-  set is not written.
+  listed byte for byte and served string for string, so these forms are written; every other form
+  with an empty string beside others was not tried, is not written and reads as non-canonical data
+  (decision 149 (7)). `get_soa` reads the SOA record of the listing (the form seen on 2026-12-08);
+  the SOA "cannot be edited", so `update_soa` is not offered, and its serial is the provider's
+  ("changes when the zone is updated"). The apex NS set is not written.
 - `timeweb_cloud`. Records are created, updated and deleted with the `v2` calls
   (`POST /v2/domains/{name}/dns-records`, `PATCH` and `DELETE /v2/domains/{name}/dns-records/{id}`),
   where `name` is the owner name: the domain for the apex, the full name below it. The deprecated
@@ -1015,22 +1017,22 @@ Behavior that the design fixes because the generic sections cannot:
   between them, which the API stores with a space put in, and an empty string first or last) is
   non-canonical data. Observed on 2026-12-09 and offered: `"a" "" "b"` written, listed and served
   string by string; UTF-8 in strings of 254 and 46 octets listed with `\DDD` escapes, cuts kept,
-  served so. A record whose first or last string is empty is refused after the read (empty content
-  was refused, code 9007; an empty string first or last beside others was not tried), and so is a
-  set in which a record to be created or changed holds the joined value of another record of the set
-  in other strings (the API refuses an identical record, code 81058; such a pair was not tried).
-  SOA: a probe of 2026-12-09 in a zone created for it and not delegated (Free plan) found
-  `PATCH /zones/{zone_id}/dns_settings` refusing every SOA field within the documented bounds with
-  code 1003, after the bounds themselves (code 1007, the API page's ranges); the settings read back
-  unchanged, report no serial and a `ttl` (3600) that is not the TTL the SOA is served with (1800,
-  `min_ttl`). So neither `get_soa` nor `update_soa` is offered; `soa_serial` is `Provider`, as the
-  served serial moved on its own. The apex NS set is not written: an NS record created at the apex
-  of that zone was taken and listed, and the name servers went on serving the two assigned name
-  servers alone; `ns_ttl` was refused (code 1003). DS is written from its `data` fields at a name
-  with an NS set, where the probe of 2026-12-09 saw it taken, listed with the digest in upper case
-  and served at once; at a name without one the API answers `400`, code 9210, which the client
-  returns as `Error::InvalidInput` with that code (its read is of the name and type written, so it
-  cannot refuse before the request).
+  served so. A record with an empty string in any other form is refused after the read (empty
+  content was refused, code 9007; an empty string first or last beside others, two in a row or with
+  more strings around it was not tried; decision 149 (7)), and so is a set in which a record to be
+  created or changed holds the joined value of another record of the set in other strings (the API
+  refuses an identical record, code 81058; such a pair was not tried). SOA: a probe of 2026-12-09 in
+  a zone created for it and not delegated (Free plan) found `PATCH /zones/{zone_id}/dns_settings`
+  refusing every SOA field within the documented bounds with code 1003, after the bounds themselves
+  (code 1007, the API page's ranges); the settings read back unchanged, report no serial and a `ttl`
+  (3600) that is not the TTL the SOA is served with (1800, `min_ttl`). So neither `get_soa` nor
+  `update_soa` is offered; `soa_serial` is `Provider`, as the served serial moved on its own. The
+  apex NS set is not written: an NS record created at the apex of that zone was taken and listed,
+  and the name servers went on serving the two assigned name servers alone; `ns_ttl` was refused
+  (code 1003). DS is written from its `data` fields at a name with an NS set, where the probe of
+  2026-12-09 saw it taken, listed with the digest in upper case and served at once; at a name
+  without one the API answers `400`, code 9210, which the client returns as `Error::InvalidInput`
+  with that code (its read is of the name and type written, so it cannot refuse before the request).
 - `digitalocean`. A host name stated as exactly `@` is the domain's name (observed on 2026-12-08 for
   CNAME, MX, NS and SRV). Observed against the live API on 2026-12-06: the API takes the value of a
   CAA record with the tag `issue` or `issuewild` only as a domain name with a final dot, which the
@@ -1214,20 +1216,20 @@ Behavior that the design fixes because the generic sections cannot:
   written, and the refusal of a new element whose joined value another element holds in other cuts,
   which waited for this observation, is gone. A quoted string of 256 octets was stored cut (255 and
   1), as one of 300 was on 2026-12-06; a kept write never sends a string over 255. Not written, not
-  observed: an empty string first or last among several, or two in a row. The SOA and the apex NS
-  set, after the throwaway-zone probe of 2026-12-09 (section 13.4, item 47): a new zone holds an SOA
-  set of TTL 3600 and an NS set of the provider's two name servers; each of the eight fields, MNAME
-  included, and the SOA TTL, changed by an `updateRecordSets` that deletes the set as read and adds
-  the changed one, was taken, read back and served at once by the assigned servers, which answer the
-  undelegated zone. `update_soa` therefore offers all eight, written that way (the data element
-  carries every field, so the serial as read is sent where the update names none; the deletion makes
-  the write conditional on the read). The API took a smaller serial, so the layer's RFC 1982 check
-  is the only guard; a write below the apex left the serial as it was, confirming `soa_serial`
-  `Application` (documented: the service "does not change the SERIAL field value"). The apex NS set
-  widened by a target, reduced to a target without the provider's servers, and put back was taken
-  each time: `apex_ns` is `Writable`, not `WritableKeepingProviderServers`; the record layer's rule
-  (only under `Expect::Matches`, never deleted) holds the apex. A stale deletion of the SOA inside
-  `updateRecordSets` (documented "Deleted record is not found") was not probed (item 58).
+  observed: every other form with an empty string beside others (decision 149 (7)). The SOA and the
+  apex NS set, after the throwaway-zone probe of 2026-12-09 (section 13.4, item 47): a new zone
+  holds an SOA set of TTL 3600 and an NS set of the provider's two name servers; each of the eight
+  fields, MNAME included, and the SOA TTL, changed by an `updateRecordSets` that deletes the set as
+  read and adds the changed one, was taken, read back and served at once by the assigned servers,
+  which answer the undelegated zone. `update_soa` therefore offers all eight, written that way (the
+  data element carries every field, so the serial as read is sent where the update names none; the
+  deletion makes the write conditional on the read). The API took a smaller serial, so the layer's
+  RFC 1982 check is the only guard; a write below the apex left the serial as it was, confirming
+  `soa_serial` `Application` (documented: the service "does not change the SERIAL field value"). The
+  apex NS set widened by a target, reduced to a target without the provider's servers, and put back
+  was taken each time: `apex_ns` is `Writable`, not `WritableKeepingProviderServers`; the record
+  layer's rule (only under `Expect::Matches`, never deleted) holds the apex. A stale deletion of the
+  SOA inside `updateRecordSets` (documented "Deleted record is not found") was not probed (item 58).
 - `azure_dns`. Azure Resource Manager (`management_url`, default `https://management.azure.com`),
   API version `2018-05-01` (the only stable one; lego's `armdns` v1.2.0 uses it), every path below
   `/subscriptions/{subscription_id}/resourceGroups/{resource_group}/providers/Microsoft.Network/dnsZones`.
@@ -1653,7 +1655,8 @@ Behavior that the design fixes because the generic sections cannot:
   is two strings (stored and listed as sent, served as `a`, `b`, 2026-12-09); an empty quoted string
   between two others is a string (`"a" "" "b"` written, listed and served string by string, and
   three strings of 255 octets, 2026-12-09). An empty quoted string first or last and a bare word
-  over 255 in quoted content read as non-canonical data; a record whose first or last string is
-  empty is refused after the read, and so is a set in which a record to be created or changed holds
-  the joined value of another record of the set in other strings (such a pair was not tried). The
-  SOA and the default NS records are not in the listing and "cannot be edited": not offered.
+  over 255 in quoted content read as non-canonical data; a record with an empty string in any form
+  but `"a" "" "b"` is refused after the read (decision 149 (7)), and so is a set in which a record
+  to be created or changed holds the joined value of another record of the set in other strings
+  (such a pair was not tried). The SOA and the default NS records are not in the listing and "cannot
+  be edited": not offered.

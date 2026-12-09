@@ -261,9 +261,10 @@ It must contain:
     reading keeps every record's strings; a change of the cuts alone is a write. The step is
     `common::live::kept_txt` at `txt-kept` below the label, with the records of
     `common::live::kept_txt_forms` (a DNS-SD attribute list of two strings, three one-octet strings,
-    and a string of 255 octets followed by another, 247 at nic.ru, whose client refuses a record
-    whose strings joined by `" "` are over 254 octets). Where the kept reading is not offered: NOT
-    APPLICABLE.
+    and a string of 255 octets followed by another; at nic.ru, whose client writes only one string
+    of at most 254 octets or two of at most 19 octets joined by `" "` (decision 149 (8)), a DNS-SD
+    attribute list of two strings within that bound and one string of 254 octets). Where the kept
+    reading is not offered: NOT APPLICABLE.
 
 **Staged changes.** Where the API stages changes and commits a whole zone (nic.ru), the test also
 covers a commit the provider refuses and the rollback after it; it refuses to start when the zone

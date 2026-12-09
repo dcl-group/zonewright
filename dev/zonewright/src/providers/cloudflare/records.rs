@@ -181,7 +181,8 @@
 //! reading, and listed unquoted content over 255 octets reads as its cuts of 255.
 //!
 //! Refused with `Error::InvalidInput` after the read and before any write ([`sendable_txt_data`]):
-//! a record whose first or last string is empty, alone or beside others. Empty content, bare and
+//! a record with an empty string in any form but `"a" "" "b"` (decision 149 (7)): first or last,
+//! alone or beside others, two in a row, or more strings around it. Empty content, bare and
 //! `""`, was refused (code 9007, observed on 2026-12-07); an empty string first or last beside
 //! others was not tried. Refused after the read and before any write as well
 //! ([`two_cuts_of_one_value`]): a set in which a record to be created or changed holds the joined
@@ -341,17 +342,17 @@ pub(super) fn sendable_txt(value: &Txt) -> bool {
 }
 
 /// Whether the client sends TXT `data` of either reading (module documentation, "TXT strings
-/// kept"): neither its first nor its last string is empty; an empty string between two others
-/// is sent. For a value of the joined reading that is [`sendable_txt`]: its strings are
-/// 255-octet cuts and a last one that is empty only for the empty value.
+/// kept"): no string is empty, or the strings are the one form seen with an empty string, three
+/// with the empty one in the middle (`"a" "" "b"`; decision 149 (7)). For a value of the joined
+/// reading that is [`sendable_txt`]: its strings are 255-octet cuts and a last one that is empty
+/// only for the empty value.
 // Observed against the live API of Cloudflare on 2026-12-09 (a probe of plain requests): `"a" ""
 // "b"` was stored, listed and served as the three strings; an empty string first or last was
 // not tried, and empty content was refused (code 9007, 2026-12-07).
 fn sendable_txt_data(data: &RecordData) -> bool {
-    CharacterStrings::from_data(data).is_ok_and(|strings| {
-        let strings = strings.strings();
-        strings.first().is_some_and(|s| !s.is_empty())
-            && strings.last().is_some_and(|s| !s.is_empty())
+    CharacterStrings::from_data(data).is_ok_and(|strings| match strings.strings() {
+        [a, empty, b] if empty.is_empty() => !a.is_empty() && !b.is_empty(),
+        strings => !strings.is_empty() && strings.iter().all(|s| !s.is_empty()),
     })
 }
 

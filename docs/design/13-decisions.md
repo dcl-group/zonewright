@@ -1574,21 +1574,41 @@ Added later:
       since its read sees every record at the name and the API's refusal names no reason;
       Cloudflare's client returns the API's code 9210 as `InvalidInput`, since its read covers only
       the name and type written. Gcore writes it as before (taken and served without NS). (7) **Kept
-      TXT forms are generalized per position, not per sample**: Yandex Cloud writes an empty string
-      with a non-empty one on both sides, Selectel v2 one followed by a non-empty one, so
-      `"a" "" "b" "" "c"` is written though only `"a" "" "b"` was tried; every observed empty string
-      had that neighborhood, and the forms with an empty string last or two in a row stay refused.
-      (8) **nic.ru's kept limit is 254 octets of record text** (the strings joined by `" "`, a quote
-      or backslash counted twice), not 255: a 255-octet string alone was never seen served. The
-      joined writer is not changed: the rule derived from the probes predicts that a value cut below
-      255 octets (a cut moved back for a space or a character of several octets) can be served with
-      a space added, which no joined write has shown (item 60); a live run decides before the client
-      of a verified provider changes. (9) **reg.ru's MINIMUM is not restricted to the values seen
-      applied** (`1h`, `2h`, `3h`): which values the API drops is not established, and the read
-      after the write reports a drop as `Rejected` with `maybe_applied` true. (10) **Route 53 reads
-      the SOA and writes neither it nor the apex NS rrset** until a live run shows which request the
-      service takes (the review of 0.5.0, M3; item 48). (11) **Observations of the probes go to a
-      provider's notes**, never into the "Verified" column of `PROVIDERS.md`, which records the
-      maintainer's final series.
+      TXT forms with an empty string are the forms seen, nothing wider.** First decided
+      (2026-12-09): generalized per position, so that Yandex Cloud wrote an empty string with a
+      non-empty one on both sides and Selectel v2 one followed by a non-empty one,
+      `"a" "" "b" "" "c"` included though only `"a" "" "b"` was tried; Cloudflare and Porkbun wrote
+      any record whose first and last strings are not empty, on the same reading. Narrowed after the
+      second review of 0.5.0 (S2) to the letter of decision 139, "a string form not seen is
+      `Error::InvalidInput`": a form is the number of strings and which of them are empty. Yandex
+      Cloud, Cloudflare and Porkbun write, besides strings that are not empty, only `"a" "" "b"`
+      (three strings, the middle one empty); Selectel v2 only that and `"" "x"` (two strings, the
+      first empty). Every other form with an empty string beside others is refused after the read
+      and before any write, and Selectel v2 reads a listed record of such a form as non-canonical
+      data, since how its name servers serve it was not seen (the readers of the other three are
+      unchanged: they read an empty string between two others as one string, which their writers no
+      longer send beyond `"a" "" "b"`). A wider reading (an empty string anywhere between two
+      non-empty strings, or first before any number of them) waits for the maintainer's approval or
+      for a probe that sees it. (8) **nic.ru's kept forms are the forms seen served as listed.**
+      First decided (2026-12-09): any record whose text (the strings joined by `" "`, a quote or
+      backslash counted twice) is at most 254 octets, by the rule derived from the probes, though
+      records of 20 to 254 octets with several strings were not tried. Narrowed after the second
+      review of 0.5.0 (S2): one string of at most 254 octets of record text (the limit the client
+      had for one string; a 255-octet string alone was never seen served), and two strings of at
+      most 19 octets of record text (`part one`, `part two`, 2026-12-07, the longest record of
+      several strings seen served as listed). Two strings of 20 to 254 octets and three strings or
+      more are refused before any write and read as non-canonical data; the live step of item 12
+      writes the two forms offered. A wider reading (up to the 254 octets the rule predicts, or more
+      than two strings) waits for the maintainer's approval or for a probe of plain requests that
+      sees it. The joined writer is not changed: the rule derived from the probes predicts that a
+      value cut below 255 octets (a cut moved back for a space or a character of several octets) can
+      be served with a space added, which no joined write has shown (item 60); a live run decides
+      before the client of a verified provider changes. (9) **reg.ru's MINIMUM is not restricted to
+      the values seen applied** (`1h`, `2h`, `3h`): which values the API drops is not established,
+      and the read after the write reports a drop as `Rejected` with `maybe_applied` true. (10)
+      **Route 53 reads the SOA and writes neither it nor the apex NS rrset** until a live run shows
+      which request the service takes (the review of 0.5.0, M3; item 48). (11) **Observations of the
+      probes go to a provider's notes**, never into the "Verified" column of `PROVIDERS.md`, which
+      records the maintainer's final series.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

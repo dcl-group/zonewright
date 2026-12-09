@@ -263,26 +263,30 @@
 //! as listed (2026-12-07), every observation is what the name servers serve when the elements
 //! are joined into one text with `" "` between two of them and that text is cut into pieces of
 //! 255 octets, each piece then read as a quoted string (a `" "` left whole in a piece separates
-//! two strings, one cut through separates them otherwise). So the elements are served as listed
-//! exactly when that text fits one piece. The client counts the text ([`record_text_len`]: the
-//! elements, a quote or a backslash in them twice, as it would be escaped, and three octets
-//! between two elements) and offers the kept reading for a record whose text is at most
-//! [`RECORD_TEXT_MAX`] (254) octets. Not covered: records whose text is between 20 octets (the
-//! longest seen served as listed with two or more elements) and 255 octets were not tried; the
-//! rule above says they are served as listed. How an element with a quote or a backslash, or
-//! one of more than 255 octets outside ASCII, is cut was not observed.
+//! two strings, one cut through separates them otherwise). So the elements appear to be served as
+//! listed exactly when that text fits one piece; that is the rule's prediction, not an
+//! observation for every length. The client counts the text ([`record_text_len`]: the elements,
+//! a quote or a backslash in them twice, as it would be escaped, and three octets between two
+//! elements) and offers the kept reading only for the forms seen served as listed
+//! ([`kept_form_seen`], decision 149 (8)): one string whose text is at most [`RECORD_TEXT_MAX`]
+//! (254) octets, the limit the client has for one string, and two strings whose text is at most
+//! [`TWO_TEXT_MAX`] (19) octets, the record `part one`, `part two` of 2026-12-07 being the
+//! longest seen. Not covered, and refused: two strings whose text is between 20 and 254 octets,
+//! and three strings or more, which the rule says are served as listed but which were not tried.
+//! How an element with a quote or a backslash, or one of more than 255 octets outside ASCII, is
+//! cut was not observed.
 //!
 //! Refused with `Error::InvalidInput` after the read and before any write ([`kept_txt_strings`]),
-//! besides the forms the joined reading refuses: a record text over 254 octets (any string of
-//! 254 or 255 octets beside another, and two strings of 126 octets, among others), an empty
-//! string (refused by the API, `409`, code 4305), and a string that ends with a space or holds
-//! two spaces in a row (the API rewrites them; tab, line feed and carriage return are control
+//! besides the forms the joined reading refuses: a form not seen as above (among others any
+//! string of 254 or 255 octets beside another, and two strings of 126 octets), an empty string
+//! (refused by the API, `409`, code 4305), and a string that ends with a space or holds two
+//! spaces in a row (the API rewrites them; tab, line feed and carriage return are control
 //! characters, refused as above). A kept read ([`read_record_with`]) takes the `string`
-//! elements of a record whose text is at most 254 octets as its strings; one element of more
-//! than 255 octets of ASCII without a quote or a backslash as its cuts of 255, as served (300,
-//! 510 and 1000 octets, observed); every other record, an empty element included, as
-//! non-canonical data (its text joined), since what the name servers serve for it is cut
-//! otherwise than listed.
+//! elements of a record of a form seen as its strings; one element of more than 255 octets of
+//! ASCII without a quote or a backslash as its cuts of 255, as served (300, 510 and 1000 octets,
+//! observed); every other record, an empty element included, as non-canonical data (its text
+//! joined), since what the name servers serve for it is cut otherwise than listed or was not
+//! seen.
 //!
 //! (4) The crate has no canonical text for these types (design section 4.7); a listing carries
 //! them as non-canonical data and they are not among `record_types`. Observed against the live API
@@ -520,11 +524,10 @@ pub(super) fn read_record_with(
 }
 
 /// TXT in the kept reading (module documentation, note 3, "TXT strings kept"): the `string`
-/// elements as listed where their record text ([`record_text_len`]) is at most
-/// [`RECORD_TEXT_MAX`] octets, the name servers serving them so; one element of more than 255
-/// octets of ASCII without a quote or a backslash as its cuts of 255, as served; non-canonical
-/// (the strings joined) for every other record, an empty element included, since the name
-/// servers serve it cut otherwise than listed or in a way not observed.
+/// elements as listed where they are a form seen served so ([`kept_form_seen`]); one element of
+/// more than 255 octets of ASCII without a quote or a backslash as its cuts of 255, as served;
+/// non-canonical (the strings joined) for every other record, an empty element included, since
+/// the name servers serve it cut otherwise than listed or in a way not observed.
 // Observed against the live API of nic.ru on 2026-12-07, 2026-12-08 and 2026-12-09 (module
 // documentation, note 3): `part one`, `part two` served as listed; one element of 300, 510 and
 // 1000 octets served in cuts of 255; 255 followed by ` second`, 255, 255 and `x`, 254 and `x`,
@@ -537,7 +540,7 @@ fn read_txt_kept(rr: &Rr) -> RecordData {
     if strings.is_empty() || strings.iter().any(String::is_empty) {
         return joined();
     }
-    if record_text_len(strings.iter().map(String::as_bytes)) <= RECORD_TEXT_MAX {
+    if kept_form_seen(strings.iter().map(String::as_bytes)) {
         return match strings {
             // One string: the text itself, the `Raw` rule.
             [one] => RecordData::from_provider_kept(RecordType::TXT, one, None, TXT_READ),
@@ -561,13 +564,31 @@ fn read_txt_kept(rr: &Rr) -> RecordData {
     }
 }
 
-/// The longest record text ([`record_text_len`]) of a TXT record that the client writes and
-/// reads in the kept reading (module documentation, note 3, "TXT strings kept").
-// Observed against the live API of nic.ru (module documentation, note 3): the elements `part one`,
-// `part two` (a record text of 19 octets) were served as listed (2026-12-07); 254 and `x` (258
-// octets) were served as 254, a space and `x` (2026-12-09). 254 keeps the limit the client had
-// for one string (a string of 255 octets alone was not seen served).
+/// The longest record text ([`record_text_len`]) of a TXT record of one string that the client
+/// writes and reads in the kept reading (module documentation, note 3, "TXT strings kept").
+// 254 keeps the limit the client had for one string (a string of 255 octets alone was not seen
+// served); 254 and `x` (258 octets) were served as 254, a space and `x` (observed on 2026-12-09).
 const RECORD_TEXT_MAX: usize = 254;
+
+/// The longest record text ([`record_text_len`]) of a TXT record of two strings that the client
+/// writes and reads in the kept reading (module documentation, note 3, "TXT strings kept").
+// Observed against the live API of nic.ru on 2026-12-07: the elements `part one`, `part two` (a
+// record text of 19 octets) were listed and served as listed, the longest record of several
+// strings seen so. Longer ones were not tried below 255 octets (decision 149 (8)).
+const TWO_TEXT_MAX: usize = 19;
+
+/// Whether the strings of a TXT record are a form seen served as listed (module documentation,
+/// note 3, "TXT strings kept"): one string of a record text of at most [`RECORD_TEXT_MAX`]
+/// octets, or two of at most [`TWO_TEXT_MAX`]. Three strings or more were not seen so.
+fn kept_form_seen<'a>(strings: impl ExactSizeIterator<Item = &'a [u8]>) -> bool {
+    let count = strings.len();
+    let text = record_text_len(strings);
+    match count {
+        1 => text <= RECORD_TEXT_MAX,
+        2 => text <= TWO_TEXT_MAX,
+        _ => false,
+    }
+}
 
 /// The length in octets of the text the name servers of nic.ru were seen to cut a TXT record's
 /// `string` elements from (module documentation, note 3, "TXT strings kept"): the elements, a
@@ -710,13 +731,12 @@ fn write_txt(data: &RecordData) -> Option<Encoded> {
 
 /// The strings of a TXT record of the kept reading, each the literal text of one `string`
 /// element; `None` for a record outside the forms established (module documentation, note 3,
-/// "TXT strings kept"): a record text ([`record_text_len`]) over [`RECORD_TEXT_MAX`] octets,
-/// which the name servers serve cut otherwise than written, text that is not UTF-8, a
-/// character [`writable_char`] refuses, an empty string, or one that ends with a space or
-/// holds two spaces in a row.
+/// "TXT strings kept"): a form not seen served as listed ([`kept_form_seen`]), text that is not
+/// UTF-8, a character [`writable_char`] refuses, an empty string, or one that ends with a space
+/// or holds two spaces in a row.
 pub(super) fn kept_txt_strings(data: &RecordData) -> Option<Vec<String>> {
     let kept = CharacterStrings::from_data(data).ok()?;
-    if record_text_len(kept.strings().iter().map(Vec::as_slice)) > RECORD_TEXT_MAX {
+    if !kept_form_seen(kept.strings().iter().map(Vec::as_slice)) {
         return None;
     }
     kept.strings()
@@ -1742,10 +1762,11 @@ mod tests {
 
     /// The record text of the kept reading (module documentation, note 3, "TXT strings kept"):
     /// the forms observed served cut otherwise than listed are over the limit, those observed
-    /// served as listed within it, and a kept write is refused exactly above it.
+    /// served as listed within it, and a kept write is refused exactly above it: one string up
+    /// to 254 octets, two up to 19 (`part one`, `part two`), never three (decision 149 (8)).
     #[test]
     fn record_text_bounds_the_kept_forms() {
-        use super::{RECORD_TEXT_MAX, kept_txt_strings, record_text_len};
+        use super::{RECORD_TEXT_MAX, TWO_TEXT_MAX, kept_txt_strings, record_text_len};
         use crate::record::CharacterStrings;
         let len = |strings: &[&[u8]]| record_text_len(strings.iter().copied());
         assert_eq!(len(&[b"part one", b"part two"]), 19);
@@ -1767,8 +1788,11 @@ mod tests {
                     .unwrap(),
             )
         };
-        assert!(kept(&[&[b'a'; 247], b"tail"]).is_some());
-        assert!(kept(&[&[b'a'; 248], b"tail"]).is_none());
+        assert_eq!(len(&[b"part one", b"part two"]), TWO_TEXT_MAX);
+        assert!(kept(&[b"part one", b"part two"]).is_some());
+        assert!(kept(&[b"part one", b"part two!"]).is_none());
+        assert!(kept(&[b"a", b"b", b"c"]).is_none());
+        assert!(kept(&[&[b'a'; 247], b"tail"]).is_none());
         assert!(kept(&[&[b'a'; 254]]).is_some());
         assert!(kept(&[&[b'a'; 255]]).is_none());
         assert!(kept(&[&[b'"'; 128]]).is_none());

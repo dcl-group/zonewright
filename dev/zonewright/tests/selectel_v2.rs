@@ -3674,13 +3674,21 @@ async fn selectel_v2_kept_txt_round_trip() {
     assert!(mock.control().rrset(REC, "TXT").is_none());
 }
 
-/// Kept forms not seen at the API, an empty string last among several and two empty strings in a
-/// row, are refused after the read and before any write; a record of such a form another writer
-/// stored is kept when the set is written.
+/// Kept forms not seen at the API, every form with an empty string beside others but `"" "x"` and
+/// `"a" "" "b"` (decision 149 (7)), are refused after the read and before any write; a record of
+/// such a form another writer stored reads as non-canonical data, as listed, and is kept when the
+/// set is written.
 #[tokio::test]
 async fn selectel_v2_kept_txt_refuses_unseen_forms() {
     let (mock, client) = setup().await;
-    let forms: [&[&[u8]]; 3] = [&[b"x", b""], &[b"a", b"", b"", b"b"], &[b"", b""]];
+    let forms: [&[&[u8]]; 6] = [
+        &[b"x", b""],
+        &[b"a", b"", b"", b"b"],
+        &[b"", b""],
+        &[b"", b"a", b"b"],
+        &[b"a", b"", b"b", b"", b"c"],
+        &[b"a", b"b", b"", b"c"],
+    ];
     for strings in forms {
         let set = kept_set(REC, &[strings]);
         let e = client
@@ -3708,7 +3716,19 @@ async fn selectel_v2_kept_txt_refuses_unseen_forms() {
         .await
         .unwrap()
         .unwrap();
-    let wider = kept_set("kept-last.example.org", &[&[b"x", b""], &[b"y"]]);
+    assert!(last.records().iter().all(|r| !r.is_canonical()), "{last:?}");
+    let wider = RrSet::new(
+        dn("kept-last.example.org"),
+        RecordType::TXT,
+        last.ttl(),
+        last.records()
+            .iter()
+            .cloned()
+            .chain([Txt::new("y").unwrap().to_data().unwrap()]),
+    )
+    .unwrap()
+    .with_txt_boundaries(TxtBoundaries::Kept)
+    .unwrap();
     assert_eq!(
         client
             .set_rrset(&zone(), &wider, Expect::Matches(&last))

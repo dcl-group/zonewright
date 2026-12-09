@@ -5145,10 +5145,10 @@ async fn porkbun_kept_txt_round_trip() {
     assert!(kept_contents(&mock, KEPT).is_empty());
 }
 
-/// A kept record whose first or last string is empty, alone or beside others, is refused after
-/// the read and before any write (the API refuses empty content, observed on 2026-12-07; an
-/// empty string first or last beside others was not tried; one between two others is written,
-/// `porkbun_kept_txt_round_trip`). A kept `Expect::Matches` against a joined write is
+/// A kept record with an empty string in any form but `"a" "" "b"` (decision 149 (7)) is refused
+/// after the read and before any write (the API refuses empty content, observed on 2026-12-07;
+/// an empty string first or last beside others, two in a row, or with more strings around it was
+/// not tried; `"a" "" "b"` is written, `porkbun_kept_txt_round_trip`). A kept `Expect::Matches` against a joined write is
 /// `InvalidInput` before any request.
 #[tokio::test]
 async fn porkbun_kept_txt_refuses_unseen_forms() {
@@ -5157,6 +5157,9 @@ async fn porkbun_kept_txt_refuses_unseen_forms() {
         &[&[b"" as &[u8]] as &[&[u8]]] as &[&[&[u8]]],
         &[&[b"a"], &[b"", b"x"]],
         &[&[b"x", b""]],
+        &[&[b"a", b"", b"", b"b"]],
+        &[&[b"a", b"", b"b", b"", b"c"]],
+        &[&[b"a", b"b", b"", b"c"]],
     ] {
         let set = kept_set(KEPT, records);
         let before = writes(&mock);
