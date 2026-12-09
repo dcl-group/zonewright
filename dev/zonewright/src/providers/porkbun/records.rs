@@ -114,17 +114,24 @@
 //!
 //! SOA and the provider's default NS records are not in the API's listing ("SOA records and
 //! Porkbun default NS records are excluded", `/dns/retrieve`); the record layer refuses writes to
-//! the NS rrset at the apex before any request. ALIAS and DS records are listed but cannot be
-//! read alone or written. Observed in probes of plain requests: an ALIAS record
+//! the NS rrset at the apex before any request. ALIAS records are listed but cannot be read
+//! alone or written. Observed in probes of plain requests: an ALIAS record
 //! `target.example.net` was stored and served as a CNAME at its name (2026-12-07), and one next
 //! to an A record was refused with `RECORD_CONFLICT`, "A CNAME cannot coexist with any other
 //! record at the same name" (2026-12-08): to the provider an ALIAS is a CNAME, which the client
 //! writes as such, and the record layer's rules for a CNAME next to other data do not cover the
-//! pseudo-type. A DS record was refused at a name that is not a delegation (2026-12-07) and
-//! stored and served at one (2026-12-08). A listed DS record reads as canonical DS data where its
-//! `content` parses (the record model has a DS form of its own, design decision 146); the client
-//! does not write DS, which is not among `record_types`: the `content` that probe sent is not
-//! recorded, so its form at the API is not established.
+//! pseudo-type.
+//!
+//! DS is written as `content` `<key tag> <algorithm> <digest type> <digest>`, the digest in lower
+//! case (`write_ds`), and read from `content` by the record model's DS form, in either case.
+//! Observed against the live API of Porkbun on 2026-12-09 (a probe of plain requests): at a name
+//! with an NS record that `content` was taken, read by identifier and listed as sent, and served
+//! by every name server at once; at a name without one it was refused with `400` and the generic
+//! code `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`, as on 2026-12-07. That code names
+//! no reason, so the client refuses a DS create at a name where its read finds no NS record,
+//! with `Error::InvalidInput` before any write (`ds_without_delegation`); a refusal after all
+//! (an NS record deleted by another writer since the read) is the provider's `Error::Rejected`.
+//! The record layer refuses a DS at the zone apex before any request.
 //!
 //! Observed against the live API of Porkbun on 2026-12-07 (`live_porkbun_assumptions`): in a
 //! zone delegated to the provider, `/dns/retrieve` listed an NS rrset at the apex of four
@@ -198,13 +205,25 @@
 //! each bare word is a string, a quoted string over 255 octets in cuts of 255 (a quoted string of
 //! 256 octets was served as 255 and 1); unquoted content is one string without the spaces at its
 //! ends, in cuts of 255 (300 octets were served as 255 and 45, 255 as one); escapes as in the
-//! joined reading. Read as non-canonical data, since how they are served was not observed: an
-//! empty quoted string, and a bare word over 255 octets in quoted content.
+//! joined reading.
+//!
+//! Observed against the live API of Porkbun on 2026-12-09 (a probe of plain requests: each
+//! content created, read by identifier, listed, and asked at every name server of the zone):
+//! `"a" "" "b"` was taken, listed as sent and served as the strings `a`, ``, `b`; three quoted
+//! strings of 255 octets were taken, listed as sent and served as three; `"a""b"` was taken and
+//! listed verbatim and served as the strings `a`, `b`. So an empty quoted string between two
+//! others is a string, written and read; two quoted strings with nothing between them are two
+//! strings (the client writes one space between strings, so it never sends that spelling). Read
+//! as non-canonical data: a bare word over 255 octets in quoted content, whose serving was not
+//! observed, and an empty quoted string first or last (not tried).
 //!
 //! Refused with `Error::InvalidInput` after the read and before any write
-//! ([`sendable_txt_data`]): a record with an empty string, alone or beside others. Empty content
-//! and `""` were refused (observed on 2026-12-07); an empty string beside others was not
-//! tried.
+//! ([`sendable_txt_data`]): a record whose first or last string is empty, alone or beside
+//! others. Empty content and `""` were refused (observed on 2026-12-07); an empty string first
+//! or last beside others was not tried. Refused after the read and before any write as well
+//! ([`two_cuts_of_one_value`]): a set in which a record to be created or changed holds the joined
+//! value of another record of the set in other strings (`"ab"` and `"a" "b"`), since whether the
+//! provider takes such a pair was not observed.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -216,8 +235,8 @@ use crate::meta::Capabilities;
 use crate::name::{DomainName, TargetName};
 use crate::provider::ZoneListing;
 use crate::record::{
-    Caa, CharacterStrings, Mx, RecordData, RecordType, RrsetTtl, Srv, SvcParam, Svcb, Tlsa, Ttl,
-    Txt, TxtBoundaries, TxtDialect,
+    Caa, CharacterStrings, Ds, Mx, RecordData, RecordType, RrsetTtl, Srv, SvcParam, Svcb, Tlsa,
+    Ttl, Txt, TxtBoundaries, TxtDialect,
 };
 use crate::redact::Detail;
 use crate::rrsets::{
@@ -291,19 +310,31 @@ fn tokens(mut rest: &[u8]) -> Option<Vec<(Vec<u8>, bool)>> {
 
 /// The strings of TXT `content` as the provider's name servers serve them (module
 /// documentation, "TXT strings kept"); `None` for a form whose serving was not observed (an
-/// empty quoted string, a bare word over 255 octets in quoted content) and for data longer than
-/// a TXT record holds.
+/// empty quoted string first or last, a bare word over 255 octets in quoted content) and for
+/// data longer than a TXT record holds.
 // Observed against the live API of Porkbun on 2026-12-07 (module documentation, "TXT content"):
 // `"part one" "part two"` served as two strings, `"a" b "c"` as three, a quoted string of 256
-// octets as 255 and 1, 300 octets unquoted as 255 and 45, 255 unquoted as one.
+// octets as 255 and 1, 300 octets unquoted as 255 and 45, 255 unquoted as one. On 2026-12-09:
+// `"a" "" "b"` served as `a`, ``, `b`; `"a""b"` listed as sent and served as `a`, `b`; three
+// quoted strings of 255 octets served as three.
 pub(super) fn read_txt_strings(content: &str) -> Option<CharacterStrings> {
     let cut = |data: &[u8]| -> Vec<Vec<u8>> { data.chunks(255).map(<[u8]>::to_vec).collect() };
     let mut strings: Vec<Vec<u8>> = Vec::new();
     match tokens(content.as_bytes()).filter(|_| content.trim_start().starts_with('"')) {
         Some(tokens) => {
-            for (data, quoted) in tokens {
-                if data.is_empty() || (!quoted && data.len() > 255) {
+            let last = tokens.len().saturating_sub(1);
+            for (index, (data, quoted)) in tokens.into_iter().enumerate() {
+                if !quoted && data.len() > 255 {
                     return None;
+                }
+                if data.is_empty() {
+                    // An empty quoted string between two others is a string (observed); first
+                    // or last its serving was not observed.
+                    if index == 0 || index == last {
+                        return None;
+                    }
+                    strings.push(Vec::new());
+                    continue;
                 }
                 strings.extend(cut(&data));
             }
@@ -362,12 +393,18 @@ pub(super) fn sendable_txt(value: &Txt) -> bool {
 }
 
 /// Whether the client sends TXT `data` of either reading (module documentation, "TXT strings
-/// kept"): no string of it is empty. For a value of the joined reading that is
-/// [`sendable_txt`]: its strings are 255-octet cuts and a last one that is empty only for the
-/// empty value.
+/// kept"): neither its first nor its last string is empty; an empty string between two others
+/// is sent. For a value of the joined reading that is [`sendable_txt`]: its strings are
+/// 255-octet cuts and a last one that is empty only for the empty value.
+// Observed against the live API of Porkbun on 2026-12-09 (a probe of plain requests): `"a" ""
+// "b"` was taken, listed as sent and served as three strings; an empty string first or last was
+// not tried, and empty content and `""` were refused (2026-12-07).
 fn sendable_txt_data(data: &RecordData) -> bool {
-    CharacterStrings::from_data(data)
-        .is_ok_and(|strings| strings.strings().iter().all(|string| !string.is_empty()))
+    CharacterStrings::from_data(data).is_ok_and(|strings| {
+        let strings = strings.strings();
+        strings.first().is_some_and(|s| !s.is_empty())
+            && strings.last().is_some_and(|s| !s.is_empty())
+    })
 }
 
 /// The refusal of a TXT value the client does not send.
@@ -507,8 +544,24 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
         // "TXT strings kept").
         RecordType::TXT => (Txt::from_data(data).is_ok() && sendable_txt_data(data))
             .then(|| Encoded::content(data.as_str().to_owned())),
+        RecordType::DS => write_ds(data),
         _ => None,
     }
+}
+
+/// DS: `content` `<key tag> <algorithm> <digest type> <digest>`, the digest in lower-case hex.
+// Source: the spec's type list (`DS`) and `content` "The record value". Observed against the live
+// API of Porkbun on 2026-12-09 (a probe of plain requests): `content` `12345 13 2 <hex in lower
+// case>` at a name with an NS record was taken, read by identifier and listed as sent (the digest
+// in lower case), and served by every name server (with the digest in upper case, as a name
+// server spells it); at a name without one it was refused ([`ds_without_delegation`]).
+fn write_ds(data: &RecordData) -> Option<Encoded> {
+    let ds = Ds::from_data(data).ok()?;
+    let digest: String = ds.digest.iter().map(|b| format!("{b:02x}")).collect();
+    Some(Encoded::content(format!(
+        "{} {} {} {digest}",
+        ds.key_tag, ds.algorithm, ds.digest_type
+    )))
 }
 
 /// CAA: `<flags> <tag> "<value>"` in `content`.
@@ -716,6 +769,8 @@ pub(crate) struct Handle {
 #[derive(Clone, Debug)]
 pub(crate) struct ReadContext {
     neighbors: Neighbors,
+    /// An NS record is listed at the name ([`ds_without_delegation`]).
+    delegation: bool,
     contents: Vec<String>,
     /// The identifier of the record read with each `content`.
     ids: Vec<(String, Option<u64>)>,
@@ -725,12 +780,52 @@ pub(crate) struct ReadContext {
     txt: TxtBoundaries,
 }
 
+/// The refusal of a DS record at a name without an NS record, before any write.
+// Observed against the live API of Porkbun on 2026-12-09 (a probe of plain requests): a DS
+// created at a name without an NS record was refused with `400` and the generic code
+// `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD` ("Create error: We were unable to create
+// the DNS record."), as on 2026-12-07; after an NS record at the name the same DS was taken. The
+// code names no reason, so the client refuses such a create itself: its read lists every record
+// at the name.
+fn ds_without_delegation() -> Error {
+    Error::InvalidInput {
+        detail: Detail::constant(
+            "a DS rrset is written only at a delegation: the provider requires an NS rrset at the \
+             same name",
+        ),
+        code: None,
+        maybe_applied: false,
+    }
+}
+
 /// The identifier of a record the layer wants to change or delete.
 fn identifier(record: &Stored<Handle>) -> Result<u64, Error> {
     record
         .handle
         .id
         .ok_or_else(|| protocol("the provider lists the record without an identifier"))
+}
+
+/// Whether TXT content created or changed (`created`, `changed`) holds the joined value of
+/// another record of the set (`kept`, the others created or changed) in other strings (module
+/// documentation, "TXT strings kept"). The provider refuses a second record of the same content
+/// ([`same_content_twice`]); whether it takes two records of one joined value in different strings was not
+/// observed, and a plan it refused after its first create would be left half-applied.
+fn two_cuts_of_one_value(kept: &[String], created: &[String], changed: &[String]) -> bool {
+    let staying: Vec<Option<Txt>> = kept.iter().map(|content| read_txt(content)).collect();
+    let new: Vec<Option<Txt>> = created
+        .iter()
+        .chain(changed)
+        .map(|content| read_txt(content))
+        .collect();
+    new.iter().enumerate().any(|(i, value)| {
+        value.is_some()
+            && (staying.contains(value)
+                || new
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| i != j && other == value))
+    })
 }
 
 /// The refusal of a requested set that holds two values with the same `content` (an MX
@@ -756,14 +851,14 @@ fn same_content_twice() -> Error {
 }
 
 impl Porkbun {
-    /// The records of `name` and type `rtype` of the domain, and the types of the other records
-    /// at the name.
+    /// The records of `name` and type `rtype` of the domain, the types of the other records at
+    /// the name, and whether an NS record is there (a delegation, which a DS record needs).
     pub(super) async fn records_at(
         &self,
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-    ) -> Result<(Vec<Record>, Neighbors), Error> {
+    ) -> Result<(Vec<Record>, Neighbors, bool), Error> {
         let mut matching = Vec::new();
         let mut others = Vec::new();
         for record in self.api.records(zone).await? {
@@ -775,9 +870,10 @@ impl Porkbun {
                 stated => others.push(stated),
             }
         }
+        let delegation = rtype == RecordType::NS || others.contains(&Some(RecordType::NS));
         // The listing holds every record of the domain the API lists, and the API documents
         // no disabled record: the other records are all the data at the name besides this type.
-        Ok((matching, Neighbors::of(rtype, others)))
+        Ok((matching, Neighbors::of(rtype, others), delegation))
     }
 }
 
@@ -805,7 +901,7 @@ impl PerRecord for Porkbun {
         rtype: RecordType,
         txt: TxtBoundaries,
     ) -> Result<RecordsRead<Handle, ReadContext>, Error> {
-        let (records, neighbors) = self.records_at(zone, name, rtype).await?;
+        let (records, neighbors, delegation) = self.records_at(zone, name, rtype).await?;
         let contents = records.iter().filter_map(|r| r.content.clone()).collect();
         let ids = records
             .iter()
@@ -829,6 +925,7 @@ impl PerRecord for Porkbun {
         Ok(RecordsRead {
             context: ReadContext {
                 neighbors,
+                delegation,
                 contents,
                 ids,
                 edited: Arc::new(Mutex::new(Vec::new())),
@@ -839,7 +936,8 @@ impl PerRecord for Porkbun {
     }
 
     /// Refuses, before any write, a plan with a create the provider would refuse as a duplicate
-    /// (see [`same_content`]).
+    /// (see [`same_content`]), and one that creates a DS record at a name without an NS record
+    /// ([`ds_without_delegation`]).
     fn check_plan(
         &self,
         _zone: &DomainName,
@@ -848,6 +946,12 @@ impl PerRecord for Porkbun {
         context: &ReadContext,
         steps: &[Step<'_, Handle>],
     ) -> Result<(), Error> {
+        if rtype == RecordType::DS
+            && !context.delegation
+            && steps.iter().any(|step| matches!(step, Step::Create { .. }))
+        {
+            return Err(ds_without_delegation());
+        }
         // The `content` of every record the set will hold: those read and kept, those created,
         // those changed in place.
         let mut kept: Vec<String> = context.contents.clone();
@@ -876,6 +980,16 @@ impl PerRecord for Porkbun {
         requested.sort();
         if requested.windows(2).any(|pair| pair.first() == pair.get(1)) {
             return Err(same_content_twice());
+        }
+        if rtype == RecordType::TXT && two_cuts_of_one_value(&kept, &created, &changed) {
+            return Err(Error::InvalidInput {
+                detail: Detail::constant(
+                    "two TXT records of the set hold one value in different strings; whether the \
+                     provider takes such a pair was not observed",
+                ),
+                code: None,
+                maybe_applied: false,
+            });
         }
         // A create whose `content` a record read has is a change of only the priority of an MX
         // or SRV value: that record is deleted by the plan (it is not kept, or the set would hold
@@ -1169,7 +1283,19 @@ mod tests {
         );
         assert_eq!(strings(r#""a\999b""#), Some(vec![vec![b'a', 231, b'b']]));
         assert_eq!(strings(r#""abc"#), Some(vec![b"\"abc".to_vec()]));
-        assert_eq!(strings(r#""a" "" "b""#), None);
+        // An empty quoted string between two others is a string (observed on 2026-12-09);
+        // first or last it was not observed served.
+        assert_eq!(
+            strings(r#""a" "" "b""#),
+            Some(vec![b"a".to_vec(), Vec::new(), b"b".to_vec()])
+        );
+        assert_eq!(strings(r#""" "x""#), None);
+        assert_eq!(strings(r#""x" """#), None);
+        assert_eq!(strings(r#""""#), None);
+        assert_eq!(
+            strings(r#""a""b""#),
+            Some(vec![b"a".to_vec(), b"b".to_vec()])
+        );
         assert_eq!(strings(&format!("\"a\" {}", "x".repeat(256))), None);
     }
 

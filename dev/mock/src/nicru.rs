@@ -94,12 +94,8 @@
 //!   taken and served (the mock refuses them: the client does not send them); a CAA record in
 //!   the element `<caa>` with `flags`, `tag` and `value` (not documented) is taken, committed,
 //!   listed in that element and served as `flags tag "value"` (observed on 2026-12-08);
-//! - a TXT string whose length is a multiple of 255 octets is served with an empty string after
-//!   its last piece (observed on 2026-12-08: 255 octets and ` second` served as the 255 octets,
-//!   `""` and ` second`; 1000 octets as 255, 255, 255 and 235). Only that one shape was seen:
-//!   the rule for a string of 255 octets that is the last of its record, and for other
-//!   multiples of 255, is an extrapolation of it (the client reads such records as
-//!   non-canonical data in the kept reading and never writes them there);
+//! - a TXT record is served as its `string` elements joined and cut again (see "TXT strings as
+//!   served" below);
 //! - a TTL of 0, 1, 29, 86401 and 2147483647 is stored as sent and served so; a record without a
 //!   TTL is listed without one;
 //! - a commit is refused with `409` for a CNAME record next to other data at its name (code 4023)
@@ -141,6 +137,26 @@
 //!
 //! Error texts are invented, except those named above as observed.
 //!
+//! # TXT strings as served
+//!
+//! The API lists a TXT record's `string` elements as sent, but the name servers serve them cut
+//! again once they come near 255 octets. Observed (probes of plain requests, every record
+//! committed and asked at every name server): on 2026-12-07 the elements `part one`, `part two`
+//! were served as those two strings, and one element of 300 octets as 255 and 45; on 2026-12-08
+//! one of 1000 octets as 255, 255, 255 and 235, and 255 octets followed by ` second` as the 255
+//! octets, an empty string and ` second`; on 2026-12-09 255, 255 and `x` as 255, an empty
+//! string, 252, `aaa` and `x`; one element of 510 octets as 255 and 255; 254 and `x` as 254, a
+//! string of one space, and `x`; `x` and 255 as `x`, 251 and 4.
+//!
+//! One rule gives every one of these exactly, and the mock serves by it (`served_txt`): the
+//! elements are joined into one text with the three characters `" "` between two of them, the
+//! text is cut into pieces of 255 octets, each piece is written between double quotes, and the
+//! result is read as zone-file text, so that a `" "` left whole inside a piece separates two
+//! strings and one cut through separates them differently. The parts of the rule no
+//! observation pins down are invented: that a quote or a backslash inside an element is escaped
+//! in the text before it is cut (and counts two octets), that the cut counts octets and not
+//! characters, and what a piece that ends inside an escape gives.
+//!
 //! The mock is a [`ChangeSource`]: it reports every change of its published records through
 //! [`NicruMock::changes`], the records of one name and type grouped into one rrset, and a
 //! `link::link` serves them over DNS. Only the committed state is published:
@@ -148,7 +164,7 @@
 //! a commit reports the whole difference the zone's staged changes make. Every zone is
 //! published. An owner name is read as a zone file reads it: `@` is the apex, a name with the
 //! trailing dot is absolute, any other name is relative to the zone. The published form of a
-//! value: TXT as its strings, each cut into pieces of at most 255 octets, quoted with `"` and `\`
+//! value: TXT as the strings it is served as ("TXT strings as served"), quoted with `"` and `\`
 //! escaped and octets outside printable ASCII as `\DDD`, separated by spaces; A and AAAA as
 //! stored; a name in
 //! a CNAME, NS, PTR, DNAME, MX or SRV value read the same way as an owner name and written
@@ -983,24 +999,15 @@ fn published_value(record: &Record, zone: &str) -> String {
     let field = |i: usize| record.strings.get(i).map(String::as_str).unwrap_or("");
     match record.rtype.as_str() {
         "TXT" => {
-            // A string longer than 255 octets is served as 255-octet pieces (observed).
-            let quoted: Vec<String> = record
-                .strings
+            let served = served_txt(&record.strings);
+            if served.is_empty() {
+                return quote(b"");
+            }
+            served
                 .iter()
-                .flat_map(|s| {
-                    if s.is_empty() {
-                        return vec![quote(b"")];
-                    }
-                    let mut pieces: Vec<String> = s.as_bytes().chunks(255).map(quote).collect();
-                    // Observed on 2026-12-08: a string whose length is a multiple of 255
-                    // octets is served with an empty string after it.
-                    if s.len() % 255 == 0 {
-                        pieces.push(quote(b""));
-                    }
-                    pieces
-                })
-                .collect();
-            quoted.join(" ")
+                .map(|s| quote(s))
+                .collect::<Vec<_>>()
+                .join(" ")
         }
         "CNAME" | "NS" | "PTR" | "DNAME" => absolute(field(0), zone),
         "MX" => format!("{} {}", field(0), absolute(field(1), zone)),
@@ -1014,6 +1021,78 @@ fn published_value(record: &Record, zone: &str) -> String {
             absolute(field(3), zone)
         ),
         _ => record.strings.join(" "),
+    }
+}
+
+/// The character-strings the name servers serve for a TXT record of the `string` elements
+/// `strings` (module documentation, "TXT strings as served"): the elements joined into one text
+/// with `" "` between two of them (a quote and a backslash in an element escaped), the text cut
+/// into pieces of 255 octets, each piece written between double quotes, and the result read as
+/// a zone file reads TXT data.
+fn served_txt(strings: &[String]) -> Vec<Vec<u8>> {
+    let mut text: Vec<u8> = Vec::new();
+    for (index, string) in strings.iter().enumerate() {
+        if index > 0 {
+            text.extend_from_slice(b"\" \"");
+        }
+        for &b in string.as_bytes() {
+            if b == b'"' || b == b'\\' {
+                text.push(b'\\');
+            }
+            text.push(b);
+        }
+    }
+    let mut zone_file: Vec<u8> = Vec::new();
+    for (index, piece) in text.chunks(255).enumerate() {
+        if index > 0 {
+            zone_file.push(b' ');
+        }
+        zone_file.push(b'"');
+        zone_file.extend_from_slice(piece);
+        zone_file.push(b'"');
+    }
+    character_strings(&zone_file)
+}
+
+/// TXT data in zone-file text read into character-strings: quoted strings, which may follow one
+/// another without white space, and bare words, with `\X` read as `X` in both.
+fn character_strings(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    loop {
+        while let Some((b' ' | b'\t', tail)) = rest.split_first() {
+            rest = tail;
+        }
+        let Some((&first, tail)) = rest.split_first() else {
+            return out;
+        };
+        let quoted = first == b'"';
+        if quoted {
+            rest = tail;
+        }
+        let mut string = Vec::new();
+        loop {
+            match rest.split_first() {
+                None => break,
+                Some((b'"', tail)) if quoted => {
+                    rest = tail;
+                    break;
+                }
+                Some((b' ' | b'\t' | b'"', _)) if !quoted => break,
+                Some((b'\\', tail)) => match tail.split_first() {
+                    Some((&escaped, after)) => {
+                        string.push(escaped);
+                        rest = after;
+                    }
+                    None => rest = tail,
+                },
+                Some((&b, tail)) => {
+                    string.push(b);
+                    rest = tail;
+                }
+            }
+        }
+        out.push(string);
     }
 }
 
@@ -1925,6 +2004,40 @@ async fn revision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every TXT record whose serving was observed (module documentation, "TXT strings as
+    /// served") is served by the mock as it was observed, string for string.
+    #[test]
+    fn txt_is_served_as_observed() {
+        let a = |n: usize| "a".repeat(n);
+        let lens =
+            |strings: &[&str]| -> Vec<String> { strings.iter().map(|s| (*s).to_owned()).collect() };
+        for (elements, served) in [
+            (
+                lens(&["part one", "part two"]),
+                lens(&["part one", "part two"]),
+            ),
+            (lens(&[&a(300)]), lens(&[&a(255), &a(45)])),
+            (
+                lens(&[&a(1000)]),
+                lens(&[&a(255), &a(255), &a(255), &a(235)]),
+            ),
+            (lens(&[&a(255), " second"]), lens(&[&a(255), "", " second"])),
+            (
+                lens(&[&a(255), &a(255), "x"]),
+                lens(&[&a(255), "", &a(252), "aaa", "x"]),
+            ),
+            (lens(&[&a(510)]), lens(&[&a(255), &a(255)])),
+            (lens(&[&a(254), "x"]), lens(&[&a(254), " ", "x"])),
+            (lens(&["x", &a(255)]), lens(&["x", &a(251), "aaaa"])),
+            // Single short strings as observed on 2026-12-07.
+            (lens(&["a\"b"]), lens(&["a\"b"])),
+            (lens(&["a\\b"]), lens(&["a\\b"])),
+        ] {
+            let expected: Vec<Vec<u8>> = served.iter().map(|s| s.as_bytes().to_vec()).collect();
+            assert_eq!(served_txt(&elements), expected, "{elements:?}");
+        }
+    }
 
     #[test]
     fn form_bodies_decode() {

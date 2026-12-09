@@ -22,7 +22,8 @@
 //!   `priority` (0 to 65535, required); CAA, SRV, TLSA, SSHFP, HTTPS and SVCB take `data`
 //!   (`flags`/`tag`/`value`, `priority`/`weight`/`port`/`target`,
 //!   `usage`/`selector`/`matching_type`/`certificate`, `algorithm`/`type`/`fingerprint`,
-//!   `priority`/`target`/`value`), and their `content` is formatted from it;
+//!   `priority`/`target`/`value`; DS, observed: `key_tag`/`algorithm`/`digest_type`/`digest`),
+//!   and their `content` is formatted from it;
 //! - "A/AAAA records cannot exist on the same name as CNAME records. NS records cannot exist on
 //!   the same name as any other record type";
 //! - a record carries `proxied` (default false), `settings`, `comment` and `tags`, and A and AAAA
@@ -39,11 +40,21 @@
 //!   character (`"\065BC"` is stored as `"ABC"`), a character outside ASCII and a control octet
 //!   become `\DDD` escapes, an escape above 255 is taken modulo 256 (`"\999"` is stored as
 //!   `"\231"`), an escape of another character is the character (`"a\qb"` is stored as
-//!   `"aqb"`), and `\"`, `\\` and the `\DDD` of other octets stay as they are. Any other content
+//!   `"aqb"`), and `\"`, `\\` and the `\DDD` of other octets stay as they are. Two quoted strings
+//!   with nothing between them are stored with one space between them (`"a""b"` as `"a" "b"`),
+//!   and an empty string between two others is kept (`"a" "" "b"`, both observed on
+//!   2026-12-09). Any other content
 //!   (`plain`, `"open`, `"a" b`) is stored as sent without spaces at its ends and published as
 //!   one character-string of its text, with its backslash escapes read (`a\065` is published as
 //!   `"aA"`, `a\b` as `"ab"`) and a backslash at the end dropped. Empty content, bare or `""`,
-//!   answers `400`, code 9007, "Content for TXT record is invalid.";
+//!   answers `400`, code 9007, "Content for TXT record is invalid."; unquoted content of more
+//!   than 255 octets is published in strings of 255 octets and the rest (300 octets served as
+//!   255 and 45, observed on 2026-12-09);
+//! - DS takes `data` (`key_tag`, `algorithm`, `digest_type`, `digest`, observed on 2026-12-09):
+//!   at a name with an NS record it is stored with the digest in upper case, in `data` and in the
+//!   formatted `content` `<key_tag> <algorithm> <digest_type> <digest>`, and served; at a name
+//!   without one it answers `400`, code 9210, "DS record must have a corresponding NS record at
+//!   `<name>`" (the NS rule of the documentation below does not apply to DS);
 //! - names and host names (CNAME, MX, NS, PTR `content`, the SRV `data.target`) sent in upper
 //!   case or with a final dot are stored in lower case without it; an HTTPS or SVCB target is
 //!   stored with a final dot, and a bare `no-default-alpn` in its `value` as
@@ -91,7 +102,9 @@
 //!   non-empty hex; other malformed `data` answers `400`, code 9000;
 //! - a proxied record is published with its own content: the name servers answer it with the
 //!   provider's own addresses and TTL 300 (observed on 2026-12-08), which the mock has not;
-//! - a listed record carries `data` only for the types that take it.
+//! - a listed record carries `data` only for the types that take it;
+//! - an empty quoted string first or last in content beside others (`"" "x"`, `"x" ""`) is
+//!   stored as sent; the API's answer to it was not observed, and the client never sends it.
 //!
 //! Error texts are invented.
 //!
@@ -109,7 +122,7 @@
 //! [`CloudflareMock::changes`], each record of a name and type grouped into one rrset, and a
 //! `link::link` serves them over DNS. The published form of a record: its
 //! `content` (TXT content that is not a sequence of quoted strings as one quoted string, see
-//! above; in pieces of 255 octets when it is longer, which is invented), a host name with the
+//! above; in pieces of 255 octets when it is longer, as observed), a host name with the
 //! trailing dot added (CNAME, NS, PTR), MX as `<priority> <host>.`, SRV as `<priority> <weight>
 //! <port> <target>.`; the TTL of the set is the smallest TTL of its records, none when every
 //! record's TTL is automatic (`1`). A proxied record is published with its own content (see
@@ -977,7 +990,8 @@ fn unquoted_octets(content: &str) -> Vec<u8> {
 
 /// The record types this mock accepts in a write.
 const WRITABLE: &[&str] = &[
-    "A", "AAAA", "CAA", "CNAME", "HTTPS", "MX", "NS", "PTR", "SRV", "SSHFP", "SVCB", "TLSA", "TXT",
+    "A", "AAAA", "CAA", "CNAME", "DS", "HTTPS", "MX", "NS", "PTR", "SRV", "SSHFP", "SVCB", "TLSA",
+    "TXT",
 ];
 
 /// A host name as this mock accepts it (see the module documentation).
@@ -1035,6 +1049,23 @@ fn formatted(rtype: &str, data: &Value) -> Option<String> {
                 } else {
                     format!("{priority} {target} {value}")
                 }
+            })
+        }
+        // Observed on 2026-12-09: `<key_tag> <algorithm> <digest_type> <digest>`, the digest in
+        // upper case whatever case it was sent in.
+        "DS" => {
+            let key_tag = data_number(data, "key_tag", 65_535)?;
+            let algorithm = data_number(data, "algorithm", 255)?;
+            let digest_type = data_number(data, "digest_type", 255)?;
+            let digest = data.get("digest").and_then(Value::as_str)?;
+            (!digest.is_empty()
+                && digest.len() % 2 == 0
+                && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| {
+                format!(
+                    "{key_tag} {algorithm} {digest_type} {}",
+                    digest.to_ascii_uppercase()
+                )
             })
         }
         "TLSA" => {
@@ -1220,7 +1251,22 @@ fn validate_fields(record: &mut Record) -> Result<(), Response> {
         }
         _ => {}
     }
-    if matches!(rtype, "CAA" | "SRV" | "TLSA" | "SSHFP" | "HTTPS" | "SVCB") {
+    // Observed on 2026-12-09: a DS digest sent in lower case is stored, read back and listed in
+    // upper case, in `data` as in `content`.
+    if rtype == "DS"
+        && let Some(digest) = record
+            .data
+            .as_mut()
+            .and_then(|d| d.get_mut("digest"))
+            .filter(|v| v.is_string())
+    {
+        let upper = digest.as_str().unwrap_or_default().to_ascii_uppercase();
+        *digest = Value::String(upper);
+    }
+    if matches!(
+        rtype,
+        "CAA" | "SRV" | "TLSA" | "SSHFP" | "HTTPS" | "SVCB" | "DS"
+    ) {
         let Some(content) = record.data.as_ref().and_then(|d| formatted(rtype, d)) else {
             if rtype == "CAA" {
                 return Err(failure(
@@ -1249,10 +1295,13 @@ fn validate_neighbors(inner: &Inner, record: &Record) -> Result<(), Response> {
     let rtype = record.rtype.as_str();
     let clash = others.iter().any(|r| {
         let other = r.rtype.as_str();
+        // A DS record next to the NS records of its name is taken (observed on 2026-12-09), the
+        // documented "NS records cannot exist on the same name as any other record type"
+        // notwithstanding.
         (rtype == "CNAME" && matches!(other, "A" | "AAAA" | "CNAME"))
             || (other == "CNAME" && matches!(rtype, "A" | "AAAA"))
-            || (rtype == "NS" && other != "NS")
-            || (other == "NS" && rtype != "NS")
+            || (rtype == "NS" && !matches!(other, "NS" | "DS"))
+            || (other == "NS" && !matches!(rtype, "NS" | "DS"))
     });
     if clash {
         // Observed against the live API on 2026-12-08 for a second CNAME at a name and a CNAME
@@ -1261,6 +1310,18 @@ fn validate_neighbors(inner: &Inner, record: &Record) -> Result<(), Response> {
             StatusCode::BAD_REQUEST,
             81053,
             "An A, AAAA, or CNAME record with that host already exists.",
+        ));
+    }
+    // Observed on 2026-12-09: a DS record at a name without an NS record is refused with `400`,
+    // code 9210, and this message.
+    if rtype == "DS" && !others.iter().any(|r| r.rtype == "NS") {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            9210,
+            &format!(
+                "DS record must have a corresponding NS record at {}",
+                record.name
+            ),
         ));
     }
     if others.iter().any(|r| {
@@ -1291,7 +1352,7 @@ fn apply_body(record: &mut Record, body: &Value) -> Result<(), Response> {
                 // for its missing `data` fields; the `content` of these types is not read.
                 if matches!(
                     record.rtype.as_str(),
-                    "CAA" | "SRV" | "TLSA" | "SSHFP" | "HTTPS" | "SVCB"
+                    "CAA" | "SRV" | "TLSA" | "SSHFP" | "HTTPS" | "SVCB" | "DS"
                 ) {
                     continue;
                 }
@@ -1369,7 +1430,10 @@ async fn record_create(
     let (Some(rtype), Some(name)) = (body["type"].as_str(), body["name"].as_str()) else {
         return bad_request("type and name are required");
     };
-    let with_data = matches!(rtype, "CAA" | "SRV" | "TLSA" | "SSHFP" | "HTTPS" | "SVCB");
+    let with_data = matches!(
+        rtype,
+        "CAA" | "SRV" | "TLSA" | "SSHFP" | "HTTPS" | "SVCB" | "DS"
+    );
     if !with_data && body["content"].as_str().is_none() {
         if rtype == "A" {
             return failure(
@@ -1641,6 +1705,54 @@ mod tests {
             stored_txt_content(&format!("\"{}\"", "z".repeat(300))),
             Some(format!("\"{}\" \"{}\"", "z".repeat(255), "z".repeat(45)))
         );
+    }
+
+    /// The kept forms of 2026-12-09: an empty string between two others is kept, two strings
+    /// with nothing between them get one space, UTF-8 in strings of 254 and 46 octets keeps its
+    /// cuts as `\DDD` escapes; unquoted content of 300 octets is stored as sent and published as
+    /// 255 and 45.
+    #[test]
+    fn kept_txt_forms_are_stored_as_observed() {
+        for (sent, stored) in [
+            (r#""a" "" "b""#, r#""a" "" "b""#),
+            (r#""a""b""#, r#""a" "b""#),
+        ] {
+            assert_eq!(stored_txt_content(sent).as_deref(), Some(stored), "{sent}");
+        }
+        let utf8 = format!("\"{}\" \"{}\"", "\u{e9}".repeat(127), "\u{e9}".repeat(23));
+        let escaped = |n: usize| format!("\"{}\"", r"\195\169".repeat(n));
+        assert_eq!(
+            stored_txt_content(&utf8),
+            Some(format!("{} {}", escaped(127), escaped(23)))
+        );
+        let plain = "x".repeat(300);
+        assert_eq!(stored_txt_content(&plain).as_deref(), Some(plain.as_str()));
+        let record = Record {
+            rtype: "TXT".into(),
+            content: plain,
+            ..Record::bare()
+        };
+        assert_eq!(
+            record.published_value(),
+            format!("\"{}\" \"{}\"", "x".repeat(255), "x".repeat(45))
+        );
+    }
+
+    /// DS as the probe of 2026-12-09 saw it: the digest stored in upper case, in `data` and in
+    /// the formatted `content`.
+    #[test]
+    fn ds_is_stored_as_observed() {
+        let mut record = Record {
+            rtype: "DS".into(),
+            ttl: 60,
+            data: Some(
+                json!({"key_tag": 12345, "algorithm": 13, "digest_type": 2, "digest": "0123abcdef"}),
+            ),
+            ..Record::bare()
+        };
+        assert!(validate_fields(&mut record).is_ok());
+        assert_eq!(record.content, "12345 13 2 0123ABCDEF");
+        assert_eq!(record.data.as_ref().unwrap()["digest"], "0123ABCDEF");
     }
 
     /// What is published for each form: quoted content as it is stored, unquoted content as

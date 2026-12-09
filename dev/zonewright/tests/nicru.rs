@@ -5168,11 +5168,26 @@ async fn nicru_edit_answered_401_leaves_foreign_changes_alone() {
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 
-/// The connection check and the listings; writes nothing (`common::live::read_only`).
+/// The connection check, the listings and `get_soa`; writes nothing (`common::live::read_only`).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_nicru_read_only() {
     common::live::read_only(ProviderId::Nicru).await;
+}
+
+/// The steps of `live_nicru_read_only` against the mock, `get_soa` among them.
+#[tokio::test]
+async fn nicru_read_only_holds_against_the_mock() {
+    let (mock, client) = setup().await;
+    mock.control().insert_record(
+        "example.org",
+        "@",
+        "SOA",
+        "ns3-l2.nic.ru. dns.nic.ru. 2011112002 1440 3600 2592000 600",
+        None,
+    );
+    common::live::read_only_at(&client, &zone(), || mock.log().len()).await;
+    assert_eq!(writes(&mock), 0);
 }
 
 /// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
@@ -5915,7 +5930,13 @@ async fn live_observe(
 /// 8. TXT value operations on the set the record level wrote (a value with a quote, a backslash
 ///    and text outside ASCII joins it and leaves it; the others stay), and two clients of
 ///    different contexts adding the same value at a name of its own at once; each asked at the
-///    name servers.
+///    name servers. Then the TXT strings kept (section 6, item 12; `common::live::kept_txt`) at
+///    `txt-kept` below the label: a set of the kept reading with a DNS-SD attribute list of two
+///    strings, three one-octet strings, and a string of 254 octets followed by another (one of
+///    255 the client does not write), read back string for string, `Unchanged` on a repeat,
+///    listed in the kept reading and served string for string; its TTL changed in the joined
+///    reading with every record's strings kept (each record re-created, as nic.ru has no edit
+///    call); a change of the cuts alone written, read back and served; deleted.
 /// 9. Observations of what the provider checks at the commit, each printed and deleted at once,
 ///    never failing the test unless a delete fails or a refusal leaves changes staged: an NS
 ///    rrset whose target is the zone itself, a name with only an AAAA record, a name a wildcard
@@ -6225,6 +6246,7 @@ async fn nicru_assumptions(run: NicruRun) {
     created.extend(sets.iter().rev().map(|s| (s.name().clone(), s.rtype())));
     created.push((refused_txt.clone(), RecordType::TXT));
     created.push((race_name.clone(), RecordType::TXT));
+    created.push((common::live::kept_txt_name(&base), RecordType::TXT));
     created.extend(experiment.iter().map(|s| (s.name().clone(), s.rtype())));
     common::live::announce(
         TEST,
@@ -6838,6 +6860,27 @@ async fn nicru_assumptions(run: NicruRun) {
             }
             for what in served_all(dns, &zone, checks).await {
                 note(false, what);
+            }
+
+            // 8a. The TXT strings kept (`TESTING_PROVIDERS.md`, section 6, item 12), at a name
+            // of their own, deleted by the step. A record whose text is over 254 octets is not
+            // written (`kept_txt_strings`): the longest first string is 247, so that 247, `" "`
+            // and `tail` make 254 (a record text between 20 and 254 octets is served as
+            // listed by the rule of `records.rs`, note 3; this step is its first observation).
+            for finding in common::live::kept_txt(
+                TEST,
+                &client,
+                &zone,
+                &common::live::kept_txt_name(&base),
+                &common::live::kept_txt_forms(247),
+                (LIVE_TTL, RAISED_TTL),
+                dns,
+                || requests.mark(),
+                |mark| requests.wrote(mark),
+            )
+            .await
+            {
+                note(false, finding);
             }
 
             // 9. What the provider checks at the commit: observations, deleted at once.
@@ -7498,7 +7541,8 @@ fn served(mock: &NicruMock, name: &str) -> Vec<String> {
 #[tokio::test]
 async fn nicru_kept_txt_round_trip() {
     let (mock, client) = setup().await;
-    let long = [b'x'; 254];
+    // 246 octets, `" "` and ` tail`: a record text of 254 octets, the longest offered.
+    let long = [b'x'; 246];
     let set = kept_set(KEPT, &[&[b"part one", b"part two"], &[&long, b" tail"]]);
     assert_eq!(
         client
@@ -7507,7 +7551,7 @@ async fn nicru_kept_txt_round_trip() {
             .unwrap(),
         SetOutcome::Created
     );
-    let long_text = "x".repeat(254);
+    let long_text = "x".repeat(246);
     assert_eq!(
         kept_published(&mock),
         [
@@ -7589,21 +7633,33 @@ async fn nicru_kept_txt_round_trip() {
     assert!(kept_published(&mock).is_empty());
 }
 
-/// Refused after the read and before any write, in the kept reading: an empty string (the API
-/// refuses it, code 4305), a string of 255 octets (one followed by another was served with an
-/// empty string after it), a string with a space at its end or two in a row (the API rewrites
-/// them), a tab, and octets that are not UTF-8; the joined reading of the same values is not
-/// affected by the 255 rule. A kept `Expect::Matches` against a joined write is `InvalidInput`
-/// before any request.
+/// Refused after the read and before any write, in the kept reading: a record whose text (the
+/// strings joined by `" "`, a quote or a backslash counted twice) is over 254 octets, which the
+/// name servers serve cut otherwise than listed (observed on 2026-12-08 and 2026-12-09: 255 and
+/// another, 254 and `x`, `x` and 255, 255, 255 and `x`), an empty string (the API refuses it,
+/// code 4305), a string with a space at its end or two in a row (the API rewrites them), a tab,
+/// and octets that are not UTF-8; the joined reading of the same values is not affected by the
+/// record-text rule. A kept `Expect::Matches` against a joined write is `InvalidInput` before
+/// any request.
 #[tokio::test]
 async fn nicru_kept_txt_refuses_unseen_forms() {
     let (mock, client) = setup().await;
     let full = [b'x'; 255];
+    let x254 = [b'x'; 254];
+    let x247 = [b'x'; 247];
+    let x126 = [b'x'; 126];
+    let quotes = [b'"'; 126];
     for records in [
         &[&[b"a" as &[u8], b"", b"b"] as &[&[u8]]] as &[&[&[u8]]],
         &[&[&full, b"y"]],
         &[&[b"y", &full]],
         &[&[&full]],
+        &[&[&full, &full, b"y"]],
+        &[&[&x254, b"y"]],
+        &[&[&x126, &x126]],
+        &[&[&x247, b"tail "]],
+        &[&[&x247, b"tails"]],
+        &[&[&quotes, b"y"]],
         &[&[b"end ", b"x"]],
         &[&[b"two  spaces"]],
         &[&[b"tab\there"]],
@@ -7649,11 +7705,12 @@ async fn nicru_kept_txt_refuses_unseen_forms() {
     assert_eq!(mock.log().len(), requests);
 }
 
-/// Records another writer stored, read in the kept reading: each `string` element one string,
-/// one over 255 octets as its cuts of 255 (as the name servers were seen to serve 300 and 1000
-/// octets); a record with an element of 255 octets, or of another multiple of 255, reads as
-/// non-canonical data, its text joined, since its served form was seen once; the joined reading
-/// of each is its joined value. A joined value added next to them keeps them.
+/// Records another writer stored, read in the kept reading as the name servers serve them: the
+/// elements of a record whose text is at most 254 octets one string each, one element over 255
+/// octets as its cuts of 255 (300, 510 and 1000 octets were served so); a record whose text is
+/// longer reads as non-canonical data, its text joined, since the name servers serve it cut
+/// otherwise than listed (observed on 2026-12-08 and 2026-12-09); the joined reading of each is
+/// its joined value. A joined value added next to them keeps them.
 #[tokio::test]
 async fn nicru_kept_read_of_foreign_forms() {
     let (mock, client) = setup().await;
@@ -7668,11 +7725,15 @@ async fn nicru_kept_read_of_foreign_forms() {
     let x300 = "x".repeat(300);
     let y255 = "y".repeat(255);
     let z510 = "z".repeat(510);
+    let w510 = "w".repeat(510);
+    let v254 = "v".repeat(254);
     for strings in [
         vec!["one".to_owned(), " two".to_owned()],
         vec![x300.clone()],
         vec![y255.clone(), "after".to_owned()],
         vec!["before".to_owned(), z510.clone()],
+        vec![w510.clone()],
+        vec![v254.clone(), "x".to_owned()],
     ] {
         control.insert_raw("example.org", KEPT_REL, "TXT", &element(&strings), None);
     }
@@ -7693,10 +7754,14 @@ async fn nicru_kept_read_of_foreign_forms() {
         .map(|r| r.as_str().to_owned())
         .collect();
     canonical.sort();
-    let mut expected: Vec<String> = [kept(&[b"one", b" two"]), kept(&[&[b'x'; 255], &[b'x'; 45]])]
-        .iter()
-        .map(|k| k.to_data().unwrap().as_str().to_owned())
-        .collect();
+    let mut expected: Vec<String> = [
+        kept(&[b"one", b" two"]),
+        kept(&[&[b'x'; 255], &[b'x'; 45]]),
+        kept(&[&[b'w'; 255], &[b'w'; 255]]),
+    ]
+    .iter()
+    .map(|k| k.to_data().unwrap().as_str().to_owned())
+    .collect();
     expected.sort();
     assert_eq!(canonical, expected);
     let mut raw: Vec<String> = read
@@ -7706,7 +7771,11 @@ async fn nicru_kept_read_of_foreign_forms() {
         .map(|r| r.as_str().to_owned())
         .collect();
     raw.sort();
-    let mut expected_raw = vec![format!("{y255}after"), format!("before{z510}")];
+    let mut expected_raw = vec![
+        format!("{y255}after"),
+        format!("before{z510}"),
+        format!("{v254}x"),
+    ];
     expected_raw.sort();
     assert_eq!(raw, expected_raw);
 
@@ -7716,7 +7785,7 @@ async fn nicru_kept_read_of_foreign_forms() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(joined.records().len(), 4);
+    assert_eq!(joined.records().len(), 6);
     assert!(joined.records().iter().all(RecordData::is_canonical));
 
     let before = control.published_all("example.org").len();
@@ -7731,7 +7800,7 @@ async fn nicru_kept_read_of_foreign_forms() {
             .iter()
             .filter(|r| r.name == KEPT_REL && r.raw.is_some())
             .count(),
-        4
+        6
     );
 }
 
@@ -7741,6 +7810,118 @@ async fn nicru_kept_read_of_foreign_forms() {
 async fn nicru_kept_txt_tells_cuts_apart() {
     let (_mock, client) = setup().await;
     common::kept::tells_cuts_apart(&client, &zone(), "kept-cuts").await;
+}
+
+/// A joined write, a TTL change and the TXT value operations next to a record of several
+/// strings keep its strings (`common::kept`).
+#[tokio::test]
+async fn nicru_kept_txt_joined_writes_keep_cuts() {
+    let (_mock, client) = setup().await;
+    common::kept::joined_writes_keep_cuts(&client, &zone(), "kept-joined").await;
+}
+
+/// The TXT record of another writer, `<txt>` with the strings `strings`, inserted at
+/// [`KEPT_REL`]; then a TTL change of the rrset under `Expect::Matches` of its read in
+/// `reading`. Returns the outcome, the kept read before and after, what the mock serves after
+/// (records inserted raw are served only once a commit has published the zone), and the number
+/// of write requests.
+async fn ttl_change_next_to(
+    strings: &[&str],
+    reading: zonewright::TxtBoundaries,
+) -> (Result<SetOutcome, Error>, [RrSet; 2], Vec<String>, usize) {
+    let (mock, client) = setup().await;
+    let inner: String = strings
+        .iter()
+        .map(|s| format!("<string>{s}</string>"))
+        .collect();
+    mock.control().insert_raw(
+        "example.org",
+        KEPT_REL,
+        "TXT",
+        &format!("<txt>{inner}</txt>"),
+        None,
+    );
+    let kept_read = || async {
+        client
+            .get_rrset_with(
+                &zone(),
+                &dn(KEPT),
+                RecordType::TXT,
+                zonewright::TxtBoundaries::Kept,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let before = kept_read().await;
+    let read = client
+        .get_rrset_with(&zone(), &dn(KEPT), RecordType::TXT, reading)
+        .await
+        .unwrap()
+        .unwrap();
+    let wanted = read
+        .clone()
+        .with_ttl(Some(RrsetTtl::from_secs(600).unwrap()));
+    let writes_before = writes(&mock);
+    let outcome = client
+        .set_rrset(&zone(), &wanted, Expect::Matches(&read))
+        .await;
+    let after = kept_read().await;
+    (
+        outcome,
+        [before, after],
+        served(&mock, KEPT),
+        writes(&mock) - writes_before,
+    )
+}
+
+/// A TTL change re-creates every record of the rrset (the API has no edit call). A record of
+/// another writer with several strings is re-created with exactly its listed `string` elements,
+/// in the joined reading and in the kept one, so its strings and what is served stay as they
+/// were; only the TTL changes.
+#[tokio::test]
+async fn nicru_ttl_change_keeps_listed_strings() {
+    for reading in [
+        zonewright::TxtBoundaries::Joined,
+        zonewright::TxtBoundaries::Kept,
+    ] {
+        let (outcome, [before, after], served, _) =
+            ttl_change_next_to(&["txtvers=1", "rp=printers/1"], reading).await;
+        assert_eq!(outcome.unwrap(), SetOutcome::Replaced, "{reading:?}");
+        assert_eq!(before.records(), after.records(), "{reading:?}");
+        assert_eq!(after.ttl(), Some(RrsetTtl::from_secs(600).unwrap()));
+        assert_eq!(served, ["\"txtvers=1\" \"rp=printers/1\""], "{reading:?}");
+    }
+}
+
+/// A listed `string` element of 300 octets, which the API takes and serves in cuts of 255 and
+/// 45, is re-created by a TTL change as that one element, never as two strings of 255 and 45
+/// (which nic.ru would serve with an empty string between them), in either reading.
+#[tokio::test]
+async fn nicru_ttl_change_keeps_a_long_listed_string() {
+    let x300 = "x".repeat(300);
+    for reading in [
+        zonewright::TxtBoundaries::Joined,
+        zonewright::TxtBoundaries::Kept,
+    ] {
+        let (outcome, [before, after], served, _) = ttl_change_next_to(&[&x300], reading).await;
+        assert_eq!(outcome.unwrap(), SetOutcome::Replaced, "{reading:?}");
+        assert_eq!(before.records(), after.records(), "{reading:?}");
+        let cuts = format!("\"{}\" \"{}\"", "x".repeat(255), "x".repeat(45));
+        assert_eq!(served, [cuts], "{reading:?}");
+    }
+}
+
+/// A listed record with an element the API would rewrite (a space at its end) cannot be
+/// re-created unchanged: its TTL change is `InvalidInput` before any write.
+#[tokio::test]
+async fn nicru_ttl_change_refuses_a_record_it_cannot_send_unchanged() {
+    let (outcome, [before, after], _, writes) =
+        ttl_change_next_to(&["a ", "b"], zonewright::TxtBoundaries::Joined).await;
+    let e = outcome.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(writes, 0);
+    assert_eq!(before, after);
 }
 
 /// `get_soa` reads the SOA record of the zone listing: every field and its TTL (the zone's

@@ -44,6 +44,18 @@
 //! CNAME or DNAME is replaced by a deletion and a creation (`updates_in_place` false); both are
 //! published by the one commit.
 //!
+//! A TXT record re-created for a TTL change is sent with exactly the `string` elements the
+//! listing showed for it, in either reading ([`relisted_strings`]), never with its value cut
+//! again: the record of another writer keeps its strings (design section 3.5, "a write of the
+//! joined reading never changes the strings of a record the provider holds and the set
+//! keeps"). A listed element of more than 255 octets is sent again as that one element, which
+//! the API took (one `string` of 300 and of 1000 octets, observed on 2026-12-07 and 2026-12-08,
+//! note 3) and served in cuts of 255; the re-created record is thus the record as listed. A
+//! listed record whose elements the client could not send as they are (an empty one, a
+//! character [`writable_char`] refuses, a space at the end or two in a row, which the API would
+//! rewrite, or more than [`VALUE_MAX`] octets in all) keeps its TTL: the change is
+//! `Error::InvalidInput` before any write.
+//!
 //! # Reads
 //!
 //! `get_rrset` and `list_rrsets` take the zone lock too, so they never see this process's edits
@@ -240,17 +252,37 @@
 //!
 //! TXT strings kept (`TxtBoundaries::Kept`, design section 4.4), with limits. A kept write sends
 //! each string of the record as one `string` element (two elements were listed and served as two
-//! strings, observed on 2026-12-07). Refused with `Error::InvalidInput` after the read and
-//! before any write ([`kept_txt_strings`]), besides the forms the joined reading refuses: an
-//! empty string (refused by the API, `409`, code 4305), a string of 255 octets (one followed by
-//! another was served with an empty string between them, observed on 2026-12-08; one alone or
-//! last was not tried), and a string that ends with a space or holds two spaces in a row (the
-//! API rewrites them; tab, line feed and carriage return are control characters, refused as
-//! above). A kept read ([`read_record_with`]) takes each `string` element as one string, one
-//! over 255 octets as its cuts of 255 (one of 300 octets was served as 255 and 45, one of 1000
-//! as 255, 255, 255 and 235, observed on 2026-12-07 and 2026-12-08); a record with an element
-//! whose length is a multiple of 255 octets reads as non-canonical data (its text joined), since
-//! the empty string served after such an element was seen once, for one shape.
+//! strings, observed on 2026-12-07). The API lists the elements as sent, but its name servers
+//! serve a record whose elements come near 255 octets cut otherwise. Observed against the live
+//! API of nic.ru on 2026-12-09 (a probe of plain requests: four records staged with one `PUT`
+//! each, one commit, the listing, and every name server asked), each record listed as sent:
+//! the elements 255, 255 and `x` were served as five strings, 255, an empty string, 252, `aaa`
+//! and `x`; one element of 510 octets as 255 and 255; 254 and `x` as 254, a string of one space,
+//! and `x`; `x` and 255 as `x`, 251 and 4. With the shape of 2026-12-08 (255 and ` second`
+//! served as 255, an empty string and ` second`) and the elements `part one`, `part two` served
+//! as listed (2026-12-07), every observation is what the name servers serve when the elements
+//! are joined into one text with `" "` between two of them and that text is cut into pieces of
+//! 255 octets, each piece then read as a quoted string (a `" "` left whole in a piece separates
+//! two strings, one cut through separates them otherwise). So the elements are served as listed
+//! exactly when that text fits one piece. The client counts the text ([`record_text_len`]: the
+//! elements, a quote or a backslash in them twice, as it would be escaped, and three octets
+//! between two elements) and offers the kept reading for a record whose text is at most
+//! [`RECORD_TEXT_MAX`] (254) octets. Not covered: records whose text is between 20 octets (the
+//! longest seen served as listed with two or more elements) and 255 octets were not tried; the
+//! rule above says they are served as listed. How an element with a quote or a backslash, or
+//! one of more than 255 octets outside ASCII, is cut was not observed.
+//!
+//! Refused with `Error::InvalidInput` after the read and before any write ([`kept_txt_strings`]),
+//! besides the forms the joined reading refuses: a record text over 254 octets (any string of
+//! 254 or 255 octets beside another, and two strings of 126 octets, among others), an empty
+//! string (refused by the API, `409`, code 4305), and a string that ends with a space or holds
+//! two spaces in a row (the API rewrites them; tab, line feed and carriage return are control
+//! characters, refused as above). A kept read ([`read_record_with`]) takes the `string`
+//! elements of a record whose text is at most 254 octets as its strings; one element of more
+//! than 255 octets of ASCII without a quote or a backslash as its cuts of 255, as served (300,
+//! 510 and 1000 octets, observed); every other record, an empty element included, as
+//! non-canonical data (its text joined), since what the name servers serve for it is cut
+//! otherwise than listed.
 //!
 //! (4) The crate has no canonical text for these types (design section 4.7); a listing carries
 //! them as non-canonical data and they are not among `record_types`. Observed against the live API
@@ -487,37 +519,69 @@ pub(super) fn read_record_with(
     }
 }
 
-/// TXT in the kept reading: each `string` element one string, one over 255 octets as its cuts
-/// of 255; non-canonical (the strings joined) for an element whose length is a multiple of 255
-/// octets, an empty one, or more than a record holds (module documentation, note 3).
-// Observed against the live API of nic.ru on 2026-12-07 and 2026-12-08 (module documentation,
-// note 3): two elements served as two strings; 300 and 1000 octets in one element served in cuts
-// of 255; 255 octets followed by ` second` served with an empty string between them.
+/// TXT in the kept reading (module documentation, note 3, "TXT strings kept"): the `string`
+/// elements as listed where their record text ([`record_text_len`]) is at most
+/// [`RECORD_TEXT_MAX`] octets, the name servers serving them so; one element of more than 255
+/// octets of ASCII without a quote or a backslash as its cuts of 255, as served; non-canonical
+/// (the strings joined) for every other record, an empty element included, since the name
+/// servers serve it cut otherwise than listed or in a way not observed.
+// Observed against the live API of nic.ru on 2026-12-07, 2026-12-08 and 2026-12-09 (module
+// documentation, note 3): `part one`, `part two` served as listed; one element of 300, 510 and
+// 1000 octets served in cuts of 255; 255 followed by ` second`, 255, 255 and `x`, 254 and `x`,
+// and `x` and 255 each served cut otherwise than listed.
 fn read_txt_kept(rr: &Rr) -> RecordData {
     let joined = || RecordData::non_canonical(rr.txt.as_deref().unwrap_or_default());
     let Some(strings) = rr.strings.as_deref() else {
         return joined();
     };
-    if strings
-        .iter()
-        .any(|s| s.is_empty() || s.len() % STRING_MAX == 0)
-    {
+    if strings.is_empty() || strings.iter().any(String::is_empty) {
         return joined();
     }
-    match strings {
-        // One string of at most 254 octets: the text itself, the `Raw` rule.
-        [one] if one.len() < STRING_MAX => {
-            RecordData::from_provider_kept(RecordType::TXT, one, None, TXT_READ)
-        }
-        _ => CharacterStrings::new(
-            strings
-                .iter()
-                .flat_map(|s| s.as_bytes().chunks(STRING_MAX).map(<[u8]>::to_vec)),
-        )
-        .ok()
-        .and_then(|kept| kept.to_data().ok())
-        .unwrap_or_else(joined),
+    if record_text_len(strings.iter().map(String::as_bytes)) <= RECORD_TEXT_MAX {
+        return match strings {
+            // One string: the text itself, the `Raw` rule.
+            [one] => RecordData::from_provider_kept(RecordType::TXT, one, None, TXT_READ),
+            _ => CharacterStrings::new(strings.iter().map(|s| s.as_bytes().to_vec()))
+                .ok()
+                .and_then(|kept| kept.to_data().ok())
+                .unwrap_or_else(joined),
+        };
     }
+    match strings {
+        [one]
+            if one.len() > STRING_MAX
+                && one.bytes().all(|b| b.is_ascii() && b != b'"' && b != b'\\') =>
+        {
+            CharacterStrings::new(one.as_bytes().chunks(STRING_MAX).map(<[u8]>::to_vec))
+                .ok()
+                .and_then(|kept| kept.to_data().ok())
+                .unwrap_or_else(joined)
+        }
+        _ => joined(),
+    }
+}
+
+/// The longest record text ([`record_text_len`]) of a TXT record that the client writes and
+/// reads in the kept reading (module documentation, note 3, "TXT strings kept").
+// Observed against the live API of nic.ru (module documentation, note 3): the elements `part one`,
+// `part two` (a record text of 19 octets) were served as listed (2026-12-07); 254 and `x` (258
+// octets) were served as 254, a space and `x` (2026-12-09). 254 keeps the limit the client had
+// for one string (a string of 255 octets alone was not seen served).
+const RECORD_TEXT_MAX: usize = 254;
+
+/// The length in octets of the text the name servers of nic.ru were seen to cut a TXT record's
+/// `string` elements from (module documentation, note 3, "TXT strings kept"): the elements, a
+/// quote or a backslash in them counted twice (escaped), with three octets between two of them
+/// (`" "`).
+fn record_text_len<'a>(strings: impl IntoIterator<Item = &'a [u8]>) -> usize {
+    let mut len = 0usize;
+    for (index, string) in strings.into_iter().enumerate() {
+        if index > 0 {
+            len += 3;
+        }
+        len += string.len() + string.iter().filter(|b| matches!(b, b'"' | b'\\')).count();
+    }
+    len
 }
 
 /// TXT: the `string` elements joined, read with the `Raw` rule.
@@ -646,12 +710,13 @@ fn write_txt(data: &RecordData) -> Option<Encoded> {
 
 /// The strings of a TXT record of the kept reading, each the literal text of one `string`
 /// element; `None` for a record outside the forms established (module documentation, note 3,
-/// "TXT strings kept"): text that is not UTF-8, a character [`writable_char`] refuses, an empty
-/// string, one of 255 octets, one that ends with a space or holds two spaces in a row, or more
-/// than [`VALUE_MAX`] octets in all.
+/// "TXT strings kept"): a record text ([`record_text_len`]) over [`RECORD_TEXT_MAX`] octets,
+/// which the name servers serve cut otherwise than written, text that is not UTF-8, a
+/// character [`writable_char`] refuses, an empty string, or one that ends with a space or
+/// holds two spaces in a row.
 pub(super) fn kept_txt_strings(data: &RecordData) -> Option<Vec<String>> {
     let kept = CharacterStrings::from_data(data).ok()?;
-    if kept.joined().as_bytes().len() > VALUE_MAX {
+    if record_text_len(kept.strings().iter().map(Vec::as_slice)) > RECORD_TEXT_MAX {
         return None;
     }
     kept.strings()
@@ -659,13 +724,30 @@ pub(super) fn kept_txt_strings(data: &RecordData) -> Option<Vec<String>> {
         .map(|string| {
             let text = std::str::from_utf8(string).ok()?;
             let writable = !text.is_empty()
-                && text.len() < STRING_MAX
                 && !text.ends_with(' ')
                 && !text.contains("  ")
                 && text.chars().all(writable_char);
             writable.then(|| text.to_owned())
         })
         .collect()
+}
+
+/// The `string` elements of a listed TXT record, to be sent again as they are when the record
+/// is re-created for a TTL change (module documentation, "Staged changes"); `None` when the
+/// listing did not show them or one of them could not be sent unchanged: an empty element, a
+/// character [`writable_char`] refuses, a space at the end or two spaces in a row (which the
+/// API rewrites), or more than [`VALUE_MAX`] octets in all.
+fn relisted_strings(listed: Option<&[String]>) -> Option<Vec<String>> {
+    let strings = listed.filter(|strings| !strings.is_empty())?;
+    let total: usize = strings.iter().map(String::len).sum();
+    let sendable = total <= VALUE_MAX
+        && strings.iter().all(|text| {
+            !text.is_empty()
+                && !text.ends_with(' ')
+                && !text.contains("  ")
+                && text.chars().all(writable_char)
+        });
+    sendable.then(|| strings.to_vec())
 }
 
 /// Whether `c` can be written in a `string` element (module documentation, note 3): not a
@@ -781,6 +863,17 @@ fn not_sendable() -> Error {
 }
 
 // ---- One operation -------------------------------------------------------------------------------
+
+/// A record as the record layer holds it: its identifier and, for TXT, its `string` elements as
+/// listed, which a TTL change sends again unchanged (module documentation, "Staged changes").
+#[derive(Debug)]
+pub(super) struct Handle {
+    /// The record's identifier.
+    id: String,
+    /// For TXT, the text of each `string` element as listed; `None` for other types and when
+    /// the listing could not be read.
+    strings: Option<Vec<String>>,
+}
 
 /// What the edits of one operation did so far.
 #[derive(Clone, Copy, Debug, Default)]
@@ -959,6 +1052,40 @@ impl<'a> RecordOp<'a> {
         })
         .await
     }
+
+    /// Stages the creation of one record with `encoded` at `name` (`PerRecord::create`, and the
+    /// new record of a TTL change).
+    async fn stage_create(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        encoded: &Encoded,
+        ttl: SetTtl,
+    ) -> Result<(), Error> {
+        let owner = owner(name, zone)?;
+        if rtype == RecordType::SRV && !srv_owner(owner) {
+            return Err(Error::InvalidInput {
+                detail: Detail::constant(
+                    "the provider takes an SRV record only at `_service._protocol` (followed by \
+                     any labels) or `name._service._protocol` below the zone",
+                ),
+                code: None,
+                maybe_applied: false,
+            });
+        }
+        // The provider's default, requested, configured or as read, is sent as no TTL: the
+        // zone's default applies (Docs 4.6). So is a TTL the read could not state, as before.
+        let ttl = api_ttl(ttl.resolve(self.client.ttl));
+        let service = self.service()?;
+        let type_name = rtype.to_string();
+        self.stage(zone, || {
+            self.client
+                .api
+                .add_record(&service, zone, owner, ttl, &type_name, encoded.content())
+        })
+        .await
+    }
 }
 
 impl RrsetBase for RecordOp<'_> {
@@ -980,8 +1107,8 @@ impl RrsetBase for RecordOp<'_> {
 }
 
 impl PerRecord for RecordOp<'_> {
-    /// The record's identifier.
-    type Handle = String;
+    /// The record's identifier and, for TXT, its `string` elements as listed.
+    type Handle = Handle;
     /// The service is kept by the operation; the read lists the whole zone and carries what
     /// else is at the name.
     type Context = Neighbors;
@@ -991,7 +1118,7 @@ impl PerRecord for RecordOp<'_> {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-    ) -> Result<RecordsRead<String, Neighbors>, Error> {
+    ) -> Result<RecordsRead<Handle, Neighbors>, Error> {
         self.read_with(zone, name, rtype, TxtBoundaries::Joined)
             .await
     }
@@ -1002,7 +1129,7 @@ impl PerRecord for RecordOp<'_> {
         name: &DomainName,
         rtype: RecordType,
         txt: TxtBoundaries,
-    ) -> Result<RecordsRead<String, Neighbors>, Error> {
+    ) -> Result<RecordsRead<Handle, Neighbors>, Error> {
         *self.txt.lock().unwrap_or_else(PoisonError::into_inner) = txt;
         self.lock_zone(zone).await?;
         let target = self.client.resolve_zone(zone).await?;
@@ -1039,7 +1166,14 @@ impl PerRecord for RecordOp<'_> {
                 // The API documents no disabled records.
                 enabled: true,
                 ttl: read_ttl(rr.ttl),
-                handle: rr.id,
+                handle: Handle {
+                    id: rr.id,
+                    strings: if rtype == RecordType::TXT {
+                        rr.strings
+                    } else {
+                        None
+                    },
+                },
             })
             .collect();
         Ok(RecordsRead {
@@ -1058,28 +1192,7 @@ impl PerRecord for RecordOp<'_> {
         ttl: SetTtl,
     ) -> Result<(), Error> {
         let encoded = self.encode(rtype, data).ok_or_else(not_sendable)?;
-        let owner = owner(name, zone)?;
-        if rtype == RecordType::SRV && !srv_owner(owner) {
-            return Err(Error::InvalidInput {
-                detail: Detail::constant(
-                    "the provider takes an SRV record only at `_service._protocol` (followed by \
-                     any labels) or `name._service._protocol` below the zone",
-                ),
-                code: None,
-                maybe_applied: false,
-            });
-        }
-        // The provider's default, requested, configured or as read, is sent as no TTL: the
-        // zone's default applies (Docs 4.6). So is a TTL the read could not state, as before.
-        let ttl = api_ttl(ttl.resolve(self.client.ttl));
-        let service = self.service()?;
-        let type_name = rtype.to_string();
-        self.stage(zone, || {
-            self.client
-                .api
-                .add_record(&service, zone, owner, ttl, &type_name, encoded.content())
-        })
-        .await
+        self.stage_create(zone, name, rtype, &encoded, ttl).await
     }
 
     async fn update(
@@ -1088,7 +1201,7 @@ impl PerRecord for RecordOp<'_> {
         name: &DomainName,
         rtype: RecordType,
         context: &Neighbors,
-        record: &Stored<String>,
+        record: &Stored<Handle>,
         update: &RecordUpdate<'_>,
     ) -> Result<(), Error> {
         if update.enable || update.data.is_some() {
@@ -1102,28 +1215,36 @@ impl PerRecord for RecordOp<'_> {
         let Some(ttl) = update.ttl else {
             return Ok(());
         };
-        // No edit call: the same value with the new TTL, and the deletion of the old record.
+        // No edit call: the same record with the new TTL, and the deletion of the old record.
         // Both are staged and published by the operation's one commit. For a singleton type
         // (CNAME, DNAME) the deletion is staged first, so that the zone never holds two staged
         // records of the type at the name (design section 3.4); for other types the new record
-        // goes first, as the record layer orders a replacement.
-        if self.encode(rtype, &record.data).is_none() {
+        // goes first, as the record layer orders a replacement. A TXT record is sent with its
+        // `string` elements as listed, in either reading, so that its strings stay as they are
+        // (module documentation, "Staged changes").
+        let encoded = if rtype == RecordType::TXT {
+            relisted_strings(record.handle.strings.as_deref()).map(Encoded::Strings)
+        } else {
+            self.encode(rtype, &record.data)
+        };
+        let Some(encoded) = encoded else {
             return Err(Error::InvalidInput {
                 detail: Detail::constant(
-                    "the TTL of a record whose value this client cannot write cannot be changed",
+                    "the TTL of a record whose value this client cannot write back unchanged \
+                     cannot be changed",
                 ),
                 code: None,
                 maybe_applied: false,
             });
-        }
+        };
         let renewed = SetTtl::Requested(ttl);
         if singleton(rtype) {
             self.delete(zone, name, rtype, context, record).await?;
             return self
-                .create(zone, name, rtype, context, &record.data, renewed)
+                .stage_create(zone, name, rtype, &encoded, renewed)
                 .await;
         }
-        self.create(zone, name, rtype, context, &record.data, renewed)
+        self.stage_create(zone, name, rtype, &encoded, renewed)
             .await?;
         self.delete(zone, name, rtype, context, record).await
     }
@@ -1134,17 +1255,16 @@ impl PerRecord for RecordOp<'_> {
         _name: &DomainName,
         _rtype: RecordType,
         _context: &Neighbors,
-        record: &Stored<String>,
+        record: &Stored<Handle>,
     ) -> Result<(), Error> {
         let service = self.service()?;
         self.stage(zone, || {
             self.client
                 .api
-                .delete_record(&service, zone, &record.handle)
+                .delete_record(&service, zone, &record.handle.id)
         })
         .await
     }
-
     fn updates_in_place(&self) -> bool {
         false
     }
@@ -1618,6 +1738,41 @@ mod tests {
         for refused in ["@", "sip.tcp", "a.b._sip._tcp", "_._tcp", "label"] {
             assert!(!super::srv_owner(refused), "{refused}");
         }
+    }
+
+    /// The record text of the kept reading (module documentation, note 3, "TXT strings kept"):
+    /// the forms observed served cut otherwise than listed are over the limit, those observed
+    /// served as listed within it, and a kept write is refused exactly above it.
+    #[test]
+    fn record_text_bounds_the_kept_forms() {
+        use super::{RECORD_TEXT_MAX, kept_txt_strings, record_text_len};
+        use crate::record::CharacterStrings;
+        let len = |strings: &[&[u8]]| record_text_len(strings.iter().copied());
+        assert_eq!(len(&[b"part one", b"part two"]), 19);
+        assert_eq!(len(&[b"a\"b"]), 4);
+        assert_eq!(len(&[b"a\\b", b"c"]), 8);
+        for over in [
+            len(&[&[b'a'; 254], b"x"]),
+            len(&[b"x", &[b'a'; 255]]),
+            len(&[&[b'a'; 255], b" second"]),
+            len(&[&[b'a'; 255], &[b'a'; 255], b"x"]),
+        ] {
+            assert!(over > RECORD_TEXT_MAX, "{over}");
+        }
+        let kept = |strings: &[&[u8]]| {
+            kept_txt_strings(
+                &CharacterStrings::new(strings.iter().map(|s| s.to_vec()))
+                    .unwrap()
+                    .to_data()
+                    .unwrap(),
+            )
+        };
+        assert!(kept(&[&[b'a'; 247], b"tail"]).is_some());
+        assert!(kept(&[&[b'a'; 248], b"tail"]).is_none());
+        assert!(kept(&[&[b'a'; 254]]).is_some());
+        assert!(kept(&[&[b'a'; 255]]).is_none());
+        assert!(kept(&[&[b'"'; 128]]).is_none());
+        assert!(kept(&[&[b'"'; 127]]).is_some());
     }
 
     /// Forms observed taken and served on 2026-12-08 (module documentation, notes 3 and 5).

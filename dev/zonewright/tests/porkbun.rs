@@ -2582,12 +2582,7 @@ async fn porkbun_record_refusals_send_nothing() {
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
 
-    for rtype in [
-        RecordType::SOA,
-        RecordType::PTR,
-        RecordType::ALIAS,
-        RecordType::from_code(43),
-    ] {
+    for rtype in [RecordType::SOA, RecordType::PTR, RecordType::ALIAS] {
         let e = client.get_rrset(&zone(), &name(), rtype).await.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::UnsupportedRecordType, "{rtype}: {e:?}");
         let e = client
@@ -3527,6 +3522,17 @@ impl Plan {
                 &[host.to_string(), "ns.zw-live.example.net.".to_owned()],
             ),
             set(owner("sub-apex"), RecordType::NS, ttl, &[zone.to_string()]),
+            // DS at the delegation `sub` (its NS set is written above): taken there, refused at a
+            // name without NS (observed on 2026-12-09).
+            set(
+                owner("sub"),
+                RecordType::DS,
+                ttl,
+                &[
+                    format!("12345 13 2 {}", "0123456789abcdef".repeat(4)),
+                    format!("54321 8 2 {}", "fedcba9876543210".repeat(4)),
+                ],
+            ),
             set(
                 owner("_svc._tcp"),
                 RecordType::SRV,
@@ -3621,11 +3627,15 @@ impl Plan {
             created.push((self.refused_name.clone(), rtype));
         }
         created.push((self.value_name.clone(), RecordType::TXT));
+        created.push((common::live::kept_txt_name(&self.base), RecordType::TXT));
         created.extend(
             self.experiment
                 .iter()
                 .map(|s| (s.name().clone(), s.rtype())),
         );
+        // DS sets are deleted before the NS sets of their names, as the probe of 2026-12-09
+        // deleted them (whether Porkbun deletes an NS record under a DS was not tried).
+        created.sort_by_key(|(_, rtype)| *rtype != RecordType::DS);
         created
     }
 
@@ -3985,6 +3995,18 @@ async fn assumptions_steps(
                 &[host.to_string(), "ns2.zw-live.example.net.".to_owned()],
             ),
         ),
+        // One DS of the delegation changes.
+        moved(
+            "sub",
+            RecordType::DS,
+            rd(
+                RecordType::DS,
+                &[
+                    format!("12345 13 2 {}", "0123456789abcdef".repeat(4)),
+                    format!("54321 13 2 {}", "fedcba9876543210".repeat(4)),
+                ],
+            ),
+        ),
         // A port changes.
         moved(
             "_svc._tcp",
@@ -4190,6 +4212,7 @@ async fn assumptions_steps(
         ("alias", RecordType::CNAME),
         ("mx", RecordType::MX),
         ("sub", RecordType::NS),
+        ("sub", RecordType::DS),
         ("_svc._tcp", RecordType::SRV),
         ("_25._tcp", RecordType::TLSA),
         ("txt", RecordType::TXT),
@@ -4577,8 +4600,29 @@ async fn assumptions_steps(
         }
     }
 
-    // 9. Deletes, and a read at once after each.
-    for set in &written {
+    // 8a. The TXT strings kept (`TESTING_PROVIDERS.md`, section 6, item 12), at a name of
+    // their own, deleted by the step.
+    for finding in common::live::kept_txt(
+        TEST,
+        &client,
+        &zone,
+        &common::live::kept_txt_name(base),
+        &common::live::kept_txt_forms(255),
+        (LIVE_TTL, LIVE_RAISED_TTL),
+        dns,
+        || requests.mark(),
+        |mark| requests.wrote(mark),
+    )
+    .await
+    {
+        note(false, finding);
+    }
+
+    // 9. Deletes, and a read at once after each; DS sets before the NS sets of their names.
+    let (ds_sets, other_sets): (Vec<&RrSet>, Vec<&RrSet>) = written
+        .iter()
+        .partition(|set| set.rtype() == RecordType::DS);
+    for set in ds_sets.into_iter().chain(other_sets) {
         let (name, rtype) = (set.name(), set.rtype());
         let mark = requests.mark();
         if rtype == RecordType::TXT {
@@ -4749,7 +4793,8 @@ async fn assumptions_steps(
 ///    `<city>.porkbun.com.` at the apex while the zone's name servers serve
 ///    `<city>.ns.porkbun.com.` (`src/providers/porkbun/records.rs`).
 /// 2. One rrset or more of every type the capabilities say the client writes (A, AAAA, CAA,
-///    CNAME, HTTPS, MX, NS, SRV, SSHFP, SVCB, TLSA, TXT), each created with `Expect::Absent`, read
+///    CNAME, DS, HTTPS, MX, NS, SRV, SSHFP, SVCB, TLSA, TXT; DS at the delegation `sub`, after its
+///    NS set, deleted before it), each created with `Expect::Absent`, read
 ///    back equal and canonical with `get_rrset`, and `Unchanged` without a write when set again:
 ///    - names: the label itself, names below it, a wildcard, `_svc._tcp` and `_25._tcp` below
 ///      it; `/dns/retrieve` must state each fully qualified;
@@ -4791,7 +4836,13 @@ async fn assumptions_steps(
 ///    succeed, the value must be there once: on 2026-12-07 the second create was refused with
 ///    `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`), the values removed one by one
 ///    and the name served empty; and a value that joins and leaves the set the record level
-///    wrote, asked at the name servers each time.
+///    wrote, asked at the name servers each time. Then the TXT strings kept (section 6, item
+///    12; `common::live::kept_txt`) at `txt-kept` below the label: a set of the kept reading
+///    with a DNS-SD attribute list of two strings, three one-octet strings, and a string of 255
+///    octets followed by another, read back string for string, `Unchanged` on a repeat, listed
+///    in the kept reading and served string for string; its TTL changed in the joined reading
+///    with every record's strings kept; a change of the cuts alone written, read back and
+///    served; deleted.
 /// 9. Deletes: the TXT set by two clients of different contexts at once (one of them may be
 ///    answered `INVALID_RECORD_ID`, which the client confirms by a read), every other set by one
 ///    with `Expect::Matches`; a read at once afterwards finds nothing, and then no name server
@@ -4810,8 +4861,8 @@ async fn assumptions_steps(
 /// to the provider (mock-only, `porkbun_check_exercises_the_credentials`), how long the
 /// provider's rate refusal lasts (under 15 minutes by the probe of 2026-12-07; the client spaces
 /// its requests), the raw text of names and values in the API's answers (bodies are never
-/// printed; the probe script shows them), the types the client does not write (ALIAS, a CNAME to the provider; DS, without a text form
-/// in the record model), and
+/// printed; the probe script shows them), the type the client does not write (ALIAS, a CNAME to
+/// the provider), and
 /// an NS set below the zone at the name servers here (a delegation is answered with a
 /// referral; the probe of 2026-12-07 found the referral naming exactly the written set).
 ///
@@ -4995,7 +5046,15 @@ fn published_values(mock: &PorkbunMock, name: &str, rtype: &str) -> Vec<String> 
 async fn porkbun_kept_txt_round_trip() {
     let (mock, client) = setup().await;
     let long = [b'x'; 255];
-    let set = kept_set(KEPT, &[&[b"part one", b"part two"], &[&long, &long, b"z"]]);
+    let set = kept_set(
+        KEPT,
+        &[
+            &[b"part one", b"part two"],
+            &[&long, &long, b"z"],
+            &[&long, &long, &long],
+            &[b"a", b"", b"b"],
+        ],
+    );
     assert_eq!(
         client
             .set_rrset(&zone(), &set, Expect::Absent)
@@ -5048,7 +5107,15 @@ async fn porkbun_kept_txt_round_trip() {
             .any(|r| Txt::from_data(r).unwrap().as_bytes() == b"part onepart two")
     );
 
-    let recut = kept_set(KEPT, &[&[b"part ", b"onepart two"], &[&long, &long, b"z"]]);
+    let recut = kept_set(
+        KEPT,
+        &[
+            &[b"part ", b"onepart two"],
+            &[&long, &long, b"z"],
+            &[&long, &long, &long],
+            &[b"a", b"", b"b"],
+        ],
+    );
     assert_eq!(
         client
             .set_rrset(&zone(), &recut, Expect::Matches(&set))
@@ -5078,17 +5145,18 @@ async fn porkbun_kept_txt_round_trip() {
     assert!(kept_contents(&mock, KEPT).is_empty());
 }
 
-/// A kept record with an empty string, alone or beside others, is refused after the read and
-/// before any write (the API refuses empty content, observed on 2026-12-07; an empty string
-/// beside others was not tried). A kept `Expect::Matches` against a joined write is
+/// A kept record whose first or last string is empty, alone or beside others, is refused after
+/// the read and before any write (the API refuses empty content, observed on 2026-12-07; an
+/// empty string first or last beside others was not tried; one between two others is written,
+/// `porkbun_kept_txt_round_trip`). A kept `Expect::Matches` against a joined write is
 /// `InvalidInput` before any request.
 #[tokio::test]
 async fn porkbun_kept_txt_refuses_unseen_forms() {
     let (mock, client) = setup().await;
     for records in [
-        &[&[b"a" as &[u8], b"", b"b"] as &[&[u8]]] as &[&[&[u8]]],
-        &[&[b""]],
+        &[&[b"" as &[u8]] as &[&[u8]]] as &[&[&[u8]]],
         &[&[b"a"], &[b"", b"x"]],
+        &[&[b"x", b""]],
     ] {
         let set = kept_set(KEPT, records);
         let before = writes(&mock);
@@ -5115,8 +5183,9 @@ async fn porkbun_kept_txt_refuses_unseen_forms() {
 /// Records another writer stored, read in the kept reading as the name servers serve them
 /// (each read agrees with what the mock publishes): quoted strings and bare words one by one, a
 /// quoted string of 256 octets as 255 and 1, unquoted content as one string without its end
-/// spaces and with its escapes read, cut at 255; an empty quoted string, whose serving was not
-/// observed, as non-canonical data. A joined value added next to them keeps them.
+/// spaces and with its escapes read, cut at 255; an empty quoted string between two others as an
+/// empty string (observed on 2026-12-09), first or last, whose serving was not observed, as
+/// non-canonical data. A joined value added next to them keeps them.
 #[tokio::test]
 async fn porkbun_kept_read_of_foreign_forms() {
     let (mock, client) = setup().await;
@@ -5166,26 +5235,40 @@ async fn porkbun_kept_read_of_foreign_forms() {
     // What the mock publishes for the same records.
     assert_eq!(published_values(&mock, KEPT, "TXT"), expected);
 
-    // An empty quoted string: not observed served, read as the content itself.
-    control.insert_record(
-        "example.org",
-        "empty.example.org",
-        "TXT",
-        r#""a" "" "b""#,
-        600,
-    );
-    let read = client
-        .get_rrset_with(
-            &zone(),
-            &dn("empty.example.org"),
-            RecordType::TXT,
-            zonewright::TxtBoundaries::Kept,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!read.records()[0].is_canonical(), "{read:?}");
-    assert_eq!(read.records()[0].as_str(), r#""a" "" "b""#);
+    // An empty quoted string between two others: a string (observed); first or last: not
+    // observed served, read as the content itself.
+    for (at, content, strings) in [
+        (
+            "empty.example.org",
+            r#""a" "" "b""#,
+            Some(&[b"a" as &[u8], b"", b"b"] as &[&[u8]]),
+        ),
+        ("first.example.org", r#""" "x""#, None),
+        ("last.example.org", r#""x" """#, None),
+    ] {
+        control.insert_record("example.org", at, "TXT", content, 600);
+        let read = client
+            .get_rrset_with(
+                &zone(),
+                &dn(at),
+                RecordType::TXT,
+                zonewright::TxtBoundaries::Kept,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        match strings {
+            Some(strings) => assert_eq!(
+                read.records()[0].as_str(),
+                kept(strings).to_data().unwrap().as_str(),
+                "{content}"
+            ),
+            None => {
+                assert!(!read.records()[0].is_canonical(), "{read:?}");
+                assert_eq!(read.records()[0].as_str(), content);
+            }
+        }
+    }
 
     let before = kept_contents(&mock, KEPT);
     client
@@ -5203,6 +5286,207 @@ async fn porkbun_kept_read_of_foreign_forms() {
 async fn porkbun_kept_txt_tells_cuts_apart() {
     let (_mock, client) = setup().await;
     common::kept::tells_cuts_apart(&client, &zone(), "kept-cuts").await;
+}
+
+/// A joined write, a TTL change and the TXT value operations next to a record of several
+/// strings keep its strings (`common::kept`).
+#[tokio::test]
+async fn porkbun_kept_txt_joined_writes_keep_cuts() {
+    let (_mock, client) = setup().await;
+    common::kept::joined_writes_keep_cuts(&client, &zone(), "kept-joined").await;
+}
+
+/// Two quoted strings with nothing between them, another writer's form, are two strings in the
+/// kept reading: Porkbun stored and listed `"a""b"` as sent and served it as `a`, `b` (observed
+/// on 2026-12-09).
+#[tokio::test]
+async fn porkbun_kept_read_of_adjacent_strings() {
+    let (mock, client) = setup().await;
+    mock.control()
+        .insert_record("example.org", KEPT, "TXT", r#""a""b""#, 600);
+    let read = client
+        .get_rrset_with(
+            &zone(),
+            &dn(KEPT),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let [record] = read.records() else {
+        panic!("{read:?}");
+    };
+    assert_eq!(
+        record.as_str(),
+        kept(&[b"a", b"b"]).to_data().unwrap().as_str()
+    );
+}
+
+/// A kept set in which two records hold one joined value in different strings is refused after
+/// the read and before any write, whether both are new or one is held already: whether Porkbun
+/// takes such a pair was not observed.
+#[tokio::test]
+async fn porkbun_kept_txt_refuses_two_cuts_of_one_value() {
+    let (mock, client) = setup().await;
+    let both = kept_set(KEPT, &[&[b"ab"], &[b"a", b"b"]]);
+    let before = writes(&mock);
+    let e = client
+        .set_rrset(&zone(), &both, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(writes(&mock), before);
+    assert!(kept_contents(&mock, KEPT).is_empty());
+
+    let one = kept_set(KEPT, &[&[b"ab"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &one, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let read = client
+        .get_rrset_with(
+            &zone(),
+            &dn(KEPT),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let before = writes(&mock);
+    let e = client
+        .set_rrset(&zone(), &both, Expect::Matches(&read))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(writes(&mock), before);
+    // A change of the cuts that replaces the record is a write as before.
+    let recut = kept_set(KEPT, &[&[b"a", b"b"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &recut, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+}
+
+/// DS at a delegation (an NS record at the name first) is written as `content` with the digest in
+/// lower case, read back canonical, listed, `Unchanged` on a repeat and deleted; a DS create at a
+/// name where the read finds no NS record is refused with `InvalidInput` before any write (the
+/// API's refusal, observed on 2026-12-09, is a generic `CREATE_ERROR_…`); a refusal by the API
+/// after all (the NS record deleted by another writer after the read) is `Rejected` with its
+/// code. A DS at the zone apex is refused before any request.
+#[tokio::test]
+async fn porkbun_ds_at_a_delegation() {
+    let (mock, client) = setup().await;
+    let digest = "0123456789abcdef".repeat(4);
+    let text = format!("12345 13 2 {digest}");
+    let alone = rr("alone.example.org", RecordType::DS, None, &[&text]);
+    let before = writes(&mock);
+    let e = client
+        .set_rrset(&zone(), &alone, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert!(e.to_string().contains("NS"), "{e}");
+    assert_eq!(writes(&mock), before);
+
+    let ns = rr(
+        "deleg.example.org",
+        RecordType::NS,
+        None,
+        &["ns1.example.net."],
+    );
+    client
+        .set_rrset(&zone(), &ns, Expect::Absent)
+        .await
+        .unwrap();
+    let ds = rr("deleg.example.org", RecordType::DS, None, &[&text]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &ds, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let stored: Vec<String> = mock
+        .control()
+        .records_at("deleg.example.org", "DS")
+        .into_iter()
+        .map(|r| r.content)
+        .collect();
+    assert_eq!(stored, std::slice::from_ref(&text));
+    let read = client
+        .get_rrset(&zone(), &dn("deleg.example.org"), RecordType::DS)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.same_records(&ds), "{read:?}");
+    assert!(read.records().iter().all(RecordData::is_canonical));
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert!(
+        listing
+            .rrsets
+            .iter()
+            .any(|s| s.rtype() == RecordType::DS && s.same_records(&ds))
+    );
+    let before = writes(&mock);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &ds, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(writes(&mock), before);
+
+    // The NS record goes away between the read and the create: the API's refusal.
+    let other = format!("54321 13 2 {}", "fedcba9876543210".repeat(4));
+    let second = rr(
+        "deleg.example.org",
+        RecordType::DS,
+        None,
+        &[text.as_str(), other.as_str()],
+    );
+    let hook = mock.control().clone();
+    mock.faults().push(Fault::on("POST", CREATE).run(move || {
+        for record in hook.records_at("deleg.example.org", "NS") {
+            hook.delete_record(record.id);
+        }
+    }));
+    let e = client
+        .set_rrset(&zone(), &second, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+
+    let requests = mock.log().len();
+    let apex = rr("example.org", RecordType::DS, None, &[&text]);
+    let e = client
+        .set_rrset(&zone(), &apex, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(mock.log().len(), requests);
+
+    assert_eq!(
+        client
+            .delete_rrset(
+                &zone(),
+                &dn("deleg.example.org"),
+                RecordType::DS,
+                Expect::Any
+            )
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
 }
 
 /// What Porkbun does not offer is `Unsupported` before any request: the SOA ("cannot be

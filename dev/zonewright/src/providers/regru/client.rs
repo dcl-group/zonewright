@@ -64,6 +64,16 @@ use super::config::{self, RegruConfig, RegruCredentials};
 ///
 /// A zone is read whole, in one answer, before anything is written; a zone whose records do not
 /// fit the transport's 4 MiB limit cannot be used and fails with `Error::Protocol`.
+///
+/// `get_soa` reads the two SOA times the API has, the TTL of the whole zone and MINIMUM;
+/// `update_soa` changes MINIMUM only (an update that names the TTL is `Error::Unsupported`).
+/// `zone/update_soa` carries both times, so the TTL of the zone is sent back as read, without a
+/// condition: a change of it by another writer between the read and the write (the two are at
+/// least `min_request_interval_ms` apart) is set back to the value read, which changes the TTL
+/// every record of the zone is served with. The API answers `success` for some values it does
+/// not apply (MINIMUM `4h`, observed on 2026-12-09): the read after the write reports that as
+/// `Error::Rejected` with `maybe_applied` true. The name servers serve an applied MINIMUM up to
+/// a few minutes after `update_soa` returns (20 to 280 seconds were observed).
 pub struct Regru {
     /// The client's place under the context's cap on calls at a time (`crate::admission`).
     admission: crate::admission::Admission,
@@ -298,8 +308,9 @@ impl Provider for Regru {
             .await
     }
 
-    /// Changes the TTL of the zone or MINIMUM, in whole hours or days (`soa.rs`). The TTL of the
-    /// zone is the TTL every record of the zone is served with: a change of it changes them all.
+    /// Changes MINIMUM, in whole hours or days (`soa.rs`); the TTL of the zone, the TTL every
+    /// record of the zone is served with, is not changed by it and is resent as read (see
+    /// [`Regru`] for what that means for a change made meanwhile by another writer).
     async fn update_soa(
         &self,
         zone: &DomainName,

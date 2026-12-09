@@ -71,7 +71,7 @@ impl PerRecord for Porkbun {
         zone: &DomainName,
         name: &DomainName,
     ) -> Result<PerRecordRead<Option<u64>>, Error> {
-        let (records, _) = self.records_at(zone, name, RecordType::TXT).await?;
+        let (records, _, _) = self.records_at(zone, name, RecordType::TXT).await?;
         let records = records
             .iter()
             .map(|record| TxtRecord {

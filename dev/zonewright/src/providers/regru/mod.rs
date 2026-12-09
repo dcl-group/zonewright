@@ -13,9 +13,9 @@
 //! operations never write a foreign value (see
 //! [`ValueGuarantee::PerValue`](crate::ValueGuarantee::PerValue)) and replacing an rrset is
 //! several requests, creates before removals. Every add and every removal is followed by a read
-//! of the zone that confirms it. `get_soa` and `update_soa` read and change the two SOA times
-//! the API has, the TTL of the whole zone and MINIMUM; a change of the first changes the TTL every
-//! record of the zone is served with.
+//! of the zone that confirms it. `get_soa` reads the two SOA times the API has, the TTL of the
+//! whole zone and MINIMUM; `update_soa` changes MINIMUM and resends the TTL of the zone as read,
+//! without a condition (see [`Regru`]).
 
 pub(crate) mod meta;
 

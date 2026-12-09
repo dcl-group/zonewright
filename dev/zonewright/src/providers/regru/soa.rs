@@ -17,8 +17,10 @@
 //!
 //! MNAME, RNAME, the serial, REFRESH, RETRY and EXPIRE are neither reported nor parameters of
 //! `zone/update_soa`: [`get_soa`](crate::Provider::get_soa) reports them as `None`, and an update
-//! that names one is `Error::Unsupported` before any request. Who moves the serial is not stated
-//! by any source.
+//! that names one is `Error::Unsupported` before any request. The serial is the provider's
+//! (`SoaSerial::Provider`): observed against the live API of reg.ru on 2026-12-09 (a probe of
+//! plain calls on the test zone), each applied change of MINIMUM moved the serial both name
+//! servers served; whether a change of a record moves it was not probed.
 //!
 //! # The form of a time
 //!
@@ -32,11 +34,28 @@
 //! # The write
 //!
 //! `zone/update_soa` always carries both times: MINIMUM as named and the TTL of the zone as read,
-//! unchanged, as whether the API takes one without the other is not documented. Sending the TTL
-//! as read changes no record's TTL. The request carries no
-//! condition (`Preconditions::ReadThenWrite`): a time another writer changes between the read
-//! and the write is overwritten with the value read, the TTL of the zone included. The read after the write is the
-//! layer's (`crate::soa`).
+//! unchanged. The TTL is required: observed against the live API of reg.ru on 2026-12-09,
+//! `minimum_ttl` alone was refused in the domain's entry (`NO_PARAM`, `error_params`
+//! `{"ttl": null}`, inside a top-level `success`), and `minimum_ttl` with `ttl` resent as read
+//! changed MINIMUM and nothing else (the whole listing, records and `soa`, equal before and
+//! after; the name servers served the SOA and NS with TTL 86400 before and after). The request
+//! carries no condition (`Preconditions::ReadThenWrite`): a time another writer changes between
+//! the read and the write is overwritten with the value read, the TTL of the zone included.
+//!
+//! The read after the write is the layer's (`crate::soa`), and it is what makes an answer of
+//! `success` mean anything. Observed against the live API of reg.ru on 2026-12-09: MINIMUM `1h`,
+//! `2h` (the live test `live_regru_apex`) and `3h` were applied, the listing showing the new value
+//! at once; `4h` was answered `success` with the domain's entry `success` and was not applied:
+//! the listing read at once still had `3h`, and neither name server served another MINIMUM
+//! within 10 minutes. Which values the API takes beyond those is not established, so the client
+//! sends any whole number of hours or days and does not choose for the provider. A value the
+//! API drops so is found by the read after the write and reported as `Error::Rejected` with
+//! `maybe_applied` true and a detail naming MINIMUM (the layer's error for a provider that
+//! answered success and kept another value: the provider refused the value in effect, and
+//! `maybe_applied` is true because it answered success, so this side cannot exclude a later
+//! application). Nothing is retried. The name servers served an applied MINIMUM 20 to 280
+//! seconds after the change (observed on 2026-12-09); the listing, which the read uses, showed it
+//! at once, so `update_soa` returns before every name server serves it.
 
 use crate::error::Error;
 use crate::name::DomainName;

@@ -77,15 +77,17 @@ const CAPABILITIES: Capabilities = Capabilities {
     remove_txt_value: true,
     // The types whose fields the provider's documentation or dns-update establish, or that were
     // observed against the live API, for reading and writing (the client's `records.rs`):
-    // SSHFP, HTTPS and SVCB since a probe of 2026-12-08. The other types the API knows (CERT,
-    // DNSKEY, DS, LOC, NAPTR, OPENPGPKEY, SMIMEA, URI) appear in a listing only, as their
-    // formatted `content` (canonical where it parses, DS among them since decision 146): the
-    // client does not build their `data` objects. The API has no SOA record.
+    // SSHFP, HTTPS and SVCB since a probe of 2026-12-08, DS since a probe of 2026-12-09 (taken
+    // at a name with an NS set, refused without one with code 9210; never at the apex). The
+    // other types the API knows (CERT, DNSKEY, LOC, NAPTR, OPENPGPKEY, SMIMEA, URI) appear in a
+    // listing only, as their formatted `content`: the client does not build their `data`
+    // objects. The API has no SOA record.
     record_types: TypeSet::Listed(&[
         RecordType::A,
         RecordType::AAAA,
         RecordType::CAA,
         RecordType::CNAME,
+        RecordType::DS,
         RecordType::HTTPS,
         RecordType::MX,
         RecordType::NS,
@@ -125,20 +127,30 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Observed against the live API of Cloudflare on 2026-12-06, 2026-12-07 and 2026-12-08 (the
-    // client's `records.rs`, "TXT strings kept"; design section 4.4): quoted strings are stored
-    // as sent and served as written, a string of 255 octets stays one. Refused before any write:
-    // a record with an empty string (the API refuses empty content, code 9007).
+    // Observed against the live API of Cloudflare on 2026-12-06 to 2026-12-09 (the client's
+    // `records.rs`, "TXT strings kept"; design section 4.4): quoted strings are stored as sent
+    // and served as written, a string of 255 octets stays one, an empty string between two
+    // others is kept (2026-12-09). Refused after the read and before any write: a record whose
+    // first or last string is empty (empty content is refused, code 9007; an empty string first
+    // or last beside others was not tried).
     txt_boundaries: TxtBoundarySupport::Kept,
-    // Not offered by this version of the client: the zone's SOA settings
-    // (`PATCH /zones/{zone_id}/dns_settings`, documented) wait for a probe in a zone created
-    // for it and not delegated (design section 11.3), which decides the fields the API takes on
-    // the plan; no serial is reported. The apex NS set is the provider's: the assigned name servers "cannot be
-    // changed" (design section 11.3).
+    // Not offered: observed against the live API of Cloudflare on 2026-12-09, in a zone created
+    // for the probe and not delegated (Free plan), `PATCH /zones/{zone_id}/dns_settings` refused
+    // every SOA field within the documented bounds with code 1003 ("Custom SOA records are not
+    // available to this account or zone"), after the bounds themselves (code 1007), and the
+    // settings read back unchanged: no field was seen taken, so none is offered. `get_soa` is
+    // not offered either: `dns_settings.soa` reports no serial, `mname` null, and a `ttl` that is
+    // not the TTL the name servers serve the SOA with (3600 read, 1800 served).
     get_soa: false,
     update_soa: false,
     soa_fields: &[],
     soa_fields_by_plan: &[],
-    soa_serial: SoaSerial::Unknown,
+    // Observed on 2026-12-09 in the same zone: the served serial moved between reads without
+    // any accepted change, and on a `PATCH` that changed nothing.
+    soa_serial: SoaSerial::Provider,
+    // Not writable: observed on 2026-12-09 in the same zone, an NS record at the apex was taken
+    // and listed, and both name servers went on serving the two assigned name servers alone
+    // (15 seconds later); the assigned name servers "cannot be changed" (design section 11.3),
+    // and `ns_ttl` was refused on the Free plan (code 1003).
     apex_ns: ApexNs::NotWritable,
 };

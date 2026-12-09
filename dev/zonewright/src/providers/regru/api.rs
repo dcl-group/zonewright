@@ -617,8 +617,11 @@ impl Api {
     // entire zone` and `minimum_ttl => '1h', # for the NXDOMAIN answers` next to `domains`.
     // Observed against the live API of reg.ru on 2026-12-08 (probe `soa`): `ttl` `1h` was
     // accepted, and both name servers then served every record of the zone, and the SOA, with
-    // 3600; `1d` set it back. Whether one time may be sent without the other is not documented;
-    // the client always sends both. The answer is read as every zone function's (2.3.2).
+    // 3600; `1d` set it back. Observed on 2026-12-09 (a probe of plain calls): `minimum_ttl`
+    // without `ttl` is refused in the domain's entry, `NO_PARAM` with `error_params`
+    // `{"ttl": null}`, inside a top-level `result` `success`; with both, `success`. So both are
+    // always sent. The answer is read as every zone function's (2.3.2), the domain's entry
+    // included; a `success` does not prove the change (`soa.rs`, "The write").
     pub(super) async fn update_soa(
         &self,
         zone: &DomainName,

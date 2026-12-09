@@ -115,11 +115,20 @@
 //! answers", next to `domains`) stores each of the two it is given as sent. Observed on
 //! 2026-12-08 (probe `soa`): `ttl` `1h` was accepted, and both name servers then served every
 //! record of the zone with 3600, and `1d` set it back. The mock publishes every record with the
-//! zone's `ttl` where it reads as `<n>h` or `<n>d`, and with 86400 otherwise. Invented: the
-//! answer of `zone/update_soa` (the entry of the domain with `result` `success`, as every zone
-//! function's), that it takes one time without the other, that it takes any text as a time
-//! unchecked, and that the listing states the new times at once. The SOA record itself is not
-//! published: its other fields were never read.
+//! zone's `ttl` where it reads as `<n>h` or `<n>d`, and with 86400 otherwise.
+//!
+//! Observed on 2026-12-09 (a probe of plain calls on the provider's test zone) and modeled:
+//! `zone/update_soa` with `ttl` and `minimum_ttl` is answered with the entry of the domain,
+//! `result` `success` and its `service_id`, inside a top-level `success`; the listing states an
+//! applied change at once; without `ttl` the call is refused in the domain's entry, `NO_PARAM`
+//! with `error_params` `{"ttl": null}` (empty `error_text`, top-level `result` `success`), and
+//! nothing changes; `minimum_ttl` `1h`, `2h` and `3h` (with `ttl` `1d`, resent as read) were
+//! applied, while `4h` was answered `success` and not applied, neither in the listing nor at the
+//! name servers within 10 minutes (`DROPPED_MINIMUM_TTL`). The name servers served an applied
+//! MINIMUM 20 to 280 seconds later and the provider moved the served serial; the mock does not
+//! model that delay. Invented: that `ttl` is taken alone, that every value of `minimum_ttl` other
+//! than `4h` is applied, and that any text is taken as a time unchecked. The SOA record itself is
+//! not published: the mock does not model its other fields nor its serial.
 //!
 //! # Invented
 //!
@@ -219,6 +228,12 @@ const SERVED_TTL: u32 = 86_400;
 /// The zone's `soa` times as listed on 2026-12-06, which every zone starts with.
 const SOA_TTL: &str = "1d";
 const SOA_MINIMUM_TTL: &str = "3h";
+
+/// The values of `minimum_ttl` that `zone/update_soa` answers with `success` and does not apply.
+/// Observed on 2026-12-09: `4h` (neither the listing nor the name servers showed it within 10
+/// minutes), while `1h`, `2h` and `3h` were applied. Which other values the API drops is not
+/// known; the mock applies every other value (invented, module documentation).
+const DROPPED_MINIMUM_TTL: &[&str] = &["4h"];
 
 /// The `service_id` of every domain of the mock.
 const SERVICE_ID: &str = "12345";
@@ -1210,11 +1225,21 @@ fn apply(s: &mut Inner, function: &str, dname: &str, input: &Value) -> Result<Va
             }));
         }
         "zone/update_soa" => {
-            let (mut ttl, mut minimum_ttl) = s.soa_of(dname);
-            if let Some(given) = input.get("ttl").and_then(Value::as_str) {
-                ttl = given.to_owned();
-            }
-            if let Some(given) = input.get("minimum_ttl").and_then(Value::as_str) {
+            // Observed on 2026-12-09 (module documentation, "The zone's SOA times"): without
+            // `ttl` the call is refused in the domain's entry, `NO_PARAM` with `error_params`
+            // `{"ttl": null}`; `minimum_ttl` `4h` is answered `success` and not applied.
+            let Some(given_ttl) = input
+                .get("ttl")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            else {
+                return Err(("NO_PARAM", String::new(), json!({"ttl": null})));
+            };
+            let (_, mut minimum_ttl) = s.soa_of(dname);
+            let ttl = given_ttl.to_owned();
+            if let Some(given) = input.get("minimum_ttl").and_then(Value::as_str)
+                && !DROPPED_MINIMUM_TTL.contains(&given)
+            {
                 minimum_ttl = given.to_owned();
             }
             s.soa.insert(dname.to_owned(), (ttl, minimum_ttl));
@@ -1264,6 +1289,42 @@ mod tests {
         no_ip["subdomain"] = json!("m");
         let body = super::zone_function(&mut s, "zone/add_alias", &no_ip);
         assert_eq!(entry(&body, 0).as_deref(), Some("NO_PARAM"));
+    }
+
+    /// `zone/update_soa` as observed on 2026-12-09: `ttl` is required (`NO_PARAM` with
+    /// `error_params.ttl` null), `minimum_ttl` `1h`, `2h` and `3h` are applied, `4h` is answered
+    /// `success` and not applied.
+    #[test]
+    fn update_soa_answers_as_observed() {
+        let mut s = Inner::new(Seed::standard(), Changes::new());
+        let refused = call(&mut s, "zone/update_soa", json!({"minimum_ttl": "1h"})).unwrap_err();
+        assert_eq!(refused, ("NO_PARAM", json!({"ttl": null})));
+        assert_eq!(s.soa_of("example.org"), ("1d".into(), "3h".into()));
+        for value in ["1h", "2h", "3h"] {
+            call(
+                &mut s,
+                "zone/update_soa",
+                json!({"ttl": "1d", "minimum_ttl": value}),
+            )
+            .unwrap();
+            assert_eq!(s.soa_of("example.org"), ("1d".into(), value.into()));
+        }
+        call(
+            &mut s,
+            "zone/update_soa",
+            json!({"ttl": "1d", "minimum_ttl": "4h"}),
+        )
+        .unwrap();
+        assert_eq!(s.soa_of("example.org"), ("1d".into(), "3h".into()));
+        // The whole call: a top-level success around the domain's error.
+        let body = super::zone_function(
+            &mut s,
+            "zone/update_soa",
+            &json!({"domains": [{"dname": "example.org"}], "minimum_ttl": "1h"}),
+        );
+        assert_eq!(body["result"], "success");
+        assert_eq!(body["answer"]["domains"][0]["result"], "error");
+        assert_eq!(body["answer"]["domains"][0]["error_code"], "NO_PARAM");
     }
 
     /// What the live API was observed to do on 2026-12-07 (probes of plain calls).

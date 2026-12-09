@@ -177,13 +177,18 @@ const CAPABILITIES: Capabilities = Capabilities {
     // Regru-API 0.044 mirrors it, and the probe `soa` of 2026-12-08). `get_soa` reads both;
     // `update_soa` changes MINIMUM only. The TTL is not offered: it is the TTL every record of
     // the zone is served with (observed on 2026-12-08), so a change of it changes more than the
-    // SOA (design section 3.6).
+    // SOA (design section 3.6). Observed on 2026-12-09 (a probe of plain calls on the test zone):
+    // `ttl` must be sent with `minimum_ttl` (`NO_PARAM` without it), MINIMUM `1h`, `2h` and `3h`
+    // were applied, read back at once and served, and `4h` was answered `success` and not
+    // applied, which the read after the write reports as `Error::Rejected` (`soa.rs`).
     get_soa: true,
     update_soa: true,
     soa_fields: &[SoaField::Minimum],
     soa_fields_by_plan: &[],
-    // No source says who moves the serial; the API reports none.
-    soa_serial: SoaSerial::Unknown,
+    // Observed against the live API of reg.ru on 2026-12-09 (a probe of plain calls): each
+    // applied change of MINIMUM moved the serial both name servers served, with no serial sent
+    // (the API has none to send). Whether a change of a record moves it was not probed.
+    soa_serial: SoaSerial::Provider,
     // Not writable: the apex NS set is the provider's (`ns1.reg.ru`, `ns2.reg.ru`, listed with
     // the numbers 0 and 1), and "managing the zone is possible only if the domain uses the name
     // servers ns1.reg.ru and ns2.reg.ru" (documentation 9.1); whether `zone/add_ns` takes `@`

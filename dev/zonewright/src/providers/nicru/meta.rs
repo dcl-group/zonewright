@@ -196,12 +196,13 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: true,
     provider_added_records: &[],
-    // Observed against the live API of nic.ru on 2026-12-07 and 2026-12-08 (the client's
-    // `records.rs`, note 3, "TXT strings kept"; design section 4.4): each `string` element is
-    // listed and served as one string. With limits: refused before any write are an empty
-    // string (code 4305), a string of 255 octets (one followed by another was served with an
-    // empty string after it), and a string with a space at its end or two in a row (rewritten
-    // by the API).
+    // Observed against the live API of nic.ru on 2026-12-07, 2026-12-08 and 2026-12-09 (the
+    // client's `records.rs`, note 3, "TXT strings kept"; design section 4.4): the `string`
+    // elements are listed as sent, and served as listed only while the record's text (the
+    // elements joined by `" "`) fits 255 octets; longer records were served cut otherwise. With
+    // limits: refused after the read and before any write are a record whose text is over 254
+    // octets, an empty string (code 4305), and a string with a space at its end or two in a row
+    // (rewritten by the API).
     txt_boundaries: TxtBoundarySupport::Kept,
     // The SOA record of the zone listing (documentation 4.5.1, 4.5.2 and 4.6.1; the client's
     // `soa.rs`). Not offered: `update_soa`, since the `<soa>` element is documented as a request

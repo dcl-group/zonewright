@@ -4432,12 +4432,21 @@ async fn regru_secret_echo_record_level() {
 // lasts long and is prolonged by every request sent during it. So no test repeats a request
 // after a rate refusal, and a cleanup stops at the first one.
 
-/// The connection check and the listings; writes nothing (`common::live::read_only`). Three
-/// requests: a few seconds.
+/// The connection check, the listings and `get_soa`; writes nothing (`common::live::read_only`).
+/// Four requests: a few seconds.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_regru_read_only() {
     common::live::read_only(ProviderId::Regru).await;
+}
+
+/// The steps of `live_regru_read_only` against the mock, `get_soa` among them: four reads.
+#[tokio::test]
+async fn regru_read_only_holds_against_the_mock() {
+    let (mock, client) = setup().await;
+    common::live::read_only_at(&client, &zone(), || mock.log().len()).await;
+    assert_eq!(mock.log().count(Some("POST"), READ), 2, "{:?}", mock.log());
+    assert_eq!(mock.log().len(), 4, "{:?}", mock.log());
 }
 
 /// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
@@ -6736,6 +6745,27 @@ async fn regru_update_soa_fields() {
     );
     // No record changed.
     assert_eq!(mock.control().txt("example.org", SUB), ["soarecord"]);
+
+    // The TTL of the zone goes back exactly as read, whatever it is: another value than `1d`.
+    mock.control().set_soa("example.org", "3h", "2h");
+    let outcome = client
+        .update_soa(&zone(), &soa_update(Some(3600), None))
+        .await
+        .unwrap();
+    assert_eq!(outcome, SetOutcome::Replaced);
+    let calls: Vec<_> = mock
+        .control()
+        .calls()
+        .into_iter()
+        .filter(|c| c.function == "zone/update_soa")
+        .collect();
+    let input = &calls.last().unwrap().fields["input_data"];
+    assert_eq!(input["ttl"], "3h");
+    assert_eq!(input["minimum_ttl"], "1h");
+    assert_eq!(
+        mock.control().soa("example.org"),
+        ("3h".into(), "1h".into())
+    );
 }
 
 /// Refused before any request: every field the client does not change (`Unsupported` with the
@@ -6873,6 +6903,81 @@ async fn regru_update_soa_read_back() {
         mock.control().soa("example.org"),
         ("1d".into(), "3h".into())
     );
+
+    // The value the API was seen to answer `success` for and not apply (MINIMUM `4h`, observed
+    // on 2026-12-09; the mock drops it as the API did): the read after the write finds MINIMUM
+    // unchanged, `Rejected` with `maybe_applied` true; nothing is retried.
+    let before = mock.log().len();
+    let e = client
+        .update_soa(&zone(), &soa_update(Some(4 * 3600), None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert!(e.to_string().contains("minimum"), "{e}");
+    // The read, the one write, the read after it.
+    assert_eq!(mock.log().len() - before, 3);
+    assert_eq!(mock.log().count(Some("POST"), UPDATE_SOA), 2);
+    let input = &mock
+        .control()
+        .calls()
+        .into_iter()
+        .rfind(|c| c.function == "zone/update_soa")
+        .unwrap()
+        .fields["input_data"];
+    assert_eq!(input["minimum_ttl"], "4h");
+    assert_eq!(input["ttl"], "1d");
+    assert_eq!(
+        client.get_soa(&zone()).await.unwrap(),
+        soa_read(10_800, 86_400)
+    );
+}
+
+/// The API refuses `minimum_ttl` without `ttl` in the domain's entry (`NO_PARAM`, observed on
+/// 2026-12-09); the mock does the same, and the client never sends one without the other. A
+/// refusal of that shape is `Rejected` with its code, nothing read after it.
+#[tokio::test]
+async fn regru_update_soa_sends_the_ttl_the_api_requires() {
+    let (mock, client) = setup().await;
+    client
+        .update_soa(&zone(), &soa_update(Some(3600), None))
+        .await
+        .unwrap();
+    let calls: Vec<_> = mock
+        .control()
+        .calls()
+        .into_iter()
+        .filter(|c| c.function == "zone/update_soa")
+        .collect();
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.fields["input_data"]["ttl"].as_str() == Some("1d")),
+        "{calls:?}"
+    );
+    // The answer the API gave to a call without `ttl`.
+    mock.faults().push(
+        Fault::on("POST", UPDATE_SOA).respond(
+            200,
+            json!({"result": "success", "answer": {"domains": [{
+                "dname": "example.org", "result": "error", "error_code": "NO_PARAM",
+                "error_params": {"ttl": null}, "error_text": "", "service_id": "1",
+            }]}, "charset": "utf-8", "messagestore": null})
+            .to_string(),
+        ),
+    );
+    let before = mock.log().len();
+    let e = client
+        .update_soa(&zone(), &soa_update(Some(7200), None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert_eq!(e.provider_code().map(|c| c.as_str()), Some("NO_PARAM"));
+    assert_eq!(mock.log().len() - before, 2);
+    assert_eq!(
+        mock.control().soa("example.org"),
+        ("1d".into(), "1h".into())
+    );
 }
 
 /// What reg.ru does not offer is `Unsupported` before any request: the kept reading of TXT
@@ -6945,7 +7050,9 @@ async fn regru_extras_not_offered_send_nothing() {
 /// written: it is the TTL every record of the zone is served with.
 ///
 /// About 10 requests (30 s at the default interval). NOT COVERED: MINIMUM as the name servers serve
-/// it (the TTL of negative answers).
+/// it (the TTL of negative answers). The test does not ask the name servers: they served an
+/// applied MINIMUM 20 to 280 seconds after the change (probe of 2026-12-09), longer than this
+/// test runs, so a check of the served SOA here would fail on time alone.
 ///
 /// After a rate refusal nothing more is sent, the restore included (`TESTING_PROVIDERS.md`, section
 /// 4, rule 5).

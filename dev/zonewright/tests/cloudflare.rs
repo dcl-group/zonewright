@@ -2176,6 +2176,7 @@ fn cloudflare_capabilities_match_the_client() {
             RecordType::AAAA,
             RecordType::CAA,
             RecordType::CNAME,
+            RecordType::DS,
             RecordType::HTTPS,
             RecordType::MX,
             RecordType::NS,
@@ -4570,6 +4571,17 @@ impl Plan {
                 &[host.to_string(), "ns.zw-live.example.net.".to_owned()],
             ),
             set("sub-apex", RecordType::NS, short, &[zone.to_string()]),
+            // DS at the delegation `sub` (its NS set is written above): taken there, refused at a
+            // name without NS (code 9210; step 7), observed on 2026-12-09.
+            set(
+                "sub",
+                RecordType::DS,
+                short,
+                &[
+                    format!("12345 13 2 {}", "0123456789abcdef".repeat(4)),
+                    format!("54321 8 2 {}", "fedcba9876543210".repeat(4)),
+                ],
+            ),
             set(
                 "ptr",
                 RecordType::PTR,
@@ -4723,12 +4735,16 @@ impl Plan {
             (owner("caa-refused"), RecordType::CAA),
             (owner("https-refused"), RecordType::HTTPS),
             (owner("race"), RecordType::TXT),
-            (unsupported, "DS".parse().unwrap()),
+            (unsupported, RecordType::DS),
         ];
         let mut created: Vec<(DomainName, RecordType)> =
             sets.iter().map(|s| (s.name().clone(), s.rtype())).collect();
         created.extend(extra.iter().cloned());
+        created.push((common::live::kept_txt_name(&base), RecordType::TXT));
         created.extend(experiment.iter().map(|s| (s.name().clone(), s.rtype())));
+        // DS sets are deleted before the NS sets of their names, as the probe of 2026-12-09
+        // deleted them (whether Cloudflare deletes an NS set under a DS was not tried).
+        created.sort_by_key(|(_, rtype)| *rtype != RecordType::DS);
         Plan {
             zone,
             base,
@@ -5178,6 +5194,20 @@ async fn assumptions_steps(
             ],
         ),
         (
+            "sub",
+            RecordType::DS,
+            vec![
+                data(
+                    RecordType::DS,
+                    &format!("12345 13 2 {}", "0123456789abcdef".repeat(4)),
+                ),
+                data(
+                    RecordType::DS,
+                    &format!("54321 13 2 {}", "fedcba9876543210".repeat(4)),
+                ),
+            ],
+        ),
+        (
             "_443._tcp.tls",
             RecordType::TLSA,
             vec![
@@ -5350,23 +5380,30 @@ async fn assumptions_steps(
         );
     }
     {
-        // A type without a canonical form of its own, in the generic form: key tag 12345,
-        // algorithm 13, digest type 2 and a digest of 32 octets.
-        let rtype: RecordType = "DS".parse().unwrap();
-        let text = format!("\\# 36 30390d02{}", "ab".repeat(32));
-        let record = RecordData::parse(rtype, &text).unwrap();
-        let set = RrSet::new(owner("unsupported"), rtype, short, [record]).unwrap();
+        // DS at a name without an NS set: the provider refuses it (code 9210, observed on
+        // 2026-12-09), which the client reports as `InvalidInput` with that code; nothing is
+        // left at the name.
+        let rtype = RecordType::DS;
+        let text = format!("12345 13 2 {}", "ab".repeat(32));
+        let set = RrSet::new(owner("unsupported"), rtype, short, [rd(rtype, &text)]).unwrap();
         let mark = log.mark();
         let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
         eprintln!(
-            "live: {TEST}: a {rtype} rrset through set_rrset: {:?}, sent {}",
-            outcome.as_ref().map_err(Error::kind),
+            "live: {TEST}: a {rtype} rrset at a name without NS: {:?}, sent {}",
+            outcome
+                .as_ref()
+                .map_err(|e| (e.kind(), e.provider_code().cloned())),
             live_sent(mark)
         );
         note(
-            matches!(&outcome, Err(e) if e.kind() == ErrorKind::UnsupportedRecordType)
-                && log.since(mark).is_empty(),
-            format!("a {rtype} rrset was not refused before any request"),
+            matches!(&outcome, Err(e) if e.kind() == ErrorKind::InvalidInput
+                && e.provider_code().map(|c| c.as_str()) == Some("9210")),
+            format!("a {rtype} rrset without NS at its name was not refused with code 9210"),
+        );
+        let read = client.get_rrset(&zone, &owner("unsupported"), rtype).await;
+        note(
+            matches!(read, Ok(None)),
+            format!("a {rtype} rrset refused for want of NS reads {read:?}"),
         );
     }
 
@@ -5493,8 +5530,29 @@ async fn assumptions_steps(
         format!("after the removal {race_name} TXT reads {read:?}"),
     );
 
-    // 9. Deletes, and a read at once after each.
-    for set in &written {
+    // 8a. The TXT strings kept (`TESTING_PROVIDERS.md`, section 6, item 12), at a name of
+    // their own, deleted by the step.
+    for finding in common::live::kept_txt(
+        TEST,
+        &client,
+        &zone,
+        &common::live::kept_txt_name(&base),
+        &common::live::kept_txt_forms(255),
+        (TTL, 120),
+        dns,
+        || requests.mark(),
+        |mark| !requests.writes(mark).is_empty(),
+    )
+    .await
+    {
+        note(false, finding);
+    }
+
+    // 9. Deletes, and a read at once after each; DS sets before the NS sets of their names.
+    let (ds_sets, other_sets): (Vec<&RrSet>, Vec<&RrSet>) = written
+        .iter()
+        .partition(|set| set.rtype() == RecordType::DS);
+    for set in ds_sets.into_iter().chain(other_sets) {
         let (name, rtype) = (set.name(), set.rtype());
         let mark = log.mark();
         if rtype == RecordType::TXT {
@@ -5650,7 +5708,8 @@ async fn assumptions_steps(
 ///    API). A set it reads is asked for at the name servers; when the read finds none, a line
 ///    says so and the zone's NS set is not covered.
 /// 2. One rrset or more of every type the capabilities say the client writes (A, AAAA, CAA,
-///    CNAME, HTTPS, MX, NS, PTR, SRV, SSHFP, SVCB, TLSA, TXT), each created with `Expect::Absent` by one `POST` per
+///    CNAME, DS, HTTPS, MX, NS, PTR, SRV, SSHFP, SVCB, TLSA, TXT; DS at the delegation `sub`,
+///    after its NS set, deleted before it), each created with `Expect::Absent` by one `POST` per
 ///    record, read back equal and canonical with `get_rrset`, with the TTL asked for, and
 ///    `Unchanged` without a write when set again:
 ///    - names: the label itself, names below it, a wildcard (`*.wild`), `_svc._tcp` and
@@ -5711,14 +5770,21 @@ async fn assumptions_steps(
 ///    (`InvalidInput`, no write) and `add_txt_value` (`InvalidInput`, no request); the root as an
 ///    MX exchange with a preference other than 0 and as an SRV target with numbers, a CAA value
 ///    with a backslash (which the API drops) and an HTTPS hint of two addresses, a form that was
-///    not observed (`InvalidInput`, no write); a DS rrset (`UnsupportedRecordType`, no request).
+///    not observed (`InvalidInput`, no write); a DS rrset at a name without an NS set, which the
+///    API refuses (`InvalidInput` with the provider's code 9210, nothing left at the name).
 /// 8. TXT value operations: a value with spaces, double quotes, a backslash and a character
 ///    outside ASCII joins the set the record level wrote with one `POST`, takes
 ///    the TTL of the set, is served with the others, and leaves with one `DELETE`; then two
 ///    clients of different contexts add one value at one name at once, which shows what the API
 ///    answers to a create of a record that exists already (the client's sources document no such
 ///    refusal): both creates accepted, or one refused and reported as `Conflict`. The number of
-///    `DELETE` requests of the removal says how many records there were.
+///    `DELETE` requests of the removal says how many records there were. Then the TXT strings
+///    kept (section 6, item 12; `common::live::kept_txt`) at `txt-kept` below the label: a set
+///    of the kept reading with a DNS-SD attribute list of two strings, three one-octet strings,
+///    and a string of 255 octets followed by another, read back string for string, `Unchanged`
+///    on a repeat, listed in the kept reading and served string for string; its TTL changed to
+///    120 in the joined reading with every record's strings kept; a change of the cuts alone
+///    written, read back and served; deleted.
 /// 9. Deletes: the TXT set by two clients of different contexts at once (one of them may be
 ///    answered `404`, which the client confirms by a read), every other set by one with
 ///    `Expect::Matches`; a read at once afterwards finds nothing, and then no name server serves
@@ -6456,17 +6522,19 @@ async fn cloudflare_kept_txt_round_trip() {
     assert!(mock.control().records_of(REC, "TXT").is_empty());
 }
 
-/// A kept record with an empty string, alone or beside others, is refused after the read and
-/// before any write: the API refuses empty content (code 9007, observed on 2026-12-07), and an
-/// empty string beside others was not tried. A kept `Expect::Matches` against a joined write is
-/// `InvalidInput` before any request.
+/// A kept record whose first or last string is empty, alone or beside others, is refused after
+/// the read and before any write: the API refuses empty content (code 9007, observed on
+/// 2026-12-07), and an empty string first or last beside others was not tried (an empty string
+/// between two others is written, [`cloudflare_kept_txt_empty_string_between_others`]). A kept
+/// `Expect::Matches` against a joined write is `InvalidInput` before any request.
 #[tokio::test]
 async fn cloudflare_kept_txt_refuses_unseen_forms() {
     let (mock, client) = setup().await;
     for records in [
-        &[&[b"a" as &[u8], b"", b"b"] as &[&[u8]]] as &[&[&[u8]]],
-        &[&[b""]],
+        &[&[b"" as &[u8]] as &[&[u8]]] as &[&[&[u8]]],
         &[&[b"a"], &[b"", b"x"]],
+        &[&[b"x", b""]],
+        &[&[b"", b"", b"x"]],
     ] {
         let set = kept_set(REC, records);
         let before = record_writes(&mock);
@@ -6494,8 +6562,9 @@ async fn cloudflare_kept_txt_refuses_unseen_forms() {
 /// quoted strings one by one (with escapes in the API's normal form), a quoted string of 300
 /// octets as the API stores it (255 and 45), unquoted content as one string with its escapes
 /// read, content that is not a sequence of quoted strings (`"a" b`) as one string of its text,
-/// and unquoted content over 255 octets, whose cuts were not observed, as non-canonical data.
-/// The joined reading of each is its joined value; a joined write next to them keeps them.
+/// and unquoted content over 255 octets in cuts of 255 (300 octets were served as 255 and 45,
+/// observed on 2026-12-09). The joined reading of each is its joined value; a joined write next
+/// to them keeps them.
 #[tokio::test]
 async fn cloudflare_kept_read_of_foreign_forms() {
     let (mock, client) = setup().await;
@@ -6535,15 +6604,14 @@ async fn cloudflare_kept_read_of_foreign_forms() {
         kept(&[b"unAquoted"]),
         kept(&[br#""a" b"#]),
         kept(&[b"caf\xc3\xa9", &[231]]),
+        kept(&[&[b'y'; 255], &[b'y'; 45]]),
     ]
     .iter()
     .map(|k| k.to_data().unwrap().as_str().to_owned())
     .collect();
-    expected.push(long.clone());
     expected.sort();
     assert_eq!(texts, expected);
-    let raw = read.records().iter().find(|r| r.as_str() == long).unwrap();
-    assert!(!raw.is_canonical());
+    assert!(read.records().iter().all(RecordData::is_canonical));
 
     // The joined reading: every canonical record joined.
     let joined = client
@@ -6578,6 +6646,160 @@ async fn cloudflare_kept_read_of_foreign_forms() {
     assert_eq!(after.len(), before.len() + 1);
 }
 
+/// An empty string between two others (`"a" "" "b"`, taken, listed and served string by string,
+/// observed on 2026-12-09) is written in the kept reading as its canonical text, read back
+/// equal and canonical, served as three strings, and `Unchanged` on a repeat with no write.
+#[tokio::test]
+async fn cloudflare_kept_txt_empty_string_between_others() {
+    let (mock, client) = setup().await;
+    let set = kept_set(REC, &[&[b"a", b"", b"b"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let posts = mock.log().matching(Some("POST"), RECORDS);
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].body_json().unwrap()["content"], r#""a" "" "b""#);
+    let stored: Vec<String> = mock
+        .control()
+        .records_of(REC, "TXT")
+        .into_iter()
+        .map(|r| r.content)
+        .collect();
+    assert_eq!(stored, [r#""a" "" "b""#]);
+    let read = client
+        .get_rrset_with(
+            &zone(),
+            &dn(REC),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.same_records(&set), "{read:?}");
+    assert!(read.records().iter().all(RecordData::is_canonical));
+    let before = record_writes(&mock);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &set, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(record_writes(&mock), before);
+}
+
+/// DS at a delegation (an NS set at the name first) is written from its fields, the digest in
+/// lower case, read back canonical although the API lists the digest in upper case, listed so,
+/// and `Unchanged` on a repeat; a DS at a name without an NS set is refused by the API (code
+/// 9210, observed on 2026-12-09), which the client reports as `InvalidInput` with that code and
+/// `maybe_applied` false, nothing stored. A DS at the zone apex is refused before any request.
+#[tokio::test]
+async fn cloudflare_ds_at_a_delegation() {
+    let (mock, client) = setup().await;
+    let digest = "0123456789abcdef".repeat(4);
+    let text = format!("12345 13 2 {digest}");
+    let alone = rrset("alone.example.org", RecordType::DS, Some(60), &[&text]);
+    let e = client
+        .set_rrset(&zone(), &alone, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(e.provider_code().map(|c| c.as_str()), Some("9210"));
+    assert!(!e.maybe_applied(), "{e:?}");
+    assert!(e.to_string().contains("NS"), "{e}");
+    assert!(
+        mock.control()
+            .records_of("alone.example.org", "DS")
+            .is_empty()
+    );
+
+    let ns = rrset(
+        "deleg.example.org",
+        RecordType::NS,
+        Some(60),
+        &["ns1.example.net.", "ns2.example.net."],
+    );
+    client
+        .set_rrset(&zone(), &ns, Expect::Absent)
+        .await
+        .unwrap();
+    let ds = rrset("deleg.example.org", RecordType::DS, Some(60), &[&text]);
+    let posts = mock.log().count(Some("POST"), RECORDS);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &ds, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    assert_eq!(mock.log().count(Some("POST"), RECORDS), posts + 1);
+    let sent = mock.log().matching(Some("POST"), RECORDS);
+    let body = sent.last().unwrap().body_json().unwrap();
+    assert_eq!(
+        body["data"],
+        serde_json::json!({"key_tag": 12345, "algorithm": 13, "digest_type": 2, "digest": digest})
+    );
+    let [stored] = mock
+        .control()
+        .records_of("deleg.example.org", "DS")
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        stored.content,
+        format!("12345 13 2 {}", digest.to_ascii_uppercase())
+    );
+    let read = client
+        .get_rrset(&zone(), &dn("deleg.example.org"), RecordType::DS)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.same_records(&ds), "{read:?}");
+    assert!(read.records().iter().all(RecordData::is_canonical));
+    let listing = client.list_rrsets(&zone()).await.unwrap();
+    assert!(
+        listing
+            .rrsets
+            .iter()
+            .any(|s| s.rtype() == RecordType::DS && s.same_records(&ds))
+    );
+    let writes = record_writes(&mock);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &ds, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(record_writes(&mock), writes);
+
+    let requests = mock.log().len();
+    let apex = rrset("example.org", RecordType::DS, Some(60), &[&text]);
+    let e = client
+        .set_rrset(&zone(), &apex, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(mock.log().len(), requests);
+
+    assert_eq!(
+        client
+            .delete_rrset(
+                &zone(),
+                &dn("deleg.example.org"),
+                RecordType::DS,
+                Expect::Any
+            )
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+}
+
 /// The kept reading tells `"a" "b"` from `"ab"`, and a change of the cuts alone is a write
 /// (`common::kept`).
 #[tokio::test]
@@ -6586,9 +6808,118 @@ async fn cloudflare_kept_txt_tells_cuts_apart() {
     common::kept::tells_cuts_apart(&client, &zone(), "kept-cuts").await;
 }
 
-/// What Cloudflare does not offer in this version is `Unsupported` before any request: the
-/// SOA (its zone settings wait for a probe) and a write of the NS rrset at the zone apex (the
-/// assigned name servers cannot be changed).
+/// A joined write, a TTL change and the TXT value operations next to a record of several
+/// strings keep its strings (`common::kept`).
+#[tokio::test]
+async fn cloudflare_kept_txt_joined_writes_keep_cuts() {
+    let (_mock, client) = setup().await;
+    common::kept::joined_writes_keep_cuts(&client, &zone(), "kept-joined").await;
+}
+
+/// Quoted content in a shape not seen listed (two strings with nothing between them, an empty
+/// string first or last) is non-canonical data in the kept reading; an empty string between two
+/// others, seen listed and served on 2026-12-09, is read string by string.
+#[tokio::test]
+async fn cloudflare_kept_read_of_unseen_shapes() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    for (index, (content, strings)) in [
+        (
+            r#""a" "" "b""#,
+            Some(&[b"a" as &[u8], b"", b"b"] as &[&[u8]]),
+        ),
+        (r#""a""b""#, None),
+        (r#""" "x""#, None),
+        (r#""x" """#, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = format!("shape{index}.example.org");
+        control.insert_record("example.org", &at, "TXT", content, 300);
+        let read = client
+            .get_rrset_with(
+                &zone(),
+                &dn(&at),
+                RecordType::TXT,
+                zonewright::TxtBoundaries::Kept,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let [record] = read.records() else {
+            panic!("{content}: {read:?}");
+        };
+        match strings {
+            Some(strings) => assert_eq!(
+                record.as_str(),
+                kept(strings).to_data().unwrap().as_str(),
+                "{content}"
+            ),
+            None => {
+                assert!(!record.is_canonical(), "{content}: {record:?}");
+                assert_eq!(record.as_str(), content);
+            }
+        }
+    }
+}
+
+/// A kept set in which two records hold one joined value in different strings is refused after
+/// the read and before any write, whether both are new or one is held already: whether
+/// Cloudflare takes such a pair was not observed.
+#[tokio::test]
+async fn cloudflare_kept_txt_refuses_two_cuts_of_one_value() {
+    let (mock, client) = setup().await;
+    let both = kept_set(REC, &[&[b"ab"], &[b"a", b"b"]]);
+    let before = record_writes(&mock);
+    let e = client
+        .set_rrset(&zone(), &both, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(record_writes(&mock), before);
+    assert!(mock.control().records_of(REC, "TXT").is_empty());
+
+    let one = kept_set(REC, &[&[b"ab"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &one, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let read = client
+        .get_rrset_with(
+            &zone(),
+            &dn(REC),
+            RecordType::TXT,
+            zonewright::TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let before = record_writes(&mock);
+    let e = client
+        .set_rrset(&zone(), &both, Expect::Matches(&read))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(record_writes(&mock), before);
+    // A change of the cuts that replaces the record is a write as before.
+    let recut = kept_set(REC, &[&[b"a", b"b"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &recut, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+}
+
+/// What Cloudflare does not offer is `Unsupported` before any request: the SOA (on the Free
+/// plan of the probe of 2026-12-09 every field was refused with code 1003, and `dns_settings`
+/// reports no serial) and a write of the NS rrset at the zone apex (an apex NS record was taken
+/// and listed but not served, the same day: the assigned name servers are what is served).
 #[tokio::test]
 async fn cloudflare_extras_not_offered_send_nothing() {
     let (mock, client) = setup().await;

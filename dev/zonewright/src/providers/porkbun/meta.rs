@@ -97,11 +97,14 @@ const CAPABILITIES: Capabilities = Capabilities {
     delete_rrset: true,
     add_txt_value: true,
     remove_txt_value: true,
+    // DS since a probe of 2026-12-09 (`records.rs`): taken at a name with an NS record, refused
+    // without one, never written at the apex.
     record_types: TypeSet::Listed(&[
         RecordType::A,
         RecordType::AAAA,
         RecordType::CAA,
         RecordType::CNAME,
+        RecordType::DS,
         RecordType::HTTPS,
         RecordType::MX,
         RecordType::NS,
@@ -138,10 +141,12 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Observed against the live API of Porkbun on 2026-12-07 (the client's `records.rs`, "TXT
-    // strings kept"; design section 4.4): quoted strings and bare words are served one string
-    // each. Refused before any write: a record with an empty string (the API refuses empty
-    // content).
+    // Observed against the live API of Porkbun on 2026-12-07 and 2026-12-09 (the client's
+    // `records.rs`, "TXT strings kept"; design section 4.4): quoted strings and bare words are
+    // served one string each, an empty string between two others and three strings of 255
+    // octets as written. Refused after the read and before any write: a record whose first or
+    // last string is empty (the API refuses empty content; an empty string first or last beside
+    // others was not tried).
     txt_boundaries: TxtBoundarySupport::Kept,
     // Not offered: "SOA records and Porkbun default NS records are excluded" from the listing
     // (`/dns/retrieve`), and the SOA and the default NS records "cannot be edited"; the NS set

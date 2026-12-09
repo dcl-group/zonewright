@@ -38,6 +38,7 @@
 //! | TLSA   | `data`: `usage`, `selector`, `matching_type`, `certificate` (hex) | schema `dns-records_TLSARecord`; dns-update |
 //! | SSHFP  | `data`: `algorithm`, `type`, `fingerprint` (hex)  | schema; observed 2026-12-08                  |
 //! | HTTPS, SVCB | `data`: `priority`, `target`, `value` (the parameters seen) | schema; observed 2026-12-08 |
+//! | DS     | `data`: `key_tag`, `algorithm`, `digest_type`, `digest` (hex) | schema; observed 2026-12-09 |
 //!
 //! Host names are sent in Punycode (the create and update notes of the schema: "Domain names are
 //! always represented in Punycode") and without the trailing dot, as every example of the schema,
@@ -56,16 +57,26 @@
 //!   characters. Use a zone file escape sequence (RFC 1035 section 5.1) instead.").
 //! - SSHFP, HTTPS and SVCB are written from their fields (observed on 2026-12-08, `read_sshfp`,
 //!   `read_svcb`); HTTPS and SVCB only in service mode with the parameters seen
-//!   (`encode_svcb`). CERT, DNSKEY, DS, LOC, NAPTR, OPENPGPKEY, SMIMEA and URI are carried as
-//!   their formatted `content` (canonical where it parses, as a DS value does since the record
-//!   model has a DS form of its own, design decision 146) and not written: the client does not
-//!   build their `data` objects, and DS is not among `record_types`. Observed the same day:
-//!   SMIMEA, URI, NAPTR, CERT and LOC created by their `data` objects were stored and served; DS
-//!   was refused without an NS record at its name (code 9210), DNSKEY away from the zone apex
-//!   (code 9222). The API has no SOA record; the zone's
-//!   own NS set is not a record of the listing either (its name servers serve one, the two
-//!   name servers the provider assigned, with TTL 86400, observed on 2026-12-08), and the record layer refuses writes to an
-//!   apex NS set anyway.
+//!   (`encode_svcb`). CERT, DNSKEY, LOC, NAPTR, OPENPGPKEY, SMIMEA and URI are carried as their
+//!   formatted `content` and not written: the client does not build their `data` objects.
+//!   Observed the same day: SMIMEA, URI, NAPTR, CERT and LOC created by their `data` objects were
+//!   stored and served; DNSKEY was refused away from the zone apex (code 9222).
+//! - DS is written from its fields (`encode_ds`) and read from `data` (`read_ds`), the digest in
+//!   either case. Observed against the live API of Cloudflare on 2026-12-09 (a probe of plain
+//!   requests): at a name with an NS set (a delegation) the DS was taken, read back and listed
+//!   with the digest in upper case, and served by both name servers at once; at a name without
+//!   an NS record it was refused, `400`, code 9210, "DS record must have a corresponding NS
+//!   record at `<name>`" (as on 2026-12-08), which the client reports as `Error::InvalidInput`
+//!   with that code (`ds_without_delegation`). The client does not look for the NS set before
+//!   the write: its read is of the name and type written. The record layer refuses a DS at the
+//!   zone apex before any request (it was never tried there).
+//! - The API has no SOA record; the zone's own NS set is not a record of the listing either (its
+//!   name servers serve one, the two name servers the provider assigned, with TTL 86400,
+//!   observed on 2026-12-08). A write of the apex NS set is refused before any request
+//!   (`ApexNs::NotWritable`, `meta.rs`): observed against the live API of Cloudflare on
+//!   2026-12-09 in a zone created for the probe and not delegated, an NS record at the apex was
+//!   taken and listed, and the name servers went on serving the two assigned name servers alone;
+//!   `ns_ttl` was refused on the Free plan (code 1003).
 //!
 //! The structured types are read from `data` (the schema marks their `content` read-only and
 //! formatted, and the SRV `content` of the type reference leaves the priority out). A record
@@ -152,14 +163,30 @@
 //! 2026-12-08). A kept write sends the canonical text of the record, its strings quoted one by
 //! one, as a joined write does. A kept read ([`read_value_with`]) takes content that is a
 //! sequence of quoted strings string by string (`RecordData::from_provider_kept`), and any other
-//! content as the one string the name servers serve for it, with its escapes read; unquoted
-//! content of more than 255 octets is non-canonical data, since how the name servers cut it was
-//! not observed. A quoted string of more than 255 octets is never listed: the API stores it as
-//! strings of 255 octets and the rest (observed on 2026-12-07 and 2026-12-08).
+//! content as the string the name servers serve for it, with its escapes read, over 255 octets
+//! in cuts of 255. A quoted string of more than 255 octets is never listed: the API stores it as
+//! strings of 255 octets and the rest (observed on 2026-12-07 and 2026-12-08). Quoted content
+//! in a shape not seen listed is non-canonical data ([`kept_shape_seen`]): two strings with
+//! nothing between them (`"a""b"` is stored as `"a" "b"`, so it is never listed so), and an
+//! empty string first or last.
+//!
+//! Observed against the live API of Cloudflare on 2026-12-09 (a probe of plain requests: each
+//! content created, read by identifier, listed, and asked at both of the zone's name servers):
+//! `"a" "" "b"` was stored, listed and served as the strings `a`, ``, `b`; `"a""b"` was stored
+//! and listed as `"a" "b"` and served as two strings (the client writes one space between
+//! strings, so this is a spelling only); UTF-8 text in two strings of 254 and 46 octets was
+//! listed with every octet outside ASCII as a `\DDD` escape, the cuts kept, and served as 254
+//! and 46 octets; unquoted content of 300 octets was listed as sent and served as strings of 255
+//! and 45 octets. So an empty string between two others is written and read in the kept
+//! reading, and listed unquoted content over 255 octets reads as its cuts of 255.
 //!
 //! Refused with `Error::InvalidInput` after the read and before any write ([`sendable_txt_data`]):
-//! a record with an empty string, whether alone or beside others. Empty content, bare and `""`,
-//! was refused (code 9007, observed on 2026-12-07); an empty string beside others was not tried.
+//! a record whose first or last string is empty, alone or beside others. Empty content, bare and
+//! `""`, was refused (code 9007, observed on 2026-12-07); an empty string first or last beside
+//! others was not tried. Refused after the read and before any write as well
+//! ([`two_cuts_of_one_value`]): a set in which a record to be created or changed holds the joined
+//! value of another record of the set in other strings (`"ab"` and `"a" "b"`), since whether the
+//! provider takes such a pair was not observed (it refuses an identical record, code 81058).
 //!
 //! # Attributes the model does not carry
 //!
@@ -210,7 +237,7 @@ use crate::meta::Capabilities;
 use crate::name::DomainName;
 use crate::provider::ZoneListing;
 use crate::record::{
-    Caa, CharacterStrings, RecordData, RecordType, RrsetTtl, SvcParam, Svcb, Tlsa, Ttl, Txt,
+    Caa, CharacterStrings, Ds, RecordData, RecordType, RrsetTtl, SvcParam, Svcb, Tlsa, Ttl, Txt,
     TxtBoundaries, TxtDialect,
 };
 use crate::redact::Detail;
@@ -314,12 +341,18 @@ pub(super) fn sendable_txt(value: &Txt) -> bool {
 }
 
 /// Whether the client sends TXT `data` of either reading (module documentation, "TXT strings
-/// kept"): no string of it is empty. For a value of the joined reading that is
-/// [`sendable_txt`]: its strings are 255-octet cuts and a last one that is empty only for the
-/// empty value.
+/// kept"): neither its first nor its last string is empty; an empty string between two others
+/// is sent. For a value of the joined reading that is [`sendable_txt`]: its strings are
+/// 255-octet cuts and a last one that is empty only for the empty value.
+// Observed against the live API of Cloudflare on 2026-12-09 (a probe of plain requests): `"a" ""
+// "b"` was stored, listed and served as the three strings; an empty string first or last was
+// not tried, and empty content was refused (code 9007, 2026-12-07).
 fn sendable_txt_data(data: &RecordData) -> bool {
-    CharacterStrings::from_data(data)
-        .is_ok_and(|strings| strings.strings().iter().all(|string| !string.is_empty()))
+    CharacterStrings::from_data(data).is_ok_and(|strings| {
+        let strings = strings.strings();
+        strings.first().is_some_and(|s| !s.is_empty())
+            && strings.last().is_some_and(|s| !s.is_empty())
+    })
 }
 
 /// The refusal of a TXT value the client does not send.
@@ -345,6 +378,41 @@ fn text_field<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
     data.get(key).and_then(Value::as_str)
 }
 
+/// Whether quoted `content` has a shape the API was seen to list and its name servers to serve
+/// string by string: quoted strings separated by white space, an empty string only between two
+/// others.
+// Observed against the live API of Cloudflare on 2026-12-09 (a probe of plain requests: the
+// content created, read back, listed and asked at the zone's name servers): `"a" "" "b"` was
+// stored, listed and served as the strings `a`, ``, `b`; `"a""b"` was stored and listed as
+// `"a" "b"`, so content with nothing between two strings was not seen listed; an empty string
+// first or last was not tried.
+fn kept_shape_seen(content: &str) -> bool {
+    let mut empty = Vec::new();
+    let mut rest = content.trim().as_bytes();
+    while let Some(string) = rest.strip_prefix(b"\"") {
+        let mut end = 0;
+        loop {
+            match string.get(end) {
+                Some(b'"') => break,
+                // An escape: the backslash and the octet after it (the digits of `\DDD` that
+                // follow are never a quote).
+                Some(b'\\') => end += 2,
+                Some(_) => end += 1,
+                None => return false,
+            }
+        }
+        empty.push(end == 0);
+        let Some(after) = string.get(end + 1..) else {
+            return false;
+        };
+        rest = after.trim_ascii_start();
+        if !rest.is_empty() && rest.len() == after.len() {
+            return false;
+        }
+    }
+    rest.is_empty() && empty.first() == Some(&false) && empty.last() == Some(&false)
+}
+
 /// The value of one record in the TXT reading `txt` (module documentation, "TXT strings kept"):
 /// [`read_value`] except for TXT in the kept reading.
 pub(super) fn read_value_with(
@@ -357,6 +425,9 @@ pub(super) fn read_value_with(
     }
     let content = record.content.as_deref().unwrap_or_default();
     if quoted_strings(content).is_some() {
+        if !kept_shape_seen(content) {
+            return RecordData::non_canonical(content);
+        }
         // A sequence of quoted strings, read string by string by zone-file rules. The API
         // stores escapes in a normal form (`"\999"` as `"\231"`, `"a\qb"` as `"aqb"`,
         // observed on 2026-12-08), which that reading takes as the joined reading does.
@@ -367,9 +438,17 @@ pub(super) fn read_value_with(
             TxtDialect::Presentation,
         );
     }
-    // Any other content is the one string the name servers serve for it (module
-    // documentation, "TXT content"); over 255 octets its cuts were not observed.
-    CharacterStrings::new([unquoted_text(content)])
+    // Any other content is the string the name servers serve for it (module documentation,
+    // "TXT content"), over 255 octets in cuts of 255: observed against the live API of
+    // Cloudflare on 2026-12-09 (a probe of plain requests), unquoted content of 300 octets was
+    // listed as one word and served as strings of 255 and 45 octets.
+    let octets = unquoted_text(content);
+    let strings: Vec<Vec<u8>> = if octets.len() <= 255 {
+        vec![octets]
+    } else {
+        octets.chunks(255).map(<[u8]>::to_vec).collect()
+    };
+    CharacterStrings::new(strings)
         .ok()
         .and_then(|strings| strings.to_data().ok())
         .unwrap_or_else(|| RecordData::non_canonical(content))
@@ -386,6 +465,7 @@ pub(super) fn read_value(rtype: RecordType, record: &Record) -> RecordData {
         RecordType::HTTPS | RecordType::SVCB => {
             record.data.as_ref().and_then(|data| read_svcb(rtype, data))
         }
+        RecordType::DS => record.data.as_ref().and_then(read_ds),
         _ => None,
     };
     match (parsed, record.content.as_deref()) {
@@ -402,6 +482,7 @@ pub(super) fn read_value(rtype: RecordType, record: &Record) -> RecordData {
                     | RecordType::SSHFP
                     | RecordType::HTTPS
                     | RecordType::SVCB
+                    | RecordType::DS
             ) =>
         {
             RecordData::non_canonical(content)
@@ -508,6 +589,25 @@ fn read_svcb(rtype: RecordType, data: &Value) -> Option<RecordData> {
     RecordData::parse_provider(rtype, &format!("{priority} {target} {value}"), None).ok()
 }
 
+/// DS: `key_tag`, `algorithm`, `digest_type` and the digest in hex, in either case.
+// Source: the schema, `dns-records_DSRecord.data`. Observed against the live API of Cloudflare on
+// 2026-12-09 (a probe of plain requests): a DS created with
+// `{"key_tag": 12345, "algorithm": 13, "digest_type": 2, "digest": <hex in lower case>}` was read
+// by identifier and listed with that `data`, the digest in upper case, and the `content`
+// `12345 13 2 <hex in upper case>`; the canonical form folds the case.
+fn read_ds(data: &Value) -> Option<RecordData> {
+    let key_tag: u16 = number(data.get("key_tag"))?;
+    let algorithm: u8 = number(data.get("algorithm"))?;
+    let digest_type: u8 = number(data.get("digest_type"))?;
+    let digest = text_field(data, "digest")?;
+    RecordData::parse_provider(
+        RecordType::DS,
+        &format!("{key_tag} {algorithm} {digest_type} {digest}"),
+        None,
+    )
+    .ok()
+}
+
 /// A record's TTL: `ProviderDefault` for automatic (`1`), `None` for an answer without a usable
 /// `ttl` (the schema requires one).
 pub(super) fn read_ttl(record: &Record) -> Option<RrsetTtl> {
@@ -564,6 +664,48 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<Encoded> {
         RecordType::TLSA => encode_tlsa(data),
         RecordType::SSHFP => encode_sshfp(text),
         RecordType::HTTPS | RecordType::SVCB => encode_svcb(data),
+        RecordType::DS => encode_ds(data),
+        _ => None,
+    }
+}
+
+/// DS: the four fields in `data`, the digest in lower-case hex (see [`read_ds`]).
+// Source: the schema, `dns-records_DSRecord.data` (`key_tag`, `algorithm`, `digest_type`,
+// `digest`). Observed against the live API of Cloudflare on 2026-12-09 (a probe of plain
+// requests): this `data` at a name with an NS record was taken (`200`) and served as written; at
+// a name without one it was refused (`400`, code 9210, [`ds_without_delegation`]).
+fn encode_ds(data: &RecordData) -> Option<Encoded> {
+    let ds = Ds::from_data(data).ok()?;
+    let digest: String = ds.digest.iter().map(|b| format!("{b:02x}")).collect();
+    Some(Encoded::Data(json!({
+        "key_tag": ds.key_tag,
+        "algorithm": ds.algorithm,
+        "digest_type": ds.digest_type,
+        "digest": digest,
+    })))
+}
+
+/// The refusal of a DS record at a name without an NS rrset, from the provider's code 9210: the
+/// caller's request, not a passing state, so `Error::InvalidInput` with the provider's code and
+/// the `maybe_applied` of the refusal.
+// Observed against the live API of Cloudflare on 2026-12-09 (a probe of plain requests): a DS at
+// a name without an NS record was answered `400`, `errors: [{"code": 9210, "message": "DS record
+// must have a corresponding NS record at <name>"}]`; with an NS set at the name first, the same
+// DS was taken.
+fn ds_without_delegation(refusal: &Error) -> Option<Error> {
+    match refusal {
+        Error::Rejected {
+            code: Some(code),
+            maybe_applied,
+            ..
+        } if code.as_str() == "9210" => Some(Error::InvalidInput {
+            detail: Detail::constant(
+                "a DS rrset is written only at a delegation: the provider requires an NS rrset \
+                 at the same name (code 9210)",
+            ),
+            code: Some(code.clone()),
+            maybe_applied: *maybe_applied,
+        }),
         _ => None,
     }
 }
@@ -801,6 +943,43 @@ pub(crate) struct ReadContext {
     /// The attributes a new record takes over: those every record read agrees on (the defaults
     /// for an rrset without records), `None` when the records disagree.
     inherit: Option<Attributes>,
+    /// For TXT, each record read by its identifier with its joined value (`None` where the
+    /// content has none), for [`two_cuts_of_one_value`]; empty for other types.
+    joined: Vec<(String, Option<Txt>)>,
+}
+
+/// Whether a TXT record the plan creates or changes holds the joined value of another record
+/// the set will hold, in other strings (module documentation, "TXT strings kept"). Cloudflare
+/// refuses a record identical to one it holds (code 81058); whether it takes two records of one
+/// joined value in different strings was not observed, and a plan the provider refused after
+/// its first create would be left half-applied.
+fn two_cuts_of_one_value(context: &ReadContext, steps: &[Step<'_, Handle>]) -> bool {
+    let mut staying: Vec<(&str, &Option<Txt>)> = context
+        .joined
+        .iter()
+        .map(|(id, value)| (id.as_str(), value))
+        .collect();
+    let mut new: Vec<Option<Txt>> = Vec::new();
+    for step in steps {
+        match step {
+            Step::Create { data, .. } => new.push(Txt::from_data(data).ok()),
+            Step::Delete(record) => staying.retain(|(id, _)| *id != record.handle.id),
+            Step::Update { record, update } => {
+                if let Some(data) = update.data {
+                    staying.retain(|(id, _)| *id != record.handle.id);
+                    new.push(Txt::from_data(data).ok());
+                }
+            }
+        }
+    }
+    new.iter().enumerate().any(|(i, value)| {
+        value.is_some()
+            && (staying.iter().any(|(_, other)| *other == value)
+                || new
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| i != j && other == value))
+    })
 }
 
 // ---- The layer's traits --------------------------------------------------------------------------
@@ -866,11 +1045,23 @@ impl PerRecord for Cloudflare {
                 .all(|r| r.handle.attributes == first.handle.attributes)
                 .then(|| first.handle.attributes.clone()),
         };
+        let joined = if rtype == RecordType::TXT {
+            records
+                .iter()
+                .map(|record| {
+                    let value = Txt::from_data(&read_value(rtype, record)).ok();
+                    (record.id.clone(), value)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(RecordsRead {
             context: ReadContext {
                 zone_id,
                 txt,
                 inherit,
+                joined,
             },
             records: stored,
         })
@@ -930,6 +1121,11 @@ impl PerRecord for Cloudflare {
             // and the repeat of the operation finds it. Otherwise, or when the read fails, the
             // refusal is the error. A refusal is a 4xx answer or a 2xx one whose envelope says
             // `success: false` (`Api::written`).
+            Written::Refused(e)
+                if rtype == RecordType::DS && ds_without_delegation(&e).is_some() =>
+            {
+                Err(ds_without_delegation(&e).unwrap_or(e))
+            }
             Written::Refused(
                 e @ Error::Rejected {
                     status: Some(200..=499),
@@ -1002,15 +1198,25 @@ impl PerRecord for Cloudflare {
     }
 
     /// The refusals of the module documentation ("TTL", "Attributes the model does not
-    /// carry"), for every request of the plan before the first is sent.
+    /// carry", "TXT strings kept"), for every request of the plan before the first is sent.
     fn check_plan(
         &self,
         _zone: &DomainName,
         _name: &DomainName,
-        _rtype: RecordType,
+        rtype: RecordType,
         context: &ReadContext,
         steps: &[Step<'_, Handle>],
     ) -> Result<(), Error> {
+        if rtype == RecordType::TXT && two_cuts_of_one_value(context, steps) {
+            return Err(Error::InvalidInput {
+                detail: Detail::constant(
+                    "two TXT records of the set hold one value in different strings; whether the \
+                     provider takes such a pair was not observed",
+                ),
+                code: None,
+                maybe_applied: false,
+            });
+        }
         steps.iter().try_for_each(|step| match step {
             Step::Create { ttl, .. } => inherited(context, *ttl).map(|_| ()),
             Step::Update { record, update } => check_update(record, update),

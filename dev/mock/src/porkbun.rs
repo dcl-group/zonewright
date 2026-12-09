@@ -96,7 +96,9 @@
 //! - the same general create error answers: an A `content` that is not an address; an MX or NS
 //!   `content` that reads as an IPv4 address, with or without a final dot; a CNAME `content`
 //!   with a backslash escape (`a\.b.example.net`); a DS record at a name that is no delegation
-//!   (one at a delegation is taken, 2026-12-08); TXT `""` and `"abc\"`. An ALIAS next to an A
+//!   (one at a delegation is taken, 2026-12-08; again both on 2026-12-09, the DS `content`
+//!   `<key tag> <algorithm> <digest type> <hex>` stored and listed as sent, the digest in lower
+//!   case); TXT `""` and `"abc\"`. An ALIAS next to an A
 //!   record is answered `RECORD_CONFLICT` (2026-12-08). An empty `content` is answered
 //!   `CREATE_ERROR_YOUR_DNS_RECORD_MUST_HAVE_AN_ANSWER`;
 //! - a member of a create's body that the schema does not list is ignored; `ttl` and `prio` are
@@ -150,7 +152,11 @@
 //! before a letter) is that character, and one at the end of unquoted content is dropped;
 //! content that starts with a quote that never closes (`"abc`) is served as its text, and
 //! `abc"` as its text; `"a" b "c"` is served as three strings, the bare word one of them; a
-//! quoted string of 256 octets is served as 255 and 1. Still chosen by the mock: a backslash
+//! quoted string of 256 octets is served as 255 and 1. Observed on 2026-12-09 (a probe of plain
+//! requests): `"a" "" "b"` is stored as sent and served as `a`, ``, `b`; `"a""b"` is stored
+//! verbatim and served as `a`, `b`; three quoted strings of 255 octets are served as three. An
+//! empty quoted string first or last beside others was not tried: the mock serves it as an empty
+//! string (invented; the client never sends one). Still chosen by the mock: a backslash
 //! before a character other than those tried is handled the same way; only TXT content is
 //! trimmed. The control's [`Control::txt_values`] gives each record's value as served, not its
 //! `content`.
@@ -1789,6 +1795,9 @@ mod tests {
             ("abc\"", "\"abc\\\"\""),
             ("\"a\" b \"c\"", "\"a\" \"b\" \"c\""),
             ("\"a\\999b\"", "\"a\\231b\""),
+            // 2026-12-09.
+            ("\"a\" \"\" \"b\"", "\"a\" \"\" \"b\""),
+            ("\"a\"\"b\"", "\"a\" \"b\""),
         ] {
             assert_eq!(served_txt(content), served, "{content}");
         }
