@@ -303,7 +303,10 @@ pub trait Provider: Send + Sync {
         async move { Err(Error::unsupported(provider, Operation::AddTxtValue)) }
     }
 
-    /// Removes that one value from the TXT rrset at `name` and nothing else.
+    /// Removes that one value from the TXT rrset at `name` and nothing else. The value is the
+    /// joined octets of a record, wherever its strings are cut (design sections 3.5 and 4.4):
+    /// every record whose joined value equals `value` is removed, also one another writer stored
+    /// in other cuts, which the kept reading tells apart and this call does not.
     fn remove_txt_value(
         &self,
         zone: &DomainName,
@@ -345,7 +348,9 @@ pub trait Provider: Send + Sync {
     /// [`Capabilities::update_soa`] is false; `Error::Unsupported` with
     /// [`OperationPart::SoaField`] for a named field outside [`Capabilities::soa_fields`];
     /// `Error::InvalidInput` for an empty update, a TTL the provider does not accept, a value
-    /// outside a bound the provider documents, a root or wildcard zone. A field in
+    /// outside a bound the provider documents or was seen to enforce, one of two fields that the
+    /// provider sets together named alone or with another value than the other (see
+    /// [`Capabilities::soa_fields`]), a root or wildcard zone. A field in
     /// [`Capabilities::soa_fields_by_plan`] that the account's plan does not allow is refused by
     /// the provider (`Error::Rejected` with its code) or found by the read after the write.
     /// Serialized with every other write at the zone's own name (the per-name lock of the zone

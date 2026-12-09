@@ -54,11 +54,18 @@ use super::config::{self, DnsimpleConfig, DnsimpleCredentials};
 /// regions is refused.
 ///
 /// The NS records at the zone apex, system records, are written under `Expect::Matches` only,
-/// as a whole through the zone NS records endpoint (Public Beta): one request with the names of
-/// the set; their TTL cannot be changed. The endpoint needs the name server sets feature of the
-/// account (`412` otherwise, `Error::Rejected`). The crate does not compare the set with the
-/// parent zone's delegation: a wrong set can make the zone unreachable. The SOA is read by
-/// `get_soa`; DNSimple moves its serial with every change.
+/// as a whole through the zone NS records endpoint (Public Beta, "Update the NS records for a
+/// zone"): one request with the names of the set the read and the plan give. The request carries
+/// no condition: an NS record another writer adds between the read and the request is dropped
+/// (`Preconditions::ReadThenWrite`). That the endpoint replaces the set is inferred, so its answer,
+/// the zone's NS records, is checked against the names sent; another set there is
+/// `Error::Protocol` with `maybe_applied` true. The request names no TTL, so a plan that changes
+/// one is refused before any request; the TTL the provider gives the records it creates is not
+/// documented. The documentation lists `412` "if the account doesn't have access to the name
+/// server sets feature" (`Error::Rejected`); whether a request with `ns_names` alone needs that
+/// feature is not stated. The crate does not compare the set with the parent zone's delegation: a
+/// wrong set can make the zone unreachable. The SOA is read by `get_soa`; DNSimple moves its
+/// serial with every change.
 ///
 /// A listing of records is read in full, page by page, before anything is written; a listing
 /// whose pages do not add up to the totals it states is `Error::Protocol`.

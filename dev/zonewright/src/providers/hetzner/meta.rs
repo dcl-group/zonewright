@@ -147,7 +147,8 @@ const CAPABILITIES: Capabilities = Capabilities {
     // "For zones in primary mode, Hetzner automatically increases the `SOA` record serial
     // number. As convention, a `YYYYMMDDnn` format with incrementing `nn` is used." (the
     // reference, <https://docs.hetzner.cloud/cloud.spec.json>, tag Zones, section "SOA
-    // Serial").
+    // Serial"). The source speaks of zones in primary mode only, which are the only zones the
+    // client reads or changes (`client.rs`: a zone in secondary mode is `Error::Rejected`).
     soa_serial: SoaSerial::Provider,
     // Not writable: no source says whether the API accepts a change of the
     // NS rrset at the apex, which it creates with the zone.

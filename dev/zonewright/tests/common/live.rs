@@ -18,8 +18,9 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt as _;
 use zonewright::{
-    AnyProvider, Context, ContextOptions, DomainName, Error, ErrorKind, Expect, Operation,
-    Provider, ProviderId, RecordData, RecordType, RrSet, RrsetTtl, SetOutcome, TtlSupport, Txt,
+    AnyProvider, CharacterStrings, Context, ContextOptions, DeleteOutcome, DomainName, Error,
+    ErrorKind, Expect, Operation, Provider, ProviderId, RecordData, RecordType, RrSet, RrsetTtl,
+    SetOutcome, TargetName, TtlSupport, Txt, TxtBoundaries,
 };
 
 /// The target of the transport's events (`src/http/retry.rs`).
@@ -381,6 +382,39 @@ pub async fn settle<T, Fut>(
 where
     Fut: std::future::Future<Output = Result<T, Error>>,
 {
+    settle_in(
+        test,
+        what,
+        reader,
+        zone,
+        name,
+        rtype,
+        TxtBoundaries::Joined,
+        holds,
+        applied,
+        write,
+    )
+    .await
+}
+
+/// [`settle`] with the set read in the TXT reading `txt` (`get_rrset_with`): for a write of the
+/// kept reading, whose effect a joined read may not show (a change of the cuts alone).
+#[allow(clippy::too_many_arguments)]
+pub async fn settle_in<T, Fut>(
+    test: &str,
+    what: &str,
+    reader: &AnyProvider,
+    zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    txt: TxtBoundaries,
+    holds: impl Fn(Option<&RrSet>) -> bool,
+    applied: T,
+    write: impl Fn() -> Fut,
+) -> Result<T, Error>
+where
+    Fut: std::future::Future<Output = Result<T, Error>>,
+{
     stop_if_rate_refused(test);
     let e = match write().await {
         Err(e) if e.kind() == ErrorKind::RateLimited => {
@@ -403,7 +437,7 @@ where
          outcome; the set is read"
     );
     let read = reader
-        .get_rrset(zone, name, rtype)
+        .get_rrset_with(zone, name, rtype, txt)
         .await
         .inspect_err(note)?;
     if holds(read.as_ref()) {
@@ -592,13 +626,26 @@ pub enum Dns {
 /// This is the only step of a live test that does not go through the provider's API: it shows
 /// that what the API accepted is what the name servers serve. `ZONEWRIGHT_LIVE_DNS=off` skips
 /// it, for a zone that is not delegated to the provider; the skip is printed.
-#[cfg(feature = "inspector")]
 pub async fn dns(
     id: ProviderId,
     zone: &DomainName,
     name: &DomainName,
     rtype: RecordType,
     expected: Dns,
+) {
+    dns_in(id, zone, name, rtype, expected, TxtBoundaries::Joined).await;
+}
+
+/// [`dns`] with the TXT data of `expected` compared in the reading `txt`
+/// (`Expectation::with_txt_boundaries`): string for string in the kept one.
+#[cfg(feature = "inspector")]
+pub async fn dns_in(
+    id: ProviderId,
+    zone: &DomainName,
+    name: &DomainName,
+    rtype: RecordType,
+    expected: Dns,
+    txt: TxtBoundaries,
 ) {
     use zonewright::inspector::{
         Condition, Expectation, Inspector, InspectorConfig, InspectorError, Question, WaitOptions,
@@ -621,7 +668,8 @@ pub async fn dns(
         Dns::Absent(records) => Condition::Absent(records),
     };
     let inspector = Inspector::new(InspectorConfig::default()).unwrap();
-    let expectation = Expectation::new(Question::new(name.clone(), rtype), condition);
+    let expectation =
+        Expectation::new(Question::new(name.clone(), rtype), condition).with_txt_boundaries(txt);
     let describe = |report: &zonewright::inspector::Report| {
         report
             .servers
@@ -661,12 +709,13 @@ pub async fn dns(
 /// Without the `inspector` feature the name servers are not asked; the skip is printed, so a
 /// kept log never reads as if they had been.
 #[cfg(not(feature = "inspector"))]
-pub async fn dns(
+pub async fn dns_in(
     _id: ProviderId,
     _zone: &DomainName,
     name: &DomainName,
     rtype: RecordType,
     _expected: Dns,
+    _txt: TxtBoundaries,
 ) {
     eprintln!("live: dns: SKIPPED for {name} {rtype} (built without the inspector feature)");
 }
@@ -699,14 +748,23 @@ pub fn client(id: ProviderId) -> (Arc<AnyProvider>, DomainName) {
 /// them. It prints the counts, the record types met, what the record listing skipped, and the
 /// number of requests each step sent (for a listing of several pages, one per page).
 ///
+/// Where the client offers `get_soa`, it reads the zone's SOA and prints every field and the TTL.
+///
 /// It is `live_<id>_read_only` of `TESTING_PROVIDERS.md` (section 4), step 3 of its procedure,
 /// whose count of rrsets and records is the count before a series.
 pub async fn read_only(id: ProviderId) {
     let (client, zone) = client(id);
-    let capabilities = id.meta().capabilities;
     let log = log();
-    let start = log.mark();
-    let requests = |mark: usize| log.since(mark).len();
+    read_only_at(&*client, &zone, || log.mark()).await;
+}
+
+/// The steps of [`read_only`] with `client` in `zone`; `mark` is the number of requests sent so
+/// far (the request log's position in a live run, the mock's log in a twin).
+pub async fn read_only_at(client: &impl Provider, zone: &DomainName, mark: impl Fn() -> usize) {
+    let zone = zone.clone();
+    let capabilities = client.capabilities();
+    let start = mark();
+    let requests = |from: usize| mark() - from;
     let report = client.check([&zone]).await.unwrap();
     eprintln!(
         "live: read_only: the check sent {} requests",
@@ -718,12 +776,12 @@ pub async fn read_only(id: ProviderId) {
     );
     assert!(report.zones[0].found, "{report:?}");
     if capabilities.supports(Operation::ListZones) {
-        let mark = log.mark();
+        let from = mark();
         let zones = client.list_zones().await.unwrap();
         eprintln!(
             "live: read_only: the zone listing holds {} zones, {} requests",
             zones.len(),
-            requests(mark)
+            requests(from)
         );
         assert!(
             zones.iter().any(|z| z.name == zone),
@@ -733,7 +791,7 @@ pub async fn read_only(id: ProviderId) {
         eprintln!("live: read_only: the client offers no zone listing");
     }
     if capabilities.supports(Operation::ListRrsets) {
-        let mark = log.mark();
+        let from = mark();
         let listing = client.list_rrsets(&zone).await.unwrap();
         eprintln!(
             "live: read_only: the record listing holds {} rrsets ({} records), {} skipped, {} \
@@ -745,7 +803,7 @@ pub async fn read_only(id: ProviderId) {
                 .map(|set| set.records().len())
                 .sum::<usize>(),
             listing.skipped.len(),
-            requests(mark)
+            requests(from)
         );
         let mut types = std::collections::BTreeMap::new();
         for set in &listing.rrsets {
@@ -760,6 +818,25 @@ pub async fn read_only(id: ProviderId) {
         }
     } else {
         eprintln!("live: read_only: the client offers no record listing");
+    }
+    if capabilities.supports(Operation::GetSoa) {
+        let from = mark();
+        let soa = client.get_soa(&zone).await.unwrap();
+        eprintln!(
+            "live: read_only: get_soa: mname={:?} rname={:?} serial={:?} refresh={:?} \
+             retry={:?} expire={:?} minimum={:?} ttl={:?}, {} requests",
+            soa.mname.as_ref().map(TargetName::as_str),
+            soa.rname.as_ref().map(TargetName::as_str),
+            soa.serial,
+            soa.refresh,
+            soa.retry,
+            soa.expire,
+            soa.minimum,
+            soa.ttl,
+            requests(from)
+        );
+    } else {
+        eprintln!("live: read_only: the client offers no get_soa");
     }
     eprintln!("live: read_only: {} requests in all", requests(start));
 }
@@ -1157,4 +1234,277 @@ pub async fn apex_at(client: Arc<AnyProvider>, zone: DomainName) {
         std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
+}
+
+/// The name of item 12 of the assumptions test ([`kept_txt`]) below the test's label `base`.
+pub fn kept_txt_name(base: &DomainName) -> DomainName {
+    base.prepend("txt-kept").unwrap()
+}
+
+/// The records of item 12 of the assumptions test: a DNS-SD attribute list of two strings
+/// (RFC 6763 section 6), three one-octet strings, and a string of `long` octets followed by
+/// another. `long` is 255 where the client writes a string of 255 octets followed by another, and
+/// 247 at nic.ru, whose client writes a record only while its strings joined by `" "` hold at most
+/// 254 octets (design section 11.3).
+pub fn kept_txt_forms(long: usize) -> Vec<CharacterStrings> {
+    vec![
+        CharacterStrings::new(["txtvers=1", "rp=printers/1"]).unwrap(),
+        CharacterStrings::new(["a", "b", "c"]).unwrap(),
+        CharacterStrings::new(["x".repeat(long), "tail".to_owned()]).unwrap(),
+    ]
+}
+
+/// Item 12 of the assumptions test (`TESTING_PROVIDERS.md`, section 6), the TXT strings kept, at
+/// `name` ([`kept_txt_name`]) through the client, for a client whose `txt_boundaries` is `Kept`:
+///
+/// 1. A TXT set of the kept reading with the records `forms` ([`kept_txt_forms`]) and the TTL
+///    `ttl` is created; read back with `get_rrset_with(.., TxtBoundaries::Kept)` string for string
+///    and with its TTL; set again under `Expect::Matches` of that read, `Unchanged` with no write
+///    (`wrote` since `mark`); listed by `list_rrsets_with(.., TxtBoundaries::Kept)` as read; and,
+///    where `dns`, served exactly so, string for string, by every authoritative name server.
+/// 2. A change of the TTL alone, to `raised`, in the joined reading: the set read joined and
+///    written back joined with the other TTL under `Expect::Matches` of that read is `Replaced`,
+///    and the kept read afterwards has every record's strings as before (design section 3.5: a
+///    joined write never changes the strings of a record it keeps).
+/// 3. A change of the cuts alone: the first record written as its joined value in one string,
+///    under `Expect::Matches` of the kept read, is `Replaced`, reads back so, and, where `dns`, is
+///    served so.
+/// 4. The set is deleted under `Expect::Matches` of the kept read; a read at once finds nothing.
+///
+/// Every write goes through the `settle` helpers: after a rate refusal nothing more is sent
+/// (`TESTING_PROVIDERS.md`, section 4, rule 5). The caller's cleanup deletes `name` TXT whatever
+/// happened here. Returns what did not hold, for the caller to record as its own findings.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn kept_txt(
+    test: &str,
+    client: &AnyProvider,
+    zone: &DomainName,
+    name: &DomainName,
+    forms: &[CharacterStrings],
+    (ttl, raised): (u32, u32),
+    dns: bool,
+    mark: impl Fn() -> usize,
+    wrote: impl Fn(usize) -> bool,
+) -> Vec<String> {
+    let mut failed: Vec<String> = Vec::new();
+    let mut check = |ok: bool, what: String| {
+        if !ok {
+            failed.push(format!("kept TXT: {what}"));
+        }
+        ok
+    };
+    let id = client.id();
+    let secs = |n: u32| Some(RrsetTtl::from_secs(n).unwrap());
+    let kept_read = || client.get_rrset_with(zone, name, RecordType::TXT, TxtBoundaries::Kept);
+    let wanted = RrSet::new_txt_kept(name.clone(), secs(ttl), forms.iter().cloned()).unwrap();
+
+    // 1. Created, read back string for string, unchanged on a repeat, listed, served.
+    let created = settle_in(
+        test,
+        "create of the kept set",
+        client,
+        zone,
+        name,
+        RecordType::TXT,
+        TxtBoundaries::Kept,
+        |read| read.is_some_and(|r| r.same_records(&wanted)),
+        SetOutcome::Created,
+        || client.set_rrset(zone, &wanted, Expect::Absent),
+    )
+    .await;
+    eprintln!(
+        "live: {test}: kept TXT: create {name} {:?} TTL {ttl}: {created:?}",
+        wanted.records()
+    );
+    if !check(
+        matches!(created, Ok(SetOutcome::Created)),
+        format!("create {name}: {created:?}"),
+    ) {
+        return failed;
+    }
+    let read = kept_read().await.inspect_err(note);
+    eprintln!("live: {test}: kept TXT: read {name}: {read:?}");
+    let Ok(Some(read)) = read else {
+        check(false, format!("{name} does not read back: {read:?}"));
+        return failed;
+    };
+    check(
+        read.txt_boundaries() == TxtBoundaries::Kept
+            && read.same_records(&wanted)
+            && read.ttl() == secs(ttl),
+        format!("{name} does not read back string for string with its TTL: {read:?}"),
+    );
+    let from = mark();
+    stop_if_rate_refused(test);
+    let repeat = client
+        .set_rrset(zone, &wanted, Expect::Matches(&read))
+        .await
+        .inspect_err(note);
+    eprintln!("live: {test}: kept TXT: repeat {name}: {repeat:?}");
+    check(
+        matches!(repeat, Ok(SetOutcome::Unchanged)) && !wrote(from),
+        format!("a repeat of {name} is not unchanged without a write: {repeat:?}"),
+    );
+    let listing = client
+        .list_rrsets_with(zone, TxtBoundaries::Kept)
+        .await
+        .inspect_err(note);
+    let listed = listing.as_ref().map(|l| {
+        l.rrsets
+            .iter()
+            .find(|s| s.name() == name && s.rtype() == RecordType::TXT)
+            .cloned()
+    });
+    eprintln!("live: {test}: kept TXT: the kept listing holds {name} as {listed:?}");
+    check(
+        matches!(&listed, Ok(Some(set)) if set == &read),
+        format!("the kept listing does not hold {name} as read: {listed:?}"),
+    );
+    if dns {
+        check(
+            served_kept(id, zone, name, read.records().to_vec()).await,
+            format!("the name servers do not serve {name} string for string"),
+        );
+    } else {
+        eprintln!("live: dns: not asked for {name} TXT (a run against the mock)");
+    }
+
+    // 2. A change of the TTL alone in the joined reading keeps every record's strings.
+    let joined = client
+        .get_rrset(zone, name, RecordType::TXT)
+        .await
+        .inspect_err(note);
+    let Ok(Some(joined)) = joined else {
+        check(
+            false,
+            format!("{name} does not read in the joined reading: {joined:?}"),
+        );
+        return failed;
+    };
+    let retuned = joined.clone().with_ttl(secs(raised));
+    let outcome = settle_in(
+        test,
+        "joined TTL change of the kept set",
+        client,
+        zone,
+        name,
+        RecordType::TXT,
+        TxtBoundaries::Kept,
+        |now| now.is_some_and(|r| r.same_records(&read) && r.ttl() == secs(raised)),
+        SetOutcome::Replaced,
+        || client.set_rrset(zone, &retuned, Expect::Matches(&joined)),
+    )
+    .await;
+    let after = kept_read().await.inspect_err(note);
+    eprintln!(
+        "live: {test}: kept TXT: joined TTL change of {name} to {raised}: {outcome:?}, the kept \
+         read afterwards: {after:?}"
+    );
+    check(
+        matches!(outcome, Ok(SetOutcome::Replaced)),
+        format!("the joined TTL change of {name}: {outcome:?}"),
+    );
+    let Ok(Some(after)) = after else {
+        check(
+            false,
+            format!("{name} does not read back after the TTL change: {after:?}"),
+        );
+        return failed;
+    };
+    check(
+        after.same_records(&read) && after.ttl() == secs(raised),
+        format!(
+            "the joined TTL change changed the strings of {name}: {:?} before, {:?} after",
+            read.records(),
+            after.records()
+        ),
+    );
+
+    // 3. A change of the cuts alone is a write.
+    let mut recut_forms = forms.to_vec();
+    if let Some(first) = recut_forms.first_mut() {
+        *first = CharacterStrings::new([first.strings().concat()]).unwrap();
+    }
+    let recut =
+        RrSet::new_txt_kept(name.clone(), secs(raised), recut_forms.iter().cloned()).unwrap();
+    let outcome = settle_in(
+        test,
+        "change of the cuts of the kept set",
+        client,
+        zone,
+        name,
+        RecordType::TXT,
+        TxtBoundaries::Kept,
+        |now| now.is_some_and(|r| r.same_records(&recut)),
+        SetOutcome::Replaced,
+        || client.set_rrset(zone, &recut, Expect::Matches(&after)),
+    )
+    .await;
+    let now = kept_read().await.inspect_err(note);
+    eprintln!(
+        "live: {test}: kept TXT: the cuts of {name} changed to {:?}: {outcome:?}, read {now:?}",
+        recut.records()
+    );
+    check(
+        matches!(outcome, Ok(SetOutcome::Replaced))
+            && matches!(&now, Ok(Some(now)) if now.same_records(&recut)),
+        format!("a change of the cuts alone of {name} did not hold: {outcome:?}, {now:?}"),
+    );
+    if dns && matches!(outcome, Ok(SetOutcome::Replaced)) {
+        check(
+            served_kept(id, zone, name, recut.records().to_vec()).await,
+            format!("the name servers do not serve {name} with its new cuts"),
+        );
+    }
+
+    // 4. Deleted under the kept expectation.
+    let current = match now {
+        Ok(Some(now)) => now,
+        _ => after,
+    };
+    let deleted = settle_delete(
+        test,
+        "delete of the kept set",
+        client,
+        zone,
+        name,
+        RecordType::TXT,
+        DeleteOutcome::Deleted,
+        || client.delete_rrset(zone, name, RecordType::TXT, Expect::Matches(&current)),
+    )
+    .await;
+    let gone = client
+        .get_rrset(zone, name, RecordType::TXT)
+        .await
+        .inspect_err(note);
+    eprintln!("live: {test}: kept TXT: delete {name}: {deleted:?}, a read at once: {gone:?}");
+    check(
+        matches!(deleted, Ok(DeleteOutcome::Deleted)) && matches!(gone, Ok(None)),
+        format!("the delete of {name}: {deleted:?}, then {gone:?}"),
+    );
+    failed
+}
+
+/// Whether every authoritative name server of `zone` serves the TXT records `expected` at `name`
+/// exactly, string for string ([`dns_in`] in the kept reading), as a result instead of a panic.
+async fn served_kept(
+    id: ProviderId,
+    zone: &DomainName,
+    name: &DomainName,
+    expected: Vec<RecordData>,
+) -> bool {
+    let (zone, name) = (zone.clone(), name.clone());
+    tokio::spawn(async move {
+        dns_in(
+            id,
+            &zone,
+            &name,
+            RecordType::TXT,
+            Dns::Exact(expected),
+            TxtBoundaries::Kept,
+        )
+        .await;
+    })
+    .await
+    .is_ok()
 }

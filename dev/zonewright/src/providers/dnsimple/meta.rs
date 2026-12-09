@@ -140,7 +140,8 @@ const CAPABILITIES: Capabilities = Capabilities {
     // "DNSimple starts the serial at the zone's creation time … and adds one each time you
     // change a record" (support article "SOA records").
     soa_serial: SoaSerial::Provider,
-    // `PUT /:account/zones/:zone/ns_records` replaces the zone's NS records (Zone NS Records API,
-    // Public Beta; the client's `records.rs`).
+    // `PUT /:account/zones/:zone/ns_records`, "Update the NS records for a zone" (Zone NS Records
+    // API, Public Beta), unconditional; that it replaces the set is inferred and its answer is
+    // checked (the client's `records.rs` and `api.rs`).
     apex_ns: ApexNs::Writable,
 };

@@ -195,10 +195,10 @@ impl RecordData {
     /// cannot be read so is non-canonical data. Every other type as `from_provider`.
     ///
     /// [`TxtBoundaries::Kept`]: crate::TxtBoundaries::Kept
-    // The extension point of the clients that offer the kept reading (design section 2.4); no
-    // client offers it in this version yet, so every build allows it to be unused until one does.
+    // The extension point of the clients that offer the kept reading (design section 2.4): used
+    // by those of them that read provider text, unused in a build without any of them.
     #[cfg(feature = "__record_text")]
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "all-providers"), allow(dead_code))]
     pub(crate) fn from_provider_kept(
         rtype: RecordType,
         text: &str,

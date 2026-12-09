@@ -15,7 +15,7 @@
 //! | HTTPS, SVCB | `SvcPriority TargetName SvcParams`, no `keyNNNNN`         | strict parser            | canonical text, priority 0 to 32767      |
 //! | MX          | `priority domain-name`                                    | strict parser            | canonical text                           |
 //! | NAPTR       | `order preference "flags" "service" "regexp" replacement` | fields to wire data      | fields from wire data                    |
-//! | SOA         | two names and five numbers                                | strict parser            | `update_soa` only (`encode_soa`)         |
+//! | SOA         | two names and five numbers                                | strict parser            | no                                       |
 //! | SPF         | quoted strings, as TXT                                    | strings to wire data     | strings from wire data                   |
 //! | SRV         | `priority weight port domain-name`                        | strict parser            | canonical text                           |
 //! | SSHFP       | `algorithm hash-type fingerprint` (hex)                   | strict parser            | canonical text                           |
@@ -29,8 +29,8 @@
 //! (`Ds`, design decision 146) in the documented field order, so it is read by the strict parser
 //! and written as canonical text, like the types of the first group.
 //!
-//! SOA is never written through the record operations (design section 3.4); `update_soa` writes
-//! it as its canonical text (`encode_soa`, the module `soa.rs`).
+//! SOA is never written through the record operations (design section 3.4), and `update_soa` is
+//! not offered (the module `soa.rs`).
 //!
 //! Escapes. Route 53 writes a backslash followed by three digits as an octal code
 //! (`\three-digit octal code`, documented for TXT and NAPTR strings and for names), unlike the
@@ -121,18 +121,6 @@ fn read_plain(rtype: RecordType, text: &str) -> Option<RecordData> {
         return None;
     }
     RecordData::parse_provider(rtype, text, None).ok()
-}
-
-/// The SOA value `update_soa` writes: the canonical text (two absolute names and five
-/// numbers, the documented form), unless it holds a backslash escape.
-// Source: "Supported DNS record types", SOA: the host that created the record, the e-mail
-// address, the serial, the refresh, retry and expire times and the minimum TTL, separated by
-// spaces (the example `ns-2048.awsdns-64.net hostmaster.awsdns.com 1 1 1 1 60`).
-pub(super) fn encode_soa(data: &RecordData) -> Option<String> {
-    if !data.is_canonical() {
-        return None;
-    }
-    write_plain(data)
 }
 
 /// The canonical text, unless it holds a backslash escape.
@@ -629,16 +617,6 @@ mod tests {
             "ns.example.org. admin.example.org. 1 2 3 4 5",
         );
         assert_eq!(encode(RecordType::SOA, &soa), None);
-        // `update_soa` writes the canonical text, never one that needs an escape.
-        assert_eq!(
-            encode_soa(&soa).unwrap(),
-            "ns.example.org. admin.example.org. 1 2 3 4 5"
-        );
-        let escaped = data(
-            RecordType::SOA,
-            "ns.example.org. first\\.last.example.org. 1 2 3 4 5",
-        );
-        assert_eq!(encode_soa(&escaped), None);
         assert_eq!(
             encode(RecordType::A, &RecordData::non_canonical("odd")),
             None

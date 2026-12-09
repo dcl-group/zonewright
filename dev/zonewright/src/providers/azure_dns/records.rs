@@ -38,11 +38,12 @@
 //! … You can add more name servers to this NS record set … You can also modify the TTL and
 //! metadata for this record set. However, removing or modifying the prepopulated Azure DNS name
 //! servers isn't allowed." (Records, <https://learn.microsoft.com/en-us/azure/dns/dns-zones-records>;
-//! design section 3.6, `ApexNs::WritableKeepingProviderServers`). The read of that set also reads
-//! the zone (`GET …/dnsZones/{zone}`, its `properties.nameServers`, Zones Get), and a write of a
-//! set without every one of those servers is refused after the read and before any write
-//! (`Error::InvalidInput`). The record layer accepts the write only under `Expect::Matches`; the
-//! write is the conditional `PUT` of every record set (`If-Match`).
+//! design section 3.6, `ApexNs::WritableKeepingProviderServers`). A write of that set first reads
+//! the zone (`GET …/dnsZones/{zone}`, its `properties.nameServers`, Zones Get), after the read of
+//! the set and before the `PUT`, and a set without every one of those servers is refused there,
+//! before any write (`Error::InvalidInput`). A read of the set alone (`get_rrset`) sends only the
+//! `GET` of the record set, as in 0.4. The record layer accepts the write only under
+//! `Expect::Matches`; the write is the conditional `PUT` of every record set (`If-Match`).
 //!
 //! # Limits left to the service
 //!
@@ -108,15 +109,6 @@ fn found(rtype: RecordType, set: RecordSet) -> Result<Found<Value, RecordSet>, E
     })
 }
 
-/// What a read hands to the write. The zone name is the key of every path; for the NS record
-/// set at the apex the read also holds the name servers Azure DNS assigned to the zone.
-// `pub(crate)`: the `Context` of the client's `WholeSet` implementation, a crate-wide trait.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ReadContext {
-    /// The zone's `properties.nameServers` as NS data; `None` for every other record set.
-    assigned: Option<Vec<RecordData>>,
-}
-
 impl AzureDns {
     /// The name servers Azure DNS assigned to `zone` (Zones Get, `properties.nameServers`), as
     /// NS data. A zone the answer reports without them is an answer the client cannot use: the
@@ -152,29 +144,22 @@ impl WholeSet for AzureDns {
     /// The record object as the API returned it.
     type Handle = Value;
     type Snapshot = RecordSet;
-    type Context = ReadContext;
+    /// The zone name is the key of every path: nothing to carry.
+    type Context = ();
 
     async fn read(
         &self,
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-    ) -> Result<Current<Value, RecordSet, ReadContext>, Error> {
+    ) -> Result<Current<Value, RecordSet, ()>, Error> {
         let set = self.read_record_set(zone, name, &rtype.to_string()).await?;
         let found = match set {
             Some(set) if set.is_alias() => return Err(not_plain()),
             Some(set) => Some(found(rtype, set)?),
             None => None,
         };
-        let assigned = if rtype == RecordType::NS && name == zone {
-            Some(self.assigned_servers(zone).await?)
-        } else {
-            None
-        };
-        Ok(Current {
-            context: ReadContext { assigned },
-            found,
-        })
+        Ok(Current { context: (), found })
     }
 
     async fn write(
@@ -182,11 +167,17 @@ impl WholeSet for AzureDns {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-        _: &ReadContext,
+        _: &(),
         prior: Option<&RecordSet>,
         members: &[Member<'_, Value>],
         ttl: SetTtl,
     ) -> Result<(), Error> {
+        if rtype == RecordType::NS && name == zone {
+            // After the read of the set and before the `PUT`: the set keeps the name servers
+            // Azure DNS assigned to the zone, or nothing is written (module documentation).
+            let assigned = self.assigned_servers(zone).await?;
+            keeps_assigned(&assigned, members)?;
+        }
         let records = members
             .iter()
             .map(|member| match member {
@@ -220,22 +211,21 @@ impl WholeSet for AzureDns {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-        _: &ReadContext,
+        _: &(),
         prior: &RecordSet,
     ) -> Result<(), Error> {
         self.delete_record_set(zone, name, &rtype.to_string(), prior)
             .await
     }
 
-    /// A record set the client cannot write back whole is refused before the write, and so is
-    /// an apex NS record set without the name servers Azure DNS assigned to the zone (module
+    /// A record set the client cannot write back whole is refused before the write (module
     /// documentation).
     fn check_write(
         &self,
         _: &DomainName,
         _: &DomainName,
         _: RecordType,
-        context: &ReadContext,
+        _: &(),
         change: &WholeChange<'_, Value, RecordSet>,
     ) -> Result<(), Error> {
         if let WholeChange::Write {
@@ -245,25 +235,30 @@ impl WholeSet for AzureDns {
         {
             return Err(e);
         }
-        if let (Some(assigned), WholeChange::Write { members, .. }) = (&context.assigned, change) {
-            let kept = |server: &RecordData| {
-                members.iter().any(|member| match member {
-                    Member::Kept(record) | Member::Enabled(record) => &record.data == server,
-                    Member::Added(data) => *data == server,
-                })
-            };
-            if !assigned.iter().all(kept) {
-                return Err(Error::InvalidInput {
-                    detail: Detail::constant(
-                        "the NS rrset at the zone apex must keep the name servers Azure DNS \
-                         assigned to the zone: removing or modifying them isn't allowed",
-                    ),
-                    code: None,
-                    maybe_applied: false,
-                });
-            }
-        }
         Ok(())
+    }
+}
+
+/// An apex NS record set keeps every name server Azure DNS assigned to the zone: removing or
+/// modifying them isn't allowed (module documentation).
+fn keeps_assigned(assigned: &[RecordData], members: &[Member<'_, Value>]) -> Result<(), Error> {
+    let kept = |server: &RecordData| {
+        members.iter().any(|member| match member {
+            Member::Kept(record) | Member::Enabled(record) => &record.data == server,
+            Member::Added(data) => *data == server,
+        })
+    };
+    if assigned.iter().all(kept) {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput {
+            detail: Detail::constant(
+                "the NS rrset at the zone apex must keep the name servers Azure DNS assigned to \
+                 the zone: removing or modifying them isn't allowed",
+            ),
+            code: None,
+            maybe_applied: false,
+        })
     }
 }
 

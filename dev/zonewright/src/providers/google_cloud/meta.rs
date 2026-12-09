@@ -171,8 +171,9 @@ const CAPABILITIES: Capabilities = Capabilities {
     txt_boundaries: TxtBoundarySupport::NotKept,
     // The SOA is an rrset at the apex (design section 3.6; the supported record types page:
     // "You can modify the record as needed (for example, you can change the serial number ...)";
-    // the client's `soa.rs`). MNAME is not documented as changeable. No field depends on a
-    // plan.
+    // the client's `soa.rs`; the provider's CLI, `gcloud dns record-sets transaction`, writes it
+    // by deleting the SOA as read and adding the new one, as the client does). MNAME is not
+    // documented as changeable. No field depends on a plan.
     get_soa: true,
     update_soa: true,
     soa_fields: &[

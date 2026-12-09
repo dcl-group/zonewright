@@ -678,7 +678,8 @@ impl Control {
             .collect()
     }
 
-    /// The zone has staged record changes that no refresh has published.
+    /// The zone has staged changes that no refresh has published: of its records, or of its
+    /// SOA.
     pub fn pending(&self, zone: &str) -> bool {
         let inner = lock(&self.state);
         let of = |records: &[Record]| {
@@ -688,6 +689,7 @@ impl Control {
             list
         };
         of(&inner.staged) != of(&inner.live)
+            || inner.soa_staged.get(zone) != inner.soa_live.get(zone)
     }
 
     /// Adds a published record directly, as another writer that refreshed the zone would.

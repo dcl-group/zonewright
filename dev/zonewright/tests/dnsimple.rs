@@ -4586,6 +4586,22 @@ async fn dnsimple_apex_ns_replace() {
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
     assert_eq!(mock.log().count(Some("PUT"), NS_RECORDS), 0);
+    // A set of other names with a TTL of its own: every record a create, each with that TTL,
+    // which the request cannot carry; refused after the read, before any write.
+    let disjoint = rr(
+        "example.org",
+        RecordType::NS,
+        Some(60),
+        &["ns.a.example.net.", "ns.b.example.net."],
+    );
+    mock.log().clear();
+    let err = client
+        .set_rrset(&zone(), &disjoint, Expect::Matches(&now))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert_eq!(mock.log().count(Some("PUT"), NS_RECORDS), 0);
+    assert_eq!(writes(&mock), 0);
     // `Any`, `Absent` and a delete: before any request.
     mock.log().clear();
     for expect in [Expect::Any, Expect::Absent] {
@@ -4608,6 +4624,24 @@ async fn dnsimple_apex_ns_replace() {
     assert_eq!(err.kind(), ErrorKind::Rejected, "{err:?}");
     assert_eq!(stored(&mock, "example.org", "NS").len(), 3);
     mock.control().set_ns_records_refusal(None);
+
+    // An answer that lists other NS records than the names sent (the endpoint added to the set
+    // instead of replacing it): `Protocol`, possibly applied.
+    let added = serde_json::json!({"data": [
+        {"type": "NS", "name": "", "content": "ns1.dnsimple-edge.test"},
+        {"type": "NS", "name": "", "content": "ns2.dnsimple-edge.test"},
+        {"type": "NS", "name": "", "content": "ns.other.example.net"},
+        {"type": "NS", "name": "", "content": "ns.foreign.example.net"},
+    ]});
+    mock.faults()
+        .push(Fault::on("PUT", NS_RECORDS).respond(200, added.to_string()));
+    let err = client
+        .set_rrset(&zone(), &read, Expect::Matches(&now))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Protocol, "{err:?}");
+    assert!(err.maybe_applied(), "{err:?}");
+    assert_eq!(stored(&mock, "example.org", "NS").len(), 3);
     assert_eq!(
         client
             .set_rrset(&zone(), &read, Expect::Matches(&now))

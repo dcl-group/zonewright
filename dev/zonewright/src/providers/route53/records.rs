@@ -52,15 +52,17 @@
 //!
 //! # The zone apex
 //!
-//! SOA is never written through the record operations (design section 3.4); `update_soa` writes
-//! it through the same kind of batch (`soa.rs`). The NS rrset at the zone's name is written like
-//! any other rrset, under `Expect::Matches` only (the record layer's gate, `ApexNs::Writable`):
-//! one batch with the `DELETE` of the set as read and the `CREATE` of the new one, so the zone
-//! never lacks it.
-// Source: Developer Guide, "NS and SOA records that Amazon Route 53 creates for a public hosted
-// zone": "Except in rare circumstances, we recommend that you don't add, change, or delete name
-// servers in this record" (allowed, discouraged); `ChangeResourceRecordSets` names no exception
-// for the NS record set at the apex.
+//! SOA is never written through the record operations (design section 3.4), and `update_soa` is
+//! not offered (`soa.rs`). The NS rrset at the zone's name is read like any other rrset and not
+//! written (`ApexNs::NotWritable`: the record layer refuses a write before any request). The
+//! Developer Guide allows a change and discourages it ("Except in rare circumstances, we
+//! recommend that you don't add, change, or delete name servers in this record", "NS and SOA
+//! records that Amazon Route 53 creates for a public hosted zone"), but names no API action for
+//! it, and "Deleting records" says "You can't delete the records that have a value of NS or SOA
+//! for Type", which speaks against the conditional `DELETE` and `CREATE` of every other rrset;
+//! the provider's Terraform resource uses an `UPSERT`, which is not conditional, so
+//! `Expect::Matches` would hold only within this process. A live run decides (design section
+//! 13.4, item 48; `soa.rs`).
 
 use crate::error::Error;
 use crate::id::ProviderId;

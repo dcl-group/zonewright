@@ -397,6 +397,10 @@ pub struct Capabilities {
     /// The fields `update_soa` can change; empty exactly where `update_soa` is false. A named
     /// field outside the list is [`Error::Unsupported`](crate::Error::Unsupported) with the
     /// part [`OperationPart::SoaField`](crate::OperationPart::SoaField) before any request.
+    /// Where one member of the provider's API sets two fields at once, both are listed and an
+    /// update names both, with one value, or neither (Gcore and DigitalOcean: MINIMUM and the
+    /// TTL); one of them named alone is [`Error::InvalidInput`](crate::Error::InvalidInput)
+    /// before any request, as the client's documentation states.
     pub soa_fields: &'static [SoaField],
     /// The fields of `soa_fields` the provider takes only on some plans of an account. A write
     /// of such a field that the account's plan does not allow is refused by the provider

@@ -16,7 +16,7 @@ use crate::meta::{
     ApexNs, Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
     SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet, ValueGuarantee,
 };
-use crate::record::{RecordType, SoaField};
+use crate::record::RecordType;
 
 /// The metadata of Route 53.
 pub(crate) static META: ProviderMeta = ProviderMeta {
@@ -173,27 +173,20 @@ const CAPABILITIES: Capabilities = Capabilities {
     // Never observed at the live API (design section 2.6): the first live run decides.
     txt_boundaries: TxtBoundarySupport::NotKept,
     // The SOA is a record set (design section 3.6; Developer Guide, "NS and SOA records that
-    // Amazon Route 53 creates for a public hosted zone", and the client's `soa.rs`). Every field
-    // but MNAME ("The Route 53 name server that created the SOA record"): "one option is to
-    // change the TTL for the SOA record, the minimum TTL in the SOA record (this value), or
-    // both"; the serial "you can add to whenever you update a record". No field depends on a
-    // plan.
+    // Amazon Route 53 creates for a public hosted zone", and the client's `soa.rs`): read.
+    // Neither it nor the apex NS rrset is written. No AWS document names an API action that
+    // changes either: the Developer Guide shows only the console's "Edit", and says "You can't
+    // delete the records that have a value of NS or SOA for Type" ("Deleting records"), which
+    // speaks against the conditional `DELETE` and `CREATE` every other rrset is written with.
+    // The provider's Terraform resource changes both by an `UPSERT`, which is not conditional,
+    // so neither `Expect::Matches` of the apex NS rrset (design section 3.4) nor the read the
+    // SOA layer's write rests on would hold beyond this process under `Preconditions::Atomic`.
+    // Withheld until a live run decides (design section 13.4, item 48).
     get_soa: true,
-    update_soa: true,
-    soa_fields: &[
-        SoaField::Rname,
-        SoaField::Serial,
-        SoaField::Refresh,
-        SoaField::Retry,
-        SoaField::Expire,
-        SoaField::Minimum,
-        SoaField::Ttl,
-    ],
+    update_soa: false,
+    soa_fields: &[],
     soa_fields_by_plan: &[],
     // The same page: "Route 53 doesn't change the number on its own."
     soa_serial: SoaSerial::Application,
-    // The same page: "Except in rare circumstances, we recommend that you don't add, change, or
-    // delete name servers in this record" (allowed, discouraged); the API names no exception
-    // for it (design section 3.6).
-    apex_ns: ApexNs::Writable,
+    apex_ns: ApexNs::NotWritable,
 };

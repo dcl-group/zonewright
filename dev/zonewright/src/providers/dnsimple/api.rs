@@ -475,12 +475,17 @@ impl Api {
         Ok(Written::Done)
     }
 
-    /// Replaces the zone's NS records with one per name of `names` (host names without the
+    /// Asks for the zone's NS records to be one per name of `names` (host names without the
     /// trailing dot). Sent once, as every write but a delete by identifier (design section 5.3).
     /// A refusal is an error with the provider's message: `400` "if the NS records cannot be set
     /// for the zone", `402` "if the account has outstanding payments", `404` "if the zone or name
     /// server sets are not in the account", `412` "if the account doesn't have access to the name
     /// server sets feature".
+    ///
+    /// That the call replaces the set, rather than adding to it, is not stated: the reference says
+    /// "Update the NS records for a zone". The answer is checked instead: the NS records it lists
+    /// must be exactly `names` (letter case and a trailing dot aside), or the result is
+    /// `Error::Protocol` with `maybe_applied` true.
     // Source: NS records, "Update zone NS records": `PUT /:account/zones/:zone/ns_records`, input
     // `ns_names` ("A list of name server names as strings") and `ns_set_ids` (not sent: the
     // client names the servers); "Responds with HTTP 200, including the zone's NS records".
@@ -494,10 +499,15 @@ impl Api {
             ns_names: &'a [String],
         }
         #[derive(Deserialize)]
+        struct Listed {
+            #[serde(default, rename = "type")]
+            rtype: Option<String>,
+            #[serde(default)]
+            content: Option<String>,
+        }
+        #[derive(Deserialize)]
         struct Updated {
-            // Only the presence of the record list is checked.
-            #[serde(rename = "data")]
-            _records: Vec<serde::de::IgnoredAny>,
+            data: Vec<Listed>,
         }
         let url = self.zone_url(zone).await?.path("/ns_records").build()?;
         let response = self
@@ -507,8 +517,24 @@ impl Api {
         if !response.is_success() {
             return Err(self.refusal(&response));
         }
-        let _: Updated = response
+        let updated: Updated = response
             .json("the provider's answer to the NS records update is not in the expected form")?;
+        let host = |name: &str| name.trim_end_matches('.').to_ascii_lowercase();
+        let mut answered: Vec<String> = updated
+            .data
+            .iter()
+            .filter(|record| record.rtype.as_deref().is_none_or(|t| t == "NS"))
+            .map(|record| record.content.as_deref().map(host))
+            .collect::<Option<_>>()
+            .ok_or_else(changed_otherwise)?;
+        let mut sent: Vec<String> = names.iter().map(|name| host(name)).collect();
+        answered.sort();
+        answered.dedup();
+        sent.sort();
+        sent.dedup();
+        if answered != sent {
+            return Err(changed_otherwise());
+        }
         Ok(())
     }
 
@@ -714,6 +740,18 @@ pub(super) fn normalize_name(stated: &str, zone: &DomainName) -> Option<DomainNa
         return None;
     }
     DomainName::parse(&format!("{stated}.{}", zone.as_str())).ok()
+}
+
+/// The answer to the NS records update lists other NS records than the write sent: the set at
+/// the provider is not the one asked for (`Api::set_ns_records`).
+fn changed_otherwise() -> Error {
+    Error::Protocol {
+        detail: Detail::constant(
+            "the provider's answer to the NS records update lists other name servers than the \
+             write sent; the NS records at the zone apex may have been changed otherwise",
+        ),
+        maybe_applied: true,
+    }
 }
 
 /// The name as a request states it: relative to the zone, `""` for the apex.

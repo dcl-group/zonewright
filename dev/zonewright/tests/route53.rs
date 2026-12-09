@@ -17,8 +17,8 @@ use secrecy::SecretString;
 use zonewright::providers::route53::{Route53, Route53Config, Route53Credentials};
 use zonewright::{
     AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
-    Operation, OperationPart, Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet,
-    RrsetTtl, SetOutcome, SkipReason, Soa, SoaField, SoaFields, TargetName, Ttl, Txt,
+    Operation, Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl,
+    SetOutcome, SkipReason, Soa, SoaFields, Ttl, Txt,
 };
 use zonewright_mock::axum::http::{Method, StatusCode};
 use zonewright_mock::axum::response::IntoResponse as _;
@@ -2718,13 +2718,21 @@ async fn route53_protected_sets_send_nothing() {
         .set_rrset(&zone(), &ns, Expect::Any)
         .await
         .unwrap_err();
-    // The apex NS set is writable at Route 53 since 0.5, under `Expect::Matches` only.
-    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    // Unsupported since 0.5 (design section 3.4), `InvalidInput` before.
+    assert_eq!(
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::ApexNs),
+        "{e:?}"
+    );
     let e = client
         .set_rrset(&zone(), &ns, Expect::Absent)
         .await
         .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(
+        e.unsupported_part(),
+        Some(zonewright::OperationPart::ApexNs),
+        "{e:?}"
+    );
     let e = client
         .delete_rrset(&zone(), &zone(), RecordType::NS, Expect::Any)
         .await
@@ -3461,17 +3469,6 @@ fn seed_soa() -> SoaFields {
     )
 }
 
-/// The SOA value the mock holds for `example.org.`, and its TTL.
-fn mock_soa(mock: &Route53Mock) -> (u64, Vec<String>) {
-    let set = mock
-        .control()
-        .rrsets()
-        .into_iter()
-        .find(|r| r.zone_id == ZID && r.name == "example.org." && r.rtype == "SOA")
-        .unwrap();
-    (set.ttl, set.values)
-}
-
 /// `get_soa` reports the seven fields and the TTL of the SOA record set with one read; a zone
 /// without an SOA record set, or with one the client cannot read, is `Protocol`.
 #[tokio::test]
@@ -3494,340 +3491,57 @@ async fn route53_get_soa() {
     assert_eq!(writes(&mock), 0);
 }
 
-/// Each offered field is changed by one batch that deletes the SOA record set as read and
-/// creates the new one; the other fields and the serial as read are written back; a repeat is
-/// `Unchanged` without a write.
+/// `update_soa` and a write of the NS rrset at the apex are not offered (no source names the API
+/// action that changes either, and the one the provider's Terraform resource uses is not
+/// conditional; the client's `soa.rs`): every update and every apex NS write is `Unsupported`
+/// before any request, and a delete of the apex NS rrset is `InvalidInput`. Both still read.
 #[tokio::test]
-async fn route53_update_soa_fields() {
+async fn route53_update_soa_and_apex_ns_are_not_offered() {
     let (mock, client) = setup().await;
     let caps = ProviderId::Route53.meta().capabilities;
-    let updates = [
-        (
-            SoaField::Rname,
-            SoaFields {
-                rname: Some(TargetName::parse("dns-admin.example.org.").unwrap()),
-                ..SoaFields::default()
-            },
-        ),
-        (
-            SoaField::Serial,
-            SoaFields {
-                serial: Some(2_026_120_901),
-                ..SoaFields::default()
-            },
-        ),
-        (
-            SoaField::Refresh,
-            SoaFields {
-                refresh: Some(3600),
-                ..SoaFields::default()
-            },
-        ),
-        (
-            SoaField::Retry,
-            SoaFields {
-                retry: Some(600),
-                ..SoaFields::default()
-            },
-        ),
-        (
-            SoaField::Expire,
-            SoaFields {
-                expire: Some(604_800),
-                ..SoaFields::default()
-            },
-        ),
-        (
-            SoaField::Minimum,
-            SoaFields {
-                minimum: Some(300),
-                ..SoaFields::default()
-            },
-        ),
-        (
-            SoaField::Ttl,
-            SoaFields {
-                ttl: Some(RrsetTtl::from_secs(60).unwrap()),
-                ..SoaFields::default()
-            },
-        ),
-    ];
-    assert_eq!(
-        updates.iter().map(|(field, _)| *field).collect::<Vec<_>>(),
-        caps.soa_fields
-    );
-    let mut expected = seed_soa();
-    for (field, update) in &updates {
-        let (old_ttl, old_values) = mock_soa(&mock);
-        let before = writes(&mock);
-        assert_eq!(
-            client.update_soa(&zone(), update).await.unwrap(),
-            SetOutcome::Replaced,
-            "{field}"
-        );
-        assert_eq!(writes(&mock), before + 1, "{field}");
-        expected = SoaFields {
-            mname: update.mname.clone().or(expected.mname),
-            rname: update.rname.clone().or(expected.rname),
-            serial: update.serial.or(expected.serial),
-            refresh: update.refresh.or(expected.refresh),
-            retry: update.retry.or(expected.retry),
-            expire: update.expire.or(expected.expire),
-            minimum: update.minimum.or(expected.minimum),
-            ttl: update.ttl.or(expected.ttl),
-        };
-        assert_eq!(client.get_soa(&zone()).await.unwrap(), expected, "{field}");
-        let batch = mock.control().batches().pop().unwrap();
-        let delete = format!(
-            "<Action>DELETE</Action><ResourceRecordSet><Name>example.org.</Name><Type>SOA</Type>\
-             <TTL>{old_ttl}</TTL><ResourceRecords><ResourceRecord><Value>{}</Value>",
-            old_values[0]
-        );
-        assert!(batch.contains(&delete), "{field}: {batch}");
-        let (new_ttl, new_values) = mock_soa(&mock);
-        let create = format!(
-            "<Action>CREATE</Action><ResourceRecordSet><Name>example.org.</Name><Type>SOA</Type>\
-             <TTL>{new_ttl}</TTL><ResourceRecords><ResourceRecord><Value>{}</Value>",
-            new_values[0]
-        );
-        assert!(batch.contains(&create), "{field}: {batch}");
-        assert_eq!(
-            client.update_soa(&zone(), update).await.unwrap(),
-            SetOutcome::Unchanged,
-            "{field}"
-        );
-        assert_eq!(writes(&mock), before + 1, "{field}");
-    }
-    assert_eq!(
-        mock_soa(&mock),
-        (
-            60,
-            vec![
-                "ns-1.awsdns-00.test. dns-admin.example.org. 2026120901 3600 600 604800 300".into()
-            ]
-        )
-    );
-    // Several fields in one update: one batch.
-    let before = writes(&mock);
-    let both = SoaFields {
-        refresh: Some(7200),
-        minimum: Some(60),
-        ..SoaFields::default()
-    };
-    assert_eq!(
-        client.update_soa(&zone(), &both).await.unwrap(),
-        SetOutcome::Replaced
-    );
-    assert_eq!(writes(&mock), before + 1);
-    // Another writer changed the SOA between the read and the write: the batch's `DELETE` fails,
-    // and the update runs once more from a fresh read.
-    let control = mock.control().clone();
-    mock.faults().push(Fault::on("POST", CHANGE).run(move || {
-        control.insert_rrset(
-            ZID,
-            "example.org",
-            "SOA",
-            60,
-            &["ns-1.awsdns-00.test. other.example.org. 2026120902 7200 600 604800 60"],
-        );
-    }));
-    let retry = SoaFields {
-        retry: Some(1200),
-        ..SoaFields::default()
-    };
-    assert_eq!(
-        client.update_soa(&zone(), &retry).await.unwrap(),
-        SetOutcome::Replaced
-    );
-    assert_eq!(
-        mock_soa(&mock).1,
-        ["ns-1.awsdns-00.test. other.example.org. 2026120902 7200 1200 604800 60"]
-    );
-}
-
-/// What `update_soa` refuses: an unoffered field, an empty update, the provider's default as
-/// the TTL, an RNAME that needs an escape and a TTL outside the range before any request; a
-/// serial that does not follow the one read after the read, with nothing written.
-#[tokio::test]
-async fn route53_update_soa_refusals() {
-    let (mock, client) = setup().await;
-    let mname = SoaFields {
-        mname: Some(TargetName::parse("ns.example.net.").unwrap()),
-        ..SoaFields::default()
-    };
-    let e = client.update_soa(&zone(), &mname).await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
-    assert_eq!(
-        e.unsupported_part(),
-        Some(OperationPart::SoaField(SoaField::Mname))
-    );
-    for (what, update) in [
-        ("empty", SoaFields::default()),
-        (
-            "the provider's default",
-            SoaFields {
-                ttl: Some(RrsetTtl::ProviderDefault),
-                ..SoaFields::default()
-            },
-        ),
-        (
-            "an escaped RNAME",
-            SoaFields {
-                rname: Some(TargetName::parse("first\\.last.example.org.").unwrap()),
-                ..SoaFields::default()
-            },
-        ),
-    ] {
-        let e = client.update_soa(&zone(), &update).await.unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{what}: {e:?}");
-    }
-    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
-    // The serial: smaller is refused after the read, equal is no change.
-    let smaller = SoaFields {
-        serial: Some(0),
-        ..SoaFields::default()
-    };
-    let e = client.update_soa(&zone(), &smaller).await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
-    let equal = SoaFields {
-        serial: Some(1),
-        ..SoaFields::default()
-    };
-    assert_eq!(
-        client.update_soa(&zone(), &equal).await.unwrap(),
-        SetOutcome::Unchanged
-    );
-    assert_eq!(writes(&mock), 0);
-    assert_eq!(mock_soa(&mock).1, [SEED_SOA]);
-}
-
-/// A batch the provider answers as applied while the SOA keeps its old value is found by the
-/// read after the write: `Rejected`, which may have been applied.
-#[tokio::test]
-async fn route53_update_soa_read_back() {
-    let (mock, client) = setup().await;
-    mock.faults().push(Fault::on("POST", CHANGE).respond(
-        200,
-        format!(
-            "<?xml version=\"1.0\"?>\n<ChangeResourceRecordSetsResponse xmlns=\"{XMLNS}\">\
-             <ChangeInfo><Id>/change/CIGNORED</Id><Status>INSYNC</Status>\
-             <SubmittedAt>2026-01-01T00:00:00.000Z</SubmittedAt></ChangeInfo>\
-             </ChangeResourceRecordSetsResponse>"
-        ),
-    ));
+    assert!(caps.get_soa && !caps.update_soa && caps.soa_fields.is_empty());
+    assert!(!caps.apex_ns.is_writable());
     let update = SoaFields {
         minimum: Some(300),
         ..SoaFields::default()
     };
     let e = client.update_soa(&zone(), &update).await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
-    assert!(e.maybe_applied(), "{e:?}");
-    assert_eq!(writes(&mock), 1);
-    assert_eq!(mock_soa(&mock).1, [SEED_SOA]);
-}
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 
-/// The NS rrset at the apex is replaced under `Expect::Matches` only, by one batch that deletes
-/// the set as read and creates the new one; `Any`, `Absent` and a delete are refused before any
-/// request, and an expectation that does not hold writes nothing.
-#[tokio::test]
-async fn route53_apex_ns_replace() {
-    let (mock, client) = setup().await;
     let original = client
         .get_rrset(&zone(), &zone(), RecordType::NS)
         .await
         .unwrap()
         .unwrap();
-    let wanted = rrset(
-        "example.org",
+    let reads = mock.log().len();
+    let wider = RrSet::new(
+        zone(),
         RecordType::NS,
-        None,
-        &[
-            "ns-1.awsdns-00.test.",
-            "ns-2.awsdns-00.test.",
-            "ns-zw.example.net.",
-        ],
-    );
-    mock.log().clear();
-    for expect in [Expect::Any, Expect::Absent] {
-        let e = client
-            .set_rrset(&zone(), &wanted, expect)
-            .await
-            .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+        original.ttl(),
+        original.records().iter().cloned().chain([RecordData::parse(
+            RecordType::NS,
+            "ns.example.net.",
+        )
+        .unwrap()]),
+    )
+    .unwrap();
+    for expect in [Expect::Matches(&original), Expect::Any] {
+        let e = client.set_rrset(&zone(), &wider, expect).await.unwrap_err();
+        assert_eq!(
+            e.unsupported_part(),
+            Some(zonewright::OperationPart::ApexNs),
+            "{e:?}"
+        );
     }
     let e = client
         .delete_rrset(&zone(), &zone(), RecordType::NS, Expect::Matches(&original))
         .await
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
-    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
-
-    let e = client
-        .set_rrset(&zone(), &wanted, Expect::Matches(&wanted))
-        .await
-        .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::PreconditionFailed, "{e:?}");
+    assert_eq!(mock.log().len(), reads);
     assert_eq!(writes(&mock), 0);
-
-    assert_eq!(
-        client
-            .set_rrset(&zone(), &wanted, Expect::Matches(&original))
-            .await
-            .unwrap(),
-        SetOutcome::Replaced
-    );
-    assert_eq!(writes(&mock), 1);
-    let batch = mock.control().batches().pop().unwrap();
-    assert!(
-        batch.contains(
-            "<Action>DELETE</Action><ResourceRecordSet><Name>example.org.</Name><Type>NS</Type>\
-             <TTL>172800</TTL>"
-        ),
-        "{batch}"
-    );
-    assert!(
-        batch.contains(
-            "<Action>CREATE</Action><ResourceRecordSet><Name>example.org.</Name><Type>NS</Type>\
-             <TTL>172800</TTL>"
-        ),
-        "{batch}"
-    );
-    let read = client
-        .get_rrset(&zone(), &zone(), RecordType::NS)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(read.same_records(&wanted), "{read:?}");
-    assert_eq!(
-        client
-            .set_rrset(&zone(), &wanted, Expect::Matches(&read))
-            .await
-            .unwrap(),
-        SetOutcome::Unchanged
-    );
-    assert_eq!(
-        client
-            .set_rrset(&zone(), &original, Expect::Matches(&read))
-            .await
-            .unwrap(),
-        SetOutcome::Replaced
-    );
-    assert_eq!(writes(&mock), 2);
-    let back = client
-        .get_rrset(&zone(), &zone(), RecordType::NS)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(back, original);
-}
-
-/// The steps of the apex test against the mock (`common::apex::twin`), and the restore of the
-/// live test after a body that stopped half-way.
-#[tokio::test]
-async fn route53_apex_steps_hold_against_the_mock() {
-    let (mock, client) = setup().await;
-    let log = mock.log().clone();
-    common::apex::twin(&client, &zone(), move || log.len()).await;
+    assert_eq!(client.get_soa(&zone()).await.unwrap(), seed_soa());
 }
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
@@ -3840,23 +3554,6 @@ async fn route53_apex_steps_hold_against_the_mock() {
 #[ignore = "live API: run only by the maintainer"]
 async fn live_route53_read_only() {
     common::live::read_only(ProviderId::Route53).await;
-}
-
-/// The apex test in the throwaway zone the maintainer names in `ZONEWRIGHT_LIVE_ROUTE53_APEX_ZONE`
-/// (`common::live::apex`): refused when it equals, contains or lies within the zone of the series,
-/// or when the public DNS delegates it; the steps of `common::apex::apex_steps`; everything they
-/// changed put back afterwards, also when the body failed. The SOA fields RNAME, the serial,
-/// REFRESH, RETRY, EXPIRE, MINIMUM and the TTL, and the apex NS rrset; whether Route 53 takes a
-/// `DELETE` of the SOA as read and a `CREATE` of the new one in one change batch is what the first
-/// run shows (design section 3.7). No run exists: about 40 requests, a few minutes for the changes
-/// to become `INSYNC` (an estimate).
-///
-/// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`, section
-/// 4, rule 5).
-#[tokio::test]
-#[ignore = "live API: run only by the maintainer"]
-async fn live_route53_apex() {
-    common::live::apex(ProviderId::Route53).await;
 }
 
 /// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL, 0 and

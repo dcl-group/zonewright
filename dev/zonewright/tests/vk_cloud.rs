@@ -3668,6 +3668,9 @@ async fn vk_cloud_update_soa_refusals() {
         "we\\032ird.example.org.",
         "a\\@b.example.org.",
         "a.b.",
+        // A domain label outside the host-name rule (`admin@ex@ample.org` would be sent).
+        "admin.ex\\@ample.org.",
+        "admin.ex_ample.org.",
     ] {
         let e = client
             .update_soa(&zone(), &rname_update(rname))

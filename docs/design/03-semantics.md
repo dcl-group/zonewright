@@ -800,9 +800,9 @@ trait a client implements (`SoaBackend`: `read_soa`, `write_soa`, optionally `ch
    serialize the update with writes at other names, which a provider can count as changes of the
    zone, and the serial as read, sent back, would undo the advance they made (the review of the
    core, 2026-12-09). A provider whose request requires a serial says so, with its source. A
-   conditional write (Azure `If-Match`, the old SOA in a Route 53, Google or Yandex Cloud change, an
-   RFC 2136 prerequisite) is conditional on what was read; at such a provider a write refused as
-   changed runs once more from the read, after a safe point, as in the record layer.
+   conditional write (Azure `If-Match`, the old SOA in a Google or Yandex Cloud change, an RFC 2136
+   prerequisite) is conditional on what was read; at such a provider a write refused as changed runs
+   once more from the read, after a safe point, as in the record layer.
 5. The read after the write: a named field that does not have its value is `Error::Rejected` with
    `maybe_applied` true and a detail naming the field, so a provider that answers success and keeps
    another value (a plan can make it do that) is found; a field the provider no longer reports is

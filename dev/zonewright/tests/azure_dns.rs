@@ -5018,17 +5018,21 @@ async fn azure_dns_update_soa_read_back() {
 
 /// The apex NS record set under `Expect::Matches`: a name server added and removed again, each
 /// one conditional `PUT` after the read of the record set and of the zone's `nameServers`; a set
-/// without one of the zone's name servers is refused after the read, before any write; `Any`,
-/// `Absent` and a delete before any request.
+/// without one of the zone's name servers is refused after those reads, before any write; `Any`,
+/// `Absent` and a delete before any request. A read of the set alone (`get_rrset`) sends one
+/// request, the `GET` of the record set, as in 0.4: the zone is read by a write only.
 #[tokio::test]
 async fn azure_dns_apex_ns_replace() {
     let (mock, client) = setup().await;
+    mock.log().clear();
     let read = client
         .get_rrset(&zone(), &zone(), RecordType::NS)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(read.records().len(), 4);
+    assert_eq!(mock.log().count(Some("GET"), NS_SET), 1);
+    assert_eq!(mock.log().count(Some("GET"), ZONE), 0);
     let mut wider: Vec<RecordData> = read.records().to_vec();
     wider.push(rd(RecordType::NS, "ns.other.example.net."));
     let wider = RrSet::new(zone(), RecordType::NS, read.ttl(), wider).unwrap();
@@ -5083,6 +5087,7 @@ async fn azure_dns_apex_ns_replace() {
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
     assert_eq!(writes(&mock), 0);
+    assert_eq!(mock.log().count(Some("GET"), ZONE), 1);
     // `Any`, `Absent` and a delete: before any request.
     mock.log().clear();
     for expect in [Expect::Any, Expect::Absent] {

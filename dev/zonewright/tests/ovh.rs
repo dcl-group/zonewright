@@ -3219,6 +3219,31 @@ async fn ovh_update_soa_fields() {
     );
 }
 
+/// The mock's `pending` sees an SOA that is stored and not published (so that a stop test that
+/// asserts nothing is left unpublished is not blind to the SOA): when the refresh after the `PUT`
+/// arrives, the zone is pending with no record changed; after the call it is not.
+#[tokio::test]
+async fn ovh_update_soa_left_staged_is_pending() {
+    let (mock, client) = setup().await;
+    seed_soa(&mock);
+    assert!(!mock.control().pending("example.org"));
+    let hook = mock.control().clone();
+    mock.faults().push(Fault::on("POST", REFRESH).run(move || {
+        assert!(hook.pending("example.org"));
+        assert_ne!(hook.soa("example.org"), hook.published_soa("example.org"));
+    }));
+    let update = SoaFields {
+        refresh: Some(7200),
+        ..SoaFields::default()
+    };
+    assert_eq!(
+        client.update_soa(&zone(), &update).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(mock.faults().pending(), 0, "the refresh came");
+    assert!(!mock.control().pending("example.org"));
+}
+
 /// Refused before any request: RETRY, RNAME and the TTL (not offered), an empty update, the root
 /// or a name with an escaped octet as the primary server. After the read and before any write: a
 /// serial that does not follow the one read. A refusal of the write is `Rejected` with the

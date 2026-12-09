@@ -2555,15 +2555,40 @@ async fn live_gandi_read_only() {
 /// (`common::live::apex`): refused when it equals, contains or lies within the zone of the series,
 /// or when the public DNS delegates it; the steps of `common::apex::apex_steps`; everything they
 /// changed put back afterwards, also when the body failed. The apex NS rrset widened by a name
-/// server outside the zone and put back; where the zone has no NS records at `@`, the set read is
-/// the three default servers (`GET …/nameservers`) and the test leaves them as NS records at `@`.
-/// The SOA is not offered (NOT APPLICABLE). No run exists: about 15 requests (an estimate).
+/// server outside the zone and put back. The SOA is not offered (NOT APPLICABLE). No run exists:
+/// about 15 requests (an estimate).
+///
+/// A zone without NS records at `@` (the listing holds no NS rrset at the apex) reads as the
+/// three default servers (`GET …/nameservers`), and a write there would leave them as NS records
+/// at `@`, which the client cannot delete (an apex NS delete is refused): a live test removes
+/// everything it created, so in such a zone nothing is written, and the apex NS write is NOT
+/// COVERED. The listing is the only request then.
 ///
 /// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`, section
 /// 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_gandi_apex() {
+    const TEST: &str = "apex";
+    let (client, zone) = common::live::apex_client(ProviderId::Gandi).await;
+    let listing = match client.list_rrsets(&zone).await {
+        Ok(listing) => listing,
+        Err(e) => {
+            common::live::note(&e);
+            panic!("live: {TEST}: the listing of {zone}: {e:?}");
+        }
+    };
+    let explicit = listing
+        .rrsets
+        .iter()
+        .any(|set| set.rtype() == RecordType::NS && set.name() == &zone);
+    if !explicit {
+        eprintln!(
+            "live: {TEST}: NOT COVERED: {zone} has no NS records at `@`; a write of the apex NS \
+             rrset would leave records there that the client cannot delete, so nothing is written"
+        );
+        return;
+    }
     common::live::apex(ProviderId::Gandi).await;
 }
 

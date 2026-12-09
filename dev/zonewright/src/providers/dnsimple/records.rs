@@ -37,12 +37,17 @@
 //! layer reads them as any rrset (the system records of the listing), accepts the write only
 //! under `Expect::Matches` and computes its plan; [`PerRecord::check_plan`] turns that plan into
 //! the list of names the set is to hold, and the first request of the plan sends that list in
-//! one `PUT`; the plan's other requests send nothing. The endpoint takes names only: a plan that
-//! changes the TTL of a record, or creates one with a TTL other than the records read, is
-//! refused before any request (`Error::InvalidInput`). Whether the records the endpoint creates
-//! come back as system records, and with which TTL, is not documented (the answer's example
-//! shows system records of TTL 3600); a refusal (`400`, `402` outstanding payments, `404`, `412`
-//! without the name server sets feature) is `Error::Rejected` with the provider's message.
+//! one `PUT`; the plan's other requests send nothing. The `PUT` is not conditional: an NS record
+//! another writer adds after the read is dropped. That it replaces the set is inferred ("Update
+//! the NS records for a zone"); its answer lists the zone's NS records, and a list other than the
+//! names sent is `Error::Protocol` with `maybe_applied` true (`api::Api::set_ns_records`). The
+//! endpoint takes names only: a plan that changes the TTL of a record, or creates one with a TTL
+//! other than the records read, is refused before any request (`Error::InvalidInput`). Whether
+//! the records the endpoint creates come back as system records, and with which TTL, is not
+//! documented (the answer's example shows system records of TTL 3600); a refusal (`400`, `402`
+//! outstanding payments, `404`, `412` "if the account doesn't have access to the name server sets
+//! feature", which the documentation does not tie to `ns_names` or `ns_set_ids`) is
+//! `Error::Rejected` with the provider's message.
 //! - A record with `regions` other than none or exactly `global` is published only in some
 //!   regions (Records, "Record Regions"; see `api::Record::is_global`): the name then has no
 //!   one set of values. A read of such a name and type is `Error::Rejected` and writes nothing,

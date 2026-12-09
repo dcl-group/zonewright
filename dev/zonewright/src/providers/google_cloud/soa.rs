@@ -12,7 +12,16 @@
 //! be changed, nor who changes the serial when records change (`SoaSerial::Unknown`). The error
 //! messages page (<https://docs.cloud.google.com/dns/docs/error-messages>) names
 //! `invalidZoneApex`: "a zone must contain exactly one resource record set of a certain type at
-//! the apex", which a change that deletes the SOA as read and adds the new one keeps.
+//! the apex", which a change that deletes the SOA as read and adds the new one keeps. The
+//! provider's own CLI writes the SOA in that very form: `gcloud dns record-sets transaction`
+//! adds to every transaction the deletion of the SOA as read and the addition of the SOA with
+//! the serial plus one, unless `--skip-soa-update` is given (the review of 0.5.0, N6), which is
+//! the strongest source for the write.
+//!
+//! In a zone the service signs, an rrset may carry `signatureRrdatas`; the SOA is then treated
+//! as every such rrset (`rrset.rs`): its read fails with `Error::Rejected` before any write, so
+//! `get_soa` and `update_soa` are refused there. Whether the API returns signatures for a zone it
+//! signs itself is not documented (an assumption, conservative).
 //!
 //! # What is offered
 //!

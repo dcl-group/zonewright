@@ -414,17 +414,15 @@ impl Provider for Route53 {
             .await
     }
 
-    /// Changes RNAME, the serial, REFRESH, RETRY, EXPIRE, MINIMUM or the TTL of the SOA record
-    /// set with one conditional change batch (the module `soa.rs`); MNAME is Route 53's own and
-    /// is not offered. Route 53 never changes the serial itself.
+    /// Not offered: no source names the API action that changes the SOA record set, and the
+    /// documented one, an `UPSERT`, is not conditional (`soa.rs`).
     async fn update_soa(
         &self,
         zone: &DomainName,
         update: &crate::record::SoaFields,
     ) -> Result<SetOutcome, Error> {
-        Call::update_soa(zone)
-            .observe(self, || soa::update_soa(self, zone, update))
-            .await
+        let _ = update;
+        Call::update_soa(zone).unsupported(self).await
     }
 }
 

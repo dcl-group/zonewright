@@ -26,8 +26,11 @@
 //! `first\.last.example.org.`). The address is sent without a trailing dot, as the schema's
 //! example spells it, and read with or without one (the example of the listing's filter
 //! parameter has one, `admin@dns.mail.ru.`). An RNAME whose local part holds an octet other than
-//! a letter, a digit, `-`, `_`, `+` or `.`, or that has no domain, is refused before any request:
-//! how the API takes other characters is not established. An address read that does not map is
+//! a letter, a digit, `-`, `_`, `+` or `.`, whose domain holds a label with an octet other than a
+//! letter, a digit or `-` (the host-name rule of RFC 1123 section 2.1, which the schema's
+//! examples follow), or that has no domain, is refused before any request: how the API takes
+//! other characters is not established, and an address such as `admin@ex@ample.org` could not be
+//! read back as the RNAME it was sent for. An address read that does not map is
 //! reported as `None`. The OpenAPI bounds the address at 5 to 255 characters (the parameter
 //! `soa_admin_email` of the zone listing); a longer or shorter one is refused before any request.
 
@@ -77,6 +80,11 @@ fn local_octet(octet: u8) -> bool {
     octet.is_ascii_alphanumeric() || matches!(octet, b'-' | b'_' | b'+' | b'.')
 }
 
+/// An octet a domain label of the address may hold here (module documentation).
+fn domain_octet(octet: u8) -> bool {
+    octet.is_ascii_alphanumeric() || octet == b'-'
+}
+
 /// The address of `rname`: the first label as the local part, the other labels as the domain,
 /// without the trailing dot; `None` where the mapping is not established (module
 /// documentation).
@@ -95,8 +103,12 @@ pub(super) fn email(rname: &TargetName) -> Option<String> {
     if domain.is_empty() || !local.iter().all(|octet| local_octet(*octet)) {
         return None;
     }
-    // A domain label with a dot inside could not be told apart from two labels.
-    if domain.iter().any(|label| label.contains(&b'.')) {
+    // Host-name labels only (module documentation): a label with a dot inside could not be
+    // told apart from two labels, and one with `@` would make a second `@` in the address.
+    if !domain
+        .iter()
+        .all(|label| label.iter().all(|octet| domain_octet(*octet)))
+    {
         return None;
     }
     let domain: Vec<&str> = domain
@@ -228,7 +240,8 @@ impl SoaBackend for VkCloud {
         match email(rname) {
             None => Err(invalid(
                 "the provider takes RNAME as an e-mail address; this name does not map to one \
-                 (a local part of letters, digits, '-', '_', '+' and '.', and a domain)",
+                 (a local part of letters, digits, '-', '_', '+' and '.', and a domain of \
+                 letters, digits and '-' in each label)",
             )),
             Some(address) if !EMAIL_LEN.contains(&address.len()) => Err(invalid(
                 "the provider's administrator address has 5 to 255 characters",
@@ -271,6 +284,10 @@ mod tests {
             "hostmaster.",
             "we\\032ird.example.org.",
             "a\\@b.example.org.",
+            // A domain label outside the host-name rule: `admin@ex@ample.org` would be sent.
+            "admin.ex\\@ample.org.",
+            "admin.ex_ample.org.",
+            "admin.ex\\032ample.org.",
         ] {
             assert_eq!(email(&name(bad)), None, "{bad}");
         }
