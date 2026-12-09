@@ -23,24 +23,38 @@ Before 1.0 a breaking change raises the second number. To keep that rare:
   `FieldKind`, `JsonShape`, `FieldConstraint`, `TypeSet`, `Preconditions`, `TtlSupport`,
   `ProviderDefaultTtl`, `ValueGuarantee`, `TxtBoundarySupport`, `SoaSerial`, `ApexNs`, `SkipReason`,
   `Expect`, `SetOutcome`, `DeleteOutcome`, `AddOutcome`, `RemoveOutcome`, `SvcParam`, `AnyProvider`,
-  `CnameError`, and in the inspector `Answer` and its variant `Records`, `ChainEnd` and its
-  variants, `Condition`, `NsDiscovery`, `NsSource`, `IpFamilies`, `NotAsked`, `AddressRefusal`,
-  `DiscoveryFailure`, `InspectorError` and each of its variants.
+  `CnameError`, `StopCause`, `TrustRoots`, `AddedWhen`, `Bound`, `Unbounded`, the staged-change
+  enums `PendingResolution`, `Resolution`, `Settled` and `Rejection`, and in the inspector `Answer`
+  and its variant `Records`, `ChainEnd` and its variants, `Condition`, `NsDiscovery`, `NsSource`,
+  `IpFamilies`, `NotAsked`, `AddressRefusal`, `DiscoveryFailure`, `InspectorError` and each of its
+  variants.
 - `#[non_exhaustive]` structs: `ProviderMeta`, `ConfigField`, `Capabilities`, `CheckReport`,
   `ZoneCheck`, `ZoneInfo`, `ZoneListing`, `SkippedRrset`, `ContextOptions`, `HttpProxy`, every
-  `…Config` and `…Credentials`, `yandex_cloud::AuthorizedKey`, `CnameChain`, `InspectorConfig`,
-  `NameServer`, `WaitOptions`, `ServerReport`, `Report`, `Question`, `Expectation`, `Resolution`,
-  `ChainLink`.
+  `…Config` and `…Credentials`, `yandex_cloud::AuthorizedKey`, `google_cloud::ServiceAccountKey`,
+  `ProviderAddedRecord`, `TimeBound`, `StagedMark`, `StagedState`, `CnameChain`, and in the
+  inspector `InspectorConfig`, `NameServer`, `WaitOptions`, `ServerReport`, `Report`, `Question`,
+  `Expectation`, `TxtStrings`, `Resolution` and `ChainLink`.
 - Exhaustive on purpose: `Mx`, `Srv`, `Caa`, `Tlsa`, `Svcb`, `Soa`, `Sshfp`, `Ds`, `SoaFields`,
   `SoaField` (RFC 1035, RFC 4255 and RFC 4034 fix their fields), and `CharacterStrings`, whose
-  inside is private.
+  inside is private. So are the struct variants of the metadata enums `FieldKind` (`Integer`,
+  `Json`, `Ttl`) and `TtlSupport` (`PerRrset`, `PerRecord`): a consumer has to honor every
+  constraint they carry, and a field added later would be ignored by an older consumer, which would
+  then offer values the client refuses; a new constraint is a new variant instead, which an older
+  consumer reads with the documented safe reading of an unknown variant. And `SvcParam::Other`
+  (`key`, `value`): RFC 9460 fixes an unknown parameter as its key number and wire value.
 - `zonewright-mock`: `Seed`, `Record` and similar data structs are exhaustive on purpose, so tests
   can write them as literals; a new field is a breaking change of the mock and, with the shared
-  version, a minor release of both crates.
+  version, a minor release of both crates. `#[non_exhaustive]` in the mock: every public enum except
+  `dns::Role`, `dns::Proto`, `rfc2136::Op` and `socks::Destination` (RFC 1928 fixes its address
+  types), the values of `changes` (`Change`, `ChangedRrset`, `Origin`, `Published`), `echo::Echoed`,
+  `echo::Spelling`, `link::LinkOptions` (with `new`) and `soa::ZoneSoa` (with `new`).
 - The `#[non_exhaustive]` structs that an implementation of `Provider` has to return (`CheckReport`,
-  `ZoneCheck`, `ZoneInfo`, `ZoneListing`, `SkippedRrset`) have `new` constructors taking today's
-  fields. A field added later gets a default in `new` and a setter, so existing callers keep
-  compiling.
+  `ZoneCheck`, `ZoneInfo`, `ZoneListing`, `SkippedRrset`, `StagedState`, `StagedMark`, `TimeBound`)
+  have `new` constructors taking today's fields. A field added later gets a default in `new` and a
+  setter, so existing callers keep compiling. The errors such an implementation returns have
+  constructors too, so a test double can return what a client of the crate returns: `Error::stopped`
+  for a stop, `Error::rejected` with `Error::with_rejection` for a refusal with a `Rejection`, and
+  `Error::with_maybe_applied`.
 - Not breaking: adding a provider (ID, feature, variant), an error kind with its constructor, a
   capability field, a setting with a default, a refreshed type-mnemonic table, a trait method with a
   default body, raising a listing or size limit.
@@ -59,11 +73,18 @@ Before 1.0 a breaking change raises the second number. To keep that rare:
   `get_soa`, `update_soa`; an application's forwarding wrapper does not forward them until it adds
   them), the capability fields, `Operation::GetSoa` and `UpdateSoa`, the field
   `Error::Unsupported::part` and its type `OperationPart`, `RecordError::KeptStringsInJoinedSet`,
-  `Expectation::txt_boundaries`, the new public types, and canonical TXT text that spells other cuts
-  (values of the kept reading only).
-- Third-party types in public signatures: `secrecy::SecretString` (credentials), and the `serde`
-  traits as implemented for public types. Nothing from `reqwest`, `rustls`, `hickory`, `jiff`,
-  `serde_json`, `tokio` or `bytes`.
+  `Expectation::txt_boundaries`, the new public types, the constructors for test doubles
+  (`StagedMark::new`, `Error::with_rejection`, `TimeBound::new`), the re-export of `serde_json` in
+  the mock, and canonical TXT text that spells other cuts (values of the kept reading only).
+- Third-party types in the public signatures of `zonewright`: `secrecy::SecretString` (credentials),
+  and the `serde` traits as implemented for public types. Nothing from `reqwest`, `rustls`,
+  `hickory`, `jiff`, `serde_json`, `tokio` or `bytes`.
+- Third-party types in the public signatures of `zonewright-mock` (decision 148): `axum` types
+  (`Router`, `Response`) and, through `axum`'s re-exports, `http` types (`Method`, `StatusCode`,
+  `HeaderMap`) and `bytes::Bytes`; `serde_json::Value` and `serde_json::Map`. The mock re-exports
+  `axum` and `serde_json`. Moving to an incompatible version of `axum` or `serde_json` is a breaking
+  change of the mock and, with the shared version, a minor release of both crates. Nothing from
+  `hickory`, `tokio` or `aws-lc-rs` is public.
 - The `tokio` runtime is required at run time by every provider client and by the inspector. This is
   part of the contract although no `tokio` type is public.
 
@@ -1327,8 +1348,8 @@ Added later:
       local BIND, Knot and PowerDNS); a string form not seen is `Error::InvalidInput` after the read
       and before any write. In 0.5.0 it is offered by Selectel v2, Yandex Cloud, Cloudflare, Porkbun
       and nic.ru (observed on their test zones, nic.ru with limits) and by RFC 2136 (from RFC 1035,
-      on before the local-server runs, decision 147); every other client answers
-      `Error::Unsupported` (part `TxtBoundariesKept`) (section 11.2).
+      on before the local-server runs, decision 147, and held by them since, decision 149); every
+      other client answers `Error::Unsupported` (part `TxtBoundariesKept`) (section 11.2).
 140.  **`get_soa` and `update_soa(zone, &SoaFields)` with a per-field capability and a read after
       the write.** 2026-12-08, the maintainer's decision on open point 7 (questions 3 and 4), the
       design by the lead. Section 3.10. Several providers keep the SOA as zone settings, own parts
@@ -1414,22 +1435,23 @@ Added later:
       4034 appendix A.1 are a registry the crate would carry for no provider that uses them. (2) DS
       is writable where `Capabilities::can_write(RecordType::DS)` holds, the way every type is:
       Gcore and Route 53 already list it and RFC 2136 takes any type with a wire form; every other
-      client leaves it out (Cloudflare and Porkbun until a probe, decision 147). Rejected: a
-      capability of its own (an enum like `ApexNs`), which would say what the type set already says,
-      and a flag "DS only next to an NS rrset", which no source establishes for most providers. (3)
-      `set_rrset` of DS at the zone apex is `InvalidInput`, not `Unsupported`: the request names the
-      child zone for data of the parent, a caller's error at every provider, where `Unsupported`
-      means a provider's limit (decision 142). `get_rrset` and `delete_rrset` there are not refused,
-      so a stray set can be seen and removed. The layer does not require an NS rrset at the name,
-      which would need a second read. (4) The inspector: `discover_zone_for(question)` returns the
-      zone of the name's parent for DS, which is the parent zone at a cut and the name's own zone
-      elsewhere, at the cost of one ordinary search; `resolve` uses it per link; a DS question at
-      the apex of the zone a round asks is `InvalidInput`, since the child's servers answer "no
-      data" (RFC 4035 section 3.1.4.1) and would satisfy an absence the parent contradicts. DS at
-      the root has no parent: `InvalidInput`. Rejected: routing such a question to the parent's
-      servers inside `observe(zone, …)`, which would ask two server sets in one round. (5)
-      `select_zone` is used with the name's parent for DS; no second function. The canonical text of
-      DS values changes (section 4.7), part of the incompatible release 0.5.0.
+      client leaves it out (Cloudflare and Porkbun until a probe, decision 147; they write it since
+      the probes of 2026-12-09, decision 149). Rejected: a capability of its own (an enum like
+      `ApexNs`), which would say what the type set already says, and a flag "DS only next to an NS
+      rrset", which no source establishes for most providers. (3) `set_rrset` of DS at the zone apex
+      is `InvalidInput`, not `Unsupported`: the request names the child zone for data of the parent,
+      a caller's error at every provider, where `Unsupported` means a provider's limit (decision
+      142). `get_rrset` and `delete_rrset` there are not refused, so a stray set can be seen and
+      removed. The layer does not require an NS rrset at the name, which would need a second read.
+      (4) The inspector: `discover_zone_for(question)` returns the zone of the name's parent for DS,
+      which is the parent zone at a cut and the name's own zone elsewhere, at the cost of one
+      ordinary search; `resolve` uses it per link; a DS question at the apex of the zone a round
+      asks is `InvalidInput`, since the child's servers answer "no data" (RFC 4035 section 3.1.4.1)
+      and would satisfy an absence the parent contradicts. DS at the root has no parent:
+      `InvalidInput`. Rejected: routing such a question to the parent's servers inside
+      `observe(zone, …)`, which would ask two server sets in one round. (5) `select_zone` is used
+      with the name's parent for DS; no second function. The canonical text of DS values changes
+      (section 4.7), part of the incompatible release 0.5.0.
 
 147.  **The lead's rulings on the provider pieces of 0.5.0.** 2026-12-09, after the four provider
       pieces of the design of items 6, 7 and 13 were implemented. Sections 11.2, 11.3, 12.3 and
@@ -1462,20 +1484,93 @@ Added later:
       not the client writes the SOA. Rejected: `Unknown` until the probe, which decision 141 keeps
       for a provider whose source is not recorded. (5) **DS at Cloudflare and Porkbun is not written
       in this release**; it is added after a probe shows a write accepted and the form it is stored
-      in. Rejected: adding DS to their type sets now, with the write form not recorded from an
-      observation at either. (6) **DNSimple's apex NS write goes through the per-record layer**: the
-      layer reads the system NS records and plans creates and deletes, `check_plan` turns the plan
-      into the names the set is to hold, and the first request of the plan sends the one
-      `PUT …/ns_records`, the others sending nothing. The layer already gives the read, the
-      `Expect::Matches` comparison, the name's lock and the outcome. Rejected: a whole-set hook in
-      `src/rrsets.rs` for the one per-record provider whose apex set is replaced by one call. (7)
-      **A conformance requirement for kept TXT**: a provider whose `txt_boundaries` is `Kept` has a
-      mock test `<id>_kept_txt_tells_cuts_apart` that writes `"a" "b"` and `"ab"` through the shared
-      helper `tests/common/kept.rs` and reads them back as two distinct records; the source check of
-      a kept reader accepts `RecordData::from_provider_kept`, `CharacterStrings::decode` or a direct
+      in. (4) and (5) were superseded by decision 149 after the probes of 2026-12-09. Rejected:
+      adding DS to their type sets now, with the write form not recorded from an observation at
+      either. (6) **DNSimple's apex NS write goes through the per-record layer**: the layer reads
+      the system NS records and plans creates and deletes, `check_plan` turns the plan into the
+      names the set is to hold, and the first request of the plan sends the one `PUT …/ns_records`,
+      the others sending nothing. The layer already gives the read, the `Expect::Matches`
+      comparison, the name's lock and the outcome. Rejected: a whole-set hook in `src/rrsets.rs` for
+      the one per-record provider whose apex set is replaced by one call. (7) **A conformance
+      requirement for kept TXT**: a provider whose `txt_boundaries` is `Kept` has a mock test
+      `<id>_kept_txt_tells_cuts_apart` that writes `"a" "b"` and `"ab"` through the shared helper
+      `tests/common/kept.rs` and reads them back as two distinct records; the source check of a kept
+      reader accepts `RecordData::from_provider_kept`, `CharacterStrings::decode` or a direct
       `CharacterStrings::new`. Two records that differ only in their cuts are what a joined
       comparison anywhere in a client would merge, and one shared helper holds every kept client to
       the same case. Rejected: the source check for `from_provider_kept` alone, which Porkbun
       (strings built directly) and RFC 2136 (wire RDATA) do not use.
+
+148.  **`zonewright-mock` keeps `axum` and `serde_json` types in its public signatures and
+      re-exports both crates.** 2026-12-09, the lead's choice in the public-API review of 0.5.0.
+      Sections 12.1 and 13.2. The mock is built on `axum` (decision 8): `MockServer::start` and
+      `start_on` take the `axum::Router` a consumer's own mock is written in, the renderers of
+      `echo` return an `axum::response::Response`, `LoggedRequest` holds the request's `Method`,
+      `HeaderMap` and body `Bytes` as `axum` re-exports them from `http` and `bytes`, `Fault` takes
+      bodies as `impl Into<Bytes>`, and `echo::Echoed` holds a `StatusCode` and a `Method`. Data
+      structs and helpers of the HTTP mocks carry JSON as `serde_json::Value` and
+      `serde_json::Map<String, Value>`, the form the provider's API has. The mock re-exports `axum`
+      and `serde_json` (feature `http`), so a test names these types through the mock and gets the
+      versions it is built with. Moving to an incompatible version of either crate is a breaking
+      change of the mock and, with the shared version, a minor release of both crates (section
+      13.2). `zonewright` is not affected: no third-party type but `secrecy::SecretString` and the
+      `serde` traits appears in its public signatures. Rejected: wrapping these types in the mock's
+      own (methods and headers as strings, bodies as `Vec<u8>`, JSON as text), which would break
+      every consumer test that reads the request log, take from a consumer's mock the router it is
+      written in, and still tie the mock to `axum` inside; a private copy of the JSON model, which
+      would duplicate `serde_json` for no gain to a test.
+
+149.  **The lead's rulings on the probes of 2026-12-09 and the review of the provider pieces.**
+      2026-12-09. Sections 3.10, 11.2, 11.3 and 13.4 (items 45 to 47, 54 to 60). It supersedes
+      decision 147 (4) and (5) (Yandex Cloud's SOA and apex NS stay off, DS stays off at Cloudflare
+      and Porkbun), which the probes answered, and takes RFC 2136 out of the exception of 147 (3):
+      the runs against local BIND, Knot DNS and PowerDNS hold every kept form the client offers, so
+      decision 139 is met there as it is elsewhere. (1) **Two SOA fields one member sets are written
+      only together.** At Gcore (`nx_ttl`) and DigitalOcean (the SOA record's `ttl`) one member of
+      the API sets MINIMUM and the TTL of the SOA rrset at once (observed); `soa_fields` lists both,
+      and an update names both with one value or neither, else `InvalidInput` before any request.
+      This keeps `update_soa`'s contract, "changes the fields `update` names, and nothing else": a
+      field named alone would change the other unnamed. The rustdoc of `Capabilities::soa_fields`
+      and `Provider::update_soa` states that such pairs exist. At DigitalOcean the same member sets
+      the zone file's `$TTL`, which no record the API lists follows (each carries its own TTL); the
+      client's rustdoc and `PROVIDERS.md` say so. Rejected: offering neither, which leaves fields
+      the API writes unreachable through the crate; offering one alone, which breaks the contract; a
+      capability for pairs, which would change the public `Capabilities` for two providers (a later
+      minor release can add one). (2) **RFC 2136: an update without the prerequisite only with the
+      serial as read plus one.** PowerDNS 4.9.20 fails the value prerequisite on an SOA an UPDATE
+      replaced; the client then reads again and, when nothing changed, sends the update without the
+      prerequisite. Another writer's SOA taken in that round trip carries a serial greater than the
+      read's, so an SOA with the read's plus one is ignored (RFC 2136 section 3.4.2.2) and nothing
+      of the other writer is overwritten, as hard rule 2 and `Preconditions::Atomic` require; a
+      caller-named serial further ahead could be greater and would overwrite it, so such an update
+      is `Error::Conflict` there, nothing sent without the prerequisite. Rejected: resending any
+      named serial (a lost update within one round trip, against what the capabilities say);
+      dropping the path (every second SOA update at PowerDNS would fail). (3) **DigitalOcean's
+      `get_soa` reports no serial**: the zone file's serial moves, while the name servers serve 0; a
+      reported serial that no server serves would mislead a caller that compares it with the
+      inspector. `soa_serial` is `Provider` (the zone file's serial). (4) **Gcore reads RNAME only
+      in the one form seen served** (`contact` of the form `<label>@<domain>`), and offers neither
+      MNAME nor RNAME (refused by the Free plan, the only plan observed); the serial is not offered
+      (replaced by the Unix time). (5) **Cloudflare offers no `get_soa`**: the zone settings report
+      no serial and a `ttl` that is not the served one. (6) **DS without an NS rrset**: Porkbun's
+      client refuses the create itself, since its read sees every record at the name and the API's
+      refusal names no reason; Cloudflare's client returns the API's code 9210 as `InvalidInput`,
+      since its read covers only the name and type written. Gcore writes it as before (taken and
+      served without NS). (7) **Kept TXT forms are generalized per position, not per sample**:
+      Yandex Cloud writes an empty string with a non-empty one on both sides, Selectel v2 one
+      followed by a non-empty one, so `"a" "" "b" "" "c"` is written though only `"a" "" "b"` was
+      tried; every observed empty string had that neighborhood, and the forms with an empty string
+      last or two in a row stay refused. (8) **nic.ru's kept limit is 254 octets of record text**
+      (the strings joined by `" "`, a quote or backslash counted twice), not 255: a 255-octet string
+      alone was never seen served. The joined writer is not changed: the rule derived from the
+      probes predicts that a value cut below 255 octets (a cut moved back for a space or a character
+      of several octets) can be served with a space added, which no joined write has shown (item
+      60); a live run decides before the client of a verified provider changes. (9) **reg.ru's
+      MINIMUM is not restricted to the values seen applied** (`1h`, `2h`, `3h`): which values the
+      API drops is not established, and the read after the write reports a drop as `Rejected` with
+      `maybe_applied` true. (10) **Route 53 reads the SOA and writes neither it nor the apex NS
+      rrset** until a live run shows which request the service takes (the review of 0.5.0, M3; item
+      48). (11) **Observations of the probes go to a provider's notes**, never into the "Verified"
+      column of `PROVIDERS.md`, which records the maintainer's final series.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

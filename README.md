@@ -216,8 +216,8 @@ and the apex NS write is in
 
 ```rust,no_run
 use zonewright::{
-    CharacterStrings, DomainName, Expect, Provider, RecordType, RrSet, SetOutcome, SoaField,
-    SoaFields, TxtBoundaries,
+    CharacterStrings, DomainName, Expect, Provider, ProviderId, RecordType, RrSet, RrsetTtl,
+    SetOutcome, SoaField, SoaFields, TxtBoundaries,
 };
 
 async fn printer_and_soa(
@@ -238,10 +238,15 @@ async fn printer_and_soa(
     if caps.can_update_soa(SoaField::Minimum) {
         let before = provider.get_soa(zone).await?;
         println!("negative answers are cached for {:?} s", before.minimum);
-        let update = SoaFields {
+        let mut update = SoaFields {
             minimum: Some(300),
             ..SoaFields::default()
         };
+        // Gcore and DigitalOcean set MINIMUM and the TTL of the SOA with one member of their API:
+        // an update there names both, with one value (`Capabilities::soa_fields`).
+        if matches!(provider.id(), ProviderId::Gcore | ProviderId::DigitalOcean) {
+            update.ttl = Some(RrsetTtl::from_secs(300)?);
+        }
         let outcome = provider.update_soa(zone, &update).await?;
         assert!(matches!(outcome, SetOutcome::Replaced | SetOutcome::Unchanged));
     }

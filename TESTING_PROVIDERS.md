@@ -116,13 +116,13 @@ first line of each log names the commit and says the tree is clean: the runner e
 
 ## 4. The five live tests
 
-| Test                          | Does                                                                                                                                                                 |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `live_<id>_read_only`         | `common::live::read_only`: the check with the zone, the zone listing, the record listing, counts by type, skipped records, requests. Writes nothing.                 |
-| `live_<id>_add_and_remove`    | Two TXT values at one generated name: `add_txt_value` (`Created`, `Appended`, `AlreadyPresent`), `remove_txt_value` (`Removed`, `NotPresent`, `RrsetDeleted`).       |
-| `live_<id>_record_round_trip` | At one generated name: create, read, list, replace (one member kept, one lost), an unchanged repeat with no write, a change of the TTL alone, delete with `Matches`. |
-| `live_<id>_probes`            | `common::live::probes`: a zone the account does not hold (check and read), AAAA and NS written and read back, the smallest and the largest TTL the client accepts.   |
-| `live_<id>_assumptions`       | Section 6: every writable type, every assumption of the client.                                                                                                      |
+| Test                          | Does                                                                                                                                                                                                                                                                                                                                                                   |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `live_<id>_read_only`         | `common::live::read_only`: the check with the zone, the zone listing, the record listing, counts by type, skipped records, the SOA fields and TTL `get_soa` reads where offered, requests. Writes nothing. Its mock twin `<id>_read_only_holds_against_the_mock` (`common::live::read_only_at`) runs the same steps where `get_soa` is offered at a verified provider. |
+| `live_<id>_add_and_remove`    | Two TXT values at one generated name: `add_txt_value` (`Created`, `Appended`, `AlreadyPresent`), `remove_txt_value` (`Removed`, `NotPresent`, `RrsetDeleted`).                                                                                                                                                                                                         |
+| `live_<id>_record_round_trip` | At one generated name: create, read, list, replace (one member kept, one lost), an unchanged repeat with no write, a change of the TTL alone, delete with `Matches`.                                                                                                                                                                                                   |
+| `live_<id>_probes`            | `common::live::probes`: a zone the account does not hold (check and read), AAAA and NS written and read back, the smallest and the largest TTL the client accepts.                                                                                                                                                                                                     |
+| `live_<id>_assumptions`       | Section 6: every writable type, every assumption of the client.                                                                                                                                                                                                                                                                                                        |
 
 A series runs them in this order. Gcore and EdgeCenter may share test code
 (`tests/common/gcore_shared.rs`); the names stay per provider.
@@ -257,8 +257,13 @@ It must contain:
     client writes (`"a" "b"`, a string of 255 octets followed by another, the forms P1 saw taken),
     read back with `get_rrset_with(.., TxtBoundaries::Kept)` string for string, `Unchanged` when set
     again, listed with `list_rrsets_with`, and asked at the name servers with an expectation of the
-    kept reading (`Expectation::with_txt_boundaries`); a change of the cuts alone is a write. Where
-    the kept reading is not offered: NOT APPLICABLE.
+    kept reading (`Expectation::with_txt_boundaries`); a change of the TTL alone in the joined
+    reading keeps every record's strings; a change of the cuts alone is a write. The step is
+    `common::live::kept_txt` at `txt-kept` below the label, with the records of
+    `common::live::kept_txt_forms` (a DNS-SD attribute list of two strings, three one-octet strings,
+    and a string of 255 octets followed by another, 247 at nic.ru, whose client refuses a record
+    whose strings joined by `" "` are over 254 octets). Where the kept reading is not offered: NOT
+    APPLICABLE.
 
 **Staged changes.** Where the API stages changes and commits a whole zone (nic.ru), the test also
 covers a commit the provider refuses and the rollback after it; it refuses to start when the zone
@@ -548,10 +553,12 @@ apex NS rrset (`common::live::apex`, the steps `common::apex::apex_steps`, which
    they can be put back by hand.
 2. `get_soa`. Each field of `soa_fields` in turn is changed to another value (a time by an hour, a
    name to a generated one under the zone, the serial by one), read back by `get_soa`, and the same
-   update again is `Unchanged`; every other field keeps its value, the serial excepted. A field the
-   account's plan decides (`soa_fields_by_plan`) may be refused with `Rejected`, which is recorded.
-   Every field outside `soa_fields`, an empty update and the provider's default as the TTL are
-   refused before any request; a serial that does not follow the one read is refused after the read.
+   update again is `Unchanged`; every other field keeps its value, the serial excepted. Two fields
+   the provider sets together (MINIMUM and the TTL at Gcore and DigitalOcean) are changed in one
+   update, with one value, and each named alone is refused before any request. A field the account's
+   plan decides (`soa_fields_by_plan`) may be refused with `Rejected`, which is recorded. Every
+   field outside `soa_fields`, an empty update and the provider's default as the TTL are refused
+   before any request; a serial that does not follow the one read is refused after the read.
 3. Where the apex NS rrset is written: `Any`, `Absent` and a delete refused before any request; the
    set widened by `ns-zw-<16 hex digits>.<zone>` under `Matches` of the set read, read back, the
    same again `Unchanged`, and the set read first written back. Where it is not written, the write
@@ -565,10 +572,10 @@ NS replacement failed where the client offers it.
 
 **Probes.** Plain requests by the operator's script, never through the client:
 
-| Probe | Question                        | What is done                                                                                                                                                                                                                                                                                                                                                                                                             | Recorded                                                                                                                                             |
-| ----- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| P7    | What the provider takes at apex | Where an extra waits for a probe (the SOA settings of Cloudflare, Gcore, Yandex Cloud and DigitalOcean, and their apex NS): create the throwaway zone (the same refusals as the test), read the SOA and the apex NS, change each candidate field and an apex NS target, read back, ask the assigned servers directly (`ZONEWRIGHT_LIVE_<ID>_APEX_SERVERS`); delete the zone and confirm by a read of its old identifier. | Per field and action: taken, refused (status, text) or silently kept; the serial before and after; the plan; the zone's status and any charge shown. |
-| P8    | Whether DS is written           | At a name of a delegation under a generated label of the series zone (an NS set written first, as in `live_<id>_probes`): a DS rrset created, read back, asked at the parent's servers (`Inspector::discover_zone_for`), deleted with the NS set. Never at the apex.                                                                                                                                                     | Accepted or refused; the content form listed; the record served by the parent's servers.                                                             |
+| Probe | Question                        | What is done                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Recorded                                                                                                                                             |
+| ----- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P7    | What the provider takes at apex | Where an extra waits for a probe (run on 2026-12-09 at Cloudflare, Gcore, Yandex Cloud and DigitalOcean, design section 13.4 item 47; waiting: Route 53, whether a batch of the SOA's or apex NS set's `DELETE` as read and `CREATE` is taken, or only an `UPSERT`, item 48): create the throwaway zone (the same refusals as the test), read the SOA and the apex NS, change each candidate field and an apex NS target, read back, ask the assigned servers directly (`ZONEWRIGHT_LIVE_<ID>_APEX_SERVERS`); delete the zone and confirm by a read of its old identifier. | Per field and action: taken, refused (status, text) or silently kept; the serial before and after; the plan; the zone's status and any charge shown. |
+| P8    | Whether DS is written           | Run on 2026-12-09 at Cloudflare, Porkbun and Gcore (item 55); waiting at Yandex Cloud, Selectel v2, DigitalOcean, nic.ru and reg.ru (items 58 to 60). At a name of a delegation under a generated label of the series zone (an NS set written first, as in `live_<id>_probes`): a DS rrset created, read back, asked at the parent's servers (`Inspector::discover_zone_for`), deleted with the NS set. Never at the apex.                                                                                                                                                 | Accepted or refused; the content form listed; the record served by the parent's servers.                                                             |
 
 A capability is switched on for exactly the fields and actions P7 or P8 saw taken and read back, in
 the commit that records the observation.

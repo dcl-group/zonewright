@@ -29,63 +29,68 @@ Status of every point at a glance. The table lists the items by number, which ne
 status column says which are open, and for an open item the provider column names only the providers
 for which it is still open (the item's text has what was settled for the others).
 
-| Item | Subject                                       | Status         | Provider                                      |
-| ---- | --------------------------------------------- | -------------- | --------------------------------------------- |
-| 1    | MSRV 1.99                                     | Settled        | -                                             |
-| 2    | Rate-limit answers to non-idempotent requests | Settled        | -                                             |
-| 3    | Honest outcomes                               | Settled        | -                                             |
-| 4    | Default resolvers of the inspector            | Settled        | -                                             |
-| 5    | Iterative resolution from the root            | Settled        | -                                             |
-| 6    | TXT character-string boundaries               | Settled        | -                                             |
-| 7    | SOA and apex NS not writable                  | Settled        | -                                             |
-| 8    | Beget POST for credentials                    | Open: live run | Beget                                         |
-| 9    | Order of record-level work                    | Settled        | -                                             |
-| 10   | Trust anchors                                 | Settled        | -                                             |
-| 11   | Strict settings                               | Settled        | -                                             |
-| 12   | Timeweb Cloud v2 endpoints                    | Settled        | Timeweb Cloud                                 |
-| 13   | Typed views for more types                    | Settled        | -                                             |
-| 14   | Hard rule 2 outside the process               | Settled        | Selectel v2, Beget, Cloud.ru                  |
-| 15   | Proxy                                         | Settled        | -                                             |
-| 16   | Private name-server addresses                 | Settled        | -                                             |
-| 17   | Value forms that only a live run shows        | Open: live run | Cloud.ru, Hetzner, Route 53, VK Cloud         |
-| 18   | Timeweb Cloud subdomains                      | Settled        | Timeweb Cloud                                 |
-| 19   | VK Cloud in-place updates                     | Open: live run | VK Cloud                                      |
-| 20   | Beget record level                            | Open: live run | Beget                                         |
-| 21   | Types listed but not written                  | Open: live run | Hetzner                                       |
-| 22   | nic.ru staging                                | Settled        | nic.ru                                        |
-| 23   | RFC 2136 servers                              | Settled        | RFC 2136                                      |
-| 24   | reg.ru INVALID_DOMAIN_NAME_FORMAT             | Settled        | reg.ru                                        |
-| 25   | Default TTL where only the schema speaks      | Open: live run | Hetzner                                       |
-| 26   | Yandex Cloud TXT without quotes               | Settled        | Yandex Cloud                                  |
-| 27   | Yandex 360 name form                          | Settled        | Yandex 360                                    |
-| 28   | Timeweb Cloud names in a subdomain listing    | Settled        | Timeweb Cloud                                 |
-| 29   | Beget answer for a name without records       | Open: live run | Beget                                         |
-| 30   | reg.ru TXT text alphabet                      | Settled        | reg.ru                                        |
-| 31   | Live check of the Gcore client                | Settled        | Gcore                                         |
-| 32   | Live check of the EdgeCenter client           | Open: live run | EdgeCenter                                    |
-| 33   | Live check of the deSEC client                | Open: live run | deSEC                                         |
-| 34   | Live check of the DNSimple client             | Open: live run | DNSimple                                      |
-| 35   | Live check of the Gandi client                | Open: live run | Gandi                                         |
-| 36   | Live check of the Porkbun client              | Settled        | Porkbun                                       |
-| 37   | Live check of the OVHcloud client             | Open: live run | OVHcloud                                      |
-| 38   | Live check of the Google Cloud DNS client     | Open: live run | Google Cloud DNS                              |
-| 39   | Live check of the Azure DNS client            | Open: live run | Azure DNS                                     |
-| 40   | Waiting for an asynchronous removal           | Open: live run | Cloud.ru, Google Cloud, Hetzner, Route 53     |
-| 41   | Clock allowance in a signed JWT               | Open: live run | Google Cloud                                  |
-| 42   | Cloud.ru listing filter                       | Open: live run | Cloud.ru                                      |
-| 43   | reg.ru removal matching                       | Settled        | reg.ru                                        |
-| 44   | Selectel v2 long TXT strings and duplicates   | Settled        | Selectel v2                                   |
-| 45   | Kept TXT forms not yet observed               | Open: live run | the five kept, six unverified                 |
-| 46   | RFC 2136 extras against local servers         | Open: live run | RFC 2136                                      |
-| 47   | Apex probes in a throwaway zone               | Open: live run | Cloudflare, Gcore, Yandex Cloud, DigitalOcean |
-| 48   | First apex runs of the documented writes      | Open: live run | Azure DNS, Route 53, Google Cloud             |
-| 49   | DNSimple apex NS records after a write        | Open: live run | DNSimple                                      |
-| 50   | Gandi default name servers                    | Open: live run | Gandi                                         |
-| 51   | EdgeCenter MNAME on a plan without the right  | Open: live run | EdgeCenter                                    |
-| 52   | OVHcloud SOA endpoint                         | Open: live run | OVHcloud                                      |
-| 53   | VK Cloud RNAME update                         | Open: live run | VK Cloud                                      |
-| 54   | reg.ru SOA times                              | Open: live run | reg.ru                                        |
-| 55   | DS writes at Cloudflare and Porkbun           | Open: live run | Cloudflare, Porkbun                           |
+| Item | Subject                                          | Status         | Provider                                  |
+| ---- | ------------------------------------------------ | -------------- | ----------------------------------------- |
+| 1    | MSRV 1.99                                        | Settled        | -                                         |
+| 2    | Rate-limit answers to non-idempotent requests    | Settled        | -                                         |
+| 3    | Honest outcomes                                  | Settled        | -                                         |
+| 4    | Default resolvers of the inspector               | Settled        | -                                         |
+| 5    | Iterative resolution from the root               | Settled        | -                                         |
+| 6    | TXT character-string boundaries                  | Settled        | -                                         |
+| 7    | SOA and apex NS not writable                     | Settled        | -                                         |
+| 8    | Beget POST for credentials                       | Open: live run | Beget                                     |
+| 9    | Order of record-level work                       | Settled        | -                                         |
+| 10   | Trust anchors                                    | Settled        | -                                         |
+| 11   | Strict settings                                  | Settled        | -                                         |
+| 12   | Timeweb Cloud v2 endpoints                       | Settled        | Timeweb Cloud                             |
+| 13   | Typed views for more types                       | Settled        | -                                         |
+| 14   | Hard rule 2 outside the process                  | Settled        | Selectel v2, Beget, Cloud.ru              |
+| 15   | Proxy                                            | Settled        | -                                         |
+| 16   | Private name-server addresses                    | Settled        | -                                         |
+| 17   | Value forms that only a live run shows           | Open: live run | Cloud.ru, Hetzner, Route 53, VK Cloud     |
+| 18   | Timeweb Cloud subdomains                         | Settled        | Timeweb Cloud                             |
+| 19   | VK Cloud in-place updates                        | Open: live run | VK Cloud                                  |
+| 20   | Beget record level                               | Open: live run | Beget                                     |
+| 21   | Types listed but not written                     | Open: live run | Hetzner                                   |
+| 22   | nic.ru staging                                   | Settled        | nic.ru                                    |
+| 23   | RFC 2136 servers                                 | Settled        | RFC 2136                                  |
+| 24   | reg.ru INVALID_DOMAIN_NAME_FORMAT                | Settled        | reg.ru                                    |
+| 25   | Default TTL where only the schema speaks         | Open: live run | Hetzner                                   |
+| 26   | Yandex Cloud TXT without quotes                  | Settled        | Yandex Cloud                              |
+| 27   | Yandex 360 name form                             | Settled        | Yandex 360                                |
+| 28   | Timeweb Cloud names in a subdomain listing       | Settled        | Timeweb Cloud                             |
+| 29   | Beget answer for a name without records          | Open: live run | Beget                                     |
+| 30   | reg.ru TXT text alphabet                         | Settled        | reg.ru                                    |
+| 31   | Live check of the Gcore client                   | Settled        | Gcore                                     |
+| 32   | Live check of the EdgeCenter client              | Open: live run | EdgeCenter                                |
+| 33   | Live check of the deSEC client                   | Open: live run | deSEC                                     |
+| 34   | Live check of the DNSimple client                | Open: live run | DNSimple                                  |
+| 35   | Live check of the Gandi client                   | Open: live run | Gandi                                     |
+| 36   | Live check of the Porkbun client                 | Settled        | Porkbun                                   |
+| 37   | Live check of the OVHcloud client                | Open: live run | OVHcloud                                  |
+| 38   | Live check of the Google Cloud DNS client        | Open: live run | Google Cloud DNS                          |
+| 39   | Live check of the Azure DNS client               | Open: live run | Azure DNS                                 |
+| 40   | Waiting for an asynchronous removal              | Open: live run | Cloud.ru, Google Cloud, Hetzner, Route 53 |
+| 41   | Clock allowance in a signed JWT                  | Open: live run | Google Cloud                              |
+| 42   | Cloud.ru listing filter                          | Open: live run | Cloud.ru                                  |
+| 43   | reg.ru removal matching                          | Settled        | reg.ru                                    |
+| 44   | Selectel v2 long TXT strings and duplicates      | Settled        | Selectel v2                               |
+| 45   | Kept TXT forms not yet observed                  | Open: live run | the five kept, six unverified             |
+| 46   | RFC 2136 extras against local servers            | Settled        | RFC 2136                                  |
+| 47   | Apex probes in a throwaway zone                  | Settled        | Cloudflare, Gcore, Yandex Cloud, DO       |
+| 48   | First apex runs of the documented writes         | Open: live run | Azure DNS, Route 53, Google Cloud         |
+| 49   | DNSimple apex NS records after a write           | Open: live run | DNSimple                                  |
+| 50   | Gandi default name servers                       | Open: live run | Gandi                                     |
+| 51   | EdgeCenter MNAME on a plan without the right     | Open: live run | EdgeCenter                                |
+| 52   | OVHcloud SOA endpoint                            | Open: live run | OVHcloud                                  |
+| 53   | VK Cloud RNAME update                            | Open: live run | VK Cloud                                  |
+| 54   | reg.ru SOA times                                 | Settled        | reg.ru                                    |
+| 55   | DS writes at Cloudflare and Porkbun              | Settled        | Cloudflare, Porkbun                       |
+| 56   | New paths of the verified clients, live          | Open: live run | the five kept, Gcore, DO, reg.ru, Hetzner |
+| 57   | Google Cloud DNS serial                          | Open: live run | Google Cloud                              |
+| 58   | Yandex Cloud and Selectel v2: not covered        | Open: live run | Yandex Cloud, Selectel v2                 |
+| 59   | Gcore and DigitalOcean: not covered              | Open: live run | Gcore, DigitalOcean                       |
+| 60   | Cloudflare, Porkbun, nic.ru, reg.ru: not covered | Open: live run | Cloudflare, Porkbun, nic.ru, reg.ru       |
 
 #### Open: needs a live run
 
@@ -1167,29 +1172,101 @@ value and drops both when it removes or replaces it
 string forms seen stored, listed and served; every other form is `InvalidInput` after the read and
 before any write, and a kept read takes an unseen listed shape as non-canonical data (section 11.3).
 The forms to write, each read back through the API and asked at every authoritative server with
-`served_txt` printed, on the test zones under generated names, never at the apex: Selectel v2
-`"a" "" "b"`, `"" "x"`, one string of 255 alone, `"<255>" "<255>" "x"`, `"a " "b"`; Yandex Cloud
-`"a" "" "b"`, quoted strings of 255 and 256, and `"ab"` with `"a" "b"` in one `data` list (accepted,
-or refused as a duplicate); Cloudflare `"a" "" "b"`, `"a""b"`, `"<254>" "<46>"` of UTF-8, and
-unquoted content over 255 (which cuts the servers serve); Porkbun `"a" "" "b"`, `"a""b"`, three
-strings of exactly 255; nic.ru strings 255 + 255 + `x`, one string of 510, 254 + `x`, a string of
-255 last. At the providers not yet verified (Azure DNS, Google Cloud DNS, Route 53, deSEC, Hetzner,
-Gandi) the first live run writes `"ab" "cd"`, `"<100>" "<200>"` and one quoted string over 255,
-which says whether the provider keeps strings at all; they are `NotKept` until then. Each form
-observed is added to the client's kept checks (`can_send` and the kept reader in the provider's
-`records.rs` or `txt.rs`) and its mock; a form not observed stays refused. None blocks the release.
+`served_txt` printed, on the test zones under generated names, never at the apex: Selectel v2 and
+Yandex Cloud, settled by the probes of 2026-12-09 (below); Cloudflare `"a" "" "b"`, `"a""b"`,
+`"<254>" "<46>"` of UTF-8, and unquoted content over 255 (which cuts the servers serve); Porkbun
+`"a" "" "b"`, `"a""b"`, three strings of exactly 255; nic.ru strings 255 + 255 + `x`, one string of
+510, 254 + `x`, a string of 255 last. At the providers not yet verified (Azure DNS, Google Cloud
+DNS, Route 53, deSEC, Hetzner, Gandi) the first live run writes `"ab" "cd"`, `"<100>" "<200>"` and
+one quoted string over 255, which says whether the provider keeps strings at all; they are `NotKept`
+until then. Each form observed is added to the client's kept checks (`can_send` and the kept reader
+in the provider's `records.rs` or `txt.rs`) and its mock; a form not observed stays refused. None
+blocks the release. Also not observed, at Cloudflare and Porkbun: whether the API takes two records
+at one name whose joined value is equal in different strings (`"ab"` and `"a" "b"`; Cloudflare
+refuses an identical record with code 81058), so a kept set holding such a pair is `InvalidInput`
+before any write until a probe shows the pair taken (the review of 0.5.0, S1); and whether an empty
+string first or last (`"" "x"`, `"x" ""`) is taken and how it is listed and served (Cloudflare reads
+it as non-canonical).
 
-**46.** **RFC 2136 extras against local servers** (decision 147). Kept TXT, `get_soa`, `update_soa`,
-the apex NS replacement and DS at a delegation are offered from the RFCs before any server ran them.
-`tests/rfc2136_servers.rs` (ignored; BIND, Knot DNS and PowerDNS on loopback, no provider, no
-delegation) has the scenarios `kept_txt` (strings `a` + `b`, 255 + 45, 100 + 200; a query and a zone
-transfer agree; the delete of exact RDATA), `soa_and_apex_ns` (the shared apex steps; an SOA add
-with a greater, an equal and a smaller serial; whether the server moves the serial itself on a
-record change) and `ds_at_a_delegation`. Not written: a class-ANY delete at the apex and a delete of
-the last NS RR, which the client never sends. Whatever a server contradicts changes
-`txt_boundaries`, `soa_fields` or `apex_ns` in `src/providers/rfc2136/meta.rs` and the code in
-`rfc2136/soa.rs` and `records.rs`; the serial each server is seen to move goes into the rustdoc of
-`soa_serial` there.
+Selectel v2, probe of 2026-12-09 (plain requests, each form at a name of its own, read by its
+identifier, listed and asked at the zone's four name servers): `"a" "" "b"`, `"" "x"`, one string of
+255 alone, `"<255>" "<255>" "x"` and `"a " "b"` were taken, listed byte for byte and served string
+for string. The client writes them since; still not observed and refused: an empty string last among
+several (`"x" ""`) and two empty strings in a row. Yandex Cloud, probe of the same day (plain
+requests, `getRecordSet`, the listing, both name servers): `"a" "" "b"` and one quoted string of
+exactly 255 were taken, listed as sent and served as written; one quoted string of 256 was stored
+cut, 255 and 1, and served so; `"ab"` with `"a" "b"` in one `data` list was taken, listed in that
+order and served as two records (the duplicate rule compares strings, not joined values). The client
+writes the first and the pair since (its refusal of the pair is gone); a kept string over 255 is
+never written. Still not observed and refused there: an empty string first or last among several,
+and two in a row.
+
+Cloudflare, probe of 2026-12-09 (plain requests, read by identifier, listed, both name servers):
+`"a" "" "b"` was taken, listed and served as three strings; `"a""b"` was stored and listed as
+`"a" "b"` and served as two strings; UTF-8 in two strings of 254 and 46 octets was listed with
+`\DDD` escapes, cuts kept, and served so; unquoted content of 300 octets was listed as one word and
+served as 255 and 45. The client writes an empty string between two others since, and reads listed
+unquoted content over 255 in cuts of 255. Porkbun, probe of the same day: `"a" "" "b"` and three
+strings of 255 were taken, listed as sent and served string by string; `"a""b"` was listed verbatim
+and served as two strings. The client writes the first two since and reads all three so. nic.ru,
+probe of the same day (four records committed, listed and asked at the five name servers): every
+record was listed as sent, and 255 + 255 + `x`, 254 + `x` and `x` + 255 were served cut otherwise
+(255, `""`, 252, `aaa`, `x`; 254, `" "`, `x`; `x`, 251, 4), one string of 510 as 255 + 255. With the
+earlier observations, every served form is the strings joined by `" "` and cut into quoted pieces of
+255 octets (section 11.3), so the client writes and reads as listed only a record whose text is at
+most 254 octets, and reads one listed string over 255 octets of ASCII in cuts of 255. What these
+probes left open is item 60.
+
+**46.** **RFC 2136 extras against local servers: settled in the code on 2026-12-09** (decision 147).
+Kept TXT, `get_soa`, `update_soa`, the apex NS replacement and DS at a delegation were offered from
+the RFCs; on 2026-12-09 the ignored tests of `tests/rfc2136_servers.rs` ran them against BIND
+9.20.30, Knot DNS 3.4.6 and PowerDNS 4.9.20 (Debian 13 packages, loopback, the synthetic zone
+`zw.test`, no delegation), with the extensions the review of 0.5.0 asked for (its M5):
+
+- `kept_txt` and `kept_txt_forms`: every form the client offers (the list of the mock test
+  `rfc2136_kept_txt_refuses_unseen_forms`: `""`, `"" "" ""`, `"a" "" "b"`, one and two 255-octet
+  strings, 40 strings, binary octets, quotes and backslashes, and RDATA of 250 strings of 255
+  octets), each written as given, read back by a query and by the zone transfer, `Unchanged` when
+  repeated, and removed by `remove_txt_value` of its joined value; a change of the cuts alone is a
+  replacement. All three keep every form. The record of 64000 octets is stored and served by all
+  three; its conditional repeat cannot fit one message (refused before any request), and PowerDNS
+  cannot transfer the zone while it holds it ("attempt to write an oversized chunk"; `list_rrsets`
+  fails with `Transient`). `joined_writes_keep_cuts`: a TTL-only joined `set_rrset`, `add_txt_value`
+  and `remove_txt_value` keep another writer's strings (the defect class of the review's M1; the
+  client writes a record that stays with its RDATA as read).
+- `soa_and_apex_ns`: every SOA field, each with the serial as read plus one, which the server keeps.
+  A record change advances the serial: by one at BIND and Knot DNS, to the date form `YYYYMMDDnn` at
+  PowerDNS (its default `SOA-EDIT-DNSUPDATE`), so `soa_serial` stays `Unknown`, with these facts in
+  the rustdoc of `rfc2136/meta.rs` and `soa.rs`. PowerDNS answers NXRRSET to a value prerequisite on
+  the SOA it serves once an UPDATE replaced that SOA, until another change advances the serial (its
+  database holds the replaced SOA with trailing dots that its own prerequisite check does not
+  match). The client therefore reads the SOA again after such an NXRRSET and, when it is unchanged,
+  sends the update without the prerequisite, conditional on the serial alone (`rfc2136/soa.rs`), and
+  only when the new SOA carries the serial as read plus one: an update that names another serial is
+  `Error::Conflict` there, since it could overwrite an SOA another writer wrote in that round trip
+  (decision 149 (2)); the mock reproduces PowerDNS by default (`Control::lenient_soa_prerequisite`).
+  PowerDNS replaces the SOA's data and keeps its TTL, which BIND and Knot DNS take from the added
+  RR; no UPDATE changes it there (the deletion of the SOA rrset is ignored), so `SoaField::Ttl` is
+  withheld from `soa_fields`.
+- `apex_ns_replacements`: a disjoint replacement and back, and an NS RR another writer adds after
+  the read (`PreconditionFailed`, nothing written), on all three. Knot DNS answers NOERROR to an NS
+  RR the apex holds added again with another TTL and keeps the TTL (BIND and PowerDNS take it), so a
+  TTL-only change was reported `Replaced` with nothing changed; the client now refuses a new TTL for
+  the apex NS rrset while one of its records stays (`InvalidInput`, after the read and before any
+  request).
+- `ds_at_a_delegation`: written, answered with AA from the parent side, transferred, deleted.
+- `server_observations`, sent by `nsupdate`: an SOA with a lower or equal serial is ignored
+  (NOERROR), a greater one is taken; a stale SOA prerequisite fails NXRRSET with nothing applied; a
+  class-ANY delete at the apex, a delete of the last apex NS RR, of the apex NS or SOA rrset and of
+  the SOA RR leave SOA and NS (NOERROR); a DS at the apex is ignored by BIND and stored by Knot DNS
+  and PowerDNS (the client refuses it before any request).
+
+PowerDNS runs there with `security-poll-suffix=` empty: by default it queries the system's resolver
+for its security status when it starts. Not run: a server that serves another SOA than it stores
+(PowerDNS with `SOA-EDIT`, BIND with inline signing; the review's N7), for which `soa.rs` says what
+the client sends. Decision 147 (3) offered the kept reading ahead of the runs; the runs now hold
+every form it offers, so decision 139's condition is met for RFC 2136 as for the other kept clients
+(decision 149).
 
 **47.** **Apex probes in a throwaway zone** at Cloudflare, Gcore, Yandex Cloud and DigitalOcean
 (item 7; section 12.5). Each client's SOA and apex NS code (Gcore's in `gcore_shared/soa.rs`) or
@@ -1203,59 +1280,227 @@ undelegated zone (if not, serving is NOT COVERED and the API's read-back is the 
 capability is offered for exactly the fields and actions the run saw taken and read back; until then
 `get_soa`, `update_soa` and the apex NS write are `Unsupported` there.
 
+Yandex Cloud, probe of 2026-12-09: settled for this provider. A throwaway zone was created (`200`,
+the operation done at once, no price in any answer), probed and deleted (a read of its identifier
+afterwards `404`, code 5, "Zone not found"); its assigned name servers answered it although it was
+never delegated, so serving is covered. It held an SOA set of TTL 3600 and an NS set of the
+provider's two servers. Each SOA field, MNAME included, and the SOA TTL, changed by an
+`updateRecordSets` that deletes the set as read and adds the changed one, was taken, read back and
+served at once; a smaller serial was taken too; an A set written below the apex left the serial as
+it was; a second SOA added alone was refused (`400`, code 9, "already exist"). The apex NS set
+widened by a target, reduced to that target alone, and put back was taken, read back and served each
+time. So the client offers `get_soa`, `update_soa` of all eight fields, `soa_serial` `Application`
+and `apex_ns` `Writable` (section 11.3). `live_yandex_cloud_apex` has not run; what the probe did
+not cover is item 58.
+
+Gcore, probe of 2026-12-09: settled for this provider. A throwaway zone on the Free plan was created
+(`200`, two warnings naming the plan's limits, no price), probed and deleted (`GET` afterwards
+`404`, "zone is not found"); its assigned servers answered it, so serving is covered. REFRESH,
+RETRY, EXPIRE and `nx_ttl` were taken, read back and served; `nx_ttl` is served as MINIMUM and as
+the SOA's TTL and is taken from 1 to 3600; REFRESH 0 silently became the default; `contact` and
+`primary_server` were refused by the plan; a named serial was replaced by the Unix time, which every
+write sets; a `PUT` that left members out reset them; the apex NS set was replaced whole, also by a
+set without the provider's servers, and served. So the client offers `get_soa`, `update_soa` of
+REFRESH, RETRY, EXPIRE, and MINIMUM with the TTL together (one value; one alone is refused before
+any request), refuses REFRESH 0 before any request, resends every member, and has `soa_serial`
+`Provider` and `apex_ns` `Writable` (section 11.3). This also answers, for Gcore, the question of
+design section 3.4 whether a `PUT` resets an omitted member (it does), and of item 51 whether an
+unchanged `primary_server` resent on a plan without the right is taken (it is).
+
+DigitalOcean, probe of 2026-12-09: settled for this provider. A throwaway domain was created (`201`,
+no plan or price), probed and deleted (`GET` afterwards `404`); its three servers answered it, with
+serial 0 in the SOA and converging on a change within a minute or two. The SOA record's `ttl` is its
+one writable member and sets the SOA's TTL, MINIMUM and the zone file's `$TTL` at once (at least
+300; a change of `data` is answered `200` and ignored); NS records at the apex were added and
+deleted one at a time, the provider's own included, and served. So the client offers `get_soa` (no
+serial: the servers serve 0), `update_soa` of MINIMUM and the TTL together, `soa_serial` `Provider`
+(the zone file's serial) and `apex_ns` `Writable` (section 11.3).
+
+At both, one member of the API sets MINIMUM and the TTL of the SOA rrset at once: the clients offer
+the two only together, with one value, and refuse an update naming one alone with
+`Error::InvalidInput` before any request; `Capabilities` lists both fields, and its rustdoc and that
+of `update_soa` say that such a pair exists (the lead's choice, decision 149 (1), with the
+alternatives rejected there). `live_gcore_apex` and `live_digitalocean_apex` have not run; what the
+probes did not cover is item 59.
+
+Cloudflare, probe of 2026-12-09: settled for this provider. A throwaway zone on the Free plan was
+created (`200`, price 0), probed and deleted (a read of its identifier afterwards `400`, code 1001);
+its assigned name servers answered it, so serving is covered. `GET /zones/{id}/dns_settings`
+reported `soa` with `mname` null, RNAME, REFRESH, RETRY, EXPIRE, `min_ttl` and a `ttl` of 3600,
+while the SOA was served with TTL 1800 (`min_ttl`) and a serial the settings do not report. `PATCH`
+of every SOA field within the bounds of the API page was refused with code 1003 ("Custom SOA records
+are not available to this account or zone"), after the bounds themselves (code 1007), and nothing
+changed; `ns_ttl` was refused with 1003 too. An NS record created at the apex was taken and listed,
+and the name servers went on serving the two assigned name servers alone. The served serial moved
+without any accepted change. So the client offers neither `get_soa` nor `update_soa`, keeps
+`apex_ns` `NotWritable`, and has `soa_serial` `Provider` (section 11.3). What the probe did not
+cover (a plan that takes the fields, a later serving of the apex NS record) is item 60.
+
 **48.** **First apex runs of the documented writes** at Azure DNS, Route 53 and Google Cloud DNS.
-Their `get_soa`, `update_soa` and apex NS writes (Azure DNS keeping the zone's own servers, Route 53
-`Writable`) are from the documentation and tested against mocks only. `live_<id>_apex` in a
-throwaway zone covers them when the maintainer has credentials and accepts the cost. For Route 53
-the run also answers whether the service takes a `DELETE` of the SOA inside a change batch: if it
-refuses, the client changes the SOA with `UPSERT` and its `update_soa` becomes read-then-write, as
-its rustdoc then says (`src/providers/route53/soa.rs`), and the mock's rule is replaced by the
-observed one.
+Their `get_soa`, and the `update_soa` and apex NS writes of Azure DNS (keeping the zone's own
+servers) and Google Cloud DNS, are from the documentation and tested against mocks only.
+`live_<id>_apex` in a throwaway zone covers them when the maintainer has credentials and accepts the
+cost. At Azure DNS the run also shows whether `GET …/dnsZones/{zone}` lists `properties.nameServers`
+in the form the client parses (host names, with or without the trailing dot): the apex NS write
+reads it after the read of the set and before its `PUT`; a plain read of the set does not (the
+review of 0.5.0, S5).
+
+Route 53 offers `get_soa` only (the review of 0.5.0, M3). No AWS document names the API action that
+changes the SOA or the apex NS rrset: the Developer Guide shows only the console's "Edit" and says
+"You can't delete the records that have a value of NS or SOA for Type" ("Deleting records"), which
+speaks against the conditional batch of a `DELETE` as read and a `CREATE` that every other rrset is
+written with; the provider's Terraform resource (`aws_route53_record`, `allow_overwrite`) changes
+both with an `UPSERT`, which is not conditional, so `Expect::Matches` of the apex NS rrset and the
+read an SOA update rests on would hold only within the process, which `Preconditions::Atomic` does
+not say. A probe in a throwaway hosted zone answers which of the two the service takes: a batch of
+the SOA's `DELETE` as read and `CREATE`, and of the apex NS set's, and an `UPSERT` of each. If the
+batch is taken, `update_soa` (every field but MNAME, and the TTL) and `ApexNs::Writable` come back
+with it, with `live_route53_apex` and its mock twin and stop matrix; if only `UPSERT` is, they need
+a capability that states a guarantee within the process for these two writes, which is the
+maintainer's decision (design section 3.6). The mock still accepts the batch (an invented rule) and
+no client request depends on it.
 
 **49.** **DNSimple apex NS records after a write.** The apex NS set is written with
 `PUT …/ns_records` (Public Beta) and read from the system NS records of the listing. Whether the
 records the endpoint creates come back as system records, and with which TTL, is not documented (the
 example shows system records of TTL 3600). If they do not, the read of the apex set in
-`src/providers/dnsimple/records.rs` changes to what the listing shows, and the mock with it.
+`src/providers/dnsimple/records.rs` changes to what the listing shows, and the mock with it. Also
+not documented: whether `PUT …/ns_records` with `ns_names` alone needs the name server sets feature
+(the reference lists `412` "if the account doesn't have access to the name server sets feature"),
+and whether the call replaces the set or adds to it (the client checks the answer's NS records
+against the names sent and answers `Error::Protocol`, `maybe_applied` true, on a difference; the
+review of 0.5.0, S6). `live_dnsimple_apex` answers all three.
 
 **50.** **Gandi default name servers.** With no NS records at `@`, the client reads the apex set
 from `GET …/nameservers`, documented to return the three default servers, and its first write is a
 `POST` of the rrset. The answer of that route on a real zone, with and without NS records at `@`, is
 not observed; if it differs, `src/providers/gandi/records.rs` and the mock's `DEFAULT_NAME_SERVERS`
-follow it.
+follow it. `live_gandi_apex` runs the apex steps only in a throwaway zone that already holds NS
+records at `@`: in one without, the first write would create NS records at `@` that the client
+cannot delete (apex NS deletes are refused), so that path prints NOT COVERED and writes nothing (the
+review of 0.5.0, S7). The maintainer either provides such a zone or accepts the gap.
 
 **51.** **EdgeCenter MNAME on a plan without the right.** Every SOA update resends `primary_server`
 as read, since the zone `PUT` resends every member. Whether a plan without `can_edit_primary_ns`
 refuses an update that merely resends the unchanged `primary_server` is not documented; if it does,
 every SOA update on such a plan fails, and `gcore_shared/soa.rs` would leave the member out where it
-is unchanged (if the API then keeps it).
+is unchanged (if the API then keeps it). Nor is it known whether such a plan resets MNAME to the
+default without notice: the read after the write compares only the named fields, so
+`live_edgecenter_apex` step 2 prints MNAME before and after an update of another field (the review
+of 0.5.0, N2). Also, as at OVHcloud (item 52): whether the provider moves a serial `update_soa`
+named after the write ("serial number or a zone update timestamp"); then the read-back finds N + 1
+and ends in `Rejected`, and a repeat is `InvalidInput`, and `SoaField::Serial` is withdrawn (N1).
 
 **52.** **OVHcloud SOA endpoint.** Whether `PUT /domain/zone/{zone}/soa` is staged like the records
 (the client follows it with a refresh before the read-back, which publishes whatever else is
 staged); what the model's `ttl` ("Time To Live in seconds") is the TTL of; and the form of `email`
 as RNAME. Neither `ttl` nor `email` is read or offered until observed (`src/providers/ovh/soa.rs`);
-if the endpoint is not staged, the extra refresh can go.
+if the endpoint is not staged, the extra refresh can go. Also whether the refresh moves a serial
+`update_soa` named after the write: then the read-back finds N + 1 and ends in `Rejected`, a repeat
+is `InvalidInput`, and `SoaField::Serial` is withdrawn (the review of 0.5.0, N1).
 
 **53.** **VK Cloud RNAME update.** `update_soa` sends `soa_admin_email` alone (`Dns_Update` has no
 other member) and reads the zone back. Whether the API takes the update, in which address form it
 returns the field, and whether the served SOA follows are not observed. The mapping between RNAME
-and the address in `src/providers/vk_cloud/soa.rs` changes with what is seen.
+and the address in `src/providers/vk_cloud/soa.rs` (RFC 1035 section 8: the first label is the local
+part) changes with what is seen: in particular how the API takes an address whose local part has a
+dot (`first.last@…`) and whether the served RNAME escapes it (`first\.last.`), and whether
+`soa_admin_email` reads back exactly as sent. Letters, digits and `-` only in the domain labels is
+the client's own restriction (the review of 0.5.0, S3), not an observation.
 
-**54.** **reg.ru SOA times** (decision 147). `get_soa` reads the `soa` object of
-`zone/get_resource_records`, and `update_soa` changes MINIMUM through `zone/update_soa`, sending the
-TTL unchanged as read. Not observed: whether the listing shows the new times at once after an
-update, the answer of `zone/update_soa`, whether one time can be sent alone, and MINIMUM as the name
-servers serve it in the SOA. `live_regru_apex` on the delegated test zone, restored afterwards,
-answers the first three; the fourth needs the served SOA asked after the change. The mock's answers
-to these are marked invented (`dev/mock/src/regru.rs`) and follow the observation, and
-`src/providers/regru/soa.rs` drops the resent TTL if one time can go alone.
+**54.** **reg.ru SOA times: settled by the probe and `live_regru_apex` of 2026-12-09** (decision
+147). `get_soa` reads the `soa` object of `zone/get_resource_records`, and `update_soa` changes
+MINIMUM through `zone/update_soa`, sending the TTL unchanged as read. Observed on the delegated test
+zone, restored afterwards: the answer is the domain's entry inside a top-level `success`; MINIMUM
+alone is refused (`NO_PARAM`, `error_params` `{"ttl": null}`), so the TTL must be resent and the
+lost update of the zone TTL (a change of it by another writer between the read and the write is set
+back; the `Regru` rustdoc and `PROVIDERS.md` say so, the review of 0.5.0, S4) stays the price of the
+API; with the TTL resent as read nothing else changed. MINIMUM `1h`, `2h` and `3h` were applied and
+the listing showed them at once; the name servers served them 20 to 280 s later with a serial the
+provider moved (`soa_serial` `Provider`). `4h` was answered `success` and not applied, neither in
+the listing nor at the name servers within 10 minutes: the read after the write reports it as
+`Error::Rejected` with `maybe_applied` true, and nothing is retried. The mock follows each of these
+(`dev/mock/src/regru.rs`). What remains open is item 60.
 
-**55.** **DS writes at Cloudflare and Porkbun** (decision 147). Both clients read a listed DS record
-(canonical DS data where its `content` parses) and do not write DS. At Porkbun a DS record was
-refused at a name that is not a delegation (2026-12-07) and stored and served at one (2026-12-08),
-but the `content` that probe sent is not recorded; at Cloudflare no DS write was observed. A probe
-that writes a DS set at a generated delegation, reads it back and asks the parent's servers adds DS
-to the client's types (`meta.rs`, `records.rs`) in the form seen.
+**55.** **DS writes at Cloudflare and Porkbun: settled by the probes of 2026-12-09** (decision 147).
+At both a DS record at a name without an NS record was refused (Cloudflare `400`, code 9210, "DS
+record must have a corresponding NS record"; Porkbun `400` with the generic
+`CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`), and after an NS record at the name the same
+DS was taken, read back, listed and served by every name server at once. Cloudflare takes it as
+`data` (`key_tag`, `algorithm`, `digest_type`, `digest`) and lists the digest in upper case; Porkbun
+as `content` `<key tag> <algorithm> <digest type> <hex>`, listed as sent. Both clients list DS among
+their types since; Cloudflare's 9210 is `Error::InvalidInput` with the code, and Porkbun's client
+refuses a DS create at a name where its read finds no NS record before any write (section 11.3).
+`live_cloudflare_assumptions` and `live_porkbun_assumptions` write a DS set at their delegation
+`sub`, delete it before the NS set, and Cloudflare's also the refusal without NS.
+
+**56.** **New paths of the verified clients, through the client** (the review of 0.5.0, M2;
+`TESTING_PROVIDERS.md`, sections 6 and 12). The kept reading of TXT at Selectel v2, Yandex Cloud,
+Cloudflare, Porkbun and nic.ru rests on raw probes; the client's own kept encoder and reader have
+not sent a request to a live API. `live_<id>_assumptions` item 12 runs them: a kept set in each form
+the client writes, read back string for string, `Unchanged` when repeated, listed, asked at the name
+servers, a change of the cuts alone, and joined writes next to a record of several strings (a
+TTL-only change, a value added, the TXT value operations), which at nic.ru re-create each record of
+the set and since the review's M1 send its listed `string` elements unchanged. DS at Cloudflare and
+Porkbun was probed by plain requests; `live_<id>_assumptions` writes it through the client at the
+delegation `sub` (and, at Cloudflare, the refusal without NS). `get_soa` at Selectel v2, nic.ru,
+Gcore, DigitalOcean and Yandex Cloud (verified) and Hetzner (not verified) has never run through the
+client (reg.ru's ran in `live_regru_apex` on 2026-12-09): the step of `common::live::read_only`
+prints the fields read and the TTL. The SOA and apex NS writes of Gcore, DigitalOcean and Yandex
+Cloud were probed by plain requests; `live_<id>_apex` runs them through the client in a throwaway
+zone. Until these runs pass on the release commit, these clients changed without the reruns of
+section 12 of `TESTING_PROVIDERS.md`.
+
+**57.** **Google Cloud DNS serial.** `soa_serial` is `Unknown`: no source says whether the service
+moves the SOA serial when records change, and whether a serial an update names reads back unchanged
+(`update_soa` sends the serial as read, or the one named, in the change that deletes the SOA as
+read). `live_google_cloud_apex` prints the serial before and after a record change and after an
+update that names one; `soa_serial` and the rustdoc of `src/providers/google_cloud/soa.rs` follow.
+
+**58.** **Yandex Cloud and Selectel v2: what the probes of 2026-12-09 did not cover.** At Yandex
+Cloud: a stale deletion of the SOA inside `updateRecordSets` (another writer changed the SOA after
+the client's read). The documentation lists "Deleted record is not found" and "Found record with
+matched type and name but different TTL, value, or description" among the refusals, and a stale
+deletion was observed refused for other types on 2026-12-06 (`400`, code 9), but not for the SOA;
+`update_soa` relies on it to be conditional on its read, and a mock test holds the re-run after such
+a refusal. Also at Yandex Cloud: whether a public zone is billed for the minutes it exists (no price
+was shown; billing is per folder), which decides what a run of `live_yandex_cloud_apex` in a
+throwaway zone costs. DS at Yandex Cloud and Selectel v2 was not in that round (neither client lists
+the type); a DS probe at a generated delegation (`TESTING_PROVIDERS.md`, section 14, P8) would
+decide whether either writes it.
+
+**59.** **Gcore and DigitalOcean: what the probes of 2026-12-09 did not cover.** At Gcore: `contact`
+and `primary_server` on a plan that lets them be changed (the form stored and served; the account
+has the Free plan only), so MNAME and RNAME stay not offered, and RNAME is read only from an e-mail
+address whose local part is one label (the one form seen served); whether two writes in the same
+second give two serials; a create or delete of the apex NS rrset (only its replacement was tried);
+the bounds of REFRESH, RETRY and EXPIRE other than REFRESH 0 (a value the provider replaces is found
+by the read after the write). Whether the same holds at EdgeCenter, which shares the code and was
+not probed: its capabilities still rest on its specification. At DigitalOcean: an upper bound of the
+SOA `ttl`; whether a record without a TTL of its own would follow the zone file's `$TTL` (the API
+gives every record a TTL, and the client always sends one); whether the domain's `ttl` member
+follows the SOA record's; the absolute name `<domain>.` for a record at the apex (the probe created
+NS records at `@`, which the client sends for NS there; other types at the apex keep the absolute
+name, as before). DS at DigitalOcean was not in the round.
+
+**60.** **Cloudflare, Porkbun, nic.ru and reg.ru: what the probes of 2026-12-09 did not cover.** At
+Cloudflare: any SOA field taken (the account is Free; every change within the bounds was 1003),
+whether a paid plan takes each field and whether `soa.ttl` then becomes the served SOA TTL, so
+`get_soa` and `update_soa` stay not offered; whether the apex NS record would be served later than
+15 s after its create. At Cloudflare and Porkbun: an empty string first or last in a kept record
+(`"" "x"`, `"x" ""`), refused before any write and read as non-canonical data; two records of one
+joined value in other strings in one set, refused before any write. At nic.ru: kept records whose
+text (the strings joined by `" "`) is between 20 and 254 octets, served as listed by the rule that
+gives every observation but not tried; a string with a quote or a backslash near the limit, and one
+string over 255 octets outside ASCII (whether the cut counts octets or characters); and, by the same
+rule, the joined reading: a value the client writes in strings that are not all of 255 octets (a cut
+moved back for a space or a character of several octets) gives a record text in which a cut can fall
+inside a `" "`, which the name servers would serve with a space added or the strings broken (as
+254 + `x` was served with a string of one space); the joined writes of 2026-12-08 that were served
+in full used cuts of exactly 255, where the rule keeps every `" "` whole. A live run of such a value
+decides whether the joined writer must cut at exactly 255 octets. At reg.ru: which values of
+`minimum_ttl` the API applies beyond `1h`, `2h` and `3h` (and `1d` for `ttl`), `4h` answered
+`success` and dropped; whether a change of a record moves the serial.
 
 #### Open: needs the maintainer's decision
 
@@ -1280,7 +1525,8 @@ writes at an apex only in a throwaway zone that is not delegated, or on a local 
 reg.ru SOA timers (TTL and minimum) on its test zone, changed and restored (sections 3.4 and 3.10;
 section 13.3, decisions 140 to 142). In 0.5.0 each provider's `get_soa`, SOA fields, serial and apex
 NS are in section 11.2; at reg.ru only MINIMUM is written, since its TTL is the whole zone's
-(decision 147). The observations still owed are items 46 to 55.
+(decision 147). The observations still owed are items 48 to 53 and 56 to 60; items 46, 47, 54 and 55
+were settled by the local-server runs and the probes of 2026-12-09 (decision 149).
 
 **13.** **Typed views for more record types.** Settled by the maintainer on 2026-12-08: `Soa` and
 `Sshfp` are public typed views (section 2.3; section 13.3, decision 144).

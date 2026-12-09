@@ -19,13 +19,13 @@ Each change, and what an application or a test edits for it:
 
 - A `set_rrset` of the NS rrset at the zone apex is `Error::Unsupported` (part
   `OperationPart::ApexNs`) instead of `Error::InvalidInput` where the provider cannot write it
-  (`Capabilities::apex_ns` is `NotWritable`): every provider but Azure DNS, DNSimple, Gandi, RFC
-  2136 and Route 53. At those five the write is now carried out under `Expect::Matches` (Azure DNS
-  only with the name servers it assigned to the zone); `Expect::Any` and `Expect::Absent` stay
-  `Error::InvalidInput`, and a `delete_rrset` of the apex NS rrset stays `Error::InvalidInput`
-  everywhere. Edit: code that expects `ErrorKind::InvalidInput` for this write expects
-  `ErrorKind::Unsupported` (or reads `Capabilities::apex_ns` first); code that sends such a write
-  under `Expect::Matches` to one of the five providers and relied on its refusal stops sending it.
+  (`Capabilities::apex_ns` is `NotWritable`): every provider but Azure DNS, DigitalOcean, DNSimple,
+  Gandi, Gcore, RFC 2136 and Yandex Cloud. At those seven the write is now carried out under
+  `Expect::Matches` (Azure DNS only with the name servers it assigned to the zone); `Expect::Any`
+  and `Expect::Absent` stay `Error::InvalidInput`, and a `delete_rrset` of the apex NS rrset stays
+  `Error::InvalidInput` everywhere. Edit: code that expects `ErrorKind::InvalidInput` for this write
+  expects `ErrorKind::Unsupported` (or reads `Capabilities::apex_ns` first); code that sends such a
+  write under `Expect::Matches` to one of the seven and relied on its refusal stops sending it.
 - Gandi: `get_rrset` of the NS rrset at the zone apex reads the three default name servers LiveDNS
   serves (`GET …/nameservers`) where the zone has no NS records at `@`, instead of `None`. Edit:
   code that took `None` for "the provider's default servers" compares with the set read instead.
@@ -64,12 +64,30 @@ Each change, and what an application or a test edits for it:
   the provider mock's. Edit: such a test sets the SOA through the provider mock's `Control` instead.
 - `zonewright-mock`, behavior of single mocks that a test may have relied on: the reg.ru mock
   publishes every record with the zone's TTL (the TTL of its `soa` object), as the provider's name
-  servers were seen to serve them; the Route 53 mock replaces an SOA rrset by a `DELETE` and a
-  `CREATE` in one batch (it took only `UPSERT` before) and refuses a batch that leaves the apex
-  without exactly one SOA and one NS rrset; the RFC 2136 mock answers DS at the name of a delegation
-  from the parent zone, with authority, instead of a referral; the Selectel v2 mock publishes a TXT
-  string longer than 255 octets in cuts of 255. Edit: a test that asserted the earlier answer
-  asserts the new one.
+  servers were seen to serve them, refuses `zone/update_soa` without `ttl` (`NO_PARAM` in the
+  domain's entry) and answers `success` for `minimum_ttl` `4h` without applying it, as observed on
+  2026-12-09; the nic.ru mock serves a TXT record as nic.ru's name servers were seen to (its
+  `string` elements joined by `" "` and cut again into pieces of 255 octets), so a record whose text
+  is over 255 octets is served cut otherwise than listed (a string of 255 octets is no longer
+  followed by an empty string when it is alone); the Cloudflare mock takes DS by its `data` fields
+  at a name with an NS record, lists the digest in upper case, and refuses DS at a name without one
+  (code 9210); the Route 53 mock replaces an SOA rrset by a `DELETE` and a `CREATE` in one batch (it
+  took only `UPSERT` before) and refuses a batch that leaves the apex without exactly one SOA and
+  one NS rrset; the RFC 2136 mock answers DS at the name of a delegation from the parent zone, with
+  authority, instead of a referral, advances the SOA serial by one with every update that changes
+  the zone and does not replace the SOA (as BIND and Knot DNS do), and by default answers NXRRSET to
+  a value prerequisite on an SOA an UPDATE replaced, until another change advances the serial (as
+  PowerDNS 4.9.20 does; `Control::lenient_soa_prerequisite` turns this off); the Selectel v2 mock
+  publishes a TXT string longer than 255 octets in cuts of 255; the Gcore mock answers a zone's
+  `PUT` as Gcore was observed to on 2026-12-09 (a member left out is reset to the new zone's value,
+  `nx_ttl` outside 1 to 3600 and a changed `contact` or `primary_server` are `400`, a `refresh` of 0
+  becomes 5400, the serial is the Unix time of every write whatever is sent), answers `contact` as
+  an e-mail address (a new zone's is the provider's), publishes the SOA with `nx_ttl` as its TTL,
+  starts a zone with `nx_ttl` 300, and takes a `PUT` of the apex NS rrset; the DigitalOcean mock
+  answers a domain's `zone_file` (`$TTL`, the SOA line, the apex NS records), takes and ignores a
+  `data` in an update of the SOA record, refuses its `ttl` below 300 and its delete with the
+  observed texts, and moves the zone file's serial with every change. Edit: a test that asserted the
+  earlier answer asserts the new one, or turns the RFC 2136 mock's PowerDNS behavior off.
 
 Unchanged by default: `ContextOptions::max_concurrent_calls` is `None`, no cap, as before. Without a
 cap, `Provider::time_bound` gives the bound after a stop as `Unbounded::NoConcurrencyCap` at a
@@ -121,18 +139,23 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
 - The SOA of a zone: `Provider::get_soa(zone) -> SoaFields` and
   `Provider::update_soa(zone, &SoaFields) -> SetOutcome`, which changes the named fields only,
   answers `Unchanged` when they already hold, checks a named serial in serial-number arithmetic (RFC
-  1982; an equal serial is no change and is not sent), sends the serial only when one is named,
-  reads the fields again after the write and reports a field the provider did not take as
+  1982; an equal serial is no change and is not sent), sends the serial only when one is named
+  except where the write carries the whole SOA record (Azure DNS, Google Cloud DNS and Yandex Cloud
+  send it as read, under the write's condition on the read; RFC 2136 sends the serial as read plus
+  one), reads the fields again after the write and reports a field the provider did not take as
   `Error::Rejected` with `maybe_applied` true (design section 3.10, decisions 140 and 141). The TTL
   of the SOA is set as a number; a read reports `RrsetTtl::ProviderDefault` where the SOA rrset has
   none of its own. Serialized with every write at the zone's name; stoppable at the safe points of a
   write. `SoaFields`, `SoaField`, `Operation::GetSoa`, `Operation::UpdateSoa`, and the capabilities
   `get_soa`, `update_soa`, `soa_fields`, `soa_fields_by_plan` and `soa_serial` (`SoaSerial`). Where
   a provider offers them is listed below; a field outside `soa_fields` is `Error::Unsupported` (part
-  `OperationPart::SoaField`) before any request.
+  `OperationPart::SoaField`) before any request. Where one member of a provider's API sets two
+  fields at once (MINIMUM and the TTL at Gcore and DigitalOcean), both are listed and an update
+  names both, with one value, or neither; one of them alone is `Error::InvalidInput` before any
+  request (decision 149).
 - `Capabilities::apex_ns` (`ApexNs`): whether `set_rrset` writes the NS rrset at the zone apex, and
   then only under `Expect::Matches` (decision 142): at Azure DNS (`WritableKeepingProviderServers`),
-  DNSimple, Gandi, RFC 2136 and Route 53.
+  DigitalOcean, DNSimple, Gandi, Gcore, RFC 2136 and Yandex Cloud.
 - `OperationPart` and the field `part` of `Error::Unsupported`, for a part of an offered operation
   that a provider does not offer (the kept reading, an apex NS write, an SOA field), with
   `Error::unsupported_for` and `Error::unsupported_part`; `OperationPart::as_str` is a stable
@@ -146,8 +169,8 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
   digest octet; the digest's length is not checked against its type. The generic form of type 43 is
   converted to this text, so a DS value read from a provider and one seen by the inspector compare
   directly. A provider writes DS where its `Capabilities::record_types` lists the type, as for any
-  type: Gcore and Route 53, and RFC 2136, which writes any type with a wire form; no client's type
-  set changes in this release.
+  type: Gcore and Route 53 as before, RFC 2136, which writes any type with a wire form, and since
+  this release Cloudflare and Porkbun (below).
 - The record layer refuses `set_rrset` of a DS rrset at the zone apex with `Error::InvalidInput`
   before any request: a DS rrset is data of the parent zone, at the name of a delegation. Reading
   and deleting a stray one there are not refused.
@@ -158,52 +181,135 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
   forms refuse a DS question at the apex of the zone they ask.
 - `dns01::select_zone`'s documentation says how to select the zone of a DS rrset: with the name's
   parent.
+- Constructors for a test double of `Provider`, so it can return every value the staged-change and
+  stop API returns: `StagedMark::new(pending, confirmed, unsure)`,
+  `Error::with_rejection(Rejection)` (sets the reason of an `Error::Rejected`, returns any other
+  error unchanged) and `TimeBound::new(after_stop, whole_call)`.
+- `zonewright-mock` re-exports `serde_json` (feature `http`), beside `axum`, so a test builds the
+  `serde_json` values of the HTTP mocks' public signatures with the version the mock is built with.
+- `zonewright-mock`: the Yandex Cloud mock's `Control::insert_apex` gives a zone the SOA and NS
+  record sets the provider creates with a zone (`yandex_cloud::APEX_SOA`, `APEX_NS`, in the form
+  observed on 2026-12-09 with the host names replaced); the standard seed holds neither.
 
-Per provider (design sections 2.6, 3.6 and 11.3; none of the SOA and apex NS writes below has been
-run against the provider's live API yet unless it says so):
+Per provider (design sections 2.6, 3.6 and 11.3). None of the SOA and apex NS writes below has been
+run through the client against the provider's live API, except reg.ru's MINIMUM (`live_regru_apex`);
+where a bullet says observed, plain requests of a probe saw it:
 
 - The kept reading of TXT at Cloudflare, Porkbun and nic.ru, in the forms observed there (live runs
-  of 2026-12-06 to 2026-12-08). Refused after the read and before any write: a record with an empty
-  string at all three; at nic.ru also a string of 255 octets and a string that ends with a space or
-  holds two spaces in a row. A record another writer stored reads as the name servers serve it
-  (Porkbun: quoted strings and bare words one string each, longer ones in cuts of 255; nic.ru: each
-  `string` element one string, a longer one in cuts of 255, and a record with an element whose
-  length is a multiple of 255 octets as non-canonical data; Cloudflare: unquoted content over 255
-  octets as non-canonical data).
-- The kept reading of TXT at Selectel v2 and Yandex Cloud, in the forms observed there. Refused
-  after the read and before any write: a record with an empty string beside other strings at both;
-  at Yandex Cloud also a new record whose joined value another record of the set holds in other
-  cuts. A record another writer stored reads as the name servers serve it (Selectel v2: quoted
-  strings, a longer one in cuts of 255; Yandex Cloud: the strings of the master-file reading, data
-  it leaves undecided as non-canonical data).
+  and probes of 2026-12-06 to 2026-12-09). Written as given at Cloudflare and Porkbun: an empty
+  string between two others, strings of 255 octets in a row (Porkbun: three), UTF-8 cut anywhere
+  (Cloudflare). Refused after the read and before any write: a record whose first or last string is
+  empty (not tried) at Cloudflare and Porkbun, and a set in which a record to be created or changed
+  holds the joined value of another record of the set in other strings (not observed); at nic.ru an
+  empty string, a string that ends with a space or holds two spaces in a row, and a record whose
+  text, its strings joined by `" "` with a quote or backslash counted twice, is over 254 octets:
+  nic.ru lists the strings as sent, but its name servers serve a longer record cut again (observed
+  on 2026-12-09 for 254 and `x`, `x` and 255, and 255, 255 and `x`; on 2026-12-08 for 255 and
+  another), which covers more than the earlier refusal of a string of 255 octets. A record another
+  writer stored reads as the name servers serve it (Porkbun: quoted strings and bare words one
+  string each, an empty quoted string between two others one string, `"a""b"` as two, longer ones in
+  cuts of 255; nic.ru: the `string` elements of a record whose text is at most 254 octets one string
+  each, one element over 255 octets of ASCII without a quote or backslash in cuts of 255, every
+  other record as non-canonical data; Cloudflare: unquoted content in cuts of 255 (300 octets were
+  served as 255 and 45), quoted content with nothing between two strings or with an empty string
+  first or last as non-canonical data).
+- DS at Cloudflare and Porkbun (`record_types` lists `DS`), written at a name with an NS rrset, a
+  delegation, as both were observed to take and serve it on 2026-12-09. Cloudflare: written from its
+  fields (`data`), read with the digest the API lists in upper case; at a name without an NS rrset
+  the API refuses it with code 9210, which is `Error::InvalidInput` with that code. Porkbun: written
+  as `content`; a DS create where the read finds no NS record at the name is `Error::InvalidInput`
+  before any write (the API answers it with a generic `CREATE_ERROR_…`).
+- Cloudflare: the SOA stays unsupported and the apex NS rrset unwritable, now from a probe of
+  2026-12-09 in a zone created for it: every SOA field was refused on the Free plan (code 1003), the
+  zone settings report no serial, and an apex NS record was taken and listed but not served.
+  `soa_serial` is `Provider`: Cloudflare moved the served serial on its own.
+- The kept reading of TXT at Selectel v2 and Yandex Cloud, in the forms observed there (live runs
+  and probes of 2026-12-06 to 2026-12-09). Written as given: an empty string between two others at
+  both, and at Selectel v2 also first; strings of 255 octets alone or in a row; a string that ends
+  in a space; at Yandex Cloud also two records of one joined value in other cuts in one set (the API
+  compares the strings of its records, not their joined values). Refused after the read and before
+  any write: an empty string last among several or two in a row at both, and at Yandex Cloud also
+  first. A record another writer stored reads as the name servers serve it (Selectel v2: quoted
+  strings, a longer one in cuts of 255; Yandex Cloud: the strings of the master-file reading, a
+  quoted string over 255 octets as the API stores it, already cut, data it leaves undecided as
+  non-canonical data).
+- Yandex Cloud: `get_soa` and `update_soa` of every field of the SOA record set, MNAME and its TTL
+  included, as one strict `updateRecordSets` that deletes the set as read and adds the new one (the
+  serial sent as read where the update names none); `soa_serial` is `Application`: the provider
+  never moves it, and its API takes a smaller serial, so the client's serial-number check is the
+  only guard. An MNAME or RNAME that needs an escape is `Error::InvalidInput` before any request.
+  `set_rrset` writes the NS record set at the zone apex under `Expect::Matches`, in the same way;
+  the API takes a set without the provider's own name servers, and so does the client. Observed live
+  on 2026-12-09 in a throwaway zone: every field, MNAME included, and the apex NS set (widened,
+  without the provider's servers, put back) taken, read back and served at once.
+- Gcore: `get_soa` and `update_soa` through the zone's settings (`GET` and `PUT /v2/zones/{name}`).
+  `get_soa` reports MNAME (`primary_server`), RNAME (`contact` with its `@` as a dot, only for an
+  address whose local part is one label of letters, digits and `-`), the serial, REFRESH, RETRY,
+  EXPIRE (`expiry`), MINIMUM (`nx_ttl`) and the TTL of the SOA, which is `nx_ttl` too. `update_soa`
+  changes REFRESH, RETRY and EXPIRE, and MINIMUM with the TTL: one member sets both, so an update
+  names both with one value from 1 to 3600 or neither, else `Error::InvalidInput` before any
+  request; a REFRESH of 0, which the provider replaces by its default, is refused before any
+  request. The update resends every member as read (the provider resets one left out). MNAME and
+  RNAME are not offered (refused by the Free plan; their form on another plan was not observed); the
+  serial is the provider's (`soa_serial` `Provider`: the Unix time of every write, a named one
+  ignored). `set_rrset` writes the NS rrset at the zone apex under `Expect::Matches` (one `PUT`);
+  the provider takes a set without its own name servers. DS at a name without an NS rrset is
+  written, as before: Gcore takes and serves it. Observed live on 2026-12-09 in a throwaway zone:
+  each offered field taken, read back and served, `nx_ttl` served as MINIMUM and the SOA's TTL, the
+  apex NS set widened, without the provider's servers and put back, each served.
+- DigitalOcean: `get_soa` from the SOA record (its TTL) and the domain's zone file (MNAME, RNAME,
+  REFRESH, RETRY, EXPIRE, MINIMUM), without a serial: the name servers serve 0 whatever the zone
+  file says. `update_soa` changes MINIMUM and the TTL of the SOA together, with one value of at
+  least 300, by a `PATCH` of the SOA record's `ttl`, the one member the API changes: it sets the
+  SOA's TTL, MINIMUM and the zone file's `$TTL` at once, so an update naming one of the two alone is
+  `Error::InvalidInput` before any request; `soa_serial` is `Provider` (the zone file's serial moves
+  with every change). `set_rrset` writes the NS records at the zone apex under `Expect::Matches`,
+  creates first and deletes last, the provider's own records included; an NS record at the apex is
+  created at `@`. Observed live on 2026-12-09 in a throwaway domain: the SOA's `ttl` taken (at
+  least 300) and served as the TTL and MINIMUM, changes of its `data` answered `200` and ignored,
+  apex NS records added and deleted, the provider's own included.
 - RFC 2136: the kept reading of TXT: RDATA carries the character-strings, so every form is written
   as given and read as the server sends it, in queries and zone transfers alike. `get_soa` and
-  `update_soa` of every field and the TTL of the SOA, one UPDATE that adds the new SOA RR under the
-  prerequisite of the SOA RR as read, with the serial named or the serial read plus one (RFC 2136
-  section 3.4.2.2); `soa_serial` is `Unknown`, the server's. `set_rrset` writes the NS rrset at the
-  zone apex under `Expect::Matches` as one UPDATE that adds the new RRs before it deletes the old
-  ones one by one (sections 3.4.2.3 and 3.4.2.4). A DS rrset at the name of a delegation is read and
-  written as any other set. All from the RFCs; `tests/rfc2136_servers.rs` gains the runs against
-  local BIND, Knot DNS and PowerDNS that are to confirm them before the release.
-- Route 53: `get_soa`, and `update_soa` of RNAME, the serial, REFRESH, RETRY, EXPIRE, MINIMUM and
-  the TTL of the SOA (`soa_serial` `Application`), written as one change batch that deletes the SOA
-  as read and creates the new one; MNAME is not offered. `set_rrset` writes the NS rrset at the zone
-  apex under `Expect::Matches`, with the same kind of batch. From the documentation.
+  `update_soa` of every field of the SOA RR (not the TTL of the SOA rrset, which PowerDNS keeps),
+  one UPDATE that adds the new SOA RR under the prerequisite of the SOA RR as read, with the serial
+  named or the serial read plus one (RFC 2136 section 3.4.2.2); `soa_serial` is `Unknown`, the
+  server's. `set_rrset` writes the NS rrset at the zone apex under `Expect::Matches` as one UPDATE
+  that adds the new RRs before it deletes the old ones one by one (sections 3.4.2.3 and 3.4.2.4). A
+  DS rrset at the name of a delegation is read and written as any other set. From the RFCs, and run
+  on 2026-12-09 against local BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS 4.9.20
+  (`tests/rfc2136_servers.rs`): every kept form, every SOA field offered, full and TTL-only apex NS
+  replacements and DS at a delegation agree on all three. PowerDNS fails a value prerequisite on the
+  SOA it serves once an UPDATE replaced that SOA; on such an NXRRSET the client reads the SOA again
+  and, when it is unchanged and the new SOA carries the serial as read plus one, sends the update
+  once more without the prerequisite, conditional on the serial alone; an update that names another
+  serial is `Error::Conflict` there, nothing written, since without the prerequisite it could
+  overwrite an SOA another writer wrote in between (decision 149). The ignored tests also record,
+  through `nsupdate`, what the servers do with updates the client never sends (SOA serials lower,
+  equal or greater, a stale SOA prerequisite, deletes at the apex, DS at the apex), and start
+  PowerDNS without its security poll, which queried the system's resolver. Knot DNS keeps the TTL of
+  an NS RR added again, so a new TTL for the apex NS rrset while one of its records stays is
+  `InvalidInput` before any request. PowerDNS cannot transfer a zone holding a TXT record of 64000
+  octets.
+- Route 53: `get_soa` (`soa_serial` `Application`), from the documentation. `update_soa` and writes
+  of the NS rrset at the zone apex are not offered: no source names the API action that changes
+  them, the Developer Guide says NS and SOA records cannot be deleted, and the provider's Terraform
+  resource changes them with an `UPSERT`, which is not conditional. A live run decides.
 - Azure DNS: `get_soa`, and `update_soa` of RNAME, the serial, REFRESH, RETRY, EXPIRE, MINIMUM and
   the TTL of the SOA record set (`PUT …/SOA/@` with `If-Match`); MNAME (`host`) is not offered, an
   RNAME with a dot in the mailbox's local part is `Error::InvalidInput` before any request, and
   `soa_serial` is `Application`. `set_rrset` writes the NS record set at the zone apex under
-  `Expect::Matches` and only with the name servers Azure DNS assigned to the zone (read from the
-  zone's `nameServers`); a set without them is `Error::InvalidInput` after the read and before any
-  write. From the documentation.
+  `Expect::Matches` and only with the name servers Azure DNS assigned to the zone (the write reads
+  the zone's `nameServers` after the read of the set and before its `PUT`; a read of the set alone
+  sends one request, as before); a set without them is `Error::InvalidInput` after the reads and
+  before any write. From the documentation.
 - Google Cloud DNS: `get_soa`, and `update_soa` of RNAME, the serial, REFRESH, RETRY, EXPIRE,
   MINIMUM and the TTL of the SOA, written as one change that deletes the SOA as read and adds the
   new one; MNAME is not offered, and `soa_serial` stays `Unknown`. From the documentation.
 - EdgeCenter: `get_soa` and `update_soa` through the zone's settings (`GET` and
   `PUT /v2/zones/{name}`): MNAME (`primary_server`, only where the account's plan allows it, listed
   in `soa_fields_by_plan`), the serial, REFRESH, RETRY, EXPIRE and MINIMUM (`nx_ttl`). The update
-  resends every setting as read, the serial only when named. RNAME (`contact`, whose form is not
-  established) and the TTL of the SOA (no such setting) are not offered. From the provider's
+  resends every other setting as read, the serial only when named. RNAME (`contact`, whose form is
+  not established) and the TTL of the SOA (no such setting) are not offered. From the provider's
   specification.
 - OVHcloud: `get_soa` and `update_soa` through the zone's `soa` endpoint: MNAME (`server`), the
   serial, REFRESH, EXPIRE and MINIMUM (`nxDomainTtl`); the API has no RETRY, and RNAME (`email`) and
@@ -213,35 +319,46 @@ run against the provider's live API yet unless it says so):
   From the provider's schema.
 - VK Cloud: `get_soa` (every field but the TTL; `soa_ttl` is MINIMUM) and `update_soa` of RNAME, the
   one field the API's zone update carries, sent as the e-mail address `soa_admin_email` (the first
-  label of RNAME is the local part, an escaped dot in it a dot). An RNAME that does not map to an
-  address is `Error::InvalidInput` before any request. From the provider's OpenAPI.
+  label of RNAME is the local part, an escaped dot in it a dot; the other labels hold letters,
+  digits and `-` only). An RNAME that does not map to an address is `Error::InvalidInput` before any
+  request. From the provider's OpenAPI.
 - reg.ru: `get_soa` of the two SOA times its API has, MINIMUM and the TTL of the SOA, in whole hours
   or days (`zone/get_resource_records`), and `update_soa` of MINIMUM (`zone/update_soa`, sent with
-  the TTL as read). The TTL of the SOA is the TTL of the whole zone at reg.ru, which every record of
-  the zone is served with (observed on 2026-12-08), so it is not offered: an update that names it is
-  `Error::Unsupported`. Every other field reads as `None` and is `Error::Unsupported` in an update.
-  From the documentation; MINIMUM was not yet written against the live API.
+  the TTL as read, without a condition: a change of the zone's TTL by another writer between the
+  read and the write is set back). The TTL of the SOA is the TTL of the whole zone at reg.ru, which
+  every record of the zone is served with (observed on 2026-12-08), so it is not offered: an update
+  that names it is `Error::Unsupported`. Every other field reads as `None` and is
+  `Error::Unsupported` in an update. Observed on 2026-12-09 in the test zone: `ttl` must be sent
+  with `minimum_ttl` (`NO_PARAM` without it); MINIMUM `1h`, `2h` and `3h` were applied, read back at
+  once and served 20 to 280 seconds later; `4h` was answered `success` and not applied, which the
+  read after the write reports as `Error::Rejected` with `maybe_applied` true (nothing is retried).
+  `soa_serial` is `Provider`: each applied change moved the served serial.
 - DNSimple: `get_soa`, from the SOA system record of the listing (`update_soa` stays
   `Error::Unsupported`); `soa_serial` is `Provider`. `set_rrset` writes the NS records at the zone
   apex under `Expect::Matches` through the zone NS records endpoint (`PUT …/ns_records`, Public
-  Beta), one request with every name; their TTL cannot be changed (`Error::InvalidInput` before any
-  request), and an account without the name server sets feature gets `Error::Rejected` (`412`). From
-  the documentation.
+  Beta, "Update the NS records for a zone"), one request with every name and no condition, so an NS
+  record another writer adds after the read is dropped. That the endpoint replaces the set is
+  inferred: its answer, the zone's NS records, must list exactly the names sent, otherwise the
+  result is `Error::Protocol` with `maybe_applied` true. The request carries no TTL, so a plan that
+  changes one is `Error::InvalidInput` before any request; the TTL the provider gives the records it
+  creates is not documented. A refusal (`412` "if the account doesn't have access to the name server
+  sets feature", which the documentation does not tie to `ns_names`) is `Error::Rejected`. From the
+  documentation.
 - Gandi: `set_rrset` writes the NS rrset at the zone apex under `Expect::Matches`; where the zone
   has no NS records at `@`, the first write creates the rrset. From the documentation.
 - `get_soa` alone, the SOA not written: Selectel v2 (from the SOA record of the zone's listing; the
   SOA "cannot be edited"; `soa_serial` `Provider`), Hetzner (from the zone's SOA rrset, with its
   TTL; no source says a change is taken; `soa_serial` `Provider`) and nic.ru (from the SOA record of
   the zone listing; no write of it is documented).
-- `soa_serial` where a source states it and nothing else is offered: `Provider` at deSEC, Cloud.ru
-  and Timeweb Cloud, `Application` at Yandex Cloud (documented: the service "does not change the
-  `SERIAL` field value").
+- `soa_serial` where a source states it and nothing else of the SOA is offered: `Provider` at deSEC,
+  Cloud.ru and Timeweb Cloud.
 - `live_<id>_apex` for every provider whose client offers `update_soa` or writes the apex NS rrset
-  (Azure DNS, DNSimple, EdgeCenter, Gandi, Google Cloud DNS, OVHcloud, reg.ru, Route 53, VK Cloud),
-  run only by the maintainer: in a throwaway zone named by `ZONEWRIGHT_LIVE_<ID>_APEX_ZONE`, refused
-  when the public DNS delegates it, everything changed put back also when the test fails; at reg.ru
-  MINIMUM in its test zone, by the maintainer's leave (`TESTING_PROVIDERS.md`, section 14). Each has
-  its mock twin.
+  (Azure DNS, DigitalOcean, DNSimple, EdgeCenter, Gandi, Gcore, Google Cloud DNS, OVHcloud, reg.ru,
+  VK Cloud, Yandex Cloud), run only by the maintainer: in a throwaway zone named by
+  `ZONEWRIGHT_LIVE_<ID>_APEX_ZONE`, refused when the public DNS delegates it, everything changed put
+  back also when the test fails; at reg.ru MINIMUM in its test zone, by the maintainer's leave
+  (`TESTING_PROVIDERS.md`, section 14). At Gandi the test writes nothing in a zone without NS
+  records at `@`, where it would leave records the client cannot delete. Each has its mock twin.
 - `zonewright-mock`: `dns::TYPE_DS` and `Data::ds`. The DNS mock answers a DS question at the name
   of a delegation from the parent zone with authority (the records, or NODATA with the parent's SOA)
   instead of a referral, and a DS question at the apex of a zone whose parent it does not serve with
@@ -276,6 +393,13 @@ run against the provider's live API yet unless it says so):
 - Route 53 reads and writes DS records through the canonical DS text instead of its own conversion
   to the generic form, and Gcore through the core's DS type; the values they read and write are the
   same.
+- nic.ru: a change of the TTL alone re-creates each TXT record of the rrset with exactly the
+  `string` elements the listing showed for it, in either reading, so another writer's record of
+  several strings keeps them; before, it was re-created from its joined value cut again (a DNS-SD
+  record `"txtvers=1" "rp=printers/1"` came back as one string, a listed string of 300 octets as
+  two). A listed record whose elements cannot be sent unchanged (an empty one, a space at the end or
+  two in a row, a character the API refuses, more than 32000 octets) keeps its TTL: the change is
+  `Error::InvalidInput` before any write.
 
 ## 0.4.1 - 2026-12-09
 

@@ -701,14 +701,16 @@ const EXTRAS: &[Extras] = &[
         ApexNs::NotWritable,
     ),
     // Kept TXT: quoted strings stored as sent and served as written (observed 2026-12-06 to
-    // 2026-12-08). SOA settings wait for the throwaway-zone probe.
+    // 2026-12-09). The throwaway-zone probe of 2026-12-09: every SOA field refused on the Free
+    // plan (code 1003), the serial moved by Cloudflare on its own, an apex NS record stored and
+    // not served.
     (
         ProviderId::Cloudflare,
         TxtBoundarySupport::Kept,
         false,
         &[],
         &[],
-        SoaSerial::Unknown,
+        SoaSerial::Provider,
         ApexNs::NotWritable,
     ),
     (
@@ -720,14 +722,18 @@ const EXTRAS: &[Extras] = &[
         SoaSerial::Provider,
         ApexNs::NotWritable,
     ),
+    // DigitalOcean: the SOA record's `ttl`, its one writable member, sets MINIMUM and the TTL
+    // together (so only both, with one value); the zone file's serial moves with every change;
+    // the apex NS records created and deleted one at a time, the provider's own included
+    // (observed in a throwaway domain, 2026-12-09).
     (
         ProviderId::DigitalOcean,
         TxtBoundarySupport::NotKept,
-        false,
+        true,
+        &[SoaField::Minimum, SoaField::Ttl],
         &[],
-        &[],
-        SoaSerial::Unknown,
-        ApexNs::NotWritable,
+        SoaSerial::Provider,
+        ApexNs::Writable,
     ),
     // DNSimple: the SOA system record is read, never written; DNSimple moves the serial; the
     // apex NS records through the zone NS records endpoint (support "SOA records"; API "Zone NS
@@ -770,14 +776,24 @@ const EXTRAS: &[Extras] = &[
         SoaSerial::Unknown,
         ApexNs::Writable,
     ),
+    // Gcore: the SOA as the zone's settings; REFRESH, RETRY and EXPIRE, and MINIMUM with the TTL
+    // (`nx_ttl` sets both), taken and served; MNAME and RNAME refused by the Free plan; the
+    // serial the Unix time of every write; the apex NS set taken whole, with or without the
+    // provider's servers (observed in a throwaway zone, 2026-12-09).
     (
         ProviderId::Gcore,
         TxtBoundarySupport::NotKept,
-        false,
+        true,
+        &[
+            SoaField::Refresh,
+            SoaField::Retry,
+            SoaField::Expire,
+            SoaField::Minimum,
+            SoaField::Ttl,
+        ],
         &[],
-        &[],
-        SoaSerial::Unknown,
-        ApexNs::NotWritable,
+        SoaSerial::Provider,
+        ApexNs::Writable,
     ),
     // The SOA is an rrset "you can modify ... as needed", MNAME not documented as changeable;
     // the apex NS "must match the name servers for your zone" (records-overview page).
@@ -810,9 +826,9 @@ const EXTRAS: &[Extras] = &[
         SoaSerial::Provider,
         ApexNs::NotWritable,
     ),
-    // Kept TXT with limits: each `string` element listed and served as one string (observed
-    // 2026-12-07 and 2026-12-08); the SOA read from the zone listing (documentation 4.5.1,
-    // 4.5.2, 4.6.1), never written.
+    // Kept TXT with limits: the `string` elements listed as sent and served as listed while
+    // the record's text fits 254 octets (observed 2026-12-07 to 2026-12-09); the SOA read from
+    // the zone listing (documentation 4.5.1, 4.5.2, 4.6.1), never written.
     (
         ProviderId::Nicru,
         TxtBoundarySupport::Kept,
@@ -852,49 +868,53 @@ const EXTRAS: &[Extras] = &[
     // The zone's `soa` object carries the TTL of the whole zone and MINIMUM, read with the
     // records and changed by `zone/update_soa` (documentation, as the Perl SDK mirrors it;
     // observed 2026-12-08). Only MINIMUM is changed: the TTL is that of every record of the zone.
+    // The provider moved the served serial on each applied change (observed 2026-12-09).
     (
         ProviderId::Regru,
         TxtBoundarySupport::NotKept,
         true,
         &[SoaField::Minimum],
         &[],
-        SoaSerial::Unknown,
+        SoaSerial::Provider,
         ApexNs::NotWritable,
     ),
     // RFC 2136: TXT RDATA is the strings, the SOA is a record any UPDATE can replace, the apex
     // NS rrset is replaced adds first (RFC 1035 3.3.14; RFC 2136 3.4.2.2 to 3.4.2.4); the server
-    // decides about the serial.
+    // decides about the serial; the TTL of the SOA rrset is withheld, PowerDNS 4.9.20 keeps it
+    // (local runs of 2026-12-09, `tests/rfc2136_servers.rs`).
     (
         ProviderId::Rfc2136,
         TxtBoundarySupport::Kept,
         true,
-        &SoaField::ALL,
-        &[],
-        SoaSerial::Unknown,
-        ApexNs::Writable,
-    ),
-    // The SOA is a record set; every field but MNAME, the serial never moved by Route 53; the
-    // apex NS set allowed, discouraged (Developer Guide, "NS and SOA records that Amazon Route
-    // 53 creates for a public hosted zone").
-    (
-        ProviderId::Route53,
-        TxtBoundarySupport::NotKept,
-        true,
         &[
+            SoaField::Mname,
             SoaField::Rname,
             SoaField::Serial,
             SoaField::Refresh,
             SoaField::Retry,
             SoaField::Expire,
             SoaField::Minimum,
-            SoaField::Ttl,
         ],
         &[],
-        SoaSerial::Application,
+        SoaSerial::Unknown,
         ApexNs::Writable,
     ),
-    // Kept TXT observed live (2026-12-06, 2026-12-08); the SOA listed, "cannot be edited", its
-    // serial "changes when the zone is updated"; the apex NS "cannot be edited or deleted".
+    // The SOA is a record set, read; the serial never moved by Route 53 (Developer Guide, "NS
+    // and SOA records that Amazon Route 53 creates for a public hosted zone"). No source names
+    // the API action that changes the SOA or the apex NS set, and the provider's Terraform
+    // resource uses an `UPSERT`, which is not conditional: neither is written until a live run.
+    (
+        ProviderId::Route53,
+        TxtBoundarySupport::NotKept,
+        true,
+        &[],
+        &[],
+        SoaSerial::Application,
+        ApexNs::NotWritable,
+    ),
+    // Kept TXT observed live (2026-12-06, 2026-12-08, 2026-12-09); the SOA listed, "cannot be
+    // edited", its serial "changes when the zone is updated"; the apex NS "cannot be edited or
+    // deleted".
     (
         ProviderId::SelectelV2,
         TxtBoundarySupport::Kept,
@@ -933,17 +953,19 @@ const EXTRAS: &[Extras] = &[
         SoaSerial::Unknown,
         ApexNs::NotWritable,
     ),
-    // Kept TXT observed live (2026-12-06, 2026-12-07); the SOA and the apex NS wait for the probe
-    // of design section 6.3; the serial is the application's ("increase the value in this field
-    // manually", the concepts page on resource records).
+    // Kept TXT observed live (2026-12-06, 2026-12-07, 2026-12-09); the SOA a record set, every
+    // field and its TTL taken, read back and served, and the apex NS set taken also without the
+    // provider's servers (the throwaway-zone probe of 2026-12-09); the serial is the
+    // application's ("increase the value in this field manually", the concepts page on resource
+    // records; a write below the apex left it as it was, observed on 2026-12-09).
     (
         ProviderId::YandexCloud,
         TxtBoundarySupport::Kept,
-        false,
-        &[],
+        true,
+        &SoaField::ALL,
         &[],
         SoaSerial::Application,
-        ApexNs::NotWritable,
+        ApexNs::Writable,
     ),
 ];
 
@@ -3241,6 +3263,7 @@ fn provider_test_files_define_the_required_tests() {
                 "kept_txt_refuses_unseen_forms",
                 "kept_read_of_foreign_forms",
                 "kept_txt_tells_cuts_apart",
+                "kept_txt_joined_writes_keep_cuts",
             ]);
         }
         // Design 3.10: the SOA and the apex NS rrset, each against its mock, and the mock twin
@@ -3280,7 +3303,8 @@ fn provider_test_files_define_the_required_tests() {
             }
         }
         // The shared checks these tests run, so that a test of the required name cannot check
-        // less: the kept reading tells `"a" "b"` from `"ab"` against the mock (`common/kept.rs`),
+        // less: the kept reading tells `"a" "b"` from `"ab"` against the mock, and joined writes
+        // keep the strings of a record of several strings (`common/kept.rs`),
         // and the apex steps are the one function of `common/apex.rs`, which the live test of
         // the provider runs too (`common::live::apex`; reg.ru runs it in its delegated test
         // zone through `common::live::apex_at`, the one exception of `TESTING_PROVIDERS.md`, section 14).
@@ -3291,6 +3315,10 @@ fn provider_test_files_define_the_required_tests() {
             calls.push((
                 format!("{}_kept_txt_tells_cuts_apart", id.as_str()),
                 "common::kept::tells_cuts_apart(",
+            ));
+            calls.push((
+                format!("{}_kept_txt_joined_writes_keep_cuts", id.as_str()),
+                "common::kept::joined_writes_keep_cuts(",
             ));
         }
         if caps.update_soa || caps.apex_ns.is_writable() {

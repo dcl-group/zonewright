@@ -56,7 +56,7 @@ this table is a guess about such an API.
 | `azure_dns`     | yes; strings of printable ASCII without `"` and `\`                                                                        | list, get, set, delete; alias record sets are skipped and refused                                                          | A, AAAA, CAA, CNAME, MX, NS, PTR, SOA (read only), SRV, TXT                                           | 60                    | 120 s                       | strings of a record / strings, split at 255 octets                                                           | Azure DNS REST API reference (2018-05-01), Microsoft identity platform documentation, lego                 |
 | `beget`         | yes; plain values                                                                                                          | TXT only until established (the write form of the A and MX records a write must repeat)                                    | —                                                                                                     | 300                   | —                           | Auto / Raw                                                                                                   | Beget.API documentation, lego. Whether the API accepts POST is unconfirmed (section 13.4)                  |
 | `cloud_ru`      | yes; plain values                                                                                                          | list, get, set, delete; GSLB records are skipped and refused                                                               | A, AAAA, CAA, CNAME, MX, NS, SPF, SRV, TXT                                                            | 60                    | —                           | Auto / Raw                                                                                                   | Evolution DNS OpenAPI specification and documentation                                                      |
-| `cloudflare`    | yes                                                                                                                        | list, get, set, delete (several requests per set)                                                                          | A, AAAA, CAA, CNAME, HTTPS, MX, NS, PTR, SRV, SSHFP, SVCB, TLSA, TXT                                  | 120                   | 120 s                       | Auto / Presentation                                                                                          | Cloudflare API v4 documentation, lego                                                                      |
+| `cloudflare`    | yes                                                                                                                        | list, get, set, delete (several requests per set)                                                                          | A, AAAA, CAA, CNAME, DS, HTTPS, MX, NS, PTR, SRV, SSHFP, SVCB, TLSA, TXT                              | 120                   | 120 s                       | Auto / Presentation                                                                                          | Cloudflare API v4 documentation, lego                                                                      |
 | `desec`         | yes; any value                                                                                                             | list, get, set, delete                                                                                                     | A, AAAA, CAA, CNAME, DNAME, HTTPS, MX, NS, PTR, SRV, SSHFP, SVCB, TLSA, TXT                           | 3600                  | 120 s                       | Presentation (quoted, with the documented escapes) / Presentation                                            | deSEC API documentation, lego                                                                              |
 | `digitalocean`  | yes                                                                                                                        | list, get, set, delete (several requests per set)                                                                          | A, AAAA, CAA, CNAME, MX, NS, SOA (read only), SRV, TXT                                                | 30                    | 180 s                       | Raw / Raw                                                                                                    | DigitalOcean API v2 reference, lego                                                                        |
 | `dnsimple`      | yes; plain values                                                                                                          | list, get, set, delete (several requests per set); system records and regional records are refused                         | A, AAAA, CAA, CNAME, MX, NS, SOA (read only), SRV, TXT                                                | 120                   | 60 s                        | Auto / Raw                                                                                                   | DNSimple API v2 reference and OpenAPI description, support articles, lego, dns-update, dnsimple-go         |
@@ -67,7 +67,7 @@ this table is a guess about such an API.
 | `hetzner`       | yes; plain values                                                                                                          | list, get, set, delete (a TTL change of an existing set is a second request)                                               | A, AAAA, CNAME, MX, NS, PTR, SOA (read only), SRV, TLSA, TXT                                          | 60                    | 120 s                       | Auto / Presentation                                                                                          | Hetzner Cloud API reference, lego, hcloud-go schema                                                        |
 | `nicru`         | yes; UTF-8 text of at most 32000 octets without C0 controls or DEL, not empty, no space at the end, no two spaces in a row | list, get, set, delete; one commit per operation                                                                           | A, AAAA, CAA, CNAME, DNAME, MX, NS, PTR, SOA (read only), SRV, TXT                                    | 30                    | 1200 s                      | Raw / Raw                                                                                                    | the provider's request description (2013, read in the Internet Archive copy), lego                         |
 | `ovh`           | yes; plain values                                                                                                          | list, get, set, delete (several requests per set); one refresh per operation, and before a read while one is owed          | A, AAAA, CAA, CNAME, MX, NS, SRV, TLSA, TXT                                                           | 120                   | 60 s                        | Auto / Raw                                                                                                   | the provider's API schema, go-ovh, the provider's guides and Terraform provider, lego, dns-update          |
-| `porkbun`       | yes                                                                                                                        | list, get, set, delete (several requests per set; a change of only the priority of an MX or SRV value is an edit in place) | A, AAAA, CAA, CNAME, HTTPS, MX, NS, SRV, SSHFP, SVCB, TLSA, TXT                                       | 600                   | 600 s                       | Auto, unquoted with escapes / Presentation                                                                   | Porkbun API v3 OpenAPI description and knowledge base, lego, dns-update, observed                          |
+| `porkbun`       | yes                                                                                                                        | list, get, set, delete (several requests per set; a change of only the priority of an MX or SRV value is an edit in place) | A, AAAA, CAA, CNAME, DS, HTTPS, MX, NS, SRV, SSHFP, SVCB, TLSA, TXT                                   | 600                   | 600 s                       | Auto, unquoted with escapes / Presentation                                                                   | Porkbun API v3 OpenAPI description and knowledge base, lego, dns-update, observed                          |
 | `regru`         | yes; printable ASCII with spaces, without `\`, no space at either end, no `"` at both ends                                 | list, get, set, delete for A, AAAA, CAA, CNAME, MX, NS, SRV, TXT (several requests per set); get for HTTPS                 | A, AAAA, CAA, CNAME, MX, NS, SRV, TXT; HTTPS read only                                                | not settable          | 600 s                       | Auto / Raw                                                                                                   | reg.ru API 2 documentation, lego; live runs of 2026-12-06                                                  |
 | `rfc2136`       | yes                                                                                                                        | list by zone transfer (AXFR), get, set, delete with server-checked prerequisites                                           | any type with a wire form; SOA read only                                                              | 60                    | —                           | wire format                                                                                                  | RFC 2136, RFC 8945, RFC 5936, RFC 7766, RFC 1035                                                           |
 | `route53`       | yes; plain values                                                                                                          | list, get, set, delete; alias and routing-policy sets are skipped and refused                                              | A, AAAA, CAA, CNAME, DS, HTTPS, MX, NAPTR, NS, PTR, SOA (read only), SPF, SRV, SSHFP, SVCB, TLSA, TXT | 60                    | 120 s                       | quoted strings with the documented octal escapes, or one unquoted word / Presentation                        | Amazon Route 53 API reference, lego                                                                        |
@@ -187,51 +187,63 @@ Record-level extras of 0.5.0 (decisions 139 to 142 and 147): the kept reading of
 reasons are in each provider's paragraph of section 11.3 and next to the values in its `meta.rs`;
 the conformance test holds `meta.rs` to the same list (`EXTRAS` in `tests/conformance.rs`).
 
-| ID              | TXT strings         | `get_soa`  | `soa_fields`                                               | `soa_serial`  | `apex_ns`                        |
-| --------------- | ------------------- | ---------- | ---------------------------------------------------------- | ------------- | -------------------------------- |
-| `acme_dns`      | `NotKept`           | no         | —                                                          | `Unknown`     | `NotWritable`                    |
-| `azure_dns`     | `NotKept`           | yes        | Rname, Serial, Refresh, Retry, Expire, Minimum, Ttl        | `Application` | `WritableKeepingProviderServers` |
-| `beget`         | `NotKept`           | no         | —                                                          | `Unknown`     | `NotWritable`                    |
-| `cloud_ru`      | `NotKept`           | no         | —                                                          | `Provider`    | `NotWritable`                    |
-| `cloudflare`    | `Kept`              | no (probe) | —                                                          | `Unknown`     | `NotWritable`                    |
-| `desec`         | `NotKept`           | no         | —                                                          | `Provider`    | `NotWritable`                    |
-| `digitalocean`  | `NotKept`           | no (probe) | —                                                          | `Unknown`     | `NotWritable` (probe)            |
-| `dnsimple`      | `NotKept`           | yes        | —                                                          | `Provider`    | `Writable`                       |
-| `edgecenter`    | `NotKept`           | yes        | Mname\*, Serial, Refresh, Retry, Expire, Minimum           | `Unknown`     | `NotWritable`                    |
-| `gandi`         | `NotKept`           | no         | —                                                          | `Unknown`     | `Writable`                       |
-| `gcore`         | `NotKept`           | no (probe) | —                                                          | `Unknown`     | `NotWritable` (probe)            |
-| `google_cloud`  | `NotKept`           | yes        | Rname, Serial, Refresh, Retry, Expire, Minimum, Ttl        | `Unknown`     | `NotWritable`                    |
-| `hetzner`       | `NotKept`           | yes        | —                                                          | `Provider`    | `NotWritable`                    |
-| `nicru`         | `Kept`, with limits | yes        | —                                                          | `Unknown`     | `NotWritable`                    |
-| `ovh`           | `NotKept`           | yes        | Mname, Serial, Refresh, Expire, Minimum                    | `Unknown`     | `NotWritable`                    |
-| `porkbun`       | `Kept`              | no         | —                                                          | `Unknown`     | `NotWritable`                    |
-| `regru`         | `NotKept`           | yes        | Minimum                                                    | `Unknown`     | `NotWritable`                    |
-| `rfc2136`       | `Kept`              | yes        | Mname, Rname, Serial, Refresh, Retry, Expire, Minimum, Ttl | `Unknown`     | `Writable`                       |
-| `route53`       | `NotKept`           | yes        | Rname, Serial, Refresh, Retry, Expire, Minimum, Ttl        | `Application` | `Writable`                       |
-| `selectel_v2`   | `Kept`              | yes        | —                                                          | `Provider`    | `NotWritable`                    |
-| `timeweb_cloud` | `NotKept`           | no         | —                                                          | `Provider`    | `NotWritable`                    |
-| `vk_cloud`      | `NotKept`           | yes        | Rname                                                      | `Unknown`     | `NotWritable`                    |
-| `yandex_360`    | `NotKept`           | no         | —                                                          | `Unknown`     | `NotWritable`                    |
-| `yandex_cloud`  | `Kept`              | no (probe) | —                                                          | `Application` | `NotWritable` (probe)            |
+| ID              | TXT strings         | `get_soa` | `soa_fields`                                                 | `soa_serial`  | `apex_ns`                        |
+| --------------- | ------------------- | --------- | ------------------------------------------------------------ | ------------- | -------------------------------- |
+| `acme_dns`      | `NotKept`           | no        | —                                                            | `Unknown`     | `NotWritable`                    |
+| `azure_dns`     | `NotKept`           | yes       | Rname, Serial, Refresh, Retry, Expire, Minimum, Ttl          | `Application` | `WritableKeepingProviderServers` |
+| `beget`         | `NotKept`           | no        | —                                                            | `Unknown`     | `NotWritable`                    |
+| `cloud_ru`      | `NotKept`           | no        | —                                                            | `Provider`    | `NotWritable`                    |
+| `cloudflare`    | `Kept`              | no        | —                                                            | `Provider`    | `NotWritable`                    |
+| `desec`         | `NotKept`           | no        | —                                                            | `Provider`    | `NotWritable`                    |
+| `digitalocean`  | `NotKept`           | yes       | Minimum, Ttl (together)                                      | `Provider`    | `Writable`                       |
+| `dnsimple`      | `NotKept`           | yes       | —                                                            | `Provider`    | `Writable`                       |
+| `edgecenter`    | `NotKept`           | yes       | Mname\*, Serial, Refresh, Retry, Expire, Minimum             | `Unknown`     | `NotWritable`                    |
+| `gandi`         | `NotKept`           | no        | —                                                            | `Unknown`     | `Writable`                       |
+| `gcore`         | `NotKept`           | yes       | Refresh, Retry, Expire, Minimum, Ttl (the last two together) | `Provider`    | `Writable`                       |
+| `google_cloud`  | `NotKept`           | yes       | Rname, Serial, Refresh, Retry, Expire, Minimum, Ttl          | `Unknown`     | `NotWritable`                    |
+| `hetzner`       | `NotKept`           | yes       | —                                                            | `Provider`    | `NotWritable`                    |
+| `nicru`         | `Kept`, with limits | yes       | —                                                            | `Unknown`     | `NotWritable`                    |
+| `ovh`           | `NotKept`           | yes       | Mname, Serial, Refresh, Expire, Minimum                      | `Unknown`     | `NotWritable`                    |
+| `porkbun`       | `Kept`              | no        | —                                                            | `Unknown`     | `NotWritable`                    |
+| `regru`         | `NotKept`           | yes       | Minimum                                                      | `Provider`    | `NotWritable`                    |
+| `rfc2136`       | `Kept`              | yes       | Mname, Rname, Serial, Refresh, Retry, Expire, Minimum        | `Unknown`     | `Writable`                       |
+| `route53`       | `NotKept`           | yes       | —                                                            | `Application` | `NotWritable`                    |
+| `selectel_v2`   | `Kept`              | yes       | —                                                            | `Provider`    | `NotWritable`                    |
+| `timeweb_cloud` | `NotKept`           | no        | —                                                            | `Provider`    | `NotWritable`                    |
+| `vk_cloud`      | `NotKept`           | yes       | Rname                                                        | `Unknown`     | `NotWritable`                    |
+| `yandex_360`    | `NotKept`           | no        | —                                                            | `Unknown`     | `NotWritable`                    |
+| `yandex_cloud`  | `Kept`              | yes       | all eight                                                    | `Application` | `Writable`                       |
 
 Notes on the extras:
 
 - `update_soa` is offered exactly where `soa_fields` is not empty; a field outside it is
   `Error::Unsupported` (part `SoaField`) before any request. `get_soa` is offered wherever
   `update_soa` is, and also where the SOA is a listed record without a documented write (Selectel
-  v2, nic.ru, Hetzner, DNSimple).
-- "(probe)": the client's code or plan waits for the throwaway-zone probe of section 13.4, item 47;
-  until it has run the value stays as shown. Gcore's SOA code is in place (`gcore_shared`) and is
-  switched on by the probe's commit.
+  v2, nic.ru, Hetzner, DNSimple) or without a documented conditional write (Route 53, whose
+  `update_soa` and apex NS write wait for a live run, section 13.4 item 48).
+- "(together)": one member of the provider's API sets MINIMUM and the TTL of the SOA rrset at once
+  (Gcore's `nx_ttl`, DigitalOcean's SOA record `ttl`, observed on 2026-12-09), so `update_soa` takes
+  the two only together, with one value; an update naming one alone is `Error::InvalidInput` before
+  any request (decision 149). The capabilities list both fields, since the struct has no way to
+  state a pair, and the rustdoc of `Capabilities::soa_fields` and of `Provider::update_soa` says
+  that such a pair exists. At DigitalOcean the same member also sets the zone file's `$TTL`, which
+  no record the API lists follows (every record carries a TTL of its own).
 - `Kept` rests on live observations of the strings stored, listed and served (decision 139), with
-  the forms not yet seen refused (item 45); RFC 2136's rests on the protocol until the local-server
-  runs (decision 147, item 46). Azure DNS, Google Cloud DNS, Route 53, deSEC, Hetzner and Gandi
-  carry strings in their API's own format and stay `NotKept` until a first live run shows how they
-  store and serve them.
+  the forms not yet seen refused (item 45); RFC 2136's rests on the protocol and on the runs against
+  BIND, Knot DNS and PowerDNS of 2026-12-09 (decision 147, item 46). Azure DNS, Google Cloud DNS,
+  Route 53, deSEC, Hetzner and Gandi carry strings in their API's own format and stay `NotKept`
+  until a first live run shows how they store and serve them.
 - reg.ru offers MINIMUM and not the TTL: the TTL of its `zone/update_soa` is the TTL of every record
-  of the zone (decision 147).
-- DS is written where the record types above list it: Gcore, Route 53 and RFC 2136. Cloudflare and
-  Porkbun read listed DS records and do not write them until a probe (decision 147, item 55).
+  of the zone (decision 147). The request carries both times, so the TTL is resent as read and
+  without a condition: a change of it by another writer between the read and the write is set back.
+  The API requires the TTL in the request, and answers `success` for some values of MINIMUM it does
+  not apply (`4h`, observed on 2026-12-09), which the read after the write reports as
+  `Error::Rejected`.
+- DS is written where the record types above list it: Cloudflare, Gcore, Porkbun, Route 53 and
+  RFC 2136. Cloudflare and Porkbun take it only at a name with an NS rrset (observed on 2026-12-09);
+  Cloudflare's refusal elsewhere (code 9210) is `Error::InvalidInput`, and Porkbun's client refuses
+  such a create itself before any write, since its read sees every record at the name and the API's
+  refusal names no reason.
 
 ### 11.3 Provider-specific design points
 
@@ -412,48 +424,58 @@ Behavior that the design fixes because the generic sections cannot:
   that are not under a confirmed mark of this process (`Error::Rejected`). A record without `<ttl>`
   takes the zone's default (Docs 4.6) and reads as the provider's default (`Requestable`): a record
   staged without `<ttl>` gets it, and a switch to it from a number, like any TTL change, stages the
-  value again (without `<ttl>`) and deletes the old record. A zone under a Secondary service is not
-  usable (`Error::Rejected`). A zone listed under more than one DNS-master service of the contract
-  is `Error::Config` (section 3.8): the client cannot tell which service holds its records and has
-  no setting that selects one. Under a `StopSignal` (section 3.9) the client's settling sections
-  are: a TXT edit from its mark to the end of its commit, or of the settling of an edit of unknown
-  outcome; the mark and the edit of each record-level edit; the commit of a complete record-level
-  change or the rollback of an incomplete one; the commit or rollback of what an earlier operation
-  left (after a safe point); and the attempts and the listing of `settle_staged` (after a safe
-  point). A stop is observed before a TXT edit's mark, between two edits of a record-level operation
-  (which then rolls its edits back), at the zone lock and at every listing outside a section. A
-  record-level call whose edits were all discarded by a rollback answered with success, with no
-  commit, edit of unknown outcome or leftover settled before, says `maybe_applied: false` for every
-  error, a stop included (decision 137; in 0.4.0 only a refused commit that was rolled back said
-  so), when a record listing after the rollback shows the published zone as the call's listing found
-  it before its first edit (compared by the records' identifiers, which the API never reuses and
-  never keeps for a changed record); otherwise another writer committed in between and the call says
-  `true`. A zone found without staged changes when the rollback was to be sent is not taken for that
-  either, since an edit answered with success that is no longer staged was committed or discarded by
-  someone else. A `settle_staged` whose attempt ended without a known outcome while the zone still
-  has staged changes makes the context's mark of the zone unconfirmed: what is staged may be another
-  writer's, and the zone is refused, never settled, under that mark. A grace period that ends the
-  commit or rollback of an earlier operation's leftovers before any attempt was sent puts that
-  operation's mark back as it was. With a grace period, the attempts of a commit or a rollback end
-  once it has passed (their error says so instead of "after three attempts"), the listing that
-  settles their outcome is not sent, and the call returns `Error::Stopped` with `unsettled` true
-  when a mark it set is still in the context; the next operation in the zone in this process refuses
-  it (`Rejection::OwnStagedChangesUnknown`), and `settle_staged` resolves it in any process. Bounds:
+  value again (without `<ttl>`) and deletes the old record. A TXT record staged again so is sent
+  with exactly the `string` elements the listing showed for it, in either reading of TXT data, so
+  another writer's record of several strings, or of one string over 255 octets, keeps its form
+  (section 3.5); one whose elements cannot be sent unchanged keeps its TTL (`Error::InvalidInput`
+  before any write). A zone under a Secondary service is not usable (`Error::Rejected`). A zone
+  listed under more than one DNS-master service of the contract is `Error::Config` (section 3.8):
+  the client cannot tell which service holds its records and has no setting that selects one. Under
+  a `StopSignal` (section 3.9) the client's settling sections are: a TXT edit from its mark to the
+  end of its commit, or of the settling of an edit of unknown outcome; the mark and the edit of each
+  record-level edit; the commit of a complete record-level change or the rollback of an incomplete
+  one; the commit or rollback of what an earlier operation left (after a safe point); and the
+  attempts and the listing of `settle_staged` (after a safe point). A stop is observed before a TXT
+  edit's mark, between two edits of a record-level operation (which then rolls its edits back), at
+  the zone lock and at every listing outside a section. A record-level call whose edits were all
+  discarded by a rollback answered with success, with no commit, edit of unknown outcome or leftover
+  settled before, says `maybe_applied: false` for every error, a stop included (decision 137; in
+  0.4.0 only a refused commit that was rolled back said so), when a record listing after the
+  rollback shows the published zone as the call's listing found it before its first edit (compared
+  by the records' identifiers, which the API never reuses and never keeps for a changed record);
+  otherwise another writer committed in between and the call says `true`. A zone found without
+  staged changes when the rollback was to be sent is not taken for that either, since an edit
+  answered with success that is no longer staged was committed or discarded by someone else. A
+  `settle_staged` whose attempt ended without a known outcome while the zone still has staged
+  changes makes the context's mark of the zone unconfirmed: what is staged may be another writer's,
+  and the zone is refused, never settled, under that mark. A grace period that ends the commit or
+  rollback of an earlier operation's leftovers before any attempt was sent puts that operation's
+  mark back as it was. With a grace period, the attempts of a commit or a rollback end once it has
+  passed (their error says so instead of "after three attempts"), the listing that settles their
+  outcome is not sent, and the call returns `Error::Stopped` with `unsettled` true when a mark it
+  set is still in the context; the next operation in the zone in this process refuses it
+  (`Rejection::OwnStagedChangesUnknown`), and `settle_staged` resolves it in any process. Bounds:
   section 3.7. TXT records in the kept reading (design section 4.4), with limits: each string of a
-  record is one `string` element (two elements were listed and served as two strings, observed on
-  2026-12-07); a listed element over 255 octets reads as its cuts of 255, as 300 and 1000 octets
-  were served. A string of 255 octets followed by another was served with an empty string between
-  them (observed once, on 2026-12-08), so a kept write refuses a string of 255 octets, and a kept
-  read takes a record with an element whose length is a multiple of 255 as non-canonical data; a
-  kept write also refuses an empty string (code 4305) and a string that ends with a space or holds
-  two spaces in a row (rewritten by the API). The operation keeps the reading of its read, in which
-  its writes encode TXT records. `get_soa` reads the SOA record of the zone's listing
-  (`GET …/zones/{zone}/records`, documentation 4.5.1 and the example of 4.5.2; the `<soa>` element
-  of 4.6.1) with the request the record layer sends, and reports every field and its TTL (the
-  provider's default where the record has none), since reading needs no apex write (decision 147).
-  `update_soa` is not offered: the `<soa>` element is documented as a request form only and no write
-  of it is; who moves the serial is not documented (`Unknown`). The apex NS set is not written (the
-  commit checks NS targets, observed on 2026-12-06).
+  record is one `string` element; the API lists the elements as sent, and the name servers serve
+  them as listed only while the record's text fits one piece of 255 octets. Every observation
+  (2026-12-07 to 2026-12-09: `part one`, `part two` served as listed; one element of 300, 510 and
+  1000 octets in cuts of 255; 255 and ` second` as 255, an empty string and ` second`; 255, 255 and
+  `x` as 255, an empty string, 252, `aaa` and `x`; 254 and `x` as 254, a space and `x`; `x` and 255
+  as `x`, 251 and 4) is what comes out when the elements are joined into one text with `" "` between
+  two of them and the text is cut into quoted pieces of 255 octets. So a kept write refuses a record
+  whose text (a quote or backslash counted twice, three octets between two elements) is over 254
+  octets, and a kept read takes such a listed record as non-canonical data, except one element over
+  255 octets of ASCII without a quote or backslash, read as its cuts of 255; a kept write also
+  refuses an empty string (code 4305) and a string that ends with a space or holds two spaces in a
+  row (rewritten by the API). Records whose text is between 20 and 254 octets were not observed
+  (section 13.4, item 45). The operation keeps the reading of its read, in which its writes encode
+  TXT records. `get_soa` reads the SOA record of the zone's listing (`GET …/zones/{zone}/records`,
+  documentation 4.5.1 and the example of 4.5.2; the `<soa>` element of 4.6.1) with the request the
+  record layer sends, and reports every field and its TTL (the provider's default where the record
+  has none), since reading needs no apex write (decision 147). `update_soa` is not offered: the
+  `<soa>` element is documented as a request form only and no write of it is; who moves the serial
+  is not documented (`Unknown`). The apex NS set is not written (the commit checks NS targets,
+  observed on 2026-12-06).
 - `regru`. `check` calls the API's no-operation request, which the documentation describes as
   requiring valid credentials, on every call; `credentials_verified` is always true. No function
   sets a TTL and the listing states none: every set reads with the provider's default, which a write
@@ -534,9 +556,19 @@ Behavior that the design fixes because the generic sections cannot:
     would change the TTL every record is served with, more than a call that names a field of the SOA
     should (decision 147). `live_regru_apex` changes MINIMUM in the zone of the live runs and sets
     it back, also on failure (allowed by the maintainer for this zone, the one exception to apex
-    writes in a throwaway zone only; decision 147). Not observed: whether the listing shows new
-    times at once, the answer of `zone/update_soa`, whether one time can be sent alone, and MINIMUM
-    as served (section 13.4, item 54).
+    writes in a throwaway zone only; decision 147). Observed on 2026-12-09 (a probe of plain calls
+    and `live_regru_apex`, which passed): `zone/update_soa` answers the domain's entry inside a
+    top-level `success`; `minimum_ttl` without `ttl` is refused there (`NO_PARAM`, `error_params`
+    `{"ttl": null}`), so the TTL resent as read is required; with it resent, nothing else changed
+    (the whole listing equal, the SOA and NS served with TTL 86400). MINIMUM `1h`, `2h` and `3h`
+    were applied and the listing showed them at once; the name servers served them 20 to 280 s
+    later, with a serial the provider moved (`soa_serial` `Provider`). `4h` was answered `success`
+    and not applied (the listing read at once and the name servers for 10 minutes kept `3h`): the
+    layer's read after the write returns `Error::Rejected` with `maybe_applied` true naming MINIMUM,
+    the error for a provider that answered success and kept another value, and nothing is retried.
+    The client does not restrict MINIMUM to the values seen applied: which values the API takes is
+    not established, and the read after the write catches a dropped one. The live test does not ask
+    the name servers, which serve a change minutes after it (section 13.4, item 54).
 
 - `beget`. `check` calls the domain listing, which like every method of the API requires the login
   and password; `credentials_verified` is true also with an empty zone list.
@@ -627,29 +659,71 @@ Behavior that the design fixes because the generic sections cannot:
     read takes each RR's strings as received (in a query and in a zone transfer alike), RDATA that
     is not a list of strings as non-canonical data in the generic form, and a kept write sends each
     member string by string; no form is refused, since the protocol carries every one. Offered from
-    the protocol before the local-server runs (`tests/rfc2136_servers.rs`, `kept_txt`), which the
-    lead runs; whatever a server contradicts is then corrected (decision 147, section 13.4 item 46).
-    The same holds for the SOA, the apex NS and DS below.
+    the protocol (decision 147) and observed on 2026-12-09 at BIND 9.20.30, Knot DNS 3.4.6 and
+    PowerDNS 4.9.20 (`tests/rfc2136_servers.rs`, `kept_txt`; section 13.4, item 46): each stores,
+    answers to a query and transfers strings cut anywhere, 255-octet strings, 40 strings in one
+    record, an empty string before another, a lone empty string, several empty strings, binary
+    octets, quotes and backslashes as written (`kept_txt_forms`), a change of the cuts alone is a
+    replacement, and `remove_txt_value` of a record's joined value deletes that record whatever its
+    cuts. A write in the joined reading (a TTL change, `add_txt_value`, `remove_txt_value`) keeps
+    another writer's strings, since a record that stays is sent with its RDATA as read
+    (`joined_writes_keep_cuts`). RDATA of 64000 octets (250 strings of 255) is stored and served by
+    all three; its conditional replacement cannot fit one message and is refused before any request,
+    and PowerDNS cannot transfer a zone that holds it ("attempt to write an oversized chunk", the
+    connection closed), so `list_rrsets` of such a zone fails there with `Transient`.
   - SOA (sections 3.6 and 3.7, from RFC 2136): `get_soa` is a signed query of the zone's SOA, which
     must be answered with AA and exactly one SOA RR owned by the zone's name (none is `Protocol`);
-    `update_soa` of every field and the TTL is one UPDATE with the prerequisite "RRset exists (value
+    `update_soa` of every field of the RR is one UPDATE with the prerequisite "RRset exists (value
     dependent)" on the SOA RR as read and the add of the new SOA RR, which a server takes when its
     serial is greater (section 3.4.2.2): the serial named, or the one read plus one. A change since
-    the read fails the prerequisite (`Conflict`, one repeat from a new read). Whether a server moves
-    the serial itself is its own (`soa_serial` `Unknown`); the read after the write compares the
-    named fields only.
+    the read fails the prerequisite (`Conflict`, one repeat from a new read). The read after the
+    write compares the named fields only. Observed on 2026-12-09 at BIND 9.20.30, Knot DNS 3.4.6 and
+    PowerDNS 4.9.20: an SOA with a lower or equal serial is ignored with NOERROR, a greater one
+    replaces the SOA and keeps the serial it carries, and every field of the RR is taken. BIND and
+    Knot DNS also take the TTL of the added RR; PowerDNS keeps the SOA's TTL, and no UPDATE changes
+    it there (the deletion of the SOA rrset is ignored), so `SoaField::Ttl` is not in `soa_fields`.
+    Every update that changes other records advances the serial (BIND and Knot DNS by one, PowerDNS
+    to the date form `YYYYMMDDnn` of its default `SOA-EDIT-DNSUPDATE`); each is a server setting,
+    and the client talks to any server, so `soa_serial` stays `Unknown`. PowerDNS answers NXRRSET to
+    a value prerequisite naming the SOA it serves once an UPDATE replaced that SOA, until another
+    change advances the serial (it stores the replaced SOA in a text form its prerequisite check
+    does not match; RFC 2136 section 3.2.3 has the prerequisite hold). On NXRRSET the client
+    therefore reads the SOA again: when its RDATA and TTL are those read before, it sends the update
+    once more without the prerequisite, conditional on the serial alone (section 3.4.2.2). Without a
+    named serial that is as safe as the prerequisite at these servers, which all move the serial on
+    every other change, so a change by another writer turns the update into a no-op that the read
+    after the write reports; with a named serial, an SOA another writer stores in the round trip
+    between the second read and the update is replaced when its serial is lower than the one named.
+    When the SOA read again differs, the answer stands as `Conflict`. The mock fails the
+    prerequisite the same way by default (`Control::lenient_soa_prerequisite`) and advances the
+    serial by one on every other change.
   - The NS rrset at the apex (`ApexNs::Writable`, under `Expect::Matches` only): a server ignores
     the deletion of the apex NS RRset (section 3.4.2.3) and of its last NS RR (3.4.2.4), so the
     replacement is one UPDATE with "RRset exists (value dependent)" on every RR read, the adds of
     every member, then "delete an RR from an RRset" for each RR read that is not a member. With the
-    adds first, the apex never holds no NS RR.
+    adds first, the apex never holds no NS RR. Observed on 2026-12-09 at all three servers: the
+    replacement and its way back succeed; a delete of the last apex NS RR, of the apex NS rrset, of
+    the SOA rrset or RR, and a class-ANY delete at the apex (which removes the other rrsets there)
+    leave SOA and NS, each answered NOERROR, as sections 3.4.2.3 and 3.4.2.4 say. A replacement by a
+    disjoint set succeeds, and an NS RR another writer adds after the read makes the write
+    `PreconditionFailed` with nothing written. Knot DNS answers NOERROR to the add of an NS RR the
+    apex holds with another TTL and keeps the TTL (BIND and PowerDNS take it); a TTL-only change was
+    reported `Replaced` there with nothing changed. A write that gives the apex NS rrset another TTL
+    than the one read while one of its records stays is therefore `InvalidInput` after the read and
+    before any request; a set of other records takes the new TTL.
   - DS (decision 146): a server answers DS at the name of a delegation from the parent side, with AA
     (RFC 4035 section 3.1.4.1), so a DS rrset there is read and written as any other set; below the
     delegation the referral refuses it, and at the apex the record layer does. The mock answers DS
-    at a delegation the same way, as the DNS mock does.
+    at a delegation the same way, as the DNS mock does. Observed on 2026-12-09: all three servers
+    store a DS rrset at a delegation, answer it with AA, transfer it and delete it. A DS at the
+    apex, sent by `nsupdate`, is ignored by BIND with NOERROR (its log: "attempt to add a DS record
+    at zone apex ignored") and stored by Knot DNS and PowerDNS; the client refuses it before any
+    request.
   - The local-server scenarios `kept_txt`, `soa_and_apex_ns` (the shared apex steps of
-    `tests/common/apex.rs`, which also print whether the server moves the serial on a record change)
-    and `ds_at_a_delegation` are written for BIND, Knot DNS and PowerDNS and not run yet.
+    `tests/common/apex.rs` and the serial around a record change), `ds_at_a_delegation` and
+    `server_observations` (updates the client never sends, sent by `nsupdate`) ran against BIND,
+    Knot DNS and PowerDNS on 2026-12-09 (section 13.4, item 46). PowerDNS runs there with
+    `security-poll-suffix=` empty, so that it sends no query off the machine when it starts.
 - `route53`. The zone is found by exact name among public hosted zones; several with the same name
   are `Error::Config` unless `hosted_zone_id` selects one. Region `us-east-1` and service `route53`
   are constants. A signature rejected for clock skew is `Error::Auth` with that hint. A requested
@@ -660,18 +734,20 @@ Behavior that the design fixes because the generic sections cannot:
   API reference does not state that a set without `SetIdentifier` never shares its name and type
   with another set, so the client does not rely on it. SOA and the apex NS (section 3.6, from the
   documentation; not yet run against the live API): the SOA is a record set, read by `get_soa`
-  (every field and the TTL) and changed by `update_soa` through the conditional batch of every
-  write, a `DELETE` of the SOA as read and a `CREATE` of the new one; MNAME ("the Route 53 name
-  server that created the SOA record") is not offered, and the value always carries the serial, as
-  read where the update names none, which Route 53 never moves itself (`soa_serial` `Application`)
-  and which the `DELETE` protects against another writer. Whether the service takes a `DELETE` of
-  the SOA inside a batch is not documented (section 3.7); the mock's earlier rule that the SOA
-  changes only by `UPSERT` was invented and is replaced by a refusal of a batch that leaves the apex
-  without exactly one SOA and one NS rrset, also invented. The apex NS rrset is written by
-  `set_rrset` under `Expect::Matches` (`ApexNs::Writable`; "we recommend that you don't add, change,
-  or delete name servers in this record") with the same batch. An RNAME whose text needs an escape
-  is refused before any request (the API's escapes are octal). DS is read and written as the
-  canonical DS text (decision 146), the documented field order.
+  (every field and the TTL); Route 53 never moves the serial itself (`soa_serial` `Application`).
+  `update_soa` and writes of the apex NS rrset are not offered (`ApexNs::NotWritable`; section 13.4,
+  item 48). The Developer Guide describes changing both in the console only ("Except in rare
+  circumstances, we recommend that you don't add, change, or delete name servers in this record";
+  the SOA's TTL and minimum "one option is to change"), names no API action for it, and says "You
+  can't delete the records that have a value of NS or SOA for Type" ("Deleting records"), which
+  speaks against the conditional batch of a `DELETE` as read and a `CREATE` that every other rrset
+  is written with. The provider's Terraform resource (`aws_route53_record` with `allow_overwrite`)
+  changes both with an `UPSERT`, which is not conditional: `Expect::Matches` of the apex NS rrset
+  and the read an SOA update rests on would hold only within the process, which the provider's
+  `Preconditions::Atomic` does not say. The mock still accepts the conditional batch for both (an
+  invented rule) and refuses one that leaves the apex without exactly one SOA and one NS rrset
+  (invented); no client request depends on either. DS is read and written as the canonical DS text
+  (decision 146), the documented field order.
 - `selectel_v2`. Names are sent in Unicode form. Records with the `disabled` flag follow section
   3.4. An rrset holds at most 100 records; a larger request is `InvalidInput`. An rrset is addressed
   by reading it by name and type on every operation, not by a remembered ID. The answer to a create
@@ -749,10 +825,13 @@ Behavior that the design fixes because the generic sections cannot:
   strings as written and the name servers serve them so (observed on 2026-12-06 and 2026-12-08), so
   a kept write sends the record's canonical text, its strings quoted and separated by one space (the
   API refuses two); a kept read takes quoted content in the provider reading with its strings, and a
-  listed string over 255 octets as its cuts of 255, as it was served. An empty string beside other
-  strings was not tried and is not written. `get_soa` reads the SOA record of the listing (the form
-  seen on 2026-12-08); the SOA "cannot be edited", so `update_soa` is not offered, and its serial is
-  the provider's ("changes when the zone is updated"). The apex NS set is not written.
+  listed string over 255 octets as its cuts of 255, as it was served. The probe of 2026-12-09 saw
+  `"a" "" "b"`, `"" "x"`, one string of 255 octets, `"<255>" "<255>" "x"` and `"a " "b"` taken,
+  listed byte for byte and served string for string, so these forms are written; an empty string
+  last among several or two in a row was not tried and is not written. `get_soa` reads the SOA
+  record of the listing (the form seen on 2026-12-08); the SOA "cannot be edited", so `update_soa`
+  is not offered, and its serial is the provider's ("changes when the zone is updated"). The apex NS
+  set is not written.
 - `timeweb_cloud`. Records are created, updated and deleted with the `v2` calls
   (`POST /v2/domains/{name}/dns-records`, `PATCH` and `DELETE /v2/domains/{name}/dns-records/{id}`),
   where `name` is the owner name: the domain for the apex, the full name below it. The deprecated
@@ -921,16 +1000,30 @@ Behavior that the design fixes because the generic sections cannot:
   selects a zone; a token granted on one of the zones only resolves it. Whether two active zones of
   one name can be listed to one token is not documented, so the case is refused rather than assumed
   away. TXT records in the kept reading (design section 4.4): the API stores quoted strings as sent
-  and the name servers serve them so (observed on 2026-12-06 to 2026-12-08), so a kept write sends
+  and the name servers serve them so (observed on 2026-12-06 to 2026-12-09), so a kept write sends
   the record's canonical text, its strings quoted one by one; a kept read takes content that is a
-  sequence of quoted strings string by string and other content as the one string it is served as,
-  and unquoted content over 255 octets, whose served cuts were not observed, as non-canonical data.
-  A record with an empty string is refused after the read (empty content was refused, code 9007; an
-  empty string beside others was not tried). The zone's SOA settings
-  (`PATCH /zones/{zone_id}/dns_settings`) wait for a probe in a zone created for it and not
-  delegated; this version does not read or write them. The apex NS set is not written: the assigned
-  name servers cannot be changed. DS records are read from a listing and not written until a probe
-  shows a write accepted (decision 147, section 13.4 item 55).
+  sequence of quoted strings string by string and other content as the string it is served as, in
+  cuts of 255 over 255 octets (unquoted content of 300 octets was listed as one word and served as
+  255 and 45, 2026-12-09); quoted content in a shape not seen listed (two strings with nothing
+  between them, which the API stores with a space put in, and an empty string first or last) is
+  non-canonical data. Observed on 2026-12-09 and offered: `"a" "" "b"` written, listed and served
+  string by string; UTF-8 in strings of 254 and 46 octets listed with `\DDD` escapes, cuts kept,
+  served so. A record whose first or last string is empty is refused after the read (empty content
+  was refused, code 9007; an empty string first or last beside others was not tried), and so is a
+  set in which a record to be created or changed holds the joined value of another record of the set
+  in other strings (the API refuses an identical record, code 81058; such a pair was not tried).
+  SOA: a probe of 2026-12-09 in a zone created for it and not delegated (Free plan) found
+  `PATCH /zones/{zone_id}/dns_settings` refusing every SOA field within the documented bounds with
+  code 1003, after the bounds themselves (code 1007, the API page's ranges); the settings read back
+  unchanged, report no serial and a `ttl` (3600) that is not the TTL the SOA is served with (1800,
+  `min_ttl`). So neither `get_soa` nor `update_soa` is offered; `soa_serial` is `Provider`, as the
+  served serial moved on its own. The apex NS set is not written: an NS record created at the apex
+  of that zone was taken and listed, and the name servers went on serving the two assigned name
+  servers alone; `ns_ttl` was refused (code 1003). DS is written from its `data` fields at a name
+  with an NS set, where the probe of 2026-12-09 saw it taken, listed with the digest in upper case
+  and served at once; at a name without one the API answers `400`, code 9210, which the client
+  returns as `Error::InvalidInput` with that code (its read is of the name and type written, so it
+  cannot refuse before the request).
 - `digitalocean`. A host name stated as exactly `@` is the domain's name (observed on 2026-12-08 for
   CNAME, MX, NS and SRV). Observed against the live API on 2026-12-06: the API takes the value of a
   CAA record with the tag `issue` or `issuewild` only as a domain name with a final dot, which the
@@ -968,9 +1061,21 @@ Behavior that the design fixes because the generic sections cannot:
   sent, so the client writes those forms (`;` without the final dot of a domain name); the root as
   any other SRV target and as an MX exchange stays refused (the API refuses a null MX). The SOA is
   listed as a record (`@`, `data` 1800, observed on 2026-12-08) and the API's type table says it
-  "Can only have ttl changed"; which TTL that is, and whether the apex NS rrset can be written, wait
-  for a probe in a zone created for it and not delegated, so `get_soa`, `update_soa` and the apex NS
-  write stay `Unsupported` in this version.
+  "Can only have ttl changed". The probe of 2026-12-09 in a throwaway domain that was never
+  delegated settled it: the SOA record's `ttl` (by `PUT` or `PATCH`) sets the SOA rrset's TTL,
+  MINIMUM and the zone file's `$TTL` at once, and the record's `data` mirrors it; 30 is refused
+  (`422`, "TTL for SOA must be at least 300 seconds"); a change of `data`, alone or as a whole SOA,
+  is answered `200` and ignored; the delete is refused (`422`); the zone file (`zone_file` of
+  `GET /v2/domains/{name}`) holds the SOA on one line, its serial moving with every change of the
+  domain, while the name servers serve serial 0 (the delegated test domain too). So `get_soa` reads
+  the TTL from the record and MNAME, RNAME and the four times from the zone file, and reports no
+  serial (a number no server serves); `update_soa` offers MINIMUM and the TTL together, at least
+  300, by a `PATCH` of `ttl` alone; `soa_serial` is `Provider`, the zone file's. The `$TTL` it also
+  sets is the TTL a record without its own would get; every listed record carries its own, and the
+  client always sends one. NS records at the apex were created at `@` and deleted by identifier one
+  at a time, the provider's own included, each taken and served (converging within a minute or two):
+  the apex NS write is `Writable`, through the per-record layer (creates first), an NS record at the
+  apex created at `@`.
 - `vk_cloud`. Two zones of the project with one name and different identifiers are `Error::Config`
   (section 3.8; lego takes the first match); no setting selects one. The documented update (`PUT`)
   carries no TTL and, for A, AAAA and SRV, no value, so a replacement deletes and creates records,
@@ -983,9 +1088,10 @@ Behavior that the design fixes because the generic sections cannot:
   RNAME alone, with nothing else in the request. RNAME maps to the address with its first label as
   the local part (an escaped dot a dot) and its other labels as the domain, without the trailing
   dot; an RNAME whose local part holds another octet than a letter, a digit, `-`, `_`, `+` or `.`,
-  or that has no domain, is refused before any request, and an address read that does not map back
-  is reported as no RNAME. From the documentation; not yet run against the live API. The apex NS set
-  is not written.
+  whose other labels hold another octet than a letter, a digit or `-` (RFC 1123 section 2.1; an
+  address such as `admin@ex@ample.org` would not map back), or that has no domain, is refused before
+  any request, and an address read that does not map back is reported as no RNAME. From the
+  documentation; not yet run against the live API. The apex NS set is not written.
 - `yandex_360`. What follows was observed against the live API on 2026-12-06 (the live tests, a
   probe of plain requests, the listing afterwards, and the domain's two name servers; the client's
   modules repeat each observation where it is used). Names: the listing has no filter by name or
@@ -1095,13 +1201,26 @@ Behavior that the design fixes because the generic sections cannot:
 - Yandex Cloud, 0.5.0. TXT records in the kept reading (section 4.4): the strings of the master-file
   reading of an element are what the name servers serve (the observations above), so a kept read
   takes them, each string kept, and a kept write sends the record's canonical text, its strings
-  quoted. Not written, not observed: an empty string beside other strings, and a new element whose
-  joined value another element of the set holds in other cuts (the API refuses two spellings of one
-  value, and whether other cuts count as one value was not tried); refused in `check_write` after
-  the read. The SOA (through `updateRecordSets`) and the apex NS set wait for the throwaway-zone
-  probe (section 13.4, item 47) and are not offered. Who moves the serial is documented apart from
-  them: the service "does not change the SERIAL field value", and the documentation says to
-  "increase the value in this field manually", so `soa_serial` is `Application` (decision 147).
+  quoted. The kept probe of 2026-12-09 saw `"a" "" "b"`, one quoted string of exactly 255 octets,
+  and `"ab"` next to `"a" "b"` in one set taken, listed as sent and served as written: the API's
+  duplicate rule compares the strings of the elements, not their joined values. So these are
+  written, and the refusal of a new element whose joined value another element holds in other cuts,
+  which waited for this observation, is gone. A quoted string of 256 octets was stored cut (255 and
+  1), as one of 300 was on 2026-12-06; a kept write never sends a string over 255. Not written, not
+  observed: an empty string first or last among several, or two in a row. The SOA and the apex NS
+  set, after the throwaway-zone probe of 2026-12-09 (section 13.4, item 47): a new zone holds an SOA
+  set of TTL 3600 and an NS set of the provider's two name servers; each of the eight fields, MNAME
+  included, and the SOA TTL, changed by an `updateRecordSets` that deletes the set as read and adds
+  the changed one, was taken, read back and served at once by the assigned servers, which answer the
+  undelegated zone. `update_soa` therefore offers all eight, written that way (the data element
+  carries every field, so the serial as read is sent where the update names none; the deletion makes
+  the write conditional on the read). The API took a smaller serial, so the layer's RFC 1982 check
+  is the only guard; a write below the apex left the serial as it was, confirming `soa_serial`
+  `Application` (documented: the service "does not change the SERIAL field value"). The apex NS set
+  widened by a target, reduced to a target without the provider's servers, and put back was taken
+  each time: `apex_ns` is `Writable`, not `WritableKeepingProviderServers`; the record layer's rule
+  (only under `Expect::Matches`, never deleted) holds the apex. A stale deletion of the SOA inside
+  `updateRecordSets` (documented "Deleted record is not found") was not probed (item 58).
 - `azure_dns`. Azure Resource Manager (`management_url`, default `https://management.azure.com`),
   API version `2018-05-01` (the only stable one; lego's `armdns` v1.2.0 uses it), every path below
   `/subscriptions/{subscription_id}/resourceGroups/{resource_group}/providers/Microsoft.Network/dnsZones`.
@@ -1155,8 +1274,10 @@ Behavior that the design fixes because the generic sections cannot:
   '@'"), is refused before any request. The serial "isn't updated automatically": `Application`. The
   apex NS record set is written by `set_rrset` under `Expect::Matches` and keeps the name servers
   Azure DNS assigned ("removing or modifying the prepopulated Azure DNS name servers isn't allowed";
-  `WritableKeepingProviderServers`): its read also reads the zone (`nameServers` of Zones Get), and
-  a set without one of them is refused after the read and before any write.
+  `WritableKeepingProviderServers`): its write reads the zone (`nameServers` of Zones Get) after the
+  read of the set and before the `PUT`, and a set without one of them is refused there, before any
+  write. A read of the set alone is one request, as in 0.4: the check needs the zone only when
+  something is to be written.
 - `desec`. API `https://desec.io/api/v1`, `Authorization: Token <token>`. The zone name is the key
   of every path (no identifiers to cache); the owner is the `subname` relative to the zone, `@` in a
   path and `""` in a body. Reads are `GET …/rrsets/{subname}/{type}/`; a `404` covers a missing
@@ -1227,11 +1348,16 @@ Behavior that the design fixes because the generic sections cannot:
   plan into the names the set is to hold, and the first request of the plan sends them in one `PUT`,
   the rest sending nothing. This is the lead's choice (decision 147): the per-record layer already
   gives the read, the `Expect::Matches` comparison, the name's lock and the outcome, and a whole-set
-  hook in `src/rrsets.rs` would serve this one provider only. The endpoint takes names only, so a
-  plan that changes a TTL is refused before any request; `400`, `402` (outstanding payments), `404`
-  and `412` (no name server sets feature) are `Rejected`. Whether the new records come back as
-  system records, and with which TTL, is not documented (the example shows system records of TTL
-  3600); not yet run against the live API.
+  hook in `src/rrsets.rs` would serve this one provider only. The `PUT` carries no condition, so an
+  NS record another writer adds after the read is dropped (`ReadThenWrite`). The reference says
+  "Update the NS records for a zone"; that the call replaces the set is inferred, so the client
+  checks the answer, which lists the zone's NS records: a list other than the names sent is
+  `Protocol` with `maybe_applied` true. The endpoint takes names only, so a plan that changes a TTL
+  is refused before any request; `400`, `402` (outstanding payments), `404` and `412` ("if the
+  account doesn't have access to the name server sets feature"; whether `ns_names` alone needs the
+  feature is not stated) are `Rejected`. Whether the new records come back as system records, and
+  with which TTL, is not documented (the example shows system records of TTL 3600); not yet run
+  against the live API.
 - `edgecenter`. Shares the implementation of `gcore` (`providers/gcore_shared`), configured by its
   own specification, with the same record types (no DNAME). EdgeCenter spaces its requests
   (`min_request_interval_ms`, default 250 ms, the documented 4 per second). Its specification lists
@@ -1304,12 +1430,23 @@ Behavior that the design fixes because the generic sections cannot:
   have been applied is settled by a new read (the value there, the records as written, or the rrset
   gone), at both providers: at Gcore one of two simultaneous creates of one rrset was answered `500`
   while the rrset held the value (observed on 2026-12-07). Gcore's zone settings carry the SOA as
-  EdgeCenter's do (`PUT /v2/zones/{name}`, "Update DNS zone and SOA record."), and the shared code
-  reads and writes them, but `get_soa` and `update_soa` stay `Unsupported` until a probe in a zone
-  created for it and not delegated records what the API takes (the form of `contact` and whether
-  `primary_server` and the serial are taken on the plan); the apex NS rrset waits for the same
-  probe. DS is read and written through the core's `Ds` (decision 146): four elements, the digest in
-  lower-case hexadecimal, a digest in upper case read the same (observed on 2026-12-07).
+  EdgeCenter's do (`PUT /v2/zones/{name}`, "Update DNS zone and SOA record."); the shared code reads
+  and writes them for both, and `SoaForm` carries what was observed at Gcore alone. The probe of
+  2026-12-09 in a throwaway zone that was never delegated (Free plan): `nx_ttl` is served as MINIMUM
+  and as the SOA's TTL (1 to 3600; 0 and 3900 refused), so the two are offered together; REFRESH,
+  RETRY and EXPIRE were taken and served; REFRESH 0 was answered `200` and became the default, so it
+  is refused before any request; a changed `contact` or `primary_server` was refused by the plan ("…
+  editing is prohibited by the tariff"), and neither is offered, since the form a plan that allows
+  them keeps is unknown; RNAME is read from `contact` `<label>@<domain>` as `<label>.<domain>.`, the
+  form served, and other forms are not reported; the serial became the Unix time of every write, a
+  named one ignored (`soa_serial` `Provider`, Serial not offered); a `PUT` without some members
+  reset them to the new zone's values, so every member is resent as read (EdgeCenter keeps the same
+  resend, from its spec); the apex NS rrset was replaced whole by `PUT`, also by a set without the
+  provider's servers, and served (`Writable`). DS below the apex was taken with or without an NS
+  rrset at the name and served (observed the same day). None of this is assumed at EdgeCenter, whose
+  capabilities rest on its specification. DS is read and written through the core's `Ds` (decision
+  146): four elements, the digest in lower-case hexadecimal, a digest in upper case read the same
+  (observed on 2026-12-07).
 - `google_cloud`. API `https://dns.googleapis.com/dns/v1/projects/{project}`; settings `project_id`
   (required), `managed_zones` (zone name to managed zone name or ID, an object or its JSON text),
   `ttl`, `change_poll_ms`, `dns_url`, `token_url`; credentials `service_account_key`, the key file
@@ -1496,14 +1633,20 @@ Behavior that the design fixes because the generic sections cannot:
   `\DDD`; it reads every TXT form tried as served; a change of only an MX or SRV priority is an edit
   in place; it refuses an MX or NS target that reads as an IPv4 address (the API refused it) and
   takes TTLs from 60 (what the account stored, and its name servers served on 2026-12-08). ALIAS (a
-  CNAME to the provider, refused next to other data) and DS (stored and served at a delegation; the
-  client builds no `content` for it yet, although the record model has a text form for DS since
-  0.5.0, decision 146) stay unwritten. TXT records in the kept reading (design section 4.4):
-  `"part one" "part two"` was served as two strings and `"a" b "c"` as three (observed on
-  2026-12-07), so a kept write sends the record's canonical text; a kept read takes, in content that
-  starts with a quote, each quoted string and each bare word as a string and one over 255 octets in
-  cuts of 255 (a quoted 256 was served as 255 and 1), and unquoted content as one string in cuts of
-  255 (300 was served as 255 and 45). An empty quoted string and a bare word over 255 in quoted
-  content, whose serving was not observed, read as non-canonical data; a record with an empty string
-  is refused after the read. The SOA and the default NS records are not in the listing and "cannot
-  be edited": not offered.
+  CNAME to the provider, refused next to other data) stays unwritten. DS is written as `content`
+  `<key tag> <algorithm> <digest type> <hex>` at a name with an NS record (observed on 2026-12-09:
+  taken, listed as sent, served by every name server); at a name without one the API answers `400`
+  with the generic `CREATE_ERROR_WE_WERE_UNABLE_TO_CREATE_THE_DNS_RECORD`, so the client, whose read
+  lists every record at the name, refuses such a create with `Error::InvalidInput` before any write.
+  TXT records in the kept reading (design section 4.4): `"part one" "part two"` was served as two
+  strings and `"a" b "c"` as three (observed on 2026-12-07), so a kept write sends the record's
+  canonical text; a kept read takes, in content that starts with a quote, each quoted string and
+  each bare word as a string and one over 255 octets in cuts of 255 (a quoted 256 was served as 255
+  and 1), and unquoted content as one string in cuts of 255 (300 was served as 255 and 45); `"a""b"`
+  is two strings (stored and listed as sent, served as `a`, `b`, 2026-12-09); an empty quoted string
+  between two others is a string (`"a" "" "b"` written, listed and served string by string, and
+  three strings of 255 octets, 2026-12-09). An empty quoted string first or last and a bare word
+  over 255 in quoted content read as non-canonical data; a record whose first or last string is
+  empty is refused after the read, and so is a set in which a record to be created or changed holds
+  the joined value of another record of the set in other strings (such a pair was not tried). The
+  SOA and the default NS records are not in the listing and "cannot be edited": not offered.

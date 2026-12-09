@@ -77,8 +77,9 @@ linked zone has an SOA record only where the provider mock publishes one; a test
 elsewhere adds it to the DNS mock (`DnsMock::add`), which the link leaves alone unless the provider
 mock reports an SOA change of its own. The rules the mocks gained for the SOA and the apex NS are
 each marked documented or invented: Route 53 refuses a change batch that leaves the apex without
-exactly one SOA and one NS rrset (invented, replacing the invented "SOA only by `UPSERT`"); Azure
-DNS can be told to answer an SOA write with success and keep the old record
+exactly one SOA and one NS rrset (invented, replacing the invented "SOA only by `UPSERT`"; its
+client sends neither write since the review of 0.5.0, so no client request depends on it); Azure DNS
+can be told to answer an SOA write with success and keep the old record
 (`Control::ignore_soa_writes`, for the read-back tests); DNSimple answers `PUT …/ns_records`, and a
 refusal of it on request (`Control::set_ns_records_refusal`); Gandi answers `GET …/nameservers` with
 the records at `@` or `DEFAULT_NAME_SERVERS`; the RFC 2136 mock answers DS at a delegation from the
@@ -365,23 +366,24 @@ must do):
   the service enforces the `If-Match` and `If-None-Match` conditions every write of the client
   carries, including a stale ETag, which no public operation can produce since each reads first.
 - **Apex** (since 0.5.0), `live_<id>_apex` (`common::live::apex`), for every client that offers
-  `update_soa` or writes the apex NS set, except RFC 2136: Route 53, Google Cloud DNS, Azure DNS,
-  DNSimple, Gandi, EdgeCenter, OVHcloud and VK Cloud, and reg.ru as the exception below. It works in
-  a throwaway zone the maintainer created for it, named by `ZONEWRIGHT_LIVE_<ID>_APEX_ZONE`, with
-  the settings and credentials of the series. The zone is refused when it equals, contains or lies
-  within `ZONEWRIGHT_LIVE_<ID>_ZONE`, and when the public DNS delegates it (checked with the
-  inspector's `discover_zone_for`, so the test needs the `inspector` feature and refuses to run
-  without it; a discovery that fails refuses too). The body is the shared apex steps of
-  `tests/common/apex.rs` (`apex_steps`, the function each `<id>_apex_steps_hold_against_the_mock`
-  runs, section 12.3), recorded rather than stopped at a refusal, then judged: every offered field
-  taken and read back, a field in `soa_fields_by_plan` allowed to be `Rejected`, the apex NS
-  replacement done where it is offered. What was read first, the SOA fields but the serial and the
-  apex NS set, is printed and put back after the body, also when it failed; after a rate refusal
-  nothing more is sent (`cleanup_may_send`). reg.ru has no throwaway zone: `live_regru_apex`
-  (`common::live::apex_at`) changes MINIMUM in the delegated zone of its series and restores it, by
-  the maintainer's permission (decision 147). The verified providers whose SOA or apex NS code waits
-  for a probe (Cloudflare, Gcore, Yandex Cloud, DigitalOcean) get theirs with the probe (section
-  13.4, item 47).
+  `update_soa` or writes the apex NS set, except RFC 2136: Google Cloud DNS, Azure DNS, DNSimple,
+  Gandi, EdgeCenter, OVHcloud, VK Cloud, Gcore, DigitalOcean and Yandex Cloud, and reg.ru as the
+  exception below. It works in a throwaway zone the maintainer created for it, named by
+  `ZONEWRIGHT_LIVE_<ID>_APEX_ZONE`, with the settings and credentials of the series. The zone is
+  refused when it equals, contains or lies within `ZONEWRIGHT_LIVE_<ID>_ZONE`, and when the public
+  DNS delegates it (checked with the inspector's `discover_zone_for`, so the test needs the
+  `inspector` feature and refuses to run without it; a discovery that fails refuses too). The body
+  is the shared apex steps of `tests/common/apex.rs` (`apex_steps`, the function each
+  `<id>_apex_steps_hold_against_the_mock` runs, section 12.3), recorded rather than stopped at a
+  refusal, then judged: every offered field taken and read back, a field in `soa_fields_by_plan`
+  allowed to be `Rejected`, the apex NS replacement done where it is offered. What was read first,
+  the SOA fields but the serial and the apex NS set, is printed and put back after the body, also
+  when it failed; after a rate refusal nothing more is sent (`cleanup_may_send`). reg.ru has no
+  throwaway zone: `live_regru_apex` (`common::live::apex_at`) changes MINIMUM in the delegated zone
+  of its series and restores it, by the maintainer's permission (decision 147). Gcore, Yandex Cloud
+  and DigitalOcean offer what the probes of 2026-12-09 in throwaway zones saw taken (section 13.4,
+  item 47); Cloudflare offers neither the SOA nor the apex NS write, and Route 53 waits for a live
+  run before it writes either (item 48), so neither has the test.
 - **RFC 2136 local servers**, `tests/rfc2136_servers.rs` (ignored, run by hand with
   `--test-threads 1`): the client against BIND, Knot DNS and PowerDNS started on a port of 127.0.0.1
   with a synthetic zone (section 13.4, item 23). Since 0.5.0 it has the scenarios `kept_txt`,
