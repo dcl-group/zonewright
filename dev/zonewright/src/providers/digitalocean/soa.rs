@@ -197,6 +197,9 @@ impl SoaBackend for DigitalOcean {
         let Some(ttl) = target.ttl.and_then(RrsetTtl::explicit) else {
             return Err(invalid("the SOA update names no TTL"));
         };
+        // The probe of 2026-12-09 sent `PUT` with `type` and `PATCH` without it; this `PATCH`
+        // with `type` was not sent there, and is inferred to be taken alike (the member names the
+        // record's own type).
         let patch = RecordPatch {
             rtype: "SOA",
             data: None,

@@ -44,8 +44,8 @@
 //!
 //! The read after the write is the layer's (`crate::soa`), and it is what makes an answer of
 //! `success` mean anything. Observed against the live API of reg.ru on 2026-12-09: MINIMUM `1h`,
-//! `2h` (the live test `live_regru_apex`) and `3h` were applied, the listing showing the new value
-//! at once; `4h` was answered `success` with the domain's entry `success` and was not applied:
+//! `2h` (the live test `live_regru_apex`, which does not ask the name servers) and `3h` were
+//! applied, the listing showing the new value at once; `1h` and `3h` were served; `4h` was answered `success` with the domain's entry `success` and was not applied:
 //! the listing read at once still had `3h`, and neither name server served another MINIMUM
 //! within 10 minutes. Which values the API takes beyond those is not established, so the client
 //! sends any whole number of hours or days and does not choose for the provider. A value the
@@ -53,8 +53,9 @@
 //! `maybe_applied` true and a detail naming MINIMUM (the layer's error for a provider that
 //! answered success and kept another value: the provider refused the value in effect, and
 //! `maybe_applied` is true because it answered success, so this side cannot exclude a later
-//! application). Nothing is retried. The name servers served an applied MINIMUM 20 to 280
-//! seconds after the change (observed on 2026-12-09); the listing, which the read uses, showed it
+//! application). Nothing is retried. The name servers served an applied MINIMUM 0 to 280 seconds
+//! after the change (observed on 2026-12-09, one server at once and the other after 280 s); the
+//! listing, which the read uses, showed it
 //! at once, so `update_soa` returns before every name server serves it.
 
 use crate::error::Error;

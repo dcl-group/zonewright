@@ -77,8 +77,9 @@ pub(super) enum SoaForm {
     Documented,
     /// As observed against Gcore's live API on 2026-12-09 in a throwaway zone: `nx_ttl` is the
     /// MINIMUM and the TTL of the served SOA at once, RNAME is `contact` with its `@` turned into
-    /// a dot, `nx_ttl` is taken from 1 to 3600 and a REFRESH of 0 is replaced by the provider's
-    /// default. Gcore's.
+    /// a dot, `nx_ttl` 600 and 3600 are taken while 0 and 3900 are refused (the provider's text
+    /// names the range 1 to 3600), and a REFRESH of 0 is replaced by the provider's default.
+    /// Gcore's.
     GcoreObserved,
 }
 

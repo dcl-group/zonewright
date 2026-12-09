@@ -73,7 +73,7 @@ use super::config::{self, RegruConfig, RegruCredentials};
 /// every record of the zone is served with. The API answers `success` for some values it does
 /// not apply (MINIMUM `4h`, observed on 2026-12-09): the read after the write reports that as
 /// `Error::Rejected` with `maybe_applied` true. The name servers serve an applied MINIMUM up to
-/// a few minutes after `update_soa` returns (20 to 280 seconds were observed).
+/// a few minutes after `update_soa` returns (0 to 280 seconds were observed).
 pub struct Regru {
     /// The client's place under the context's cap on calls at a time (`crate::admission`).
     admission: crate::admission::Admission,

@@ -178,9 +178,10 @@ const CAPABILITIES: Capabilities = Capabilities {
     // `update_soa` changes MINIMUM only. The TTL is not offered: it is the TTL every record of
     // the zone is served with (observed on 2026-12-08), so a change of it changes more than the
     // SOA (design section 3.6). Observed on 2026-12-09 (a probe of plain calls on the test zone):
-    // `ttl` must be sent with `minimum_ttl` (`NO_PARAM` without it), MINIMUM `1h`, `2h` and `3h`
-    // were applied, read back at once and served, and `4h` was answered `success` and not
-    // applied, which the read after the write reports as `Error::Rejected` (`soa.rs`).
+    // `ttl` must be sent with `minimum_ttl` (`NO_PARAM` without it), MINIMUM `1h` and `3h` were
+    // applied, read back at once and served, `4h` was answered `success` and not applied, which
+    // the read after the write reports as `Error::Rejected` (`soa.rs`); `2h` was applied and read
+    // back by the live test `live_regru_apex` the same day, its serving not checked.
     get_soa: true,
     update_soa: true,
     soa_fields: &[SoaField::Minimum],
