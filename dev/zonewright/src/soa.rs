@@ -41,9 +41,9 @@
 //! }
 //! ```
 
-// No client implements the SOA layer in this version yet (design section 8: the provider pieces
-// do); its tests use it. Builds of every feature set allow it to be unused until then.
-#![allow(dead_code)]
+// Not every client implements the SOA layer: in a build without `all-providers` parts of it can
+// be unused; with all providers nothing here may be dead (design section 9.2).
+#![cfg_attr(not(feature = "all-providers"), allow(dead_code))]
 
 use std::future::Future;
 
@@ -171,7 +171,9 @@ fn check_update<B: SoaBackend>(
                  requested for it",
             ));
         }
-        Some(ttl) if !caps.accepts_ttl(ttl) => return Err(invalid(ttl_refusal(caps, ttl))),
+        Some(ttl) if !caps.accepts_ttl(ttl) => {
+            return Err(invalid(ttl_refusal(caps, ttl)));
+        }
         _ => {}
     }
     backend.check_soa(zone, update)
