@@ -442,10 +442,13 @@ impl Provider for Rfc2136 {
     }
 
     /// One UPDATE that adds the new SOA RR under the prerequisite of the SOA RR as read (RFC 2136
-    /// sections 2.4.2 and 3.4.2.2; `soa.rs`). Every field can be named. Where the update names no
+    /// sections 2.4.2 and 3.4.2.2; `soa.rs`). Every field of the RR can be named; the TTL of the
+    /// SOA rrset cannot, since PowerDNS 4.9.20 keeps it (`meta.rs`). Where the update names no
     /// serial, the new RR carries the serial as read plus one, since a server ignores an SOA
     /// whose serial is not greater; what the server does with the serial afterwards is its own
-    /// (`SoaSerial::Unknown`).
+    /// (`SoaSerial::Unknown`). A server that fails the prerequisite although its SOA is unchanged
+    /// (PowerDNS 4.9.20 after an SOA replacement) gets the update once more without it
+    /// (`soa.rs`).
     async fn update_soa(&self, zone: &DomainName, update: &SoaFields) -> Result<SetOutcome, Error> {
         Call::update_soa(zone)
             .observe(self, || soa::update_soa(self, zone, update))

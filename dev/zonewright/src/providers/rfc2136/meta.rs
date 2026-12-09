@@ -138,21 +138,39 @@ const CAPABILITIES: Capabilities = Capabilities {
     provider_added_records: &[],
     // TXT RDATA is a list of character-strings (RFC 1035 section 3.3.14), and the client reads
     // and writes the RDATA itself, so the strings are the writer's by protocol (design section
-    // 2.6). Offered before the runs of `tests/rfc2136_servers.rs` against local BIND, Knot DNS
-    // and PowerDNS (design section 6.2), which are to confirm it, and the SOA and apex NS writes
-    // below, before the release; what a server contradicts is corrected then.
+    // 2.6). Observed on 2026-12-09 (`tests/rfc2136_servers.rs`): BIND 9.20.30, Knot DNS 3.4.6 and
+    // PowerDNS 4.9.20 store, serve (query) and transfer (AXFR) every form as written — strings
+    // cut anywhere, 255-octet strings, an empty string before another and a lone empty string.
     txt_boundaries: TxtBoundarySupport::Kept,
     // A signed query of the zone's SOA RR (RFC 1035 section 3.3.13), and an UPDATE that adds a
     // new SOA RR, which replaces the zone's when its serial is greater (RFC 2136 section
-    // 3.4.2.2); every field of the RR and its TTL travel in the RR (design section 3.6).
+    // 3.4.2.2); every field of the RR travels in the RR (design section 3.6). Every field was
+    // written and read back at BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS 4.9.20 (observed on
+    // 2026-12-09; PowerDNS through the path of `soa.rs` for its failed prerequisite).
     get_soa: true,
     update_soa: true,
-    soa_fields: &SoaField::ALL,
+    // The TTL of the SOA rrset is not offered: BIND 9.20.30 and Knot DNS 3.4.6 take the TTL of
+    // the added SOA RR, PowerDNS 4.9.20 replaces the SOA's data and keeps its TTL (observed on
+    // 2026-12-09, `tests/rfc2136_servers.rs`, `server_observations`), and no UPDATE can change it
+    // there: the deletion of the SOA rrset is ignored (RFC 2136 section 3.4.2.3).
+    soa_fields: &[
+        SoaField::Mname,
+        SoaField::Rname,
+        SoaField::Serial,
+        SoaField::Refresh,
+        SoaField::Retry,
+        SoaField::Expire,
+        SoaField::Minimum,
+    ],
     soa_fields_by_plan: &[],
-    // The server's own: RFC 2136 leaves it to the server whether it advances the serial of a
-    // zone it changes (design section 3.6).
+    // The server's own. BIND 9.20.30 and Knot DNS 3.4.6 add one to it, PowerDNS 4.9.20 moves it
+    // to the date form by default (`SOA-EDIT-DNSUPDATE`), with every update that changes the
+    // zone (observed on 2026-12-09); each is a setting of the server, and the client talks to
+    // any server, so the crate does not state it (design section 3.6; `soa.rs`).
     soa_serial: SoaSerial::Unknown,
     // Added RRs before deleted ones in one UPDATE (RFC 2136 sections 3.4.2.3 and 3.4.2.4;
-    // design section 3.7).
+    // design section 3.7). Replaced and put back at BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS
+    // 4.9.20; each ignores, with NOERROR, the delete of the last apex NS RR and of the apex NS
+    // rrset (observed on 2026-12-09).
     apex_ns: ApexNs::Writable,
 };

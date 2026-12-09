@@ -667,6 +667,11 @@ struct State {
     refuse_queries: bool,
     skew: i64,
     transfer: TransferSettings,
+    /// [`Control::lenient_soa_prerequisite`].
+    lenient_soa_prerequisite: bool,
+    /// Per zone, the SOA RDATA an UPDATE replaced the zone's SOA with: while the zone still holds
+    /// it, a value prerequisite on the SOA fails (see [`Control::lenient_soa_prerequisite`]).
+    soa_replaced: Vec<(String, Vec<u8>)>,
 }
 
 /// How the mock answers a zone transfer (see [`Control::transfer_records_per_message`],
@@ -839,6 +844,16 @@ impl Control {
     /// key transfer the zone.
     pub fn refuse_transfers(&self, on: bool) {
         lock(&self.state).transfer.refuse = on;
+    }
+
+    /// Whether a value prerequisite on an SOA that an UPDATE replaced matches it. Off, the
+    /// default, the mock answers such a prerequisite NXRRSET while the zone holds that SOA, until
+    /// an update of another record advances the serial, as PowerDNS Authoritative Server 4.9.20
+    /// does (observed on 2026-12-09, `tests/rfc2136_servers.rs`: it stores the replaced SOA in a
+    /// text form its own prerequisite check does not match). On, the prerequisite matches the SOA
+    /// it names, as RFC 2136 section 3.2.3 says and BIND 9.20.30 and Knot DNS 3.4.6 do.
+    pub fn lenient_soa_prerequisite(&self, on: bool) {
+        lock(&self.state).lenient_soa_prerequisite = on;
     }
 
     /// Moves the server's clock by `seconds`.
@@ -2089,7 +2104,7 @@ fn process(req: &Request, control: &Control, refuse_queries: bool) -> Outcome {
         }
         5 => {
             let before = published(&control.seed, &state.records);
-            let rcode = update(req, zones, &mut state.records);
+            let rcode = served_update(req, zones, &mut state);
             if rcode == NOERROR {
                 control.changes.emit_diff(
                     &before,
@@ -2120,6 +2135,69 @@ fn soa_minimum(rdata: &[u8]) -> Option<u32> {
 /// `a` is lower than or equal to `b` in serial number arithmetic (RFC 1982 section 3.2).
 fn serial_not_greater(a: u32, b: u32) -> bool {
     a == b || (a < b && b - a < (1 << 31)) || (a > b && a - b > (1 << 31))
+}
+
+/// SOA RDATA with its serial replaced by `serial`.
+fn with_serial(rdata: &[u8], serial: u32) -> Option<Vec<u8>> {
+    let (_, i) = read_name(rdata, 0)?;
+    let (_, j) = read_name(rdata, i)?;
+    let mut out = rdata.to_vec();
+    out.get_mut(j..j + 4)?
+        .copy_from_slice(&serial.to_be_bytes());
+    Some(out)
+}
+
+/// [`update`] as the server applies it, with what BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS
+/// 4.9.20 were observed to do around it (2026-12-09, `tests/rfc2136_servers.rs`):
+///
+/// - an update that changes the zone and does not replace its SOA advances the serial. BIND and
+///   Knot DNS add one; PowerDNS (by default) moves it to the date form `YYYYMMDDnn`, or adds one
+///   where that is not greater. The mock adds one. An update that replaces the SOA keeps the
+///   serial it names, and one that changes nothing keeps the serial;
+/// - unless [`Control::lenient_soa_prerequisite`] is on, a value prerequisite on the SOA of a
+///   zone that still holds the SOA an UPDATE wrote fails NXRRSET, as at PowerDNS.
+fn served_update(req: &Request, zones: &[String], state: &mut State) -> u8 {
+    let zone = req.qname.clone();
+    let apex_soa = |records: &[MockRecord]| {
+        records
+            .iter()
+            .find(|r| r.name == zone && r.rtype == TYPE_SOA)
+            .map(|r| r.rdata.clone())
+    };
+    let current = apex_soa(&state.records);
+    if !state.lenient_soa_prerequisite
+        && req
+            .prereqs
+            .iter()
+            .any(|p| p.class == CLASS_IN && p.rtype == TYPE_SOA && p.name == zone)
+        && state
+            .soa_replaced
+            .iter()
+            .any(|(z, rdata)| *z == zone && Some(rdata) == current.as_ref())
+    {
+        return NXRRSET;
+    }
+    let before = state.records.clone();
+    let rcode = update(req, zones, &mut state.records);
+    if rcode != NOERROR || state.records == before {
+        return rcode;
+    }
+    let after = apex_soa(&state.records);
+    if after != current {
+        state.soa_replaced.retain(|(z, _)| *z != zone);
+        if let Some(rdata) = after {
+            state.soa_replaced.push((zone, rdata));
+        }
+    } else if let Some(soa) = state
+        .records
+        .iter_mut()
+        .find(|r| r.name == zone && r.rtype == TYPE_SOA)
+        && let Some(serial) = soa_serial(&soa.rdata)
+        && let Some(rdata) = with_serial(&soa.rdata, serial.wrapping_add(1))
+    {
+        soa.rdata = rdata;
+    }
+    rcode
 }
 
 /// RFC 2136 section 3: zone section, prerequisites, prescan, then the updates, all or nothing.

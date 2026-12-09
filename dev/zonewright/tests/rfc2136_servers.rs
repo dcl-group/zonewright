@@ -14,9 +14,34 @@
 //! ```
 //!
 //! Observed on 2026-12-08 (Debian 13 packages) with BIND 9.20.30-1~deb13u1, Knot DNS 3.4.6 and
-//! PowerDNS Authoritative Server 4.9.20 (`pdns-backend-sqlite3` 4.9.20); the observations are
-//! recorded next to the assertions that hold them. The test of the clock difference runs the
-//! server under `faketime` (libfaketime 0.9.10), two hours ahead.
+//! PowerDNS Authoritative Server 4.9.20 (`pdns-backend-sqlite3` 4.9.20); the scenarios of 0.5.0
+//! (kept TXT, the SOA, the apex NS rrset, DS, and the server observations sent by `nsupdate` of
+//! BIND 9.20.30) on 2026-12-09 with the same versions. The observations are recorded next to the
+//! assertions that hold them. The test of the clock difference runs the server under `faketime`
+//! (libfaketime 0.9.10), two hours ahead.
+//!
+//! In brief, for 0.5.0 (2026-12-09):
+//!
+//! - kept TXT: every server stores, serves to a query and transfers each form as written: strings
+//!   cut anywhere, 255-octet strings, several strings, an empty string before another, a lone
+//!   empty string;
+//! - the SOA: an added SOA replaces the zone's when its serial is greater, and is ignored, with
+//!   NOERROR, when it is lower or equal (RFC 2136 section 3.4.2.2); the replacement keeps the
+//!   serial it carries. Every update that changes other records advances the serial: BIND and
+//!   Knot DNS add one, PowerDNS moves it to the date form `YYYYMMDDnn`. Every SOA field and the TTL
+//!   are written and read back at all three. PowerDNS fails (NXRRSET) a value prerequisite
+//!   naming the SOA it serves once an UPDATE replaced that SOA, until another change advances the
+//!   serial; the client then sends the update without the prerequisite
+//!   (`src/providers/rfc2136/soa.rs`);
+//! - the apex NS rrset is replaced and put back at all three; a delete of its last RR or of the
+//!   rrset, a delete of the SOA, and a class-ANY delete at the apex leave SOA and NS (sections
+//!   3.4.2.3 and 3.4.2.4), all NOERROR;
+//! - DS at a delegation is written, served with AA from the parent side, transferred and deleted
+//!   at all three. DS at the apex, which the client refuses before any request, is ignored by
+//!   BIND (NOERROR) and stored by Knot DNS and PowerDNS.
+//!
+//! PowerDNS runs with `security-poll-suffix=` empty: by default it asks the system's resolver
+//! for its security status when it starts, a query that leaves the machine.
 #![cfg(feature = "rfc2136")]
 // Test code: a failed assumption is a failed test.
 // The observations are printed for the run's log.
@@ -64,10 +89,13 @@ const ZONE: &str = "zw.test";
 
 /// The longest a server may take to answer after it was started.
 const STARTUP: Duration = Duration::from_secs(20);
-/// The longest a client operation may take.
-const SLOW: Duration = Duration::from_secs(20);
-/// The longest a helper process (`pdnsutil`, `sqlite3`, `dig`) may run.
-const CHILD_DEADLINE: Duration = Duration::from_secs(30);
+/// The longest a client operation may take. 20 s was exceeded by PowerDNS with its SQLite
+/// backend on a machine at a load average of 15 (2026-12-09).
+const SLOW: Duration = Duration::from_secs(60);
+/// The longest a helper process (`pdnsutil`, `sqlite3`, `dig`) may run. On 2026-12-09 `sqlite3`
+/// took 7 s to load the PowerDNS schema on an idle machine and was killed after 30 s on a busy
+/// one.
+const CHILD_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Records of the zone file written by the bulk generator: enough octets that every server
 /// sends the transfer in several messages (each message carries at most 65535 octets).
@@ -473,7 +501,7 @@ fn pdns_setup(dir: &Path, port: u16, keys: &Keys) -> Vec<String> {
         "launch=gsqlite3\ngsqlite3-database={d}/pdns.sqlite3\nlocal-address=127.0.0.1:{port}\n\
          dnsupdate=yes\nallow-dnsupdate-from=127.0.0.0/8\nsocket-dir={d}\nguardian=no\n\
          daemon=no\ndisable-syslog=yes\nloglevel=5\nwebserver=no\napi=no\nprimary=no\n\
-         secondary=no\n"
+         secondary=no\nsecurity-poll-suffix=\n"
     );
     std::fs::write(dir.join("pdns.conf"), conf).unwrap();
     std::fs::write(dir.join("zw.test.zone"), zone_file()).unwrap();
@@ -1375,8 +1403,8 @@ async fn transports(kind: Kind) {
 
 // ---- Kept TXT, the SOA, the apex NS rrset and DS (design sections 2.6, 3.6, 3.7 and 6.2) -------
 //
-// Written for the release's local runs (design section 6.2); not yet observed. Each scenario
-// prints what the server did, so that one run records it, and then asserts what the client's
+// Written for the release's local runs (design section 6.2) and observed on 2026-12-09 (the
+// file's documentation). Each scenario prints what the server did and asserts what the client's
 // capabilities claim: TXT strings kept, every SOA field, the apex NS rrset, DS at a delegation.
 
 per_server!(kept_txt:
@@ -1386,7 +1414,8 @@ per_server!(kept_txt:
 );
 
 /// TXT records in the kept reading (`TxtBoundaries::Kept`): strings `a`+`b`, 255+45, 100+200,
-/// an empty string before another and a lone empty string are written as given; the query (the
+/// one string of 255 octets, 40 strings of 5 octets, an empty string before another and a lone
+/// empty string are written as given; the query (the
 /// client's read and `dig`) and the zone transfer give them back as written; a change of cuts
 /// alone is a replacement; a delete under the kept set as read removes them.
 async fn kept_txt(kind: Kind) {
@@ -1400,18 +1429,23 @@ async fn kept_txt(kind: Kind) {
     let kept = |name: &str, records: Vec<zonewright::CharacterStrings>| {
         RrSet::new_txt_kept(dn(name), Some(RrsetTtl::from_secs(300).unwrap()), records).unwrap()
     };
-    let (s255, s45, s100, s200) = (
+    let (s255, s45, s100, s200, j255) = (
         vec![b'f'; 255],
         vec![b'g'; 45],
         vec![b'h'; 100],
         vec![b'i'; 200],
+        vec![b'j'; 255],
     );
+    let many: Vec<Vec<u8>> = (0..40).map(|i| format!("m{i:04}").into_bytes()).collect();
+    let many: Vec<&[u8]> = many.iter().map(Vec::as_slice).collect();
     let wanted = kept(
         "kept.zw.test",
         vec![
             strings(&[b"a", b"b"]),
             strings(&[&s255, &s45]),
             strings(&[&s100, &s200]),
+            strings(&[&j255]),
+            strings(&many),
             strings(&[b"", b"x"]),
             strings(&[b""]),
         ],
@@ -1440,6 +1474,10 @@ async fn kept_txt(kind: Kind) {
         eprintln!("{kind:?} kept TXT served:\n{served}");
         assert!(served.contains("\"a\" \"b\""), "{kind:?}:\n{served}");
         assert!(served.contains("\"\" \"x\""), "{kind:?}:\n{served}");
+        assert!(
+            served.contains("\"m0000\" \"m0001\""),
+            "{kind:?}:\n{served}"
+        );
     }
     let again = bounded(client.set_rrset(&zone(), &wanted, Expect::Matches(&read))).await;
     assert_eq!(again.unwrap(), SetOutcome::Unchanged, "{kind:?}");
@@ -1450,6 +1488,8 @@ async fn kept_txt(kind: Kind) {
             strings(&[b"ab"]),
             strings(&[&s255, &s45]),
             strings(&[&s100, &s200]),
+            strings(&[&j255]),
+            strings(&many),
             strings(&[b"", b"x"]),
             strings(&[b""]),
         ],
@@ -1491,6 +1531,332 @@ async fn kept_txt(kind: Kind) {
     );
 }
 
+per_server!(kept_txt_forms:
+    bind_kept_txt_forms => Kind::Bind,
+    knot_kept_txt_forms => Kind::Knot,
+    pdns_kept_txt_forms => Kind::Pdns,
+);
+
+/// Every kept form the client offers, each written alone under its own name (the forms of the
+/// mock test `rfc2136_kept_txt_refuses_unseen_forms`, and strings of quotes, backslashes and a
+/// semicolon): written as given, read back by a query and by the zone transfer in the kept
+/// reading, `Unchanged` when repeated; then the value layer removes each by its joined value (a
+/// class-NONE delete of the RR as stored), whatever its cuts. Then RDATA near the 64 KiB of one
+/// message (below).
+///
+/// Observed on 2026-12-09: BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS 4.9.20 keep every form.
+async fn kept_txt_forms(kind: Kind) {
+    let Some(server) = Server::start(kind).await else {
+        return;
+    };
+    let client = server.client(&server.keys.k256);
+    let full = vec![b'f'; 255];
+    let forms: Vec<Vec<&[u8]>> = vec![
+        vec![b""],
+        vec![b"", b"", b""],
+        vec![b"a", b"", b"b"],
+        vec![&full],
+        vec![&full, &full, b"c"],
+        vec![b"a "; 40],
+        vec![b"\x00\x7f\xff", b"\"\\"],
+        vec![b"say \"hi\"", b"back\\slash", b"a;b"],
+    ];
+    let mut failures = Vec::new();
+    let names: Vec<String> = (0..forms.len())
+        .map(|i| format!("form-{i}.kept.zw.test"))
+        .collect();
+    for (form, name) in forms.iter().zip(&names) {
+        let label = format!("{name} ({} strings)", form.len());
+        let strings = zonewright::CharacterStrings::new(form.iter().map(|s| s.to_vec())).unwrap();
+        let wanted =
+            RrSet::new_txt_kept(dn(name), Some(RrsetTtl::from_secs(300).unwrap()), [strings])
+                .unwrap();
+        let written = bounded(client.set_rrset(&zone(), &wanted, Expect::Absent)).await;
+        if !matches!(written, Ok(SetOutcome::Created)) {
+            failures.push(format!("{label}: write: {written:?}"));
+            continue;
+        }
+        let read = bounded(client.get_rrset_with(
+            &zone(),
+            &dn(name),
+            RecordType::TXT,
+            TxtBoundaries::Kept,
+        ))
+        .await;
+        match &read {
+            Ok(Some(read)) if read.same_records(&wanted) => {
+                let again =
+                    bounded(client.set_rrset(&zone(), &wanted, Expect::Matches(read))).await;
+                if !matches!(again, Ok(SetOutcome::Unchanged)) {
+                    failures.push(format!("{label}: repeat: {again:?}"));
+                }
+            }
+            other => failures.push(format!("{label}: read: {other:?}")),
+        }
+    }
+    let listing = bounded(client.list_rrsets_with(&zone(), TxtBoundaries::Kept))
+        .await
+        .unwrap();
+    for (form, name) in forms.iter().zip(&names) {
+        let label = format!("{name} ({} strings)", form.len());
+        let strings = zonewright::CharacterStrings::new(form.iter().map(|s| s.to_vec())).unwrap();
+        let held = listed(&listing.rrsets, name, RecordType::TXT);
+        let wanted = RrSet::new_txt_kept(dn(name), held.and_then(RrSet::ttl), [strings]).unwrap();
+        if !held.is_some_and(|held| held.same_records(&wanted)) {
+            failures.push(format!("{label}: listed {held:?}"));
+        }
+        // The value layer: the joined value of the record, removed by a delete of its RR.
+        let joined: Vec<u8> = form.concat();
+        let removed = bounded(client.remove_txt_value(&zone(), &dn(name), &txt(&joined))).await;
+        if !matches!(removed, Ok(RemoveOutcome::RrsetDeleted)) {
+            failures.push(format!("{label}: remove_txt_value: {removed:?}"));
+        }
+    }
+    // RDATA near the 64 KiB of one message: 250 strings of 255 octets (64000 octets). Its
+    // conditional replacement (the prerequisite and the add) cannot fit one message and is
+    // refused before any request. PowerDNS 4.9.20 stores and serves it and cannot transfer the
+    // zone while it holds it: its log says "attempt to write an oversized chunk" and it closes
+    // the connection (observed on 2026-12-09), so the listing fails.
+    let name = dn("big.kept.zw.test");
+    let big = RrSet::new_txt_kept(
+        name.clone(),
+        Some(RrsetTtl::from_secs(300).unwrap()),
+        [zonewright::CharacterStrings::new(vec![full.clone(); 250]).unwrap()],
+    )
+    .unwrap();
+    let written = bounded(client.set_rrset(&zone(), &big, Expect::Absent)).await;
+    assert!(
+        matches!(written, Ok(SetOutcome::Created)),
+        "{kind:?}: {written:?}"
+    );
+    let read = bounded(client.get_rrset_with(&zone(), &name, RecordType::TXT, TxtBoundaries::Kept))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.same_records(&big), "{kind:?}");
+    let again = bounded(client.set_rrset(&zone(), &big, Expect::Matches(&read))).await;
+    assert_eq!(kind_of(&again), Err(ErrorKind::InvalidInput), "{kind:?}");
+    let listing = bounded(client.list_rrsets_with(&zone(), TxtBoundaries::Kept)).await;
+    eprintln!(
+        "{kind:?} listing with a 64000-octet record: {:?}",
+        listing.as_ref().map(|l| l.rrsets.len())
+    );
+    match kind {
+        Kind::Bind | Kind::Knot => {
+            let listing = listing.unwrap();
+            let held = listed(&listing.rrsets, name.as_str(), RecordType::TXT);
+            assert!(held.is_some_and(|held| held.same_records(&big)), "{kind:?}");
+        }
+        Kind::Pdns => assert_eq!(
+            kind_of(&listing).err(),
+            Some(ErrorKind::Transient),
+            "{kind:?}"
+        ),
+    }
+    let removed =
+        bounded(client.remove_txt_value(&zone(), &name, &txt(&vec![b'f'; 250 * 255]))).await;
+    assert!(
+        matches!(removed, Ok(RemoveOutcome::RrsetDeleted)),
+        "{kind:?}: {removed:?}"
+    );
+    eprintln!("{kind:?} kept forms: {failures:?}");
+    assert!(failures.is_empty(), "{kind:?}:\n{}", failures.join("\n"));
+}
+
+per_server!(joined_writes_keep_cuts:
+    bind_joined_writes_keep_cuts => Kind::Bind,
+    knot_joined_writes_keep_cuts => Kind::Knot,
+    pdns_joined_writes_keep_cuts => Kind::Pdns,
+);
+
+/// Writes in the default joined reading never change the strings of a record they keep (design
+/// section 2.7): records of another writer, `"txtvers=1" "rp=printers/1"` and 100 + 200 octets,
+/// stay as stored through a TTL-only `set_rrset` of the joined set as read, through
+/// `add_txt_value` of another value, and through `remove_txt_value` of that value.
+///
+/// Observed on 2026-12-09 at BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS 4.9.20: the records keep
+/// their strings; the client writes a record that stays with its RDATA as read.
+async fn joined_writes_keep_cuts(kind: Kind) {
+    let Some(server) = Server::start(kind).await else {
+        return;
+    };
+    let client = server.client(&server.keys.k256);
+    let name = dn("dnssd.zw.test");
+    let foreign = vec![
+        zonewright::CharacterStrings::new([b"txtvers=1".to_vec(), b"rp=printers/1".to_vec()])
+            .unwrap(),
+        zonewright::CharacterStrings::new([vec![b'p'; 100], vec![b'q'; 200]]).unwrap(),
+    ];
+    let stored = RrSet::new_txt_kept(
+        name.clone(),
+        Some(RrsetTtl::from_secs(300).unwrap()),
+        foreign.clone(),
+    )
+    .unwrap();
+    bounded(client.set_rrset(&zone(), &stored, Expect::Absent))
+        .await
+        .unwrap();
+    let kept_now = || async {
+        bounded(client.get_rrset_with(&zone(), &name, RecordType::TXT, TxtBoundaries::Kept))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let foreign_kept = |set: &RrSet| {
+        foreign.iter().all(|strings| {
+            set.records()
+                .iter()
+                .any(|r| zonewright::CharacterStrings::from_data(r).ok().as_ref() == Some(strings))
+        })
+    };
+    // A TTL change in the joined reading.
+    let joined = bounded(client.get_rrset(&zone(), &name, RecordType::TXT))
+        .await
+        .unwrap()
+        .unwrap();
+    let longer = joined
+        .clone()
+        .with_ttl(Some(RrsetTtl::from_secs(600).unwrap()));
+    let changed = bounded(client.set_rrset(&zone(), &longer, Expect::Matches(&joined))).await;
+    assert_eq!(changed.unwrap(), SetOutcome::Replaced, "{kind:?}");
+    let after = kept_now().await;
+    eprintln!("{kind:?} after a joined TTL change: {after:?}");
+    assert!(foreign_kept(&after), "{kind:?}: {after:?}");
+    assert_eq!(
+        after.ttl(),
+        Some(RrsetTtl::from_secs(600).unwrap()),
+        "{kind:?}"
+    );
+    // A value added and removed beside them.
+    let mine = txt(b"mine");
+    assert_eq!(
+        bounded(client.add_txt_value(&zone(), &name, &mine, None))
+            .await
+            .unwrap(),
+        AddOutcome::Appended,
+        "{kind:?}"
+    );
+    let after = kept_now().await;
+    assert!(foreign_kept(&after), "{kind:?}: {after:?}");
+    assert_eq!(after.records().len(), 3, "{kind:?}: {after:?}");
+    assert_eq!(
+        bounded(client.remove_txt_value(&zone(), &name, &mine))
+            .await
+            .unwrap(),
+        RemoveOutcome::Removed,
+        "{kind:?}"
+    );
+    let after = kept_now().await;
+    assert!(foreign_kept(&after), "{kind:?}: {after:?}");
+    assert_eq!(after.records().len(), 2, "{kind:?}: {after:?}");
+}
+
+per_server!(apex_ns_replacements:
+    bind_apex_ns_replacements => Kind::Bind,
+    knot_apex_ns_replacements => Kind::Knot,
+    pdns_apex_ns_replacements => Kind::Pdns,
+);
+
+/// The apex NS rrset under `Expect::Matches` beyond the shared apex steps: a full replacement by a
+/// disjoint set and back; a TTL-only change, which the client refuses before the write; the raw
+/// add of an NS RR the apex holds with another TTL; and an NS RR another writer adds between the
+/// read and the write (the prerequisite fails, the layer reads again and the expectation no
+/// longer holds: `PreconditionFailed`, nothing written).
+///
+/// Observed on 2026-12-09 at BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS 4.9.20: the disjoint
+/// replacement and the concurrent add as described. The NS RR added again with TTL 600 gives the
+/// set that TTL at BIND and PowerDNS; Knot DNS answers NOERROR and keeps 300. Before the client
+/// refused it, a TTL-only change was reported `Replaced` at Knot DNS with the TTL unchanged.
+async fn apex_ns_replacements(kind: Kind) {
+    let Some(server) = Server::start(kind).await else {
+        return;
+    };
+    let client = server.client(&server.keys.k256);
+    let read = || async {
+        bounded(client.get_rrset(&zone(), &zone(), RecordType::NS))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let original = read().await;
+    // Disjoint, and back.
+    let disjoint = rrset(
+        ZONE,
+        RecordType::NS,
+        300,
+        &["nsa.example.net.", "nsb.example.net."],
+    );
+    let replaced = bounded(client.set_rrset(&zone(), &disjoint, Expect::Matches(&original))).await;
+    eprintln!("{kind:?} disjoint apex NS: {replaced:?}");
+    assert_eq!(replaced.unwrap(), SetOutcome::Replaced, "{kind:?}");
+    let now = read().await;
+    assert!(now.same_records(&disjoint), "{kind:?}: {now:?}");
+    let back = bounded(client.set_rrset(&zone(), &original, Expect::Matches(&now))).await;
+    assert_eq!(back.unwrap(), SetOutcome::Replaced, "{kind:?}");
+    let now = read().await;
+    assert!(now.same_records(&original), "{kind:?}: {now:?}");
+    // TTL only: refused before any write, since Knot DNS keeps the TTL of an NS RR added again
+    // (the raw observation below).
+    let longer = original
+        .clone()
+        .with_ttl(Some(RrsetTtl::from_secs(600).unwrap()));
+    let refused = bounded(client.set_rrset(&zone(), &longer, Expect::Matches(&now))).await;
+    eprintln!("{kind:?} TTL-only apex NS: {refused:?}");
+    assert_eq!(kind_of(&refused), Err(ErrorKind::InvalidInput), "{kind:?}");
+    assert_eq!(read().await.ttl(), original.ttl(), "{kind:?}");
+    // Another writer's NS RR after the read.
+    if !Path::new(NSUPDATE).exists() {
+        eprintln!("SKIPPED the concurrent add: {NSUPDATE} is not installed");
+        return;
+    }
+    // The add of an NS RR the apex holds, with another TTL, sent raw.
+    assert_eq!(
+        server.nsupdate("update add zw.test. 600 IN NS ns1.zw.test."),
+        "NOERROR"
+    );
+    let ttl = read().await.ttl();
+    eprintln!("{kind:?} apex NS RR added again with TTL 600: TTL {ttl:?}");
+    let expected = if kind == Kind::Knot { 300 } else { 600 };
+    assert_eq!(
+        ttl,
+        Some(RrsetTtl::from_secs(expected).unwrap()),
+        "{kind:?}"
+    );
+    assert_eq!(
+        server.nsupdate("update add zw.test. 300 IN NS ns1.zw.test."),
+        "NOERROR"
+    );
+    let stale = read().await;
+    assert_eq!(
+        server.nsupdate("update add zw.test. 300 IN NS nsc.example.net."),
+        "NOERROR"
+    );
+    let wider = rrset(
+        ZONE,
+        RecordType::NS,
+        300,
+        &["ns1.zw.test.", "nsd.example.net."],
+    );
+    let refused = bounded(client.set_rrset(&zone(), &wider, Expect::Matches(&stale))).await;
+    eprintln!("{kind:?} apex NS after another writer's add: {refused:?}");
+    assert_eq!(
+        kind_of(&refused),
+        Err(ErrorKind::PreconditionFailed),
+        "{kind:?}"
+    );
+    let now = read().await;
+    let expected = rrset(
+        ZONE,
+        RecordType::NS,
+        300,
+        &["ns1.zw.test.", "nsc.example.net."],
+    );
+    assert!(
+        now.same_records(&expected),
+        "{kind:?}: nothing written: {now:?}"
+    );
+}
+
 per_server!(soa_and_apex_ns:
     bind_soa_and_apex_ns => Kind::Bind,
     knot_soa_and_apex_ns => Kind::Knot,
@@ -1499,8 +1865,14 @@ per_server!(soa_and_apex_ns:
 
 /// The apex steps (`tests/common/apex.rs`): `get_soa`, `update_soa` of every field in turn with
 /// its `Unchanged` repeat and the refusals, the apex NS rrset widened and put back; then whether
-/// the server advances the serial itself when a record changes (`SoaSerial::Unknown` until this
-/// run records it). The zone is the server's own synthetic `zw.test`, delegated nowhere.
+/// the server advances the serial itself when a record changes. The zone is the server's own
+/// synthetic `zw.test`, delegated nowhere.
+///
+/// Observed on 2026-12-09: every field is taken at all three servers, each update carrying the
+/// serial as read plus one, which the server keeps. At PowerDNS 4.9.20 every update after the
+/// first goes through the path for its failed prerequisite (`src/providers/rfc2136/soa.rs`). A
+/// record change advances the serial: by one at BIND 9.20.30 and Knot DNS 3.4.6, to the date form
+/// at PowerDNS (`SoaSerial::Unknown`: the crate does not state it for every server).
 async fn soa_and_apex_ns(kind: Kind) {
     let Some(server) = Server::start(kind).await else {
         return;
@@ -1525,7 +1897,17 @@ async fn soa_and_apex_ns(kind: Kind) {
     let after = bounded(client.get_soa(&zone())).await.unwrap().serial;
     eprintln!("{kind:?} serial around a record change: {before:?} -> {after:?}");
     assert!(report.refused.is_empty(), "{kind:?}: {report:?}");
+    assert_eq!(
+        report.taken,
+        client.capabilities().soa_fields,
+        "{kind:?}: {report:?}"
+    );
     assert!(report.apex_ns_replaced, "{kind:?}: {report:?}");
+    let (before, after) = (before.unwrap(), after.unwrap());
+    match kind {
+        Kind::Bind | Kind::Knot => assert_eq!(after, before.wrapping_add(1), "{kind:?}"),
+        Kind::Pdns => assert!(after > before, "{kind:?}: {before} -> {after}"),
+    }
 }
 
 per_server!(ds_at_a_delegation:
@@ -1599,4 +1981,284 @@ async fn ds_at_a_delegation(kind: Kind) {
     ))
     .await
     .unwrap();
+}
+
+// ---- Server observations -----------------------------------------------------------------------
+
+const NSUPDATE: &str = "/usr/bin/nsupdate";
+
+impl Server {
+    /// `lines` sent by `nsupdate` over TCP, signed with `k256`: the RCODE of the answer.
+    fn nsupdate(&self, lines: &str) -> String {
+        let keyfile = self.dir.join("nsupdate.key");
+        let k = &self.keys.k256;
+        std::fs::write(
+            &keyfile,
+            format!(
+                "key \"{}\" {{ algorithm {}; secret \"{}\"; }};\n",
+                k.name,
+                k.algorithm,
+                k.b64()
+            ),
+        )
+        .unwrap();
+        let script = self.dir.join("nsupdate.txt");
+        std::fs::write(
+            &script,
+            format!(
+                "server 127.0.0.1 {}\nzone {ZONE}\n{lines}\nsend\nanswer\n",
+                self.port
+            ),
+        )
+        .unwrap();
+        let output = Command::new(NSUPDATE)
+            .args(["-v", "-t", "10", "-k"])
+            .arg(&keyfile)
+            .arg(&script)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        text.split("status: ")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .map_or_else(|| format!("no answer: {text}"), str::to_owned)
+    }
+}
+
+per_server!(server_observations:
+    bind_server_observations => Kind::Bind,
+    knot_server_observations => Kind::Knot,
+    pdns_server_observations => Kind::Pdns,
+);
+
+/// What the server does with updates the client never sends, sent by `nsupdate` (a plain probe
+/// of the server, not of the client): an SOA whose serial is lower than, equal to or greater than
+/// the zone's (RFC 2136 section 3.4.2.2), a value prerequisite on the SOA after such a
+/// replacement and after a record change (section 3.2.3), the serial around a record change, a
+/// class-ANY delete at the apex (3.4.2.3), deletes of the last apex NS RR, of the apex NS and SOA
+/// rrsets and of the SOA RR (3.4.2.3, 3.4.2.4), and a DS at the apex.
+///
+/// Observed on 2026-12-09 with BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS 4.9.20:
+///
+/// - an SOA whose serial is lower or equal is ignored, NOERROR; a greater one replaces the SOA and
+///   keeps the serial it carries (all three);
+/// - the TTL of an added SOA RR with a greater serial: BIND and Knot DNS take it, PowerDNS keeps
+///   the SOA's TTL (so `SoaField::Ttl` is not offered);
+/// - a value prerequisite naming an SOA the zone no longer holds fails NXRRSET and nothing is
+///   applied (all three);
+/// - a value prerequisite naming the SOA as served holds after an SOA replacement at BIND and
+///   Knot DNS. PowerDNS answers it NXRRSET (its log: "Failed PreRequisites check (RRs differ)")
+///   until another change advances the serial, then it holds again;
+/// - a record change advances the serial: BIND and Knot DNS add one, PowerDNS moves it to the
+///   date form `YYYYMMDDnn` (its default `SOA-EDIT-DNSUPDATE`);
+/// - a class-ANY delete at the apex deletes the other rrsets there and keeps SOA and NS; the
+///   deletes of the last apex NS RR, of the apex NS rrset, of the SOA rrset and of the SOA RR are
+///   ignored; all NOERROR (all three, as RFC 2136 sections 3.4.2.3 and 3.4.2.4 say);
+/// - a DS at the apex is ignored by BIND, NOERROR (its log: "attempt to add a DS record at zone
+///   apex ignored"), and stored by Knot DNS and PowerDNS. The client refuses it before any request
+///   (decision 146).
+async fn server_observations(kind: Kind) {
+    if !Path::new(NSUPDATE).exists() {
+        eprintln!("SKIPPED: {kind:?}: {NSUPDATE} is not installed; nothing was checked");
+        return;
+    }
+    let Some(server) = Server::start(kind).await else {
+        return;
+    };
+    let client = server.client(&server.keys.k256);
+    let soa = || async { bounded(client.get_soa(&zone())).await.unwrap() };
+    let rdata = |f: &zonewright::SoaFields, serial: u32, refresh: u32| {
+        format!(
+            "{} {} {serial} {refresh} {} {} {}",
+            f.mname.as_ref().unwrap(),
+            f.rname.as_ref().unwrap(),
+            f.retry.unwrap(),
+            f.expire.unwrap(),
+            f.minimum.unwrap()
+        )
+    };
+    let replace = |f: &zonewright::SoaFields, serial: u32, refresh: u32| {
+        format!(
+            "update add zw.test. 300 IN SOA {}",
+            rdata(f, serial, refresh)
+        )
+    };
+    let prereq = |f: &zonewright::SoaFields| {
+        format!(
+            "prereq yxrrset zw.test. IN SOA {}",
+            rdata(f, f.serial.unwrap(), f.refresh.unwrap())
+        )
+    };
+
+    // The serial rule of section 3.4.2.2.
+    let start = soa().await;
+    let serial = start.serial.unwrap();
+    for (label, sent, taken) in [
+        ("lower", serial.wrapping_sub(1), false),
+        ("equal", serial, false),
+        ("greater", serial.wrapping_add(1), true),
+    ] {
+        let before = soa().await;
+        let rcode = server.nsupdate(&replace(&before, sent, 1234));
+        let after = soa().await;
+        eprintln!(
+            "{kind:?} SOA serial {label}: {rcode}; serial {:?} -> {:?}, refresh {:?} -> {:?}",
+            before.serial, after.serial, before.refresh, after.refresh
+        );
+        assert_eq!(rcode, "NOERROR", "{kind:?} {label}");
+        if taken {
+            assert_eq!(
+                (after.serial, after.refresh),
+                (Some(sent), Some(1234)),
+                "{kind:?} {label}"
+            );
+        } else {
+            assert_eq!(after, before, "{kind:?} {label}");
+        }
+    }
+    // The TTL of an added SOA RR with a greater serial.
+    let before = soa().await;
+    let next = before.serial.unwrap().wrapping_add(1);
+    let rcode = server.nsupdate(&replace(&before, next, before.refresh.unwrap()).replacen(
+        " 300 IN SOA",
+        " 900 IN SOA",
+        1,
+    ));
+    let after = soa().await;
+    eprintln!(
+        "{kind:?} SOA with another TTL: {rcode}; serial {:?} -> {:?}, TTL {:?} -> {:?}",
+        before.serial, after.serial, before.ttl, after.ttl
+    );
+    assert_eq!(rcode, "NOERROR", "{kind:?}");
+    assert_eq!(after.serial, Some(next), "{kind:?}");
+    let expected = if kind == Kind::Pdns { 300 } else { 900 };
+    assert_eq!(
+        after.ttl,
+        Some(RrsetTtl::from_secs(expected).unwrap()),
+        "{kind:?}"
+    );
+    // The prerequisite on the SOA as served, right after an SOA replacement.
+    let now = soa().await;
+    let next = now.serial.unwrap().wrapping_add(1);
+    let rcode = server.nsupdate(&format!("{}\n{}", prereq(&now), replace(&now, next, 4321)));
+    eprintln!("{kind:?} SOA prerequisite after an SOA replacement: {rcode}");
+    let expected = if kind == Kind::Pdns {
+        "NXRRSET"
+    } else {
+        "NOERROR"
+    };
+    assert_eq!(rcode, expected, "{kind:?}");
+    // A record change advances the serial; then the prerequisite holds at every server.
+    let before = soa().await.serial.unwrap();
+    let rcode = server.nsupdate("update add probe-a.zw.test. 300 IN A 192.0.2.9");
+    let after = soa().await;
+    eprintln!(
+        "{kind:?} record change: {rcode}; serial {before} -> {:?}",
+        after.serial
+    );
+    assert_eq!(rcode, "NOERROR", "{kind:?}");
+    let moved = after.serial.unwrap();
+    match kind {
+        Kind::Bind | Kind::Knot => assert_eq!(moved, before.wrapping_add(1), "{kind:?}"),
+        // YYYYMMDDnn: ten digits, greater than the serial before.
+        Kind::Pdns => assert!(
+            moved > before && moved.to_string().len() == 10,
+            "{kind:?}: {before} -> {moved}"
+        ),
+    }
+    let next = moved.wrapping_add(1);
+    let rcode = server.nsupdate(&format!(
+        "{}\n{}",
+        prereq(&after),
+        replace(&after, next, 5432)
+    ));
+    eprintln!("{kind:?} SOA prerequisite after a record change: {rcode}");
+    assert_eq!(rcode, "NOERROR", "{kind:?}");
+    assert_eq!(soa().await.serial, Some(next), "{kind:?}");
+    // A stale prerequisite: the SOA as it was two updates ago. Refused, nothing applied.
+    let stale_rcode = server.nsupdate(&format!(
+        "{}\n{}",
+        prereq(&after),
+        replace(&after, next.wrapping_add(1), 6543)
+    ));
+    let held_now = soa().await;
+    eprintln!("{kind:?} stale SOA prerequisite: {stale_rcode}; SOA {held_now:?}");
+    assert_eq!(stale_rcode, "NXRRSET", "{kind:?}");
+    assert_eq!(
+        (held_now.serial, held_now.refresh),
+        (Some(next), Some(5432)),
+        "{kind:?}"
+    );
+
+    // The apex: a class-ANY delete, the last NS RR, the NS and SOA rrsets, the SOA RR.
+    let apex_ns = || async {
+        bounded(client.get_rrset(&zone(), &zone(), RecordType::NS))
+            .await
+            .unwrap()
+            .map(|set| set.records().to_vec())
+    };
+    let ns = apex_ns().await;
+    assert_eq!(
+        server.nsupdate("update add zw.test. 300 IN TXT \"apex-probe\""),
+        "NOERROR"
+    );
+    let held = soa().await;
+    let cases = [
+        (
+            "class-ANY delete at the apex",
+            "update delete zw.test.".to_owned(),
+        ),
+        (
+            "delete of the last apex NS RR",
+            "update delete zw.test. IN NS ns1.zw.test.".to_owned(),
+        ),
+        (
+            "delete of the apex NS rrset",
+            "update delete zw.test. IN NS".to_owned(),
+        ),
+        (
+            "delete of the SOA rrset",
+            "update delete zw.test. IN SOA".to_owned(),
+        ),
+        (
+            "delete of the SOA RR",
+            format!(
+                "update delete zw.test. IN SOA {}",
+                rdata(&held, held.serial.unwrap(), held.refresh.unwrap())
+            ),
+        ),
+    ];
+    for (label, line) in &cases {
+        let rcode = server.nsupdate(line);
+        let soa_now = bounded(client.get_soa(&zone())).await;
+        let ns_now = apex_ns().await;
+        eprintln!("{kind:?} {label}: {rcode}; SOA {soa_now:?}, NS {ns_now:?}");
+        assert_eq!(rcode, "NOERROR", "{kind:?} {label}");
+        assert!(soa_now.is_ok(), "{kind:?} {label}: {soa_now:?}");
+        assert_eq!(ns_now, ns, "{kind:?} {label}");
+    }
+    let txt = bounded(client.get_rrset(&zone(), &zone(), RecordType::TXT))
+        .await
+        .unwrap();
+    assert!(txt.is_none(), "{kind:?}: the class-ANY delete left {txt:?}");
+
+    // A DS at the apex.
+    let rcode = server.nsupdate(
+        "update add zw.test. 300 IN DS 12345 13 2 \
+         2bb183af5f22588179a53b0a98631fad1a292118a1e5e5e2c2d8c9b9ee8a5b4e",
+    );
+    let listing = bounded(client.list_rrsets(&zone())).await.unwrap();
+    let stored = listed(&listing.rrsets, ZONE, RecordType::DS).is_some();
+    eprintln!("{kind:?} DS at the apex: {rcode}; stored {stored}");
+    assert_eq!(rcode, "NOERROR", "{kind:?}");
+    assert_eq!(stored, kind != Kind::Bind, "{kind:?}");
+    if kind == Kind::Bind {
+        let log = server.log();
+        assert!(
+            log.contains("attempt to add a DS record at zone apex ignored"),
+            "{kind:?}: {log}"
+        );
+    }
 }

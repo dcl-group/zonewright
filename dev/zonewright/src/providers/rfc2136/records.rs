@@ -140,6 +140,9 @@ fn cname_present() -> Error {
 pub(crate) struct ReadContext {
     /// The answer to a query for a type other than CNAME held a CNAME owned by the name.
     cname: bool,
+    /// The TTL of the RRset as read, in seconds (the smallest of its RRs); `None` when nothing
+    /// was read.
+    ttl: Option<u32>,
 }
 
 /// The RRset as read: the RDATA of every RR, uncompressed, as the server sent it.
@@ -241,7 +244,10 @@ impl Rfc2136 {
             }
         });
         Ok(Current {
-            context: ReadContext { cname },
+            context: ReadContext {
+                cname,
+                ttl: ttl.map(|ttl| ttl.as_secs()),
+            },
             found,
         })
     }
@@ -295,6 +301,22 @@ impl WholeSet for Rfc2136 {
             && name == zone
             && let Some(Prior(rdatas)) = prior
         {
+            // Knot DNS 3.4.6 answers NOERROR to the add of an NS RR the apex already holds with
+            // another TTL and keeps the TTL as it was (observed on 2026-12-09,
+            // `tests/rfc2136_servers.rs`, `apex_ns_replacements`; BIND 9.20.30 and PowerDNS
+            // 4.9.20 take the TTL), and the RRs that stay cannot be deleted and added again
+            // when they are the last ones (RFC 2136 section 3.4.2.4). A new TTL for a set that
+            // keeps an RR is therefore refused before the write.
+            let keeps_one = members
+                .iter()
+                .any(|member| matches!(member, Member::Kept(_) | Member::Enabled(_)));
+            if keeps_one && context.ttl.is_some_and(|read| read != ttl) {
+                return Err(invalid(
+                    "the TTL of the NS rrset at the zone apex cannot be changed while one of its \
+                     records stays: a server may keep the TTL of a record added again (Knot DNS \
+                     does); keep the TTL, or replace every record",
+                ));
+            }
             return self
                 .replace_apex_ns(zone, update, rdatas, members, ttl)
                 .await;

@@ -24,9 +24,9 @@ use zonewright::{
 };
 use zonewright_mock::rfc2136::{
     BADKEY, BADSIG, BADTIME, CLASS_ANY, CLASS_IN, CLASS_NONE, Call, FORMERR, Fault, KEY_NAME_384,
-    KEY_NAME_512, MockKey, MockRecord, NOERROR, NOTAUTH, NXDOMAIN, Op, REFUSED, Rfc2136Mock,
-    SERVFAIL, STANDARD_SECRET, STANDARD_SECRET_384, STANDARD_SECRET_512, Seed, TYPE_A, TYPE_ANY,
-    TYPE_AXFR, TYPE_CNAME, TYPE_TXT, txt_rdata,
+    KEY_NAME_512, MockKey, MockRecord, NOERROR, NOTAUTH, NXDOMAIN, NXRRSET, Op, REFUSED,
+    Rfc2136Mock, SERVFAIL, STANDARD_SECRET, STANDARD_SECRET_384, STANDARD_SECRET_512, Seed, TYPE_A,
+    TYPE_ANY, TYPE_AXFR, TYPE_CNAME, TYPE_TXT, txt_rdata,
 };
 
 use common::echo::{LogCapture, assert_clean};
@@ -3378,6 +3378,15 @@ async fn rfc2136_listing_returns_every_set_as_get_reads_it() {
         &["192.0.2.53"],
     );
     expected.push(glue.clone());
+    // Each write advanced the serial by one, as BIND and Knot DNS do (the mock's
+    // `served_update`); the glue was not written by an UPDATE.
+    let serial: u32 = SOA_TEXT.split(' ').nth(2).unwrap().parse().unwrap();
+    let moved = SOA_TEXT.replacen(
+        &serial.to_string(),
+        &(serial + u32::try_from(written.len()).unwrap()).to_string(),
+        1,
+    );
+    expected[0] = rrset("example.org", RecordType::SOA, Some(3600), &[&moved]);
     let expected = ZoneListing::new(expected, Vec::new()).rrsets;
     let mut listing = None;
     for (per_message, sign_every) in [(0, 1), (1, 1), (1, 100), (3, 2), (2, 1000)] {
@@ -6499,12 +6508,69 @@ async fn rfc2136_kept_read_of_foreign_forms() {
     assert!(!stored_txt(&mock, NAME).contains(&foreign[0]));
 }
 
+/// Writes in the default joined reading never change the strings of a record they keep (design
+/// section 2.7; the defect class of the review's M1 at nic.ru): another writer's records
+/// `"txtvers=1" "rp=printers/1"` and 255 + 45 octets stay octet for octet through a TTL-only
+/// `set_rrset` of the joined set as read (sent with their RDATA as read), through `add_txt_value`
+/// of another value and through `remove_txt_value` of it.
+#[tokio::test]
+async fn rfc2136_joined_writes_keep_foreign_cuts() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let (s255, s45) = (vec![b'f'; 255], vec![b'g'; 45]);
+    let foreign = [
+        txt_wire(&[b"txtvers=1", b"rp=printers/1"]),
+        txt_wire(&[&s255, &s45]),
+    ];
+    for rdata in &foreign {
+        control.add_record(MockRecord {
+            name: NAME_DOT.to_owned(),
+            rtype: TYPE_TXT,
+            ttl: 120,
+            rdata: rdata.clone(),
+        });
+    }
+    let holds_foreign = |mock: &Rfc2136Mock| {
+        let held = stored_txt(mock, NAME);
+        foreign.iter().all(|rdata| held.contains(rdata))
+    };
+    let joined = get(&client, NAME, RecordType::TXT).await.unwrap().unwrap();
+    let longer = joined.clone().with_ttl(Some(secs(600)));
+    assert_eq!(
+        set(&client, &longer, Expect::Matches(&joined))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert!(holds_foreign(&mock));
+    assert!(
+        stored(&mock, NAME, RecordType::TXT)
+            .iter()
+            .all(|(_, ttl)| *ttl == 600)
+    );
+    assert_eq!(add(&client, "mine").await.unwrap(), AddOutcome::Appended);
+    assert!(holds_foreign(&mock));
+    assert_eq!(
+        remove(&client, "mine").await.unwrap(),
+        RemoveOutcome::Removed
+    );
+    assert!(holds_foreign(&mock));
+    assert_eq!(stored_txt(&mock, NAME).len(), 2);
+}
+
 /// The kept reading tells `"a" "b"` from `"ab"`, and a change of the cuts alone is a write
 /// (`common::kept`).
 #[tokio::test]
 async fn rfc2136_kept_txt_tells_cuts_apart() {
     let (_mock, client) = setup().await;
     common::kept::tells_cuts_apart(&client, &zone(), "kept-cuts").await;
+}
+
+/// Writes in the joined reading keep the strings of a record they keep (`common::kept`).
+#[tokio::test]
+async fn rfc2136_kept_txt_joined_writes_keep_cuts() {
+    let (_mock, client) = setup().await;
+    common::kept::joined_writes_keep_cuts(&client, &zone(), "kept-joined").await;
 }
 
 /// An apex SOA and NS set for the SOA and apex tests: serial `serial`, TTL 3600; NS
@@ -6586,10 +6652,13 @@ async fn rfc2136_get_soa() {
 
 /// Every field in turn: one UPDATE with the prerequisite of the SOA RR as read and the add of
 /// the new one; the serial is the one read plus one where the update names none; the fields not
-/// named keep their values; a repeat is `Unchanged` with no UPDATE.
+/// named keep their values; a repeat is `Unchanged` with no UPDATE. The mock matches the
+/// prerequisite on an SOA an UPDATE wrote, as BIND and Knot DNS do
+/// (`rfc2136_update_soa_after_a_prerequisite_the_server_fails` covers PowerDNS).
 #[tokio::test]
 async fn rfc2136_update_soa_fields() {
     let (mock, client) = setup().await;
+    mock.control().lenient_soa_prerequisite(true);
     seed_apex(&mock, 100);
     let updates_of = |field: SoaField| -> SoaFields {
         let mut update = SoaFields::default();
@@ -6608,6 +6677,17 @@ async fn rfc2136_update_soa_fields() {
         update
     };
     for field in SoaField::ALL {
+        if field == SoaField::Ttl {
+            // Not offered (PowerDNS 4.9.20 keeps the SOA's TTL): refused before any request.
+            mock.control().clear_calls();
+            let err = update_soa(&client, &updates_of(field)).await.unwrap_err();
+            assert_eq!(
+                err.unsupported_part(),
+                Some(zonewright::OperationPart::SoaField(field))
+            );
+            assert!(mock.control().calls().is_empty());
+            continue;
+        }
         let (before, before_ttl) = stored_soa(&mock);
         let before_rdata = stored(&mock, "example.org", RecordType::SOA)[0].0.clone();
         let update = updates_of(field);
@@ -6668,7 +6748,6 @@ async fn rfc2136_update_soa_fields() {
     let several = SoaFields {
         refresh: Some(3600),
         minimum: Some(60),
-        ttl: Some(secs(300)),
         ..SoaFields::default()
     };
     assert_eq!(
@@ -6677,27 +6756,28 @@ async fn rfc2136_update_soa_fields() {
     );
     assert_eq!(updates(&mock), 1);
     let (after, ttl) = stored_soa(&mock);
-    assert_eq!((after.refresh, after.minimum, ttl), (3600, 60, 300));
+    assert_eq!((after.refresh, after.minimum, ttl), (3600, 60, 3600));
 }
 
-/// Refused before any request: an empty update, the provider's default as the TTL, a TTL over
-/// 2^31 - 1, the root or a wildcard as the zone. Every field is offered, so no field is
-/// `Unsupported`. After the read and before any write: a serial that does not follow the one
-/// read.
+/// Refused before any request: an empty update, the root or a wildcard as the zone, and the TTL
+/// of the SOA rrset, which is not offered (`Unsupported`); every field of the RR is offered.
+/// After the read and before any write: a serial that does not follow the one read.
 #[tokio::test]
 async fn rfc2136_update_soa_refusals() {
     let (mock, client) = setup().await;
     seed_apex(&mock, 100);
     mock.control().clear_calls();
-    for update in [
-        SoaFields::default(),
-        SoaFields {
-            ttl: Some(RrsetTtl::ProviderDefault),
+    let err = update_soa(&client, &SoaFields::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    for ttl in [RrsetTtl::ProviderDefault, secs(300)] {
+        let update = SoaFields {
+            ttl: Some(ttl),
             ..SoaFields::default()
-        },
-    ] {
+        };
         let err = update_soa(&client, &update).await.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{update:?}: {err:?}");
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{update:?}: {err:?}");
     }
     let refresh = SoaFields {
         refresh: Some(7200),
@@ -6712,7 +6792,11 @@ async fn rfc2136_update_soa_refusals() {
     assert!(mock.control().calls().is_empty());
     let caps = client.capabilities();
     for field in SoaField::ALL {
-        assert!(caps.can_update_soa(field), "{field}");
+        assert_eq!(
+            caps.can_update_soa(field),
+            field != SoaField::Ttl,
+            "{field}"
+        );
     }
     // A smaller serial: read, nothing written.
     let smaller = SoaFields {
@@ -6822,6 +6906,181 @@ async fn rfc2136_update_soa_serial_rules() {
     assert_eq!(updates(&mock), 2);
     let (soa, _) = stored_soa(&mock);
     assert_eq!((soa.serial, soa.refresh), (51, 3000));
+}
+
+/// A server that fails the prerequisite on the SOA it serves once an UPDATE replaced it, as
+/// PowerDNS 4.9.20 does (observed on 2026-12-09, `tests/rfc2136_servers.rs`; the mock's default):
+/// the second update reads the SOA again, finds it as read, and sends the update without the
+/// prerequisite, but only with the serial as read plus one: an update that names another serial
+/// is `Conflict`, nothing written. A record change advances the serial, after which the
+/// prerequisite holds again.
+/// An SOA another writer changed is still a conflict, and the update runs once more from a new
+/// read.
+#[tokio::test]
+async fn rfc2136_update_soa_after_a_prerequisite_the_server_fails() {
+    let (mock, client) = setup().await;
+    seed_apex(&mock, 100);
+    let refresh = |refresh: u32| SoaFields {
+        refresh: Some(refresh),
+        ..SoaFields::default()
+    };
+    assert_eq!(
+        update_soa(&client, &refresh(7201)).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(stored_soa(&mock).0.serial, 101);
+    mock.control().clear_calls();
+    assert_eq!(
+        update_soa(&client, &refresh(7202)).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    let (soa, _) = stored_soa(&mock);
+    assert_eq!((soa.serial, soa.refresh), (102, 7202));
+    // Read, the UPDATE the server fails, read again, the UPDATE without the prerequisite, read
+    // back.
+    assert_eq!(
+        ops_without_probes(&mock),
+        [Op::Query, Op::Update, Op::Query, Op::Update, Op::Query]
+    );
+    let calls = update_calls(&mock);
+    assert_eq!(calls[0].rcode, Some(NXRRSET));
+    assert_eq!(calls[0].prereqs.len(), 1);
+    assert!(calls[1].prereqs.is_empty());
+    assert_eq!(calls[1].updates, calls[0].updates);
+    assert_eq!(calls[1].rcode, Some(NOERROR));
+
+    // A named serial other than the read's plus one is not sent without the prerequisite: it
+    // could be greater than another writer's SOA written in between (design section 11.3). The
+    // layer runs the update once more from a new read, and the conflict stands; nothing is
+    // written. The read's plus one, named, goes through as above.
+    mock.control().clear_calls();
+    let named = SoaFields {
+        refresh: Some(7204),
+        serial: Some(110),
+        ..SoaFields::default()
+    };
+    let err = update_soa(&client, &named).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Conflict, "{err:?}");
+    assert!(!err.maybe_applied());
+    let calls = update_calls(&mock);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls.iter().all(|call| call.prereqs.len() == 1));
+    assert!(calls.iter().all(|call| call.rcode == Some(NXRRSET)));
+    let (soa, _) = stored_soa(&mock);
+    assert_eq!((soa.serial, soa.refresh), (102, 7202));
+    mock.control().clear_calls();
+    let next = SoaFields {
+        refresh: Some(7204),
+        serial: Some(103),
+        ..SoaFields::default()
+    };
+    assert_eq!(
+        update_soa(&client, &next).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(updates(&mock), 2);
+    let (soa, _) = stored_soa(&mock);
+    assert_eq!((soa.serial, soa.refresh), (103, 7204));
+
+    // A record change advances the serial: the prerequisite holds again.
+    set(
+        &client,
+        &rrset("bump.example.org", RecordType::A, Some(300), &["192.0.2.1"]),
+        Expect::Absent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored_soa(&mock).0.serial, 104);
+    mock.control().clear_calls();
+    assert_eq!(
+        update_soa(&client, &refresh(7203)).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(updates(&mock), 1);
+    assert_eq!(stored_soa(&mock).0.serial, 105);
+
+    // Another writer changes the SOA between the read and the write: the second read differs,
+    // the conflict stands, and the layer runs the update once more from a new read.
+    let moved = mock_record(
+        "example.org",
+        RecordType::SOA,
+        3600,
+        "ns1.example.org. admin.example.org. 150 7200 1800 1209600 300",
+    );
+    mock.control().push(
+        Fault::on_write()
+            .foreign_delete("example.org.", RecordType::SOA.code().unwrap())
+            .foreign_record(moved),
+    );
+    mock.control().clear_calls();
+    assert_eq!(
+        update_soa(&client, &refresh(3000)).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(
+        ops_without_probes(&mock),
+        [
+            Op::Query,
+            Op::Update,
+            Op::Query,
+            Op::Query,
+            Op::Update,
+            Op::Query
+        ]
+    );
+    let (soa, _) = stored_soa(&mock);
+    assert_eq!((soa.serial, soa.retry, soa.refresh), (151, 1800, 3000));
+}
+
+/// A new TTL for the apex NS rrset while one of its records stays is refused after the read and
+/// before any UPDATE: Knot DNS 3.4.6 answers NOERROR to an NS RR added again with another TTL and
+/// keeps the TTL (observed on 2026-12-09, `tests/rfc2136_servers.rs`). A disjoint set with a new
+/// TTL is written; the TTL as read with a kept record is written.
+#[tokio::test]
+async fn rfc2136_apex_ns_ttl_change_keeping_a_record_is_refused() {
+    let (mock, client) = setup().await;
+    seed_apex(&mock, 100);
+    let read = get(&client, "example.org", RecordType::NS)
+        .await
+        .unwrap()
+        .unwrap();
+    let longer = read.clone().with_ttl(Some(secs(7200)));
+    mock.control().clear_calls();
+    let err = set(&client, &longer, Expect::Matches(&read))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert!(!err.maybe_applied());
+    assert_eq!(updates(&mock), 0);
+    let one_more = rrset(
+        "example.org",
+        RecordType::NS,
+        Some(7200),
+        &["ns1.example.org.", "ns3.example.net."],
+    );
+    let err = set(&client, &one_more, Expect::Matches(&read))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert_eq!(updates(&mock), 0);
+    let disjoint = rrset(
+        "example.org",
+        RecordType::NS,
+        Some(7200),
+        &["ns5.example.net.", "ns6.example.net."],
+    );
+    assert_eq!(
+        set(&client, &disjoint, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let now = get(&client, "example.org", RecordType::NS)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(now.same_records(&disjoint));
+    assert_eq!(now.ttl(), Some(secs(7200)));
 }
 
 /// The NS rrset at the apex under `Expect::Matches`: one UPDATE with the prerequisite of every

@@ -7,7 +7,8 @@
 //!   section 8, as at the record level). No SOA at the name (a name that is not the apex of a zone the
 //!   server serves) is `Error::Protocol`; REFUSED is `Error::Forbidden`, NOTAUTH and an answer
 //!   without the AA bit `Error::ZoneNotFound`, as at the record level (`records.rs`).
-//! - write: one UPDATE with the prerequisite "RRset exists (value dependent)" naming the SOA RR
+//! - write (every field of the RR; the TTL of the SOA rrset is not offered, `meta.rs`): one
+//!   UPDATE with the prerequisite "RRset exists (value dependent)" naming the SOA RR
 //!   as read (RFC 2136 section 2.4.2), then "add to an RRset" of the new SOA RR (2.5.1). A server
 //!   replaces the zone's SOA with an added SOA RR whose serial is greater, and ignores one whose
 //!   serial is not (section 3.4.2.2, serials compared by RFC 1982), so the new RR carries the
@@ -16,10 +17,38 @@
 //!   read (NXRRSET, `Error::Conflict`); the layer then runs the update once more from the read
 //!   (`Preconditions::Atomic`). The update is sent exactly once (`Transport::send_once`), as
 //!   every write of the client.
+//! - a prerequisite the server fails although its SOA did not change: PowerDNS Authoritative
+//!   Server 4.9.20 answers NXRRSET to a value prerequisite naming the SOA it serves once an
+//!   UPDATE replaced that SOA, until an update of another record advances the serial (observed
+//!   on 2026-12-09 with `pdns-backend-sqlite3` 4.9.20, `tests/rfc2136_servers.rs`; its log says
+//!   "Failed PreRequisites check (RRs differ)", and the database holds the replaced SOA with the
+//!   trailing dots that a zone file loaded by `pdnsutil` and its own serial increase leave out).
+//!   RFC 2136 section 3.2.3 has the prerequisite hold: the RRs are equal. On NXRRSET the write
+//!   reads the SOA again; when the RDATA and the TTL are those read before, nothing changed, and
+//!   the update is sent once more without the prerequisite, but only when the new SOA carries the
+//!   serial as read plus one (the update names none, or names exactly that one). It is then
+//!   conditional on the serial alone (section 3.4.2.2): a server ignores the new SOA when the
+//!   zone's serial is not lower. Another writer's SOA that the server took after the second read
+//!   carries a serial greater than the read's, so at least the read's plus one, and the update is
+//!   ignored; BIND 9.20.30, Knot DNS 3.4.6 and PowerDNS 4.9.20 also advance the serial with every
+//!   other change of the zone (observed on 2026-12-09), so a change of a record has the same
+//!   effect. The layer's read after the write reports such a no-op as `Error::Rejected`. An
+//!   update that names any other serial could be greater than another writer's SOA written in
+//!   that window of one round trip and overwrite it, so it is not sent without the prerequisite:
+//!   it is `Error::Conflict`, nothing written (the lead's choice, design section 11.3). When the
+//!   SOA read again differs, the NXRRSET is a change by another writer: `Error::Conflict`.
+//! - a server that answers queries with another SOA than it stores (PowerDNS with `SOA-EDIT`, BIND
+//!   with inline signing) fails every prerequisite naming the SOA as served; the path above then
+//!   sends the update with the served serial plus one, which such a server takes or ignores by its
+//!   own rule, and an update that names another serial is `Error::Conflict`. Not run against such
+//!   a server.
 //!
-//! What a server does with the serial afterwards is its own (`SoaSerial::Unknown`): a server that
-//! advances the serial of a zone it changes may give the update's SOA another serial than the one
-//! sent; the layer's read after the write compares only the fields the update named.
+//! Who moves the serial is the server's (`SoaSerial::Unknown`). BIND 9.20.30 and Knot DNS 3.4.6
+//! add one, and PowerDNS 4.9.20 moves it to the date form `YYYYMMDDnn` (its default
+//! `SOA-EDIT-DNSUPDATE`), with every update that changes the zone and does not replace the SOA;
+//! an update that replaces the SOA keeps the serial it carries; an SOA whose serial is equal or
+//! lower is ignored with NOERROR (observed on 2026-12-09). Other servers and other settings may
+//! differ. The layer's read after the write compares only the fields the update named.
 
 use crate::error::Error;
 use crate::name::DomainName;
@@ -130,6 +159,36 @@ impl SoaBackend for Rfc2136 {
         let mut message = Builder::update(zone);
         message.prereq_rr(zone, TYPE_SOA, &context.rdata)?;
         message.add(zone, TYPE_SOA, ttl, &rdata)?;
-        self.send_update(zone, zone, message, false).await
+        match self.send_update(zone, zone, message, false).await {
+            Err(conflict @ Error::Conflict { .. }) => {
+                // NXRRSET, or YXRRSET, which no server was seen to answer here: whether the SOA
+                // changed (module documentation; PowerDNS 4.9.20, observed on 2026-12-09).
+                let (fields, now) = self.read_soa(zone).await?;
+                if now.rdata != context.rdata || fields.ttl != current.ttl {
+                    return Err(conflict);
+                }
+                // Without the prerequisite only the serial guards the write: a serial of the read
+                // plus one is never greater than that of an SOA another writer wrote in between,
+                // which the server took because its serial was greater than the read's; any other
+                // named serial could be, and would overwrite that SOA (module documentation).
+                if Some(serial) != current.serial.map(|read| read.wrapping_add(1)) {
+                    return Err(Error::Conflict {
+                        detail: Detail::constant(
+                            "the server failed the prerequisite on the SOA as read although a new \
+                             read finds it unchanged (PowerDNS does so once an UPDATE replaced \
+                             the SOA); an update that names a serial other than the read's plus \
+                             one is not sent without the prerequisite: name no serial, or change \
+                             a record of the zone first, which makes the server advance the serial",
+                        ),
+                        maybe_applied: false,
+                    });
+                }
+                // The transport's check before the request is the safe point of a stop here.
+                let mut message = Builder::update(zone);
+                message.add(zone, TYPE_SOA, ttl, &rdata)?;
+                self.send_update(zone, zone, message, false).await
+            }
+            result => result,
+        }
     }
 }
