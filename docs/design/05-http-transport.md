@@ -768,8 +768,9 @@ canary credentials, and asserts that the log is not empty and contains none of t
   minute three times, while about two a second were refused within minutes) and Timeweb Cloud (60
   ms: on 2026-12-07 reads eight at a time were refused after 175 within 4 s, while one request at a
   time up to 35 in a second and 1073 in a minute were accepted, and one read lists the zone and each
-  subdomain); the interval is `min_request_interval_ms`. deSEC paces only its writes, with one gate
-  per domain, as its documented limit of 15 rrset writes a minute is per domain (5000 ms,
+  subdomain); the interval is `min_request_interval_ms`. deSEC does not use it: it paces only its
+  writes, with a gate of its own per domain, as its documented limit of 15 rrset writes a minute is
+  per domain, and a write that waited there reads the rrset again before it is sent (5000 ms,
   `min_write_interval_ms`; section 11).
 - `Poller`: the bounded polling of section 3.7. A look that fails with `RateLimited` or `Transient`
   is followed by another while looks remain; a client's look therefore reports a status it cannot

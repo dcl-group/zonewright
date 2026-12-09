@@ -2381,25 +2381,121 @@ fn provider_sources_use_no_text_constructors() {
     }
 }
 
-/// The code of a source file without its test module: the text before a `#[cfg(test)]` line
-/// followed by a `mod` line. A file that is a test module of its own (`live.rs`) is all test
-/// code.
+/// The code of a source file without its test modules: every `#[cfg(test)]` that gates a `mod`
+/// (after other attributes) is blanked with the module, a `mod name;` line alone or a
+/// `mod name { … }` block to its closing brace, and the scan goes on after it, so that library
+/// code after a test module is read too. Blanked lines stay as empty lines, so line numbers hold.
+/// A file that is a test module of its own (`live.rs`) is all test code.
 fn library_code(path: &Path, text: &str) -> String {
     if path.file_name().is_some_and(|name| name == "live.rs") {
         return String::new();
     }
     let lines: Vec<&str> = text.lines().collect();
-    // `#[cfg(test)]`, other attributes, then the `mod` line.
-    let end = (0..lines.len())
-        .find(|&at| {
-            lines[at].trim() == "#[cfg(test)]"
-                && lines[at + 1..]
-                    .iter()
-                    .find(|line| !line.trim_start().starts_with("#["))
-                    .is_some_and(|line| line.trim_start().starts_with("mod "))
-        })
-        .unwrap_or(lines.len());
-    lines[..end].join("\n")
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut at = 0;
+    while at < lines.len() {
+        if lines[at].trim() == "#[cfg(test)]" {
+            // Other attributes, then the item the attribute gates.
+            let item = (at + 1..lines.len())
+                .find(|&i| !lines[i].trim_start().starts_with("#["))
+                .unwrap_or(lines.len());
+            if lines
+                .get(item)
+                .is_some_and(|line| line.trim_start().starts_with("mod "))
+            {
+                let end = if lines[item].trim_end().ends_with(';') {
+                    item
+                } else {
+                    block_end(&lines, item)
+                };
+                kept.extend(std::iter::repeat_n("", end + 1 - at));
+                at = end + 1;
+                continue;
+            }
+        }
+        kept.push(lines[at]);
+        at += 1;
+    }
+    kept.join("\n")
+}
+
+/// The index of the line that closes the block opened on line `start`: braces are counted
+/// outside comments, string literals (raw ones included) and character literals. The last line
+/// when the block does not close.
+fn block_end(lines: &[&str], start: usize) -> usize {
+    let mut depth = 0_usize;
+    let mut opened = false;
+    // Inside a block comment (its depth), a string, or a raw string with this many `#`.
+    let mut comment = 0_usize;
+    let mut string = false;
+    let mut raw: Option<usize> = None;
+    for (index, line) in lines.iter().enumerate().skip(start) {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            if comment > 0 {
+                if c == '*' && next == Some('/') {
+                    comment -= 1;
+                    i += 1;
+                } else if c == '/' && next == Some('*') {
+                    comment += 1;
+                    i += 1;
+                }
+            } else if let Some(hashes) = raw {
+                if c == '"'
+                    && chars
+                        .get(i + 1..=i + hashes)
+                        .is_some_and(|h| h.iter().all(|&h| h == '#'))
+                {
+                    raw = None;
+                    i += hashes;
+                }
+            } else if string {
+                if c == '\\' {
+                    i += 1;
+                } else if c == '"' {
+                    string = false;
+                }
+            } else if c == '/' && next == Some('/') {
+                break;
+            } else if c == '/' && next == Some('*') {
+                comment = 1;
+                i += 1;
+            } else if c == 'r'
+                && (next == Some('"') || next == Some('#'))
+                && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'))
+            {
+                let hashes = chars[i + 1..].iter().take_while(|&&h| h == '#').count();
+                if chars.get(i + 1 + hashes) == Some(&'"') {
+                    raw = Some(hashes);
+                    i += 1 + hashes;
+                }
+            } else if c == '"' {
+                string = true;
+            } else if c == '\'' {
+                // A character literal (`'{'`, `'\\''`); a lifetime has no closing quote.
+                if next == Some('\\') {
+                    if let Some(close) = (i + 2..chars.len()).find(|&j| chars[j] == '\'') {
+                        i = close;
+                    }
+                } else if chars.get(i + 2) == Some(&'\'') {
+                    i += 2;
+                }
+            } else if c == '{' {
+                depth += 1;
+                opened = true;
+            } else if c == '}' {
+                depth = depth.saturating_sub(1);
+                if opened && depth == 0 {
+                    return index;
+                }
+            }
+            i += 1;
+        }
+    }
+    lines.len().saturating_sub(1)
 }
 
 /// What in `code`, the library code of a provider source, waits or sends past the layers that
@@ -2602,6 +2698,22 @@ fn the_stop_bypass_scan_reads_waits_and_requests() {
     let code = library_code(Path::new("api.rs"), text);
     assert!(code.contains("helper") && !code.contains("spawn"));
     assert!(library_code(Path::new("live.rs"), text).is_empty());
+    // Library code after a test module, declared on one line or inline, is still read; braces in
+    // strings, characters and comments of the module do not end it early.
+    let text = "fn f() {}\n#[cfg(test)]\n#[path = \"t.rs\"]\nmod t;\nfn g() {\n    \
+                tokio::spawn(a);\n}\n#[cfg(test)]\nmod tests {\n    const S: &str = \"}\";\n    \
+                const R: &str = r#\"}\"#;\n    const C: char = '}';\n    // }\n    \
+                fn h<'a>(x: &'a str) {}\n    tokio::spawn(b);\n}\nfn k() {\n    \
+                std::thread::sleep(d);\n}\n";
+    let code = library_code(Path::new("api.rs"), text);
+    assert!(
+        code.contains("spawn(a)") && !code.contains("spawn(b)"),
+        "{code}"
+    );
+    assert!(code.contains("std::thread::sleep(d)"), "{code}");
+    assert_eq!(code.lines().count(), text.lines().count());
+    // The spawn, and the thread sleep (as a sleep and as a thread sleep).
+    assert_eq!(bypasses_the_stop(&code).len(), 3, "{code}");
 }
 
 /// Every provider has a stop test (design section 3.9): a test file whose name holds `stop`
@@ -3101,6 +3213,268 @@ fn the_display_serialize_check_names_the_client_and_its_credentials() {
     let weakened = "// assert_not_impl!(Foo: std::fmt::Display, serde::Serialize);\n\
                     assert_not_impl!(FooCredentials: std::fmt::Display);";
     assert!(lacks_the_display_serialize_check(weakened).is_some());
+}
+
+// ---- Live tests --------------------------------------------------------------------------------
+
+/// The call that ends the body of a live test before its cleanup, and the call that lets the
+/// cleanup send a request, after a rate refusal (`TESTING_PROVIDERS.md`, section 4, rule 5), by
+/// test file. Every file not named here uses the shared helpers; `common/live.rs`, which defines
+/// them, and `common/gcore_shared.rs`, a sibling module, call them by shorter paths. deSEC's
+/// client waits out a throttled read and repeats it, so a `429` in the request log is not a
+/// refusal there; its file tells the two apart itself (`Requests::rate_refused`).
+const RATE_STOPS: &[(&str, &str, &str)] = &[
+    ("desec.rs", "live_rate_stop(", "live_cleanup_may_send("),
+    ("live.rs", "body_ended(", "cleanup_may_send("),
+    (
+        "gcore_shared.rs",
+        "live::body_ended(",
+        "live::cleanup_may_send(",
+    ),
+];
+
+/// The shared helpers of rule 5: [`RATE_STOPS`] for every other file.
+const SHARED_RATE_STOP: (&str, &str) = (
+    "common::live::body_ended(",
+    "common::live::cleanup_may_send(",
+);
+
+/// The functions a formatted file defines at its top level: the line of each `fn`, its name, the
+/// line that closes its block, and the attribute, doc and comment lines directly above it, from
+/// `raw`, the lines as they are (`code` holds them without comments).
+fn functions<'a>(raw: &[&'a str], code: &[&'a str]) -> Vec<(usize, &'a str, usize, Vec<&'a str>)> {
+    let mut found = Vec::new();
+    for (at, line) in code.iter().enumerate() {
+        let Some(rest) = ["async fn ", "fn ", "pub async fn ", "pub fn "]
+            .iter()
+            .find_map(|start| line.strip_prefix(start))
+        else {
+            continue;
+        };
+        let Some(name) = rest.split(['(', '<']).next().filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        // An attribute over several lines continues indented and closes with `)]`.
+        let attributes: Vec<&str> = raw[..at]
+            .iter()
+            .rev()
+            .take_while(|l| {
+                l.starts_with("#[")
+                    || l.starts_with("//")
+                    || l.starts_with(")]")
+                    || l.starts_with(' ')
+            })
+            .map(|l| l.trim())
+            .collect();
+        // The code is formatted: a top-level block closes with a `}` alone at the start of a line.
+        let end = (at..code.len())
+            .find(|&i| code[i] == "}")
+            .unwrap_or(code.len() - 1);
+        found.push((at, name, end, attributes));
+    }
+    found
+}
+
+/// Where the live tests of a test file (`#[ignore = "live API…"]`) can send a request after a
+/// rate refusal, which `TESTING_PROVIDERS.md`, section 4, rule 5 forbids, the cleanup included.
+/// A live test with a cleanup (it calls `report_cleanup`, section 4, rule 3), or a function of
+/// the file that runs one for it, ends its body with `stop`, which keeps the cleanup from running
+/// after a refusal, before the cleanup reports. After `stop`, every request (a line with
+/// `.await`) has a `guard` on its line or above it with no other request between, or is a call
+/// of a function of the file whose own requests are guarded the same way. The scan reads
+/// formatted text: a request repeated in a loop is not seen as repeated (the guard belongs
+/// inside that loop), and what a body sends before it ends is left to the `settle` helpers,
+/// which stop it before its next write.
+fn sends_after_a_rate_refusal(text: &str, stop: &str, guard: &str) -> Vec<String> {
+    let raw: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = raw
+        .iter()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .collect();
+    let functions = functions(&raw, &lines);
+    let is_test = |attributes: &[&str]| {
+        attributes
+            .iter()
+            .any(|a| a.starts_with("#[test]") || a.starts_with("#[tokio::test"))
+    };
+    let holds =
+        |at: usize, end: usize, needle: &str| lines[at..=end].iter().any(|l| l.contains(needle));
+    // A function that runs a live test for it: it reports a cleanup.
+    let runs_a_test = |at: usize, end: usize, attributes: &[&str]| {
+        !is_test(attributes) && holds(at + 1, end, "report_cleanup(")
+    };
+    let helpers: Vec<String> = functions
+        .iter()
+        .filter(|(at, _, end, attributes)| {
+            !is_test(attributes) && !runs_a_test(*at, *end, attributes) && holds(*at, *end, guard)
+        })
+        .map(|(_, name, _, _)| format!("{name}("))
+        .collect();
+    let guarded = |line: &str| {
+        line.contains(guard) || helpers.iter().any(|helper| line.contains(helper.as_str()))
+    };
+    // A line that awaits a request; awaiting the tasks of a `JoinSet` sends nothing itself.
+    let sends = |line: &str| line.contains(".await") && !line.contains(".join_next().await");
+    // The lines `from..=to` whose request has no guard.
+    let unguarded = |from: usize, to: usize| -> Vec<usize> {
+        (from..=to)
+            .filter(|&at| sends(lines[at]) && !guarded(lines[at]))
+            .filter(|&at| {
+                !lines[from..at]
+                    .iter()
+                    .rev()
+                    .take_while(|l| !sends(l))
+                    .any(|l| guarded(l))
+            })
+            .collect()
+    };
+    let mut found = Vec::new();
+    for (at, name, end, attributes) in &functions {
+        let body = &lines[*at..=*end];
+        let live = attributes
+            .iter()
+            .any(|a| a.starts_with("#[ignore = \"live API"));
+        if !live && !runs_a_test(*at, *end, attributes) {
+            if helpers.contains(&format!("{name}(")) {
+                for line in unguarded(*at, *end) {
+                    found.push(format!(
+                        "fn {name}, line {}: a request no `{guard}` lets through",
+                        line + 1
+                    ));
+                }
+            }
+            continue;
+        }
+        let reports = body.iter().position(|l| l.contains("report_cleanup("));
+        if reports.is_none() {
+            continue;
+        }
+        let Some(stopped) = body.iter().position(|l| l.contains(stop)) else {
+            found.push(format!("fn {name}: its body does not end with `{stop}`"));
+            continue;
+        };
+        if reports.is_some_and(|reports| reports < stopped) {
+            found.push(format!("fn {name}: its cleanup reports before `{stop}`"));
+        }
+        // The cleanup begins after the statement that holds `stop`.
+        let Some(ended) = (stopped..body.len()).find(|&i| body[i].trim_end().ends_with(';')) else {
+            found.push(format!("fn {name}: `{stop}` does not end a statement"));
+            continue;
+        };
+        if ended < body.len() - 1 {
+            for line in unguarded(at + ended + 1, *end) {
+                found.push(format!(
+                    "fn {name}, line {}: a request after the body's end that no `{guard}` lets \
+                     through",
+                    line + 1
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// The live tests send nothing after a rate refusal, the cleanup included
+/// (`TESTING_PROVIDERS.md`, section 4, rule 5; [`sends_after_a_rate_refusal`]), in every test
+/// file.
+#[test]
+fn live_tests_send_nothing_after_a_rate_refusal() {
+    let mut files = Vec::new();
+    rust_files(&manifest_dir().join("tests"), &mut files);
+    let mut found = Vec::new();
+    let mut live = 0;
+    for path in files {
+        let file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if file == "conformance.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        if text.contains("#[ignore = \"live API") {
+            live += 1;
+        }
+        let (stop, guard) = RATE_STOPS
+            .iter()
+            .find(|(f, _, _)| *f == file)
+            .map_or(SHARED_RATE_STOP, |&(_, stop, guard)| (stop, guard));
+        for what in sends_after_a_rate_refusal(&text, stop, guard) {
+            found.push(format!("{}: {what}", path.display()));
+        }
+    }
+    assert!(live >= 24, "the scan found too few live test files: {live}");
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+#[test]
+fn the_rate_refusal_scan_reads_bodies_and_cleanups() {
+    let (stop, guard) = SHARED_RATE_STOP;
+    let scan = |text: &str| sends_after_a_rate_refusal(text, stop, guard);
+    let live = "#[tokio::test]\n#[ignore = \"live API: run only by the maintainer\"]\n";
+    let body = "    let body = tokio::spawn(work());\n";
+    let kept = format!(
+        "{live}async fn live_x_add() {{\n{body}    let outcome = \
+         common::live::body_ended(\n        TEST,\n        &[&name],\n        body.await,\n    \
+         );\n    let mut left = Vec::new();\n    for value in &values {{\n        if \
+         !common::live::cleanup_may_send(&mut left, \"v\") {{\n            continue;\n        \
+         }}\n        if let Err(e) = client\n            .remove_txt_value(&zone, &name, value)\n  \
+         .await\n        {{\n            left.push(e.to_string());\n        }}\n    }}\n    \
+         common::live::report_cleanup(TEST, &left);\n}}\n"
+    );
+    assert!(scan(&kept).is_empty(), "{:?}", scan(&kept));
+    // Without the end of the body, or with a cleanup that sends without a guard.
+    let unended = format!(
+        "{live}async fn live_x_add() {{\n{body}    let outcome = body.await;\n    \
+         common::live::report_cleanup(TEST, &[]);\n}}\n"
+    );
+    assert_eq!(scan(&unended).len(), 1, "{:?}", scan(&unended));
+    let unguarded = format!(
+        "{live}async fn live_x_add() {{\n{body}    let outcome = \
+         common::live::body_ended(TEST, &[&name], body.await);\n    \
+         let _ = client.delete_rrset(&zone, &name, A, Expect::Any).await;\n    \
+         common::live::report_cleanup(TEST, &[]);\n}}\n"
+    );
+    assert_eq!(scan(&unguarded).len(), 1, "{:?}", scan(&unguarded));
+    // One guard lets one request through, not the next one.
+    let twice = format!(
+        "{live}async fn live_x_add() {{\n{body}    let outcome = \
+         common::live::body_ended(TEST, &[&name], body.await);\n    \
+         if common::live::cleanup_may_send(&mut left, \"a\") {{\n        \
+         let _ = client.delete_rrset(&zone, &a, A, Expect::Any).await;\n        \
+         let _ = client.delete_rrset(&zone, &b, A, Expect::Any).await;\n    }}\n    \
+         common::live::report_cleanup(TEST, &left);\n}}\n"
+    );
+    assert_eq!(scan(&twice).len(), 1, "{:?}", scan(&twice));
+    // A helper of the file that guards its own requests is a guard; one that does not guard
+    // each of them is reported itself.
+    let helper = "async fn live_cleanup(left: &mut Vec<String>) {\n    \
+                  if common::live::cleanup_may_send(left, \"a\") {\n        \
+                  let _ = client.list_rrsets(&zone).await;\n    }\n}\n";
+    let through = format!(
+        "{helper}{live}async fn live_x_add() {{\n{body}    let outcome = \
+         common::live::body_ended(TEST, &[&name], body.await);\n    \
+         live_cleanup(&mut left).await;\n    common::live::report_cleanup(TEST, &left);\n}}\n"
+    );
+    assert!(scan(&through).is_empty(), "{:?}", scan(&through));
+    let leaky = helper.replace(
+        "    }\n}\n",
+        "    }\n    let _ = client.check(z).await;\n}\n",
+    );
+    assert_eq!(scan(&leaky).len(), 1, "{:?}", scan(&leaky));
+    // A test that is not live, a commented request and a live test without a body or a cleanup
+    // are not read.
+    let other = format!(
+        "#[tokio::test]\nasync fn x_twin() {{\n{body}    let _ = body.await;\n    \
+         common::live::report_cleanup(TEST, &[]);\n}}\n{live}async fn live_x_read_only() {{\n    \
+         common::live::read_only(ID).await;\n}}\n"
+    );
+    assert!(scan(&other).is_empty(), "{:?}", scan(&other));
+    let commented = kept.replace(
+        "    common::live::report_cleanup(",
+        "    // client.check(z).await;\n    common::live::report_cleanup(",
+    );
+    assert!(scan(&commented).is_empty(), "{:?}", scan(&commented));
 }
 
 // ---- Cargo features ----------------------------------------------------------------------------

@@ -46,7 +46,8 @@
 //!   answers `400`, code 9007, "Content for TXT record is invalid.";
 //! - names and host names (CNAME, MX, NS, PTR `content`, the SRV `data.target`) sent in upper
 //!   case or with a final dot are stored in lower case without it; an HTTPS or SVCB target is
-//!   stored with a final dot; `.` stays `.` (a null MX, an SRV or HTTPS target); an AAAA address
+//!   stored with a final dot, and a bare `no-default-alpn` in its `value` as
+//!   `no-default-alpn=""`; `.` stays `.` (a null MX, an SRV or HTTPS target); an AAAA address
 //!   is stored in lower case; a CAA value outside ASCII is stored as `\DDD` escapes and a
 //!   backslash in it is dropped; a TLSA `certificate` and an SSHFP `fingerprint` keep their
 //!   case; the formatted `content` of CAA (`flags tag "value"`), SRV (`weight port target`),
@@ -1050,6 +1051,38 @@ fn formatted(rtype: &str, data: &Value) -> Option<String> {
     }
 }
 
+/// An HTTPS or SVCB `value` with each bare `no-default-alpn` (a parameter outside double quotes
+/// and without `=`) written as `no-default-alpn=""`, as the API was seen to store it.
+fn with_empty_no_default_alpn(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut token = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    let flush = |token: &mut String, out: &mut String| {
+        out.push_str(token);
+        if token == "no-default-alpn" {
+            out.push_str("=\"\"");
+        }
+        token.clear();
+    };
+    for c in value.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if c == ' ' && !quoted {
+            flush(&mut token, &mut out);
+            out.push(c);
+            continue;
+        }
+        token.push(c);
+    }
+    flush(&mut token, &mut out);
+    out
+}
+
 /// Checks the per-type fields of `record` (type, content, priority, data, TTL, proxied) and
 /// fills in the formatted content of the types with `data`.
 fn validate_fields(record: &mut Record) -> Result<(), Response> {
@@ -1123,6 +1156,18 @@ fn validate_fields(record: &mut Record) -> Result<(), Response> {
             _ => format!("{}.", normalize(sent)),
         };
         *target = Value::String(host);
+    }
+    // Observed on 2026-12-08: an HTTPS `value` `mandatory="alpn" alpn="h2" no-default-alpn` was
+    // stored as `mandatory="alpn" alpn="h2" no-default-alpn=""`; the rest of the value as sent.
+    if matches!(rtype, "HTTPS" | "SVCB")
+        && let Some(value) = record
+            .data
+            .as_mut()
+            .and_then(|d| d.get_mut("value"))
+            .filter(|v| v.is_string())
+    {
+        let stored = with_empty_no_default_alpn(value.as_str().unwrap_or_default());
+        *value = Value::String(stored);
     }
     // Observed on 2026-12-08: a CAA value outside ASCII is stored as `\DDD` escapes, and a
     // backslash in it is dropped.
@@ -1476,6 +1521,53 @@ mod tests {
         };
         assert!(validate_fields(&mut srv).is_ok());
         assert_eq!(srv.content, "5 5060 sip1.example.net");
+    }
+
+    /// HTTPS as the probe of 2026-12-08 saw it stored: the target with a final dot and a bare
+    /// `no-default-alpn` as `no-default-alpn=""`; the text inside double quotes and a
+    /// `no-default-alpn` with a value are left as sent.
+    #[test]
+    fn https_no_default_alpn_is_stored_as_observed() {
+        for (sent, stored) in [
+            (
+                "mandatory=\"alpn\" alpn=\"h2\" no-default-alpn",
+                "mandatory=\"alpn\" alpn=\"h2\" no-default-alpn=\"\"",
+            ),
+            (
+                "no-default-alpn alpn=\"h2\"",
+                "no-default-alpn=\"\" alpn=\"h2\"",
+            ),
+            (
+                "alpn=\"h2\" no-default-alpn=\"\"",
+                "alpn=\"h2\" no-default-alpn=\"\"",
+            ),
+            (
+                "alpn=\"a no-default-alpn b\"",
+                "alpn=\"a no-default-alpn b\"",
+            ),
+            (
+                "alpn=\"h2,h3\" port=\"8443\"",
+                "alpn=\"h2,h3\" port=\"8443\"",
+            ),
+        ] {
+            let mut record = Record {
+                rtype: "HTTPS".into(),
+                ttl: 60,
+                data: Some(json!({"priority": 1, "target": "svc.example.net", "value": sent})),
+                ..Record::bare()
+            };
+            assert!(validate_fields(&mut record).is_ok(), "{sent}");
+            assert_eq!(
+                record.data.as_ref().and_then(|d| d["value"].as_str()),
+                Some(stored),
+                "{sent}"
+            );
+            assert_eq!(
+                record.content,
+                format!("1 svc.example.net. {stored}"),
+                "{sent}"
+            );
+        }
     }
 
     /// The TTL ladder of 2026-12-07: 0 is stored as 1 (automatic), 59 and 86401 are refused,

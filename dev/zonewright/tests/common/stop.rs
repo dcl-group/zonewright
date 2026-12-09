@@ -8,10 +8,30 @@
 //! before the call ([`fire_on`] is not used, the signal is stopped first) is the case `k = None`.
 
 use std::fmt::Debug;
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use zonewright::{Bound, Error, ErrorKind, Operation, Provider, StopSignal};
 use zonewright_mock::{Fault, Faults, LoggedRequest};
+
+/// Runs `attempt` with each of `deadlines` in turn until it returns true; fails when none
+/// does. For the tests whose subject is a deadline: a deadline is a clock, so whether it fires
+/// at the point under test or before it, while the requests that lead there are still on their
+/// way, is up to how loaded the machine is. Each attempt starts afresh, asserts what must hold
+/// wherever the deadline fired, and returns whether it fired at the point under test; a loaded
+/// machine moves the test on to a longer deadline instead of failing it.
+pub async fn with_rising_deadline<F, Fut>(what: &str, deadlines: &[Duration], mut attempt: F)
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    for &deadline in deadlines {
+        if attempt(deadline).await {
+            return;
+        }
+    }
+    panic!("{what}: none of the deadlines {deadlines:?} fired at the point under test");
+}
 
 /// Has `faults` fire `stop` when request number `k + 1` arrives, while it is in flight.
 pub fn fire_on(faults: &Faults, k: usize, stop: &StopSignal) {

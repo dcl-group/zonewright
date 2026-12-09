@@ -624,6 +624,9 @@ async fn live_edgecenter_read_only() {
 /// body failed; nothing is left behind by design. Not applicable: nothing. Not covered: what
 /// the API answers to a TXT form other than a plain value (the value operations send nothing
 /// else: `Capabilities::txt_plain_only`; probe P1).
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_edgecenter_add_and_remove() {
@@ -698,16 +701,22 @@ async fn live_edgecenter_add_and_remove() {
         })
         .await
     };
+    let body = common::live::body_ended(TEST, &[&name], body);
+
     // Cleanup: exactly the values this test added, with the value operations.
     let mut left = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} TXT")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            common::live::note(&e);
             left.push(format!("{name} TXT: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -727,6 +736,9 @@ async fn live_edgecenter_add_and_remove() {
 /// The cleanup deletes that rrset, the only one the test wrote, also when the body failed;
 /// nothing is left behind by design. Not applicable: nothing (the TTL can be set). Not covered:
 /// nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_edgecenter_record_round_trip() {
@@ -802,7 +814,17 @@ async fn live_edgecenter_record_round_trip() {
             assert_eq!(read.ttl(), first.ttl(), "{read:?}");
             let mark = common::live::log().mark();
             assert_eq!(
-                client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
+                common::live::settle_set(
+                    TEST,
+                    "unchanged repeat",
+                    &client,
+                    &zone,
+                    &second,
+                    SetOutcome::Unchanged,
+                    || client.set_rrset(&zone, &second, Expect::Any),
+                )
+                .await
+                .unwrap(),
                 SetOutcome::Unchanged
             );
             assert!(!live_wrote(mark), "an unchanged repeat sent a write");
@@ -850,16 +872,19 @@ async fn live_edgecenter_record_round_trip() {
         })
         .await
     };
-    let left: Vec<String> = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await
-        .err()
-        .map(|e| format!("{name} A: {e}"))
-        .into_iter()
-        .collect();
+    let body = common::live::body_ended(TEST, &[&name], body);
+    let mut left = Vec::new();
+    if common::live::cleanup_may_send(&mut left, &format!("{name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
+            .await
+    {
+        common::live::note(&e);
+        left.push(format!("{name} A: {e}"));
+    }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -1358,7 +1383,11 @@ async fn assumptions_steps(
             requests.sent(mark)
         );
         let observation = observed.iter().any(|(n, t)| n == name && *t == rtype);
-        if observation && matches!(&outcome, Err(e) if e.kind() == ErrorKind::Rejected) {
+        // Only the live API's refusal is an observation: under the mock it is FAILED.
+        if observation
+            && common::live::is_live()
+            && matches!(&outcome, Err(e) if e.kind() == ErrorKind::Rejected)
+        {
             eprintln!(
                 "live: {TEST}: OBSERVED: the API refused {name} {rtype}, whose target is the zone \
                  itself: {outcome:?}"
@@ -1375,6 +1404,7 @@ async fn assumptions_steps(
             matches!(outcome, Ok(SetOutcome::Created)),
             format!("create {name} {rtype}: {outcome:?}"),
         ) {
+            common::live::not_asked(TEST, name, rtype, "its create failed");
             continue;
         }
         let mark = requests.mark();
@@ -1411,10 +1441,20 @@ async fn assumptions_steps(
             );
         }
         if !equal {
+            common::live::not_asked(TEST, name, rtype, "it does not read back as written");
             continue;
         }
         let mark = requests.mark();
-        let repeat = client.set_rrset(&zone, set, Expect::Any).await;
+        let repeat = common::live::settle_set(
+            TEST,
+            "unchanged repeat",
+            &client,
+            &zone,
+            set,
+            SetOutcome::Unchanged,
+            || client.set_rrset(&zone, set, Expect::Any),
+        )
+        .await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
             requests.sent(mark)
@@ -1431,8 +1471,24 @@ async fn assumptions_steps(
     let second = live_set(&raced, RecordType::A, ttl, &["192.0.2.22".to_owned()]);
     let mark = requests.mark();
     let (a, b) = tokio::join!(
-        client.set_rrset(&zone, &first, Expect::Any),
-        other.set_rrset(&zone, &second, Expect::Any),
+        common::live::settle_set(
+            TEST,
+            "racing create",
+            &client,
+            &zone,
+            &first,
+            SetOutcome::Created,
+            || client.set_rrset(&zone, &first, Expect::Any)
+        ),
+        common::live::settle_set(
+            TEST,
+            "racing create",
+            &other,
+            &zone,
+            &second,
+            SetOutcome::Created,
+            || other.set_rrset(&zone, &second, Expect::Any)
+        ),
     );
     eprintln!(
         "live: {TEST}: two creates of {raced} A at once gave {a:?} and {b:?}, sent {}",
@@ -1621,6 +1677,7 @@ async fn assumptions_steps(
             );
         }
         if !ok {
+            common::live::not_asked(TEST, name, rtype, "its replacement failed");
             continue;
         }
         let now = after.clone().with_ttl(secs(LIVE_TTL));
@@ -1685,6 +1742,7 @@ async fn assumptions_steps(
             format!("a TTL change of {name} {rtype} did not leave the set with the new TTL"),
         );
         if !ok {
+            common::live::not_asked(TEST, &name, rtype, "a change of its TTL failed");
             continue;
         }
         retuned_types.push(rtype);
@@ -2007,6 +2065,8 @@ async fn assumptions_steps(
                 vec![(txt_name.clone(), RecordType::TXT, with)],
             )
             .await;
+        } else {
+            common::live::not_asked(TEST, &txt_name, RecordType::TXT, "the add failed");
         }
         let mark = requests.mark();
         let removed = common::live::settle_value(
@@ -2041,6 +2101,8 @@ async fn assumptions_steps(
                 vec![asked(&txt_now)],
             )
             .await;
+        } else {
+            common::live::not_asked(TEST, &txt_name, RecordType::TXT, "the removal failed");
         }
     }
     // Plain values through the value operations, at a name of their own.
@@ -2085,6 +2147,8 @@ async fn assumptions_steps(
                 vec![(value_name.clone(), RecordType::TXT, data)],
             )
             .await;
+        } else {
+            common::live::not_asked(TEST, &value_name, RecordType::TXT, "an add failed");
         }
         let mut removed_all = true;
         for (index, value) in plain_values.iter().enumerate() {
@@ -2122,6 +2186,8 @@ async fn assumptions_steps(
                 vec![(value_name.clone(), RecordType::TXT, Vec::new())],
             )
             .await;
+        } else {
+            common::live::not_asked(TEST, &value_name, RecordType::TXT, "a write failed");
         }
     }
     // Two clients of different contexts add one value at once.
@@ -2129,8 +2195,28 @@ async fn assumptions_steps(
         let value = tv("zw-live-raced");
         let mark = requests.mark();
         let (a, b) = tokio::join!(
-            client.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL)),
-            other.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL)),
+            common::live::settle_value(
+                TEST,
+                "racing add",
+                &client,
+                &zone,
+                &race_value_name,
+                &value,
+                true,
+                AddOutcome::Created,
+                || client.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL))
+            ),
+            common::live::settle_value(
+                TEST,
+                "racing add",
+                &other,
+                &zone,
+                &race_value_name,
+                &value,
+                true,
+                AddOutcome::Created,
+                || other.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL))
+            ),
         );
         eprintln!(
             "live: {TEST}: two adds of one value at {race_value_name} at once gave {a:?} and \
@@ -2162,6 +2248,8 @@ async fn assumptions_steps(
                 vec![(race_value_name.clone(), RecordType::TXT, vec![data])],
             )
             .await;
+        } else {
+            common::live::not_asked(TEST, &race_value_name, RecordType::TXT, "the race failed");
         }
         let removed = common::live::settle_value(
             TEST,
@@ -2185,6 +2273,13 @@ async fn assumptions_steps(
                 vec![(race_value_name.clone(), RecordType::TXT, Vec::new())],
             )
             .await;
+        } else {
+            common::live::not_asked(
+                TEST,
+                &race_value_name,
+                RecordType::TXT,
+                "its removal failed",
+            );
         }
     }
 
@@ -2235,8 +2330,26 @@ async fn assumptions_steps(
             // Two clients that do not share a lock: both read the rrset, both delete it, and
             // the slower one may be answered that it is not there, which its read confirms.
             let (a, b) = tokio::join!(
-                client.delete_rrset(&zone, name, rtype, Expect::Any),
-                other.delete_rrset(&zone, name, rtype, Expect::Any),
+                common::live::settle_delete(
+                    TEST,
+                    "racing delete",
+                    &client,
+                    &zone,
+                    name,
+                    rtype,
+                    DeleteOutcome::Deleted,
+                    || client.delete_rrset(&zone, name, rtype, Expect::Any)
+                ),
+                common::live::settle_delete(
+                    TEST,
+                    "racing delete",
+                    &other,
+                    &zone,
+                    name,
+                    rtype,
+                    DeleteOutcome::Deleted,
+                    || other.delete_rrset(&zone, name, rtype, Expect::Any)
+                ),
             );
             eprintln!(
                 "live: {TEST}: two deletes of {name} {rtype} at once: {a:?} and {b:?}, sent {}",
@@ -2277,6 +2390,8 @@ async fn assumptions_steps(
         );
         if done {
             deleted.push((name.clone(), rtype, Vec::new()));
+        } else {
+            common::live::not_asked(TEST, name, rtype, "its delete failed");
         }
     }
     eprintln!("live: {TEST}: a read at once after each delete found nothing, unless noted above");
@@ -2435,6 +2550,9 @@ async fn assumptions_steps(
 /// timeout (two failed waits end the questions). Everything it created is deleted afterwards by
 /// name and type, also when a step failed; it touches nothing else and leaves nothing behind by
 /// design.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_edgecenter_assumptions() {
@@ -2455,19 +2573,27 @@ async fn live_edgecenter_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test may have written, all below its own random labels.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(
@@ -2484,6 +2610,32 @@ async fn live_edgecenter_assumptions() {
 #[tokio::test]
 async fn edgecenter_assumptions_steps_hold_against_the_mock() {
     let mock = EdgeCenterMock::start(Seed::standard()).await;
+    let failed = edgecenter_twin(&mock).await;
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Under the mock, an API refusal of a set the live run takes as an observation (here the MX
+/// whose target is the zone itself) is FAILED: the observation path is the live run's alone.
+#[tokio::test]
+async fn edgecenter_assumptions_twin_fails_on_a_refusal_the_live_run_observes() {
+    let mock = EdgeCenterMock::start(Seed::standard()).await;
+    mock.faults().push(
+        zonewright_mock::Fault::on("POST", "**")
+            .when(|r| r.path.contains("mx-apex"))
+            .always()
+            .respond(400, r#"{"error":"rrset is not valid"}"#),
+    );
+    let failed = edgecenter_twin(&mock).await;
+    assert!(
+        failed.iter().any(|f| f.contains("mx-apex")),
+        "the refusal is not FAILED: {failed:#?}"
+    );
+}
+
+/// Runs the items of the assumptions test against `mock` with two clients of different
+/// contexts, deletes what they created, checks that nothing is left under the labels, and
+/// returns the items that failed.
+async fn edgecenter_twin(mock: &EdgeCenterMock) -> Vec<String> {
     // The provider's own SOA and NS rrsets at the apex, which the first item reads.
     mock.control().insert_rrset(
         "example.org",
@@ -2510,7 +2662,6 @@ async fn edgecenter_assumptions_steps_hold_against_the_mock() {
             serde_json::json!(["ns2.example.net"]),
         ],
     );
-    let ctx = common::context();
     let build = || {
         Arc::new(
             AnyProvider::from_json(
@@ -2520,7 +2671,9 @@ async fn edgecenter_assumptions_steps_hold_against_the_mock() {
                 &SecretString::from(
                     serde_json::json!({ "api_token": "test-only-token" }).to_string(),
                 ),
-                &ctx,
+                // A context each, as two processes would have: the clients share no name
+                // locks, so the items of two clients at once race as in the live run.
+                &common::context(),
             )
             .unwrap(),
         )
@@ -2536,7 +2689,7 @@ async fn edgecenter_assumptions_steps_hold_against_the_mock() {
         false,
     )
     .await;
-    assert!(failed.is_empty(), "{failed:#?}");
+    mock.faults().clear();
     for (name, rtype) in plan.created() {
         client
             .delete_rrset(&zone, &name, rtype, Expect::Any)
@@ -2555,4 +2708,5 @@ async fn edgecenter_assumptions_steps_hold_against_the_mock() {
         .filter(|name| labels.iter().any(|label| dn(name).is_within(label)))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+    failed
 }

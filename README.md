@@ -13,7 +13,7 @@ desired-state diffing, no scheduling, no audit and no metrics.
 
 ## Status
 
-Version 0.4.0. The provider clients are implemented and tested against mocks. Ten clients are
+Version 0.4.1. The provider clients are implemented and tested against mocks. Ten clients are
 verified against the live API: Selectel v2, Gcore, Yandex Cloud, Yandex 360, nic.ru, reg.ru, Timeweb
 Cloud, Porkbun, Cloudflare and DigitalOcean; the other clients are not yet.
 

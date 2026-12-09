@@ -217,7 +217,10 @@ impl WholeSet for Desec {
         let rtype = rtype.to_string();
         match prior {
             None => self.create_rrset(zone, name, &rtype, &records, ttl).await,
-            Some(_) => self.replace_rrset(zone, name, &rtype, &records, ttl).await,
+            Some(prior) => {
+                self.replace_rrset(zone, name, &rtype, prior, &records, ttl)
+                    .await
+            }
         }
     }
 
@@ -227,9 +230,10 @@ impl WholeSet for Desec {
         name: &DomainName,
         rtype: RecordType,
         _: &(),
-        _: &Rrset,
+        prior: &Rrset,
     ) -> Result<(), Error> {
-        self.delete_rrset(zone, name, &rtype.to_string()).await
+        self.delete_rrset(zone, name, &rtype.to_string(), prior)
+            .await
     }
 }
 

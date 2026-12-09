@@ -285,12 +285,21 @@ async fn timeweb_cloud_stops_at_every_safe_point() {
 #[tokio::test]
 async fn timeweb_cloud_a_cname_replacement_is_not_cut_once_its_delete_is_sent() {
     let (mock, client) = prepare(&["foreign"], &["old.example.net", "other.example.net"]).await;
-    // The stop fires at 300 ms while the delete is in flight; the grace period ends at 400 ms,
-    // before the delete is answered.
-    mock.faults()
-        .push(Fault::on("DELETE", RECORD).delay(Duration::from_millis(800)));
-    let stop = StopSignal::after(Duration::from_millis(300)).with_grace(Duration::from_millis(100));
-    let result = Stoppable::new(&client, stop)
+    // The stop fires when the delete arrives at the mock, so it lands on the delete however
+    // long the reads before it take; the grace period of 100 ms ends before the delete is
+    // answered 800 ms later. The predicate is the fault's first step on a request: it runs on
+    // arrival, before the delay.
+    let stop = StopSignal::new().with_grace(Duration::from_millis(100));
+    let fire = stop.clone();
+    mock.faults().push(
+        Fault::on("DELETE", RECORD)
+            .when(move |_| {
+                fire.stop();
+                true
+            })
+            .delay(Duration::from_millis(800)),
+    );
+    let result = Stoppable::new(&client, stop.clone())
         .set_rrset(
             &dn(ZONE),
             &rrset(ALIAS, RecordType::CNAME, 300, &["new.example.net."]),
@@ -306,8 +315,9 @@ async fn timeweb_cloud_a_cname_replacement_is_not_cut_once_its_delete_is_sent() 
     assert_eq!(cnames.len(), 1, "{result:?}: {cnames:?}");
     assert!(cnames[0].starts_with("new.example.net"), "{cnames:?}");
     assert_eq!(mock.log().count(Some("DELETE"), RECORD), 1);
+    assert!(stop.is_stopped(), "the delete never arrived: {result:?}");
     if let Err(e) = &result {
-        assert_eq!(e.stop_cause(), Some(StopCause::Deadline), "{e:?}");
+        assert_eq!(e.stop_cause(), Some(StopCause::Signal), "{e:?}");
         assert!(e.maybe_applied(), "{e:?}");
     }
 }

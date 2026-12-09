@@ -16,6 +16,11 @@
 //! - delete: `DELETE …/rrsets/{subname}/{type}/`, sent once; `204` also for an rrset that is not
 //!   there. A `404` can only be the domain; a new read then reports it.
 //!
+//! Writes to one domain are paced (`min_write_interval_ms`). A write that waits at the pacing
+//! reads the rrset again after the wait and is sent only when it is as the operation read it
+//! (absent, for a create); otherwise the result is `Error::Conflict`, nothing written
+//! (`Api::pace`).
+//!
 //! The zone name is the key of every path, so there are no zone identifiers to cache and none
 //! to go stale.
 
@@ -77,11 +82,16 @@ impl Desec {
         zone: &DomainName,
         name: &DomainName,
         rtype: &str,
+        prior: &Rrset,
         records: &[String],
         ttl: u32,
     ) -> Result<(), Error> {
         check_size(records)?;
-        match self.api.change(zone, name, rtype, ttl, records).await? {
+        match self
+            .api
+            .change(zone, name, rtype, prior, ttl, records)
+            .await?
+        {
             Written::Done => Ok(()),
             Written::NotFound => Err(vanished()),
             Written::Refused(e) => Err(e),
@@ -96,8 +106,9 @@ impl Desec {
         zone: &DomainName,
         name: &DomainName,
         rtype: &str,
+        prior: &Rrset,
     ) -> Result<(), Error> {
-        match self.api.delete(zone, name, rtype).await? {
+        match self.api.delete(zone, name, rtype, prior).await? {
             Written::Done => Ok(()),
             Written::NotFound => match self.read_rrset(zone, name, rtype).await? {
                 None => Ok(()),

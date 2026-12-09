@@ -3068,7 +3068,9 @@ async fn live_ovh_probes() {
 
 /// Adds and removes two plain TXT values at `_zw-live-<16 hex digits>` in the zone
 /// `ZONEWRIGHT_LIVE_OVH_ZONE`: `add_txt_value` answers `Created`, `Appended` and
-/// `AlreadyPresent`, `remove_txt_value` `Removed`, `NotPresent` and `RrsetDeleted`.
+/// `AlreadyPresent`, `remove_txt_value` `Removed`, `NotPresent` and `RrsetDeleted`. The records
+/// get the smallest TTL the client accepts, 60 (`TESTING_PROVIDERS.md`, section 5, item 8: the
+/// set changes and is removed).
 ///
 /// Requests: the check (the zone, about 2), then per value operation a read (the filtered
 /// identifier listing and one request per record), the record `POST` or `DELETE`, and the
@@ -3079,6 +3081,9 @@ async fn live_ovh_probes() {
 /// value operations, also when the body failed.
 ///
 /// Not applicable: nothing. Not covered: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_ovh_add_and_remove() {
@@ -3099,7 +3104,9 @@ async fn live_ovh_add_and_remove() {
             let report = client.check([&zone]).await.unwrap();
             assert!(report.credentials_verified);
             assert!(report.zones[0].found, "{report:?}");
-            let [a, b] = &values;
+            // The smallest TTL the client accepts: the set changes and is removed
+            // (`TESTING_PROVIDERS.md`, section 5, item 8).
+            let ttl = common::live::smallest_ttl(ProviderId::Ovh);
             // A write of unknown outcome is settled by a read (`common::live::settle`).
             let add = |index: usize, applied: AddOutcome| {
                 let value = &values[index];
@@ -3112,7 +3119,7 @@ async fn live_ovh_add_and_remove() {
                     value,
                     true,
                     applied,
-                    || client.add_txt_value(&zone, &name, value, None),
+                    || client.add_txt_value(&zone, &name, value, ttl),
                 )
             };
             let remove = |index: usize, applied: RemoveOutcome| {
@@ -3138,7 +3145,7 @@ async fn live_ovh_add_and_remove() {
                 AddOutcome::Appended
             );
             assert_eq!(
-                client.add_txt_value(&zone, &name, b, None).await.unwrap(),
+                add(1, AddOutcome::AlreadyPresent).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
             // What the API accepted is what the zone's name servers serve.
@@ -3155,7 +3162,7 @@ async fn live_ovh_add_and_remove() {
                 RemoveOutcome::Removed
             );
             assert_eq!(
-                client.remove_txt_value(&zone, &name, a).await.unwrap(),
+                remove(0, RemoveOutcome::NotPresent).await.unwrap(),
                 RemoveOutcome::NotPresent
             );
             assert_eq!(
@@ -3172,18 +3179,22 @@ async fn live_ovh_add_and_remove() {
             .await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&name], body.await);
 
     // Cleanup: exactly the values this test added, with the value operations.
     let mut left = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} TXT {value:?}")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            common::live::note(&e);
             left.push(format!("{name} TXT {value:?}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -3206,6 +3217,9 @@ async fn live_ovh_add_and_remove() {
 /// generated name, which only this test wrote, also when the body failed.
 ///
 /// Not applicable: nothing. Not covered: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 // The output of a live run is its record.
@@ -3342,20 +3356,21 @@ async fn live_ovh_record_round_trip() {
     let outcome = body.await;
 
     // Cleanup: the A rrset at the generated name, which nothing but this test wrote.
-    let cleanup = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await;
-    let left: Vec<String> = cleanup
-        .as_ref()
-        .err()
-        .map(|e| format!("{name} A: {e}"))
-        .into_iter()
-        .collect();
+    let outcome = common::live::body_ended(TEST, &[&name], outcome);
+    let mut left = Vec::new();
+    if common::live::cleanup_may_send(&mut left, &format!("{name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
+            .await
+    {
+        common::live::note(&e);
+        left.push(format!("{name} A: {e}"));
+    }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
-    assert!(cleanup.is_ok(), "cleanup failed: {cleanup:?}");
+    assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
 
 /// `common::live::dns` with `Dns::Exact`, as a result instead of a panic, so that a test which
@@ -5116,6 +5131,9 @@ async fn assumptions_steps(
 /// 60 s, the default propagation timeout; the experiment adds up to 130 s. Expected duration: 10
 /// to 20 minutes (an estimate: no run exists). Leaves nothing behind: everything it created is
 /// deleted afterwards by name and type, also when an item failed; it touches nothing else.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_ovh_assumptions() {
@@ -5140,19 +5158,27 @@ async fn live_ovh_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test may have written, all below its own random labels.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(
@@ -5161,6 +5187,53 @@ async fn live_ovh_assumptions() {
         failed.len(),
         failed.join("\n")
     );
+}
+
+/// Under the mock `common::live::settle` does not settle an unknown outcome by a read: a mock
+/// with no injected fault answers every request, so a write that ends in an error with
+/// `maybe_applied` is a defect of the client, and the twin must fail on it. (A client whose every
+/// write ended in such an error, though the mock applied it, once passed the twin: the read
+/// found the write applied.)
+#[tokio::test]
+async fn settle_returns_an_unknown_outcome_under_the_mock() {
+    let mock = OvhMock::start(Seed::standard()).await;
+    let client = AnyProvider::from_json(
+        ProviderId::Ovh,
+        &serde_json::json!({ "application_key": AK, "base_url": mock.base_url() }).to_string(),
+        &SecretString::from(
+            serde_json::json!({ "application_secret": AS, "consumer_key": CK }).to_string(),
+        ),
+        &context(),
+    )
+    .unwrap();
+    let zone = zone();
+    let set = RrSet::new(
+        dn("settle.example.org"),
+        RecordType::A,
+        None,
+        [RecordData::parse(RecordType::A, "192.0.2.1").unwrap()],
+    )
+    .unwrap();
+    // The write is applied, so a read would find it as written.
+    client.set_rrset(&zone, &set, Expect::Absent).await.unwrap();
+    let outcome = common::live::settle_set(
+        "settle",
+        "create",
+        &client,
+        &zone,
+        &set,
+        SetOutcome::Created,
+        || async { Err::<SetOutcome, _>(Error::transient("an answer lost on the way")) },
+    )
+    .await;
+    assert!(
+        matches!(&outcome, Err(e) if e.kind() == ErrorKind::Transient && e.maybe_applied()),
+        "{outcome:?}"
+    );
+    client
+        .delete_rrset(&zone, set.name(), RecordType::A, Expect::Any)
+        .await
+        .unwrap();
 }
 
 /// The twin of `live_ovh_assumptions` (`TESTING_PROVIDERS.md`, section 2.1, item 2): the same
@@ -5174,7 +5247,6 @@ async fn ovh_assumptions_steps_hold_against_the_mock() {
         mock.control()
             .insert_record("example.org", "", "NS", target, Some(86_400));
     }
-    let ctx = context();
     let build = || {
         Arc::new(
             AnyProvider::from_json(
@@ -5188,7 +5260,9 @@ async fn ovh_assumptions_steps_hold_against_the_mock() {
                 &SecretString::from(
                     serde_json::json!({ "application_secret": AS, "consumer_key": CK }).to_string(),
                 ),
-                &ctx,
+                // A context each, as two processes would have: the clients share no name
+                // locks, so the items of two clients at once race as in the live run.
+                &context(),
             )
             .unwrap(),
         )

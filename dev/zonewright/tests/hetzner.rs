@@ -3914,14 +3914,17 @@ async fn live_hetzner_probes() {
 /// Two plain TXT values at `_zw-live-<16 hex digits>` with the value operations: `Created`,
 /// `Appended` and `AlreadyPresent`; the name servers asked for exactly both values; `Removed`,
 /// `NotPresent` and `RrsetDeleted`; the name servers asked for no TXT set at the name. The
-/// values get the `ttl` of the settings (60 unless they say otherwise).
+/// values are added with the smallest TTL the client accepts (60), since the set changes and is
+/// removed (`TESTING_PROVIDERS.md`, section 5, item 8).
 ///
 /// Requests: the check, then per value operation one read and, for a write, one `add_records` or
 /// `remove_records` and the looks at its action (about 20 in all). Two waits at the name servers,
 /// each up to 120 s (the provider's propagation timeout). Expected duration under a minute (an
 /// estimate). Every write is settled by a read when its outcome is unknown
 /// (`common::live::settle_value`). The cleanup removes exactly the two values, also when the
-/// body failed; nothing is left behind. Not applicable and not covered: nothing.
+/// body failed; nothing is left behind. After a rate refusal nothing more is sent, the cleanup
+/// included, and the name is printed for removal by hand (`TESTING_PROVIDERS.md`, section 4,
+/// rule 5). Not applicable and not covered: nothing.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_hetzner_add_and_remove() {
@@ -3941,7 +3944,9 @@ async fn live_hetzner_add_and_remove() {
             let report = client.check([&zone]).await.unwrap();
             assert!(report.credentials_verified);
             assert!(report.zones[0].found, "{report:?}");
-            let [a, b] = &values;
+            // The smallest TTL the client accepts: the set changes and is removed
+            // (`TESTING_PROVIDERS.md`, section 5, item 8).
+            let ttl = common::live::smallest_ttl(ID);
             // A write of unknown outcome is settled by a read (`common::live::settle`).
             let add = |index: usize, applied: AddOutcome| {
                 let value = &values[index];
@@ -3954,7 +3959,7 @@ async fn live_hetzner_add_and_remove() {
                     value,
                     true,
                     applied,
-                    || client.add_txt_value(&zone, &name, value, None),
+                    || client.add_txt_value(&zone, &name, value, ttl),
                 )
             };
             let remove = |index: usize, applied: RemoveOutcome| {
@@ -3980,7 +3985,7 @@ async fn live_hetzner_add_and_remove() {
                 AddOutcome::Appended
             );
             assert_eq!(
-                client.add_txt_value(&zone, &name, b, None).await.unwrap(),
+                add(1, AddOutcome::AlreadyPresent).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
             // What the API accepted is what the zone's name servers serve.
@@ -3997,7 +4002,7 @@ async fn live_hetzner_add_and_remove() {
                 RemoveOutcome::Removed
             );
             assert_eq!(
-                client.remove_txt_value(&zone, &name, a).await.unwrap(),
+                remove(0, RemoveOutcome::NotPresent).await.unwrap(),
                 RemoveOutcome::NotPresent
             );
             assert_eq!(
@@ -4007,18 +4012,22 @@ async fn live_hetzner_add_and_remove() {
             common::live::dns(ID, &zone, &name, RecordType::TXT, Dns::Exact(Vec::new())).await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&name], body.await);
 
     // Cleanup: exactly the values this test added, with the value operations.
     let mut left = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} TXT {value:?}")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
-            left.push(format!("{name} TXT: {e}"));
+            common::live::note(&e);
+            left.push(format!("{name} TXT {value:?}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -4034,7 +4043,9 @@ async fn live_hetzner_add_and_remove() {
 /// the name servers, each up to 120 s (the provider's propagation timeout). Expected duration one
 /// to two minutes (an estimate). Every write is settled by a read when its outcome is unknown.
 /// The cleanup deletes that rrset, the only one the test wrote, also when the body failed;
-/// nothing is left behind. Not applicable and not covered: nothing.
+/// nothing is left behind. After a rate refusal nothing more is sent, the cleanup included, and
+/// the name is printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5). Not
+/// applicable and not covered: nothing.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_hetzner_record_round_trip() {
@@ -4115,7 +4126,17 @@ async fn live_hetzner_record_round_trip() {
             assert_eq!(read.ttl(), first.ttl(), "{read:?}");
             let mark = common::live::log().mark();
             assert_eq!(
-                client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
+                common::live::settle_set(
+                    TEST,
+                    "unchanged repeat",
+                    &client,
+                    &zone,
+                    &second,
+                    SetOutcome::Unchanged,
+                    || client.set_rrset(&zone, &second, Expect::Any),
+                )
+                .await
+                .unwrap(),
                 SetOutcome::Unchanged
             );
             assert!(
@@ -4169,18 +4190,21 @@ async fn live_hetzner_record_round_trip() {
         })
         .await
     };
-    let cleanup = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await;
-    let left: Vec<String> = cleanup
-        .as_ref()
-        .err()
-        .map(|e| format!("{name} A: {e}"))
-        .into_iter()
-        .collect();
+    let body = common::live::body_ended(TEST, &[&name], body);
+
+    // Cleanup: the rrset of the generated name, the only one the test wrote.
+    let mut left = Vec::new();
+    if common::live::cleanup_may_send(&mut left, &format!("{name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
+            .await
+    {
+        common::live::note(&e);
+        left.push(format!("{name} A: {e}"));
+    }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -4942,6 +4966,7 @@ async fn assumptions_steps(
         if !equal {
             continue;
         }
+        common::live::stop_if_rate_refused(TEST);
         let mark = requests.mark();
         let repeat = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
@@ -4970,6 +4995,7 @@ async fn assumptions_steps(
             Some(LIVE_TTL),
             &live_strings(&["192.0.2.22"]),
         );
+        common::live::stop_if_rate_refused(TEST);
         let mark = requests.mark();
         let (a, b) = tokio::join!(
             client.set_rrset(&zone, &first, Expect::Any),
@@ -5409,6 +5435,7 @@ async fn assumptions_steps(
         ),
     ];
     for (what, set) in &set_refusals {
+        common::live::stop_if_rate_refused(TEST);
         let mark = requests.mark();
         let outcome = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
@@ -5479,6 +5506,7 @@ async fn assumptions_steps(
         ),
     ];
     for (what, name, value, ttl) in &value_refusals {
+        common::live::stop_if_rate_refused(TEST);
         let mark = requests.mark();
         let outcome = client.add_txt_value(&zone, name, value, *ttl).await;
         eprintln!(
@@ -5693,6 +5721,7 @@ async fn assumptions_steps(
     // answer is printed, and a refusal must leave nothing applied.
     {
         let value = txt(&format!("zw-live-{tag}-race"));
+        common::live::stop_if_rate_refused(TEST);
         let mark = requests.mark();
         let (a, b) = tokio::join!(
             client.add_txt_value(&zone, &race_value_name, &value, secs(LIVE_TTL)),
@@ -5825,6 +5854,7 @@ async fn assumptions_steps(
     let mut deleted: Vec<RrSet> = Vec::new();
     for set in &written {
         let (name, rtype) = (set.name(), set.rtype());
+        common::live::stop_if_rate_refused(TEST);
         let mark = requests.mark();
         let ok = if name == &txt_name && rtype == RecordType::TXT {
             // Two clients that do not share a lock: both read the set, both delete it, and the
@@ -6061,6 +6091,9 @@ async fn assumptions_steps(
 /// (an estimate: no run exists). At its end it prints the number of requests and of looks.
 /// Everything it created is deleted afterwards by name and type, also when a step failed; it
 /// leaves nothing behind and touches nothing else.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_hetzner_assumptions() {
@@ -6084,19 +6117,27 @@ async fn live_hetzner_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test wrote at, all below its own random labels.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(

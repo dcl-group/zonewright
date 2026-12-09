@@ -432,6 +432,9 @@ async fn yandex_360_invalid_input_sends_nothing() {
         "ends with a quote\"",
         "",
         "nul\u{0}inside",
+        // A control character at either end: U+0001 was seen only inside a text.
+        "\u{1}lead",
+        "trail\u{1f}",
         long.as_str(),
     ] {
         let e = add(&client, value).await.unwrap_err();
@@ -2475,6 +2478,15 @@ async fn yandex_360_values_without_an_encoding_are_refused() {
             &["\"ends with a quote\\\"\""],
         ),
         rr("sub.example.org", RecordType::NS, None, &["."]),
+        // The root only in the observed null MX and SRV "no service".
+        rr("www.example.org", RecordType::MX, None, &["10 ."]),
+        rr(
+            "_sip._tcp.example.org",
+            RecordType::SRV,
+            None,
+            &["1 0 5060 ."],
+        ),
+        rr("www.example.org", RecordType::TXT, None, &["\"\\001lead\""]),
         rr(
             "www.example.org",
             RecordType::CAA,
@@ -3592,6 +3604,9 @@ fn random_u64() -> u64 {
 /// they are removed again. About 20 requests and two waits for the name servers (after the
 /// adds, after the removals), each up to the provider's propagation timeout of 1680 s: 181 s
 /// and 349 s on 2026-12-07. Leaves nothing behind by design. NOT APPLICABLE: nothing; NOT COVERED: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_yandex_360_add_and_remove() {
@@ -3718,18 +3733,22 @@ async fn live_yandex_360_add_and_remove() {
             .await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended("add_and_remove", &[&name], body.await);
 
     // Cleanup: exactly the values this test added, with the value operations.
     let mut cleanup = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut cleanup, &format!("{name} TXT {value:?}")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
-            cleanup.push(format!("{e}"));
+            common::live::note(&e);
+            cleanup.push(format!("{name} TXT {value:?}: {e}"));
         }
     }
     common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -3747,6 +3766,9 @@ async fn live_yandex_360_add_and_remove() {
 /// three of which wait for a change to reach them, each up to the provider's propagation
 /// timeout of 1680 s: 302 s and 887 s on 2026-12-07. Leaves nothing behind by design. NOT APPLICABLE:
 /// nothing; NOT COVERED: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_yandex_360_record_round_trip() {
@@ -3924,18 +3946,22 @@ async fn live_yandex_360_record_round_trip() {
             served(RecordType::MX, &[]).await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended("record_round_trip", &[&name], body.await);
 
     // Cleanup: the A and MX rrsets at the generated name, which nothing but this test wrote.
     let mut cleanup = Vec::new();
     for rtype in [RecordType::A, RecordType::MX] {
+        if !common::live::cleanup_may_send(&mut cleanup, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, &name, rtype, Expect::Any).await {
-            cleanup.push(format!("{rtype}: {e}"));
+            common::live::note(&e);
+            cleanup.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup("record_round_trip", &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -4316,9 +4342,16 @@ impl Run {
 /// A rate refusal: the run stops without another request.
 struct Stopped;
 
-/// True for a rate refusal.
+/// True for a rate refusal, which is also noted (`common::live::note`), so that the cleanup
+/// sends nothing after it.
 fn rate_refused<T>(result: &Result<T, Error>) -> bool {
-    matches!(result, Err(e) if e.kind() == ErrorKind::RateLimited)
+    match result {
+        Err(e) if e.kind() == ErrorKind::RateLimited => {
+            common::live::note(e);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Failed waits for the name servers after which the remaining questions are not asked.
@@ -5472,38 +5505,36 @@ async fn assumptions(run: Run) {
         let run = run.clone();
         async move {
             let mut notes = Notes::default();
-            let stopped = assumptions_steps(&run, &mut notes).await.is_err();
-            (notes, stopped)
+            // A rate refusal ends the items early (`Stopped`); it is noted (`rate_refused`), so
+            // `common::live::body_ended` keeps the cleanup from sending.
+            let _ = assumptions_steps(&run, &mut notes).await;
+            notes
         }
     })
     .await;
-    let stopped = matches!(&body, Ok((_, true)));
+    let body = common::live::body_ended(
+        TEST,
+        &names.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body,
+    );
     let mut left = Vec::new();
-    if stopped {
-        eprintln!(
-            "live: {TEST}: a rate refusal: no cleanup now, it would prolong the refusal; remove \
-             the names announced above once it has ended"
-        );
-        left.extend(
-            names
-                .iter()
-                .map(|(name, rtype)| format!("{name} {rtype}: not attempted after a rate refusal")),
-        );
-    } else {
-        for (name, rtype) in &names {
-            if let Err(e) = run
-                .client
-                .delete_rrset(&run.zone, name, *rtype, Expect::Any)
-                .await
-            {
-                left.push(format!("{name} {rtype}: {e}"));
-            }
+    for (name, rtype) in &names {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
+        if let Err(e) = run
+            .client
+            .delete_rrset(&run.zone, name, *rtype, Expect::Any)
+            .await
+        {
+            common::live::note(&e);
+            left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let notes = match body {
-        Ok((notes, _)) => notes,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Ok(notes) => notes,
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(

@@ -401,10 +401,14 @@ pub struct CaptureGuard {
     _default: DefaultGuard,
 }
 
+/// A function a [`LogCapture`] runs on every event it captures ([`LogCapture::install_with`]).
+type Hook = Arc<dyn Fn(&Captured) + Send + Sync>;
+
 /// Captures every `tracing` event and span, at every level, from every target.
 #[derive(Clone, Default)]
 pub struct LogCapture {
     entries: Arc<Mutex<Vec<Captured>>>,
+    hook: Option<Hook>,
 }
 
 /// A subscriber that is never anybody's default and only takes part in the interest of every
@@ -468,8 +472,23 @@ impl LogCapture {
     /// drops. Use it with a current-thread runtime, so that the code under test runs on this
     /// thread.
     pub fn install() -> (LogCapture, CaptureGuard) {
+        LogCapture::installed(LogCapture::default())
+    }
+
+    /// [`LogCapture::install`], and `hook` runs on every event once it is captured, inside the
+    /// code that emits it: a test acts at a point of the code under test that sends no request
+    /// it could see.
+    pub fn install_with(
+        hook: impl Fn(&Captured) + Send + Sync + 'static,
+    ) -> (LogCapture, CaptureGuard) {
+        LogCapture::installed(LogCapture {
+            hook: Some(Arc::new(hook)),
+            ..LogCapture::default()
+        })
+    }
+
+    fn installed(capture: LogCapture) -> (LogCapture, CaptureGuard) {
         pin_interest();
-        let capture = LogCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
         let default = tracing::subscriber::set_default(subscriber);
         // A "never" computed before the dispatchers above were registered, by a thread that
@@ -490,15 +509,21 @@ impl LogCapture {
     }
 
     fn push(&self, level: Level, target: &str, span: bool, fields: Fields) {
+        let captured = Captured {
+            level,
+            target: target.to_owned(),
+            span,
+            fields: fields.0,
+        };
         self.entries
             .lock()
             .expect("capture poisoned")
-            .push(Captured {
-                level,
-                target: target.to_owned(),
-                span,
-                fields: fields.0,
-            });
+            .push(captured.clone());
+        if let Some(hook) = &self.hook
+            && !span
+        {
+            hook(&captured);
+        }
     }
 }
 

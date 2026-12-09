@@ -125,7 +125,9 @@
 //!   accepted, listed and served as sent, so the client no longer keeps to the page's list. A
 //!   value with an escaped backslash (`0 issue "ca\\example.net"`) is accepted and listed as sent
 //!   but served as `"caexample.net"`, the backslash dropped, and a value outside ASCII is
-//!   refused (`400`, code 3), so neither is sent.
+//!   refused (`400`, code 3), so neither is sent. A CAA value with a backslash other than that
+//!   of `\"` that another writer stored is read as non-canonical: what is listed is not what is
+//!   served.
 //! - SVCB and HTTPS. The parameters the page names with the spelling of RFC 9460:
 //!   `mandatory`, `alpn`, `no-default-alpn`, `port`, `ipv4hint`, `ipv6hint`, and `ech` and the
 //!   numbered keys `keyN`. The page writes `alpn` unquoted (`alpn=h3,h3-29,h2`), and so does the
@@ -211,6 +213,12 @@ pub(super) const MAX_ELEMENT: usize = 1024;
 // the examples absolute with the trailing dot, fields described as "FQDN"; nothing on dotless
 // names or `@` inside values; the dotless ANAME section examples are absolute.
 pub(super) fn read_content(zone: &DomainName, rtype: RecordType, content: &str) -> RecordData {
+    // A CAA value with a backslash other than that of `\"`: listed as sent but served with the
+    // backslash dropped (module documentation, observed on 2026-12-07), so the listed text is
+    // not what the name servers serve. Read as non-canonical, as `write_content` refuses it.
+    if rtype == RecordType::CAA && content.replace("\\\"", "").contains('\\') {
+        return RecordData::non_canonical(content);
+    }
     if rtype == RecordType::TXT {
         return read_txt(content)
             .and_then(|value| value.to_data().ok())

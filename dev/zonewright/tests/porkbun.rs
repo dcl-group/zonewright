@@ -1787,14 +1787,15 @@ async fn porkbun_requests_are_paced() {
         start.elapsed()
     );
 
-    // 0: no spacing; four requests take far less than three intervals of 400 ms.
+    // 0: no spacing. The default (1000 ms) would space four requests by 3 s at least; the bound
+    // leaves a loaded machine room below that.
     let client = client_with(&mock, KEY, SECRET, &context());
     let start = std::time::Instant::now();
     for _ in 0..4 {
         client.check(&[]).await.unwrap();
     }
     assert!(
-        start.elapsed() < Duration::from_millis(1200),
+        start.elapsed() < Duration::from_millis(2500),
         "{:?}",
         start.elapsed()
     );
@@ -2660,6 +2661,14 @@ async fn porkbun_values_without_an_encoding_are_refused() {
         rr("www.example.org", RecordType::TXT, None, &["\"\""]),
         rr("www.example.org", RecordType::MX, None, &["10 192.0.2.1."]),
         rr("www.example.org", RecordType::NS, None, &["192.0.2.1."]),
+        // The root only in the observed null MX and SRV "no service".
+        rr("www.example.org", RecordType::MX, None, &["10 ."]),
+        rr(
+            "_sip._tcp.example.org",
+            RecordType::SRV,
+            None,
+            &["1 0 5060 ."],
+        ),
         rr(
             "www.example.org",
             RecordType::CNAME,
@@ -2969,6 +2978,9 @@ const LIVE_RAISED_TTL: u32 = 900;
 /// About 14 requests to the API and two questions to the name servers; with the client's
 /// spacing of one request a second about 35 seconds (the runs of 2026-12-06 and 2026-12-07,
 /// without it, took 19.5 s and 20.9 s).
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_porkbun_add_and_remove() {
@@ -3031,17 +3043,21 @@ async fn live_porkbun_add_and_remove() {
             .await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended("add_and_remove", &[&name], body.await);
     // Cleanup: exactly the values this test added, with the value operations.
     let mut cleanup = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut cleanup, &format!("{name} TXT")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            common::live::note(&e);
             cleanup.push(format!("{name} TXT: {e}"));
         }
     }
     common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -3057,6 +3073,9 @@ async fn live_porkbun_add_and_remove() {
 /// timeout of the metadata (600 s) covers. About 20 requests and four questions to the name
 /// servers; with the client's spacing of one request a second about 40 seconds when they serve
 /// each change at once (the run of 2026-12-07, without it, took 29.2 s).
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_porkbun_record_round_trip() {
@@ -3142,23 +3161,23 @@ async fn live_porkbun_record_round_trip() {
             served(&[]).await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended("record_round_trip", &[&name], body.await);
 
     // Cleanup: the A rrset at the generated name, which nothing but this test wrote.
-    let cleanup = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await;
-    let left: Vec<String> = cleanup
-        .as_ref()
-        .err()
-        .map(|e| format!("{name} A: {e}"))
-        .into_iter()
-        .collect();
+    let mut left = Vec::new();
+    if common::live::cleanup_may_send(&mut left, &format!("{name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
+            .await
+    {
+        common::live::note(&e);
+        left.push(format!("{name} A: {e}"));
+    }
     common::live::report_cleanup("record_round_trip", &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
-    assert!(cleanup.is_ok(), "cleanup failed: {cleanup:?}");
+    assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
 
 /// Where the requests of a run of the assumptions are recorded: the live request record
@@ -4834,19 +4853,27 @@ async fn live_porkbun_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test wrote at, all below its own random labels.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(
@@ -4863,7 +4890,6 @@ async fn live_porkbun_assumptions() {
 #[tokio::test]
 async fn porkbun_assumptions_steps_hold_against_the_mock() {
     let mock = PorkbunMock::start(Seed::standard()).await;
-    let ctx = context();
     let build = || {
         Arc::new(
             AnyProvider::from_json(
@@ -4876,7 +4902,9 @@ async fn porkbun_assumptions_steps_hold_against_the_mock() {
                 &SecretString::from(
                     serde_json::json!({"api_key": KEY, "secret_api_key": SECRET}).to_string(),
                 ),
-                &ctx,
+                // A context each, as two processes would have: the clients share no name
+                // locks, so the items of two clients at once race as in the live run.
+                &context(),
             )
             .unwrap(),
         )

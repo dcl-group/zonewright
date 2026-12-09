@@ -50,6 +50,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use reqwest::{Method, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -58,9 +60,10 @@ use serde_json::Value;
 use crate::error::Error;
 use crate::http::pager::{self, Page};
 use crate::http::url::UrlBuilder;
-use crate::http::{Endpoint, Http, RateGate, Request, Response};
+use crate::http::{Endpoint, Http, Request, Response};
 use crate::name::DomainName;
 use crate::redact::Detail;
+use crate::stop;
 
 /// The API's spelling of the TXT type.
 // Source: RRsets, field `type`: "RRset type (uppercase)".
@@ -152,30 +155,58 @@ pub(super) struct Api {
     writes: WriteGates,
 }
 
-/// The pacing of writes: one [`RateGate`] per domain, as the provider counts writes per domain
+/// The pacing of writes: one gate per domain, as the provider counts writes per domain
 /// (`config.rs`, `DEFAULT_WRITE_INTERVAL_MS`). A domain's gate is made at its first write and
 /// kept for the life of the client; there is one per domain the client has written to.
+///
+/// The operation's read comes before its write, so a wait at the gate would stand between the
+/// two and widen the window in which a writer outside this process loses its change from one
+/// round trip to the interval, or to a multiple of it when calls of the client queue. A write
+/// that had to wait therefore reads the rrset again after the wait and is sent only when it is
+/// as the operation read it (`Api::pace`); the gate records the write after that read, so writes
+/// stay spaced by the interval however long the read takes.
 struct WriteGates {
     /// Zero: no pacing.
     interval: Duration,
-    gates: Mutex<HashMap<DomainName, Arc<RateGate>>>,
+    /// When the last write to each domain passed its gate; callers queue on the lock in arrival
+    /// order and hold it until their write passes.
+    gates: Mutex<HashMap<DomainName, Arc<tokio::sync::Mutex<Option<Instant>>>>>,
 }
 
 impl WriteGates {
-    /// Waits until a write to `zone` may be sent. The wait is a safe point of a stop (design
-    /// section 3.9): a stop ends it with `Error::Stopped`, and nothing is sent.
-    async fn wait(&self, zone: &DomainName) -> Result<(), Error> {
-        if self.interval.is_zero() {
-            return Ok(());
+    fn gate(&self, zone: &DomainName) -> Arc<tokio::sync::Mutex<Option<Instant>>> {
+        let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
+        gates.entry(zone.clone()).or_default().clone()
+    }
+}
+
+/// What a paced write expects to find when it reads the rrset again after its wait.
+#[derive(Clone, Copy)]
+pub(super) enum Expected<'a> {
+    /// No rrset: the write creates it.
+    Absent,
+    /// The rrset as the operation read it.
+    Rrset(&'a Rrset),
+}
+
+impl Expected<'_> {
+    /// Whether `again`, the rrset read after the wait, is the one expected: the same type, TTL
+    /// and records, in any order.
+    fn holds(self, again: Option<&Rrset>) -> bool {
+        match (self, again) {
+            (Expected::Absent, None) => true,
+            (Expected::Rrset(first), Some(again)) => {
+                fn sorted(rrset: &Rrset) -> Vec<&str> {
+                    let mut records: Vec<&str> = rrset.records.iter().map(String::as_str).collect();
+                    records.sort_unstable();
+                    records
+                }
+                first.rtype == again.rtype
+                    && first.ttl == again.ttl
+                    && sorted(first) == sorted(again)
+            }
+            _ => false,
         }
-        let gate = {
-            let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
-            gates
-                .entry(zone.clone())
-                .or_insert_with(|| Arc::new(RateGate::new(self.interval)))
-                .clone()
-        };
-        gate.wait().await
     }
 }
 
@@ -352,7 +383,7 @@ impl Api {
         };
         let url = self.zone_url(zone).path("/rrsets/").build()?;
         let request = Request::new(Method::POST, url).json(&body)?;
-        self.writes.wait(zone).await?;
+        self.pace(zone, name, rtype, Expected::Absent).await?;
         let response = self.http.send(&request).await?;
         Ok(self.written(&response))
     }
@@ -372,13 +403,14 @@ impl Api {
         zone: &DomainName,
         name: &DomainName,
         rtype: &str,
+        prior: &Rrset,
         ttl: u32,
         records: &[String],
     ) -> Result<Written, Error> {
         let url = self.rrset_url(zone, subname(zone, name)?, rtype)?;
         let body = RrsetChange { ttl, records };
         let request = Request::new(Method::PATCH, url).json(&body)?;
-        self.writes.wait(zone).await?;
+        self.pace(zone, name, rtype, Expected::Rrset(prior)).await?;
         let response = self.http.send(&request).await?;
         Ok(self.written(&response))
     }
@@ -393,12 +425,49 @@ impl Api {
         zone: &DomainName,
         name: &DomainName,
         rtype: &str,
+        prior: &Rrset,
     ) -> Result<Written, Error> {
         let url = self.rrset_url(zone, subname(zone, name)?, rtype)?;
         let request = Request::new(Method::DELETE, url);
-        self.writes.wait(zone).await?;
+        self.pace(zone, name, rtype, Expected::Rrset(prior)).await?;
         let response = self.http.send(&request).await?;
         Ok(self.written(&response))
+    }
+
+    /// Waits until a write of `name` and `rtype` to `zone` may be sent (`WriteGates`). When the
+    /// gate made it wait, the rrset is read again and the write goes ahead only when it is as
+    /// `expected`; otherwise the result is `Error::Conflict` and nothing is written, as when a
+    /// conditional write is refused (design section 3.5). A write that did not wait follows the
+    /// operation's read by one round trip, as without pacing, and is not read again. The waits,
+    /// for writes of other calls queued ahead and for the interval, are safe points of a stop
+    /// (design section 3.9): a stop ends them with `Error::Stopped`, and nothing is sent.
+    async fn pace(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: &str,
+        expected: Expected<'_>,
+    ) -> Result<(), Error> {
+        if self.writes.interval.is_zero() {
+            return Ok(());
+        }
+        let gate = self.writes.gate(zone);
+        let mut last = stop::interruptible(stop::at::PACING, gate.lock()).await?;
+        let next = last.and_then(|previous| previous.checked_add(self.writes.interval));
+        if let Some(next) = next.filter(|next| *next > Instant::now()) {
+            stop::interruptible(stop::at::PACING, tokio::time::sleep_until(next)).await?;
+            let again = self.rrset(zone, name, rtype).await?;
+            if !expected.holds(again.as_ref()) {
+                return Err(Error::Conflict {
+                    detail: Detail::constant(
+                        "the rrset changed while the write waited for the pacing of writes",
+                    ),
+                    maybe_applied: false,
+                });
+            }
+        }
+        *last = Some(Instant::now());
+        Ok(())
     }
 
     fn domains_url(&self) -> UrlBuilder {

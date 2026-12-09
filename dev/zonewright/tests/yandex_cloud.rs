@@ -3581,6 +3581,49 @@ async fn yandex_cloud_record_level_value_limit() {
     assert_eq!(stored(&mock, REC, "A").len(), 100);
 }
 
+/// A CAA value with an escaped backslash that another writer stored is listed as sent but served
+/// without the backslash (observed on 2026-12-07, modeled by the mock): it is read as
+/// non-canonical, not as the canonical value no name server serves, and asking for that
+/// canonical value is not `Unchanged`. An escaped quote alone is read as canonical.
+#[tokio::test]
+async fn yandex_cloud_reads_a_caa_backslash_as_non_canonical() {
+    for stored in [
+        "0 issue \"ca\\\\example.net\"",
+        "0 issue \"ca.example.net; account=\\\"x\\\\\\\"\"",
+    ] {
+        let (mock, client) = setup().await;
+        mock.control()
+            .insert_rrset(ZONE, REC, "CAA", "600", &[stored]);
+        let read = client
+            .get_rrset(&zone(), &dn(REC), RecordType::CAA)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.records().len(), 1, "{stored}");
+        assert!(!read.records()[0].is_canonical(), "{stored}");
+        assert_eq!(read.records()[0].as_str(), stored);
+        let listing = client.list_rrsets(&zone()).await.unwrap();
+        assert!(listing.rrsets.contains(&read), "{stored}");
+        let wanted = rrset(REC, RecordType::CAA, None, &[stored]);
+        let e = client
+            .set_rrset(&zone(), &wanted, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{stored}: {e:?}");
+        assert_eq!(writes(&mock), 0, "{stored}");
+    }
+    let (mock, client) = setup().await;
+    let quoted = "0 issue \"ca.example.net; account=\\\"x\\\"\"";
+    mock.control()
+        .insert_rrset(ZONE, REC, "CAA", "600", &[quoted]);
+    let read = client
+        .get_rrset(&zone(), &dn(REC), RecordType::CAA)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.records()[0].is_canonical());
+}
+
 /// Values whose form neither a source nor an observation establishes are not sent (an escape
 /// outside TXT and the CAA quote, a data element over 1024 characters, an SVCB value that needs
 /// quotes); what the probe of 2026-12-07 saw stored and served is sent (a CAA tag the page does
@@ -4176,6 +4219,9 @@ fn random_u64() -> u64 {
 /// on its own context then races the first on a fresh name, so that the strict call's refusal
 /// of a stale write is observed. The record-level round trip is
 /// `live_yandex_cloud_record_round_trip`.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_yandex_cloud_add_and_remove() {
@@ -4207,9 +4253,13 @@ async fn live_yandex_cloud_add_and_remove() {
     ];
 
     common::live::announce("add_and_remove", &[&name, &probe]);
+    // The client of the second writer in the probe at the end of the body.
+    let other_ctx = Context::new(zonewright::ContextOptions::default()).unwrap();
+    let second = build(&other_ctx);
     let body = {
         let (client, zone, name, values) =
             (client.clone(), zone.clone(), name.clone(), values.clone());
+        let (probe, probe_values) = (probe.clone(), probe_values.clone());
         tokio::spawn(async move {
             let report = client.check([&zone]).await.unwrap();
             assert!(report.zones[0].found, "{report:?}");
@@ -4293,68 +4343,56 @@ async fn live_yandex_cloud_add_and_remove() {
                 Dns::Exact(vec![]),
             )
             .await;
-        })
-    };
-    let mut outcome = body.await;
 
-    if outcome.is_ok() {
-        // Two clients on separate contexts add to a fresh name at once: both read "no set", and
-        // the strict call refuses the second create. Neither value may be lost.
-        let other_ctx = Context::new(zonewright::ContextOptions::default()).unwrap();
-        let second = build(&other_ctx);
-        let (a, b) = tokio::join!(
-            client.add_txt_value(&zone, &probe, &probe_values[0], None),
-            second.add_txt_value(&zone, &probe, &probe_values[1], None),
-        );
-        eprintln!("strict-call probe: {a:?} / {b:?}");
-        let probe_body = tokio::spawn({
-            let (client, zone, probe, probe_values) = (
-                client.clone(),
-                zone.clone(),
-                probe.clone(),
-                probe_values.clone(),
+            // Two clients on separate contexts add to a fresh name at once: both read "no set",
+            // and the strict call refuses the second create. Neither value may be lost.
+            common::live::stop_if_rate_refused("add_and_remove");
+            let (a, b) = tokio::join!(
+                client.add_txt_value(&zone, &probe, &probe_values[0], None),
+                second.add_txt_value(&zone, &probe, &probe_values[1], None),
             );
-            async move {
-                for result in [&a, &b] {
-                    if let Err(e) = result {
-                        assert_eq!(e.kind(), ErrorKind::Conflict, "{e:?}");
-                    }
+            eprintln!("strict-call probe: {a:?} / {b:?}");
+            for result in [&a, &b] {
+                if let Err(e) = result {
+                    common::live::note(e);
+                    assert_eq!(e.kind(), ErrorKind::Conflict, "{e:?}");
                 }
-                for value in &probe_values {
+            }
+            for value in &probe_values {
+                client
+                    .add_txt_value(&zone, &probe, value, None)
+                    .await
+                    .unwrap();
+            }
+            for value in &probe_values {
+                assert_eq!(
                     client
                         .add_txt_value(&zone, &probe, value, None)
                         .await
-                        .unwrap();
-                }
-                for value in &probe_values {
-                    assert_eq!(
-                        client
-                            .add_txt_value(&zone, &probe, value, None)
-                            .await
-                            .unwrap(),
-                        AddOutcome::AlreadyPresent
-                    );
-                }
+                        .unwrap(),
+                    AddOutcome::AlreadyPresent
+                );
             }
-        });
-        outcome = probe_body.await;
-    }
+        })
+    };
+    let outcome = common::live::body_ended("add_and_remove", &[&name, &probe], body.await);
 
     // Cleanup: exactly the values this test added, with the value operations.
     let mut cleanup = Vec::new();
-    for value in &values {
-        if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
-            cleanup.push(format!("{e}"));
-        }
-    }
-    for value in &probe_values {
-        if let Err(e) = client.remove_txt_value(&zone, &probe, value).await {
-            cleanup.push(format!("{e}"));
+    for (at, list) in [(&name, &values), (&probe, &probe_values)] {
+        for value in list {
+            if !common::live::cleanup_may_send(&mut cleanup, &format!("{at} TXT {value:?}")) {
+                continue;
+            }
+            if let Err(e) = client.remove_txt_value(&zone, at, value).await {
+                common::live::note(&e);
+                cleanup.push(format!("{at} TXT {value:?}: {e}"));
+            }
         }
     }
     common::live::report_cleanup("add_and_remove", &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -4374,6 +4412,9 @@ async fn live_yandex_cloud_add_and_remove() {
 /// at once and a removed one after about 6 s, so a run takes about a minute. Whatever the body
 /// left is deleted afterwards, also when it failed, and only while the set holds nothing but
 /// what the test wrote.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_yandex_cloud_record_round_trip() {
@@ -4392,7 +4433,7 @@ async fn live_yandex_cloud_record_round_trip() {
         .unwrap(),
     );
     let tag = random_u64();
-    let outcome: Result<(), tokio::task::JoinError>;
+    let outcome: Result<(), Box<dyn std::any::Any + Send>>;
     let cname_name = zone.prepend(&format!("_zw-live-{tag:016x}-cn")).unwrap();
     let cname_set = RrSet::new(
         cname_name.clone(),
@@ -4651,7 +4692,11 @@ async fn live_yandex_cloud_record_round_trip() {
                 }
             }
         });
-        outcome = record_body.await;
+        outcome = common::live::body_ended(
+            "record_round_trip",
+            &[&records, &cname_name],
+            record_body.await,
+        );
     }
 
     let mut cleanup = Vec::new();
@@ -4661,21 +4706,28 @@ async fn live_yandex_cloud_record_round_trip() {
         (RecordType::TXT, txt_set.records().to_vec()),
         (RecordType::HTTPS, https_set.records().to_vec()),
     ] {
+        let what = format!("{records} {rtype}");
+        if !common::live::cleanup_may_send(&mut cleanup, &what) {
+            continue;
+        }
         match client.get_rrset(&zone, &records, rtype).await {
             Ok(Some(current)) => {
-                if current.records().iter().all(|r| ours.contains(r)) {
-                    if let Err(e) = client
+                if !current.records().iter().all(|r| ours.contains(r)) {
+                    cleanup.push(format!("{rtype} at the test's name holds foreign records"));
+                } else if common::live::cleanup_may_send(&mut cleanup, &what)
+                    && let Err(e) = client
                         .delete_rrset(&zone, &records, rtype, Expect::Matches(&current))
                         .await
-                    {
-                        cleanup.push(format!("{e}"));
-                    }
-                } else {
-                    cleanup.push(format!("{rtype} at the test's name holds foreign records"));
+                {
+                    common::live::note(&e);
+                    cleanup.push(format!("{what}: {e}"));
                 }
             }
             Ok(None) => {}
-            Err(e) => cleanup.push(format!("{e}")),
+            Err(e) => {
+                common::live::note(&e);
+                cleanup.push(format!("{what}: {e}"));
+            }
         }
     }
     // The CNAME the test wrote, also if the API returned its target in a spelling the client
@@ -4687,30 +4739,43 @@ async fn live_yandex_cloud_record_round_trip() {
                     .ok()
                     .is_some_and(|data| cname_set.records().contains(&data)))
     };
-    match client
-        .get_rrset(&zone, &cname_name, RecordType::CNAME)
-        .await
-    {
-        Ok(Some(current)) if current.records().iter().all(our_cname) => {
-            if let Err(e) = client
-                .delete_rrset(
-                    &zone,
-                    &cname_name,
-                    RecordType::CNAME,
-                    Expect::Matches(&current),
-                )
-                .await
+    let what = format!("{cname_name} CNAME");
+    let read = if common::live::cleanup_may_send(&mut cleanup, &what) {
+        client
+            .get_rrset(&zone, &cname_name, RecordType::CNAME)
+            .await
+            .map(Some)
+    } else {
+        Ok(None)
+    };
+    match read {
+        Ok(Some(Some(current))) if current.records().iter().all(our_cname) => {
+            if common::live::cleanup_may_send(&mut cleanup, &what)
+                && let Err(e) = client
+                    .delete_rrset(
+                        &zone,
+                        &cname_name,
+                        RecordType::CNAME,
+                        Expect::Matches(&current),
+                    )
+                    .await
             {
-                cleanup.push(format!("{e}"));
+                common::live::note(&e);
+                cleanup.push(format!("{what}: {e}"));
             }
         }
-        Ok(Some(_)) => cleanup.push("the CNAME at the test's name holds foreign data".into()),
-        Ok(None) => {}
-        Err(e) => cleanup.push(format!("{e}")),
+        Ok(Some(Some(_))) => {
+            cleanup.push("the CNAME at the test's name holds foreign data".into());
+        }
+        Ok(Some(None) | None) => {}
+        Err(e) => {
+            common::live::note(&e);
+            cleanup.push(format!("{what}: {e}"));
+        }
     }
     common::live::report_cleanup("record_round_trip", &cleanup);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(cleanup.is_empty(), "cleanup failed: {cleanup:?}");
 }
@@ -6413,6 +6478,9 @@ async fn assumptions_steps(
 /// at once and a removed one after about 6 s, so the run should take about 5 minutes, and the
 /// experiment up to 10 minutes more. Everything it created is deleted afterwards by name and
 /// type, also when a step failed; it touches nothing else.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_yandex_cloud_assumptions() {
@@ -6437,19 +6505,27 @@ async fn live_yandex_cloud_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test wrote at, all below its own random labels.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(
@@ -6657,6 +6733,9 @@ async fn live_yandex_cloud_foreign_forms() {
 ///
 /// About 20 requests and 4 questions to the name servers; under a minute. Whatever it wrote is
 /// deleted afterwards, also when it failed.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 // The output of a live run is its record.
@@ -6790,20 +6869,25 @@ async fn live_yandex_cloud_zone_ids() {
             assert!(!report.zones[0].found, "{report:?}");
         }
     });
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&value_name, &a_name], body.await);
     let mut left = Vec::new();
-    if let Err(e) = client.remove_txt_value(&zone, &value_name, &value).await {
+    if common::live::cleanup_may_send(&mut left, &format!("{value_name} TXT"))
+        && let Err(e) = client.remove_txt_value(&zone, &value_name, &value).await
+    {
+        common::live::note(&e);
         left.push(format!("{value_name} TXT: {e}"));
     }
-    if let Err(e) = client
-        .delete_rrset(&zone, &a_name, RecordType::A, Expect::Any)
-        .await
+    if common::live::cleanup_may_send(&mut left, &format!("{a_name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &a_name, RecordType::A, Expect::Any)
+            .await
     {
+        common::live::note(&e);
         left.push(format!("{a_name} A: {e}"));
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }

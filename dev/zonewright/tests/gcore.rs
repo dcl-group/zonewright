@@ -497,6 +497,9 @@ async fn live_gcore_add_and_remove() {
 /// back with the records as they were, the name servers; delete, a read at once, the name
 /// servers. About 20 requests and 4 waits at the name servers (seconds each, at most 360 s).
 /// The cleanup deletes that rrset, the only one the test wrote, also when the body failed.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_gcore_record_round_trip() {
@@ -622,18 +625,19 @@ async fn live_gcore_record_round_trip() {
         })
         .await
     };
-    let cleanup = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await;
-    let left: Vec<String> = cleanup
-        .as_ref()
-        .err()
-        .map(|e| format!("{name} A: {e}"))
-        .into_iter()
-        .collect();
+    let body = common::live::body_ended(TEST, &[&name], body);
+    let mut left = Vec::new();
+    if common::live::cleanup_may_send(&mut left, &format!("{name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
+            .await
+    {
+        common::live::note(&e);
+        left.push(format!("{name} A: {e}"));
+    }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -656,6 +660,9 @@ async fn live_gcore_record_round_trip() {
 ///
 /// About 30 requests and up to 8 waits at the name servers. Everything it created is deleted
 /// afterwards by name and type, also when a step failed.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_gcore_probes() {
@@ -825,15 +832,24 @@ async fn live_gcore_probes() {
         })
         .await
     };
+    let body = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body,
+    );
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -2247,6 +2263,9 @@ async fn assumptions_steps(
 /// add up to 600 s. Expected duration 3 to 6 minutes without the experiment's waits.
 /// Everything it created is deleted afterwards by name and type, also when a step failed; it
 /// touches nothing else.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_gcore_assumptions() {
@@ -2267,19 +2286,27 @@ async fn live_gcore_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &created.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test wrote at, all below its own random labels.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(
@@ -2307,7 +2334,6 @@ async fn gcore_assumptions_steps_hold_against_the_mock() {
             serde_json::json!(["ns2.example.net"]),
         ],
     );
-    let ctx = common::context();
     let build = || {
         Arc::new(
             AnyProvider::from_json(
@@ -2316,7 +2342,9 @@ async fn gcore_assumptions_steps_hold_against_the_mock() {
                 &SecretString::from(
                     serde_json::json!({ "api_token": "test-only-token" }).to_string(),
                 ),
-                &ctx,
+                // A context each, as two processes would have: the clients share no name
+                // locks, so the items of two clients at once race as in the live run.
+                &common::context(),
             )
             .unwrap(),
         )

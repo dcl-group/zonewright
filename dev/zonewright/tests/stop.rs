@@ -26,7 +26,7 @@ mod cloudflare {
     use zonewright_mock::Fault;
     use zonewright_mock::cloudflare::{CloudflareMock, Seed};
 
-    use super::common::stop::{Allowed, completes_from, fire_on, judge};
+    use super::common::stop::{Allowed, completes_from, fire_on, judge, with_rising_deadline};
     use super::common::{capped_context, dn};
 
     const NAME: &str = "_acme-challenge.example.org";
@@ -153,6 +153,9 @@ mod cloudflare {
     }
 
     /// A deadline ends a read that takes too long, at the deadline, with the cause `Deadline`.
+    /// The mock holds the first request for an hour, so the deadline cannot come after its
+    /// answer; a deadline that came before the request was sent is retried longer
+    /// (`with_rising_deadline`).
     #[tokio::test]
     async fn cloudflare_a_deadline_ends_a_slow_read() {
         // A stop that fires while the read is at the provider (the mock fires it before it
@@ -176,27 +179,32 @@ mod cloudflare {
         assert!(!e.maybe_applied());
         assert_eq!(mock.log().len(), 1);
 
-        // A deadline ends a read the provider holds back for an hour. Where the host is slow
-        // enough that the deadline passes before the read is sent, the call ends before it,
-        // which is as correct: at most the one read reached the provider, and nothing more.
-        let (mock, client) = setup().await;
-        mock.faults()
-            .push(Fault::any().delay(Duration::from_secs(3600)));
-        let started = Instant::now();
-        let e = Stoppable::new(&client, StopSignal::after(Duration::from_millis(300)))
-            .add_txt_value(
-                &dn("example.org"),
-                &dn(NAME),
-                &Txt::new("ours").unwrap(),
-                None,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Stopped);
-        assert_eq!(e.stop_cause(), Some(StopCause::Deadline));
-        assert!(!e.maybe_applied());
-        assert!(started.elapsed() < Duration::from_secs(60));
-        assert!(mock.log().len() <= 1);
+        // A deadline ends a read the provider holds back for an hour.
+        let deadlines = [300, 1000, 5000, 20_000].map(Duration::from_millis);
+        with_rising_deadline("cloudflare slow read", &deadlines, |deadline| async move {
+            let (mock, client) = setup().await;
+            mock.faults()
+                .push(Fault::any().delay(Duration::from_secs(3600)));
+            let started = Instant::now();
+            let e = Stoppable::new(&client, StopSignal::after(deadline))
+                .add_txt_value(
+                    &dn("example.org"),
+                    &dn(NAME),
+                    &Txt::new("ours").unwrap(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Stopped);
+            assert_eq!(e.stop_cause(), Some(StopCause::Deadline));
+            assert!(!e.maybe_applied());
+            assert!(started.elapsed() < Duration::from_secs(60));
+            // The read in flight, or nothing sent yet.
+            let sent = mock.log().len();
+            assert!(sent <= 1, "{:?}", mock.log().entries());
+            sent == 1 && e.detail().unwrap().as_str().contains("only reads")
+        })
+        .await;
     }
 }
 
@@ -316,8 +324,10 @@ mod desec {
 mod route53 {
     use secrecy::SecretString;
     use zonewright::providers::route53::{Route53, Route53Config, Route53Credentials};
-    use zonewright::{AddOutcome, ErrorKind, Provider, StopSignal, Stoppable, Txt};
+    use zonewright::{AddOutcome, ErrorKind, Provider, StopCause, StopSignal, Stoppable, Txt};
     use zonewright_mock::route53::{Route53Mock, Seed};
+
+    use super::common::echo::LogCapture;
 
     use super::common::stop::{Allowed, completes_from, fire_on, judge};
     use super::common::{capped_context, dn};
@@ -343,12 +353,16 @@ mod route53 {
         (mock, client)
     }
 
-    /// A deadline that passes while the client waits between two looks at the accepted change
-    /// ends the wait at once: `Stopped` in the wait, with `maybe_applied` true, long before the
-    /// next look (the review of 2026-12-08: the request-by-request matrix below never fires
-    /// during a wait).
+    /// A stop that fires while the client waits between two looks at the accepted change ends
+    /// the wait at once: `Stopped` in the wait, with `maybe_applied` true, before the next look
+    /// (the review of 2026-12-08: the request-by-request matrix below never fires during a
+    /// wait). The stop fires after the first look has been answered, however long the requests
+    /// before it took: the transport's event of that look, emitted in the call, spawns the task
+    /// that fires it, and on this current-thread runtime that task runs only when the call
+    /// yields, which after the look it first does in the wait.
     #[tokio::test]
-    async fn route53_a_deadline_ends_the_wait_between_two_looks() {
+    async fn route53_a_stop_ends_the_wait_between_two_looks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let seed = Seed::standard();
         let secret = seed.secret_access_key.clone();
         let mock = Route53Mock::start(seed.clone()).await;
@@ -362,19 +376,29 @@ mod route53 {
         )
         .unwrap();
         mock.control().set_pending_polls(5);
-        let started = std::time::Instant::now();
-        let e = Stoppable::new(
-            &client,
-            StopSignal::after(std::time::Duration::from_millis(1500)),
-        )
-        .add_txt_value(
-            &dn("example.org"),
-            &dn(NAME),
-            &Txt::new("ours").unwrap(),
-            None,
-        )
-        .await
-        .unwrap_err();
+        let stop = StopSignal::new();
+        let fire = stop.clone();
+        let armed = AtomicBool::new(true);
+        let (_capture, _guard) = LogCapture::install_with(move |event| {
+            if event.target == "zonewright::http"
+                && event.field("method") == Some("GET")
+                && event.field("path").is_some_and(|p| p.contains("/change/"))
+                && event.field("status").is_some()
+                && armed.swap(false, Ordering::SeqCst)
+            {
+                let fire = fire.clone();
+                tokio::spawn(async move { fire.stop() });
+            }
+        });
+        let e = Stoppable::new(&client, stop.clone())
+            .add_txt_value(
+                &dn("example.org"),
+                &dn(NAME),
+                &Txt::new("ours").unwrap(),
+                None,
+            )
+            .await
+            .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Stopped, "{e:?}");
         assert!(
             e.detail()
@@ -383,12 +407,10 @@ mod route53 {
                 .contains("waiting for the provider's operation"),
             "{e:?}"
         );
+        assert_eq!(e.stop_cause(), Some(StopCause::Signal));
         assert!(e.maybe_applied());
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(4),
-            "{:?}",
-            started.elapsed()
-        );
+        // One look only: the wait after it did not run out.
+        assert_eq!(mock.log().count(Some("GET"), "/2013-04-01/change/*"), 1);
         assert_eq!(mock.control().txt_values(NAME), ["ours"]);
     }
 
@@ -457,7 +479,7 @@ mod ovh {
     use zonewright_mock::Fault;
     use zonewright_mock::ovh::{OvhMock, Seed};
 
-    use super::common::stop::fire_on;
+    use super::common::stop::{fire_on, with_rising_deadline};
     use super::common::{capped_context, dn};
 
     const ZONE: &str = "example.org";
@@ -677,30 +699,29 @@ mod ovh {
     /// With a grace period, a stop whose record write ends after the grace period has passed
     /// sends no refresh: the call returns `Stopped` with `unsettled` true, the change stored and
     /// not published. The client's next operation in the zone publishes it.
-    ///
-    /// The stop fires when the write arrives at the mock, which answers 300 ms later: the grace
-    /// period of 100 ms has passed when the answer is read, however slow the machine. (A
-    /// deadline of 300 ms from the start fired before the write under load, and the call stopped
-    /// at its first read.)
     #[tokio::test]
     async fn ovh_a_grace_period_cuts_the_refresh_and_says_unsettled() {
         let (mock, client) = setup().await;
+        // The stop fires when the record write arrives at the mock, so it lands on the write
+        // however long the reads before it take; the grace period of 100 ms ends before the
+        // write is answered 800 ms later. The predicate is the fault's first step on a request:
+        // it runs on arrival, before the delay.
         let stop = StopSignal::new().with_grace(Duration::from_millis(100));
         let fire = stop.clone();
         mock.faults().push(
             Fault::on("POST", RECORDS)
-                .run(move || {
+                .when(move |_| {
                     fire.stop();
-                    // Holds the answer, and with it the test's runtime, which the client and the
-                    // mock share: when the client reads the answer, the grace period has passed.
-                    std::thread::sleep(Duration::from_millis(300));
+                    true
                 })
+                .delay(Duration::from_millis(800))
                 .pass(),
         );
-        let e = Stoppable::new(&client, stop)
+        let e = Stoppable::new(&client, stop.clone())
             .add_txt_value(&dn(ZONE), &dn(NAME), &Txt::new("ours").unwrap(), None)
             .await
             .unwrap_err();
+        assert!(stop.is_stopped(), "the write never arrived: {e:?}");
         assert!(
             matches!(
                 e,
@@ -733,9 +754,17 @@ mod ovh {
     }
 
     /// The pause before a record that is not readable yet is read again is a safe point: a
-    /// deadline ends it, and nothing is sent after.
+    /// deadline ends it, and nothing is sent after. A deadline that fired before the pause, on
+    /// a request on the way to it, is retried longer (`with_rising_deadline`); the pause lasts a
+    /// minute, longer than any of the deadlines.
     #[tokio::test]
     async fn ovh_a_stop_ends_the_read_pause() {
+        let deadlines = [300, 1000, 5000, 20_000].map(Duration::from_millis);
+        with_rising_deadline("ovh read pause", &deadlines, ovh_read_pause).await;
+    }
+
+    /// One attempt of `ovh_a_stop_ends_the_read_pause`: whether the deadline ended the pause.
+    async fn ovh_read_pause(deadline: Duration) -> bool {
         let mock = OvhMock::start(Seed::standard()).await;
         let mut config = OvhConfig::new("test-only-ak".to_owned());
         config.base_url = Some(mock.base_url());
@@ -756,21 +785,22 @@ mod ovh {
             .unwrap();
         let sent = mock.log().len();
         let started = Instant::now();
-        // The three requests before the pause take far less than the deadline, also on a loaded
-        // machine (300 ms did not suffice there); the pause takes a minute.
-        let e = Stoppable::new(&client, StopSignal::after(Duration::from_secs(5)))
+        let e = Stoppable::new(&client, StopSignal::after(deadline))
             .get_rrset(&dn(ZONE), &dn(NAME), RecordType::TXT)
             .await
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Stopped, "{e:?}");
         assert_eq!(e.stop_cause(), Some(StopCause::Deadline));
-        assert!(e.detail().unwrap().as_str().contains("pause"), "{e}");
         assert!(!e.maybe_applied());
         assert!(started.elapsed() < Duration::from_secs(30));
+        if !e.detail().unwrap().as_str().contains("pause") {
+            return false;
+        }
         // The listing, the read answered `404`, the new listing; then the pause.
         let log = mock.log();
         assert_eq!(log.len(), sent + 3, "{:?}", log.entries());
         assert_eq!(log.count(Some("GET"), RECORD), 1);
+        true
     }
 }
 
@@ -879,26 +909,31 @@ mod timeweb_cloud {
     /// With a grace period that passes while the subdomain is being added, the create is not
     /// sent: the call returns `Stopped`, saying that it may have changed something, and the
     /// subdomain stays without the record, as after a failed create; a repeat creates it.
-    ///
-    /// The stop fires when the subdomain's request arrives at the mock, which answers 300 ms
-    /// later, past the grace period of 100 ms however slow the machine. (A deadline of 300 ms
-    /// from the start fired before that request under load.)
     #[tokio::test]
     async fn timeweb_cloud_a_grace_period_ends_the_section_before_the_create() {
         let (mock, client) = setup().await;
+        // The stop fires when the subdomain's request arrives at the mock, so it lands on that
+        // request however long the reads before it take; the grace period of 100 ms ends
+        // before it is answered 800 ms later. The predicate is the fault's first step on a
+        // request: it runs on arrival, before the delay.
         let stop = StopSignal::new().with_grace(Duration::from_millis(100));
         let fire = stop.clone();
         mock.faults().push(
             Fault::on("POST", ADD_SUBDOMAIN)
-                .run(move || {
+                .when(move |_| {
                     fire.stop();
-                    // Holds the answer, and with it the test's runtime, which the client and the
-                    // mock share: when the client reads the answer, the grace period has passed.
-                    std::thread::sleep(Duration::from_millis(300));
+                    true
                 })
+                .delay(Duration::from_millis(800))
                 .pass(),
         );
-        let e = add(&Stoppable::new(&client, stop)).await.unwrap_err();
+        let e = add(&Stoppable::new(&client, stop.clone()))
+            .await
+            .unwrap_err();
+        assert!(
+            stop.is_stopped(),
+            "the subdomain's request never arrived: {e:?}"
+        );
         assert!(
             matches!(
                 e,
@@ -929,7 +964,7 @@ mod timeweb_cloud {
 
 #[cfg(feature = "acme_dns")]
 mod acme_dns {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use secrecy::SecretString;
     use zonewright::providers::acme_dns::{AcmeDns, AcmeDnsConfig, AcmeDnsCredentials};
@@ -939,7 +974,7 @@ mod acme_dns {
     use zonewright_mock::Fault;
     use zonewright_mock::acme_dns::{AcmeDnsMock, Seed};
 
-    use super::common::stop::fire_on;
+    use super::common::stop::{fire_on, with_rising_deadline};
     use super::common::{capped_context, dn};
 
     const ZONE: &str = "auth.example.org";
@@ -988,43 +1023,52 @@ mod acme_dns {
         assert_eq!(e.kind(), ErrorKind::Stopped);
         assert!(!e.maybe_applied());
         assert_eq!(updates(&mock), 0);
-
-        // The next send to the name waits out the pace (1.1 s after the send before it,
-        // `acme_dns::state::PACE`); a deadline of 200 ms ends the wait. The deadline lands in
-        // the wait only when the stopped call starts less than 900 ms after the send before it
-        // began, which a loaded host may not give: the send is repeated, at a new character,
-        // until it does, so that the outcome does not depend on the host's load.
-        let deadline = Duration::from_millis(200);
-        let mut sent = 0;
-        for c in ['a', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] {
-            let began = Instant::now();
-            assert_eq!(add(&mock, &client, c).await.unwrap(), AddOutcome::Accepted);
-            sent += 1;
-            assert_eq!(updates(&mock), sent);
-            let view = Stoppable::new(&client, StopSignal::after(deadline));
-            if began.elapsed() + deadline >= Duration::from_millis(1100) {
-                continue;
-            }
-            let e = add(&mock, &view, 'b').await.unwrap_err();
-            assert_eq!(e.kind(), ErrorKind::Stopped);
-            assert_eq!(e.stop_cause(), Some(StopCause::Deadline));
-            assert!(e.detail().unwrap().as_str().contains("pacing"), "{e}");
-            assert!(!e.maybe_applied());
-            assert_eq!(updates(&mock), sent);
-            break;
-        }
-        assert!(
-            sent < 8,
-            "the host never let a call start within 900 ms of a send"
+        assert_eq!(
+            add(&mock, &client, 'a').await.unwrap(),
+            AddOutcome::Accepted
         );
+        assert_eq!(updates(&mock), 1);
+
+        // The next send to the name waits out the pace (1.1 s); a deadline ends the wait. A
+        // deadline that fired before the call reached the wait is retried longer, one that
+        // came after the wait had run out (the call then sends) shorter ones did not reach
+        // (`with_rising_deadline`).
+        let deadlines = [200, 400, 700].map(Duration::from_millis);
+        with_rising_deadline("acme-dns pace", &deadlines, acme_dns_pace).await;
+    }
+
+    /// One attempt of the pace part of `acme_dns_a_stop_before_the_send_sends_nothing`: whether
+    /// the deadline ended the wait for the pace.
+    async fn acme_dns_pace(deadline: Duration) -> bool {
+        let (mock, client) = setup().await;
+        assert_eq!(
+            add(&mock, &client, 'a').await.unwrap(),
+            AddOutcome::Accepted
+        );
+        let result = add(
+            &mock,
+            &Stoppable::new(&client, StopSignal::after(deadline)),
+            'b',
+        )
+        .await;
+        let Err(e) = result else {
+            // The wait ran out before the deadline: the value was sent.
+            assert_eq!(updates(&mock), 2);
+            return false;
+        };
+        assert_eq!(e.kind(), ErrorKind::Stopped);
+        assert_eq!(e.stop_cause(), Some(StopCause::Deadline));
+        assert!(!e.maybe_applied());
+        assert_eq!(updates(&mock), 1);
         // The memory holds no send of the stopped call: the repeat is sent.
         assert_eq!(
             add(&mock, &client, 'b').await.unwrap(),
             AddOutcome::Accepted
         );
-        assert_eq!(updates(&mock), sent + 1);
+        assert_eq!(updates(&mock), 2);
         let subdomain = mock.control().subdomain(0);
         assert!(mock.control().values(&subdomain).contains(&"b".repeat(43)));
+        e.detail().unwrap().as_str().contains("pacing")
     }
 
     /// A stop with the send in flight is inside the settling section: the call completes with

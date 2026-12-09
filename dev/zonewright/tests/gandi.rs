@@ -2541,18 +2541,6 @@ fn live_questions(test: &str, sets: &[RrSet], absent: bool) -> Vec<Asked> {
     asked
 }
 
-/// After a rate refusal: prints the names a test announced, for removal once the refusal has
-/// ended, and sends nothing (TESTING_PROVIDERS.md, section 4, rule 5).
-fn live_rate_refused(test: &str, names: &[&DomainName]) {
-    eprintln!(
-        "live: {test}: RATE REFUSED: no further request is sent, the cleanup included; remove \
-         these names by hand once the refusal has ended:"
-    );
-    for name in names {
-        eprintln!("live: {test}:   {name}");
-    }
-}
-
 /// The connection check and the listings; writes nothing (`common::live::read_only`).
 ///
 /// Requests: the domain listing's first page and one domain read (the check), the domain listing
@@ -2578,6 +2566,9 @@ async fn live_gandi_read_only() {
 /// duration: under a minute plus the two waits (an estimate). Leaves nothing behind: the cleanup
 /// removes exactly the two values with the value operations, also when the body failed.
 /// NOT APPLICABLE: nothing. NOT COVERED: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_gandi_add_and_remove() {
@@ -2635,7 +2626,7 @@ async fn live_gandi_add_and_remove() {
                 AddOutcome::Appended
             );
             assert_eq!(
-                client.add_txt_value(&zone, &name, b, None).await.unwrap(),
+                add(1, AddOutcome::AlreadyPresent).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
             let both = vec![a.to_data().unwrap(), b.to_data().unwrap()];
@@ -2645,7 +2636,7 @@ async fn live_gandi_add_and_remove() {
                 RemoveOutcome::Removed
             );
             assert_eq!(
-                client.remove_txt_value(&zone, &name, a).await.unwrap(),
+                remove(0, RemoveOutcome::NotPresent).await.unwrap(),
                 RemoveOutcome::NotPresent
             );
             let log = common::live::log();
@@ -2672,23 +2663,21 @@ async fn live_gandi_add_and_remove() {
         })
     };
     let outcome = body.await;
-    if Requests::Live.rate_refused() {
-        live_rate_refused(TEST, &[&name]);
-        if let Err(e) = outcome {
-            std::panic::resume_unwind(e.into_panic());
-        }
-        panic!("the provider refused a request for its rate");
-    }
+    let outcome = common::live::body_ended(TEST, &[&name], outcome);
     // Cleanup: exactly the values this test added, with the value operations.
     let mut left = Vec::new();
     for value in &values {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} TXT")) {
+            continue;
+        }
         if let Err(e) = client.remove_txt_value(&zone, &name, value).await {
+            common::live::note(&e);
             left.push(format!("{name} TXT: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -2706,6 +2695,9 @@ async fn live_gandi_add_and_remove() {
 /// which the last can last up to the 600 s the set had (an estimate). Leaves nothing behind: the
 /// cleanup deletes that A rrset, the only one the test wrote, also when the body failed.
 /// NOT APPLICABLE: nothing. NOT COVERED: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_gandi_record_round_trip() {
@@ -2784,7 +2776,17 @@ async fn live_gandi_record_round_trip() {
             let log = common::live::log();
             let mark = log.mark();
             assert_eq!(
-                client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
+                common::live::settle_set(
+                    TEST,
+                    "unchanged repeat",
+                    &client,
+                    &zone,
+                    &second,
+                    SetOutcome::Unchanged,
+                    || client.set_rrset(&zone, &second, Expect::Any),
+                )
+                .await
+                .unwrap(),
                 SetOutcome::Unchanged
             );
             assert!(
@@ -2839,25 +2841,19 @@ async fn live_gandi_record_round_trip() {
         })
         .await
     };
-    if Requests::Live.rate_refused() {
-        live_rate_refused(TEST, &[&name]);
-        if let Err(e) = body {
-            std::panic::resume_unwind(e.into_panic());
-        }
-        panic!("the provider refused a request for its rate");
+    let body = common::live::body_ended(TEST, &[&name], body);
+    let mut left = Vec::new();
+    if common::live::cleanup_may_send(&mut left, &format!("{name} A"))
+        && let Err(e) = client
+            .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
+            .await
+    {
+        common::live::note(&e);
+        left.push(format!("{name} A: {e}"));
     }
-    let cleanup = client
-        .delete_rrset(&zone, &name, RecordType::A, Expect::Any)
-        .await;
-    let left: Vec<String> = cleanup
-        .as_ref()
-        .err()
-        .map(|e| format!("{name} A: {e}"))
-        .into_iter()
-        .collect();
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -3409,7 +3405,16 @@ async fn assumptions_steps(
             continue;
         }
         let mark = requests.mark();
-        let repeat = client.set_rrset(&zone, set, Expect::Any).await;
+        let repeat = common::live::settle_set(
+            TEST,
+            "unchanged repeat",
+            &client,
+            &zone,
+            set,
+            SetOutcome::Unchanged,
+            || client.set_rrset(&zone, set, Expect::Any),
+        )
+        .await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
             requests.sent(mark)
@@ -3426,8 +3431,24 @@ async fn assumptions_steps(
     let second = live_set(&raced, RecordType::A, ttl, &["192.0.2.22".to_owned()]);
     let mark = requests.mark();
     let (a, b) = tokio::join!(
-        client.set_rrset(&zone, &first, Expect::Any),
-        other.set_rrset(&zone, &second, Expect::Any),
+        common::live::settle_set(
+            TEST,
+            "racing create",
+            &client,
+            &zone,
+            &first,
+            SetOutcome::Created,
+            || client.set_rrset(&zone, &first, Expect::Any)
+        ),
+        common::live::settle_set(
+            TEST,
+            "racing create",
+            &other,
+            &zone,
+            &second,
+            SetOutcome::Created,
+            || other.set_rrset(&zone, &second, Expect::Any)
+        ),
     );
     eprintln!(
         "live: {TEST}: two creates of {raced} A at once gave {a:?} and {b:?}, sent {}",
@@ -3990,8 +4011,28 @@ async fn assumptions_steps(
     let raced_value = txt("zw-live raced value");
     let mark = requests.mark();
     let (a, b) = tokio::join!(
-        client.add_txt_value(&zone, &race_value_name, &raced_value, secs(LIVE_TTL)),
-        other.add_txt_value(&zone, &race_value_name, &raced_value, secs(LIVE_TTL)),
+        common::live::settle_value(
+            TEST,
+            "racing add",
+            &client,
+            &zone,
+            &race_value_name,
+            &raced_value,
+            true,
+            AddOutcome::Created,
+            || client.add_txt_value(&zone, &race_value_name, &raced_value, secs(LIVE_TTL))
+        ),
+        common::live::settle_value(
+            TEST,
+            "racing add",
+            &other,
+            &zone,
+            &race_value_name,
+            &raced_value,
+            true,
+            AddOutcome::Created,
+            || other.add_txt_value(&zone, &race_value_name, &raced_value, secs(LIVE_TTL))
+        ),
     );
     eprintln!(
         "live: {TEST}: two adds of one value at {race_value_name} at once gave {a:?} and {b:?}, \
@@ -4181,8 +4222,26 @@ async fn assumptions_steps(
             // the slower one may be answered `404`, which the client confirms by a read
             // (`src/providers/gandi/rrset.rs`).
             let (a, b) = tokio::join!(
-                client.delete_rrset(&zone, name, rtype, Expect::Any),
-                other.delete_rrset(&zone, name, rtype, Expect::Any),
+                common::live::settle_delete(
+                    TEST,
+                    "racing delete",
+                    &client,
+                    &zone,
+                    name,
+                    rtype,
+                    DeleteOutcome::Deleted,
+                    || client.delete_rrset(&zone, name, rtype, Expect::Any)
+                ),
+                common::live::settle_delete(
+                    TEST,
+                    "racing delete",
+                    &other,
+                    &zone,
+                    name,
+                    rtype,
+                    DeleteOutcome::Deleted,
+                    || other.delete_rrset(&zone, name, rtype, Expect::Any)
+                ),
             );
             eprintln!(
                 "live: {TEST}: two deletes of {name} {rtype} at once: {a:?} and {b:?}, sent {}",
@@ -4383,6 +4442,9 @@ async fn assumptions_steps(
 /// minutes, plus whatever the waits take beyond seconds (an estimate: no run exists).
 /// Everything it created is deleted afterwards by name and type, also when a step failed; it
 /// touches nothing else and leaves nothing behind.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_gandi_assumptions() {
@@ -4405,25 +4467,23 @@ async fn live_gandi_assumptions() {
         true,
     ));
     let outcome = body.await;
-    if Requests::Live.rate_refused() {
-        live_rate_refused(TEST, &announced);
-        if let Err(e) = outcome {
-            std::panic::resume_unwind(e.into_panic());
-        }
-        panic!("the provider refused a request for its rate");
-    }
+    let outcome = common::live::body_ended(TEST, &announced, outcome);
 
     // Cleanup: every name and type the test wrote at, all below its own random labels.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(
@@ -4448,14 +4508,15 @@ async fn gandi_assumptions_steps_hold_against_the_mock() {
         Some(10_800),
         &["ns1.example.net.", "ns2.example.net."],
     );
-    let ctx = context();
     let build = || {
         Arc::new(
             AnyProvider::from_json(
                 ID,
                 &json!({ "base_url": mock.base_url() }).to_string(),
                 &SecretString::from(json!({ "personal_access_token": TOKEN }).to_string()),
-                &ctx,
+                // A context each, as two processes would have: the clients share no name
+                // locks, so the items of two clients at once race as in the live run.
+                &context(),
             )
             .unwrap(),
         )

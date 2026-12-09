@@ -13,7 +13,6 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
@@ -1800,10 +1799,6 @@ const ID: ProviderId = ProviderId::Beget;
 /// The variable of the generated labels' prefix (`TESTING_PROVIDERS.md`, section 3).
 const PREFIX_VAR: &str = "ZONEWRIGHT_LIVE_BEGET_PREFIX";
 
-/// Set when the provider refused the request rate: nothing more is sent, not even the cleanup
-/// (`TESTING_PROVIDERS.md`, section 4, rule 5). One live test runs per process.
-static RATE_REFUSED: AtomicBool = AtomicBool::new(false);
-
 /// The prefix of generated labels: `ZONEWRIGHT_LIVE_BEGET_PREFIX`, or `zw-live`.
 fn live_prefix() -> String {
     std::env::var(PREFIX_VAR).unwrap_or_else(|_| "zw-live".to_owned())
@@ -1818,13 +1813,15 @@ fn live_label(zone: &DomainName, prefix: &str) -> DomainName {
     label
 }
 
-/// Stops the test at a rate refusal: the flag keeps the cleanup from sending anything, and the
-/// panic ends the body.
+/// Stops the test at a rate refusal: the refusal is noted (`common::live::note`; the provider
+/// answers one with a `200`, which the request log does not show as a refusal), which keeps the
+/// cleanup from sending anything (`TESTING_PROVIDERS.md`, section 4, rule 5), and the panic
+/// ends the body.
 fn stop_at_rate_refusal<T: std::fmt::Debug>(test: &str, result: &Result<T, Error>) {
     if let Err(e) = result
         && e.kind() == ErrorKind::RateLimited
     {
-        RATE_REFUSED.store(true, Ordering::SeqCst);
+        common::live::note(e);
         eprintln!(
             "live: {test}: RATE REFUSED ({e}): nothing more is sent; the announced names are \
              removed by hand once the refusal has ended"
@@ -1835,7 +1832,8 @@ fn stop_at_rate_refusal<T: std::fmt::Debug>(test: &str, result: &Result<T, Error
 
 /// `add_txt_value`, with an unknown outcome settled (section 4, rule 6): an error with
 /// `maybe_applied` (a rate refusal excepted) is printed as a `NOTE` and the add is sent once
-/// more; its own read of the set settles it. `AlreadyPresent` then means the first attempt was
+/// more; its own read of the set settles it. Under the mock the error is returned as it is, as
+/// `common::live::settle` does. `AlreadyPresent` then means the first attempt was
 /// applied, and `applied` is returned; any other answer is returned as it is.
 async fn add_settled(
     test: &str,
@@ -1853,6 +1851,15 @@ async fn add_settled(
         other => return other,
     };
     let kind = e.kind().as_str();
+    // Under the mock an unknown outcome is a defect of the client: it is not settled
+    // (`common::live::settle`).
+    if !common::live::is_live() {
+        eprintln!(
+            "live: {test}: FAILED: the add at {name} TXT ended in {kind} ({e}) with \
+             nothing injected"
+        );
+        return Err(e);
+    }
     eprintln!(
         "live: {test}: NOTE: the add of a value at {name} TXT ended in {kind} ({e}): an unknown \
          outcome; the add is sent once more, and its read of the set settles it"
@@ -1891,6 +1898,15 @@ async fn remove_settled(
         other => return other,
     };
     let kind = e.kind().as_str();
+    // Under the mock an unknown outcome is a defect of the client: it is not settled
+    // (`common::live::settle`).
+    if !common::live::is_live() {
+        eprintln!(
+            "live: {test}: FAILED: the removal at {name} TXT ended in {kind} ({e}) with \
+             nothing injected"
+        );
+        return Err(e);
+    }
     eprintln!(
         "live: {test}: NOTE: the removal of a value at {name} TXT ended in {kind} ({e}): an \
          unknown outcome; the removal is sent once more, and its read of the set settles it"
@@ -1925,19 +1941,13 @@ async fn live_cleanup(
     let mut left = Vec::new();
     for (name, value) in written {
         let text = String::from_utf8_lossy(value.as_bytes());
-        if RATE_REFUSED.load(Ordering::SeqCst) {
-            left.push(format!(
-                "{name} TXT {text:?}: not removed after a rate refusal; remove it once the \
-                 refusal has ended"
-            ));
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} TXT {text:?}")) {
             continue;
         }
         match client.remove_txt_value(zone, name, value).await {
             Ok(outcome) => eprintln!("live: {test}: cleanup: {name} TXT: {outcome:?}"),
             Err(e) => {
-                if e.kind() == ErrorKind::RateLimited {
-                    RATE_REFUSED.store(true, Ordering::SeqCst);
-                }
+                common::live::note(&e);
                 left.push(format!("{name} TXT {text:?}: {e}"));
             }
         }
@@ -2149,6 +2159,9 @@ async fn live_beget_probes() {
 /// through the value operations (`add_settled`, `remove_settled`). The cleanup removes exactly
 /// the two values, also when the body failed. Leaves nothing behind by design. NOT APPLICABLE:
 /// nothing; NOT COVERED: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_beget_add_and_remove() {
@@ -2226,13 +2239,13 @@ async fn live_beget_add_and_remove() {
             common::live::dns(ID, &zone, &name, RecordType::TXT, Dns::Exact(vec![])).await;
         })
     };
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&name], body.await);
 
     // Cleanup: exactly the values this test may have added, with the value operations.
     let left = live_cleanup(TEST, &client, &zone, &written).await;
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -2247,6 +2260,9 @@ async fn live_beget_add_and_remove() {
 /// run has happened). Leaves nothing behind. NOT APPLICABLE: every part of the round trip (the
 /// client writes TXT values only, through the value operations; `live_beget_add_and_remove` and
 /// `live_beget_assumptions` cover them). NOT COVERED: nothing.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_beget_record_round_trip() {
@@ -2313,11 +2329,11 @@ async fn live_beget_record_round_trip() {
             assert!(sent.is_empty(), "{sent:?}");
         })
     };
-    let outcome = body.await;
-    // Nothing was written: the cleanup list is empty.
+    // Nothing was written: no name to print, and the cleanup list is empty.
+    let outcome = common::live::body_ended(TEST, &[], body.await);
     common::live::report_cleanup(TEST, &[]);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
 }
 
@@ -2634,7 +2650,8 @@ async fn remove_all(
 
 /// Adds the values of item 2 one by one at `name`: each accepted one is added again and must be
 /// `AlreadyPresent` without a write. `strict` values must be accepted; the others are
-/// observations, where the API's refusal (`Rejected`) is printed and is not a failure. Returns
+/// observations in a live run, where the API's refusal (`Rejected`) is printed and is not a
+/// failure; under the mock every value must be accepted. Returns
 /// the values the name holds.
 async fn add_forms(
     run: &mut Run,
@@ -2655,7 +2672,10 @@ async fn add_forms(
         };
         let outcome = add_settled(test, client, zone, name, value, ttl, applied).await;
         let accepted = outcome.as_ref().is_ok_and(|o| *o == applied);
-        let api_refused = !strict && matches!(&outcome, Err(e) if e.kind() == ErrorKind::Rejected);
+        // Only the live API's refusal is an observation: under the mock a refusal is FAILED.
+        let api_refused = !strict
+            && common::live::is_live()
+            && matches!(&outcome, Err(e) if e.kind() == ErrorKind::Rejected);
         if api_refused {
             run.say(&format!(
                 "observation: the API refused a TXT value ({class}) at {name}: {outcome:?}"
@@ -2778,7 +2798,8 @@ async fn assumptions_steps(
                 run.served(name, std::slice::from_ref(&plan.ttl_value))
                     .await;
             }
-            Err(e) if e.kind() == ErrorKind::Rejected => {
+            // Only the live API's refusal is an observation: under the mock it is FAILED.
+            Err(e) if common::live::is_live() && e.kind() == ErrorKind::Rejected => {
                 run.say(&format!(
                     "item 2: observation: the API refused a new TXT set at {name} with TTL \
                      {secs}, a bound the client assumes: {e}"
@@ -3197,10 +3218,15 @@ async fn assumptions_steps(
                 run.say(&format!("experiment: a value at {name} was created"));
                 observed.push((name.clone(), value.clone()));
             }
-            // Whether the API takes `*` in `fqdn` is not documented (item 2 asks it too).
-            Err(e) if name == beside && e.kind() == ErrorKind::Rejected => run.say(&format!(
-                "experiment: observation: the API refused a value at the wildcard {name}: {e}"
-            )),
+            // Whether the API takes `*` in `fqdn` is not documented (item 2 asks it too). Only
+            // the live API's refusal is an observation: under the mock it is FAILED.
+            Err(e)
+                if common::live::is_live() && name == beside && e.kind() == ErrorKind::Rejected =>
+            {
+                run.say(&format!(
+                    "experiment: observation: the API refused a value at the wildcard {name}: {e}"
+                ))
+            }
             _ => {
                 run.note(false, format!("experiment: a value at {name}: {outcome:?}"));
             }
@@ -3330,6 +3356,9 @@ async fn assumptions_steps(
 /// timeout); the experiment adds none of its own. Expected duration 3 to 10 minutes (estimate;
 /// no run has happened). The cleanup removes every value the run may have written, by name and
 /// value, also when a step failed; it touches nothing else. Leaves nothing behind by design.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_beget_assumptions() {
@@ -3347,13 +3376,13 @@ async fn live_beget_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &names.iter().collect::<Vec<_>>(), body.await);
 
     let left = live_cleanup(TEST, &client, &zone, &written).await;
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(
@@ -3428,6 +3457,57 @@ async fn beget_assumptions_steps_hold_against_the_mock() {
         let records = mock.control().records(&name.to_string());
         assert!(records.is_empty(), "{name}: {records:?}");
     }
+}
+
+/// Under the mock, an API refusal of a form the live run takes as an observation (a value at a
+/// wildcard, a TTL bound) is FAILED: the observation path is the live run's alone, so a client
+/// that comes to refuse what the mock takes cannot pass the twin.
+#[tokio::test]
+async fn beget_assumptions_twin_fails_on_a_refusal_the_live_run_observes() {
+    let mock = BegetMock::start(Seed::standard()).await;
+    let refused = |r: &zonewright_mock::LoggedRequest| {
+        let has = |text: &[u8]| {
+            text.windows(8).any(|w| w == b"wildcard") || text.windows(7).any(|w| w == b"ttl-max")
+        };
+        has(&r.body) || r.query.as_deref().is_some_and(|q| has(q.as_bytes()))
+    };
+    mock.faults()
+        .push(Fault::on("POST", CHANGE).when(refused).always().status(400));
+    let build = |ctx: &Context| {
+        Arc::new(
+            AnyProvider::from_json(
+                ID,
+                &settings_json(&mock),
+                &SecretString::from(json!({ "password": PASSWORD }).to_string()),
+                ctx,
+            )
+            .unwrap(),
+        )
+    };
+    let client = build(&context());
+    let racers = [build(&context()), build(&context())];
+    let zone = zone();
+    let plan = Plan::new(&zone, "zwlive");
+    let failed = assumptions_steps(
+        plan.clone(),
+        client.clone(),
+        racers,
+        Requests::Mock {
+            log: mock.log().clone(),
+            control: mock.control().clone(),
+        },
+        false,
+    )
+    .await;
+    mock.faults().clear();
+    for name in [&plan.wildcard, &plan.ttl_max, &plan.experiment[1].0] {
+        assert!(
+            failed.iter().any(|f| f.contains(&name.to_string())),
+            "{name} is not FAILED: {failed:#?}"
+        );
+    }
+    let left = live_cleanup("assumptions", &client, &zone, &plan.written()).await;
+    assert!(left.is_empty(), "{left:?}");
 }
 
 // ---- Served over DNS ---------------------------------------------------------------------------

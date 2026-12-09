@@ -5353,6 +5353,9 @@ async fn live_observe(
 /// for the TTL the rrset had (the client's `ttl`, 60 s by default): the run of 2026-12-07 took
 /// 254 s.
 /// Everything the test added is removed afterwards value by value, also when the body failed.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_selectel_v2_add_and_remove() {
@@ -5474,20 +5477,24 @@ async fn live_selectel_v2_add_and_remove() {
             served(&probe, Vec::new()).await;
         }
     });
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&name, &probe], body.await);
 
     // Cleanup: exactly the values this test added, with the value operations.
     let mut left = Vec::new();
     for (at, list) in [(&name, &values), (&probe, &probe_values)] {
         for value in list {
+            if !common::live::cleanup_may_send(&mut left, &format!("{at} TXT")) {
+                continue;
+            }
             if let Err(e) = client.remove_txt_value(&zone, at, value).await {
+                common::live::note(&e);
                 left.push(format!("{at} TXT: {e}"));
             }
         }
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -5512,6 +5519,9 @@ async fn live_selectel_v2_add_and_remove() {
 /// About 40 requests and 10 questions to the name servers; the questions after the replacement
 /// and after the deletes can wait for the TTL the set had (60 s, then 120 s): the run of
 /// 2026-12-07 took 195 s. Everything is deleted afterwards by name and type, also when the body failed.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_selectel_v2_record_round_trip() {
@@ -5715,18 +5725,22 @@ async fn live_selectel_v2_record_round_trip() {
             }
         }
     });
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&records, &cname_name], body.await);
 
     // Cleanup: every name and type the test wrote at, all below its own random label.
     let mut left = Vec::new();
     for (name, rtype) in &created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }
@@ -6544,6 +6558,9 @@ async fn selectel_v2_live_assumption_plan_holds_against_the_mock() {
 /// can add up to 600 s: the run of 2026-12-07 took 321 s, 61 s of it the experiment's wait
 /// for the name first asked before it existed (20 minutes at most). Everything it created is deleted
 /// afterwards by name and type, also when a step failed; it touches nothing else.
+///
+/// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
+/// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_selectel_v2_assumptions() {
@@ -6578,19 +6595,31 @@ async fn live_selectel_v2_assumptions() {
         Requests::Live,
         true,
     ));
-    let outcome = body.await;
+    let outcome = common::live::body_ended(
+        TEST,
+        &plan
+            .created
+            .iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        body.await,
+    );
 
     // Cleanup: every name and type the test wrote at, all below its own random labels.
     let mut left = Vec::new();
     for (name, rtype) in &plan.created {
+        if !common::live::cleanup_may_send(&mut left, &format!("{name} {rtype}")) {
+            continue;
+        }
         if let Err(e) = client.delete_rrset(&zone, name, *rtype, Expect::Any).await {
+            common::live::note(&e);
             left.push(format!("{name} {rtype}: {e}"));
         }
     }
     common::live::report_cleanup(TEST, &left);
     let failed = match outcome {
         Ok(failed) => failed,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => std::panic::resume_unwind(e),
     };
     assert!(left.is_empty(), "cleanup failed: {left:?}");
     assert!(
@@ -6737,7 +6766,7 @@ async fn live_selectel_v2_paging() {
             }
         }
     });
-    let outcome = body.await;
+    let outcome = common::live::body_ended(TEST, &[&base], body.await);
 
     // Cleanup: every name the test wrote at, by name and type, four at a time.
     let start = std::time::Instant::now();
@@ -6746,10 +6775,16 @@ async fn live_selectel_v2_paging() {
         let mut tasks = tokio::task::JoinSet::new();
         for set in chunk {
             let (client, zone, name) = (client.clone(), zone.clone(), set.name().clone());
+            if !common::live::cleanup_may_send(&mut left, &format!("{name} A")) {
+                continue;
+            }
             tasks.spawn(async move {
                 live_delete(TEST, &client, &zone, &name, RecordType::A, Expect::Any)
                     .await
-                    .map_err(|e| format!("{name} A: {e}"))
+                    .map_err(|e| {
+                        common::live::note(&e);
+                        format!("{name} A: {e}")
+                    })
             });
         }
         while let Some(joined) = tasks.join_next().await {
@@ -6761,8 +6796,14 @@ async fn live_selectel_v2_paging() {
         }
     }
     eprintln!("live: {TEST}: the deletes took {:?}", start.elapsed());
-    match client.list_rrsets(&zone).await {
-        Ok(listing) => {
+    let after = if common::live::cleanup_may_send(&mut left, "the listing after the deletes") {
+        Some(client.list_rrsets(&zone).await)
+    } else {
+        None
+    };
+    match after {
+        None => {}
+        Some(Ok(listing)) => {
             eprintln!(
                 "live: {TEST}: the zone holds {} rrsets after, {before} before",
                 listing.rrsets.len()
@@ -6774,11 +6815,14 @@ async fn live_selectel_v2_paging() {
                 ));
             }
         }
-        Err(e) => left.push(format!("the listing after the deletes: {e}")),
+        Some(Err(e)) => {
+            common::live::note(&e);
+            left.push(format!("the listing after the deletes: {e}"));
+        }
     }
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
+        std::panic::resume_unwind(e);
     }
     assert!(left.is_empty(), "cleanup failed: {left:?}");
 }

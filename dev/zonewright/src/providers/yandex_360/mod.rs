@@ -25,8 +25,8 @@
 //!   value operations before any request and by `set_rrset` after its read and before any write:
 //!   a value with white space at its start or end (the API removes it), a value that ends with a
 //!   double quote (the API's listing does not state it back whole), an empty value, a value
-//!   longer than 255 octets (the API refused 300 characters), a control character, and octets
-//!   that are not UTF-8.
+//!   longer than 255 octets (the API refused 300 characters), a control character at its start
+//!   or end, U+0000, U+007F and U+0080 to U+009F anywhere, and octets that are not UTF-8.
 //! - CAA: the tags `issue`, `issuewild` and `iodef`; a value of printable ASCII without a space,
 //!   `"` or `\`. Anything else is refused with
 //!   [`Error::InvalidInput`](crate::Error::InvalidInput) after the read and before any write (the
