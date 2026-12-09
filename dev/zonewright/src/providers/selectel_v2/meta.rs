@@ -7,7 +7,8 @@
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations for every type the API accepts (the client's `records.rs` gives the
 //! sources and what was observed at the live API; SOA is read-only, and HTTPS and SVCB are
-//! written in the forms listed there), and the TXT value operations on values of any bytes.
+//! written in the forms listed there), TXT records in the kept reading, `get_soa` (`soa.rs`), and
+//! the TXT value operations on values of any bytes.
 
 use crate::id::ProviderId;
 use crate::meta::{
@@ -182,13 +183,20 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
-    txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
+    // Observed against the live API of Selectel on 2026-12-06 and 2026-12-08 (design section
+    // 2.6; the client's `records.rs`, "TXT records in the kept reading"): quoted strings are
+    // listed as written and served as those strings.
+    txt_boundaries: TxtBoundarySupport::Kept,
+    // The SOA is listed like any rrset; it "cannot be edited" (design section 3.6; the client's
+    // `soa.rs`), so it is read only.
+    get_soa: true,
     update_soa: false,
     soa_fields: &[],
     soa_fields_by_plan: &[],
-    soa_serial: SoaSerial::Unknown,
+    // The create-zone page: the SOA "includes a zone serial number that changes when the zone
+    // is updated".
+    soa_serial: SoaSerial::Provider,
+    // "NS records for the domain are created automatically ... cannot be edited or deleted"
+    // (the add-record page; design section 3.6).
     apex_ns: ApexNs::NotWritable,
 };

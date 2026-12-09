@@ -16,9 +16,9 @@ use std::time::Duration;
 use secrecy::SecretString;
 use zonewright::providers::selectel_v2::{SelectelV2, SelectelV2Config, SelectelV2Credentials};
 use zonewright::{
-    AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
-    Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome,
-    SkipReason, Txt,
+    AddOutcome, AnyProvider, CharacterStrings, Context, DeleteOutcome, DomainName, Error,
+    ErrorKind, Expect, Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet,
+    RrsetTtl, SetOutcome, SkipReason, Soa, SoaFields, Txt, TxtBoundaries,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum;
@@ -3555,6 +3555,314 @@ async fn selectel_v2_record_create_race_is_conflict() {
         .await
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::PreconditionFailed, "{e:?}");
+}
+
+// ---- TXT strings kept and the SOA (design sections 2.6 and 3.10) ------------------------------
+
+/// A TXT rrset of the kept reading at `name` with these strings, one record per list.
+fn kept_set(name: &str, records: &[&[&[u8]]]) -> RrSet {
+    RrSet::new_txt_kept(
+        dn(name),
+        None,
+        records
+            .iter()
+            .map(|strings| CharacterStrings::new(strings.iter().copied()).unwrap()),
+    )
+    .unwrap()
+}
+
+/// A kept TXT rrset is written string by string (quoted strings separated by one space, the
+/// form the API lists and serves as written), read back equal in the kept reading and in a kept
+/// listing, `Unchanged` on a repeat without a write, and replaced when only its cuts change;
+/// the joined reading of the same records is their joined value.
+#[tokio::test]
+async fn selectel_v2_kept_txt_round_trip() {
+    let (mock, client) = setup().await;
+    let long = [b'k'; 255];
+    let wanted = kept_set(REC, &[&[b"v=a", b"b c"], &[&long, b"tail"], &[b"in\"ner"]]);
+    assert_eq!(wanted.txt_boundaries(), TxtBoundaries::Kept);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let mut contents: Vec<String> = mock
+        .control()
+        .contents(REC, "TXT")
+        .into_iter()
+        .map(|(content, _)| content)
+        .collect();
+    contents.sort();
+    let mut expected = vec![
+        "\"v=a\" \"b c\"".to_owned(),
+        format!("\"{}\" \"tail\"", "k".repeat(255)),
+        "\"in\\\"ner\"".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(contents, expected);
+    let read = client
+        .get_rrset_with(&zone(), &dn(REC), RecordType::TXT, TxtBoundaries::Kept)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.same_records(&wanted), "{read:?}");
+    assert_eq!(read.txt_boundaries(), TxtBoundaries::Kept);
+    let listing = client
+        .list_rrsets_with(&zone(), TxtBoundaries::Kept)
+        .await
+        .unwrap();
+    let listed = listing
+        .rrsets
+        .iter()
+        .find(|set| set.name() == &dn(REC) && set.rtype() == RecordType::TXT)
+        .unwrap();
+    assert!(listed.same_records(&wanted), "{listed:?}");
+    assert_eq!(listed.txt_boundaries(), TxtBoundaries::Kept);
+
+    let before = writes(&mock);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(writes(&mock), before);
+
+    // The joined reading joins the strings.
+    let joined = client
+        .get_rrset(&zone(), &dn(REC), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(joined.txt_boundaries(), TxtBoundaries::Joined);
+    assert!(
+        joined
+            .records()
+            .contains(&Txt::new("v=ab c").unwrap().to_data().unwrap()),
+        "{joined:?}"
+    );
+
+    // Only the cuts change: a write.
+    let recut = kept_set(REC, &[&[b"v=ab", b" c"], &[&long, b"tail"], &[b"in\"ner"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &recut, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(writes(&mock), before + 1);
+    assert!(
+        mock.control()
+            .contents(REC, "TXT")
+            .iter()
+            .any(|(content, _)| content == "\"v=ab\" \" c\""),
+        "{:?}",
+        mock.control().contents(REC, "TXT")
+    );
+    // A delete under a kept expectation.
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &dn(REC), RecordType::TXT, Expect::Matches(&recut))
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert!(mock.control().rrset(REC, "TXT").is_none());
+}
+
+/// A kept form not seen at the API, an empty string beside other strings, is refused after the
+/// read and before any write; a record of that form another writer stored is kept when the set
+/// is written.
+#[tokio::test]
+async fn selectel_v2_kept_txt_refuses_unseen_forms() {
+    let (mock, client) = setup().await;
+    let forms: [&[&[u8]]; 3] = [&[b"a", b"", b"b"], &[b"", b"x"], &[b"x", b""]];
+    for strings in forms {
+        let set = kept_set(REC, &[strings]);
+        let e = client
+            .set_rrset(&zone(), &set, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{strings:?}: {e:?}");
+    }
+    assert_eq!(writes(&mock), 0);
+    // Stored by another writer: read, and written back as it was.
+    mock.control()
+        .insert_rrset("example.org", REC, "TXT", 60, &["\"a\" \"\" \"b\""]);
+    let read = client
+        .get_rrset_with(&zone(), &dn(REC), RecordType::TXT, TxtBoundaries::Kept)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        read.same_records(&kept_set(REC, &[&[b"a", b"", b"b"]])),
+        "{read:?}"
+    );
+    let wider = kept_set(REC, &[&[b"a", b"", b"b"], &[b"c", b"d"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wider, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let mut contents: Vec<String> = mock
+        .control()
+        .contents(REC, "TXT")
+        .into_iter()
+        .map(|(content, _)| content)
+        .collect();
+    contents.sort();
+    assert_eq!(contents, ["\"a\" \"\" \"b\"", "\"c\" \"d\""]);
+    // A kept expectation of the joined set is refused before any request.
+    let before = mock.log().len();
+    let joined = rrset(REC, RecordType::TXT, None, &["\"ab\""]);
+    let e = client
+        .set_rrset(&zone(), &joined, Expect::Matches(&read))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(mock.log().len(), before);
+}
+
+/// What other writers store reads in the kept reading as the name servers were seen to serve
+/// it: several strings as they are, one string over 255 octets as its cuts of 255, escapes
+/// decoded; unquoted content as non-canonical data. A joined write next to a kept record of
+/// another writer keeps that record's cuts.
+#[tokio::test]
+async fn selectel_v2_kept_read_of_foreign_forms() {
+    let (mock, client) = setup().await;
+    let long = "x".repeat(300);
+    mock.control().insert_rrset(
+        "example.org",
+        REC,
+        "TXT",
+        60,
+        &[
+            "\"a\" \"b\"",
+            &format!("\"{long}\""),
+            "\"caf\\195\\169\" \"\\\"q\\\"\"",
+            "\"\"",
+        ],
+    );
+    let read = client
+        .get_rrset_with(&zone(), &dn(REC), RecordType::TXT, TxtBoundaries::Kept)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = kept_set(
+        REC,
+        &[
+            &[b"a", b"b"],
+            &[&[b'x'; 255], &[b'x'; 45]],
+            &[b"caf\xc3\xa9", b"\"q\""],
+            &[b""],
+        ],
+    );
+    assert!(read.same_records(&expected), "{read:?}");
+    // The joined reading of the same records.
+    let joined = client
+        .get_rrset(&zone(), &dn(REC), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    for value in ["ab", &long, "caf\u{e9}\"q\"", ""] {
+        assert!(
+            joined
+                .records()
+                .contains(&Txt::new(value.as_bytes()).unwrap().to_data().unwrap()),
+            "{value}: {joined:?}"
+        );
+    }
+    // A joined write keeps the other writer's records as they are.
+    let more = RrSet::new(
+        dn(REC),
+        RecordType::TXT,
+        None,
+        joined
+            .records()
+            .iter()
+            .cloned()
+            .chain([Txt::new("new").unwrap().to_data().unwrap()]),
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &more, Expect::Matches(&joined))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    let contents: Vec<String> = mock
+        .control()
+        .contents(REC, "TXT")
+        .into_iter()
+        .map(|(content, _)| content)
+        .collect();
+    for kept in ["\"a\" \"b\"", &format!("\"{long}\""), "\"new\""] {
+        assert!(contents.iter().any(|c| c == kept), "{kept}: {contents:?}");
+    }
+    // Unquoted content, which the API refuses to store, is non-canonical in either reading.
+    mock.control()
+        .insert_rrset("example.org", "raw.example.org", "TXT", 60, &["unquoted"]);
+    let raw = client
+        .get_rrset_with(
+            &zone(),
+            &dn("raw.example.org"),
+            RecordType::TXT,
+            TxtBoundaries::Kept,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!raw.records()[0].is_canonical(), "{raw:?}");
+}
+
+/// The kept reading tells `"a" "b"` from `"ab"`, and a change of the cuts alone is a write
+/// (`common::kept`).
+#[tokio::test]
+async fn selectel_v2_kept_txt_tells_cuts_apart() {
+    let (_mock, client) = setup().await;
+    common::kept::tells_cuts_apart(&client, &zone(), "kept-cuts").await;
+}
+
+/// `get_soa` reports the fields of the SOA record the listing holds and its TTL; `update_soa`
+/// is `Unsupported` before any request; a zone without an SOA rrset is `Protocol`.
+#[tokio::test]
+async fn selectel_v2_get_soa() {
+    let (mock, client) = setup().await;
+    // The SOA in the form the API stated on 2026-12-08, with the names replaced.
+    let soa_text = "a.ns.example.net. support.example.net. 2026121337 10800 3600 604800 60";
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    mock.control()
+        .insert_rrset("example.org", "example.org", "SOA", 3600, &[soa_text]);
+    let fields = client.get_soa(&zone()).await.unwrap();
+    assert_eq!(
+        fields,
+        SoaFields::of(
+            &Soa::from_data(&rd(RecordType::SOA, soa_text)).unwrap(),
+            Some(RrsetTtl::from_secs(3600).unwrap())
+        )
+    );
+    assert_eq!(writes(&mock), 0);
+    mock.log().clear();
+    let update = SoaFields {
+        minimum: Some(300),
+        ..SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+    mock.control().delete_rrset("example.org", "SOA");
+    mock.control()
+        .insert_rrset("example.org", "example.org", "SOA", 3600, &["not an soa"]);
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
 }
 
 // ---- What the live API was observed to do (2026-12-06) -----------------------------------------

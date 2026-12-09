@@ -11,21 +11,26 @@
 //! | AAAA        | `2001:0db8:85a3:0:0:8a2e:0370:7334`                       | strict parser            | eight groups, no `::` (the example form) |
 //! | CAA         | `flags tag "value"`, value always quoted                  | strict parser            | canonical text                           |
 //! | CNAME, NS, PTR | a domain name, the trailing dot optional               | strict parser            | canonical text                           |
-//! | DS          | `key-tag algorithm digest-type digest`                    | fields to wire data      | fields from wire data                    |
+//! | DS          | `key-tag algorithm digest-type digest`                    | strict parser            | canonical text                           |
 //! | HTTPS, SVCB | `SvcPriority TargetName SvcParams`, no `keyNNNNN`         | strict parser            | canonical text, priority 0 to 32767      |
 //! | MX          | `priority domain-name`                                    | strict parser            | canonical text                           |
 //! | NAPTR       | `order preference "flags" "service" "regexp" replacement` | fields to wire data      | fields from wire data                    |
-//! | SOA         | two names and five numbers                                | strict parser            | never (read-only)                        |
+//! | SOA         | two names and five numbers                                | strict parser            | `update_soa` only (`encode_soa`)         |
 //! | SPF         | quoted strings, as TXT                                    | strings to wire data     | strings from wire data                   |
 //! | SRV         | `priority weight port domain-name`                        | strict parser            | canonical text                           |
 //! | SSHFP       | `algorithm hash-type fingerprint` (hex)                   | strict parser            | canonical text                           |
 //! | TLSA        | `usage selector matching-type data` (hex)                 | strict parser            | canonical text                           |
 //! | TXT         | quoted strings of at most 255 characters                  | strings to the value     | 255-octet quoted strings                 |
 //!
-//! The crate has no canonical text of its own for DS, NAPTR and SPF (design section 4.7): their
+//! The crate has no canonical text of its own for NAPTR and SPF (design section 4.7): their
 //! canonical form is the generic `\# <length> <hex>`, which is what the inspector produces from
 //! the wire. The documented fields are therefore converted to and from wire data here, so a value
-//! read from Route 53 compares equal to the same record seen on the wire.
+//! read from Route 53 compares equal to the same record seen on the wire. DS has a canonical text
+//! (`Ds`, design decision 146) in the documented field order, so it is read by the strict parser
+//! and written as canonical text, like the types of the first group.
+//!
+//! SOA is never written through the record operations (design section 3.4); `update_soa` writes
+//! it as its canonical text (`encode_soa`, the module `soa.rs`).
 //!
 //! Escapes. Route 53 writes a backslash followed by three digits as an octal code
 //! (`\three-digit octal code`, documented for TXT and NAPTR strings and for names), unlike the
@@ -47,7 +52,6 @@ use crate::name::TargetName;
 use crate::record::{RecordData, RecordType, Txt};
 
 /// The record types without a canonical text of their own (design section 4.7).
-const DS: RecordType = RecordType::from_code(43);
 const NAPTR: RecordType = RecordType::from_code(35);
 const SPF: RecordType = RecordType::from_code(99);
 
@@ -71,8 +75,6 @@ pub(super) fn read(rtype: RecordType, text: &str) -> RecordData {
         read_txt(text)
     } else if rtype == SPF {
         read_spf(text)
-    } else if rtype == DS {
-        read_ds(text)
     } else if rtype == NAPTR {
         read_naptr(text)
     } else {
@@ -92,8 +94,6 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<String> {
         write_txt(data)
     } else if rtype == SPF {
         write_spf(data)
-    } else if rtype == DS {
-        write_ds(data)
     } else if rtype == NAPTR {
         write_naptr(data)
     } else if rtype == RecordType::AAAA {
@@ -109,15 +109,30 @@ pub(super) fn encode(rtype: RecordType, data: &RecordData) -> Option<String> {
 
 // ---- Types whose documented form is the canonical text -------------------------------------------
 
-/// A, AAAA, CAA, CNAME, HTTPS, MX, NS, PTR, SOA, SRV, SSHFP, SVCB, TLSA: the documented forms
-/// are the presentation format with absolute names (the trailing dot optional), which the strict
-/// parser reads. A backslash is an octal escape here, never a decimal one: not parsed.
-// Source: "Supported DNS record types", the section of each type.
+/// A, AAAA, CAA, CNAME, DS, HTTPS, MX, NS, PTR, SOA, SRV, SSHFP, SVCB, TLSA: the documented
+/// forms are the presentation format with absolute names (the trailing dot optional), which the
+/// strict parser reads. A backslash is an octal escape here, never a decimal one: not parsed.
+// Source: "Supported DNS record types", the section of each type. DS: "The first three values
+// are decimal numbers representing the key tag, algorithm, and digest type. The fourth value is
+// the digest of the zone key", the fields of RFC 4034 section 5.3, which `Ds` reads (a digest in
+// upper case included).
 fn read_plain(rtype: RecordType, text: &str) -> Option<RecordData> {
     if text.contains('\\') {
         return None;
     }
     RecordData::parse_provider(rtype, text, None).ok()
+}
+
+/// The SOA value `update_soa` writes: the canonical text (two absolute names and five
+/// numbers, the documented form), unless it holds a backslash escape.
+// Source: "Supported DNS record types", SOA: the host that created the record, the e-mail
+// address, the serial, the refresh, retry and expire times and the minimum TTL, separated by
+// spaces (the example `ns-2048.awsdns-64.net hostmaster.awsdns.com 1 1 1 1 60`).
+pub(super) fn encode_soa(data: &RecordData) -> Option<String> {
+    if !data.is_canonical() {
+        return None;
+    }
+    write_plain(data)
 }
 
 /// The canonical text, unless it holds a backslash escape.
@@ -327,45 +342,6 @@ fn character_string(wire: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((rest.get(..len)?, rest.get(len..)?))
 }
 
-// ---- DS ------------------------------------------------------------------------------------------
-
-/// DS: `key-tag algorithm digest-type digest`, decimal numbers and a hexadecimal digest.
-// Source: "Supported DNS record types", DS: "The first three values are decimal numbers
-// representing the key tag, algorithm, and digest type. The fourth value is the digest of the
-// zone key"; the fields and their wire form are those of RFC 4034 section 5.
-fn read_ds(text: &str) -> Option<RecordData> {
-    let fields: Vec<&str> = text.split_whitespace().collect();
-    let [tag, algorithm, digest_type, digest @ ..] = fields.as_slice() else {
-        return None;
-    };
-    let mut wire = Vec::new();
-    wire.extend_from_slice(&decimal::<u16>(tag)?.to_be_bytes());
-    wire.push(decimal::<u8>(algorithm)?);
-    wire.push(decimal::<u8>(digest_type)?);
-    let digest = hex_decode(&digest.concat())?;
-    if digest.is_empty() {
-        return None;
-    }
-    wire.extend_from_slice(&digest);
-    RecordData::from_wire(DS, &wire).ok()
-}
-
-/// DS: the four documented fields from the wire data.
-fn write_ds(data: &RecordData) -> Option<String> {
-    let wire = data.to_wire(DS).ok()?;
-    let [tag_hi, tag_lo, algorithm, digest_type, digest @ ..] = wire.as_slice() else {
-        return None;
-    };
-    if digest.is_empty() {
-        return None;
-    }
-    let tag = u16::from_be_bytes([*tag_hi, *tag_lo]);
-    Some(format!(
-        "{tag} {algorithm} {digest_type} {}",
-        hex_encode(digest)
-    ))
-}
-
 // ---- NAPTR ---------------------------------------------------------------------------------------
 
 /// NAPTR: `order preference "flags" "service" "regexp" replacement`.
@@ -466,7 +442,7 @@ fn naptr_replacement(wire: &[u8]) -> Option<String> {
     })
 }
 
-// ---- Numbers and hexadecimal ---------------------------------------------------------------------
+// ---- Numbers -------------------------------------------------------------------------------------
 
 /// A decimal number of type `T`, digits only.
 fn decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
@@ -474,20 +450,6 @@ fn decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
         return None;
     }
     text.parse().ok()
-}
-
-fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect()
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -567,17 +529,22 @@ mod tests {
     }
 
     #[test]
-    fn spf_ds_and_naptr_go_through_wire_data() {
+    fn spf_and_naptr_go_through_wire_data_and_ds_through_its_text() {
         let spf = read(SPF, "\"v=spf1 -all\"");
         assert!(spf.is_canonical());
         assert!(spf.as_str().starts_with("\\# "), "{spf}");
         assert_eq!(encode(SPF, &spf).unwrap(), "\"v=spf1 -all\"");
 
-        let ds = read(DS, "123 4 5 1234567890ABCDEF");
+        // DS reads and writes its canonical text (`Ds`), the documented field order.
+        let ds = read(RecordType::DS, "123 4 5 1234567890ABCDEF");
         assert!(ds.is_canonical(), "{ds}");
-        assert_eq!(encode(DS, &ds).unwrap(), "123 4 5 1234567890abcdef");
-        assert!(!read(DS, "123 4 5").is_canonical());
-        assert!(!read(DS, "123 4 5 abc").is_canonical());
+        assert_eq!(ds.as_str(), "123 4 5 1234567890abcdef");
+        assert_eq!(
+            encode(RecordType::DS, &ds).unwrap(),
+            "123 4 5 1234567890abcdef"
+        );
+        assert!(!read(RecordType::DS, "123 4 5").is_canonical());
+        assert!(!read(RecordType::DS, "123 4 5 abc").is_canonical());
 
         let text = "100 50 \"u\" \"E2U+sip\" \"!^(\\\\+441632960083)$!sip:\\\\1@example.com!\" .";
         let naptr = read(NAPTR, text);
@@ -662,6 +629,16 @@ mod tests {
             "ns.example.org. admin.example.org. 1 2 3 4 5",
         );
         assert_eq!(encode(RecordType::SOA, &soa), None);
+        // `update_soa` writes the canonical text, never one that needs an escape.
+        assert_eq!(
+            encode_soa(&soa).unwrap(),
+            "ns.example.org. admin.example.org. 1 2 3 4 5"
+        );
+        let escaped = data(
+            RecordType::SOA,
+            "ns.example.org. first\\.last.example.org. 1 2 3 4 5",
+        );
+        assert_eq!(encode_soa(&escaped), None);
         assert_eq!(
             encode(RecordType::A, &RecordData::non_canonical("odd")),
             None

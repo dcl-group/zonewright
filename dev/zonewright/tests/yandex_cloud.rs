@@ -20,9 +20,9 @@ use zonewright::providers::yandex_cloud::{
     AuthorizedKey, YandexCloud, YandexCloudConfig, YandexCloudCredentials,
 };
 use zonewright::{
-    AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
-    Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome,
-    SkipReason, Ttl, Txt,
+    AddOutcome, AnyProvider, CharacterStrings, Context, DeleteOutcome, DomainName, Error,
+    ErrorKind, Expect, Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet,
+    RrsetTtl, SetOutcome, SkipReason, Ttl, Txt, TxtBoundaries,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum;
@@ -4177,6 +4177,242 @@ async fn yandex_cloud_record_stale_zone_id() {
         SetOutcome::Replaced
     );
     assert_eq!(stored(&mock, REC, "A"), ["192.0.2.2"]);
+}
+
+// ---- TXT strings kept (design section 2.6) -----------------------------------------------------
+
+/// A TXT rrset of the kept reading at `name` with these strings, one record per list.
+fn kept_set(name: &str, records: &[&[&[u8]]]) -> RrSet {
+    RrSet::new_txt_kept(
+        dn(name),
+        None,
+        records
+            .iter()
+            .map(|strings| CharacterStrings::new(strings.iter().copied()).unwrap()),
+    )
+    .unwrap()
+}
+
+/// A kept TXT rrset is written as one data element per record, its strings quoted and
+/// separated by one space; read back equal in the kept reading and in a kept listing,
+/// `Unchanged` on a repeat without a write, replaced when only its cuts change, and deleted
+/// under a kept expectation; the joined reading of the same records is their joined value.
+#[tokio::test]
+async fn yandex_cloud_kept_txt_round_trip() {
+    let (mock, client) = setup().await;
+    let long = [b'k'; 255];
+    let wanted = kept_set(REC, &[&[b"v=a", b"b c"], &[&long, b"tail"], &[b"in\"ner"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Absent)
+            .await
+            .unwrap(),
+        SetOutcome::Created
+    );
+    let mut expected = vec![
+        "\"v=a\" \"b c\"".to_owned(),
+        format!("\"{}\" \"tail\"", "k".repeat(255)),
+        "\"in\\\"ner\"".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(stored(&mock, REC, "TXT"), expected);
+    let read = client
+        .get_rrset_with(&zone(), &dn(REC), RecordType::TXT, TxtBoundaries::Kept)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.same_records(&wanted), "{read:?}");
+    assert_eq!(read.txt_boundaries(), TxtBoundaries::Kept);
+    let listing = client
+        .list_rrsets_with(&zone(), TxtBoundaries::Kept)
+        .await
+        .unwrap();
+    let listed = listing
+        .rrsets
+        .iter()
+        .find(|set| set.name() == &dn(REC) && set.rtype() == RecordType::TXT)
+        .unwrap();
+    assert!(listed.same_records(&wanted), "{listed:?}");
+    assert_eq!(listed.txt_boundaries(), TxtBoundaries::Kept);
+
+    let before = writes(&mock);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wanted, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(writes(&mock), before);
+
+    let joined = client
+        .get_rrset(&zone(), &dn(REC), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(joined.txt_boundaries(), TxtBoundaries::Joined);
+    assert!(
+        joined
+            .records()
+            .contains(&Txt::new("v=ab c").unwrap().to_data().unwrap()),
+        "{joined:?}"
+    );
+
+    // Only the cuts change: the old element goes in the deletion, the new one in the addition.
+    let recut = kept_set(REC, &[&[b"v=ab", b" c"], &[&long, b"tail"], &[b"in\"ner"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &recut, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(writes(&mock), before + 1);
+    let update = last_update(&mock);
+    assert!(
+        update["additions"][0]["data"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("\"v=ab\" \" c\"")),
+        "{update}"
+    );
+    assert_eq!(
+        client
+            .delete_rrset(&zone(), &dn(REC), RecordType::TXT, Expect::Matches(&recut))
+            .await
+            .unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert!(mock.control().rrset(ZONE, REC, "TXT").is_none());
+}
+
+/// Kept forms not seen at the API are refused after the read and before any write: an empty
+/// string beside other strings, and a new record whose joined value another record of the set
+/// holds in other cuts. A record of such a form another writer stored is kept as it is.
+#[tokio::test]
+async fn yandex_cloud_kept_txt_refuses_unseen_forms() {
+    let (mock, client) = setup().await;
+    let forms: [&[&[u8]]; 3] = [&[b"a", b"", b"b"], &[b"", b"x"], &[b"x", b""]];
+    for strings in forms {
+        let set = kept_set(REC, &[strings]);
+        let e = client
+            .set_rrset(&zone(), &set, Expect::Any)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{strings:?}: {e:?}");
+    }
+    let pair = kept_set(REC, &[&[b"ab"], &[b"a", b"b"]]);
+    let e = client
+        .set_rrset(&zone(), &pair, Expect::Any)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+
+    // Another writer's `"a" "b"`: a new record of the value `ab` in other cuts is refused, one
+    // of another value is added next to it.
+    mock.control()
+        .insert_rrset(ZONE, REC, "TXT", "60", &["\"a\" \"b\""]);
+    let read = client
+        .get_rrset_with(&zone(), &dn(REC), RecordType::TXT, TxtBoundaries::Kept)
+        .await
+        .unwrap()
+        .unwrap();
+    let clash = kept_set(REC, &[&[b"a", b"b"], &[b"ab"]]);
+    let e = client
+        .set_rrset(&zone(), &clash, Expect::Matches(&read))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+    let wider = kept_set(REC, &[&[b"a", b"b"], &[b"c", b"d"]]);
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &wider, Expect::Matches(&read))
+            .await
+            .unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(stored(&mock, REC, "TXT"), ["\"a\" \"b\"", "\"c\" \"d\""]);
+}
+
+/// What other writers store reads in the kept reading as the name servers were seen to serve
+/// it: quoted strings as they are, also with nothing between them, unquoted words as strings
+/// of their own, a long quoted string as the API stored it (already cut), escapes decoded; data
+/// the reading leaves undecided as non-canonical data.
+#[tokio::test]
+async fn yandex_cloud_kept_read_of_foreign_forms() {
+    let (mock, client) = setup().await;
+    let long = "x".repeat(300);
+    let stored_long = foreign_txt(&mock, &format!("\"{long}\"")).await;
+    assert_eq!(
+        stored_long,
+        [format!("\"{}\" \"{}\"", "x".repeat(255), "x".repeat(45))]
+    );
+    mock.control().insert_rrset(
+        ZONE,
+        NAME,
+        "TXT",
+        "60",
+        &[
+            &stored_long[0],
+            "\"a\"\"b\"",
+            "two words",
+            "\"caf\\195\\169\" \"\\\"q\\\"\"",
+            "\"\"",
+            "a;b",
+        ],
+    );
+    let read = client
+        .get_rrset_with(&zone(), &name(), RecordType::TXT, TxtBoundaries::Kept)
+        .await
+        .unwrap()
+        .unwrap();
+    let canonical: Vec<&RecordData> = read.records().iter().filter(|d| d.is_canonical()).collect();
+    let expected = kept_set(
+        NAME,
+        &[
+            &[&[b'x'; 255], &[b'x'; 45]],
+            &[b"a", b"b"],
+            &[b"two", b"words"],
+            &[b"caf\xc3\xa9", b"\"q\""],
+            &[b""],
+        ],
+    );
+    assert_eq!(canonical.len(), expected.records().len(), "{read:?}");
+    for data in expected.records() {
+        assert!(read.records().contains(data), "{data}: {read:?}");
+    }
+    assert!(
+        read.records()
+            .iter()
+            .any(|d| !d.is_canonical() && d.as_str() == "a;b"),
+        "{read:?}"
+    );
+    // The joined reading of the same records.
+    let joined = client
+        .get_rrset(&zone(), &name(), RecordType::TXT)
+        .await
+        .unwrap()
+        .unwrap();
+    for value in [long.as_str(), "ab", "twowords", "caf\u{e9}\"q\"", ""] {
+        assert!(
+            joined
+                .records()
+                .contains(&Txt::new(value.as_bytes()).unwrap().to_data().unwrap()),
+            "{value}: {joined:?}"
+        );
+    }
+    // The client only read.
+    assert_eq!(writes(&mock), 0);
+}
+
+/// The kept reading tells `"a" "b"` from `"ab"`, and a change of the cuts alone is a write
+/// (`common::kept`).
+#[tokio::test]
+async fn yandex_cloud_kept_txt_tells_cuts_apart() {
+    let (_mock, client) = setup().await;
+    common::kept::tells_cuts_apart(&client, &zone(), "kept-cuts").await;
 }
 
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------

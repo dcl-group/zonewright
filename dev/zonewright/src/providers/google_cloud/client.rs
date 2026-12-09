@@ -21,7 +21,7 @@ use crate::provider::{
 use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
-use crate::{rrsets, values};
+use crate::{rrsets, soa, values};
 
 use super::api::{self, Api, ManagedZone, Parts};
 use super::config::{self, DEFAULT_POLL_MS, GoogleCloudConfig, GoogleCloudCredentials};
@@ -434,17 +434,24 @@ impl Provider for GoogleCloud {
             .await
     }
 
+    /// Every field of the SOA rrset at the zone's name, and its TTL.
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        Call::get_soa(zone)
+            .observe(self, || soa::get_soa(self, zone))
+            .await
     }
 
+    /// Changes RNAME, the serial, REFRESH, RETRY, EXPIRE, MINIMUM or the TTL of the SOA rrset
+    /// with one change that deletes the rrset as read and adds the new one (the module
+    /// `soa.rs`); MNAME is not documented as changeable and is not offered.
     async fn update_soa(
         &self,
         zone: &DomainName,
         update: &crate::record::SoaFields,
     ) -> Result<SetOutcome, Error> {
-        let _ = update;
-        Call::update_soa(zone).unsupported(self).await
+        Call::update_soa(zone)
+            .observe(self, || soa::update_soa(self, zone, update))
+            .await
     }
 }
 

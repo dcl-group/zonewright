@@ -133,7 +133,8 @@
 //! - Types. SOA is read-only: "created automatically ... cannot be edited or deleted"
 //!   (<https://docs.selectel.ru/en/networks-services/dns/records/add-record/>); its content form
 //!   is not documented, which is harmless for a type that is only read: text the parser refuses
-//!   is carried as non-canonical data. TLSA is not accepted by the API.
+//!   is carried as non-canonical data (`get_soa`, `soa.rs`, reads the form seen live). TLSA is
+//!   not accepted by the API.
 //! - Equal contents. The record layer never asks for one value twice and keeps a record it does
 //!   not replace exactly as read, so the client does not send two equal contents. An rrset in
 //!   which another writer stored one value in two spellings reads as that value once
@@ -143,7 +144,26 @@
 //!
 //! The NS rrset at the apex is created with the zone and "cannot be edited or deleted" (same
 //! page; the Terraform docs say NS records can be managed "only for a subdomain"); the record
-//! layer refuses writes to it before any request.
+//! layer refuses writes to it before any request (`ApexNs::NotWritable`).
+//!
+//! # TXT records in the kept reading
+//!
+//! The client offers TXT records as their character-strings (`TxtBoundaries::Kept`, design
+//! section 2.6), on what the live API was seen to do with them (the observations above, of
+//! 2026-12-06 and 2026-12-08): content of several quoted strings is listed byte for byte as
+//! written and served as those strings (`"a" "b"` as two, `"<255>" "<45>"` as written); `""` is
+//! served as one empty string; one quoted string of 300 octets is listed as one string and
+//! served as strings of 255 and 45 octets.
+//!
+//! - Reading ([`read_content_with`]): content is read in the provider reading with its strings
+//!   kept; a listed string longer than 255 octets (another writer's, or one written before) reads
+//!   as its cuts of 255 octets, as the name servers were seen to serve it. Unquoted content is
+//!   non-canonical data, as in the joined reading.
+//! - Writing: canonical text of the kept reading is quoted strings separated by one space (the
+//!   API refuses two spaces between strings, observed on 2026-12-08, and `"a""b"`, observed on
+//!   2026-12-06), so it is sent as it is, each string as written. A form not seen at the API is
+//!   not sent ([`kept_form_seen`]): an empty string beside other strings. An rrset that holds
+//!   such a record already keeps it, written back exactly as read.
 //!
 //! # Disabled records and attributes the model does not carry
 //!
@@ -161,7 +181,10 @@ use crate::locks::NameLocks;
 use crate::meta::Capabilities;
 use crate::name::DomainName;
 use crate::provider::ZoneListing;
-use crate::record::{RecordData, RecordType, RrsetTtl, SvcParam, Svcb, Txt, TxtDialect};
+use crate::record::{
+    CharacterStrings, RecordData, RecordType, RrsetTtl, SvcParam, Svcb, Txt, TxtBoundaries,
+    TxtDialect,
+};
 use crate::redact::Detail;
 use crate::rrsets::{self, Current, Found, Listing, Member, RrsetBase, SetTtl, Stored, WholeSet};
 
@@ -222,6 +245,95 @@ pub(super) fn read_content(zone: &DomainName, rtype: RecordType, content: &str) 
         return RecordData::non_canonical(content);
     }
     absolute
+}
+
+/// A value as the API returned it, in the TXT reading `txt`: [`read_content`] in the joined
+/// reading and for every type but TXT; TXT content in the kept reading by [`read_txt_kept`].
+pub(super) fn read_content_with(
+    zone: &DomainName,
+    rtype: RecordType,
+    content: &str,
+    txt: TxtBoundaries,
+) -> RecordData {
+    if rtype == RecordType::TXT && txt == TxtBoundaries::Kept {
+        return read_txt_kept(content);
+    }
+    read_content(zone, rtype, content)
+}
+
+/// TXT content in the kept reading (module documentation, "TXT records in the kept reading"):
+/// quoted strings in the provider reading, each kept; a string longer than 255 octets as its
+/// cuts of 255 octets. Unquoted content, and content the provider reading refuses, is
+/// non-canonical data.
+// Observed against the live API of Selectel on 2026-12-06 (creates of TXT rrsets, the listing,
+// and the answers of the zone's name servers): `"a" "b"` listed byte for byte and served as two
+// strings; one quoted string of 300 octets listed as one string and served as two strings of
+// 255 and 45 octets; `"<255>" "<45>"` listed and served as written; `""` served as one empty
+// string.
+pub(super) fn read_txt_kept(content: &str) -> RecordData {
+    if !content.trim_start().starts_with('"') {
+        return RecordData::non_canonical(content);
+    }
+    let read =
+        RecordData::from_provider_kept(RecordType::TXT, content, None, TxtDialect::Presentation);
+    if read.is_canonical() {
+        return read;
+    }
+    served_cuts(content)
+        .and_then(|strings| strings.to_data().ok())
+        .unwrap_or(read)
+}
+
+/// The strings the name servers serve for quoted content whose strings may be longer than 255
+/// octets: each string decoded in the provider reading and cut into strings of 255 octets (an
+/// empty string stays one empty string). `None` for content that is not quoted strings
+/// separated by whitespace or by nothing.
+fn served_cuts(content: &str) -> Option<CharacterStrings> {
+    let mut strings: Vec<Vec<u8>> = Vec::new();
+    let mut rest = content.trim();
+    while !rest.is_empty() {
+        let end = closing_quote(rest)?;
+        let (quoted, tail) = rest.split_at(end + 1);
+        let value = TxtDialect::Presentation.read(quoted)?;
+        if value.as_bytes().is_empty() {
+            strings.push(Vec::new());
+        }
+        strings.extend(value.as_bytes().chunks(255).map(<[u8]>::to_vec));
+        rest = tail.trim_start();
+    }
+    CharacterStrings::new(strings).ok()
+}
+
+/// The position of the quote that closes the quoted string `text` starts with; `None` when it
+/// does not start with one or the string is not closed. A backslash escapes the next character.
+fn closing_quote(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices();
+    if chars.next()?.1 != '"' {
+        return None;
+    }
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next()?;
+            }
+            '"' => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A TXT value of the kept reading is sent only in a form seen at the API (module
+/// documentation, "TXT records in the kept reading"): not an empty string beside other strings,
+/// which was not tried. Every other type, and the joined reading (whose canonical form never
+/// has one), passes.
+fn kept_form_seen(rtype: RecordType, data: &RecordData) -> bool {
+    if rtype != RecordType::TXT {
+        return true;
+    }
+    CharacterStrings::from_data(data).is_ok_and(|kept| {
+        kept.strings().len() == 1 || kept.strings().iter().all(|string| !string.is_empty())
+    })
 }
 
 /// The API's text for a value of type `rtype`, or `None` when the client cannot send it (see
@@ -429,17 +541,22 @@ impl RrsetBase for SelectelV2 {
     }
 
     fn can_send(&self, rtype: RecordType, data: &RecordData) -> bool {
-        write_content(rtype, data).is_some()
+        kept_form_seen(rtype, data) && write_content(rtype, data).is_some()
     }
 }
 
-/// The record layer's view of an rrset the API returned.
-fn found(zone: &DomainName, rtype: RecordType, rrset: Rrset) -> Found<Record, Rrset> {
+/// The record layer's view of an rrset the API returned, read in the TXT reading `txt`.
+fn found(
+    zone: &DomainName,
+    rtype: RecordType,
+    rrset: Rrset,
+    txt: TxtBoundaries,
+) -> Found<Record, Rrset> {
     let records = rrset
         .records
         .iter()
         .map(|record| Stored {
-            data: read_content(zone, rtype, &record.content),
+            data: read_content_with(zone, rtype, &record.content, txt),
             enabled: !record.disabled,
             ttl: None,
             handle: record.clone(),
@@ -479,10 +596,21 @@ impl WholeSet for SelectelV2 {
         name: &DomainName,
         rtype: RecordType,
     ) -> Result<Current<Record, Rrset, String>, Error> {
+        self.read_with(zone, name, rtype, TxtBoundaries::Joined)
+            .await
+    }
+
+    async fn read_with(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> Result<Current<Record, Rrset, String>, Error> {
         let (zone_id, rrset) = self.read_rrset(zone, name, &rtype.to_string()).await?;
         Ok(Current {
             context: zone_id,
-            found: rrset.map(|rrset| found(zone, rtype, rrset)),
+            found: rrset.map(|rrset| found(zone, rtype, rrset, txt)),
         })
     }
 
@@ -540,9 +668,14 @@ impl WholeSet for SelectelV2 {
 }
 
 impl SelectelV2 {
-    /// `list_rrsets`: every rrset of the zone, all pages, under the zone-ID cache.
-    pub(super) async fn list_zone(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
-        rrsets::check_list(self, zone)?;
+    /// `list_rrsets_with`: every rrset of the zone in the TXT reading `txt`, all pages, under
+    /// the zone-ID cache.
+    pub(super) async fn list_zone(
+        &self,
+        zone: &DomainName,
+        txt: TxtBoundaries,
+    ) -> Result<ZoneListing, Error> {
+        rrsets::check_list_with(self, zone, txt)?;
         let (_, all) = self
             .zones
             .read_zone(
@@ -557,7 +690,7 @@ impl SelectelV2 {
                 },
             )
             .await?;
-        let mut listing = Listing::new(zone);
+        let mut listing = Listing::new_with(zone, txt);
         for rrset in all {
             let name = DomainName::parse(&rrset.name).ok();
             let ttl = RrsetTtl::from_secs(rrset.ttl).ok();
@@ -572,7 +705,7 @@ impl SelectelV2 {
             let records = match rrset.rtype.parse::<RecordType>() {
                 Ok(rtype) => enabled
                     .iter()
-                    .map(|content| read_content(zone, rtype, content))
+                    .map(|content| read_content_with(zone, rtype, content, txt))
                     .collect(),
                 Err(_) => enabled
                     .iter()
@@ -604,7 +737,10 @@ mod tests {
     #[test]
     fn an_existing_ttl_out_of_the_model_is_sent_back_as_stated() {
         let big = rrset(u32::MAX);
-        assert_eq!(found(&dn(), RecordType::TXT, big.clone()).ttl, None);
+        assert_eq!(
+            found(&dn(), RecordType::TXT, big.clone(), TxtBoundaries::Joined).ttl,
+            None
+        );
         assert_eq!(write_ttl(SetTtl::Existing(None), Some(&big), 60), u32::MAX);
         // Without a prior rrset the setting stands in.
         assert_eq!(write_ttl(SetTtl::Existing(None), None, 60), 60);
@@ -619,5 +755,63 @@ mod tests {
 
     fn dn() -> DomainName {
         DomainName::parse("example.org").unwrap()
+    }
+
+    fn kept(strings: &[&[u8]]) -> RecordData {
+        CharacterStrings::new(strings.iter().copied())
+            .unwrap()
+            .to_data()
+            .unwrap()
+    }
+
+    /// The kept reading keeps the strings of quoted content, reads a string over 255 octets as
+    /// its cuts of 255, and keeps unquoted content as non-canonical data; the joined reading
+    /// joins as before.
+    #[test]
+    fn txt_content_in_the_kept_reading() {
+        assert_eq!(read_txt_kept(r#""a" "b""#), kept(&[b"a", b"b"]));
+        assert_eq!(read_txt_kept(r#""a""b""#), kept(&[b"a", b"b"]));
+        assert_eq!(
+            read_txt_kept(r#""in\"ner" "\195\169""#),
+            kept(&[b"in\"ner", b"\xc3\xa9"])
+        );
+        assert_eq!(read_txt_kept(r#""""#), kept(&[b""]));
+        let long = "x".repeat(300);
+        assert_eq!(
+            read_txt_kept(&format!("\"{long}\" \"y\"")),
+            kept(&[&[b'x'; 255], &[b'x'; 45], b"y"])
+        );
+        assert_eq!(
+            read_txt_kept(&format!("\"{}\"", "z".repeat(510))),
+            kept(&[&[b'z'; 255], &[b'z'; 255]])
+        );
+        for raw in ["unquoted", r#""open"#, r#""a" b"#] {
+            assert!(!read_txt_kept(raw).is_canonical(), "{raw}");
+        }
+        assert_eq!(
+            read_content_with(&dn(), RecordType::TXT, r#""a" "b""#, TxtBoundaries::Joined),
+            Txt::new("ab").unwrap().to_data().unwrap()
+        );
+        assert_eq!(
+            read_content_with(&dn(), RecordType::A, "192.0.2.1", TxtBoundaries::Kept),
+            RecordData::parse(RecordType::A, "192.0.2.1").unwrap()
+        );
+    }
+
+    /// An empty string beside others is not sent; every other kept form is, as canonical text.
+    #[test]
+    fn kept_forms_not_seen_are_not_sent() {
+        assert!(kept_form_seen(RecordType::TXT, &kept(&[b"a", b"b"])));
+        assert!(kept_form_seen(RecordType::TXT, &kept(&[b""])));
+        assert!(kept_form_seen(
+            RecordType::TXT,
+            &kept(&[&[b'x'; 255], b"y"])
+        ));
+        assert!(!kept_form_seen(RecordType::TXT, &kept(&[b"a", b"", b"b"])));
+        assert!(!kept_form_seen(RecordType::TXT, &kept(&[b"", b"x"])));
+        assert_eq!(
+            write_content(RecordType::TXT, &kept(&[b"a", b"b"])).as_deref(),
+            Some(r#""a" "b""#)
+        );
     }
 }

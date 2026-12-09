@@ -104,7 +104,7 @@ use crate::id::ProviderId;
 use crate::locks::NameLocks;
 use crate::meta::Capabilities;
 use crate::name::DomainName;
-use crate::record::{RrsetTtl, Txt, TxtDialect};
+use crate::record::{CharacterStrings, RrsetTtl, Txt, TxtDialect};
 use crate::redact::Detail;
 use crate::values::{Member, SetRead, SetState, TxtBase, TxtRecord, TxtSet, WholeSet, WriteTtl};
 
@@ -168,11 +168,39 @@ const SPECIAL: [char; 3] = [';', '(', ')'];
 // several strings and as a comment; the rule of the TXT section is followed, and the
 // observation of 2026-12-06 confirms it.
 pub(super) fn read_txt(data: &str) -> Option<Txt> {
+    let mut value = Vec::new();
+    for string in txt_strings(data)? {
+        value.extend_from_slice(string.as_bytes());
+    }
+    Txt::new(value).ok()
+}
+
+/// TXT data in the kept reading (`TxtBoundaries::Kept`, design section 2.6): the strings of
+/// [`read_txt`], each kept, which is what the name servers serve. `None` where [`read_txt`] is
+/// `None`, and for a string of more than 255 octets, which the API was not seen to list (it
+/// splits a longer quoted string itself, the module documentation) and whose served form is
+/// therefore not known.
+// Observed against the live API of Yandex Cloud on 2026-12-06 and 2026-12-07 (the table of the
+// module documentation): `"a" "b"` and `"a""b"` are served as the two strings `"a" "b"`,
+// unquoted `two words` as `"two" "words"`, `""` as one empty string, and a quoted string of
+// 300 octets is listed as `"<255 a>" "<45 a>"` and served as those two strings.
+pub(super) fn read_txt_strings(data: &str) -> Option<CharacterStrings> {
+    CharacterStrings::new(
+        txt_strings(data)?
+            .into_iter()
+            .map(|string| string.as_bytes().to_vec()),
+    )
+    .ok()
+}
+
+/// The character-strings of TXT data by the rule of [`read_txt`], each decoded, or `None`
+/// where that rule does not decide.
+fn txt_strings(data: &str) -> Option<Vec<Txt>> {
     let blank = |c: char| c.is_ascii_whitespace();
     if !data.is_ascii() {
         return None;
     }
-    let mut value = Vec::new();
+    let mut strings = Vec::new();
     let mut rest = data.trim_matches(blank);
     if rest.is_empty() {
         return None;
@@ -191,11 +219,10 @@ pub(super) fn read_txt(data: &str) -> Option<Txt> {
         // Whitespace separates strings, and so does a quote: an unquoted string ends at a
         // quote, and a quoted one may be followed at once by another string of either kind
         // (observed: `"a""b"`, `"a"b` and `a"b"` are served as `"a" "b"`).
-        let string = TxtDialect::Presentation.read(token)?;
-        value.extend_from_slice(string.as_bytes());
+        strings.push(TxtDialect::Presentation.read(token)?);
         rest = tail.trim_start_matches(blank);
     }
-    Txt::new(value).ok()
+    Some(strings)
 }
 
 /// The byte offset of the `"` that closes the quoted string `text` starts with, skipping

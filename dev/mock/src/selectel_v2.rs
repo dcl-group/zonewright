@@ -155,7 +155,10 @@
 //! The mock is a [`ChangeSource`]: it reports every change of its published records (records
 //! that are not disabled, in every zone of every project) through [`SelectelV2Mock::changes`],
 //! and a `link::link` serves them over DNS. The `disabled` flag of a zone does not
-//! change what is published. [`Control::reset`] returns the mock to its seed.
+//! change what is published. A TXT string longer than 255 octets is published as its cuts of 255
+//! octets: observed against the live API of Selectel on 2026-12-06, one quoted string of 300
+//! octets was listed as one string and served as strings of 255 and 45 octets.
+//! [`Control::reset`] returns the mock to its seed.
 
 // Handlers return finished HTTP answers as their error values and hand them straight to axum;
 // boxing them would only add noise.
@@ -366,7 +369,13 @@ impl Inner {
                 .records
                 .iter()
                 .filter(|r| !r.disabled)
-                .map(|r| r.content.clone())
+                .map(|r| {
+                    if rrset.rtype == "TXT" {
+                        served_txt(&r.content)
+                    } else {
+                        r.content.clone()
+                    }
+                })
                 .collect();
             out.rrset(
                 &zone.name,
@@ -1325,6 +1334,73 @@ fn quoted_strings(text: &str) -> Option<Vec<&str>> {
     }
 }
 
+/// TXT content as the name servers serve it (module documentation): each quoted string longer
+/// than 255 octets cut into strings of 255 octets, the others as stored. Content that is not
+/// quoted strings is returned as it is.
+fn served_txt(content: &str) -> String {
+    let Some(strings) = quoted_strings(content) else {
+        return content.to_owned();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for string in strings {
+        let octets = txt_octets(string);
+        if octets.len() <= 255 {
+            out.push(string.to_owned());
+            continue;
+        }
+        for chunk in octets.chunks(255) {
+            let mut quoted = String::from("\"");
+            for &byte in chunk {
+                match byte {
+                    b'"' => quoted.push_str("\\\""),
+                    b'\\' => quoted.push_str("\\\\"),
+                    0x20..=0x7e => quoted.push(char::from(byte)),
+                    _ => quoted.push_str(&format!("\\{byte:03}")),
+                }
+            }
+            quoted.push('"');
+            out.push(quoted);
+        }
+    }
+    out.join(" ")
+}
+
+/// The octets of one quoted string of TXT content: `\DDD` is the octet of its value modulo
+/// 256 (`"\256"` was served as the octet 0, observed on 2026-12-08), `\X` is `X`, raw UTF-8 its
+/// octets.
+fn txt_octets(quoted: &str) -> Vec<u8> {
+    let inner = quoted
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(quoted)
+        .as_bytes();
+    let mut out = Vec::with_capacity(inner.len());
+    let mut at = 0;
+    while let Some(&byte) = inner.get(at) {
+        if byte != b'\\' {
+            out.push(byte);
+            at += 1;
+            continue;
+        }
+        match inner.get(at + 1..at + 4) {
+            Some(digits) if digits.iter().all(u8::is_ascii_digit) => {
+                let value = digits
+                    .iter()
+                    .fold(0u32, |value, digit| value * 10 + u32::from(digit - b'0'));
+                out.push(u8::try_from(value % 256).unwrap_or(0));
+                at += 4;
+            }
+            _ => {
+                if let Some(&next) = inner.get(at + 1) {
+                    out.push(next);
+                }
+                at += 2;
+            }
+        }
+    }
+    out
+}
+
 /// The refusal of TXT content that starts with a quote but is not quoted strings.
 // Observed against the live API of Selectel on 2026-12-08 (a probe of plain requests): `"abc`
 // is refused with "Data field in DNS should end on a quote (\") in '\"abc'", and `"a"x"b"` with
@@ -1932,7 +2008,26 @@ async fn rrset_delete(
 
 #[cfg(test)]
 mod tests {
-    use super::{content_check, content_valid, is_uuid, rfc3339};
+    use super::{content_check, content_valid, is_uuid, rfc3339, served_txt};
+
+    /// A string over 255 octets is served as its cuts of 255 octets; every other string as
+    /// stored.
+    #[test]
+    fn long_txt_strings_are_served_in_cuts() {
+        let long = "x".repeat(300);
+        assert_eq!(
+            served_txt(&format!("\"{long}\" \"b\"")),
+            format!("\"{}\" \"{}\" \"b\"", "x".repeat(255), "x".repeat(45))
+        );
+        let escaped = format!("\"{}\\\"\\195\"", "y".repeat(254));
+        assert_eq!(
+            served_txt(&escaped),
+            format!("\"{}\\\"\" \"\\195\"", "y".repeat(254))
+        );
+        for stored in ["\"a\" \"b\"", "\"\"", "\"in\\\"ner\"", "unquoted"] {
+            assert_eq!(served_txt(stored), stored);
+        }
+    }
 
     #[test]
     fn content_is_checked_per_type() {

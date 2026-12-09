@@ -22,8 +22,7 @@ use crate::provider::{
 use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
 use crate::redact::Detail;
-use crate::rrsets;
-use crate::values;
+use crate::{rrsets, soa, values};
 
 use super::api::{self, Api};
 use super::config::{self, Route53Config, Route53Credentials};
@@ -408,17 +407,24 @@ impl Provider for Route53 {
             .await
     }
 
+    /// Every field of the SOA record set at the zone's name, and its TTL.
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+        Call::get_soa(zone)
+            .observe(self, || soa::get_soa(self, zone))
+            .await
     }
 
+    /// Changes RNAME, the serial, REFRESH, RETRY, EXPIRE, MINIMUM or the TTL of the SOA record
+    /// set with one conditional change batch (the module `soa.rs`); MNAME is Route 53's own and
+    /// is not offered. Route 53 never changes the serial itself.
     async fn update_soa(
         &self,
         zone: &DomainName,
         update: &crate::record::SoaFields,
     ) -> Result<SetOutcome, Error> {
-        let _ = update;
-        Call::update_soa(zone).unsupported(self).await
+        Call::update_soa(zone)
+            .observe(self, || soa::update_soa(self, zone, update))
+            .await
     }
 }
 

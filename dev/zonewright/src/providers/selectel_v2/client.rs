@@ -48,8 +48,9 @@ use crate::provider::{
 };
 use crate::providers::stored;
 use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
+use crate::record::{SoaFields, TxtBoundaries};
 use crate::redact::Detail;
-use crate::{rrsets, values};
+use crate::{rrsets, soa, values};
 
 use super::api::{self, Api, Zone};
 use super::config::{self, Project, SelectelV2Config, SelectelV2Credentials};
@@ -371,7 +372,7 @@ impl Provider for SelectelV2 {
     /// is listed too; what the model cannot hold is in `skipped`.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, || self.list_zone(zone))
+            .observe(self, || self.list_zone(zone, TxtBoundaries::Joined))
             .await
     }
 
@@ -434,13 +435,15 @@ impl Provider for SelectelV2 {
             .await
     }
 
+    /// Every rrset of the zone, TXT records in the reading `txt`; the kept reading as the
+    /// client's `records.rs` describes it ("TXT records in the kept reading").
     async fn list_rrsets_with(
         &self,
         zone: &DomainName,
-        txt: crate::record::TxtBoundaries,
+        txt: TxtBoundaries,
     ) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .joined(self, txt, || Provider::list_rrsets(self, zone))
+            .observe(self, || self.list_zone(zone, txt))
             .await
     }
 
@@ -449,24 +452,28 @@ impl Provider for SelectelV2 {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-        txt: crate::record::TxtBoundaries,
+        txt: TxtBoundaries,
     ) -> Result<Option<RrSet>, Error> {
         Call::get_rrset(zone, name, rtype)
-            .joined(self, txt, || Provider::get_rrset(self, zone, name, rtype))
+            .observe(self, || {
+                rrsets::get_whole_set_with(self, zone, name, rtype, txt)
+            })
             .await
     }
 
-    async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
-        Call::get_soa(zone).unsupported(self).await
+    /// Every field of the SOA record of the zone, as the listing holds it, and its TTL. The SOA
+    /// cannot be edited at Selectel (`soa.rs`).
+    async fn get_soa(&self, zone: &DomainName) -> Result<SoaFields, Error> {
+        Call::get_soa(zone)
+            .observe(self, || soa::get_soa(self, zone))
+            .await
     }
 
-    async fn update_soa(
-        &self,
-        zone: &DomainName,
-        update: &crate::record::SoaFields,
-    ) -> Result<SetOutcome, Error> {
-        let _ = update;
-        Call::update_soa(zone).unsupported(self).await
+    /// `Error::Unsupported`: the SOA "cannot be edited" (`soa.rs`).
+    async fn update_soa(&self, zone: &DomainName, update: &SoaFields) -> Result<SetOutcome, Error> {
+        Call::update_soa(zone)
+            .observe(self, || soa::update_soa(self, zone, update))
+            .await
     }
 }
 

@@ -21,8 +21,8 @@ use zonewright::providers::google_cloud::{
 };
 use zonewright::{
     AddOutcome, AnyProvider, Context, DeleteOutcome, DomainName, Error, ErrorKind, Expect,
-    Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl, SetOutcome,
-    SkipReason, Txt,
+    OperationPart, Provider, ProviderId, RecordData, RecordType, RemoveOutcome, RrSet, RrsetTtl,
+    SetOutcome, SkipReason, Soa, SoaField, SoaFields, TargetName, Txt,
 };
 use zonewright_mock::Fault;
 use zonewright_mock::axum;
@@ -3030,6 +3030,286 @@ async fn google_cloud_record_stale_zone_id() {
     assert_eq!(stored(&mock, REC, "A"), ["192.0.2.2"]);
 }
 
+// ---- SOA (design section 3.10) -----------------------------------------------------------------
+
+/// The SOA rrdata Cloud DNS gives a new zone in the mock.
+const SEED_SOA: &str =
+    "ns-cloud-a1.googledomains.test. cloud-dns-hostmaster.google.test. 1 21600 3600 259200 300";
+
+/// The SOA fields of [`SEED_SOA`] with its TTL, 21600.
+fn seed_soa() -> SoaFields {
+    let data = RecordData::parse(RecordType::SOA, SEED_SOA).unwrap();
+    SoaFields::of(
+        &Soa::from_data(&data).unwrap(),
+        Some(RrsetTtl::from_secs(21_600).unwrap()),
+    )
+}
+
+/// The SOA rrset the mock holds for the zone: its TTL and its rrdatas.
+fn mock_soa(mock: &GoogleCloudMock) -> (Option<i64>, Vec<String>) {
+    let set = mock.control().rrset(ZONE, ZONE, "SOA").unwrap();
+    (set.ttl, set.rrdatas)
+}
+
+/// `get_soa` reports the seven fields and the TTL of the SOA rrset with a read of that rrset;
+/// a zone without one, or with one the client cannot read, is `Protocol`.
+#[tokio::test]
+async fn google_cloud_get_soa() {
+    let (mock, client) = setup().await;
+    assert_eq!(client.get_soa(&zone()).await.unwrap(), seed_soa());
+    let reads = mock.log().matching(Some("GET"), RRSETS);
+    assert_eq!(reads.len(), 1);
+    let query = reads[0].query.clone().unwrap_or_default();
+    assert!(query.contains("type=SOA"), "{query}");
+    assert_eq!(writes(&mock), 0);
+
+    mock.control()
+        .insert_rrset(ZONE, ZONE, "SOA", 21_600, &["not an soa"]);
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    mock.control().delete_rrset(ZONE, ZONE, "SOA");
+    let e = client.get_soa(&zone()).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+    assert_eq!(writes(&mock), 0);
+}
+
+/// Each offered field is changed by one change that deletes the SOA rrset as read and adds the
+/// new one; the other fields and the serial as read are written back; a repeat is `Unchanged`
+/// without a write; a change of the rrset by another writer after the read is run again.
+#[tokio::test]
+async fn google_cloud_update_soa_fields() {
+    let (mock, client) = setup().await;
+    let caps = ProviderId::GoogleCloud.meta().capabilities;
+    let updates = [
+        (
+            SoaField::Rname,
+            SoaFields {
+                rname: Some(TargetName::parse("dns-admin.example.org.").unwrap()),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Serial,
+            SoaFields {
+                serial: Some(2_026_120_901),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Refresh,
+            SoaFields {
+                refresh: Some(7200),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Retry,
+            SoaFields {
+                retry: Some(600),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Expire,
+            SoaFields {
+                expire: Some(604_800),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Minimum,
+            SoaFields {
+                minimum: Some(60),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            SoaField::Ttl,
+            SoaFields {
+                ttl: Some(RrsetTtl::from_secs(300).unwrap()),
+                ..SoaFields::default()
+            },
+        ),
+    ];
+    assert_eq!(
+        updates.iter().map(|(field, _)| *field).collect::<Vec<_>>(),
+        caps.soa_fields
+    );
+    let mut expected = seed_soa();
+    for (field, update) in &updates {
+        let (old_ttl, old_rrdatas) = mock_soa(&mock);
+        let before = writes(&mock);
+        assert_eq!(
+            client.update_soa(&zone(), update).await.unwrap(),
+            SetOutcome::Replaced,
+            "{field}"
+        );
+        assert_eq!(writes(&mock), before + 1, "{field}");
+        let change = last_change(&mock);
+        assert_eq!(
+            change["deletions"][0]["rrdatas"],
+            json!(old_rrdatas),
+            "{field}"
+        );
+        assert_eq!(change["deletions"][0]["ttl"], json!(old_ttl), "{field}");
+        let (new_ttl, new_rrdatas) = mock_soa(&mock);
+        assert_eq!(
+            change["additions"][0]["rrdatas"],
+            json!(new_rrdatas),
+            "{field}"
+        );
+        assert_eq!(change["additions"][0]["ttl"], json!(new_ttl), "{field}");
+        assert_eq!(change["additions"][0]["type"], "SOA");
+        assert_eq!(change["additions"][0]["name"], "example.org.");
+        expected = SoaFields {
+            mname: expected.mname,
+            rname: update.rname.clone().or(expected.rname),
+            serial: update.serial.or(expected.serial),
+            refresh: update.refresh.or(expected.refresh),
+            retry: update.retry.or(expected.retry),
+            expire: update.expire.or(expected.expire),
+            minimum: update.minimum.or(expected.minimum),
+            ttl: update.ttl.or(expected.ttl),
+        };
+        assert_eq!(client.get_soa(&zone()).await.unwrap(), expected, "{field}");
+        assert_eq!(
+            client.update_soa(&zone(), update).await.unwrap(),
+            SetOutcome::Unchanged,
+            "{field}"
+        );
+        assert_eq!(writes(&mock), before + 1, "{field}");
+    }
+    assert_eq!(
+        mock_soa(&mock),
+        (
+            Some(300),
+            vec![
+                "ns-cloud-a1.googledomains.test. dns-admin.example.org. 2026120901 7200 600 \
+                 604800 60"
+                    .to_owned()
+            ]
+        )
+    );
+    // Another writer changes the SOA between the read and the write: the deletion no longer
+    // matches, and the update runs once more from a fresh read.
+    let control = mock.control().clone();
+    mock.faults().push(Fault::on("POST", CHANGES).run(move || {
+        control.edit_rrset(ZONE, ZONE, "SOA", |set| {
+            set.rrdatas = vec![
+                "ns-cloud-a1.googledomains.test. other.example.org. 2026120902 7200 600 604800 \
+                 60"
+                .to_owned(),
+            ];
+        });
+    }));
+    let retry = SoaFields {
+        retry: Some(1200),
+        ..SoaFields::default()
+    };
+    assert_eq!(
+        client.update_soa(&zone(), &retry).await.unwrap(),
+        SetOutcome::Replaced
+    );
+    assert_eq!(
+        mock_soa(&mock).1,
+        ["ns-cloud-a1.googledomains.test. other.example.org. 2026120902 7200 1200 604800 60"]
+    );
+}
+
+/// What `update_soa` refuses: MNAME (`Unsupported`, part `SoaField(Mname)`), an empty update,
+/// the provider's default as the TTL and an RNAME that needs an escape before any request; a
+/// serial that does not follow the one read after the read, with nothing written.
+#[tokio::test]
+async fn google_cloud_update_soa_refusals() {
+    let (mock, client) = setup().await;
+    let mname = SoaFields {
+        mname: Some(TargetName::parse("ns.example.net.").unwrap()),
+        ..SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &mname).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    assert_eq!(
+        e.unsupported_part(),
+        Some(OperationPart::SoaField(SoaField::Mname))
+    );
+    for (what, update) in [
+        ("empty", SoaFields::default()),
+        (
+            "the provider's default",
+            SoaFields {
+                ttl: Some(RrsetTtl::ProviderDefault),
+                ..SoaFields::default()
+            },
+        ),
+        (
+            "an escaped RNAME",
+            SoaFields {
+                rname: Some(TargetName::parse("first\\.last.example.org.").unwrap()),
+                ..SoaFields::default()
+            },
+        ),
+    ] {
+        let e = client.update_soa(&zone(), &update).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{what}: {e:?}");
+    }
+    assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
+    let smaller = SoaFields {
+        serial: Some(0),
+        ..SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &smaller).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    let equal = SoaFields {
+        serial: Some(1),
+        ..SoaFields::default()
+    };
+    assert_eq!(
+        client.update_soa(&zone(), &equal).await.unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(writes(&mock), 0);
+    assert_eq!(mock_soa(&mock).1, [SEED_SOA]);
+}
+
+/// A change the provider answers as done while the SOA keeps its old value is found by the
+/// read after the write: `Rejected`, which may have been applied.
+#[tokio::test]
+async fn google_cloud_update_soa_read_back() {
+    let (mock, client) = setup().await;
+    mock.faults().push(
+        Fault::on("POST", CHANGES).respond(
+            200,
+            json!({
+                "kind": "dns#change",
+                "id": "77",
+                "status": "done",
+                "startTime": "2026-01-01T00:00:00.000Z",
+                "additions": [],
+                "deletions": [],
+            })
+            .to_string(),
+        ),
+    );
+    let update = SoaFields {
+        minimum: Some(60),
+        ..SoaFields::default()
+    };
+    let e = client.update_soa(&zone(), &update).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Rejected, "{e:?}");
+    assert!(e.maybe_applied(), "{e:?}");
+    assert_eq!(writes(&mock), 1);
+    assert_eq!(mock_soa(&mock).1, [SEED_SOA]);
+}
+
+/// The steps of the apex test against the mock (`common::apex::twin`), and the restore of the
+/// live test after a body that stopped half-way.
+#[tokio::test]
+async fn google_cloud_apex_steps_hold_against_the_mock() {
+    let (mock, client) = setup().await;
+    let log = mock.log().clone();
+    common::apex::twin(&client, &zone(), move || log.len()).await;
+}
+
 // ---- Live (design section 12.5; run only by the maintainer) ------------------------------------
 //
 // The five live tests of `TESTING_PROVIDERS.md` (section 4). The probe of the change semantics
@@ -3046,6 +3326,22 @@ async fn google_cloud_record_stale_zone_id() {
 #[ignore = "live API: run only by the maintainer"]
 async fn live_google_cloud_read_only() {
     common::live::read_only(ProviderId::GoogleCloud).await;
+}
+
+/// The apex test in the throwaway zone the maintainer names in
+/// `ZONEWRIGHT_LIVE_GOOGLE_CLOUD_APEX_ZONE` (`common::live::apex`): refused when it equals,
+/// contains or lies within the zone of the series, or when the public DNS delegates it; the steps
+/// of `common::apex::apex_steps`; everything they changed put back afterwards, also when the body
+/// failed. The SOA fields RNAME, the serial, REFRESH, RETRY, EXPIRE, MINIMUM and the TTL, each one
+/// change that deletes the SOA as read and adds the new one; the apex NS rrset is not written (NOT
+/// APPLICABLE). No run exists: about 35 requests, under a few minutes (an estimate).
+///
+/// After a rate refusal nothing more is sent, the cleanup included (`TESTING_PROVIDERS.md`, section
+/// 4, rule 5).
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_google_cloud_apex() {
+    common::live::apex(ProviderId::GoogleCloud).await;
 }
 
 /// A zone the account does not hold, an AAAA and an NS set, and an A set with each bound of the

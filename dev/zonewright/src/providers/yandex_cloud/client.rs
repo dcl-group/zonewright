@@ -19,7 +19,7 @@ use crate::provider::{
     ZoneInfo, ZoneListing,
 };
 use crate::providers::stored;
-use crate::record::{RecordType, RrSet, RrsetTtl, Txt};
+use crate::record::{RecordType, RrSet, RrsetTtl, Txt, TxtBoundaries};
 use crate::redact::Detail;
 use crate::{rrsets, values};
 
@@ -355,7 +355,7 @@ impl Provider for YandexCloud {
     /// type list are listed too; what the model cannot hold is in `skipped`.
     async fn list_rrsets(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .observe(self, || self.list_zone(zone))
+            .observe(self, || self.list_zone(zone, TxtBoundaries::Joined))
             .await
     }
 
@@ -418,13 +418,15 @@ impl Provider for YandexCloud {
             .await
     }
 
+    /// Every record set of the zone, TXT records in the reading `txt`; the kept reading as the
+    /// client's `records.rs` describes it ("TXT records in the kept reading").
     async fn list_rrsets_with(
         &self,
         zone: &DomainName,
-        txt: crate::record::TxtBoundaries,
+        txt: TxtBoundaries,
     ) -> Result<ZoneListing, Error> {
         Call::list_rrsets(zone)
-            .joined(self, txt, || Provider::list_rrsets(self, zone))
+            .observe(self, || self.list_zone(zone, txt))
             .await
     }
 
@@ -433,13 +435,16 @@ impl Provider for YandexCloud {
         zone: &DomainName,
         name: &DomainName,
         rtype: RecordType,
-        txt: crate::record::TxtBoundaries,
+        txt: TxtBoundaries,
     ) -> Result<Option<RrSet>, Error> {
         Call::get_rrset(zone, name, rtype)
-            .joined(self, txt, || Provider::get_rrset(self, zone, name, rtype))
+            .observe(self, || {
+                rrsets::get_whole_set_with(self, zone, name, rtype, txt)
+            })
             .await
     }
 
+    /// `Error::Unsupported`: the SOA is offered after the probe of design section 6.3.
     async fn get_soa(&self, zone: &DomainName) -> Result<crate::record::SoaFields, Error> {
         Call::get_soa(zone).unsupported(self).await
     }

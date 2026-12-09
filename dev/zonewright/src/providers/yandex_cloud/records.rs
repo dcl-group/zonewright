@@ -97,7 +97,8 @@
 //! absolute, never equal to a canonical value, so a `set_rrset` that asks for a canonical value
 //! replaces it rather than answering `Unchanged`, and a listing shows the provider's text.
 //!
-//! TXT is read by `txt::read_txt`, the rule the TXT value operations read by too: the TXT
+//! TXT is read by `txt::read_txt`, the rule the TXT value operations read by too (and in the
+//! kept reading by `txt::read_txt_strings`, below): the TXT
 //! section's master-file statement ("The space character serves as a separator. If an input
 //! string has spaces, it will be perceived as multiple strings."), unquoted text with spaces
 //! being several strings, which is what the name servers were seen to serve (`txt.rs` has the
@@ -152,6 +153,26 @@
 //! unique", observed on 2026-12-06). The record layer never sends a value the set already
 //! holds, so the client sends none.
 //!
+//! # TXT records in the kept reading
+//!
+//! The client offers TXT records as their character-strings (`TxtBoundaries::Kept`, design
+//! section 2.6), on what the live API was seen to do with them (`txt.rs` has the table, observed
+//! on 2026-12-06 and 2026-12-07): a `data` element of several quoted strings is listed as sent
+//! and served as those strings, and a quoted string of more than 255 octets is stored already
+//! cut (`"<255>" "<45>"`) and served so.
+//!
+//! - Reading ([`read_content_with`]): `txt::read_txt_strings`, the strings of the rule the
+//!   joined reading joins; data that rule leaves undecided, and a listed string of more than 255
+//!   octets (not seen), are non-canonical data.
+//! - Writing: the canonical text of the kept reading, quoted strings of at most 255 octets
+//!   separated by one space with the escapes the API takes (`txt.rs`), is sent as the element,
+//!   each string as written. Forms not seen are not sent: an empty string beside other strings
+//!   ([`kept_form_seen`]), and a new element whose joined value another element of the set holds
+//!   in other cuts ([`WholeSet::check_write`]): the API compares the values of the elements and
+//!   refuses two that spell one value (`same` and `"same"`, observed on 2026-12-06), and whether
+//!   it counts other cuts of one value as one was not tried. An element over 1024 characters is
+//!   not sent ([`write_content`]).
+//!
 //! # Attributes the model does not carry
 //!
 //! A record set has a `description`. A write over an existing set repeats it, with the set's
@@ -169,13 +190,18 @@ use crate::locks::NameLocks;
 use crate::meta::Capabilities;
 use crate::name::DomainName;
 use crate::provider::ZoneListing;
-use crate::record::{Caa, RecordData, RecordType, RrsetTtl, SvcParam, Svcb, TxtDialect};
+use crate::record::{
+    Caa, CharacterStrings, RecordData, RecordType, RrsetTtl, SvcParam, Svcb, Txt, TxtBoundaries,
+    TxtDialect,
+};
 use crate::redact::Detail;
-use crate::rrsets::{self, Current, Found, Listing, Member, RrsetBase, SetTtl, Stored, WholeSet};
+use crate::rrsets::{
+    self, Current, Found, Listing, Member, RrsetBase, SetTtl, Stored, WholeChange, WholeSet,
+};
 
 use super::client::YandexCloud;
 use super::rrset::{RecordSet, absolute, data_of, ttl_of};
-use super::txt::{MAX_DATA, read_txt};
+use super::txt::{MAX_DATA, read_txt, read_txt_strings};
 
 /// Longest data element.
 // Source: https://yandex.cloud/en/docs/dns/api-ref/DnsZone/listRecordSets (`data[]`: "The
@@ -271,6 +297,53 @@ pub(super) fn read_content(zone: &DomainName, rtype: RecordType, content: &str) 
         }
     }
     absolute
+}
+
+/// A value as the API returned it, in the TXT reading `txt`: [`read_content`] in the joined
+/// reading and for every type but TXT; TXT data in the kept reading by
+/// `txt::read_txt_strings` (module documentation, "TXT records in the kept reading").
+pub(super) fn read_content_with(
+    zone: &DomainName,
+    rtype: RecordType,
+    content: &str,
+    txt: TxtBoundaries,
+) -> RecordData {
+    if rtype == RecordType::TXT && txt == TxtBoundaries::Kept {
+        // The master-file reading of the element gives its strings; written as quoted
+        // presentation text, every string quoted, they are read by the crate's kept reader.
+        // Data that reading leaves undecided are kept as the provider's text.
+        return match read_txt_strings(content).and_then(|strings| strings.to_data().ok()) {
+            Some(quoted) => RecordData::from_provider_kept(
+                RecordType::TXT,
+                quoted.as_str(),
+                None,
+                TxtDialect::Presentation,
+            ),
+            None => RecordData::non_canonical(content),
+        };
+    }
+    read_content(zone, rtype, content)
+}
+
+/// A TXT value of the kept reading is sent only in a form seen at the API (module
+/// documentation): not an empty string beside other strings. Every other type, and the joined
+/// reading (whose canonical form never has one), passes.
+fn kept_form_seen(rtype: RecordType, data: &RecordData) -> bool {
+    if rtype != RecordType::TXT {
+        return true;
+    }
+    CharacterStrings::from_data(data).is_ok_and(|kept| {
+        kept.strings().len() == 1 || kept.strings().iter().all(|string| !string.is_empty())
+    })
+}
+
+/// The joined value of a TXT element: of canonical data its value, of the provider's text the
+/// value the joined reading gives it; `None` for text that reading leaves undecided.
+fn joined_value(data: &RecordData, text: &str) -> Option<Txt> {
+    if data.is_canonical() {
+        return Txt::from_data(data).ok();
+    }
+    read_txt(text)
 }
 
 /// The API's text for a value, or `None` when the client cannot send it (see the module
@@ -387,20 +460,21 @@ impl RrsetBase for YandexCloud {
     }
 
     fn can_send(&self, rtype: RecordType, data: &RecordData) -> bool {
-        write_content(rtype, data).is_some()
+        kept_form_seen(rtype, data) && write_content(rtype, data).is_some()
     }
 }
 
-/// The record layer's view of a record set the API returned.
+/// The record layer's view of a record set the API returned, read in the TXT reading `txt`.
 fn found(
     zone: &DomainName,
     rtype: RecordType,
     set: Value,
+    txt: TxtBoundaries,
 ) -> Result<Found<String, RecordSet>, Error> {
     let records = data_of(&set)?
         .into_iter()
         .map(|text| Stored {
-            data: read_content(zone, rtype, text),
+            data: read_content_with(zone, rtype, text, txt),
             enabled: true,
             ttl: None,
             handle: text.to_owned(),
@@ -426,11 +500,69 @@ impl WholeSet for YandexCloud {
         name: &DomainName,
         rtype: RecordType,
     ) -> Result<Current<String, RecordSet, String>, Error> {
+        self.read_with(zone, name, rtype, TxtBoundaries::Joined)
+            .await
+    }
+
+    async fn read_with(
+        &self,
+        zone: &DomainName,
+        name: &DomainName,
+        rtype: RecordType,
+        txt: TxtBoundaries,
+    ) -> Result<Current<String, RecordSet, String>, Error> {
         let (zone_id, set) = self.read_set(zone, name, &rtype.to_string()).await?;
         Ok(Current {
             context: zone_id,
-            found: set.map(|set| found(zone, rtype, set)).transpose()?,
+            found: set.map(|set| found(zone, rtype, set, txt)).transpose()?,
         })
+    }
+
+    /// A new TXT element whose joined value another element of the set holds in other cuts is
+    /// not sent (module documentation, "TXT records in the kept reading").
+    fn check_write(
+        &self,
+        _zone: &DomainName,
+        _name: &DomainName,
+        rtype: RecordType,
+        _context: &String,
+        change: &WholeChange<'_, String, RecordSet>,
+    ) -> Result<(), Error> {
+        let WholeChange::Write { members, .. } = change else {
+            return Ok(());
+        };
+        if rtype != RecordType::TXT {
+            return Ok(());
+        }
+        let values: Vec<(bool, Option<Txt>)> = members
+            .iter()
+            .map(|member| match member {
+                Member::Kept(record) | Member::Enabled(record) => {
+                    (false, joined_value(&record.data, &record.handle))
+                }
+                Member::Added(data) => (true, Txt::from_data(data).ok()),
+            })
+            .collect();
+        let clash = values.iter().enumerate().any(|(i, (added, value))| {
+            *added
+                && value.is_some()
+                && values
+                    .iter()
+                    .enumerate()
+                    .any(|(j, (_, other))| i != j && other == value)
+        });
+        if clash {
+            return Err(Error::InvalidInput {
+                detail: Detail::constant(
+                    "two TXT records of the set hold one value in different strings; the \
+                     provider compares the values of the records, and whether it takes such a \
+                     pair was not observed",
+                ),
+                code: None,
+                maybe_applied: false,
+            });
+        }
+        Ok(())
     }
 
     async fn write(
@@ -561,9 +693,14 @@ pub(super) fn owner_name(zone: &DomainName, text: &str) -> Option<DomainName> {
 }
 
 impl YandexCloud {
-    /// `list_rrsets`: every record set of the zone, all pages, under the zone-ID cache.
-    pub(super) async fn list_zone(&self, zone: &DomainName) -> Result<ZoneListing, Error> {
-        rrsets::check_list(self, zone)?;
+    /// `list_rrsets_with`: every record set of the zone in the TXT reading `txt`, all pages,
+    /// under the zone-ID cache.
+    pub(super) async fn list_zone(
+        &self,
+        zone: &DomainName,
+        txt: TxtBoundaries,
+    ) -> Result<ZoneListing, Error> {
+        rrsets::check_list_with(self, zone, txt)?;
         let (_, sets) = self
             .zones
             .read_zone(
@@ -583,7 +720,7 @@ impl YandexCloud {
             ),
             maybe_applied: false,
         };
-        let mut listing = Listing::new(zone);
+        let mut listing = Listing::new_with(zone, txt);
         for set in &sets {
             let name = set.get("name").and_then(Value::as_str).ok_or_else(shape)?;
             let type_name = set.get("type").and_then(Value::as_str).ok_or_else(shape)?;
@@ -594,7 +731,7 @@ impl YandexCloud {
             let records = match type_name.parse::<RecordType>() {
                 Ok(rtype) => data
                     .iter()
-                    .map(|text| read_content(zone, rtype, text))
+                    .map(|text| read_content_with(zone, rtype, text, txt))
                     .collect(),
                 Err(_) => data
                     .iter()

@@ -5,7 +5,8 @@
 //! `YandexCloudConfig` and credentials `YandexCloudCredentials` (holding an `AuthorizedKey`),
 //! is compiled with the cargo feature `yandex_cloud`.
 //!
-//! This version offers `check`, `list_zones`, the record-level operations and the TXT value
+//! This version offers `check`, `list_zones`, the record-level operations, TXT records also in
+//! the kept reading ([`TxtBoundaries::Kept`](crate::TxtBoundaries::Kept)), and the TXT value
 //! operations. The TXT value operations accept a value of any bytes. Every write reads the
 //! record set and writes it back with the provider's strict call, which refuses the write if the set
 //! changed after the read, so a concurrent writer outside this process cannot lose its change

@@ -50,7 +50,17 @@
 //! and a leading `*` label. Names returned by the API have their octal escapes decoded (a
 //! wildcard is returned as `\052`).
 //!
-//! SOA is read-only and the apex NS set is refused by the record layer before any request.
+//! # The zone apex
+//!
+//! SOA is never written through the record operations (design section 3.4); `update_soa` writes
+//! it through the same kind of batch (`soa.rs`). The NS rrset at the zone's name is written like
+//! any other rrset, under `Expect::Matches` only (the record layer's gate, `ApexNs::Writable`):
+//! one batch with the `DELETE` of the set as read and the `CREATE` of the new one, so the zone
+//! never lacks it.
+// Source: Developer Guide, "NS and SOA records that Amazon Route 53 creates for a public hosted
+// zone": "Except in rare circumstances, we recommend that you don't add, change, or delete name
+// servers in this record" (allowed, discouraged); `ChangeResourceRecordSets` names no exception
+// for the NS record set at the apex.
 
 use crate::error::Error;
 use crate::id::ProviderId;
@@ -259,8 +269,8 @@ fn values(rtype: RecordType, members: &[Member<'_, String>]) -> Result<Vec<Strin
 
 impl Route53 {
     /// Interprets the answer to a batch built from the set `prior` as read (see the module
-    /// documentation).
-    async fn settle_set(
+    /// documentation). Also the end of an `update_soa` (`soa.rs`).
+    pub(super) async fn settle_set(
         &self,
         zone: &DomainName,
         name: &DomainName,

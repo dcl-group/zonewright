@@ -5,8 +5,9 @@
 //! `GoogleCloudConfig` and credentials `GoogleCloudCredentials` (holding a `ServiceAccountKey`),
 //! is compiled with the cargo feature `google_cloud`.
 //!
-//! This version offers `check`, `list_zones`, the record-level operations and the TXT value
-//! operations. The TXT value operations accept plain values only. Every write reads the rrset
+//! This version offers `check`, `list_zones`, the record-level operations, `get_soa` and
+//! `update_soa` (every SOA field but MNAME, and the TTL), and the TXT value operations. The TXT
+//! value operations accept plain values only. Every write reads the rrset
 //! and sends one change whose deletions carry the rrset exactly as read; the provider applies a
 //! change atomically and refuses it when a deletion does not match the stored rrset, so a
 //! concurrent writer outside this process cannot lose its change. For a new rrset this rests on
@@ -34,6 +35,8 @@ mod live;
 mod records;
 #[cfg(feature = "google_cloud")]
 mod rrset;
+#[cfg(feature = "google_cloud")]
+mod soa;
 #[cfg(feature = "google_cloud")]
 mod txt;
 

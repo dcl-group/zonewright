@@ -5,7 +5,8 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations for the types whose data form a source establishes (the client's
-//! `records.rs` gives the sources), and the TXT value operations on plain values. Every write is
+//! `records.rs` gives the sources), `get_soa` and `update_soa` (`soa.rs`), and the TXT value
+//! operations on plain values. Every write is
 //! one change whose deletions must match the rrset at the provider exactly, so the provider
 //! refuses a write when the rrset changed after the read.
 
@@ -16,7 +17,7 @@ use crate::meta::{
     ApexNs, Capabilities, ConfigField, FieldKind, JsonShape, Preconditions, ProviderDefaultTtl,
     ProviderMeta, SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet, ValueGuarantee,
 };
-use crate::record::RecordType;
+use crate::record::{RecordType, SoaField};
 
 /// The metadata of Google Cloud DNS.
 pub(crate) static META: ProviderMeta = ProviderMeta {
@@ -139,7 +140,8 @@ const CAPABILITIES: Capabilities = Capabilities {
         RecordType::TLSA,
         RecordType::TXT,
     ]),
-    // Created with the zone and not deletable through the API (the client's `records.rs`).
+    // Created with the zone and not deletable through the API (the client's `records.rs`); the
+    // record operations never write SOA (design section 3.4), `update_soa` does.
     read_only_types: &[RecordType::SOA],
     // Values that need an escape are not sent (design section 4.4; the client's `records.rs`).
     txt_plain_only: true,
@@ -165,13 +167,27 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
+    // Never observed at the live API (design section 2.6): the first live run decides.
     txt_boundaries: TxtBoundarySupport::NotKept,
-    get_soa: false,
-    update_soa: false,
-    soa_fields: &[],
+    // The SOA is an rrset at the apex (design section 3.6; the supported record types page:
+    // "You can modify the record as needed (for example, you can change the serial number ...)";
+    // the client's `soa.rs`). MNAME is not documented as changeable. No field depends on a
+    // plan.
+    get_soa: true,
+    update_soa: true,
+    soa_fields: &[
+        SoaField::Rname,
+        SoaField::Serial,
+        SoaField::Refresh,
+        SoaField::Retry,
+        SoaField::Expire,
+        SoaField::Minimum,
+        SoaField::Ttl,
+    ],
     soa_fields_by_plan: &[],
+    // No source says who moves the serial when records change.
     soa_serial: SoaSerial::Unknown,
+    // "Your NS records must match the name servers for your zone" (the same page): not
+    // written (design section 3.6).
     apex_ns: ApexNs::NotWritable,
 };

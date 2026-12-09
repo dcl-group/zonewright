@@ -25,8 +25,9 @@
 //! page (<https://docs.cloud.google.com/dns/docs/records-overview>) whose data form a source shows
 //! for this API: A and AAAA (addresses), CNAME and NS (a name with the trailing dot), MX ("The MX
 //! record you enter must end with a dot"), SRV, CAA, TLSA and TXT, each in the form dns-update
-//! writes (`src/providers/google_cloud_dns.rs`, `rrdata_for_record`), and SOA, read only (created
-//! with the zone; "These records can't be deleted by using the Cloud DNS API", records page). The
+//! writes (`src/providers/google_cloud_dns.rs`, `rrdata_for_record`), and SOA, which the record
+//! operations only read (created with the zone; "These records can't be deleted by using the
+//! Cloud DNS API", records page) and `update_soa` changes (`soa.rs`). The
 //! page also lists ALIAS, DNSKEY, DS, HTTPS, IPSECKEY, NAPTR, PTR, SPF, SSHFP and SVCB; no source
 //! shows their data for this API, so they are listed by `list_rrsets` (canonical where the text
 //! parses) and cannot be read alone or written.

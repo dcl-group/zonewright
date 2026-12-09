@@ -6,7 +6,8 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations for the types whose data form a source establishes (the client's
-//! `records.rs` gives the sources), and the TXT value operations on values of any bytes.
+//! `records.rs` gives the sources), TXT records in the kept reading, and the TXT value operations
+//! on values of any bytes.
 
 use crate::id::ProviderId;
 use crate::meta::{
@@ -195,13 +196,19 @@ const CAPABILITIES: Capabilities = Capabilities {
     check_and_list_zones_cancel_safe: true,
     staged_changes: false,
     provider_added_records: &[],
-    // Not offered by this version of the client (design sections 2.6 and 3.6 decide per
-    // provider): TXT records in the kept reading, the SOA, and writes of the apex NS rrset.
-    txt_boundaries: TxtBoundarySupport::NotKept,
+    // Observed against the live API of Yandex Cloud on 2026-12-06 and 2026-12-07 (design section
+    // 2.6; the client's `txt.rs` and `records.rs`, "TXT records in the kept reading"): quoted
+    // strings are listed as sent and served as those strings.
+    txt_boundaries: TxtBoundarySupport::Kept,
+    // Not offered by this version of the client: the SOA through `updateRecordSets` and the
+    // apex NS rrset wait for the probe of design section 6.3 (design section 3.6).
     get_soa: false,
     update_soa: false,
     soa_fields: &[],
     soa_fields_by_plan: &[],
-    soa_serial: SoaSerial::Unknown,
+    // Documented (Cloud DNS, concepts, "Resource records", SOA): the service "does not change
+    // the `SERIAL` field value"; "increase the value in this field manually"
+    // (https://yandex.cloud/en/docs/dns/concepts/resource-record).
+    soa_serial: SoaSerial::Application,
     apex_ns: ApexNs::NotWritable,
 };

@@ -47,7 +47,13 @@
 //! - a value is checked against the format "Supported DNS record types" gives for its type (the
 //!   checks are the mock's reading of that page), and a value outside it is `InvalidChangeBatch`;
 //! - in a quoted string, an octal escape counts as one character towards the 255;
-//! - `CREATE` or `DELETE` of the SOA rrset is `InvalidChangeBatch`;
+//! - a batch that changes the SOA rrset or the NS rrset at the apex and after which the zone does
+//!   not hold exactly one of each there, or that writes an SOA rrset of other than one record or
+//!   below the apex, is `InvalidChangeBatch` (the
+//!   documentation names no rule for the SOA and the apex NS inside a batch; `DeleteHostedZone`
+//!   speaks of "the default SOA and NS records" a zone always holds). A batch that deletes the
+//!   SOA or the apex NS rrset as read and creates its replacement is accepted, as any other
+//!   rrset's (design section 3.7: the first live run decides whether Route 53 accepts it);
 //! - the elements of a listed rrset come in the order `Name`, `Type`, `SetIdentifier`, the
 //!   routing elements, then `TTL` and `ResourceRecords` or `AliasTarget`; a set with an
 //!   identifier and no other routing element is listed with `<Weight>10</Weight>`;
@@ -1496,8 +1502,8 @@ fn apply_batch(state: &Shared, id: &str, body: &[u8]) -> Response {
         if set.ttl > MAX_TTL {
             return invalid_input("TTL is outside the valid range");
         }
-        if set.rtype == "SOA" && change.action != "UPSERT" {
-            return invalid_batch("The SOA record can only be changed, not created or deleted.");
+        if set.rtype == "SOA" && (set.name != zone.name || set.values.len() != 1) {
+            return invalid_batch("The SOA record set must be one record at the zone apex.");
         }
         if set.rtype == "NS" && set.name.starts_with("*.") {
             return invalid_batch("A wildcard cannot be used for NS records.");
@@ -1555,6 +1561,21 @@ fn apply_batch(state: &Shared, id: &str, body: &[u8]) -> Response {
                 next.push(set.clone());
             }
             _ => return invalid_input("unknown action"),
+        }
+    }
+    // The apex keeps one SOA rrset and an NS rrset (module documentation, invented).
+    let apex_changed = changes
+        .iter()
+        .any(|c| c.rrset.name == zone.name && (c.rrset.rtype == "SOA" || c.rrset.rtype == "NS"));
+    for rtype in ["SOA", "NS"].into_iter().filter(|_| apex_changed) {
+        let at_apex = next
+            .iter()
+            .filter(|r| r.zone_id == id && r.name == zone.name && r.rtype == rtype)
+            .count();
+        if at_apex != 1 {
+            return invalid_batch(&format!(
+                "The hosted zone must keep one {rtype} record set at its apex."
+            ));
         }
     }
     // A CNAME and any other set at one name cannot coexist.
@@ -1707,6 +1728,91 @@ mod tests {
         let (status, text) = status_and_body(apply_batch(&state, ZONE, delete.as_bytes())).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert!(lock(&state).rrsets.is_empty());
+    }
+
+    /// The SOA and the apex NS rrset are replaced by a `DELETE` of the set as read and a
+    /// `CREATE` in one batch; a batch that would leave the apex without one of them, an SOA
+    /// below the apex and an SOA of two records are refused, and nothing changes.
+    #[tokio::test]
+    async fn the_apex_sets_are_replaced_never_removed() {
+        const ZONE: &str = "ZEXAMPLE0000000001";
+        const SOA: &str = "ns-1.awsdns-00.test. hostmaster.awsdns.test. 1 7200 900 1209600 86400";
+        let state: Shared = Arc::new(Mutex::new(Inner::new(Seed::standard(), Changes::new())));
+        let change = |action: &str, name: &str, rtype: &str, ttl: u64, values: &[&str]| {
+            let records: String = values
+                .iter()
+                .map(|v| format!("<ResourceRecord><Value>{v}</Value></ResourceRecord>"))
+                .collect();
+            format!(
+                "<Change><Action>{action}</Action><ResourceRecordSet><Name>{name}</Name>\
+                 <Type>{rtype}</Type><TTL>{ttl}</TTL><ResourceRecords>{records}\
+                 </ResourceRecords></ResourceRecordSet></Change>"
+            )
+        };
+        let body = |changes: &[String]| {
+            format!(
+                "<?xml version=\"1.0\"?>\n<ChangeResourceRecordSetsRequest xmlns=\"{XMLNS}\">\
+                 <ChangeBatch><Changes>{}</Changes></ChangeBatch>\
+                 </ChangeResourceRecordSetsRequest>",
+                changes.concat()
+            )
+        };
+        let before = lock(&state).rrsets.clone();
+        for refused in [
+            body(&[change("DELETE", "example.org.", "SOA", 900, &[SOA])]),
+            body(&[change(
+                "DELETE",
+                "example.org.",
+                "NS",
+                172_800,
+                &["ns-1.awsdns-00.test.", "ns-2.awsdns-00.test."],
+            )]),
+            body(&[change("CREATE", "sub.example.org.", "SOA", 900, &[SOA])]),
+            body(&[
+                change("DELETE", "example.org.", "SOA", 900, &[SOA]),
+                change("CREATE", "example.org.", "SOA", 900, &[SOA, SOA]),
+            ]),
+        ] {
+            let (status, text) =
+                status_and_body(apply_batch(&state, ZONE, refused.as_bytes())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {text}");
+            assert!(text.contains("InvalidChangeBatch"), "{text}");
+            assert_eq!(lock(&state).rrsets, before);
+        }
+        let new_soa = "ns-1.awsdns-00.test. hostmaster.awsdns.test. 2 7200 900 1209600 300";
+        let replace = body(&[
+            change("DELETE", "example.org.", "SOA", 900, &[SOA]),
+            change("CREATE", "example.org.", "SOA", 60, &[new_soa]),
+            change(
+                "DELETE",
+                "example.org.",
+                "NS",
+                172_800,
+                &["ns-1.awsdns-00.test.", "ns-2.awsdns-00.test."],
+            ),
+            change(
+                "CREATE",
+                "example.org.",
+                "NS",
+                3600,
+                &["ns-1.awsdns-00.test."],
+            ),
+        ]);
+        let (status, text) = status_and_body(apply_batch(&state, ZONE, replace.as_bytes())).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let inner = lock(&state);
+        let apex = |rtype: &str| {
+            inner
+                .rrsets
+                .iter()
+                .find(|r| r.zone_id == ZONE && r.name == "example.org." && r.rtype == rtype)
+                .map(|r| (r.ttl, r.values.clone()))
+        };
+        assert_eq!(apex("SOA"), Some((60, vec![new_soa.to_owned()])));
+        assert_eq!(
+            apex("NS"),
+            Some((3600, vec!["ns-1.awsdns-00.test.".to_owned()]))
+        );
     }
 
     #[test]
