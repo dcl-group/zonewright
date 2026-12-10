@@ -1655,6 +1655,8 @@ mod godaddy_live {
         let at_256 = format!("{at_255}z");
         let txt_records = super::p1_literal_txt(&at_255, &at_256)
             .map(|text| Txt::new(text).unwrap().to_data().unwrap());
+        // The base A set is created first and deleted last. While it exists, the zone's
+        // apex wildcard cannot synthesize answers under this generated base.
         let cases = [
             rr(
                 &base,
@@ -1662,7 +1664,13 @@ mod godaddy_live {
                 Some(MIN),
                 &["192.0.2.10", "192.0.2.11"],
             ),
-            rr(&child("*"), RecordType::AAAA, None, &["2001:db8::12"]),
+            // Keep the wildcard live while deleting v6, without covering that exact owner.
+            rr(
+                &child("wild").prepend("*").unwrap(),
+                RecordType::AAAA,
+                None,
+                &["2001:db8::12"],
+            ),
             rr(
                 &child("v6"),
                 RecordType::AAAA,
