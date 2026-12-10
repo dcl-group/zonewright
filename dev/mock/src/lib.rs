@@ -65,13 +65,13 @@
 //! # Cargo features
 //!
 //! Every mock and every server is behind a cargo feature, and all of them are on by default:
-//! `zonewright-mock = "0.4"` in `[dev-dependencies]` gets the whole crate. A test build that
+//! `zonewright-mock = "0.5"` in `[dev-dependencies]` gets the whole crate. A test build that
 //! needs a few of them turns the default off and names them, and the other mocks and the
 //! dependencies only they need are not compiled:
 //!
 //! ```toml
 //! [dev-dependencies]
-//! zonewright-mock = { version = "0.4", default-features = false, features = ["cloudflare", "dns"] }
+//! zonewright-mock = { version = "0.5", default-features = false, features = ["cloudflare", "dns"] }
 //! ```
 //!
 //! - One feature per provider mock, with the name of the provider's feature in `zonewright`,

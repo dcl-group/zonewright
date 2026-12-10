@@ -6,6 +6,10 @@ All notable changes to this crate are recorded in this file. The format follows
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.5.0 - 2026-12-10
+
 Release 0.5.0 of `zonewright` and `zonewright-mock`. It adds TXT records as their character-strings
 (the kept reading), the SOA of a zone (`get_soa`, `update_soa`), writes of the NS rrset at the zone
 apex, DS records, typed SOA and SSHFP views, a cap on the calls of a client that run at a time with
