@@ -4115,16 +4115,395 @@ async fn live_timeweb_cloud_read_only() {
     common::live::read_only(ProviderId::TimewebCloud).await;
 }
 
-/// A zone the account does not hold, an AAAA and an NS set, the bounds of the TTL
-/// (`common::live::probes`).
+/// A zone the account does not hold, an AAAA set, and the bounds of the TTL. Timeweb Cloud
+/// does not write NS sets. At a new subdomain, the probe also cleans up the provider's TXT.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
 async fn live_timeweb_cloud_probes() {
-    common::live::probes(ProviderId::TimewebCloud).await;
+    let (client, zone) = common::live::client(ProviderId::TimewebCloud);
+    let prefix = live_env("ZONEWRIGHT_LIVE_TIMEWEB_CLOUD_PREFIX");
+    let base = zone
+        .prepend(&format!("{prefix}-{:016x}", random_u64()))
+        .unwrap();
+    timeweb_cloud_probes_at(client, zone, &base, common::live::log().clone()).await;
+}
+
+/// Runs the standard probes at exact names below `base`. The request log distinguishes a
+/// subdomain the test created from one another writer created after the preflight.
+#[allow(clippy::print_stderr)]
+async fn timeweb_cloud_probes_at(
+    client: Arc<AnyProvider>,
+    zone: DomainName,
+    base: &DomainName,
+    log: common::live::RequestLog,
+) {
+    use common::live::{announce, note, report_cleanup, stop_if_rate_refused};
+    use tracing::instrument::WithSubscriber as _;
+    use zonewright::TtlSupport;
+
+    const TEST: &str = "probes";
+    let capabilities = client.capabilities();
+    let TtlSupport::PerRecord { min, max } = capabilities.ttl else {
+        panic!("the probe needs the advertised TTL bounds");
+    };
+    assert!(base.is_within(&zone) && base != &zone);
+    let owner = |label| base.prepend(label).unwrap();
+    let mut sets = vec![rr(
+        owner("v6").as_str(),
+        RecordType::AAAA,
+        None,
+        &["2001:db8::10"],
+    )];
+    if capabilities.can_write(RecordType::NS) {
+        sets.push(rr(
+            owner("sub").as_str(),
+            RecordType::NS,
+            None,
+            &["ns.zw-live.example.net."],
+        ));
+    }
+    for (label, ttl) in [("ttl-min", min), ("ttl-max", max)] {
+        sets.push(rr(
+            owner(label).as_str(),
+            RecordType::A,
+            Some(ttl),
+            &["192.0.2.30"],
+        ));
+    }
+    let names: Vec<_> = sets.iter().map(RrSet::name).collect();
+
+    stop_if_rate_refused(TEST);
+    let before = client.list_rrsets(&zone).await.inspect_err(note).unwrap();
+    assert!(
+        !before.rrsets.iter().any(|set| names.contains(&set.name()))
+            && !before
+                .skipped
+                .iter()
+                .any(|entry| names.contains(&&entry.name)),
+        "live: {TEST}: an intended owner already holds data"
+    );
+    announce(TEST, &names);
+
+    let mark = log.mark();
+    let body = {
+        let (client, zone, sets, log) = (client.clone(), zone.clone(), sets.clone(), log.clone());
+        let subscriber = tracing::dispatcher::get_default(Clone::clone);
+        let body = async move {
+            let missing = dn(&format!("zw-live-{:016x}.invalid", random_u64()));
+            stop_if_rate_refused(TEST);
+            let mark = log.mark();
+            let check = client.check([&missing]).await.inspect_err(note);
+            eprintln!("live: {TEST}: check of a zone the account does not hold: {check:?}");
+            for sent in log.since(mark) {
+                eprintln!("live: {TEST}: missing zone sent {sent:?}");
+            }
+            assert!(!check.unwrap().zones[0].found);
+
+            stop_if_rate_refused(TEST);
+            let mark = log.mark();
+            let read = client
+                .get_rrset(&missing, &missing, RecordType::A)
+                .await
+                .inspect_err(note);
+            eprintln!("live: {TEST}: read in a zone the account does not hold: {read:?}");
+            for sent in log.since(mark) {
+                eprintln!("live: {TEST}: missing zone read sent {sent:?}");
+            }
+            assert!(!matches!(read, Ok(Some(_))), "{read:?}");
+
+            for set in sets {
+                stop_if_rate_refused(TEST);
+                let mark = log.mark();
+                let outcome = common::live::settle_set(
+                    TEST,
+                    "create",
+                    &client,
+                    &zone,
+                    &set,
+                    SetOutcome::Created,
+                    || client.set_rrset(&zone, &set, Expect::Absent),
+                )
+                .await;
+                eprintln!(
+                    "live: {TEST}: a create of {} with TTL {:?} gave {outcome:?}",
+                    set.rtype(),
+                    set.ttl()
+                );
+                let requests = log.since(mark);
+                for sent in &requests {
+                    eprintln!("live: {TEST}: {} sent {sent:?}", set.rtype());
+                }
+                if set.ttl().is_some()
+                    && matches!(&outcome, Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Rejected))
+                {
+                    continue;
+                }
+                assert_eq!(outcome.unwrap(), SetOutcome::Created);
+                assert!(timeweb_probe_created(
+                    &requests,
+                    &timeweb_probe_record_path(set.name())
+                ));
+                stop_if_rate_refused(TEST);
+                let read = client
+                    .get_rrset(&zone, set.name(), set.rtype())
+                    .await
+                    .inspect_err(note)
+                    .unwrap();
+                eprintln!("live: {TEST}: {} reads back as {read:?}", set.rtype());
+                assert_eq!(read.unwrap().records(), set.records());
+            }
+        };
+        tokio::spawn(body.with_subscriber(subscriber)).await
+    };
+    let body = common::live::body_ended(TEST, &names, body);
+    let requests = log.since(mark);
+    let mut left = Vec::new();
+    for set in &sets {
+        let record = timeweb_probe_record_path(set.name());
+        if timeweb_probe_created(&requests, &record) {
+            cleanup_timeweb_probe_record(&client, &zone, set, &mut left).await;
+        } else if timeweb_probe_create_uncertain(&requests, &record) {
+            left.push(format!(
+                "{} {}: create outcome unknown",
+                set.name(),
+                set.rtype()
+            ));
+        }
+        let relative = set.name().relative_to(&zone).unwrap();
+        let subdomain = format!(
+            "/api/v1/domains/{}/subdomains/{relative}",
+            zone.without_dot()
+        );
+        // Observed against the live API of Timeweb Cloud on 2026-12-10
+        // (`live_timeweb_cloud_probes`): three new subdomains returned `201`. The probe erased
+        // their AAAA and A records, but the post-run listing had three more TXT sets.
+        if timeweb_probe_created(&requests, &subdomain) {
+            cleanup_timeweb_probe_spf(&client, &zone, set.name(), &mut left).await;
+        } else if timeweb_probe_create_uncertain(&requests, &subdomain) {
+            left.push(format!(
+                "{} TXT: subdomain create outcome unknown",
+                set.name()
+            ));
+        }
+    }
+    report_cleanup(TEST, &left);
+    if let Err(panic) = body {
+        std::panic::resume_unwind(panic);
+    }
+    assert!(left.is_empty(), "cleanup failed: {left:?}");
+}
+
+fn timeweb_probe_record_path(name: &DomainName) -> String {
+    format!("/api/v2/domains/{}/dns-records", name.without_dot())
+}
+
+fn timeweb_probe_created(requests: &[common::live::Sent], path: &str) -> bool {
+    requests.iter().any(|request| {
+        request.method == "POST" && request.path == path && request.status == Some(201)
+    })
+}
+
+fn timeweb_probe_create_uncertain(requests: &[common::live::Sent], path: &str) -> bool {
+    requests.iter().any(|request| {
+        request.method == "POST"
+            && request.path == path
+            && matches!(request.status, None | Some(200..=299 | 500..=599))
+    })
+}
+
+/// Delete only the set this run wrote. A changed set is left for review.
+async fn cleanup_timeweb_probe_record(
+    client: &AnyProvider,
+    zone: &DomainName,
+    set: &RrSet,
+    left: &mut Vec<String>,
+) {
+    use common::live::note;
+    let (name, rtype) = (set.name(), set.rtype());
+    let label = format!("{name} {rtype}");
+    if !common::live::cleanup_may_send(left, &label) {
+        return;
+    }
+    match client.get_rrset(zone, name, rtype).await.inspect_err(note) {
+        Ok(None) => (),
+        Ok(Some(held)) if held.same_records(set) => {
+            if common::live::cleanup_may_send(left, &label)
+                && let Err(error) = common::live::settle_delete(
+                    "probes",
+                    "cleanup delete",
+                    client,
+                    zone,
+                    name,
+                    rtype,
+                    DeleteOutcome::Deleted,
+                    || client.delete_rrset(zone, name, rtype, Expect::Matches(&held)),
+                )
+                .await
+            {
+                left.push(format!("{label}: {error}"));
+            }
+        }
+        Ok(Some(_)) => left.push(format!("{label}: contents changed, not deleted")),
+        Err(error) => left.push(format!("{label}: {error}")),
+    }
+}
+
+/// Remove the provider's fixed value at the subdomain the probe added. Other TXT values stay.
+async fn cleanup_timeweb_probe_spf(
+    client: &AnyProvider,
+    zone: &DomainName,
+    name: &DomainName,
+    left: &mut Vec<String>,
+) {
+    use common::live::note;
+    let label = format!("{name} TXT (provider SPF)");
+    if !common::live::cleanup_may_send(left, &label) {
+        return;
+    }
+    let value = txt(SUBDOMAIN_SPF);
+    if let Err(error) = common::live::settle_value(
+        "probes",
+        "cleanup removal",
+        client,
+        zone,
+        name,
+        &value,
+        false,
+        RemoveOutcome::Removed,
+        || client.remove_txt_value(zone, name, &value),
+    )
+    .await
+    {
+        left.push(format!("{label}: {error}"));
+        return;
+    }
+    if !common::live::cleanup_may_send(left, &label) {
+        return;
+    }
+    match client
+        .get_rrset(zone, name, RecordType::TXT)
+        .await
+        .inspect_err(note)
+    {
+        Ok(Some(held)) if held.records().contains(&value.to_data().unwrap()) => {
+            left.push(format!("{label}: the value is still listed"));
+        }
+        Ok(_) => (),
+        Err(error) => left.push(format!("{label}: {error}")),
+    }
 }
 
 fn live_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("set {key} to run the live test"))
+}
+
+/// The test harness itself must remove the provider-added records as well as the three sets.
+#[tokio::test]
+async fn timeweb_cloud_probes_leave_no_provider_added_records() {
+    let (mock, client) = setup().await;
+    run_timeweb_mock_probes(client).await;
+    for label in ["v6", "ttl-min", "ttl-max"] {
+        let name = format!("{label}.probe.example.org");
+        assert!(mock.control().txt_values(&name).is_empty(), "{label}");
+        assert!(mock.control().records_at(&name, "A").is_empty(), "{label}");
+        assert!(
+            mock.control().records_at(&name, "AAAA").is_empty(),
+            "{label}"
+        );
+    }
+}
+
+/// A pre-existing TXT value at a proposed owner stops the run before any mutation.
+#[tokio::test]
+async fn timeweb_cloud_probes_refuse_existing_owner() {
+    let (mock, client) = setup().await;
+    let name = "v6.probe.example.org";
+    mock.control()
+        .insert_record("example.org", name, "TXT", SUBDOMAIN_SPF, Some(600));
+    let error = tokio::spawn(run_timeweb_mock_probes(client))
+        .await
+        .unwrap_err();
+    assert!(error.is_panic());
+    assert_eq!(mock.control().txt_values(name), [SUBDOMAIN_SPF]);
+    assert_eq!(mock.log().count(Some("POST"), CREATE), 0);
+    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 0);
+}
+
+/// A refusal after the subdomain was added still triggers SPF cleanup. A 409 at the
+/// subdomain create establishes no ownership of its TXT record.
+#[tokio::test]
+async fn timeweb_cloud_probes_clean_only_a_confirmed_subdomain() {
+    let name = "v6.probe.example.org";
+    let (mock, client) = setup().await;
+    mock.faults()
+        .push(Fault::on("POST", CREATE).skip(1).status(400));
+    let error = tokio::spawn(run_timeweb_mock_probes(client))
+        .await
+        .unwrap_err();
+    assert!(error.is_panic());
+    assert!(mock.control().txt_values(name).is_empty());
+
+    let (mock, client) = setup().await;
+    let hook = mock.control().clone();
+    mock.faults()
+        .push(Fault::on("POST", CREATE).skip(1).run(move || {
+            hook.insert_record("example.org", name, "TXT", "foreign TXT", Some(600));
+        }));
+    run_timeweb_mock_probes(client).await;
+    assert_eq!(mock.control().txt_values(name), ["foreign TXT"]);
+    assert!(mock.control().records_at(name, "AAAA").is_empty());
+
+    let (mock, client) = setup().await;
+    let hook = mock.control().clone();
+    mock.faults().push(
+        Fault::on("POST", "/api/v1/domains/*/subdomains/*").run(move || {
+            hook.insert_subdomain("example.org", name);
+            hook.insert_record("example.org", name, "TXT", SUBDOMAIN_SPF, Some(600));
+        }),
+    );
+    run_timeweb_mock_probes(client).await;
+    assert_eq!(mock.control().txt_values(name), [SUBDOMAIN_SPF]);
+    assert!(mock.control().records_at(name, "AAAA").is_empty());
+}
+
+/// A rate refusal after the subdomain create leaves its TXT for manual cleanup. The probe
+/// sends nothing else after the refused request.
+#[tokio::test]
+async fn timeweb_cloud_probes_do_not_clean_after_rate_refusal() {
+    let (mock, client) = setup().await;
+    mock.faults()
+        .push(Fault::on("POST", CREATE).skip(1).rate_limited("120"));
+    let error = tokio::spawn(run_timeweb_mock_probes(client))
+        .await
+        .unwrap_err();
+    assert!(error.is_panic());
+    assert_eq!(
+        mock.control().txt_values("v6.probe.example.org"),
+        [SUBDOMAIN_SPF]
+    );
+    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 0);
+    let requests = mock.log().entries();
+    let last = requests.last().unwrap();
+    assert_eq!(last.method, Method::POST);
+    assert_eq!(
+        last.path,
+        "/api/v2/domains/v6.probe.example.org/dns-records"
+    );
+}
+
+async fn run_timeweb_mock_probes(client: TimewebCloud) {
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::prelude::*;
+    let log = common::live::RequestLog::default();
+    let subscriber = tracing_subscriber::registry().with(log.clone());
+    timeweb_cloud_probes_at(
+        Arc::new(AnyProvider::TimewebCloud(client)),
+        zone(),
+        &dn("probe.example.org"),
+        log,
+    )
+    .with_subscriber(subscriber)
+    .await;
 }
 
 /// A random 64-bit number without a dependency: the standard library seeds its hasher keys

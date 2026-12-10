@@ -400,6 +400,9 @@ Plain API probes are identified separately below.
 
 ### Changed
 
+- The Timeweb Cloud live probe removes the SPF value that the provider adds when the probe creates a
+  subdomain. It verifies ownership from the successful subdomain creation and preserves other TXT
+  values. The client continues to leave provider-added records in place.
 - Timeweb Cloud raises its default propagation timeout from 1800 s to 1860 s. The largest completed
   wait in the archived 2026-12-09 final series was 928.1 s.
 - DigitalOcean raises its default propagation timeout from 180 s to 300 s. The largest completed
