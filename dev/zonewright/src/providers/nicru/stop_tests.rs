@@ -3,19 +3,22 @@
 //! and the points stopped at cover every call of `stop::point` in the client's files.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
+use std::time::Duration;
 
 use secrecy::SecretString;
 use zonewright_mock::Fault;
 use zonewright_mock::nicru::{NicruMock, Seed};
 
-use crate::error::{Error, ErrorKind};
+use crate::error::{Error, ErrorKind, Operation};
 use crate::provider::{Expect, Provider};
 use crate::providers::nicru::{Nicru, NicruConfig, NicruCredentials};
 use crate::record::{RecordData, RecordType, RrSet, Txt};
 use crate::staged::Resolution;
-use crate::{Context, ContextOptions, DomainName, StopSignal};
+use crate::{Bound, Context, ContextOptions, DomainName, StopSignal, Stoppable, Unbounded};
 
 const RECORDS: &str = "/dns-master/services/*/zones/*/records";
+const RECORD: &str = "/dns-master/services/*/zones/*/records/*";
 
 fn dn(name: &str) -> DomainName {
     DomainName::parse(name).unwrap()
@@ -58,10 +61,15 @@ enum Scenario {
 
 /// A mock and a client in the state the scenario starts from.
 async fn prepare(scenario: Scenario) -> (NicruMock, Nicru) {
+    prepare_with_cap(scenario, None).await
+}
+
+async fn prepare_with_cap(scenario: Scenario, cap: Option<NonZeroUsize>) -> (NicruMock, Nicru) {
     let seed = Seed::standard();
     let mock = NicruMock::start(seed.clone()).await;
     let options = ContextOptions {
         loopback_only: true,
+        max_concurrent_calls: cap,
         ..ContextOptions::default()
     };
     let ctx = Context::new(options).unwrap();
@@ -122,6 +130,83 @@ async fn prepare(scenario: Scenario) -> (NicruMock, Nicru) {
     }
     mock.faults().clear();
     (mock, client)
+}
+
+#[tokio::test]
+async fn surplus_singleton_edits_exceed_two_requests_after_a_stop() {
+    let zone = dn("example.org");
+    let owner = dn("single.example.org");
+    let set = RrSet::new(
+        owner.clone(),
+        RecordType::CNAME,
+        None,
+        [RecordData::parse(RecordType::CNAME, "new.example.net.").unwrap()],
+    )
+    .unwrap();
+    for operation in [Operation::SetRrset, Operation::DeleteRrset] {
+        for grace in [None, Some(Duration::ZERO)] {
+            let (mock, client) = prepare_with_cap(Scenario::Set, NonZeroUsize::new(1)).await;
+            let control = mock.control();
+            for value in ["one", "two", "three", "four"] {
+                control.insert_record(
+                    "example.org",
+                    "single",
+                    "CNAME",
+                    &format!("{value}.example.net."),
+                    None,
+                );
+            }
+            let stop = StopSignal::new();
+            let stop = grace.map_or_else(|| stop.clone(), |grace| stop.with_grace(grace));
+            let fire = stop.clone();
+            mock.faults()
+                .push(Fault::on("DELETE", RECORD).run(move || fire.stop()));
+            let bounded_delete = operation == Operation::DeleteRrset && grace.is_some();
+            let expected = if bounded_delete {
+                Bound::Within(ContextOptions::default().request_timeout)
+            } else {
+                Bound::Unbounded(Unbounded::StepsNotCounted)
+            };
+            assert_eq!(client.time_bound(operation, grace).after_stop, expected);
+
+            let view = Stoppable::new(&client, stop.clone());
+            let result = if operation == Operation::SetRrset {
+                view.set_rrset(&zone, &set, Expect::Any).await.map(drop)
+            } else {
+                view.delete_rrset(&zone, &owner, RecordType::CNAME, Expect::Any)
+                    .await
+                    .map(drop)
+            };
+            assert!(stop.is_stopped());
+            assert_eq!(
+                mock.log().count(Some("DELETE"), RECORD),
+                if bounded_delete { 1 } else { 4 },
+                "{operation:?}, {grace:?}, {result:?}",
+            );
+            assert_eq!(
+                mock.log().count(Some("PUT"), RECORDS),
+                usize::from(operation == Operation::SetRrset),
+            );
+            if grace.is_some() {
+                assert!(
+                    matches!(
+                        result,
+                        Err(Error::Stopped {
+                            unsettled: true,
+                            ..
+                        })
+                    ),
+                    "{result:?}"
+                );
+                assert_eq!(control.published("single", "CNAME").len(), 4);
+            } else {
+                assert_eq!(
+                    control.published("single", "CNAME").len(),
+                    usize::from(operation == Operation::SetRrset),
+                );
+            }
+        }
+    }
 }
 
 async fn run(client: &Nicru, scenario: Scenario) -> Result<(), Error> {

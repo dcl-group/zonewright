@@ -106,6 +106,9 @@ section 3 says. After a failed run, look in the zone for leftovers; every name a
 writes carries a label that begins with `zw` (`zwlive-`, `zw-live-`, `zwprobe-`, or the provider's
 `_PREFIX`).
 
+The cleanup regressions run offline with synthetic configuration and stubbed DNS and HTTP commands.
+From the repository root, run `python3 live/tests/test_probe_cleanup.py`.
+
 ## Logs
 
 `logs/` holds the logs of past runs, one file per run, named

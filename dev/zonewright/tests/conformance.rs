@@ -3487,15 +3487,21 @@ const SHARED_RATE_STOP: (&str, &str) = (
     "common::live::cleanup_may_send(",
 );
 
+type Function<'a> = (usize, &'a str, usize, Vec<&'a str>);
+
 /// The functions a formatted file defines at its top level: the line of each `fn`, its name, the
 /// line that closes its block, and the attribute, doc and comment lines directly above it, from
 /// `raw`, the lines as they are (`code` holds them without comments).
-fn functions<'a>(raw: &[&'a str], code: &[&'a str]) -> Vec<(usize, &'a str, usize, Vec<&'a str>)> {
+fn functions<'a>(raw: &[&'a str], code: &[&'a str]) -> Vec<Function<'a>> {
     let mut found = Vec::new();
     for (at, line) in code.iter().enumerate() {
-        let Some(rest) = ["async fn ", "fn ", "pub async fn ", "pub fn "]
+        let declaration = ["pub(crate) ", "pub(super) ", "pub "]
             .iter()
-            .find_map(|start| line.strip_prefix(start))
+            .find_map(|visibility| line.strip_prefix(visibility))
+            .unwrap_or(line);
+        let Some(rest) = ["async fn ", "fn "]
+            .iter()
+            .find_map(|start| declaration.strip_prefix(start))
         else {
             continue;
         };
@@ -3685,16 +3691,38 @@ const BODY_GUARDS: [&str; 4] = [
     "body_ended(",
 ];
 
-/// Whether `text` calls the function or closure `name`: `name(` with no character of an
-/// identifier and no `.` before it (a method of the same name is another function).
+/// Whether `text` calls the function or closure `name`, including a generic call with a
+/// turbofish. A character of an identifier or a `.` before the name makes it a different call.
 fn calls_fn(text: &str, name: &str) -> bool {
-    let call = format!("{name}(");
-    text.match_indices(&call).any(|(at, _)| {
+    text.match_indices(name).any(|(at, _)| {
         !text[..at]
             .chars()
             .next_back()
             .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+            && starts_call(&text[at + name.len()..])
     })
+}
+
+/// A parameter list after a function name, with optional generic arguments before it.
+fn starts_call(after_name: &str) -> bool {
+    if after_name.starts_with('(') {
+        return true;
+    }
+    let Some(arguments) = after_name.strip_prefix("::<") else {
+        return false;
+    };
+    let mut depth = 1;
+    for (at, c) in arguments.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            _ => (),
+        }
+        if depth == 0 {
+            return arguments[at + 1..].trim_start().starts_with('(');
+        }
+    }
+    false
 }
 
 /// The name a line binds with `let` (or `let mut`), and what it binds it to.
@@ -3883,7 +3911,82 @@ fn checks_it_sent_nothing(since_before: &[&str], after: &[&str]) -> bool {
         || after.contains(&format!("requests() == {mark}"))
 }
 
-/// Where the body of a live test, or a helper of `common/live.rs` and `common/apex.rs`, can send a
+/// Whether a function's attributes identify a live test entry point.
+fn is_live_test(attributes: &[&str]) -> bool {
+    attributes
+        .iter()
+        .any(|a| a.starts_with("#[ignore = \"live API"))
+}
+
+fn is_test_function(attributes: &[&str]) -> bool {
+    attributes
+        .iter()
+        .any(|a| a.starts_with("#[test]") || a.starts_with("#[tokio::test"))
+}
+
+/// The live entry points and the functions the scan follows through two calls in the same file.
+fn reached_functions<'a>(
+    lines: &[&str],
+    functions: &[Function<'a>],
+    entries: &[&'a str],
+) -> BTreeSet<&'a str> {
+    let mut reached: BTreeSet<_> = entries.iter().copied().collect();
+    for _ in 0..2 {
+        let next: Vec<_> = functions
+            .iter()
+            .filter(|(_, name, _, attributes)| {
+                !reached.contains(name)
+                    && !is_test_function(attributes)
+                    && functions.iter().any(|(at, caller, end, _)| {
+                        reached.contains(caller)
+                            && lines[*at + 1..=*end]
+                                .iter()
+                                .any(|line| calls_fn(line, name))
+                    })
+            })
+            .map(|(_, name, _, _)| *name)
+            .collect();
+        reached.extend(next);
+    }
+    reached
+}
+
+/// The actual entries into the Gcore family module from live wrappers. Its many helpers used
+/// only by the mock twins have no live rate-refusal contract.
+fn gcore_live_entries<'a>(helpers: &'a str, wrappers: &[&str]) -> Vec<&'a str> {
+    let mut bodies = Vec::new();
+    for text in wrappers {
+        let raw: Vec<_> = text.lines().collect();
+        let lines: Vec<_> = raw
+            .iter()
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .collect();
+        let functions = functions(&raw, &lines);
+        let live: Vec<_> = functions
+            .iter()
+            .filter(|(_, _, _, attributes)| is_live_test(attributes))
+            .map(|(_, name, _, _)| *name)
+            .collect();
+        let reached = reached_functions(&lines, &functions, &live);
+        bodies.extend(
+            functions
+                .iter()
+                .filter(|(_, name, _, _)| reached.contains(name))
+                .map(|(at, _, end, _)| lines[*at + 1..=*end].join(" ")),
+        );
+    }
+    let raw: Vec<_> = helpers.lines().collect();
+    functions(&raw, &raw)
+        .into_iter()
+        .map(|(_, name, _, _)| name)
+        .filter(|name| {
+            let qualified = format!("gcore_shared::{name}");
+            bodies.iter().any(|body| calls_fn(body, &qualified))
+        })
+        .collect()
+}
+
+/// Where the body of a live test, or a shared helper it calls, can send a
 /// request after a rate refusal inside the body (`TESTING_PROVIDERS.md`, section 4, rule 5;
 /// [`sends_after_a_rate_refusal`] reads what follows the body).
 ///
@@ -3898,48 +4001,46 @@ fn checks_it_sent_nothing(since_before: &[&str], after: &[&str]) -> bool {
 ///   check of its own mark shows that it sent nothing ([`checks_it_sent_nothing`]: a refusal
 ///   before any request). A `settle` helper guards itself before it writes.
 /// - In the shared helpers (`shared`), also every request that follows a write has a guard since
-///   that write, unless it goes through a `settle` helper. The mock twin of the apex test
-///   (documented as "The mock twin") never runs live and is not read.
+///   that write, unless it goes through a `settle` helper. The read-only test and the apex
+///   snapshot guard every read. The apex test also guards its separate call to the steps.
+///   The apex mock twin never runs live.
 /// - In a test file, the live tests are read, the functions of the file they call, and the
 ///   functions those call: two calls deep. A call of a function of the file is a request when the
 ///   function sends, directly or through one more function of the file, and it goes out as that
 ///   function's first request does ([`requests_in`]).
 ///
 /// What a text scan cannot see, and the scan does not claim: a request through a function of
-/// another file (the shared helpers are read on their own), through a closure passed in as an
+/// another file (apart from the apex steps), through a closure passed in as an
 /// argument, or deeper than two calls; a function's later requests at a call site (they are read
 /// in the function's own body when it is in reach); a statement whose parentheses a character
 /// literal or a string continued over lines unbalances; and whether a check of its own (the
 /// `go_on` of the reg.ru, VK Cloud and Yandex 360 steps, which sees a `RateLimited` error only)
 /// stops a body: only the guards count. A request repeated in a loop is seen once.
 fn requests_without_a_guard(text: &str, shared: bool) -> Vec<String> {
+    scan_live_requests(text, shared, None)
+}
+
+/// When `entries` are supplied, a shared module has the same reachability limit as a test file.
+fn scan_live_requests(text: &str, shared: bool, entries: Option<&[&str]>) -> Vec<String> {
     let raw: Vec<&str> = text.lines().collect();
     let lines: Vec<&str> = raw
         .iter()
         .map(|line| line.split("//").next().unwrap_or_default())
         .collect();
     let functions = functions(&raw, &lines);
-    let is_test = |attributes: &[&str]| {
-        attributes
-            .iter()
-            .any(|a| a.starts_with("#[test]") || a.starts_with("#[tokio::test"))
-    };
-    let live: Vec<&str> = functions
+    let live: Vec<_> = functions
         .iter()
-        .filter(|(_, _, _, attributes)| {
-            attributes
-                .iter()
-                .any(|a| a.starts_with("#[ignore = \"live API"))
-        })
+        .filter(|(_, _, _, attributes)| is_live_test(attributes))
         .map(|(_, name, _, _)| *name)
         .collect();
+    let reached = reached_functions(&lines, &functions, entries.unwrap_or(&live));
     // How the functions of the file send, as seen from a call: two passes, so that a call
     // through one more function of the file is seen.
     let mut callees: BTreeMap<&str, (Sends, bool)> = BTreeMap::new();
     for _ in 0..2 {
         let mut next = BTreeMap::new();
         for (at, name, end, attributes) in &functions {
-            if is_test(attributes) {
+            if is_test_function(attributes) || (entries.is_some() && !reached.contains(name)) {
                 continue;
             }
             let mut others = callees.clone();
@@ -3959,28 +4060,6 @@ fn requests_without_a_guard(text: &str, shared: bool) -> Vec<String> {
         }
         callees = next;
     }
-    // The functions of the file that the live tests call, and those that these call.
-    let callers_of = |targets: &[&str]| -> Vec<&str> {
-        functions
-            .iter()
-            .filter(|(_, name, _, attributes)| {
-                !is_test(attributes)
-                    && functions.iter().any(|(at, other, end, _)| {
-                        targets.contains(other)
-                            && other != name
-                            && lines[*at + 1..=*end].iter().any(|l| calls_fn(l, name))
-                    })
-            })
-            .map(|(_, name, _, _)| *name)
-            .collect()
-    };
-    let called = callers_of(&live);
-    let reached: Vec<&str> = live
-        .iter()
-        .chain(&called)
-        .copied()
-        .chain(callers_of(&called))
-        .collect();
     let mut found = Vec::new();
     for (at, name, end, attributes) in &functions {
         if shared
@@ -3990,11 +4069,16 @@ fn requests_without_a_guard(text: &str, shared: bool) -> Vec<String> {
         {
             continue;
         }
-        if !shared && !reached.contains(name) {
+        if (!shared || entries.is_some()) && !reached.contains(name) {
             continue;
         }
         let mut others = callees.clone();
         others.remove(name);
+        if shared && *name == "apex_at" {
+            // The first request of common/apex.rs::apex_steps can be an SOA read. Its
+            // caller must check for a refusal during the earlier apex_state snapshot.
+            others.insert("apex_steps", (Sends::Reads, true));
+        }
         let requests = requests_in(&lines, *at, *end, &others);
         let mut previous: Option<&Request> = None;
         for (n, request) in requests.iter().enumerate() {
@@ -4003,8 +4087,16 @@ fn requests_without_a_guard(text: &str, shared: bool) -> Vec<String> {
                 .get(n + 1)
                 .map_or(*end, |r| r.at - 1)
                 .min(request.at + 40);
+            let every_read = shared && matches!(*name, "apex_state" | "read_only_at");
+            let guarded = if every_read && n == 0 {
+                lines[*at + 1..=request.at]
+                    .iter()
+                    .any(|line| BODY_GUARDS.iter().any(|guard| line.contains(guard)))
+            } else {
+                request.guarded
+            };
             if request.sends == Sends::Writes
-                && !request.guarded
+                && !guarded
                 && !checks_it_sent_nothing(&lines[from..=request.at], &lines[request.at + 1..=to])
             {
                 found.push(format!(
@@ -4012,16 +4104,36 @@ fn requests_without_a_guard(text: &str, shared: bool) -> Vec<String> {
                     request.at + 1
                 ));
             } else if shared
-                && previous.is_some_and(|p| p.writes)
-                && !request.guarded
+                && (every_read || previous.is_some_and(|p| p.writes || *name == "apex_at"))
+                && !guarded
                 && request.sends != Sends::Guarded
             {
+                let prior = if previous.is_some_and(|p| p.writes) {
+                    "after a write"
+                } else if previous.is_some() {
+                    "after a read"
+                } else {
+                    "at function entry"
+                };
                 found.push(format!(
-                    "fn {name}, line {}: a request after a write without a guard",
+                    "fn {name}, line {}: a request {prior} without a guard",
                     request.at + 1
                 ));
             }
             previous = Some(request);
+        }
+        // A recovered 429 on the final read would otherwise leave a passing baseline log.
+        if shared && *name == "read_only_at" {
+            let from = previous.map_or(*at + 1, |request| request.at + 1);
+            if !lines[from..=*end]
+                .iter()
+                .any(|line| line.contains("stop_if_rate_refused("))
+            {
+                found.push(format!(
+                    "fn {name}, line {}: no final rate-refusal check",
+                    end + 1
+                ));
+            }
         }
     }
     found
@@ -4044,10 +4156,22 @@ fn live_bodies_send_nothing_after_a_rate_refusal() {
         }
         let shared = path.ends_with("common/live.rs") || path.ends_with("common/apex.rs");
         let text = std::fs::read_to_string(&path).unwrap();
-        if !shared && !text.contains("#[ignore = \"live API") {
+        let problems = if path.ends_with("common/gcore_shared.rs") {
+            let tests = manifest_dir().join("tests");
+            let gcore = std::fs::read_to_string(tests.join("gcore.rs")).unwrap();
+            let edgecenter = std::fs::read_to_string(tests.join("edgecenter.rs")).unwrap();
+            let entries = gcore_live_entries(&text, &[&gcore, &edgecenter]);
+            assert!(
+                !entries.is_empty(),
+                "the scan found no live Gcore family helpers"
+            );
+            scan_live_requests(&text, true, Some(&entries))
+        } else if shared || text.contains("#[ignore = \"live API") {
+            requests_without_a_guard(&text, shared)
+        } else {
             continue;
-        }
-        for what in requests_without_a_guard(&text, shared) {
+        };
+        for what in problems {
             found.push(format!("{}: {what}", path.display()));
         }
     }
@@ -4157,6 +4281,132 @@ fn the_body_scan_reads_writes_and_the_requests_after_them() {
     // A test that is not live is not read.
     let mock = body.replace(live.lines().nth(1).unwrap(), "");
     assert!(requests_without_a_guard(&mock, false).is_empty());
+}
+
+/// Removes the direct guard before a request in the actual formatted source. The scan must
+/// report the resulting gap. Dropping the whole guard line preserves the request's order.
+fn without_request_guard(text: &str, function: &str, request: &str) -> String {
+    let lines: Vec<_> = text.lines().collect();
+    let (begin, _, end, _) = functions(&lines, &lines)
+        .into_iter()
+        .find(|(_, name, _, _)| *name == function)
+        .unwrap();
+    let request = (begin + 1..=end)
+        .find(|&at| lines[at].split("//").next().unwrap().contains(request))
+        .unwrap();
+    let guard = (begin + 1..request)
+        .rev()
+        .find(|&at| {
+            lines[at]
+                .split("//")
+                .next()
+                .unwrap()
+                .contains("stop_if_rate_refused(")
+        })
+        .unwrap();
+    let mut changed = lines;
+    changed[guard] = "";
+    changed.join("\n")
+}
+
+/// Real-source mutations prove the read-to-read and cross-file apex requests are in the scan.
+#[test]
+fn the_body_scan_requires_the_apex_read_guards() {
+    let text = std::fs::read_to_string(manifest_dir().join("tests/common/live.rs")).unwrap();
+    for (name, request) in [
+        ("apex_state", ".get_soa("),
+        ("apex_state", ".get_rrset("),
+        ("apex_at", "super::apex::apex_steps("),
+    ] {
+        let changed = without_request_guard(&text, name, request);
+        let problems = requests_without_a_guard(&changed, true);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.starts_with(&format!("fn {name},"))),
+            "{name} {request}: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn the_body_scan_requires_the_read_only_guards() {
+    let text = std::fs::read_to_string(manifest_dir().join("tests/common/live.rs")).unwrap();
+    let name = "read_only_at";
+    for request in [
+        ".check(",
+        ".list_zones(",
+        ".list_rrsets(",
+        ".get_soa(",
+        "requests in all",
+    ] {
+        let changed = without_request_guard(&text, name, request);
+        let problems = requests_without_a_guard(&changed, true);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.starts_with(&format!("fn {name},"))),
+            "{request}: {problems:?}"
+        );
+    }
+}
+
+/// A live wrapper can enter a generic helper through another wrapper. A neighboring helper
+/// called solely by a mock twin does not become a live root.
+#[test]
+fn the_body_scan_follows_generic_gcore_wrappers() {
+    let wrapper = r#"
+#[tokio::test]
+#[ignore = "live API: run only by the maintainer"]
+async fn live_from_wrapper() {
+    through_wrapper().await;
+}
+async fn through_wrapper() {
+    gcore_shared::live_body::<Outer<Family>>().await;
+}
+#[tokio::test]
+async fn mock_twin() {
+    gcore_shared::mock_body::<Family>().await;
+}
+"#;
+    let helpers = r#"
+pub async fn live_body<F: Family>() {
+    step::<F>().await;
+}
+pub(crate) async fn step<F: Family>() {
+    client.check([zone]).await.unwrap();
+    client.add_txt_value(zone, name, value, None).await.unwrap();
+}
+pub async fn mock_body<F: Family>() {
+    client.check([zone]).await.unwrap();
+    client.add_txt_value(zone, name, value, None).await.unwrap();
+}
+"#;
+    let entries = gcore_live_entries(helpers, &[wrapper]);
+    assert_eq!(entries, ["live_body"]);
+    let problems = scan_live_requests(helpers, true, Some(&entries));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with("fn step,"), "{problems:?}");
+}
+
+/// Mutate the guard in the shared code reached by the real Gcore live wrapper.
+#[test]
+fn the_body_scan_requires_the_shared_gcore_add_guard() {
+    let tests = manifest_dir().join("tests");
+    let helpers = std::fs::read_to_string(tests.join("common/gcore_shared.rs")).unwrap();
+    let gcore = std::fs::read_to_string(tests.join("gcore.rs")).unwrap();
+    let edgecenter = std::fs::read_to_string(tests.join("edgecenter.rs")).unwrap();
+    let entries = gcore_live_entries(&helpers, &[&gcore, &edgecenter]);
+    assert!(entries.contains(&"live_add_and_remove"));
+    let name = "live_add_and_remove_at";
+    let changed = without_request_guard(&helpers, name, ".add_txt_value(");
+    let problems = scan_live_requests(&changed, true, Some(&entries));
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.starts_with(&format!("fn {name},"))),
+        "{problems:?}"
+    );
 }
 
 #[test]

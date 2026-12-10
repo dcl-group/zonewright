@@ -88,9 +88,10 @@ pub trait Provider: Send + Sync {
     /// context's `request_timeout` (and `connect_timeout` for RFC 2136), the client's pacing
     /// interval,
     /// [`ContextOptions::max_concurrent_calls`](crate::ContextOptions::max_concurrent_calls) and
-    /// `grace`; not from how fast the provider answers. nic.ru's are its exact chains (the table of
-    /// design section 3.7, counted strictly: a token exchange inside every request and the longest
-    /// stated waits); every other client's follow the general formula. A bound that does not follow
+    /// `grace`; not from how fast the provider answers. The nic.ru client uses exact chains
+    /// for operations with a known number of requests (design section 3.7). A singleton
+    /// replacement can finish a sequence of deletes whose length depends on the zone.
+    /// The other clients follow the general formula. A bound that does not follow
     /// from the settings is [`Bound::Unbounded`] with the reason, for example
     /// [`Unbounded::NoConcurrencyCap`] after a stop at a client that paces or exchanges tokens and
     /// settles, while no cap is set.

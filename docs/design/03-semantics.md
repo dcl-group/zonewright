@@ -477,12 +477,12 @@ process with other calls is not bounded by that sum: the per-name lock, nic.ru's
 pacing gate and the token cache queue it behind any number of other calls, each with its own bound.
 
 What the crate guarantees is the bound a stop enforces (section 3.9; section 13.3, decisions 26, 137
-and 145): a call under a `StopSignal` that fires a time `D` after the call started returns by
-`D + g + T`, `g` the grace period and `T` the longest single attempt (`request_timeout`;
-`connect_timeout + request_timeout` for RFC 2136). The queue of the cap on calls at a time, lock
-queues, pacing, token waits, repeats and their waits, polling and paging are cut by the stop or
-happen before it. Without a grace period, `g` is replaced by the client's longest settling section,
-the tail below.
+and 145): when the grace period cuts the settling work, a `StopSignal` that fires a time `D` after
+the call starts bounds its return by `D + g + T`, `g` the grace period and `T` the longest single
+attempt (`request_timeout`; `connect_timeout + request_timeout` for RFC 2136). The queue of the cap
+on calls at a time, lock queues, pacing, token waits, repeats and their waits, polling and paging
+are cut by the stop or happen before it. Without a grace period, `g` is replaced by the client's
+longest settling section, the tail below.
 
 `Provider::time_bound(operation, grace)` gives these bounds for each operation of each client, as a
 function of the settings: `T`, the client's pacing interval `I`, the cap `N`
@@ -517,7 +517,15 @@ send and a listing answered with error 4097 is sent once more with a new token, 
 and `N = F + a`. The table gives isolated request-chain costs at the defaults (`T` 30 s, `P` 500
 ms). It excludes waits for zone and name locks and for other calls at the pacing gate or token
 cache. At a cap of one, the strict, stated-waits column gives the whole-call bounds for `list_zones`
-and `check`, and the request-chain bounds for settling tails.
+and `check`, and the request-chain costs for the settling tails shown.
+
+At nic.ru, the number of records at the start of a singleton repair can exceed one. A `set_rrset`
+that replaces a singleton stages every delete and the create after the first delete starts, even
+past the grace period. Its after-stop bound is `Unbounded::StepsNotCounted`, including with grace. A
+`delete_rrset` of a singleton can stage all its deletes in one settling section without grace, so
+its after-stop bound is also `StepsNotCounted` in that case. With grace the deletes and the
+settlement obey it, so the bound is `grace + request_timeout`. The two-record-edit tail in the table
+is an isolated example for operations with at most two edits remaining.
 
 <!-- bounds:nicru:begin -->
 
@@ -532,7 +540,7 @@ and `check`, and the request-chain bounds for settling tails.
 | `list_zones`                           | `G`                                      | 93.4 s (1 min 33 s)    | 151.5 s (2 min 32 s)       | 373.5 s (6 min 14 s)   | 606.0 s (10 min 6 s)   |
 | `check`                                | `F + G`                                  | 186.8 s (3 min 7 s)    | 303.0 s (5 min 3 s)        | 466.9 s (7 min 47 s)   | 757.5 s (12 min 38 s)  |
 | Tail after a stop, TXT                 | `2G + 7N + 1.2 s`                        | 401.5 s (6 min 42 s)   | 517.7 s (8 min 38 s)       | 1615.3 s (26 min 55 s) | 2487.2 s (41 min 27 s) |
-| Tail after a stop, record level        | `max(2G + 5N + 0.6 s, G + 8N + 1.2 s)`   | 339.9 s (5 min 40 s)   | 456.1 s (7 min 36 s)       | 1367.0 s (22 min 47 s) | 2122.6 s (35 min 23 s) |
+| Tail after a stop, two record edits    | `max(2G + 5N + 0.6 s, G + 8N + 1.2 s)`   | 339.9 s (5 min 40 s)   | 456.1 s (7 min 36 s)       | 1367.0 s (22 min 47 s) | 2122.6 s (35 min 23 s) |
 
 <!-- bounds:nicru:end -->
 

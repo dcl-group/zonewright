@@ -108,26 +108,93 @@ newname=""   # the name of the throwaway zone, set before the create
 zone_pending=0  # 1 while a create of $newname may have been applied and nothing says whether
 summary="$mode: did not finish"
 
-# rrsets: the test zone's rrset listing on stdout, not logged (a plain request like `req`'s, and
-# like it never sent after a rate refusal). Returns 1, with nothing on stdout, after a rate refusal
-# and when the listing is not a 200 with an `rrsets` array.
-rrsets() {
-  local out
-  rate_refused && return 1
-  out="$(h | curl -sS --max-time 40 -H @- -w '\n%{http_code}' "$api/zones/$zone/rrsets?limit=1000" 2>/dev/null)"
-  if [ "${out##*$'\n'}" = 429 ]; then refuse; return 1; fi
-  [ "${out##*$'\n'}" = 200 ] && [ "$(jq -r '.rrsets | type' <<<"${out%$'\n'*}" 2>/dev/null)" = array ] || return 1
-  printf '%s' "${out%$'\n'*}"
+# Read a complete Gcore collection before returning any rows. As in the Rust client's
+# gcore_shared/api.rs, an offset is the number of items received so far. A total equal to
+# the first page's length might count just that page. Later equality proves the end, or an
+# empty page confirms it when no stated total promises more items. An explicit null array
+# is the Go server's empty list; a missing collection is not evidence that it is empty.
+list_complete() {
+  local path="$1" key="$2" page offset=0 count total minimum=0 after
+  local out code raw items previous="" bytes=0 transport LC_ALL=C
+  local -a pages=()
+  # Match the Rust pager's bounds (1000 pages and 64 MiB in total, 4 MiB per answer).
+  for ((page=0; page<1000; page++)); do
+    rate_refused && return 1
+    sleep 1
+    transport=0
+    out="$(h | curl -sS --max-time 40 --max-filesize 4194304 -H @- -w '\n%{http_code}' \
+      "$api$path?offset=$offset&limit=1000" 2>/dev/null)" || transport=$?
+    code="${out##*$'\n'}"
+    [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
+    say "   GET $path offset=$offset: $code" >&2
+    if [ "$code" = 429 ]; then refuse; return 1; fi
+    [ "$transport" = 0 ] && [ "$code" = 200 ] || return 1
+    raw="${out%$'\n'*}"
+    # Count bytes, not characters, even under a UTF-8 locale.
+    bytes=$((bytes + ${#raw}))
+    [ "$bytes" -le 67108864 ] || return 1
+    items="$(jq -ceS -s --arg key "$key" '
+      select(length == 1) | .[0] | select(type == "object" and has($key) and .error == null)
+      | . as $page
+      | select(.total_amount == null or
+          (.total_amount | type == "number" and . >= 0 and . == floor and . <= 9007199254740991))
+      | select(.[$key] == null or (.[$key] | type) == "array")
+      | (.[$key] // []) as $items
+      | select(all($items[]; type == "object" and (.name | type == "string" and length > 0) and
+          ($key == "zones" or (.type | type == "string" and length > 0))))
+      | {items: $items, total: ($page.total_amount // 0)}
+    ' <<<"$raw" 2>/dev/null)" || return 1
+    total="$(jq -er '.total' <<<"$items")" || return 1
+    items="$(jq -ceS '.items' <<<"$items")" || return 1
+    count="$(jq -er 'length' <<<"$items")" || return 1
+    if ((total > count && total > minimum)); then minimum="$total"; fi
+    if ((count == 0)); then
+      ((minimum <= offset)) || return 1
+      break
+    fi
+    [ "$items" != "$previous" ] || return 1
+    previous="$items"
+    pages+=("$items")
+    after=$((offset + count))
+    if ((offset > 0 && total == after && minimum <= after)); then break; fi
+    offset="$after"
+  done
+  ((page < 1000)) || return 1
+  # Overlapping pages can hide a missing row even when their lengths add up. Names and
+  # record types are the resource identities used by these endpoints.
+  printf '%s\n' "${pages[@]}" | jq -ce -s --arg key "$key" '
+    (add // []) as $all
+    | select(($all | unique_by((.name | ascii_downcase | rtrimstr(".")),
+        (if $key == "zones" then "" else (.type | ascii_upcase) end)) | length) == ($all | length))
+    | $all
+  ' 2>/dev/null
 }
-# The rrsets of the test zone whose name holds a label below the zone that matches the regex $1 as
-# a whole (`^...$`), as `name type`, DS first. Returns 1, with nothing on stdout, when the listing
-# cannot be read: a failed listing never reads as "nothing".
+
+rrsets() { list_complete "/zones/$zone/rrsets" rrsets; }
+zones() { list_complete /zones zones; }
+
+# The rrsets of the test zone whose name holds a label below the zone that matches the regex $1
+# as a whole (^...$), as name and type, DS first. A failed listing emits no matches.
 matching() {
   local out
   out="$(rrsets)" || return 1
   jq -r --arg re "$1" --arg z "${zone,,}" '
-    def labels: ascii_downcase | rtrimstr(".") | if . == $z then [] else rtrimstr("." + $z) | split(".") end;
-    .rrsets[]? | select(.name | labels | any(test($re))) | "\(if .type == "DS" then 0 else 1 end) \(.name) \(.type)"' <<<"$out" 2>/dev/null | sort -n | cut -d' ' -f2-
+    def labels: ascii_downcase | rtrimstr(".") | if endswith("." + $z)
+        then rtrimstr("." + $z) | split(".") else [] end;
+    [.[] | select(.name | labels | any(test($re)))]
+    | if all(.[]; (.name | test("^[A-Za-z0-9_.*-]+$")) and (.type | test("^[A-Za-z0-9]+$"))) then
+        sort_by(if .type == "DS" then 0 else 1 end)[] | "\(.name) \(.type)"
+      else error("invalid cleanup resource") end
+  ' <<<"$out" 2>/dev/null
+}
+
+# The throwaway zones use the same exact label shape as the rrsets.
+matching_zones() {
+  local out
+  out="$(zones)" || return 1
+  jq -r --arg re "^$prefix-p050-[0-9a-f]{8}\\.com\$" '
+    .[].name | ascii_downcase | rtrimstr(".") | select(test($re))
+  ' <<<"$out" 2>/dev/null
 }
 
 delete_zone() {
@@ -159,9 +226,93 @@ find_lost() {
   req GET "/zones/$zone/$1/$2" || return 1
   case "$status" in
     404) say "   no rrset of that name and type: the create was not applied"; return 0 ;;
-    200) req DELETE "/zones/$zone/$1/$2" || return 1 ;;
+    200)
+      req DELETE "/zones/$zone/$1/$2" || return 1
+      case "$status" in 200 | 204 | 404) return 0 ;; *) return 1 ;; esac
+      ;;
     *) return 1 ;;
   esac
+}
+
+# Tracks the complete explicit-cleanup plan separately from the resources a probe created.
+# If a rate refusal exits the loop, the trap can name the unresolved current item and tail.
+cleanup_rrsets=()
+cleanup_zones=()
+cleanup_lists_verified=0
+rrset_next=0
+zone_next=0
+n=0
+z=0
+
+cleanup_pattern() {
+  local pattern="^$prefix-p050-[0-9a-f]{8}\$" found name type remaining
+  local absent_rrsets=0 absent_zones=0 failed=0
+  say "# cleanup mode: rrsets below the exact probe label (DS first) and zones of the exact probe name"
+  if ! found="$(matching "$pattern")"; then
+    summary="cleanup: RRSET LISTING NOT VERIFIED; no rrset or zone deletion attempted"
+    rate_refused && return 3
+    return 2
+  fi
+  if [ -n "$found" ]; then mapfile -t cleanup_rrsets <<<"$found"; fi
+  if ! found="$(matching_zones)"; then
+    summary="cleanup: ZONE LISTING NOT VERIFIED; no rrset or zone deletion attempted"
+    rate_refused && return 3
+    return 2
+  fi
+  if [ -n "$found" ]; then mapfile -t cleanup_zones <<<"$found"; fi
+
+  cleanup_lists_verified=1
+  summary="cleanup: both initial listings verified"
+  for ((rrset_next=0; rrset_next<${#cleanup_rrsets[@]}; rrset_next++)); do
+    read -r name type <<<"${cleanup_rrsets[rrset_next]}"
+    req DELETE "/zones/$zone/$name/$type"
+    case "$status" in
+      200 | 204) n=$((n + 1)); say "   DELETED rrset $name $type" ;;
+      404) absent_rrsets=$((absent_rrsets + 1)); say "   ALREADY ABSENT rrset $name $type" ;;
+      *) failed=1; say "   DELETE UNCONFIRMED rrset $name $type (status $status)" ;;
+    esac
+  done
+  for ((zone_next=0; zone_next<${#cleanup_zones[@]}; zone_next++)); do
+    name="${cleanup_zones[zone_next]}"
+    req DELETE "/zones/$name"
+    case "$status" in
+      200 | 204) z=$((z + 1)); say "   DELETED zone $name" ;;
+      404) absent_zones=$((absent_zones + 1)); say "   ALREADY ABSENT zone $name" ;;
+      *) failed=1; say "   DELETE UNCONFIRMED zone $name (status $status)" ;;
+    esac
+  done
+  summary="cleanup: $n rrsets and $z zones acknowledged deleted; already absent: $absent_rrsets rrsets and $absent_zones zones"
+  if [ "${#cleanup_rrsets[@]}" -ne 0 ]; then
+    if ! remaining="$(matching "$pattern")"; then
+      summary+="; RRSETS LEFT UNKNOWN (final listing not verified)"
+      failed=1
+      rate_refused && return 3
+    elif [ -n "$remaining" ]; then
+      say "   RRSETS STILL PRESENT: $(tr '\n' ',' <<<"$remaining")"
+      summary+="; rrsets still present"
+      failed=1
+    else
+      summary+="; no matching rrsets remain"
+    fi
+  else
+    summary+="; no matching rrsets"
+  fi
+  if [ "${#cleanup_zones[@]}" -ne 0 ]; then
+    if ! remaining="$(matching_zones)"; then
+      summary+="; ZONES LEFT UNKNOWN (final listing not verified)"
+      failed=1
+      rate_refused && return 3
+    elif [ -n "$remaining" ]; then
+      say "   ZONES STILL PRESENT: $(tr '\n' ',' <<<"$remaining")"
+      summary+="; zones still present"
+      failed=1
+    else
+      summary+="; no matching zones remain"
+    fi
+  else
+    summary+="; no matching zones"
+  fi
+  [ "$failed" = 0 ] || return 2
 }
 
 cleanup() {
@@ -182,6 +333,10 @@ cleanup() {
         fi
       else
         req DELETE "/zones/$zone/$1/$2" || break
+        case "$status" in
+          200 | 204 | 404) ;;
+          *) leftover+="; delete of $1 $2 unconfirmed (status $status)" ;;
+        esac
       fi
       created=("${created[@]:0:i}")
     done
@@ -189,6 +344,7 @@ cleanup() {
       if list="$(matching "^$label\$")"; then
         list="$(sed '/^$/d' <<<"$list" | tr '\n' ',')"
         say "# left under $label: ${list:-nothing}"
+        [ -z "$list" ] || leftover+="; matching rrsets still present: $list"
       elif ! rate_refused; then
         say "# left under $label: CANNOT TELL, the listing failed"
         leftover+="; what is left under the label $label cannot be told (the listing failed)"
@@ -208,11 +364,18 @@ cleanup() {
       if [ "${3:-}" = "?" ]; then left+=("MAY EXIST rrset $1 $2 (its create got no clear answer)"); else left+=("rrset $1 $2"); fi
     done
     [ -z "$newzone" ] || left+=("the throwaway zone $newzone (its rrsets go with it)")
+    if [ "$mode" = cleanup ] && [ "$cleanup_lists_verified" = 1 ]; then
+      for ((i=rrset_next; i<${#cleanup_rrsets[@]}; i++)); do left+=("rrset ${cleanup_rrsets[i]}"); done
+      for ((i=zone_next; i<${#cleanup_zones[@]}; i++)); do left+=("zone ${cleanup_zones[i]}"); done
+      summary+="; $n rrset and $z zone deletions acknowledged before the refusal"
+    fi
     for i in "${left[@]}"; do say "   LEFT: $i"; done
-    [ "$mode" != cleanup ] || summary="cleanup: stopped after ${n:-0} rrsets and ${z:-0} zones deleted; run it again once the refusal has ended"
-    list="nothing listed"
-    [ "${#left[@]}" = 0 ] || { list="$(printf '%s, ' "${left[@]}")"; list="${list%, }"; }
-    leftover+="; stopped by a rate refusal; left for removal by hand: $list"
+    if [ "${#left[@]}" -ne 0 ]; then
+      list="$(printf '%s, ' "${left[@]}")"; list="${list%, }"
+      leftover+="; stopped by a rate refusal; left for removal by hand: $list"
+    else
+      leftover+="; stopped by a rate refusal; the remaining inventory was not verified"
+    fi
   elif [ -n "$newzone" ]; then
     leftover+="; THE THROWAWAY ZONE $newzone WAS NOT DELETED"
   fi
@@ -228,29 +391,8 @@ trap 'exit 130' INT TERM
 
 case "$mode" in
 cleanup)
-  # The prefix is one label of [a-z0-9-] (checked above): it holds no regex metacharacter, and `-`
-  # is literal outside brackets. A name matches only with the exact label of a probe run.
-  say "# cleanup mode: rrsets whose name holds the label $prefix-p050-<8 hex digits> (DS first), and zones named exactly $prefix-p050-<8 hex digits>.com"
-  n=0
-  found="$(matching "^$prefix-p050-[0-9a-f]{8}\$")" \
-    || { rate_refused && exit 3; say "   THE RRSET LISTING FAILED: no rrset deleted"; found=""; }
-  while read -r name type; do
-    [ -n "$name" ] || continue
-    req DELETE "/zones/$zone/$name/$type"; n=$((n + 1))
-  done <<<"$found"
-  req GET "/zones?limit=1000"
-  z=0
-  while read -r name; do
-    [ -n "$name" ] || continue
-    [[ "$name" =~ ^$prefix-p050-[0-9a-f]{8}\.com$ ]] || continue
-    req DELETE "/zones/$name"; z=$((z + 1))
-  done < <(jq -r '.zones[]?.name' <<<"$body")
-  if remaining="$(matching "^$prefix-p050-[0-9a-f]{8}\$")"; then
-    remaining="$(sed '/^$/d' <<<"$remaining" | tr '\n' ',')"; remaining="${remaining:-nothing}"
-  else
-    rate_refused && exit 3; remaining="CANNOT TELL, the listing failed"
-  fi
-  summary="cleanup: $n rrsets and $z zones deleted; left: $remaining"
+  cleanup_pattern
+  exit $?
   ;;
 
 ds)
@@ -297,9 +439,12 @@ ds)
   wr deleg DS "$ds"
   req GET "/zones/$zone/deleg.$label.$zone/DS"
   say ""; say "# as the listing states them"
-  out="$(rrsets)"
-  rate_refused && exit 3
-  jq -c --arg l "$label" '.rrsets[]? | select(.name|contains($l)) | {name, type, ttl, records: [.resource_records[]? | .content]}' <<<"$out" 2>/dev/null \
+  if ! out="$(rrsets)"; then
+    summary="ds: RRSET LISTING NOT VERIFIED"
+    rate_refused && exit 3
+    exit 2
+  fi
+  jq -c --arg l "$label" '.[] | select(.name|contains($l)) | {name, type, ttl, records: [.resource_records[]? | .content]}' <<<"$out" 2>/dev/null \
     | while IFS= read -r r; do say "   LISTED $r"; done
   say ""; say "# DS at each name server, and the referral"
   served "deleg.$label.$zone" DS

@@ -20,7 +20,7 @@
 
 use std::time::Duration;
 
-use crate::bounds::{Settings, Terms};
+use crate::bounds::{Bound, Settings, Terms, Unbounded};
 use crate::error::Operation;
 
 use super::client::{COMMIT_ATTEMPTS, COMMIT_BACKOFF};
@@ -95,6 +95,7 @@ impl Chain {
         }
     }
 
+    #[cfg(test)]
     fn times(self, n: u32) -> Chain {
         (0..n).fold(Chain::default(), |sum, _| sum.then(self))
     }
@@ -145,25 +146,42 @@ pub(crate) fn worst(settings: Settings, chains: &[Chain]) -> Duration {
         .fold(Duration::ZERO, Duration::max)
 }
 
-/// What a call of `operation` can still run after a stop: the chains of the settling sections
-/// it can be in when the stop fires (empty: none, only the attempt in flight), and the
-/// single-record replacement that runs past a grace period once its delete has started.
-pub(crate) fn after_stop(operation: Operation) -> (Vec<Chain>, Option<Chain>) {
-    match operation {
-        Operation::AddTxtValue | Operation::RemoveTxtValue => (vec![txt_section()], None),
-        Operation::SetRrset | Operation::UpdateSoa => {
-            (record_level_tail().to_vec(), Some(EDIT.times(2)))
+/// The remaining time after a stop, including staged edits and their settlement.
+pub(crate) fn after_stop(
+    settings: Option<Settings>,
+    attempt: Duration,
+    operation: Operation,
+    grace: Option<Duration>,
+) -> Bound {
+    let grace_bound = grace.map(|period| period.saturating_add(attempt));
+    let tail = match operation {
+        Operation::AddTxtValue | Operation::RemoveTxtValue => txt_section(),
+        // A singleton replacement may stage any number of deletes before adding its new
+        // record. Once its first delete starts, those edits also run past the grace period.
+        Operation::SetRrset => return Bound::Unbounded(Unbounded::StepsNotCounted),
+        // A singleton deletion stages all deletes in one settling section. It never uses
+        // the finishing section that runs past grace, since the plan contains only deletes.
+        Operation::DeleteRrset => {
+            return grace_bound.map_or(Bound::Unbounded(Unbounded::StepsNotCounted), Bound::Within);
         }
-        Operation::DeleteRrset => (record_level_tail().to_vec(), None),
         // A read settles what an earlier operation left staged, and `settle_staged` settles
         // what it is asked to: the commit or the rollback and the listing after them.
         Operation::GetRrset
         | Operation::ListRrsets
         | Operation::GetSoa
         | Operation::StagedState
-        | Operation::SettleStaged => (vec![commit_worst()], None),
+        | Operation::SettleStaged => commit_worst(),
         // Nothing settles: only an attempt in flight (an exchange, a listing) remains.
-        Operation::Check | Operation::ListZones => (Vec::new(), None),
+        // The SOA write is unsupported and sends no request.
+        Operation::Check | Operation::ListZones | Operation::UpdateSoa => {
+            return Bound::Within(attempt);
+        }
+    };
+    let uncut = settings.map(|settings| attempt.max(worst(settings, &[tail])));
+    match (uncut, grace_bound) {
+        (Some(a), Some(b)) => Bound::Within(a.min(b)),
+        (Some(bound), None) | (None, Some(bound)) => Bound::Within(bound),
+        (None, None) => Bound::Unbounded(Unbounded::NoConcurrencyCap),
     }
 }
 
@@ -234,6 +252,7 @@ fn commit_worst() -> Chain {
     commits().then(rollbacks()).then(ZONES)
 }
 
+#[cfg(test)]
 /// The worst rollback of a record-level operation's own edits (`Nicru::discard_own`): a
 /// listing, every rollback attempt failing, and the listing after them.
 fn discard_worst() -> Chain {
@@ -281,10 +300,8 @@ fn record_level(edits: u32) -> [Chain; 2] {
     [staged.then(discard_worst()), staged.then(commit_worst())]
 }
 
-/// The settling tail after a stop without a grace period: a TXT section just started, and a
-/// record-level write's edits that run on in a section (an edit in flight, or the delete and
-/// the create of a single-record replacement, one settling section) followed by the worst of
-/// the commit and the rollback.
+#[cfg(test)]
+/// The settling tail of a record-level write with two edits left, for the design table.
 fn record_level_tail() -> [Chain; 2] {
     let edits = EDIT.times(2);
     [edits.then(discard_worst()), edits.then(commit_worst())]
@@ -364,7 +381,7 @@ fn table() -> String {
     row(&mut out, "Tail after a stop, TXT", &[txt_section()]);
     row(
         &mut out,
-        "Tail after a stop, record level",
+        "Tail after a stop, two record edits",
         &record_level_tail(),
     );
     out

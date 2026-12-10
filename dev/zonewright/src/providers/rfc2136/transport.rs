@@ -656,12 +656,11 @@ mod tests {
 
     /// `Transport::open` with `connect_timeout = Duration::MAX`, the usual spelling of "no
     /// timeout": a server that refuses the connection is an error value, for an address and
-    /// for a host name alike. The port is one that was bound and closed again.
+    /// for a host name alike. Port zero cannot host a TCP listener: a bind requesting zero
+    /// allocates an ephemeral port. This holds for every address returned for localhost.
     #[tokio::test]
     async fn the_longest_connect_timeout_is_an_error_value_at_a_closed_port() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
         let servers = [
             Server::Addr(addr),
             Server::Host {

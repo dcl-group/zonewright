@@ -1416,15 +1416,16 @@ Added later:
       name and zone locks between clients, so the per-client cap cannot bound a whole call that
       takes either lock. A nested observed call takes no second place because no public call of a
       client makes one, which a test at a cap of one over every operation of every client holds
-      (`tests/stop_admission.rs`, with the stop matrices run at a cap of one). nic.ru's record-level
-      tail counts the two edits of a single-record replacement, which run in one settling section
-      (the table of section 3.7 had one). Rejected: a cap per client configuration (24 settings,
-      metadata and tests for what one context option does; an application that needs different caps
-      builds a second context, at the price of separate name locks); a cap per context shared by its
-      clients (unrelated providers would queue behind each other); skipping the admission of a
-      nested call by a scoped flag (no client nests, and the flag would hide one that started to);
-      starting the event's clock after the admission (the event reports the call as the application
-      saw it).
+      (`tests/stop_admission.rs`, with the stop matrices run at a cap of one). The two-edit cost for
+      a nic.ru singleton replacement in section 3.7 assumes one existing record. Repairing several
+      records adds a delete for each surplus record, so `set_rrset` gives no finite after-stop
+      figure; a deletion without grace has the same limitation. Rejected: a cap per client
+      configuration (24 settings, metadata and tests for what one context option does; an
+      application that needs different caps builds a second context, at the price of separate name
+      locks); a cap per context shared by its clients (unrelated providers would queue behind each
+      other); skipping the admission of a nested call by a scoped flag (no client nests, and the
+      flag would hide one that started to); starting the event's clock after the admission (the
+      event reports the call as the application saw it).
 
 146.  **DS records: a typed view, a refusal at the zone apex, and the inspector asks the parent.**
       2026-12-09, the lead's design for the DS task of 0.5.0. Sections 3.4, 4.10, 7 and 8.13. (1)

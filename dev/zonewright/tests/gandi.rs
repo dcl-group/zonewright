@@ -4775,6 +4775,65 @@ async fn gandi_apex_ns_replace() {
     assert!(mock.log().is_empty(), "{:?}", mock.log().entries());
 }
 
+/// A missing name-server resource does not establish that the domain disappeared. The
+/// conditional write must stop if either the name servers or the domain cannot be read.
+#[tokio::test]
+async fn gandi_apex_ns_404_rechecks_the_domain() {
+    let desired = rrset(ZONE, RecordType::NS, Some(3600), &["ns.example.net."]);
+    for (status, kind) in [
+        (200, ErrorKind::Protocol),
+        (404, ErrorKind::ZoneNotFound),
+        (401, ErrorKind::Auth),
+        (403, ErrorKind::Forbidden),
+        (503, ErrorKind::Transient),
+    ] {
+        let (mock, client) = setup().await;
+        let domain = "/v5/livedns/domains/example.org";
+        if status == 404 {
+            // The first domain read succeeded; the mock removes it just before the NS lookup.
+            let control = mock.control().clone();
+            mock.faults()
+                .push(Fault::on("GET", NAME_SERVERS).run(move || control.remove_zone(ZONE)));
+        } else {
+            mock.faults()
+                .push(Fault::on("GET", NAME_SERVERS).status(404));
+            if status != 200 {
+                mock.faults()
+                    .push(Fault::on("GET", domain).skip(1).always().status(status));
+            }
+        }
+        let err = client
+            .set_rrset(&zone(), &desired, Expect::Matches(&desired))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), kind, "{err:?}");
+        assert!(!err.maybe_applied(), "{err:?}");
+        assert!(mock.log().count(Some("GET"), domain) >= 2);
+        assert_eq!(mock.log().count(Some("GET"), NAME_SERVERS), 1);
+        assert_eq!(writes(&mock), 0);
+    }
+}
+
+/// A successful but empty server list supplies neither explicit nor default name servers.
+#[tokio::test]
+async fn gandi_apex_ns_empty_default_list_is_protocol() {
+    let (mock, client) = setup().await;
+    mock.faults()
+        .push(Fault::on("GET", NAME_SERVERS).respond(200, "[]"));
+    let err = client
+        .get_rrset(&zone(), &zone(), RecordType::NS)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Protocol);
+    assert!(!err.maybe_applied());
+    assert_eq!(
+        mock.log()
+            .count(Some("GET"), "/v5/livedns/domains/example.org"),
+        1
+    );
+    assert_eq!(writes(&mock), 0);
+}
+
 /// The apex steps of `tests/common/apex.rs` hold against the mock (`common::apex::twin`): the
 /// SOA is not offered (`Unsupported`), the apex NS rrset is widened and put back, and the restore
 /// of the live test puts back what a body that stopped half-way changed.

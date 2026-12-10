@@ -303,6 +303,16 @@ fn the_bounds_follow_the_settings() {
                             );
                         }
                         (Bound::Unbounded(Unbounded::NoConcurrencyCap), None) => {}
+                        (Bound::Unbounded(Unbounded::StepsNotCounted), _)
+                            if id == ProviderId::Nicru
+                                && (operation == Operation::SetRrset
+                                    || operation == Operation::DeleteRrset && grace.is_none()) =>
+                        {
+                            assert_eq!(
+                                bound.under_deadline(Duration::from_secs(60)),
+                                Bound::Unbounded(Unbounded::StepsNotCounted)
+                            );
+                        }
                         (other, _) => panic!("{id} {operation} {grace:?} cap {cap:?}: {other:?}"),
                     }
                 }
@@ -409,6 +419,22 @@ fn the_figures_of_the_general_formula() {
         assert_eq!(
             client.time_bound(Operation::SetRrset, None).whole_call,
             Bound::Unbounded(Unbounded::StepsNotCounted)
+        );
+        for grace in [None, Some(s(2))] {
+            assert_eq!(
+                client.time_bound(Operation::SetRrset, grace).after_stop,
+                Bound::Unbounded(Unbounded::StepsNotCounted),
+            );
+        }
+        assert_eq!(
+            client.time_bound(Operation::DeleteRrset, None).after_stop,
+            Bound::Unbounded(Unbounded::StepsNotCounted),
+        );
+        assert_eq!(
+            client
+                .time_bound(Operation::DeleteRrset, Some(s(2)))
+                .after_stop,
+            Bound::Within(s(32)),
         );
         let wide = capped_context(2);
         let client = common::sample_client(ProviderId::Nicru, &wide).unwrap();

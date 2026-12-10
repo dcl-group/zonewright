@@ -409,6 +409,18 @@ Plain API probes are identified separately below.
 
 ### Changed
 
+- At nic.ru, the time after a stop for `set_rrset` is `Unbounded::StepsNotCounted`, including with a
+  grace period. A singleton replacement may need to remove several existing records before it can
+  create the new one. For `delete_rrset`, the time after a stop is also unbounded without grace;
+  with grace it is bounded by the grace period plus one request timeout.
+- Gandi rechecks domain visibility when LiveDNS returns HTTP 404 for the apex name-server list. A
+  missing domain is `ZoneNotFound`. An unexpected response for a visible domain is a protocol error.
+  A failed lookup sends no write.
+- The live-test helpers stop before the next operation after a rate refusal, including a 429 that an
+  idempotent read retried successfully. The mock tests cover the Gcore read and apex paths.
+- The 0.5.0 cleanup probes report failed listings and unconfirmed deletions. Gcore reads every page
+  before using a listing for deletion. Cloudflare verifies that the temporary zone is gone before
+  clearing its identifier.
 - The Timeweb Cloud live probe removes the SPF value that the provider adds when the probe creates a
   subdomain. It verifies ownership from the successful subdomain creation and preserves other TXT
   values. The client continues to leave provider-added records in place.

@@ -170,6 +170,20 @@ async fn judge<T: std::fmt::Debug>(
     settled(&case, mock, client).await;
 }
 
+/// Check the finite bound for the particular TXT operation exercised by this matrix.
+fn returned_within_txt_bound(client: &Nicru, operation: zonewright::Operation, started: Instant) {
+    let bound = client
+        .time_bound(operation, None)
+        .after_stop
+        .duration()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed <= bound,
+        "{operation}: elapsed {elapsed:?}, bound {bound:?}"
+    );
+}
+
 /// TXT add and remove: every edit is committed on its own, so a stop leaves the state before,
 /// the state after, or (remove of a value two records hold) one of the two deletions published.
 #[tokio::test]
@@ -201,7 +215,7 @@ async fn nicru_txt_operations_stop_at_every_safe_point_and_leave_nothing_staged(
         let result = Stoppable::new(&client, stop)
             .add_txt_value(&zone, &name, &ours, None)
             .await;
-        crate::common::stop::returned_within("nicru_stop.rs", k, &client, None, started);
+        returned_within_txt_bound(&client, zonewright::Operation::AddTxtValue, started);
         // A stop that arrives with the edit or the commit in flight is inside the settling
         // section: the call completes.
         if k.is_some_and(|k| k >= 3) {
@@ -252,7 +266,7 @@ async fn nicru_txt_operations_stop_at_every_safe_point_and_leave_nothing_staged(
         let result = Stoppable::new(&client, stop)
             .remove_txt_value(&zone, &name, &ours)
             .await;
-        crate::common::stop::returned_within("nicru_stop.rs", k, &client, None, started);
+        returned_within_txt_bound(&client, zonewright::Operation::RemoveTxtValue, started);
         let held = published_txt(&mock);
         if held == half {
             // The first deletion was committed and the stop came before the second.
@@ -332,11 +346,15 @@ async fn nicru_record_level_stop_rolls_back_its_own_edits() {
             Some(k) => fire_on(mock.faults(), k, &stop),
             None => stop.stop(),
         }
-        let started = std::time::Instant::now();
+        assert_eq!(
+            client
+                .time_bound(zonewright::Operation::SetRrset, None)
+                .after_stop,
+            zonewright::Bound::Unbounded(zonewright::Unbounded::StepsNotCounted),
+        );
         let result = Stoppable::new(&client, stop)
             .set_rrset(&zone, &wanted, Expect::Any)
             .await;
-        crate::common::stop::returned_within("nicru_stop.rs", k, &client, None, started);
         let held = published_a(&mock);
         if let Err(e) = &result {
             // Stopped between two edits: the edits are rolled back, and the call says that

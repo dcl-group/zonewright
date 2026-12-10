@@ -1428,9 +1428,12 @@ Behavior that the design fixes because the generic sections cannot:
   "Either there are no NS records on @ and the 3 hashed nameservers are returned … Or some NS
   records exist on @ and it will return those"), so its read is the rrset when there is one and
   otherwise that route's answer, the default servers, which serve the zone without records; a write
-  is the replacement of the rrset, or its create when the read was the default servers. The listing
-  holds the records only. The SOA is not offered: whether the API lists it or takes a write is not
-  documented. Not yet run against the live API.
+  is the replacement of the rrset, or its create when the read was the default servers. A `404` from
+  the name-server route triggers a fresh domain read. A missing domain is `ZoneNotFound`. If the
+  domain is still visible, the undocumented `404` is a `Protocol` error. A successful response with
+  an empty name-server list is also a `Protocol` error. Errors from the domain read propagate. The
+  listing holds the records only. The SOA is not offered: whether the API lists it or takes a write
+  is not documented. Not yet run against the live API.
 - `gcore`. One implementation (`providers/gcore_shared`) serves `gcore` and `edgecenter`, each
   configured by its own specification. The API token goes in `Authorization: APIKey`. A 404 on an
   rrset is followed by a zone lookup. Dynamic rrsets (pickers, filters, a filter set or rrset

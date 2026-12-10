@@ -107,7 +107,7 @@ finish() {
     fi
   fi
   [ "$rate_stop" = 1 ] && [ "$changed" = 1 ] && say "   SET BACK BY HAND once the refusal has ended: zone/update_soa ttl $old_ttl, minimum_ttl $old_min"
-  [ "$rate_stop" = 1 ] && [ "$mode" = cleanup ] && summary="cleanup: stopped by a rate refusal after ${n:-0} records removed; run it again once the refusal has ended"
+  [ "$rate_stop" = 1 ] && [ "$mode" = cleanup ] && summary="cleanup: stopped by a rate refusal after ${n:-0} records removed; run it again once the refusal has ended${listing_note:-}"
   say "summary: $summary$([ "$changed" = 1 ] && echo "; THE SOA TIMES WERE NOT SET BACK (ttl $old_ttl, minimum_ttl $old_min)")$([ "$rate_stop" = 1 ] && echo "; stopped by a rate refusal")"
 }
 trap finish EXIT
@@ -118,15 +118,29 @@ if [ "$mode" = cleanup ]; then
   # The prefix is one label of [a-z0-9-] (checked above): it holds no regex metacharacter, and `-`
   # is literal outside brackets. A name matches only with the exact label of a probe run.
   say "# cleanup mode: records whose name holds the label $prefix-p050-<8 hex digits>"
+  listing_note="; record listing failed; no records removed"
   call zone/get_resource_records
-  n=0
+  if [ "$status" != 200 ] || [ "$code" != ok ] || ! records="$(jq -ce --arg re "^$prefix-p050-[0-9a-f]{8}\$" '
+    .answer.domains[0].rrs | arrays
+    | select(all(.[]; (.subname | type) == "string" and (.rectype | type) == "string"))
+    | map(select(.subname | ascii_downcase | split(".") | any(test($re))))
+  ' <<<"$body" 2>/dev/null)"; then
+    summary="cleanup: record listing failed; no records removed"
+    exit 1
+  fi
+  listing_note=""
+  n=0; unconfirmed=0
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
     sub="$(jq -r .subname <<<"$rec")"; rt="$(jq -r .rectype <<<"$rec")"; content="$(jq -r '.content // ""' <<<"$rec")"
     call zone/remove_record ".subdomain=$(j "$sub") | .record_type=$(j "$rt") | .content=$(j "$content")"
-    n=$((n + 1))
-  done < <(jq -c --arg re "^$prefix-p050-[0-9a-f]{8}\$" '.answer.domains[0].rrs // [] | .[] | select((.subname // "") | ascii_downcase | split(".") | any(test($re)))' <<<"$body")
+    if [ "$status" = 200 ] && [ "$code" = ok ]; then n=$((n + 1)); else unconfirmed=$((unconfirmed + 1)); fi
+  done < <(jq -c '.[]' <<<"$records")
   summary="cleanup: $n records removed"
+  if [ "$unconfirmed" -gt 0 ]; then
+    summary+="; $unconfirmed record removals unconfirmed"
+    exit 1
+  fi
   exit 0
 fi
 

@@ -222,8 +222,8 @@ pub struct ContextOptions {
     /// With `Some(n)`, every client built from the context admits at most `n` of its calls at a
     /// time; a call beyond them waits in a queue of its own client, in the order the calls were
     /// made, until a running call of that client returns or its future is dropped. The cap is
-    /// per client, not per context: each client has its own `n`, and two clients of one context
-    /// do not wait for each other. A call holds its place from the start of its work to its
+    /// per client: two clients of one context have independent admission queues, but can still
+    /// wait on the same name or zone lock. A call holds its place from the start of its work to its
     /// return, everything inside included: its lock waits, its requests, the polling of a
     /// provider-side operation and, at nic.ru, the commit. A future that is never polled again
     /// while it runs (parked in a `select!`, left in an unpolled set) holds its place as it holds

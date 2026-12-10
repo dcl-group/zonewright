@@ -132,7 +132,8 @@ pub enum Unbounded {
     /// The number of requests of the operation depends on the zone and the records (the pages
     /// of a listing, the records a value or a set touches, the looks at a provider-side
     /// operation), and the crate counts it only by the general formula of design section 3.7,
-    /// `steps × (attempts × (pacing + request_timeout) + back-off)`. A deadline bounds it
+    /// `steps × (attempts × (pacing + request_timeout) + back-off)`. A deadline gives a
+    /// whole-call bound when the remaining work after a stop is bounded
     /// ([`TimeBound::under_deadline`]).
     StepsNotCounted,
     /// The implementation of [`Provider`](crate::Provider) states no bound: one outside the
@@ -437,19 +438,15 @@ mod computed {
             }
             #[cfg(feature = "nicru")]
             Shape::Nicru => {
-                use crate::providers::nicru::bounds as chains;
-                let settings = timing.settings();
-                let (tails, finishing) = chains::after_stop(operation);
-                let no_grace = if tails.is_empty() {
-                    Some(timing.attempt)
-                } else {
-                    settings.map(|s| timing.attempt.max(chains::worst(s, &tails)))
+                return TimeBound {
+                    after_stop: crate::providers::nicru::bounds::after_stop(
+                        timing.settings(),
+                        timing.attempt,
+                        operation,
+                        grace,
+                    ),
+                    whole_call: whole_call(timing, operation),
                 };
-                let finishing = match finishing {
-                    None => Some(Duration::ZERO),
-                    Some(chain) => settings.map(|s| chains::worst(s, &[chain])),
-                };
-                (no_grace, finishing)
             }
         };
         let with_grace = grace.and_then(|g| {

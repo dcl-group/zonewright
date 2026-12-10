@@ -1491,6 +1491,13 @@ async fn rfc2136_refusal_carries_the_rcode() {
 
 // ---- Connections -------------------------------------------------------------------------------
 
+/// Reserve a loopback port without listening. Another mock cannot acquire it during a retry.
+fn refused_socket() -> tokio::net::TcpSocket {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    socket
+}
+
 #[tokio::test]
 async fn rfc2136_connection_failures_are_retried_and_bounded() {
     let (mock, client) = setup().await;
@@ -1509,11 +1516,8 @@ async fn rfc2136_connection_failures_are_retried_and_bounded() {
     );
     assert_eq!(updates(&mock), 3);
     // A server that does not listen.
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
-    };
-    let config = Rfc2136Config::new(closed.to_string(), KEY.to_owned());
+    let closed = refused_socket();
+    let config = Rfc2136Config::new(closed.local_addr().unwrap().to_string(), KEY.to_owned());
     let nowhere = Rfc2136::new(config, credentials(STANDARD_SECRET), &context()).unwrap();
     let err = add(&nowhere, "AAA").await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Transient, "{err:?}");
@@ -1537,11 +1541,8 @@ async fn rfc2136_failed_call_says_whether_the_update_may_have_been_applied() {
     assert_eq!(updates(&mock), 0);
 
     // A server that does not listen: nothing can have reached it.
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
-    };
-    let config = Rfc2136Config::new(closed.to_string(), KEY.to_owned());
+    let closed = refused_socket();
+    let config = Rfc2136Config::new(closed.local_addr().unwrap().to_string(), KEY.to_owned());
     let nowhere = Rfc2136::new(config, credentials(STANDARD_SECRET), &context()).unwrap();
     let e = add(&nowhere, "AAA").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");

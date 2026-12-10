@@ -154,12 +154,7 @@ impl WholeSet for Gandi {
             }
             // No NS records at `@`: the default name servers serve the zone.
             None if rtype == RecordType::NS && name == zone => {
-                let names = self
-                    .api
-                    .name_servers(zone)
-                    .await?
-                    .ok_or_else(|| Error::zone_not_found(zone.clone()))?;
-                (!names.is_empty()).then(|| default_servers(names))
+                Some(default_servers(self.api.name_servers(zone).await?))
             }
             None => None,
         };

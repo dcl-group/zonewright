@@ -126,9 +126,8 @@ pub const OPERATIONS: [Operation; 12] = [
     Operation::UpdateSoa,
 ];
 
-/// The longest time from a stop to the return of any call of `client` under a stop with
-/// `grace`, as [`Provider::time_bound`] states it. Every client is bounded under a cap, which the
-/// stop matrices set ([`capped_context`](super::capped_context)).
+/// The largest after-stop bound for a client with finite bounds for every operation.
+/// The matrices using this helper set a cap with [`capped_context`](super::capped_context).
 pub fn after_stop(client: &impl Provider, grace: Option<Duration>) -> Duration {
     OPERATIONS
         .iter()

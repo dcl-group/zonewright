@@ -711,16 +711,19 @@ fn stop_budget(client: &impl Provider) -> Option<Duration> {
 }
 ```
 
-Its shape: a call under a signal that fires a time `D` after the call started returns by
-`D + g + T`, where `g` is the grace period and `T` the longest single attempt of a request
-(`request_timeout`; `connect_timeout + request_timeout` for RFC 2136). The queue of the cap, lock
-queues, pacing, waits for a token (another call's exchange included), retries and polling are cut by
-the stop. One thing runs past the grace period: a CNAME or DNAME replaced by a delete and a create
-whose delete has started sends its create, so that the name never loses its record. Without a grace
-period, `g` is replaced by what the call is still settling: the attempt in flight at most providers;
-a CNAME or DNAME replaced by a delete and a create; the closing zone refresh at OVHcloud; the
-subdomain and the record at Timeweb Cloud; and at nic.ru the commit or rollback in progress, which
-at the default settings can take minutes.
+For an operation whose settling work honors the grace period, a signal that fires a time `D` after
+the call starts bounds the return by `D + g + T`, where `g` is the grace period and `T` the longest
+single attempt of a request (`request_timeout`; `connect_timeout + request_timeout` for RFC 2136).
+The queue of the cap, lock queues, pacing, waits for a token (another call's exchange included),
+retries and polling are cut by the stop. One thing runs past the grace period: a CNAME or DNAME
+replaced by a delete and a create whose delete has started sends its create, so that the name never
+loses its record. Without a grace period, `g` is replaced by what the call is still settling: the
+attempt in flight at most providers; a CNAME or DNAME replaced by a delete and a create; the closing
+zone refresh at OVHcloud; the subdomain and the record at Timeweb Cloud; and at nic.ru the commit or
+rollback in progress, which at the default settings can take minutes. A nic.ru singleton replacement
+can remove multiple records before creating the replacement. Its `set_rrset` after-stop bound is
+`Unbounded::StepsNotCounted`, even with grace. Its `delete_rrset` needs grace for a finite
+after-stop bound.
 
 To bound a service's shutdown, keep one `StopSignal` for the process, give each job a handle made
 from it with `within` (the job's budget) and `with_grace`, and call `stop()` from the stop handler.
@@ -732,16 +735,16 @@ For a stop timeout `S`, choose `T` and `g` so that `g + T` stays below `S` with 
 | 60 s             | 10 s                  | 40 s      | 50 s                          |
 | 90 s             | 20 s                  | 60 s      | 80 s                          |
 
-The last column counts the call's own requests. A request the stop does not cut (the create of a
-CNAME or DNAME replacement past the grace period, and any settling without a grace period) also
-waits, uncut, at the client's request pacing and for its tokens behind the client's other calls. The
-clients that pace are reg.ru (3 s between requests by default), Beget, Porkbun, nic.ru, EdgeCenter,
-Timeweb Cloud and deSEC's writes. Only a cap on the calls of one client bounds those waits: with
-`ContextOptions::max_concurrent_calls` set to `N`, each such attempt waits at most `N × I` at the
-pacing (`I` the interval), and `time_bound` counts it; without a cap (the default) it says
-`Unbounded::NoConcurrencyCap` for an operation that can run such a section at such a client. A call
-beyond the cap waits in its client's queue, in order, sending nothing; a stop ends that wait at
-once.
+The last column applies to operations that honor the grace period and counts the call's own
+requests. A request the stop does not cut (the create of a CNAME or DNAME replacement past the grace
+period, and any settling without a grace period) also waits, uncut, at the client's request pacing
+and for its tokens behind the client's other calls. The clients that pace are reg.ru (3 s between
+requests by default), Beget, Porkbun, nic.ru, EdgeCenter, Timeweb Cloud and deSEC's writes. Only a
+cap on the calls of one client bounds those waits: with `ContextOptions::max_concurrent_calls` set
+to `N`, each such attempt waits at most `N × I` at the pacing (`I` the interval), and `time_bound`
+counts it; without a cap (the default) it says `Unbounded::NoConcurrencyCap` for an operation that
+can run such a section at such a client. A call beyond the cap waits in its client's queue, in
+order, sending nothing; a stop ends that wait at once.
 
 How large `g` must be for nic.ru to finish its settling comes from the table in design section 3.7:
 a commit or rollback that has just started takes up to `2G + 7N + 1.2 s` (`G` a listing of three

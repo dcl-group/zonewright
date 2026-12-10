@@ -284,17 +284,12 @@ impl Api {
     }
 
     /// The name servers LiveDNS uses for `zone`, as returned (names without the trailing dot in
-    /// the reference's examples), or `None` for a `404`, taken for "no such domain" as for
-    /// `domain`: "This route returns the list of nameservers that this domain is using according
-    /// to LiveDNS' systems. Either there are no NS records on @ and the 3 hashed nameservers are
-    /// returned (ns-{123}-{abc}.gandi.net) Or some NS records exist on @ and it will return
-    /// those".
+    /// the reference's examples). A 404 on this route is undocumented. Check the domain
+    /// itself to distinguish a removed domain from an unexpected reply for a visible domain.
     // Source: the reference, "Retrieve this domain's nameservers"
-    // (`GET /domains/{fqdn}/nameservers`, `200` with `array[string]`).
-    pub(super) async fn name_servers(
-        &self,
-        zone: &DomainName,
-    ) -> Result<Option<Vec<String>>, Error> {
+    // (`GET /domains/{fqdn}/nameservers`): with no NS records at @ it returns the three default
+    // servers, otherwise the configured servers. Neither case describes an empty list.
+    pub(super) async fn name_servers(&self, zone: &DomainName) -> Result<Vec<String>, Error> {
         let url = self
             .base
             .url()
@@ -303,15 +298,21 @@ impl Api {
             .path("/nameservers")
             .build()?;
         let response = self.http.send(&Request::get(url)).await?;
-        if response.status() == 404 {
-            return Ok(None);
+        if response.status() == 404 && self.domain(zone).await?.is_none() {
+            return Err(Error::zone_not_found(zone.clone()));
         }
         if !response.is_success() {
             return Err(self.refusal(&response));
         }
         let names: Vec<String> =
             response.json("the provider's list of name servers is not in the expected form")?;
-        Ok(Some(names))
+        if names.is_empty() {
+            return Err(Error::Protocol {
+                detail: Detail::constant("the provider returned an empty list of name servers"),
+                maybe_applied: false,
+            });
+        }
+        Ok(names)
     }
 
     /// Every rrset of `zone`, of every type, all pages. A `404` is `Error::ZoneNotFound`: not

@@ -137,9 +137,10 @@ impl Shared {
 /// [`ContextOptions::max_concurrent_calls`](crate::ContextOptions::max_concurrent_calls) and the
 /// grace period), not from how fast the provider answers.
 ///
-/// Its shape (design section 3.7): a call returns by `D + g + T`, where `D` is when the signal
-/// fired after the call started, `g` the grace period and `T` the longest single attempt of a
-/// request (`request_timeout`; `connect_timeout + request_timeout` for RFC 2136). The queue of
+/// For work bounded by the grace period (design section 3.7), the call returns by `D + g + T`,
+/// where `D` is when the signal fired after the call started, `g` the grace period and `T` the
+/// longest single request attempt (`request_timeout`, or `connect_timeout + request_timeout`
+/// for RFC 2136). The queue of
 /// the cap, lock queues, request pacing, waits for a token (another call's exchange included),
 /// retries and their waits, polling and paging are cut by the stop or happen before it. One part
 /// runs past the grace period: the replacement of a record of a single-record type by a delete
@@ -148,14 +149,16 @@ impl Shared {
 /// settling: nothing beyond the attempt in flight at most clients, the closing zone refresh at
 /// OVHcloud, the subdomain and the record at Timeweb Cloud, a single-record replacement at a
 /// per-record client, and at nic.ru the commit or rollback in progress, which at the default
-/// settings can take minutes.
+/// settings can take minutes. At nic.ru the number of records to remove while repairing a
+/// singleton can depend on the zone. Its `set_rrset` therefore reports
+/// [`Unbounded::StepsNotCounted`](crate::Unbounded::StepsNotCounted) even with grace; its
+/// `delete_rrset` reports that reason without grace.
 ///
 /// Inside a section the stop does not cut, each attempt also waits, uncut, at the client's
 /// request pacing behind the client's other calls and for tokens they are exchanging. Under a
 /// cap of `N` calls those are at most `N − 1`, which the bound counts (`N × I` at the pacing per
-/// attempt, `I` the interval); without a cap, the bound after a stop is
-/// [`Unbounded::NoConcurrencyCap`](crate::Unbounded::NoConcurrencyCap) wherever such a wait can
-/// occur (a client that paces or exchanges tokens and has a settling section). These bounds
+/// attempt, `I` the interval). For a counted section whose wait depends on the cap, an absent
+/// cap gives [`Unbounded::NoConcurrencyCap`](crate::Unbounded::NoConcurrencyCap). These bounds
 /// assume the executor polls the admitted calls ahead of such a wait when they wake.
 ///
 /// # Example

@@ -4,9 +4,9 @@
 //!
 //! This file is a test binary of its own: it starts the record of a live run
 //! (`common::live::log`), which makes the process a live run for the helpers, against the OVHcloud
-//! mock. No other test may share its process: the twins of the assumptions tests count on a
-//! process that is not a live run.
-#![cfg(feature = "ovh")]
+//! and Gcore mocks. Each scenario runs in its own process because the live request log is global
+//! and retains rate refusals.
+#![cfg(any(feature = "ovh", feature = "gcore"))]
 // Test code: a failed assumption is a failed test.
 #![allow(
     clippy::unwrap_used,
@@ -17,19 +17,27 @@
 
 mod common;
 
+#[cfg(feature = "ovh")]
 use std::sync::Arc;
+#[cfg(feature = "ovh")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "ovh")]
 use secrecy::SecretString;
+#[cfg(feature = "ovh")]
 use zonewright::{
     AnyProvider, DomainName, ErrorKind, Expect, Provider as _, ProviderId, RecordData, RecordType,
     RrSet, SetOutcome,
 };
+#[cfg(feature = "ovh")]
 use zonewright_mock::Fault;
+#[cfg(feature = "ovh")]
 use zonewright_mock::ovh::{OvhMock, Seed};
 
+#[cfg(feature = "ovh")]
 use common::{context, dn};
 
+#[cfg(feature = "ovh")]
 #[tokio::test]
 async fn after_a_rate_refusal_a_live_run_sends_nothing_more() {
     common::live::log();
@@ -124,4 +132,118 @@ async fn after_a_rate_refusal_a_live_run_sends_nothing_more() {
     assert!(!common::live::cleanup_may_send(&mut left, "zw-live-rate A"));
     assert_eq!(left, ["zw-live-rate A: not sent after a rate refusal"]);
     assert_eq!(mock.log().len(), requests);
+}
+
+#[cfg(feature = "gcore")]
+mod recovered {
+    use std::process::Command;
+    use std::sync::Arc;
+
+    use secrecy::SecretString;
+    use serde_json::json;
+    use zonewright::{AnyProvider, ProviderId};
+    use zonewright_mock::Fault;
+    use zonewright_mock::gcore::{GcoreMock, Seed};
+
+    use crate::common::{context, dn, gcore_shared, live};
+
+    const CASE: &str = "ZONEWRIGHT_TEST_RECOVERED_RATE_CASE";
+    const TEST: &str = "recovered::a_recovered_429_stops_the_live_path";
+    const ZONES: &str = "/dns/v2/zones";
+    const ZONE: &str = "/dns/v2/zones/example.org";
+    const NS: &str = "/dns/v2/zones/example.org/example.org/NS";
+
+    #[test]
+    fn a_recovered_429_stops_the_live_path() {
+        if let Ok(case) = std::env::var(CASE) {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(check_live_path(&case));
+            return;
+        }
+        for case in ["add", "read_only", "apex_soa", "apex_ns"] {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(CASE, case)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{case}: {} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr),
+            );
+        }
+    }
+
+    async fn check_live_path(case: &str) {
+        let log = live::log();
+        let mock = GcoreMock::start(Seed::standard()).await;
+        let client = Arc::new(
+            AnyProvider::from_json(
+                ProviderId::Gcore,
+                &json!({ "base_url": mock.base_url() }).to_string(),
+                &SecretString::from(json!({ "api_token": "test-only-token" }).to_string()),
+                &context(),
+            )
+            .unwrap(),
+        );
+        mock.control().insert_rrset(
+            "example.org",
+            "example.org",
+            "NS",
+            3600,
+            &[json!(["ns1.example.net"]), json!(["ns2.example.net"])],
+        );
+        let (fault, expected) = match case {
+            "add" | "read_only" => (ZONES, vec![(ZONES, 429), (ZONES, 200), (ZONE, 200)]),
+            "apex_soa" => (ZONE, vec![(ZONE, 429), (ZONE, 200)]),
+            "apex_ns" => (NS, vec![(ZONE, 200), (NS, 429), (NS, 200)]),
+            _ => panic!("unknown rate regression case"),
+        };
+        mock.faults().push(
+            Fault::on("GET", fault)
+                .header("Retry-After", "0")
+                .status(429),
+        );
+        // Even if a guard regresses, a write against the mock fails before a live DNS check.
+        mock.faults()
+            .push(Fault::on("POST", "**").always().status(400));
+        mock.faults()
+            .push(Fault::on("PUT", "**").always().status(400));
+        let zone = dn("example.org");
+        let adding = case == "add";
+        let listing = case == "read_only";
+        let outcome = tokio::task::LocalSet::new()
+            .run_until(async move {
+                tokio::task::spawn_local(async move {
+                    if adding {
+                        gcore_shared::live_add_and_remove_at(ProviderId::Gcore, client, zone).await;
+                    } else if listing {
+                        live::read_only_at(&*client, &zone, || log.mark()).await;
+                    } else {
+                        live::apex_at(client, zone).await;
+                    }
+                })
+                .await
+            })
+            .await
+            .unwrap_err();
+        assert!(outcome.is_panic());
+        let panic = outcome.into_panic();
+        assert!(
+            panic
+                .downcast_ref::<String>()
+                .is_some_and(|text| text.contains("RATE REFUSED"))
+        );
+        let sent = log.since(0);
+        assert_eq!(sent.len(), expected.len(), "{sent:?}");
+        for (request, (path, status)) in sent.iter().zip(expected) {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.path, path);
+            assert_eq!(request.status, Some(status));
+        }
+    }
 }

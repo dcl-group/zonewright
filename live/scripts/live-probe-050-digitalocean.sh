@@ -116,7 +116,7 @@ cleanup() {
   if rate_refused; then
     say ""; say "# STOPPED BY A RATE REFUSAL: nothing more is sent; remove by hand once the refusal has ended:"
     [ -z "$newzone" ] || say "   LEFT: the throwaway domain $newzone (its records go with it)"
-    [ "$mode" != cleanup ] || summary="cleanup: stopped after ${z:-0} domains deleted; run it again once the refusal has ended"
+    [ "$mode" != cleanup ] || summary="cleanup: stopped after ${z:-0} domains deleted; run it again once the refusal has ended${listing_note:-}"
     leftover="; stopped by a rate refusal; left for removal by hand: ${newzone:+the throwaway domain $newzone}"
     [ -n "$newzone" ] || leftover+="nothing listed"
   elif [ -n "$newzone" ]; then
@@ -137,14 +137,30 @@ cleanup)
   # The prefix is one label of [a-z0-9-] (checked above): it holds no regex metacharacter, and `-`
   # is literal outside brackets. A name matches only with the exact form of a probe run.
   say "# cleanup mode: domains named exactly $prefix-p050-<8 hex digits>.com"
+  listing_note="; domain listing failed; no domains deleted"
   req GET "/domains?per_page=200"
-  z=0
-  while read -r name; do
-    [ -n "$name" ] || continue
-    [[ "$name" =~ ^$prefix-p050-[0-9a-f]{8}\.com$ ]] || continue
-    req DELETE "/domains/$name"; z=$((z + 1))
-  done < <(jq -r '.domains[]?.name' <<<"$body")
+  if [ "$status" != 200 ] || ! names="$(jq -ce --arg re "\\A$prefix-p050-[0-9a-f]{8}\\.com\\z" '
+    .domains | arrays | select(all(.[]; (.name | type) == "string"))
+    | map(.name | select(test($re)))
+  ' <<<"$body" 2>/dev/null)"; then
+    summary="cleanup: domain listing failed; no domains deleted"
+    exit 1
+  fi
+  listing_note=""
+  z=0; unconfirmed=0
+  while IFS= read -r name; do
+    req DELETE "/domains/$name"
+    case "$status" in
+      204) z=$((z + 1)) ;;
+      404) ;; # Already absent.
+      *) unconfirmed=$((unconfirmed + 1)) ;;
+    esac
+  done < <(jq -r '.[]' <<<"$names")
   summary="cleanup: $z domains deleted"
+  if [ "$unconfirmed" -gt 0 ]; then
+    summary+="; $unconfirmed domain deletions unconfirmed"
+    exit 1
+  fi
   ;;
 apex)
   apex="${ZONEWRIGHT_LIVE_DIGITALOCEAN_APEX_ZONE:-$prefix-p050-$hex.com}"

@@ -2792,52 +2792,67 @@ fn live_client<F: Family>() -> (Arc<AnyProvider>, DomainName) {
 /// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 pub async fn live_add_and_remove<F: Family>() {
     let (client, zone) = live_client::<F>();
+    live_add_and_remove_at(F::ID, client, zone).await;
+}
+
+/// Runs the live TXT steps with an already constructed client.
+pub async fn live_add_and_remove_at(id: ProviderId, client: Arc<AnyProvider>, zone: DomainName) {
+    const TEST: &str = "add_and_remove";
     let tag = live::random_u64();
     let name = zone.prepend(&format!("_zw-live-{tag:016x}")).unwrap();
     let values = [
         txt(&format!("zw-live-{tag:016x}-a")),
         txt(&format!("zw-live-{tag:016x}-b")),
     ];
-    live::announce("add_and_remove", &[&name]);
+    live::announce(TEST, &[&name]);
     let body = {
         let (client, zone, name, values) =
             (client.clone(), zone.clone(), name.clone(), values.clone());
         tokio::spawn(async move {
+            live::stop_if_rate_refused(TEST);
             let report = client.check([&zone]).await.unwrap();
             assert!(report.credentials_verified);
             assert!(report.zones[0].found, "{report:?}");
             let [a, b] = &values;
+            live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.add_txt_value(&zone, &name, a, None).await.unwrap(),
                 AddOutcome::Created
             );
+            live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::Appended
             );
+            live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
             );
             // What the API accepted is what the name servers serve.
             let served = vec![a.to_data().unwrap(), b.to_data().unwrap()];
-            live::dns(F::ID, &zone, &name, RecordType::TXT, Dns::Exact(served)).await;
+            live::stop_if_rate_refused(TEST);
+            live::dns(id, &zone, &name, RecordType::TXT, Dns::Exact(served)).await;
+            live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::Removed
             );
+            live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::NotPresent
             );
+            live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.remove_txt_value(&zone, &name, b).await.unwrap(),
                 RemoveOutcome::RrsetDeleted
             );
-            live::dns(F::ID, &zone, &name, RecordType::TXT, Dns::Exact(vec![])).await;
+            live::stop_if_rate_refused(TEST);
+            live::dns(id, &zone, &name, RecordType::TXT, Dns::Exact(vec![])).await;
         })
     };
-    let outcome = live::body_ended("add_and_remove", &[&name], body.await);
+    let outcome = live::body_ended(TEST, &[&name], body.await);
     // Cleanup: exactly the values this test added, with the value operations.
     let mut cleanup = Vec::new();
     for value in &values {
@@ -2849,7 +2864,7 @@ pub async fn live_add_and_remove<F: Family>() {
             cleanup.push(format!("{name} TXT: {e}"));
         }
     }
-    live::report_cleanup("add_and_remove", &cleanup);
+    live::report_cleanup(TEST, &cleanup);
     if let Err(e) = outcome {
         std::panic::resume_unwind(e);
     }
@@ -2864,10 +2879,11 @@ pub async fn live_add_and_remove<F: Family>() {
 /// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
 /// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 pub async fn live_record_round_trip<F: Family>() {
+    const TEST: &str = "record_round_trip";
     let (client, zone) = live_client::<F>();
     let tag = live::random_u64();
     let rec_name = zone.prepend(&format!("zw-live-{tag:016x}")).unwrap();
-    live::announce("record_round_trip", &[&rec_name]);
+    live::announce(TEST, &[&rec_name]);
     let records = {
         let (client, zone, rec_name) = (client.clone(), zone.clone(), rec_name.clone());
         tokio::spawn(async move {
@@ -2878,6 +2894,7 @@ pub async fn live_record_round_trip<F: Family>() {
                 [rd(RecordType::A, "192.0.2.10")],
             )
             .unwrap();
+            live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client
                     .set_rrset(&zone, &first, Expect::Absent)
@@ -2885,6 +2902,7 @@ pub async fn live_record_round_trip<F: Family>() {
                     .unwrap(),
                 SetOutcome::Created
             );
+            live::stop_if_rate_refused(TEST);
             let read = client
                 .get_rrset(&zone, &rec_name, RecordType::A)
                 .await
@@ -2900,6 +2918,7 @@ pub async fn live_record_round_trip<F: Family>() {
                 ],
             )
             .unwrap();
+            live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client
                     .set_rrset(&zone, &second, Expect::Matches(&first))
@@ -2907,6 +2926,7 @@ pub async fn live_record_round_trip<F: Family>() {
                     .unwrap(),
                 SetOutcome::Replaced
             );
+            live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client
                     .set_rrset(&zone, &second, Expect::Matches(&second))
@@ -2914,10 +2934,13 @@ pub async fn live_record_round_trip<F: Family>() {
                     .unwrap(),
                 SetOutcome::Unchanged
             );
+            live::stop_if_rate_refused(TEST);
             let listing = client.list_rrsets(&zone).await.unwrap();
             assert!(listing.rrsets.contains(&second), "{listing:?}");
             let served = second.records().to_vec();
+            live::stop_if_rate_refused(TEST);
             live::dns(F::ID, &zone, &rec_name, RecordType::A, Dns::Exact(served)).await;
+            live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client
                     .delete_rrset(&zone, &rec_name, RecordType::A, Expect::Matches(&second))
@@ -2925,11 +2948,12 @@ pub async fn live_record_round_trip<F: Family>() {
                     .unwrap(),
                 DeleteOutcome::Deleted
             );
+            live::stop_if_rate_refused(TEST);
             live::dns(F::ID, &zone, &rec_name, RecordType::A, Dns::Exact(vec![])).await;
         })
         .await
     };
-    let records = live::body_ended("record_round_trip", &[&rec_name], records);
+    let records = live::body_ended(TEST, &[&rec_name], records);
     // Cleanup: the A rrset under the generated label, the only one the test wrote.
     let mut left = Vec::new();
     if live::cleanup_may_send(&mut left, &format!("{rec_name} A"))
@@ -2940,7 +2964,7 @@ pub async fn live_record_round_trip<F: Family>() {
         live::note(&e);
         left.push(format!("{rec_name} A: {e}"));
     }
-    live::report_cleanup("record_round_trip", &left);
+    live::report_cleanup(TEST, &left);
     if let Err(e) = records {
         std::panic::resume_unwind(e);
     }
@@ -2974,6 +2998,7 @@ pub async fn live_record_round_trip<F: Family>() {
 /// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
 /// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 pub async fn live_assumptions<F: Family>() {
+    const TEST: &str = "assumptions";
     let (client, zone) = live_client::<F>();
     let prefix = live::env(&format!("{}_PREFIX", F::LIVE));
     let tag = format!("{prefix}-{:016x}", live::random_u64());
@@ -3037,9 +3062,11 @@ pub async fn live_assumptions<F: Family>() {
         let (client, zone, sets, raced) =
             (client.clone(), zone.clone(), sets.clone(), raced.clone());
         tokio::spawn(async move {
+            live::stop_if_rate_refused(TEST);
             let report = client.check([&zone]).await.unwrap();
             assert!(report.zones[0].found, "{report:?}");
             for set in &sets {
+                live::stop_if_rate_refused(TEST);
                 assert_eq!(
                     client.set_rrset(&zone, set, Expect::Absent).await.unwrap(),
                     SetOutcome::Created,
@@ -3047,6 +3074,7 @@ pub async fn live_assumptions<F: Family>() {
                     set.name(),
                     set.rtype()
                 );
+                live::stop_if_rate_refused(TEST);
                 let read = client
                     .get_rrset(&zone, set.name(), set.rtype())
                     .await
@@ -3059,6 +3087,7 @@ pub async fn live_assumptions<F: Family>() {
                     set.name(),
                     set.rtype()
                 );
+                live::stop_if_rate_refused(TEST);
                 assert_eq!(
                     client
                         .set_rrset(&zone, set, Expect::Matches(&read))
@@ -3098,6 +3127,7 @@ pub async fn live_assumptions<F: Family>() {
             )
             .unwrap();
             let mark = live::log().mark();
+            live::stop_if_rate_refused(TEST);
             let (a, b) = tokio::join!(
                 client.set_rrset(&zone, &first, Expect::Any),
                 other.set_rrset(&zone, &second, Expect::Any),
@@ -3114,6 +3144,7 @@ pub async fn live_assumptions<F: Family>() {
                     Ok(other) => panic!("unexpected outcome {other:?}"),
                 }
             }
+            live::stop_if_rate_refused(TEST);
             let listing = client.list_rrsets(&zone).await.unwrap();
             for set in &sets {
                 assert!(
@@ -3157,10 +3188,13 @@ pub async fn live_assumptions<F: Family>() {
 /// listing skipped, and fails when the credentials are not accepted, when the zone is not found
 /// or when the zone listing does not hold it.
 pub async fn live_read_only<F: Family>() {
+    const TEST: &str = "read_only";
     let (client, zone) = live_client::<F>();
+    live::stop_if_rate_refused(TEST);
     let report = client.check([&zone]).await.unwrap();
     assert!(report.credentials_verified, "{report:?}");
     assert!(report.zones[0].found, "{report:?}");
+    live::stop_if_rate_refused(TEST);
     let zones = client.list_zones().await.unwrap();
     eprintln!(
         "live: read_only: the zone listing holds {} zones",
@@ -3170,7 +3204,9 @@ pub async fn live_read_only<F: Family>() {
         zones.iter().any(|z| z.name == zone),
         "the zone listing does not hold the zone of the test"
     );
+    live::stop_if_rate_refused(TEST);
     let listing = client.list_rrsets(&zone).await.unwrap();
+    live::stop_if_rate_refused(TEST);
     eprintln!(
         "live: read_only: the record listing holds {} rrsets, {} skipped",
         listing.rrsets.len(),
@@ -3206,6 +3242,7 @@ pub async fn live_read_only<F: Family>() {
 /// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
 /// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 pub async fn live_probes<F: Family>() {
+    const TEST: &str = "probes";
     let (client, zone) = live_client::<F>();
     let prefix = live::env(&format!("{}_PREFIX", F::LIVE));
     let tag = format!("{prefix}-{:016x}", live::random_u64());
@@ -3245,6 +3282,7 @@ pub async fn live_probes<F: Family>() {
             // A zone the account does not hold.
             let missing = dn(&format!("zw-live-{:016x}.invalid", live::random_u64()));
             let mark = log.mark();
+            live::stop_if_rate_refused(TEST);
             let report = client.check([&missing]).await.unwrap();
             eprintln!(
                 "live: probes: check of a zone the account does not hold: found={} detail={:?}",
@@ -3255,6 +3293,7 @@ pub async fn live_probes<F: Family>() {
             }
             assert!(!report.zones[0].found, "{report:?}");
             let mark = log.mark();
+            live::stop_if_rate_refused(TEST);
             let read = client.get_rrset(&missing, &missing, RecordType::A).await;
             eprintln!("live: probes: read in a zone the account does not hold: {read:?}");
             for sent in log.since(mark) {
@@ -3262,6 +3301,7 @@ pub async fn live_probes<F: Family>() {
             }
             // The record types no other live test writes.
             for set in &typed {
+                live::stop_if_rate_refused(TEST);
                 assert_eq!(
                     client.set_rrset(&zone, set, Expect::Absent).await.unwrap(),
                     SetOutcome::Created,
@@ -3269,6 +3309,7 @@ pub async fn live_probes<F: Family>() {
                     set.name(),
                     set.rtype()
                 );
+                live::stop_if_rate_refused(TEST);
                 let read = client
                     .get_rrset(&zone, set.name(), set.rtype())
                     .await
@@ -3293,6 +3334,7 @@ pub async fn live_probes<F: Family>() {
                 )
                 .unwrap();
                 let mark = log.mark();
+                live::stop_if_rate_refused(TEST);
                 let outcome = client.set_rrset(&zone, &set, Expect::Absent).await;
                 eprintln!("live: probes: a create with TTL {secs} gave {outcome:?}");
                 for sent in log.since(mark) {
@@ -3300,6 +3342,7 @@ pub async fn live_probes<F: Family>() {
                 }
                 match outcome {
                     Ok(SetOutcome::Created) => {
+                        live::stop_if_rate_refused(TEST);
                         let read = client.get_rrset(&zone, name, RecordType::A).await.unwrap();
                         eprintln!(
                             "live: probes: written with TTL {secs}, read back with TTL {:?}",
@@ -3356,6 +3399,7 @@ const PAGING_SETS: usize = 120;
 /// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
 /// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
 pub async fn live_paging<F: Family>() {
+    const TEST: &str = "paging";
     let (client, zone) = live_client::<F>();
     let prefix = live::env(&format!("{}_PREFIX", F::LIVE));
     let count = std::env::var("ZONEWRIGHT_LIVE_PAGING_SETS")
@@ -3385,6 +3429,7 @@ pub async fn live_paging<F: Family>() {
                     [rd(RecordType::A, "192.0.2.40")],
                 )
                 .unwrap();
+                live::stop_if_rate_refused(TEST);
                 match client.set_rrset(&zone, &set, Expect::Absent).await {
                     Ok(SetOutcome::Created) => created.push(name.clone()),
                     Ok(other) => panic!("unexpected outcome {other:?} for {name}"),
@@ -3400,6 +3445,7 @@ pub async fn live_paging<F: Family>() {
             }
             eprintln!("live: paging: created {} sets", created.len());
             let mark = log.mark();
+            live::stop_if_rate_refused(TEST);
             let listing = client.list_rrsets(&zone).await.unwrap();
             let requests = log.since(mark);
             eprintln!(

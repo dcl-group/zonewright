@@ -225,16 +225,27 @@ req GET "/zones?folderId=$folder&pageSize=1000"
 zid="$(jq -r --arg z "$zone." '.dnsZones[]? | select(.zone==$z and has("publicVisibility")) | .id' <<<"$body" 2>/dev/null | head -1)"
 [ -n "$zid" ] || die "the public zone $zone is not in the folder's zone listing"
 
+# Proto3 omits an empty repeated field. An empty object (or just the page token) is a
+# valid empty page; an error object, null field, or malformed array is an unreadable page.
+list_page() {
+  jq -ce --arg k "$1" '
+    select(type == "object" and (has($k) or del(.nextPageToken) == {}))
+    | select((has("nextPageToken") | not) or (.nextPageToken | type) == "string")
+    | (if has($k) then .[$k] else [] end) | select(type == "array")' <<<"$body" 2>/dev/null
+}
+
 # The record sets of zone $1 whose name matches $2 (a regex), all pages, as a JSON array. Returns
 # 1, with nothing on stdout, when a page cannot be read (a failed or malformed listing, a rate
 # refusal, or more pages than it reads): a failed listing never reads as "nothing".
 sets_matching() {
-  local tok="" _page all="[]"
+  local tok="" _page rows all="[]"
   for _page in 1 2 3 4 5 6 7 8 9 10 11; do
     [ "$_page" -le 10 ] || return 1
     req GET "/zones/$1:listRecordSets?pageSize=1000${tok:+&pageToken=$tok}" >/dev/null || return 1
-    [ "$status" = 200 ] && [ "$(jq -r '.recordSets // [] | type' <<<"$body" 2>/dev/null)" = array ] || return 1
-    all="$(jq -c --argjson a "$all" --arg r "$2" '$a + [(.recordSets // [])[] | select(.name|test($r))]' <<<"$body" 2>/dev/null)" || return 1
+    [ "$status" = 200 ] && rows="$(list_page recordSets)" || return 1
+    all="$(jq -ce --argjson a "$all" --arg r "$2" '
+      select(all(.[]; (.name | type == "string" and length > 0) and (.type | type == "string" and length > 0)))
+      | $a + [.[] | select(.name|test($r))]' <<<"$rows" 2>/dev/null)" || return 1
     tok="$(jq -rj '.nextPageToken // empty' <<<"$body" 2>/dev/null | jq -sRr @uri)"
     [ -n "$tok" ] || break
   done
@@ -251,17 +262,14 @@ summary=""
 # All zones in the folder with the requested DNS name, including private zones. Return a result
 # only after the last page. Proto3 omits an empty dnsZones array and an empty nextPageToken.
 apex_zones() {
-  local tok="" page matches="[]"
+  local tok="" page rows matches="[]"
   for ((page=0; page<10; page++)); do
     req GET "/zones?folderId=$folder&pageSize=1000${tok:+&pageToken=$tok}" >/dev/null || return 1
-    [ "$status" = 200 ] || return 1
+    [ "$status" = 200 ] && rows="$(list_page dnsZones)" || return 1
     matches="$(jq -ce --argjson prev "$matches" --arg z "$newname" '
-      select(type == "object" and (has("dnsZones") or del(.nextPageToken) == {}))
-      | select((has("nextPageToken") | not) or (.nextPageToken | type) == "string")
-      | (if has("dnsZones") then .dnsZones else [] end)
-      | select(type == "array" and all(.[]; (.zone | type) == "string" and (.zone | length) > 0))
+      select(all(.[]; (.zone | type) == "string" and (.zone | length) > 0))
       | $prev + [.[] | select((.zone | ascii_downcase | rtrimstr(".")) == ($z | rtrimstr(".")))]' \
-      <<<"$body" 2>/dev/null)" || return 1
+      <<<"$rows" 2>/dev/null)" || return 1
     tok="$(jq -r '.nextPageToken // "" | @uri' <<<"$body")" || return 1
     if [ -z "$tok" ]; then printf '%s' "$matches"; return 0; fi
   done
@@ -337,7 +345,7 @@ cleanup() {
     for i in "${tried[@]}"; do left+=("$i (if it was created)"); done
     [ -z "$newzone" ] || left+=("the throwaway zone $newname id $newzone (its record sets go with it)")
     for i in "${left[@]}"; do say "   LEFT: $i"; done
-    [ "$mode" != cleanup ] || summary="stopped by a rate refusal before it finished; run it again once the refusal has ended"
+    [ "$mode" != cleanup ] || summary="stopped after ${n:-0} record sets and ${z:-0} zones confirmed deleted; run it again once the refusal has ended${listing_note:-}"
     list="nothing listed"
     [ "${#left[@]}" = 0 ] || { list="$(printf '%s, ' "${left[@]}")"; list="${list%, }"; }
     leftover+="; stopped by a rate refusal; left for removal by hand: $list"
@@ -358,22 +366,44 @@ if [ "$mode" = cleanup ]; then
   # is literal outside brackets. A name matches only with the exact label of a probe run, as a
   # whole label below the zone.
   say ""; say "# cleanup mode: record sets whose name holds the label $prefix-p050-<8 hex digits> in the test zone"
-  found="$(sets_matching "$zid" "(^|\\.)$prefix-p050-[0-9a-f]{8}\\.(.*\\.)?$zre\\.\$")" \
-    || { rate_refused && exit 3; say "   THE RECORD SET LISTING FAILED: no record set deleted"; found="[]"; }
-  rate_refused && exit 3
-  n="$(jq length <<<"$found")"
-  [ "$n" = 0 ] || { req POST "/zones/$zid:updateRecordSets" "$(jq -c '{deletions: .}' <<<"$found")"; op_wait; }
+  # Only a successfully finished operation confirms a deletion. A lost or refused
+  # request still has its HTTP status and operation in the log.
+  deletion_done() {
+    [[ "$status" == 2[0-9][0-9] ]] || return 1
+    op_wait
+    [[ "$status" == 2[0-9][0-9] ]] && jq -e '.done == true and .error == null' <<<"$body" >/dev/null 2>&1
+  }
+  n=0; z=0; unknown=0
+  listing_note="; record set listing failed; no record sets deleted"
+  if ! found="$(sets_matching "$zid" "(^|\\.)$prefix-p050-[0-9a-f]{8}\\.(.*\\.)?$zre\\.\$")"; then
+    rate_refused && exit 3
+    summary="cleanup: record set listing failed; no record sets or zones deleted"
+    exit 1
+  fi
   say ""; say "# cleanup mode: zones of the folder named exactly $prefix-p050-<8 hex digits>.com. with the resource name zw-p050-<the same digits>"
+  listing_note="; zone listing failed; no zones deleted"
   req GET "/zones?folderId=$folder&pageSize=1000"
-  zones="$(jq -r --arg r "^$prefix-p050-(?<h>[0-9a-f]{8})\\.com\\.\$" '.dnsZones[]?
-    | select((.zone | test($r)) and .name == "zw-p050-" + (.zone | capture($r).h)) | "\(.id) \(.zone)"' <<<"$body")"
-  z=0
+  if [ "$status" != 200 ] || ! rows="$(list_page dnsZones)" ||
+      ! zones="$(jq -ce --arg r "^$prefix-p050-(?<h>[0-9a-f]{8})\\.com\\.\$" '
+      select(all(.[]; (.id | type == "string" and length > 0) and (.zone | type == "string" and length > 0)))
+      | [.[] | select((.zone | test($r)) and .name == "zw-p050-" + (.zone | capture($r).h))]' <<<"$rows" 2>/dev/null)"; then
+    summary="cleanup: zone listing failed ($status); no record sets or zones deleted"
+    exit 1
+  fi
+  listing_note=""
+  matched="$(jq length <<<"$found")"
+  if [ "$matched" -gt 0 ]; then
+    req POST "/zones/$zid:updateRecordSets" "$(jq -c '{deletions: .}' <<<"$found")"
+    if deletion_done; then n="$matched"; else unknown="$matched"; fi
+  fi
   while read -r id zn; do
     [ -n "$id" ] || continue
     say "   deleting the zone $zn"
-    req DELETE "/zones/$id"; op_wait; z=$((z + 1))
-  done <<<"$zones"
+    req DELETE "/zones/$id"
+    if deletion_done; then z=$((z + 1)); else say "   deletion unconfirmed: zone $zn"; unknown=$((unknown + 1)); fi
+  done < <(jq -r '.[] | "\(.id) \(.zone)"' <<<"$zones")
   summary="cleanup: $n record sets and $z zones deleted"
+  if [ "$unknown" -gt 0 ]; then summary+="; $unknown deletions unconfirmed"; exit 1; fi
   exit 0
 fi
 

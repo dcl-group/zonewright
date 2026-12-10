@@ -233,8 +233,9 @@ records_matching() {
   local page=1 pages out=""
   while :; do
     req GET "/zones/$zid/dns_records?per_page=100&page=$page" || return 1
-    [ "$status" = 200 ] && [ "$(jq -r '.success' <<<"$body" 2>/dev/null)" = true ] \
-      || { echo "listing page $page: status $status" >&2; return 1; }
+    [ "$status" = 200 ] && jq -e '.success == true and (.result | type == "array" and
+      all(.[]; (.id | type == "string" and length > 0) and (.name | type == "string" and length > 0)
+      and (.type | type == "string" and length > 0)))' <<<"$body" >/dev/null 2>&1 || return 1
     out+="$(jq -r --arg re "$1" --arg z "${zone,,}" '
       def labels: ascii_downcase | rtrimstr(".") | if . == $z then [] else rtrimstr("." + $z) | split(".") end;
       .result[] | select(.name | labels | any(test($re))) | "\(.id) \(.name) \(.type)"' <<<"$body" 2>/dev/null)"$'\n'
@@ -251,10 +252,23 @@ delete_zone() {
   say "   DELETE: $status $(errs)"
   req GET "/zones/$newzone" || return 0
   say "   the zone by its old identifier: $status $(errs) $(jq -c '.result | {name, status}?' <<<"$body" 2>/dev/null)"
-  local gone="$status"
+  # Observed on 2026-12-09: the old ID answered 400, code 1001, after deletion.
+  local absent=0
+  if [ "$status" = 404 ]; then
+    newzone=""
+    return 0
+  fi
+  if [ "$status" = 400 ] &&
+    jq -e '.success == false and (.errors | type == "array" and map(.code) == [1001])' <<<"$body" >/dev/null 2>&1; then
+    absent=1
+  fi
   req GET "/zones?name=$(jq -rn --arg n "$newname" '$n|@uri')" || return 0
-  say "   zones of that name in the listing: $(jq -c '[.result[]? | {name, status}]' <<<"$body")"
-  if [ "$gone" != 200 ] && [ "$(jq '.result | length' <<<"$body")" = 0 ]; then newzone=""; fi
+  if [ "$status" = 200 ] && jq -e '.success == true and (.result | type == "array")' <<<"$body" >/dev/null 2>&1; then
+    say "   zones of that name in the listing: $(jq -c '[.result[] | {name, status}]' <<<"$body")"
+    if [ "$absent" = 1 ] && jq -e '.result == []' <<<"$body" >/dev/null; then newzone=""; fi
+  else
+    say "   zones of that name: CANNOT TELL, the listing failed ($status)"
+  fi
 }
 
 # lookup_zone: after a create of $newname that got no clear answer, the zones of the account of
@@ -321,12 +335,12 @@ cleanup() {
     done
     [ -z "$newzone" ] || left+=("the throwaway zone $newname id $newzone (its records go with it)")
     for i in "${left[@]}"; do say "   LEFT: $i"; done
-    [ "$mode" != cleanup ] || summary="cleanup: stopped after ${n:-0} records and ${z:-0} zones deleted; run it again once the refusal has ended"
+    [ "$mode" != cleanup ] || summary="cleanup: stopped after ${n:-0} records and ${z:-0} zones deleted; run it again once the refusal has ended${listing_note:-}"
     local list="nothing listed"
     [ "${#left[@]}" = 0 ] || { list="$(printf '%s, ' "${left[@]}")"; list="${list%, }"; }
     leftover+="; stopped by a rate refusal; left for removal by hand: $list"
   elif [ -n "$newzone" ]; then
-    leftover+="; THE THROWAWAY ZONE $newname (id $newzone) WAS NOT DELETED"
+    leftover+="; DELETION OF THE THROWAWAY ZONE $newname (id $newzone) WAS NOT CONFIRMED"
   fi
   if [ -z "$newzone" ] && [ "$zone_pending" = 1 ]; then
     say "   MAY EXIST: $newname (delete it by hand)"
@@ -343,25 +357,45 @@ cleanup)
   # The prefix is one label of [a-z0-9-] (checked above): it holds no regex metacharacter, and `-`
   # is literal outside brackets. A name matches only with the exact label of a probe run.
   say "# cleanup mode: records whose name holds the label $prefix-p050-<8 hex digits> (DS first), and zones named exactly $prefix-p050-<8 hex digits>.com"
-  found="$(records_matching "^$prefix-p050-[0-9a-f]{8}\$")" \
-    || { rate_refused && exit 3; say "   THE RECORD LISTING FAILED: no record deleted"; found=""; }
-  n=0
+  n=0; z=0; unknown=0
+  listing_note="; record listing failed; no records deleted"
+  if ! found="$(records_matching "^$prefix-p050-[0-9a-f]{8}\$")"; then
+    rate_refused && exit 3
+    summary="cleanup: record listing failed; no records or zones deleted"
+    exit 1
+  fi
+  listing_note="; zone listing failed; no zones deleted"
+  req GET "/zones?per_page=50&name=$(jq -rn --arg n "contains:$prefix-p050-" '$n|@uri')"
+  if [ "$status" != 200 ] || ! zones="$(jq -ce 'select(.success == true) | .result
+    | select(type == "array" and all(.[]; (.id | type == "string" and length > 0)
+    and (.name | type == "string" and length > 0)))' <<<"$body" 2>/dev/null)"; then
+    summary="cleanup: zone listing failed ($status); no records or zones deleted"
+    exit 1
+  fi
+  listing_note=""
   # Every DS goes first: a DS goes before the NS set it needs.
   while read -r id name type; do
     [ -n "$id" ] || continue
     req DELETE "/zones/$zid/dns_records/$id"
-    say "   deleted $name $type: $status"; n=$((n + 1))
+    if [ "$status" = 200 ] && jq -e --arg id "$id" '.success == true and .result.id == $id' <<<"$body" >/dev/null 2>&1; then
+      say "   deleted $name $type"; n=$((n + 1))
+    else
+      say "   deletion unconfirmed: $name $type ($status)"; unknown=$((unknown + 1))
+    fi
   done < <(awk '{print ($3=="DS"?0:1), $0}' <<<"$found" | sort -n | cut -d' ' -f2-)
-  req GET "/zones?per_page=50&name=$(jq -rn --arg n "contains:$prefix-p050-" '$n|@uri')"
-  say "   zones listed by name: $status $(errs), $(jq '.result | length' <<<"$body" 2>/dev/null) found"
-  z=0
+  say "   zones listed by name: $(jq 'length' <<<"$zones")"
   while read -r id name; do
     [ -n "$id" ] || continue
     [[ "$name" =~ ^$prefix-p050-[0-9a-f]{8}\.com$ ]] || continue
     req DELETE "/zones/$id"
-    say "   deleted the zone $name: $status"; z=$((z + 1))
-  done < <(jq -r '.result[]? | "\(.id) \(.name)"' <<<"$body")
+    if [ "$status" = 200 ] && jq -e --arg id "$id" '.success == true and .result.id == $id' <<<"$body" >/dev/null 2>&1; then
+      say "   deleted the zone $name"; z=$((z + 1))
+    else
+      say "   deletion unconfirmed: zone $name ($status)"; unknown=$((unknown + 1))
+    fi
+  done < <(jq -r '.[] | "\(.id) \(.name)"' <<<"$zones")
   summary="cleanup: $n records and $z zones deleted"
+  if [ "$unknown" -gt 0 ]; then summary+="; $unknown deletions unconfirmed"; exit 1; fi
   ;;
 
 kept)
@@ -550,6 +584,10 @@ apex)
     say "   deleted: $status $(errs)"
   fi
   delete_zone
-  summary="apex: the throwaway zone was created, probed and $([ -z "$newzone" ] && echo deleted || echo NOT deleted)"
+  if [ -z "$newzone" ]; then
+    summary="apex: the throwaway zone was created, probed and deleted"
+  else
+    summary="apex: the throwaway zone was created and probed; deletion was not confirmed"
+  fi
   ;;
 esac

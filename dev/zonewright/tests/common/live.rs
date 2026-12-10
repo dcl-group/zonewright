@@ -91,7 +91,7 @@ pub fn rate_refused() -> bool {
     RATE_REFUSED.load(Ordering::SeqCst) || log.since(0).iter().any(|s| s.status == Some(429))
 }
 
-/// Panics, before a write is sent, when the run was refused for its rate (section 4, rule 5):
+/// Panics, before a request is sent, when the run was refused for its rate (section 4, rule 5):
 /// the body of a live test ends there, and [`body_ended`] then keeps its cleanup from sending.
 pub fn stop_if_rate_refused(test: &str) {
     if rate_refused() {
@@ -767,6 +767,7 @@ pub async fn read_only_at(client: &impl Provider, zone: &DomainName, mark: impl 
     let capabilities = client.capabilities();
     let start = mark();
     let requests = |from: usize| mark() - from;
+    stop_if_rate_refused("read_only");
     let report = client.check([&zone]).await.unwrap();
     eprintln!(
         "live: read_only: the check sent {} requests",
@@ -779,6 +780,7 @@ pub async fn read_only_at(client: &impl Provider, zone: &DomainName, mark: impl 
     assert!(report.zones[0].found, "{report:?}");
     if capabilities.supports(Operation::ListZones) {
         let from = mark();
+        stop_if_rate_refused("read_only");
         let zones = client.list_zones().await.unwrap();
         eprintln!(
             "live: read_only: the zone listing holds {} zones, {} requests",
@@ -794,6 +796,7 @@ pub async fn read_only_at(client: &impl Provider, zone: &DomainName, mark: impl 
     }
     if capabilities.supports(Operation::ListRrsets) {
         let from = mark();
+        stop_if_rate_refused("read_only");
         let listing = client.list_rrsets(&zone).await.unwrap();
         eprintln!(
             "live: read_only: the record listing holds {} rrsets ({} records), {} skipped, {} \
@@ -823,6 +826,7 @@ pub async fn read_only_at(client: &impl Provider, zone: &DomainName, mark: impl 
     }
     if capabilities.supports(Operation::GetSoa) {
         let from = mark();
+        stop_if_rate_refused("read_only");
         let soa = client.get_soa(&zone).await.unwrap();
         eprintln!(
             "live: read_only: get_soa: mname={:?} rname={:?} serial={:?} refresh={:?} \
@@ -840,6 +844,7 @@ pub async fn read_only_at(client: &impl Provider, zone: &DomainName, mark: impl 
     } else {
         eprintln!("live: read_only: the client offers no get_soa");
     }
+    stop_if_rate_refused("read_only");
     eprintln!("live: read_only: {} requests in all", requests(start));
 }
 
@@ -1051,11 +1056,13 @@ pub struct ApexState {
 pub async fn apex_state(client: &impl Provider, zone: &DomainName) -> Result<ApexState, Error> {
     let caps = client.capabilities();
     let soa = if caps.get_soa {
+        stop_if_rate_refused("apex");
         Some(client.get_soa(zone).await?)
     } else {
         None
     };
     let ns = if caps.apex_ns.is_writable() {
+        stop_if_rate_refused("apex");
         client.get_rrset(zone, zone, RecordType::NS).await?
     } else {
         None
@@ -1210,6 +1217,7 @@ pub async fn apex_at(client: Arc<AnyProvider>, zone: DomainName) {
         tokio::spawn(async move {
             let caps = client.capabilities();
             let extra = format!("ns-zw-{:016x}.{zone}", random_u64());
+            stop_if_rate_refused(TEST);
             let report =
                 super::apex::apex_steps(&*client, &zone, &extra, false, "live: apex", || {
                     log.mark()
