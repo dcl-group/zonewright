@@ -18,7 +18,7 @@ pub(super) const TTL_MAX: u32 = 86_400;
 pub(crate) static META: ProviderMeta = ProviderMeta {
     id: ProviderId::GoDaddy,
     name: "GoDaddy",
-    verified: false,
+    verified: true,
     // In the first live GoDaddy series, the longest completed wait for every authoritative
     // server was 20.39 s, including the assumptions steps before the MX failure. Allow two
     // minutes to leave margin for slower propagation.

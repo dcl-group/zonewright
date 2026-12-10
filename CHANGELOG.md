@@ -13,10 +13,11 @@ Release 0.5.1 of `zonewright` and `zonewright-mock`.
 - GoDaddy DNS provider (`godaddy`), using the Domains v3 API and a personal access token, and a
   corresponding `zonewright-mock` provider. Authenticated live read and listing requests worked; an
   SOA-filtered listing returned an empty-data placeholder with only TTL. The initial SOA parse
-  failed; `get_soa` now exposes its TTL, and record listing skips the placeholder. The provider is
-  not yet verified. NS is read only. TXT writes accept 1–256 bytes of printable ASCII or tab, except
-  values wrapped in double quotes; TXT string boundaries are not kept. The observed forms and
-  remaining coverage are in [the evidence record](docs/verification/0.5.1.md).
+  failed; `get_soa` now exposes its TTL, and record listing skips the placeholder. The final live
+  series passed on commit `6e2b2c9fb6ad`. NS is read only. TXT writes accept 1–256 bytes of
+  printable ASCII or tab, except values wrapped in double quotes; TXT string boundaries are not
+  kept. The observed forms and remaining coverage are in
+  [the evidence record](docs/verification/0.5.1.md).
 
 ## 0.5.0 - 2026-12-10
 

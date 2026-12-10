@@ -13,9 +13,9 @@ desired-state diffing, no scheduling, no audit and no metrics.
 
 ## Status
 
-Version 0.5.1. The provider clients are implemented and tested against mocks. Ten clients are
+Version 0.5.1. The provider clients are implemented and tested against mocks. Eleven clients are
 verified against the live API: Selectel v2, Gcore, Yandex Cloud, Yandex 360, nic.ru, reg.ru, Timeweb
-Cloud, Porkbun, Cloudflare and DigitalOcean; the other clients are not yet.
+Cloud, Porkbun, Cloudflare, DigitalOcean and GoDaddy; the other clients are not yet.
 
 [`PROVIDERS.md`](https://github.com/dcl-group/zonewright/blob/main/PROVIDERS.md) is the single list
 of providers, with the state of each client and the definition of "verified". Each provider reports
@@ -191,7 +191,7 @@ For GoDaddy, use provider ID and feature `godaddy`, settings `{}` for the defaul
 `domains.domain:read` and `domains.dns:update` scopes. Authenticated live read and listing requests
 worked, but an SOA listing returned a placeholder with empty data, initially causing a parse
 failure. For that placeholder, `get_soa` exposes its TTL only and record listing skips it; full SOA
-data, if supplied, is read by `get_soa`. The client is not yet verified.
+data, if supplied, is read by `get_soa`.
 
 GoDaddy record operations support A, AAAA, CAA, CNAME, MX, SRV and TXT writes; NS is read only. TXT
 writes are limited to 1–256 bytes of printable ASCII or tab, excluding values wrapped in double

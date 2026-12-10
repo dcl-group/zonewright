@@ -1,0 +1,5 @@
+GoDaddy 0.5.1 final series, commit 6e2b2c9fb6ad
+2026-12-10 22:54:20 UTC — live_godaddy_assumptions: passed.
+DNS waits: 36; maximum 21.968 seconds. Two authoritative servers; timeout 120 seconds.
+The final fingerprint matched all nine original records; zero temporary records remained.
+Sanitized summary; no zone or record identifiers.

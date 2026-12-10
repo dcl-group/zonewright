@@ -279,12 +279,12 @@ Behavior that the design fixes because the generic sections cannot:
   is exposed; SOA is not written. NS is read only: live attempts to write it returned
   `INVALID_ENUM_VALUE`. The implementation is based on the
   [DNS guide](https://developer.godaddy.com/docs/api-users/domains/manage/dns) and Domains v3
-  OpenAPI description; further live verification remains open (section 13.4, item 61). TXT writes
-  accept 1–256 bytes of printable ASCII or tab, excluding values wrapped in double quotes;
-  boundaries are not kept. Live probes found outer quotes stripped and 256-byte values served as
-  strings of 255 and 1 bytes; empty and one non-ASCII value were refused. Longer values and other
-  control or binary bytes were not covered. On read an outer quote pair is stripped to reflect the
-  served bytes. See the [evidence record](../verification/0.5.1.md).
+  OpenAPI description; the final live series passed (section 13.4, item 61). TXT writes accept 1–256
+  bytes of printable ASCII or tab, excluding values wrapped in double quotes; boundaries are not
+  kept. Live probes found outer quotes stripped and 256-byte values served as strings of 255 and 1
+  bytes; empty and one non-ASCII value were refused. Longer values and other control or binary bytes
+  were not covered. On read an outer quote pair is stripped to reflect the served bytes. See the
+  [evidence record](../verification/0.5.1.md).
 
 - `acme_dns`. The server keeps the two most recent values of a registration and has no read. A value
   sent while it is already in one slot overwrites the other slot, so a needless repeat can displace

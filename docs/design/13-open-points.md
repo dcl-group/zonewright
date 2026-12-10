@@ -91,22 +91,12 @@ for which it is still open (the item's text has what was settled for the others)
 | 58   | Yandex Cloud and Selectel v2: not covered        | Open: live run | Yandex Cloud, Selectel v2                 |
 | 59   | Gcore and DigitalOcean: not covered              | Open: live run | Gcore, DigitalOcean                       |
 | 60   | Cloudflare, Porkbun, nic.ru, reg.ru: not covered | Open: live run | Cloudflare, Porkbun, nic.ru, reg.ru       |
-| 61   | Live check of the GoDaddy client                 | Open: live run | GoDaddy                                   |
+| 61   | Live check of the GoDaddy client                 | Settled        | GoDaddy                                   |
 
 #### Open: needs a live run
 
 Only a run against the provider's real API can answer these. Running it is the maintainer's
 initiative (`AGENTS.md`).
-
-**61.** **Live check of GoDaddy.** Authenticated live read and listing requests worked. An
-SOA-filtered listing returned an empty-data placeholder with only TTL, initially causing a parse
-failure; `get_soa` exposes the TTL and record listing skips the placeholder. TXT forms, TTL bounds
-and selected record forms were probed; the observations and their limits are in
-[the evidence record](../verification/0.5.1.md). Check pagination and stable IDs, the remaining
-writable record types and value forms, connection checks, and whether writes are served by every
-authoritative name server, following `TESTING_PROVIDERS.md`. In particular, verify SOA handling and
-the handling of an uncertain create without replaying it blindly. Only the maintainer decides when
-to run the tests and whether the client can be marked verified.
 
 **8.** **Beget.** The client sends credentials in a POST body so they stay out of URLs and proxy
 logs. Whether the API accepts POST for these functions is not confirmed by any source; the reference
@@ -1524,6 +1514,10 @@ Questions of policy or scope. None open.
 #### Settled
 
 Decided by the maintainer or settled in the code.
+
+**61.** **Live check of GoDaddy.** The five tests passed on commit `6e2b2c9fb6ad`; P1–P6 and the
+earlier series are recorded in [the evidence record](../verification/0.5.1.md), including the limits
+of coverage. The observed SOA placeholder has empty data and TTL only.
 
 **6.** **TXT character-string boundaries.** Records whose meaning depends on the boundaries (DNS-SD
 attribute lists) could not be written faithfully. Settled by the maintainer on 2026-12-08: a TXT

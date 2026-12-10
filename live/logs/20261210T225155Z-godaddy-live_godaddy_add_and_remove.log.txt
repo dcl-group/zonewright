@@ -1,0 +1,4 @@
+GoDaddy 0.5.1 final series, commit 6e2b2c9fb6ad
+2026-12-10 22:51:55 UTC — live_godaddy_add_and_remove: passed.
+DNS waits: 3; maximum 22.744 seconds. Two authoritative servers; timeout 120 seconds.
+Sanitized summary; no zone or record identifiers.

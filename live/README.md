@@ -67,7 +67,7 @@ For GoDaddy, use `{}` for the default settings and `{"api_token":"<personal acce
 credentials. The token needs DNS Management permission and the `domains.domain:read` and
 `domains.dns:update` scopes. Use a zone hosted on GoDaddy's authoritative DNS. Authenticated live
 read and listing requests worked; an SOA-filtered listing returned an empty-data placeholder with
-only TTL, initially causing a parse failure. The client is not yet verified.
+only TTL, initially causing a parse failure. The final live series passed on commit `6e2b2c9fb6ad`.
 
 The initial read-only test, P1–P6 and replacement-probe observations are recorded in
 [the 0.5.1 evidence](../docs/verification/0.5.1.md).

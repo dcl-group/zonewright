@@ -1,0 +1,3 @@
+GoDaddy 0.5.1 final series, commit 6e2b2c9fb6ad
+2026-12-10 22:54:08 UTC — live_godaddy_probes: passed.
+API only; no DNS waits. Sanitized summary; no zone or record identifiers.
