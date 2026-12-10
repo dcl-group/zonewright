@@ -1,6 +1,6 @@
 [package]
 name = "zonewright-mock"
-version = "0.5.0"
+version = "0.5.1"
 description = "Stateful mock DNS provider APIs for testing zonewright and the applications that use it, without live accounts."
 edition.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,7 @@ default = ["all"]
 # Every provider mock and every other server of the crate.
 all = [
     "http", "dns", "proxy",
-    "acme_dns", "azure_dns", "beget", "cloud_ru", "cloudflare", "desec", "digitalocean", "dnsimple", "edgecenter", "gandi", "gcore", "google_cloud", "hetzner",
+    "acme_dns", "azure_dns", "beget", "cloud_ru", "cloudflare", "desec", "digitalocean", "dnsimple", "edgecenter", "gandi", "gcore", "godaddy", "google_cloud", "hetzner",
     "nicru", "ovh", "porkbun", "regru", "rfc2136", "route53", "selectel_v2", "timeweb_cloud", "vk_cloud", "yandex_360",
     "yandex_cloud",
 ]
@@ -44,6 +44,7 @@ dnsimple = ["http"]
 edgecenter = ["http"]
 gandi = ["http"]
 gcore = ["http"]
+godaddy = ["http", "dep:serde"]
 google_cloud = ["http", "dep:aws-lc-rs", "dep:base64"]
 hetzner = ["http"]
 nicru = ["http", "dep:base64", "dep:roxmltree"]
@@ -67,7 +68,7 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "ne
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query", "form"], optional = true }
 serde_json = { version = "1.0.157", optional = true }
 
-# acme_dns, selectel_v2, vk_cloud
+# acme_dns, godaddy, selectel_v2, vk_cloud
 serde = { version = "1.0.230", features = ["derive"], optional = true }
 
 # google_cloud, ovh, rfc2136, route53, yandex_cloud: the mock's own check of a signature

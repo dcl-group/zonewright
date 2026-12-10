@@ -9,7 +9,7 @@
 #   live/scripts/live.sh ns    <zone> [name] [type]   ask every authoritative server of a zone with dig
 #   live/scripts/live.sh setcred <id> <key>...   type credential values at a prompt and store them, escaped
 #   live/scripts/live.sh setkeyfile <id> <key> <file>   store a downloaded JSON key file as the credential
-#   live/scripts/live.sh raw   <id> <path>     GET a path at the provider and keep the answer body (timeweb_cloud, yandex_360)
+#   live/scripts/live.sh raw   <id> <path>     GET a path at the provider and keep the answer body (godaddy, timeweb_cloud, yandex_360)
 #
 # Variables are read from $ZW_LIVE_ENV (default ~/.env, which must be mode 600), one per line:
 #   ZONEWRIGHT_LIVE_<ID>_SETTINGS='{...}'       single-quoted compact JSON, no `export`
@@ -118,6 +118,7 @@ case "$cmd" in
     [ $# -eq 2 ] || die "usage: raw <id> <path, e.g. /api/v1/domains/example.org/dns-records>"
     id="$1"; path="$2"
     case "$id" in
+      godaddy) base="https://api.godaddy.com"; key="api_token"; scheme="Bearer" ;;
       timeweb_cloud) base="https://api.timeweb.cloud"; key="token"; scheme="Bearer" ;;
       yandex_360) base="https://api360.yandex.net"; key="oauth_token"; scheme="OAuth" ;;
       *) die "raw is not set up for $id" ;;
@@ -125,14 +126,19 @@ case "$cmd" in
     [[ "$path" == /* ]] || die "the path must start with /"
     load_env "$id"
     n="ZONEWRIGHT_LIVE_${id^^}_CREDENTIALS"
+    # Keep config metacharacters and header controls out of curl's stdin.
+    # These are credentials for token-based Authorization, not arbitrary header values.
+    token="$(jq -er --arg k "$key" '.[$k] | strings | select(test("\\A[A-Za-z0-9._~+/-]+=*\\z"))' \
+      <<<"${!n}" 2>/dev/null)" || die "missing or malformed credential key $key in $n"
     mkdir -p "$logdir"
     slug="$(tr -c 'A-Za-z0-9.\n' '_' <<<"${path#/}")"
     log="$logdir/$(date -u +%Y%m%dT%H%M%SZ)-$id-raw-$slug.log"
     echo "# GET $base$path" >"$log"
     # The token goes to curl on standard input, never on the command line.
-    jq -r --arg k "$key" --arg s "$scheme" '"header = \"Authorization: \($s) \(.[$k])\""' <<<"${!n}" \
-      | curl -sS --max-time 30 -K - -w '\n# status: %{http_code}\n' "$base$path" \
-      | { jq . 2>/dev/null || cat; } | tee -a "$log"
+    printf 'header = "Authorization: %s %s"\n' "$scheme" "$token" \
+      | curl -q -sS --max-time 30 --max-filesize 4194304 -K - -w '\n# status: %{http_code}\n' "$base$path" 2>&1 \
+      | while IFS= read -r line; do printf '%s\n' "${line//"$token"/<redacted>}"; done \
+      | tee -a "$log"
     echo "live: answer kept in $log" >&2
     ;;
   setcred)

@@ -94,6 +94,10 @@ pub fn sample_config(id: ProviderId) -> (&'static str, &'static str) {
             r#"{"base_url":"http://127.0.0.1:9/dns"}"#,
             r#"{"api_token":"test-only-token"}"#,
         ),
+        ProviderId::GoDaddy => (
+            r#"{"base_url":"http://127.0.0.1:9/v3/domains"}"#,
+            r#"{"api_token":"test-only-token"}"#,
+        ),
         ProviderId::VkCloud => (
             r#"{"project_id":"b5b7ffd4ef0547e5b222f44555df0000","username":"dns@example.test","identity_url":"http://127.0.0.1:9/identity/v3","dns_url":"http://127.0.0.1:9/public-dns/v2/dns"}"#,
             r#"{"password":"test-only-password"}"#,

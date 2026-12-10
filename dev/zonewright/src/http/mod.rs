@@ -117,6 +117,7 @@ pub(crate) use token::lifetime_until;
 #[cfg(any(
     feature = "cloud_ru",
     feature = "cloudflare",
+    feature = "godaddy",
     feature = "google_cloud",
     feature = "route53",
     feature = "selectel_v2",

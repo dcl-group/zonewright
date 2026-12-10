@@ -162,6 +162,7 @@ async fn client_through_the_view(any: &AnyProvider, n: &Names) -> Vec<Option<Err
         "edgecenter" => EdgeCenter,
         "gandi" => Gandi,
         "gcore" => Gcore,
+        "godaddy" => GoDaddy,
         "google_cloud" => GoogleCloud,
         "hetzner" => Hetzner,
         "nicru" => Nicru,

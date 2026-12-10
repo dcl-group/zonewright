@@ -36,6 +36,8 @@ pub enum ProviderId {
     Gandi,
     /// Gcore (`gcore`).
     Gcore,
+    /// GoDaddy (`godaddy`).
+    GoDaddy,
     /// Google Cloud DNS (`google_cloud`).
     GoogleCloud,
     /// Hetzner (`hetzner`).
@@ -78,6 +80,7 @@ impl ProviderId {
         ProviderId::EdgeCenter,
         ProviderId::Gandi,
         ProviderId::Gcore,
+        ProviderId::GoDaddy,
         ProviderId::GoogleCloud,
         ProviderId::Hetzner,
         ProviderId::Nicru,
@@ -111,6 +114,7 @@ impl ProviderId {
             ProviderId::EdgeCenter => "edgecenter",
             ProviderId::Gandi => "gandi",
             ProviderId::Gcore => "gcore",
+            ProviderId::GoDaddy => "godaddy",
             ProviderId::GoogleCloud => "google_cloud",
             ProviderId::Hetzner => "hetzner",
             ProviderId::Nicru => "nicru",
@@ -142,6 +146,7 @@ impl ProviderId {
             "edgecenter" => ProviderId::EdgeCenter,
             "gandi" => ProviderId::Gandi,
             "gcore" => ProviderId::Gcore,
+            "godaddy" => ProviderId::GoDaddy,
             "google_cloud" => ProviderId::GoogleCloud,
             "hetzner" => ProviderId::Hetzner,
             "nicru" => ProviderId::Nicru,
@@ -176,6 +181,7 @@ impl ProviderId {
             ProviderId::EdgeCenter => cfg!(feature = "edgecenter"),
             ProviderId::Gandi => cfg!(feature = "gandi"),
             ProviderId::Gcore => cfg!(feature = "gcore"),
+            ProviderId::GoDaddy => cfg!(feature = "godaddy"),
             ProviderId::GoogleCloud => cfg!(feature = "google_cloud"),
             ProviderId::Hetzner => cfg!(feature = "hetzner"),
             ProviderId::Nicru => cfg!(feature = "nicru"),

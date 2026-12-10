@@ -1,6 +1,6 @@
 [package]
 name = "zonewright"
-version = "0.5.0"
+version = "0.5.1"
 description = "Manage DNS zones at DNS hosting providers: provider clients, record operations, DNS-01 helpers and a propagation inspector."
 edition.workspace = true
 rust-version.workspace = true
@@ -16,7 +16,7 @@ all-features = true
 [features]
 default = []
 all-providers = [
-    "acme_dns", "azure_dns", "beget", "cloud_ru", "cloudflare", "desec", "digitalocean", "dnsimple", "edgecenter", "gandi", "gcore", "google_cloud", "hetzner",
+    "acme_dns", "azure_dns", "beget", "cloud_ru", "cloudflare", "desec", "digitalocean", "dnsimple", "edgecenter", "gandi", "gcore", "godaddy", "google_cloud", "hetzner",
     "nicru", "ovh", "porkbun", "regru", "rfc2136", "route53", "selectel_v2", "timeweb_cloud", "vk_cloud", "yandex_360",
     "yandex_cloud",
 ]
@@ -42,6 +42,7 @@ dnsimple = ["__http", "__rrsets", "__record_text"]
 edgecenter = ["__http", "__rrsets"]
 gandi = ["__http", "__rrsets", "__txt_dialect"]
 gcore = ["__http", "__rrsets"]
+godaddy = ["__http", "__rrsets", "__record_text"]
 google_cloud = ["__http", "__crypto", "__rrsets"]
 hetzner = ["__http", "__rrsets", "__record_text"]
 nicru = ["__http", "__xml", "__rrsets", "__record_text"]
@@ -131,7 +132,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 [dev-dependencies]
 serde_json = "1.0.157"
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-zonewright-mock = { version = "0.5.0", path = "../mock" }
+zonewright-mock = { version = "0.5.1", path = "../mock" }
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "test-util", "net", "io-util"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }

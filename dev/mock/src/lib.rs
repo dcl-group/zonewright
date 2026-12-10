@@ -76,7 +76,7 @@
 //!
 //! - One feature per provider mock, with the name of the provider's feature in `zonewright`,
 //!   which is also the name of the mock's module: `acme_dns`, `azure_dns`, `beget`, `cloud_ru`,
-//!   `cloudflare`, `desec`, `digitalocean`, `dnsimple`, `edgecenter`, `gandi`, `gcore`,
+//!   `cloudflare`, `desec`, `digitalocean`, `dnsimple`, `edgecenter`, `gandi`, `gcore`, `godaddy`,
 //!   `google_cloud`, `hetzner`, `nicru`, `ovh`, `porkbun`, `regru`, `rfc2136`, `route53`,
 //!   `selectel_v2`, `timeweb_cloud`, `vk_cloud`, `yandex_360`, `yandex_cloud`. Every one of them
 //!   except `rfc2136`, which is a DNS server of its own, enables `http`.
@@ -312,6 +312,8 @@ pub mod gandi;
 pub mod gcore;
 #[cfg(any(feature = "gcore", feature = "edgecenter"))]
 mod gcore_shared;
+#[cfg(feature = "godaddy")]
+pub mod godaddy;
 #[cfg(feature = "google_cloud")]
 pub mod google_cloud;
 #[cfg(feature = "hetzner")]

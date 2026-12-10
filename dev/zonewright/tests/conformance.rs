@@ -36,6 +36,7 @@ const IDS: &[(ProviderId, &str)] = &[
     (ProviderId::EdgeCenter, "edgecenter"),
     (ProviderId::Gandi, "gandi"),
     (ProviderId::Gcore, "gcore"),
+    (ProviderId::GoDaddy, "godaddy"),
     (ProviderId::GoogleCloud, "google_cloud"),
     (ProviderId::Hetzner, "hetzner"),
     (ProviderId::Nicru, "nicru"),
@@ -123,6 +124,7 @@ fn available_follows_the_features() {
         (ProviderId::EdgeCenter, cfg!(feature = "edgecenter")),
         (ProviderId::Gandi, cfg!(feature = "gandi")),
         (ProviderId::Gcore, cfg!(feature = "gcore")),
+        (ProviderId::GoDaddy, cfg!(feature = "godaddy")),
         (ProviderId::GoogleCloud, cfg!(feature = "google_cloud")),
         (ProviderId::Hetzner, cfg!(feature = "hetzner")),
         (ProviderId::Nicru, cfg!(feature = "nicru")),
@@ -795,6 +797,18 @@ const EXTRAS: &[Extras] = &[
         SoaSerial::Provider,
         ApexNs::Writable,
     ),
+    // The DNS record API exposes SOA and does not let clients change it or the apex NS.
+    // P1 (2026-12-10): 256 raw octets split at 255; apparent quoted fields did not
+    // preserve their boundaries. GoDaddy offers the joined TXT reading only.
+    (
+        ProviderId::GoDaddy,
+        TxtBoundarySupport::NotKept,
+        true,
+        &[],
+        &[],
+        SoaSerial::Unknown,
+        ApexNs::NotWritable,
+    ),
     // The SOA is an rrset "you can modify ... as needed", MNAME not documented as changeable;
     // the apex NS "must match the name servers for your zone" (records-overview page).
     (
@@ -1016,6 +1030,7 @@ const ATOMIC_RRSET_WRITE: &[(ProviderId, bool)] = &[
     // each carrying the values and the TTL.
     (ProviderId::Gandi, true),
     (ProviderId::Gcore, true),
+    (ProviderId::GoDaddy, false),
     // One `changes.create` deletes the rrset as read and adds the new one, atomically.
     (ProviderId::GoogleCloud, true),
     // `set_records` replaces the records of an rrset in one request and `POST …/rrsets` creates
@@ -1083,6 +1098,7 @@ const PROVIDER_DEFAULT_TTL: &[(ProviderId, ProviderDefaultTtl)] = &[
     // a number, and an rrset read without one reads with no TTL stated.
     (ProviderId::Gandi, ProviderDefaultTtl::Absent),
     (ProviderId::Gcore, ProviderDefaultTtl::Absent),
+    (ProviderId::GoDaddy, ProviderDefaultTtl::Absent),
     // `ttl` is a number on every rrset the client writes; there is no TTL of the provider's
     // own to ask for.
     (ProviderId::GoogleCloud, ProviderDefaultTtl::Absent),
@@ -1263,6 +1279,8 @@ fn config_type_object(
         ProviderId::Gandi => Some(keys::<gandi::GandiConfig>(settings)),
         #[cfg(feature = "gcore")]
         ProviderId::Gcore => Some(keys::<gcore::GcoreConfig>(settings)),
+        #[cfg(feature = "godaddy")]
+        ProviderId::GoDaddy => Some(keys::<godaddy::GoDaddyConfig>(settings)),
         #[cfg(feature = "google_cloud")]
         ProviderId::GoogleCloud => Some(keys::<google_cloud::GoogleCloudConfig>(settings)),
         #[cfg(feature = "hetzner")]
@@ -1780,6 +1798,8 @@ fn config_deserializes(
         ProviderId::Gandi => parses::<gandi::GandiConfig>(settings),
         #[cfg(feature = "gcore")]
         ProviderId::Gcore => parses::<gcore::GcoreConfig>(settings),
+        #[cfg(feature = "godaddy")]
+        ProviderId::GoDaddy => parses::<godaddy::GoDaddyConfig>(settings),
         #[cfg(feature = "google_cloud")]
         ProviderId::GoogleCloud => parses::<google_cloud::GoogleCloudConfig>(settings),
         #[cfg(feature = "hetzner")]

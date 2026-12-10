@@ -4,9 +4,19 @@ All notable changes to this crate are recorded in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as Cargo applies it.
 
-## Unreleased
+## 0.5.1 - 2026-12-10
 
-Nothing yet.
+Release 0.5.1 of `zonewright` and `zonewright-mock`.
+
+### Added
+
+- GoDaddy DNS provider (`godaddy`), using the Domains v3 API and a personal access token, and a
+  corresponding `zonewright-mock` provider. Authenticated live read and listing requests worked; an
+  SOA-filtered listing returned an empty-data placeholder with only TTL. The initial SOA parse
+  failed; `get_soa` now exposes its TTL, and record listing skips the placeholder. The provider is
+  not yet verified. NS is read only. TXT writes accept 1–256 bytes of printable ASCII or tab, except
+  values wrapped in double quotes; TXT string boundaries are not kept. The observed forms and
+  remaining coverage are in [the evidence record](docs/verification/0.5.1.md).
 
 ## 0.5.0 - 2026-12-10
 

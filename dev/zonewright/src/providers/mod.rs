@@ -30,6 +30,7 @@ pub mod dnsimple;
 pub mod edgecenter;
 pub mod gandi;
 pub mod gcore;
+pub mod godaddy;
 pub mod google_cloud;
 // The DNS API v2 that Gcore serves and EdgeCenter serves in a fork of its own: the code both
 // clients share.
@@ -65,6 +66,7 @@ pub(crate) fn meta_of(id: ProviderId) -> &'static ProviderMeta {
         ProviderId::EdgeCenter => &edgecenter::meta::META,
         ProviderId::Gandi => &gandi::meta::META,
         ProviderId::Gcore => &gcore::meta::META,
+        ProviderId::GoDaddy => &godaddy::meta::META,
         ProviderId::GoogleCloud => &google_cloud::meta::META,
         ProviderId::Hetzner => &hetzner::meta::META,
         ProviderId::Nicru => &nicru::meta::META,
@@ -171,6 +173,9 @@ pub enum AnyProvider {
     /// The Gcore client (`gcore`).
     #[cfg(feature = "gcore")]
     Gcore(gcore::Gcore),
+    /// The GoDaddy client (`godaddy`).
+    #[cfg(feature = "godaddy")]
+    GoDaddy(godaddy::GoDaddy),
     /// The Google Cloud DNS client (`google_cloud`).
     #[cfg(feature = "google_cloud")]
     GoogleCloud(google_cloud::GoogleCloud),
@@ -239,6 +244,8 @@ macro_rules! forward {
             AnyProvider::Gandi(ref $client) => $body,
             #[cfg(feature = "gcore")]
             AnyProvider::Gcore(ref $client) => $body,
+            #[cfg(feature = "godaddy")]
+            AnyProvider::GoDaddy(ref $client) => $body,
             #[cfg(feature = "google_cloud")]
             AnyProvider::GoogleCloud(ref $client) => $body,
             #[cfg(feature = "hetzner")]
@@ -342,6 +349,10 @@ impl AnyProvider {
             ProviderId::Gcore => {
                 #[cfg(feature = "gcore")]
                 return gcore::from_json(settings, credentials, ctx).map(AnyProvider::Gcore);
+            }
+            ProviderId::GoDaddy => {
+                #[cfg(feature = "godaddy")]
+                return godaddy::from_json(settings, credentials, ctx).map(AnyProvider::GoDaddy);
             }
             ProviderId::GoogleCloud => {
                 #[cfg(feature = "google_cloud")]

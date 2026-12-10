@@ -108,8 +108,8 @@ zonewright-mock = { version = "0.5", default-features = false, features = ["clou
 
 The feature of a provider mock has the name of the provider's feature in `zonewright`, which is the
 provider ID: `acme_dns`, `azure_dns`, `beget`, `cloud_ru`, `cloudflare`, `desec`, `digitalocean`,
-`dnsimple`, `edgecenter`, `gandi`, `gcore`, `google_cloud`, `hetzner`, `nicru`, `ovh`, `porkbun`,
-`regru`, `rfc2136`, `route53`, `selectel_v2`, `timeweb_cloud`, `vk_cloud`, `yandex_360`,
+`dnsimple`, `edgecenter`, `gandi`, `gcore`, `godaddy`, `google_cloud`, `hetzner`, `nicru`, `ovh`,
+`porkbun`, `regru`, `rfc2136`, `route53`, `selectel_v2`, `timeweb_cloud`, `vk_cloud`, `yandex_360`,
 `yandex_cloud`. `aws-lc-rs`, which needs a C compiler, is built only for the mocks that check a
 signature themselves (`google_cloud`, `ovh`, `rfc2136`, `route53`, `yandex_cloud`), and `roxmltree`
 only for `nicru` and `route53`. The module `changes` needs no feature.
@@ -185,6 +185,7 @@ server of its own subscribes to the changes instead and mirrors them itself.
 | `edgecenter`    | EdgeCenter       | `EdgeCenterMock`   |
 | `gandi`         | Gandi            | `GandiMock`        |
 | `gcore`         | Gcore            | `GcoreMock`        |
+| `godaddy`       | GoDaddy          | `GoDaddyMock`      |
 | `google_cloud`  | Google Cloud DNS | `GoogleCloudMock`  |
 | `hetzner`       | Hetzner          | `HetznerMock`      |
 | `nicru`         | nic.ru           | `NicruMock`        |

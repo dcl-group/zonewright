@@ -59,9 +59,18 @@ commit.
 
 ### Per provider
 
-| Provider ID                                                                                                                                                                                                                                                                                    | Variables (names only)                                                                                 |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `acme_dns`, `azure_dns`, `beget`, `cloud_ru`, `cloudflare`, `desec`, `digitalocean`, `dnsimple`, `edgecenter`, `gandi`, `gcore`, `google_cloud`, `hetzner`, `nicru`, `ovh`, `porkbun`, `regru`, `rfc2136`, `route53`, `selectel_v2`, `timeweb_cloud`, `vk_cloud`, `yandex_360`, `yandex_cloud` | `ZONEWRIGHT_LIVE_<ID>_SETTINGS`, `_CREDENTIALS`, `_ZONE`, `_PREFIX` (a test reads only those it needs) |
+| Provider ID                                                                                                                                                                                                                                                                                               | Variables (names only)                                                                                 |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `acme_dns`, `azure_dns`, `beget`, `cloud_ru`, `cloudflare`, `desec`, `digitalocean`, `dnsimple`, `edgecenter`, `gandi`, `gcore`, `godaddy`, `google_cloud`, `hetzner`, `nicru`, `ovh`, `porkbun`, `regru`, `rfc2136`, `route53`, `selectel_v2`, `timeweb_cloud`, `vk_cloud`, `yandex_360`, `yandex_cloud` | `ZONEWRIGHT_LIVE_<ID>_SETTINGS`, `_CREDENTIALS`, `_ZONE`, `_PREFIX` (a test reads only those it needs) |
+
+For GoDaddy, use `{}` for the default settings and `{"api_token":"<personal access token>"}` for the
+credentials. The token needs DNS Management permission and the `domains.domain:read` and
+`domains.dns:update` scopes. Use a zone hosted on GoDaddy's authoritative DNS. Authenticated live
+read and listing requests worked; an SOA-filtered listing returned an empty-data placeholder with
+only TTL, initially causing a parse failure. The client is not yet verified.
+
+The initial read-only test and P1–P4 observations, including the SOA placeholder, TXT forms, NS
+write refusals and TTL bounds, are recorded in [the 0.5.1 evidence](../docs/verification/0.5.1.md).
 
 Providers that take more than the four:
 
@@ -100,6 +109,14 @@ live/scripts/live.sh env  <id>               # the variables are present and wel
 live/scripts/live.sh list <id>               # the live tests of the provider
 live/scripts/live.sh run  <id> <test name>   # one test, one process, one log
 ```
+
+For GoDaddy, the operator can use `live/scripts/live.sh list godaddy`, then run one exact test, for
+example `live/scripts/live.sh run godaddy live_godaddy_read_only`. A read-only raw request can be
+made with `live/scripts/live.sh raw godaddy /v3/domains/zones/<zone>/dns-records`. The standard
+probe script `live/scripts/live-probe-std-godaddy.sh` offers `txt`, `forms`, `ttl`, `zone`, `page`
+and `rate` modes. `page make` leaves an exact-ID ledger; after running `live_godaddy_read_only`, use
+`page drop <ledger>` to remove those records. The `rate` modes `burst`, `sustain` and `resume` are
+read-only. See the script header for its arguments and cleanup rules.
 
 Check the delegation of the zone first (`live/scripts/live.sh ns <zone>`), as `TESTING_PROVIDERS.md`
 section 3 says. After a failed run, look in the zone for leftovers; every name a test or probe

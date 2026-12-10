@@ -17,6 +17,21 @@ PROBE_ZONE = "zw-p050-12345678.com"
 CF = "/client/v4/zones"
 YC = "/dns/v1/zones"
 GC = "/dns/v2/zones"
+GD = f"/v3/domains/zones/{ZONE}/dns-records"
+GD_LABEL = "zw-gdp-1234567890abcdef"
+GD_PAT = "fixture-secret-pat"
+
+
+def gd_filter(name, rtype="TXT"):
+    return f"GET {GD}?name={name}&type={rtype}&page=1&pageSize=2"
+
+
+def gd_record(name, identifier="rec-owned", data="zw-page-1"):
+    return {"recordId": identifier, "name": name, "type": "TXT", "data": data, "ttl": 600}
+
+
+def gd_page(*items, links=()):
+    return {"items": list(items), "links": list(links)}
 
 
 def fake_curl():
@@ -26,10 +41,12 @@ def fake_curl():
     method = "POST" if "--data-binary" in args else "GET"
     if "-X" in args:
         method = args[args.index("-X") + 1]
-    trusted = {"api.cloudflare.com", "api.digitalocean.com", "api.gcore.com", "api.reg.ru",
+    trusted = {"api.cloudflare.com", "api.digitalocean.com", "api.gcore.com", "api.reg.ru", "api.godaddy.com",
                "dns.api.cloud.yandex.net", "iam.api.cloud.yandex.net", "operation.api.cloud.yandex.net"}
     target = url.path if url.scheme == "https" and url.netloc in trusted else "UNTRUSTED_ORIGIN"
     query = parse_qs(url.query)
+    if target == GD and url.query:
+        target += "?" + url.query
     if "offset" in query:
         target += "?" + url.query
     elif "pageToken" in query:
@@ -64,7 +81,7 @@ YC_START = [
 
 
 class ProbeCleanupTests(unittest.TestCase):
-    def run_probe(self, provider, mode, plan):
+    def run_probe(self, provider, mode, plan, *, ledger=None):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             binaries = root / "bin"
@@ -72,7 +89,7 @@ class ProbeCleanupTests(unittest.TestCase):
             for name, body in {
                 "curl": f"exec {shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --curl \"$@\"",
                 "dig": "echo ns.fixture.example.",
-                "openssl": "cat >/dev/null; echo 12345678",
+                "openssl": 'cat >/dev/null; if [ "$*" = "rand -hex 8" ]; then echo 1234567890abcdef; else echo 12345678; fi',
                 "sleep": "exit 0",
             }.items():
                 command = binaries / name
@@ -81,7 +98,8 @@ class ProbeCleanupTests(unittest.TestCase):
             config = {
                 "ZONE": ZONE, "PREFIX": "zw", "APEX_ZONE": PROBE_ZONE,
                 "SETTINGS": json.dumps({"folder_id": "folder", "username": "fixture"}),
-                "CREDENTIALS": json.dumps({"api_token": "fixture", "password": "fixture",
+                "CREDENTIALS": json.dumps({"api_token": GD_PAT if provider == "godaddy" else "fixture",
+                                           "password": "fixture",
                                            "authorized_key": {"id": "key", "service_account_id": "account",
                                                               "private_key": "fixture"}}),
             }
@@ -94,8 +112,20 @@ class ProbeCleanupTests(unittest.TestCase):
             env = {"HOME": temp, "TMPDIR": temp, "XDG_RUNTIME_DIR": temp,
                    "PATH": f"{binaries}:/usr/bin:/bin", "ZW_LIVE_ENV": str(envfile),
                    "ZW_LIVE_LOGS": temp}
-            result = subprocess.run(["bash", SCRIPTS / f"live-probe-050-{provider}.sh", mode],
-                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30)
+            if provider == "godaddy":
+                args = ["bash", SCRIPTS / "live-probe-std-godaddy.sh", *mode.split()]
+                if ledger is not None:
+                    ledger_path = root / "probe.ids"
+                    ledger_path.write_text(ledger)
+                    ledger_path.chmod(0o600)
+                    args.append(ledger_path)
+            else:
+                args = ["bash", SCRIPTS / f"live-probe-050-{provider}.sh", mode]
+            result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, env=env, timeout=30)
+            self.assertNotIn(GD_PAT, result.stdout + result.stderr)
+            for probe_log in root.glob("*-godaddy-*.log"):
+                self.assertNotIn(GD_PAT, probe_log.read_text())
             self.assertEqual(log.read_text().splitlines(), [request for request, _, _ in plan], result.stdout)
             self.assertTrue(result.stdout.splitlines()[-1].startswith("summary:"), result.stdout)
             return result.returncode, result.stdout.splitlines()[-1]
@@ -283,6 +313,57 @@ class ProbeCleanupTests(unittest.TestCase):
                 _, summary = self.run_probe("cloudflare", "apex", plan)
                 self.assertEqual("throwaway-id" in summary, retained, summary)
                 self.assertEqual("NOT CONFIRMED" in summary, retained, summary)
+
+    def test_godaddy_uncertain_post_is_read_not_replayed(self):
+        name = f"page-1.{GD_LABEL}"
+        next_name = f"page-2.{GD_LABEL}"
+        start = [(gd_filter(name), 200, gd_page()),
+                 (f"POST {GD}", 502, {"recordId": "id-in-error", "message": GD_PAT})]
+        # A single matching record is eligible for cleanup; the ID in the error body is not.
+        plan = [*start, (gd_filter(name), 200, gd_page(gd_record(name))),
+                (gd_filter(next_name), 500, gd_page()),
+                (f"DELETE {GD}/rec-owned", 204, {})]
+        code, _ = self.run_probe("godaddy", "page make", plan)
+        self.assertNotEqual(code, 0)
+        for items in ([],
+                      [gd_record(f"somewhere-else.{GD_LABEL}")],
+                      [gd_record(name, data="foreign")],
+                      [gd_record(name, identifier="../foreign")],
+                      [gd_record(name), gd_record(name, identifier="rec-other")]):
+            with self.subTest(items=items):
+                plan = [*start, (gd_filter(name), 200, gd_page(*items))]
+                code, _ = self.run_probe("godaddy", "page make", plan)
+                self.assertNotEqual(code, 0)
+
+    def test_godaddy_rate_refusal_stops_even_known_id_cleanup(self):
+        name = f"page-1.{GD_LABEL}"
+        plan = [(gd_filter(name), 200, gd_page()),
+                (f"POST {GD}", 201, gd_record(name)),
+                (gd_filter(f"page-2.{GD_LABEL}"), 429, {"message": "limited"})]
+        code, summary = self.run_probe("godaddy", "page make", plan)
+        self.assertNotEqual(code, 0)
+        self.assertIn("1 cleanup failures", summary)
+
+    def test_godaddy_drop_requires_exact_ledger_scope_and_a_complete_check(self):
+        name = f"page-1.{GD_LABEL}"
+        extra = f"page-2.{GD_LABEL}"
+        ledger = f"{ZONE}\t{GD_LABEL}\nrec-owned\t{name}\tTXT\n"
+        verified = (gd_filter(name), 200, gd_page(gd_record(name)))
+        code, _ = self.run_probe("godaddy", "page drop",
+                                 [verified, (f"DELETE {GD}/rec-owned", 204, {})], ledger=ledger)
+        self.assertEqual(code, 0)
+        invalid = [
+            (f"rec-outside\t{extra}.foreign\tTXT\n", []),
+            (f"rec-next\t{extra}\tTXT\n", [(gd_filter(extra), 500, gd_page(gd_record(extra, "rec-next")))]),
+            (f"rec-next\t{extra}\tTXT\n", [(gd_filter(extra), 200, gd_page(gd_record(extra, "rec-foreign")))]),
+            (f"rec-next\t{extra}\tTXT\n", [(gd_filter(extra), 200, gd_page(
+                gd_record(extra, "rec-next"), links=[{"rel": "next", "href": "https://example.net"}],
+            ))]),
+        ]
+        for suffix, remaining in invalid:
+            with self.subTest(suffix=suffix, remaining=remaining):
+                code, _ = self.run_probe("godaddy", "page drop", [verified, *remaining], ledger=ledger + suffix)
+                self.assertNotEqual(code, 0)
 
 
 if __name__ == "__main__":

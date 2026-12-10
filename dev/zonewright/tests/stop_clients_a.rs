@@ -1,8 +1,8 @@
 //! A cooperative stop against the mocks of Azure DNS, Beget, Cloud.ru, DigitalOcean, DNSimple,
-//! EdgeCenter, Gandi and Gcore (design section 3.9): for each write operation (an update of the
-//! SOA and a write of the apex NS rrset among them, where offered) the stop is fired
-//! while each request of the call is in flight, and before the call. The result, the requests
-//! that followed and the zone are judged (`common::stop::judge`): the result is the normal one or
+//! EdgeCenter, Gandi, Gcore and GoDaddy (design section 3.9): for each write operation (including
+//! SOA updates and apex NS writes, where offered), the stop is fired while each request is in
+//! flight and before the call. The result, the requests that followed and the zone are judged
+//! (`common::stop::judge`): the result is the normal one or
 //! `Error::Stopped`, no request follows the one in flight, `maybe_applied` false means the zone is
 //! as before, and the zone holds a state the call without a stop passes through (for a
 //! single-record type only the state before or after: the replacement is a settling section). A
@@ -28,7 +28,8 @@ mod common;
     feature = "dnsimple",
     feature = "edgecenter",
     feature = "gandi",
-    feature = "gcore"
+    feature = "gcore",
+    feature = "godaddy"
 ))]
 // Each client uses a different part: Beget, for one, has no record-level operations.
 #[allow(dead_code)]
@@ -914,3 +915,70 @@ gcore_family!(
     GcoreMock,
     |_: &mut GcoreConfig| {}
 );
+
+#[cfg(feature = "godaddy")]
+mod godaddy {
+    use std::sync::Arc;
+
+    use secrecy::SecretString;
+    use zonewright::RecordType;
+    use zonewright::providers::godaddy::{GoDaddy, GoDaddyConfig, GoDaddyCredentials};
+    use zonewright_mock::godaddy::{GoDaddyMock, Seed};
+
+    use super::common::capped_context;
+    use super::harness::{Call, Probe, REC, Setup, ZONE, every_safe_point, lines, rrset};
+
+    async fn prepare(_: Probe, values: &[&str]) -> Setup<GoDaddyMock, GoDaddy> {
+        let mock = GoDaddyMock::start(Seed::standard()).await;
+        let mut config = GoDaddyConfig::default();
+        config.base_url = mock.base_url();
+        let client = GoDaddy::new(
+            config,
+            GoDaddyCredentials::new(SecretString::from("test-only-token")),
+            &capped_context(1),
+        )
+        .unwrap();
+        let control = mock.control().clone();
+        control.set_page_cap(1);
+        for value in values {
+            control.insert_record(ZONE, "_acme-challenge", "TXT", value, 600);
+        }
+        control.insert_record(ZONE, "rec", "A", "192.0.2.1", 600);
+        control.insert_record(ZONE, "rec", "A", "192.0.2.2", 600);
+        control.insert_record(ZONE, "alias", "CNAME", "old.example.net.", 600);
+        let state = Arc::new(move || {
+            lines(control.records().into_iter().map(|record| {
+                format!(
+                    "{} {} {} {} {}",
+                    record.zone, record.name, record.rtype, record.ttl, record.data
+                )
+            }))
+        });
+        Setup {
+            mock,
+            client,
+            state,
+        }
+    }
+
+    #[tokio::test]
+    async fn godaddy_stops_at_every_safe_point() {
+        every_safe_point("godaddy add", &Call::Add("ours"), |p| {
+            prepare(p, &["foreign"])
+        })
+        .await;
+        every_safe_point("godaddy remove", &Call::Remove("ours"), |p| {
+            prepare(p, &["foreign", "ours", "ours"])
+        })
+        .await;
+        let set = Call::Set(rrset(REC, RecordType::A, 900, &["192.0.2.3", "192.0.2.4"]));
+        every_safe_point("godaddy set", &set, |p| prepare(p, &["foreign"])).await;
+        let alias = Call::Set(rrset(
+            "alias.example.org",
+            RecordType::CNAME,
+            900,
+            &["new.example.net."],
+        ));
+        every_safe_point("godaddy cname", &alias, |p| prepare(p, &["foreign"])).await;
+    }
+}
