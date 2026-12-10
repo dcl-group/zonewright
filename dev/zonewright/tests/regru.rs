@@ -4779,6 +4779,7 @@ async fn live_regru_record_round_trip() {
                     .unwrap()
                     .unwrap();
                 assert_eq!(&read, set);
+                common::live::stop_if_rate_refused(TEST);
                 assert_eq!(
                     client.set_rrset(&zone, set, Expect::Any).await.unwrap(),
                     SetOutcome::Unchanged
@@ -5555,6 +5556,7 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
             continue;
         }
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let repeat = client.set_rrset(zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -5602,6 +5604,7 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
     }
     let [first, second] = &run.pair;
     let mark = requests.mark();
+    common::live::stop_if_rate_refused(TEST);
     let (one, two) = run
         .at_once(
             first.add_txt_value(zone, &values_name, c, None),
@@ -5774,6 +5777,7 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
     ] {
         let value = txt(value);
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let added = client.add_txt_value(zone, &refused, &value, None).await;
         notes.go_on("a refused value", &added)?;
         let set = RrSet::new(
@@ -5783,6 +5787,7 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
             [value.to_data().unwrap()],
         )
         .unwrap();
+        common::live::stop_if_rate_refused(TEST);
         let written = client.set_rrset(zone, &set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: a TXT value with {what}: add_txt_value {:?}, set_rrset {:?}, sent {}",
@@ -5850,6 +5855,7 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
     }
     for (what, set) in &refusals {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: set_rrset of {what}: {:?}, sent {}",
@@ -6143,6 +6149,7 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
             }
             held
         } else if name == &txt_name && rtype == RecordType::TXT {
+            common::live::stop_if_rate_refused(TEST);
             // Two clients that do not share a lock: both read the records and remove them. The
             // slower is answered that a record is not there, which its read confirms; or, when
             // its read after a removal finds that the other client took a record it had read,
@@ -6768,10 +6775,10 @@ async fn regru_update_soa_fields() {
     );
 }
 
-/// Refused before any request: every field the client does not change (`Unsupported` with the
-/// field as the part: those the API does not carry, and the TTL of the zone), a MINIMUM that is
-/// not a whole number of hours or is zero, an empty update, the root as the zone. A refusal by the API in the domain's
-/// entry is `Rejected` with its code, and nothing is read after it.
+/// Refused before any request: every field the client does not change (`Unsupported` with the field
+/// as the part: those the API does not carry, and the TTL of the zone), a MINIMUM that is not a
+/// whole number of hours or is zero, an empty update, the root as the zone. A refusal by the API in
+/// the domain's entry is `Rejected` with its code, and nothing is read after it.
 #[tokio::test]
 async fn regru_update_soa_refusals() {
     let (mock, client) = setup().await;

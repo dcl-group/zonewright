@@ -5,16 +5,15 @@
 //! `Rfc2136Config` and credentials `Rfc2136Credentials`, is compiled with the cargo feature
 //! `rfc2136`. It does not use HTTP: it speaks DNS over TCP with its own wire format and TSIG.
 //!
-//! This version offers `check`, the TXT value operations, the record-level operations `get`,
-//! `set` and `delete` for every type with a type code (TXT also in the kept reading, the apex NS
-//! RRset under `Expect::Matches`), `get_soa` and `update_soa`, and `list_rrsets` by zone
-//! transfer (AXFR, RFC 5936, signed with the same key). The TXT value operations add and remove one RR at
-//! a time, so a foreign value is never part of a write
+//! This version offers `check`, the TXT value operations, the record-level operations `get`, `set`
+//! and `delete` for every type with a type code (TXT also in the kept reading, the apex NS RRset
+//! under `Expect::Matches`), `get_soa` and `update_soa`, and `list_rrsets` by zone transfer (AXFR,
+//! RFC 5936, signed with the same key). The TXT value operations add and remove one RR at a time,
+//! so a foreign value is never part of a write
 //! ([`ValueGuarantee::PerValue`](crate::ValueGuarantee::PerValue)). The record-level operations
 //! read by query and write one UPDATE per operation whose prerequisites name the RRset as read
 //! ([`Preconditions::Atomic`](crate::Preconditions::Atomic)); they need a key that may query the
-//! zone. The listing needs a key that may transfer the zone. The protocol has no listing of
-//! zones.
+//! zone. The listing needs a key that may transfer the zone. The protocol has no listing of zones.
 
 pub(crate) mod meta;
 

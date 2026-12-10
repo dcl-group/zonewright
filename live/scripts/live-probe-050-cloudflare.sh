@@ -36,10 +36,12 @@
 #
 # Variables come from $ZW_LIVE_ENV (default ~/.env, mode 600): ZONEWRIGHT_LIVE_CLOUDFLARE_CREDENTIALS,
 # _ZONE, _PREFIX, and optionally _APEX_ZONE. Every record is deleted by id at the end (also when the
-# script is interrupted); a throwaway zone this run created is deleted at exit whatever happened,
-# and one whose create got no answer is looked up by its exact name and deleted by the id found
-# (`MAY EXIST` in the log when the lookup cannot tell). After a rate refusal (429) nothing more is
-# sent, not even the cleanup: the log lists what is left for removal by hand.
+# script is interrupted); a record whose create got no clear answer is looked up at the end by its
+# exact name and type and deleted by the id found. A throwaway zone this run created is deleted at
+# exit whatever happened, and one whose create got no answer is looked up by its exact name and
+# deleted by the id found. `MAY EXIST` in the log names what a lookup could not tell about, and a
+# failed listing of the label reads as `CANNOT TELL`, never as nothing. After a rate refusal (429)
+# nothing more is sent, not even the cleanup: the log lists what is left for removal by hand.
 # The token goes to curl as a header on standard input only, and every line written passes `mask`.
 # PROBE_DNS_TIMEOUT (seconds, default 120) bounds each wait for a name server.
 #
@@ -49,7 +51,7 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 envfile="${ZW_LIVE_ENV:-$HOME/.env}"
 logdir="${ZW_LIVE_LOGS:-$repo/live-logs}"
 mode="${1:-}"
-case "$mode" in kept | ds | apex | cleanup) ;; *) sed -n '2,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
+case "$mode" in kept | ds | apex | cleanup) ;; *) sed -n '2,47p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
 die() { echo "probe: $*" >&2; exit 2; }
 [ "$(stat -c %a "$envfile")" = 600 ] || die "env file must be mode 600"
 eval "$(grep -E "^ZONEWRIGHT_LIVE_CLOUDFLARE_[A-Z_]+='.*'\$" "$envfile" | sed 's/^/export /')"
@@ -174,30 +176,65 @@ ids=()
 what=()       # "name type" of each record in `ids`, for a list of what is left by hand
 created=0
 refused=0
+lost=0
+inflight=""   # "name type" of a create sent and not yet settled (its answer may never come)
+may=()        # "name type" of each create whose answer was lost and whose lookup could not tell
 summary="$mode: did not finish"
 newzone=""    # the identifier of a throwaway zone this run created, until it is deleted
 newname=""    # its name, set before the create
 zone_pending=0  # 1 while a create of $newname may have been applied and its identifier is unknown
 
-# create <JSON body>: creates a record in the test zone; sets $id (empty when refused).
+# create <JSON body>: creates a record in the test zone; sets $id (empty when refused or lost) and
+# $outcome (created, refused or lost). The name and type are recorded before the request: a create
+# whose answer is lost (none, a timeout, a 5xx, a malformed body, or the run interrupted) goes to
+# `ids` as `?`, and the cleanup looks it up by its exact name and type and deletes what it finds.
+# An answer of the API with `success: false` and a 4xx status created nothing.
 create() {
+  local nt; nt="$(jq -r '"\(.name) \(.type)"' <<<"$1")"
+  rate_refused && exit 3
+  inflight="$nt"; status=""
   req POST "/zones/$zid/dns_records" "$1"
   id="$(jq -r 'if .success == true then .result.id // empty else empty end' <<<"$body" 2>/dev/null)"
   if [ -n "$id" ]; then
-    ids+=("$id"); what+=("$(jq -r '"\(.name) \(.type)"' <<<"$1")"); created=$((created + 1))
+    ids+=("$id"); what+=("$nt"); created=$((created + 1)); outcome=created
+  elif [[ "$status" == 4[0-9][0-9] ]] && [ "$(jq -r '.success' <<<"$body" 2>/dev/null)" = false ]; then
+    refused=$((refused + 1)); outcome=refused
   else
-    refused=$((refused + 1))
+    ids+=("?"); what+=("$nt"); lost=$((lost + 1)); outcome=lost
+    say "   NO CLEAR ANSWER ($status): $nt is looked up by its exact name and type at exit"
   fi
+  inflight=""
 }
 fields='{id, name, type, content, data, ttl}'
 
+# find_lost <name> <type>: after a create that got no clear answer, the records of the test zone of
+# exactly that name and type (the listing's `name` and `type` filters, then exact equality). They
+# are below this run's own label, so every one is this run's: each is deleted by its id. Returns 1
+# when the lookup cannot tell (a failed or malformed listing, or a rate refusal).
+find_lost() {
+  local n="${1,,}" t="$2" found fid
+  say "   the create of $n $t got no clear answer: looked up by its exact name and type"
+  req GET "/zones/$zid/dns_records?per_page=100&type=$t&name=$(jq -rn --arg n "$n" '$n|@uri')" || return 1
+  found="$(jq -r --arg n "$n" --arg t "$t" 'if .success == true and (.result | type) == "array"
+    then [.result[] | select((.name | ascii_downcase) == $n and .type == $t) | .id] | if length == 0 then "none" else join(" ") end
+    else empty end' <<<"$body" 2>/dev/null)"
+  if [ "$status" != 200 ] || [ -z "$found" ]; then say "   lookup: $status $(errs): cannot tell"; return 1; fi
+  if [ "$found" = none ]; then say "   none of that name and type: the create was not applied"; return 0; fi
+  for fid in $found; do
+    req DELETE "/zones/$zid/dns_records/$fid" || return 1
+    say "   found $fid, deleted: $status $(errs)"
+  done
+}
+
 # The records of the test zone whose name holds a label below the zone that matches the regex $1
-# as a whole (`^...$`), as `id name type`, every page.
+# as a whole (`^...$`), as `id name type`, every page. Returns 1, with nothing on stdout, when a
+# page cannot be read: a failed listing never reads as "nothing".
 records_matching() {
   local page=1 pages out=""
   while :; do
-    req GET "/zones/$zid/dns_records?per_page=100&page=$page"
-    [ "$status" = 200 ] || { echo "listing page $page: status $status" >&2; return; }
+    req GET "/zones/$zid/dns_records?per_page=100&page=$page" || return 1
+    [ "$status" = 200 ] && [ "$(jq -r '.success' <<<"$body" 2>/dev/null)" = true ] \
+      || { echo "listing page $page: status $status" >&2; return 1; }
     out+="$(jq -r --arg re "$1" --arg z "${zone,,}" '
       def labels: ascii_downcase | rtrimstr(".") | if . == $z then [] else rtrimstr("." + $z) | split(".") end;
       .result[] | select(.name | labels | any(test($re))) | "\(.id) \(.name) \(.type)"' <<<"$body" 2>/dev/null)"$'\n'
@@ -242,32 +279,54 @@ lookup_zone() {
 
 cleanup() {
   exiting=1
-  local i left=() leftover=""
+  local i left=() leftover="" under
+  # A create sent and not settled: interrupted before its answer, or after it but before it was
+  # recorded. A 429 created nothing.
+  if [ -n "$inflight" ] && [ "$status" != 429 ]; then ids+=("?"); what+=("$inflight"); fi
+  inflight=""
   if [ "${#ids[@]}" -gt 0 ] && ! rate_refused; then
-    say ""; say "# delete by id, the last created first"
+    say ""; say "# delete by id, the last created first (a create without an answer: by the id its lookup finds)"
     for ((i = ${#ids[@]} - 1; i >= 0; i--)); do
-      req DELETE "/zones/$zid/dns_records/${ids[$i]}" || break
-      say "   ${ids[$i]}: $status $(errs)"
+      if [ "${ids[$i]}" = "?" ]; then
+        if ! find_lost ${what[$i]}; then
+          rate_refused && break
+          may+=("${what[$i]}")
+        fi
+      else
+        req DELETE "/zones/$zid/dns_records/${ids[$i]}" || break
+        say "   ${ids[$i]}: $status $(errs)"
+      fi
       ids=("${ids[@]:0:i}"); what=("${what[@]:0:i}")
     done
     if ! rate_refused; then
-      local under; under="$(records_matching "^$label\$" | cut -d' ' -f2- | tr '\n' ',')"
-      rate_refused || say "# left under the label $label: ${under:-nothing}"
+      if under="$(records_matching "^$label\$")"; then
+        under="$(cut -d' ' -f2- <<<"$under" | sed '/^$/d' | tr '\n' ',')"
+        say "# left under the label $label: ${under:-nothing}"
+      elif ! rate_refused; then
+        say "# left under the label $label: CANNOT TELL, the listing failed"
+        leftover+="; what is left under the label $label cannot be told (the listing failed)"
+      fi
     fi
   fi
   if ! rate_refused && [ -z "$newzone" ] && [ "$zone_pending" = 1 ]; then lookup_zone; fi
   if ! rate_refused && [ -n "$newzone" ]; then delete_zone; fi
+  for i in "${may[@]}"; do
+    say "   MAY EXIST: $i (its create got no clear answer and the lookup could not tell; delete it by hand)"
+    leftover+="; MAY EXIST: $i (delete it by hand)"
+  done
   if rate_refused; then
     say ""; say "# STOPPED BY A RATE REFUSAL: nothing more is sent; remove by hand once the refusal has ended:"
-    for ((i = ${#ids[@]} - 1; i >= 0; i--)); do left+=("${what[$i]} id ${ids[$i]}"); done
+    for ((i = ${#ids[@]} - 1; i >= 0; i--)); do
+      if [ "${ids[$i]}" = "?" ]; then left+=("MAY EXIST ${what[$i]} (its create got no clear answer)"); else left+=("${what[$i]} id ${ids[$i]}"); fi
+    done
     [ -z "$newzone" ] || left+=("the throwaway zone $newname id $newzone (its records go with it)")
     for i in "${left[@]}"; do say "   LEFT: $i"; done
     [ "$mode" != cleanup ] || summary="cleanup: stopped after ${n:-0} records and ${z:-0} zones deleted; run it again once the refusal has ended"
     local list="nothing listed"
     [ "${#left[@]}" = 0 ] || { list="$(printf '%s, ' "${left[@]}")"; list="${list%, }"; }
-    leftover="; stopped by a rate refusal; left for removal by hand: $list"
+    leftover+="; stopped by a rate refusal; left for removal by hand: $list"
   elif [ -n "$newzone" ]; then
-    leftover="; THE THROWAWAY ZONE $newname (id $newzone) WAS NOT DELETED"
+    leftover+="; THE THROWAWAY ZONE $newname (id $newzone) WAS NOT DELETED"
   fi
   if [ -z "$newzone" ] && [ "$zone_pending" = 1 ]; then
     say "   MAY EXIST: $newname (delete it by hand)"
@@ -284,9 +343,10 @@ cleanup)
   # The prefix is one label of [a-z0-9-] (checked above): it holds no regex metacharacter, and `-`
   # is literal outside brackets. A name matches only with the exact label of a probe run.
   say "# cleanup mode: records whose name holds the label $prefix-p050-<8 hex digits> (DS first), and zones named exactly $prefix-p050-<8 hex digits>.com"
-  found="$(records_matching "^$prefix-p050-[0-9a-f]{8}\$" | sort -k3,3 -r)"
+  found="$(records_matching "^$prefix-p050-[0-9a-f]{8}\$")" \
+    || { rate_refused && exit 3; say "   THE RECORD LISTING FAILED: no record deleted"; found=""; }
   n=0
-  # DS sorts before NS in reverse order of the type; a DS goes before the NS set it needs.
+  # Every DS goes first: a DS goes before the NS set it needs.
   while read -r id name type; do
     [ -n "$id" ] || continue
     req DELETE "/zones/$zid/dns_records/$id"
@@ -310,14 +370,15 @@ kept)
   e23=""; for _ in $(seq 1 23); do e23+="é"; done
   x300="$(printf 'x%.0s' $(seq 1 300))"
   i=0
-  while IFS='|' read -r what content; do
-    [ -n "$what" ] || continue
+  # `form` and `content`, never `what`: that array pairs each id with its name for the cleanup.
+  while IFS='|' read -r form content; do
+    [ -n "$form" ] || continue
     i=$((i + 1)); name="k$i.$label.$zone"
     content="${content//@E127@/$e127}"; content="${content//@E23@/$e23}"; content="${content//@X300@/$x300}"
     create "$(jq -cn --arg n "$name" --arg c "$content" '{type:"TXT", name:$n, content:$c, ttl:60}')"
-    say ""; say "k$i $what: sent content $(jq -cn --arg c "$content" '$c' | cut -c1-200)"
+    say ""; say "k$i $form: sent content $(jq -cn --arg c "$content" '$c' | cut -c1-200)"
     if [ -z "$id" ]; then
-      say "   REFUSED $status: $(errs)"
+      [ "$outcome" = lost ] && say "   NO CLEAR ANSWER $status: $(errs)" || say "   REFUSED $status: $(errs)"
       continue
     fi
     say "   CREATED $status: content $(jq -c '.result.content' <<<"$body" | cut -c1-1200)"
@@ -335,7 +396,7 @@ two quoted strings with no space between|"a""b"
 UTF-8 text in two strings of 254 and 46 octets|"@E127@" "@E23@"
 unquoted content of 300 octets|@X300@
 FORMS
-  summary="kept: $created of $i forms accepted, $refused refused; per form above"
+  summary="kept: $created of $i forms accepted, $refused refused, $lost without a clear answer; per form above"
   ;;
 
 ds)
@@ -363,7 +424,7 @@ ds)
     served "deleg.$label.$zone" NS "+authority"
     summary="ds: DS without NS refused or taken (above); DS at a delegation created, read, listed and served"
   else
-    summary="ds: DS at a delegation refused (above)"
+    summary="ds: DS at a delegation $([ "$outcome" = lost ] && echo "got no clear answer" || echo refused) (above)"
   fi
   ;;
 

@@ -6,10 +6,10 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, the TXT value
 //! operations for any TXT value (they travel as wire-format RDATA, one RR per message), and the
-//! record-level `get`, `set` and `delete` for every type with a type code and a wire form
-//! (design sections 2.5 and 11.2), TXT also in the kept reading, the apex NS rrset under
-//! `Expect::Matches`, the SOA through `get_soa` and `update_soa`, and the listing of a zone's
-//! records by zone transfer (AXFR, RFC 5936). The protocol has no listing of zones, so `list_zones` is false.
+//! record-level `get`, `set` and `delete` for every type with a type code and a wire form (design
+//! sections 2.5 and 11.2), TXT also in the kept reading, the apex NS rrset under `Expect::Matches`,
+//! the SOA through `get_soa` and `update_soa`, and the listing of a zone's records by zone transfer
+//! (AXFR, RFC 5936). The protocol has no listing of zones, so `list_zones` is false.
 
 use crate::id::ProviderId;
 use crate::meta::{

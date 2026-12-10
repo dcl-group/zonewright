@@ -984,6 +984,7 @@ async fn live_gcore_record_round_trip() {
                 .unwrap();
             assert!(read.same_records(&second), "{read:?}");
             assert_eq!(read.ttl(), first.ttl(), "{read:?}");
+            common::live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
                 SetOutcome::Unchanged
@@ -1790,6 +1791,7 @@ async fn assumptions_steps(
             continue;
         }
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let repeat = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -2102,6 +2104,7 @@ async fn assumptions_steps(
         )
         .unwrap();
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: {what} through set_rrset: {:?}, sent {}",
@@ -2114,6 +2117,7 @@ async fn assumptions_steps(
             format!("{what} was not refused by set_rrset before a write"),
         );
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client
             .add_txt_value(&zone, &refused_name, &value, secs(LIVE_TTL))
             .await;
@@ -2178,6 +2182,7 @@ async fn assumptions_steps(
     ];
     for (what, set) in &refusals {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: {what} through set_rrset: {:?}, sent {}",
@@ -2874,6 +2879,7 @@ async fn live_gcore_foreign_sets() {
                 );
                 common::live::stop_if_rate_refused(TEST);
                 let replaced = client.set_rrset(&zone, &set, Expect::Any).await;
+                common::live::stop_if_rate_refused(TEST);
                 let deleted = client
                     .delete_rrset(&zone, &name, RecordType::TXT, Expect::Any)
                     .await;
@@ -3115,6 +3121,7 @@ async fn live_gcore_zone_states() {
             assert_eq!(listed.ok(), Some(true));
             assert!(matches!(read, Ok(Some(_))), "{read:?}");
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let written = client.set_rrset(&zone, &set, Expect::Any).await;
             eprintln!(
                 "live: {TEST}: disabled: a write: {written:?}, sent {}",
@@ -3134,6 +3141,7 @@ async fn live_gcore_zone_states() {
             let listing = client.list_rrsets(&zone).await;
             eprintln!("live: {TEST}: secondary: the record listing: {listing:?}");
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let written = client.set_rrset(&zone, &set, Expect::Any).await;
             eprintln!(
                 "live: {TEST}: secondary: a write: {written:?}, sent {}",

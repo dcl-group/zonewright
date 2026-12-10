@@ -204,9 +204,6 @@ impl TxtDialect {
     /// data.
     ///
     /// [`TxtBoundaries::Kept`]: crate::TxtBoundaries::Kept
-    // Used through `RecordData::from_provider_kept`, the extension point of the kept clients,
-    // which no client uses in this version yet.
-    #[allow(dead_code)]
     pub(crate) fn read_strings(self, text: &str) -> Option<CharacterStrings> {
         match self {
             TxtDialect::Presentation => CharacterStrings::parse_as(text, Reading::Provider).ok(),

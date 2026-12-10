@@ -5867,6 +5867,7 @@ async fn live_selectel_v2_add_and_remove() {
             assert_eq!(added.unwrap(), AddOutcome::Appended);
             served(&name, vec![data(a), data(b)]).await;
             let mark = common::live::log().mark();
+            common::live::stop_if_rate_refused(TEST);
             let added = client.add_txt_value(&zone, &name, b, None).await;
             eprintln!(
                 "live: {TEST}: add b again: {added:?}, sent {}",
@@ -5880,6 +5881,7 @@ async fn live_selectel_v2_add_and_remove() {
             assert_eq!(removed.unwrap(), RemoveOutcome::Removed);
             served(&name, vec![data(b)]).await;
             let mark = common::live::log().mark();
+            common::live::stop_if_rate_refused(TEST);
             let removed = client.remove_txt_value(&zone, &name, a).await;
             eprintln!(
                 "live: {TEST}: remove a again: {removed:?}, sent {}",
@@ -6081,6 +6083,7 @@ async fn live_selectel_v2_record_round_trip() {
                     "{read:?}"
                 );
                 let mark = common::live::log().mark();
+                common::live::stop_if_rate_refused(TEST);
                 let repeat = client.set_rrset(&zone, set, Expect::Any).await;
                 eprintln!(
                     "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -6144,6 +6147,7 @@ async fn live_selectel_v2_record_round_trip() {
                 a_set.ttl(),
                 "the replacement did not keep the TTL"
             );
+            common::live::stop_if_rate_refused(TEST);
             let e = client
                 .set_rrset(&zone, &a_set, Expect::Matches(&a_set))
                 .await
@@ -7599,6 +7603,7 @@ async fn assumptions_steps(
             continue;
         }
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let repeat = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -7844,6 +7849,7 @@ async fn assumptions_steps(
     // 7. What the client refuses before any write request.
     for (what, set, kind) in &refusals {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: refusal of {what} ({} {}): {:?}, sent {}",
@@ -7875,6 +7881,7 @@ async fn assumptions_steps(
                 format!("add value {index} at {value_name}: {added:?}"),
             );
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let again = client.add_txt_value(&zone, &value_name, value, None).await;
             note(
                 matches!(again, Ok(AddOutcome::AlreadyPresent)) && !requests.wrote(mark),

@@ -30,14 +30,18 @@
 //!
 //! ```text
 //! impl SoaBackend for MyClient {
-//!     type SoaContext = ZoneId;                                    // what the read hands the write
-//!     async fn read_soa(&self, zone) -> Result<(SoaFields, ZoneId), Error>   // GET the SOA
-//!     async fn write_soa(&self, zone, ctx, current, target, update)          // PUT / PATCH / change
-//!     fn check_soa(&self, zone, update) -> Result<(), Error>      // optional: documented bounds
+//!     type SoaContext = ZoneId;                                  // what the read hands the write
+//!     async fn read_soa(&self, zone) -> Result<(SoaFields, ZoneId), Error> // GET the SOA
+//!     async fn write_soa(&self, zone, ctx, current, target, update)        // PUT / PATCH / change
+//!     fn check_soa(&self, zone, update) -> Result<(), Error>    // optional: documented bounds
 //! }
 //! impl Provider for MyClient {
-//!     async fn get_soa(..)    { Call::get_soa(zone).observe(self, || soa::get_soa(self, zone)).await }
-//!     async fn update_soa(..) { Call::update_soa(zone).observe(self, || soa::update_soa(self, zone, update)).await }
+//!     async fn get_soa(..) {
+//!         Call::get_soa(zone).observe(self, || soa::get_soa(self, zone)).await
+//!     }
+//!     async fn update_soa(..) {
+//!         Call::update_soa(zone).observe(self, || soa::update_soa(self, zone, update)).await
+//!     }
 //! }
 //! ```
 

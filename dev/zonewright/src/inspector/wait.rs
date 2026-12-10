@@ -644,6 +644,12 @@ impl<T: Transport> Engine<T> {
             if let Err(stopped) = stop::point(at::ROUND) {
                 return Err(stopped_wait(&stopped, last));
             }
+            if until.is_some_and(|at| at <= Instant::now())
+                && let Some(mut report) = last
+            {
+                report.deadline_reached = true;
+                return Err(InspectorError::Timeout { report });
+            }
             rounds = rounds.saturating_add(1);
             let answers = self.round(servers, source, &asks, until).await;
             let elapsed = start.elapsed();
@@ -2392,7 +2398,7 @@ mod tests {
         assert_eq!(observed[0].1, vec![Answer::ServFail]);
         assert_eq!(e.transport.total_calls(), 2);
 
-        // A SERVFAIL that arrives at the deadline sends no repeat at all.
+        // A reply still pending at the deadline times out without a repeat.
         e.transport.calls.lock().unwrap().clear();
         let started = Instant::now();
         let until = Some(started + Duration::from_millis(1200));
@@ -2401,7 +2407,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(started.elapsed(), Duration::from_millis(1200));
-        assert_eq!(observed[0].1, vec![Answer::ServFail]);
+        assert_eq!(observed[0].1, vec![Answer::Timeout]);
         assert_eq!(e.transport.total_calls(), 1);
     }
 

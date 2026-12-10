@@ -45,9 +45,9 @@ use super::config::{self, AzureDnsConfig, AzureDnsCredentials};
 ///
 /// The NS record set at the zone apex is written under `Expect::Matches` only, and must keep the
 /// name servers Azure DNS assigned to the zone (the zone's `nameServers`, read by the write after
-/// the read of the set and before the `PUT`): a set without them is refused before the write. The crate does not compare the set with the
-/// parent zone's delegation: a wrong set can make the zone unreachable. The SOA is read and
-/// changed by `get_soa` and `update_soa`.
+/// the read of the set and before the `PUT`): a set without them is refused before the write. The
+/// crate does not compare the set with the parent zone's delegation: a wrong set can make the zone
+/// unreachable. The SOA is read and changed by `get_soa` and `update_soa`.
 ///
 /// Azure Resource Manager throttles with `429` and `Retry-After`; it also answers `429` when
 /// another operation holds the resource (`RetryableErrorDueToAnotherOperation`). A read is

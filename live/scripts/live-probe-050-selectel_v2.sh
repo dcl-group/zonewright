@@ -17,8 +17,11 @@
 # Variables come from $ZW_LIVE_ENV (default ~/.env, mode 600): ZONEWRIGHT_LIVE_SELECTEL_V2_SETTINGS,
 # _CREDENTIALS, _ZONE and _PREFIX. Every name is below one label `<prefix>-p050-<8 hex digits>` of
 # the zone, never at the zone itself; what a run creates is deleted by the ID the create answered,
-# also when the run stops, and what is left under the label is printed. After a rate refusal (429)
-# nothing more is sent, not even the cleanup: the log lists what is left for removal by hand. The
+# also when the run stops, and what is left under the label is printed. An rrset whose create got
+# no clear answer is looked up at the end by its exact name and type and deleted by the ID found
+# (`MAY EXIST` in the log when the lookup cannot tell; a failed listing of the label reads as
+# `CANNOT TELL`, never as nothing). After a rate refusal (429) nothing more is sent, not even the
+# cleanup: the log lists what is left for removal by hand. The
 # log (in $ZW_LIVE_LOGS, default live-logs/) holds zone names and provider answers, never the
 # password or the token.
 #
@@ -164,9 +167,13 @@ zid="$(jq -r --arg z "$zone." '.result[]? | select(.name==$z) | .id' <<<"$body" 
 [ -n "$zid" ] || die "the zone $zone is not in the project's zone listing"
 
 ids=()
-names=()   # "name type" of each rrset in `ids`, for a list of what is left by hand
+names=()   # "name type" of each rrset in `ids`, for a list of what is left by hand; the ID of a
+           # create that got no clear answer is `?`, and the cleanup looks it up by name and type
 created=0
 refused=0
+lost=0
+inflight=""   # "name type" of a create sent and not yet settled (its answer may never come)
+may=()     # "name type" of each create whose answer was lost and whose lookup could not tell
 managed_uuid="5d3c1e2a-7b4f-4c1d-9a8e-0f1e2d3c4b5a"
 
 # del_id <id>: deletes one rrset; an rrset the provider marks as managed needs the header.
@@ -178,48 +185,93 @@ del_id() {
   esac
 }
 
-# The rrsets whose name holds a label below the zone that matches the regex $1 as a whole
-# (`^...$`), as `id name type` lines.
-matching() {
+# listed <jq filter on one rrset>: the rrsets of the zone, every page, for which the filter holds,
+# as `id name type` lines. Returns 1, with nothing on stdout, when a page cannot be read (a
+# failed or malformed listing, or a rate refusal): a failed listing never reads as "nothing".
+listed() {
   local offset=0 out="" page
   while :; do
-    req GET "/zones/$zid/rrset?limit=1000&offset=$offset" >/dev/null || break
-    page="$(jq -r --arg re "$1" --arg z "${zone,,}" '
+    req GET "/zones/$zid/rrset?limit=1000&offset=$offset" >/dev/null || return 1
+    [ "$status" = 200 ] && [ "$(jq -r '.result | type' <<<"$body" 2>/dev/null)" = array ] || return 1
+    page="$(jq -r --arg z "${zone,,}" '
       def labels: ascii_downcase | rtrimstr(".") | if . == $z then [] else rtrimstr("." + $z) | split(".") end;
-      .result[]? | select(.name | labels | any(test($re))) | "\(.id) \(.name) \(.type)"' <<<"$body" 2>/dev/null)"
+      .result[] | select('"$1"') | "\(.id) \(.name) \(.type)"' <<<"$body" 2>/dev/null)" || return 1
     out+="$page"$'\n'
     [ "$(jq -r '.next_offset // 0' <<<"$body" 2>/dev/null)" -gt 0 ] 2>/dev/null || break
     offset="$(jq -r '.next_offset' <<<"$body")"
   done
   sed '/^$/d' <<<"$out"
 }
+# The rrsets whose name holds a label below the zone that matches the regex $1 as a whole
+# (`^...$`), as `id name type` lines; returns 1 as `listed` does.
+matching() { RE="$1" listed '.name | labels | any(test($ENV.RE))'; }
+
+# find_lost <name> <type>: after a create that got no clear answer, the rrsets of exactly that
+# name and type in the listing. They are below this run's own label, so every one is this run's:
+# each is deleted by its ID. Returns 1 when the lookup cannot tell (a failed listing, or a rate
+# refusal).
+find_lost() {
+  local found fid
+  say "   the create of $1 $2 got no clear answer: looked up by its exact name and type"
+  found="$(N="${1,,}" T="$2" listed '(.name | ascii_downcase) == $ENV.N and .type == $ENV.T')" || return 1
+  rate_refused && return 1
+  if [ -z "$found" ]; then say "   none of that name and type: the create was not applied"; return 0; fi
+  for fid in $(cut -d' ' -f1 <<<"$found"); do
+    say "   found $fid"
+    del_id "$fid" || return 1
+  done
+}
 
 cleanup() {
   exiting=1
-  local id i k=0 left="" byhand=() list
+  local id i k=0 left="" byhand=() list maylist=""
   if [ "$mode" = cleanup ]; then
     rate_refused && say "summary: cleanup: stopped by a rate refusal after ${n:-0} rrsets deleted; run it again once the refusal has ended"
     rm -rf "$ratedir"
     return
   fi
+  # A create sent and not settled: interrupted before its answer, or after it but before it was
+  # recorded. A 429 created nothing.
+  if [ -n "$inflight" ] && [ "$status" != 429 ]; then ids+=("?"); names+=("$inflight"); fi
+  inflight=""
   if ! rate_refused; then
-    say ""; say "# cleanup: delete by the ID each create answered"
-    for id in "${ids[@]}"; do del_id "$id" || break; k=$((k + 1)); done
+    say ""; say "# cleanup: delete by the ID each create answered (a create without an answer: by the ID its lookup finds)"
+    for id in "${ids[@]}"; do
+      if [ "$id" = "?" ]; then
+        if ! find_lost ${names[$k]}; then
+          rate_refused && break
+          may+=("${names[$k]}")
+        fi
+      else
+        del_id "$id" || break
+      fi
+      k=$((k + 1))
+    done
     ids=("${ids[@]:k}"); names=("${names[@]:k}")
   fi
   if ! rate_refused; then
-    left="$(matching "^$L\$" | cut -d' ' -f2- | tr '\n' ',')"
-    rate_refused || say "   left under $L: ${left:-nothing}"
+    if left="$(matching "^$L\$")"; then
+      left="$(cut -d' ' -f2- <<<"$left" | sed '/^$/d' | tr '\n' ',')"; left="${left:-nothing}"
+    else
+      left="CANNOT TELL, the listing failed"
+    fi
+    rate_refused || say "   left under $L: $left"
   fi
+  for i in "${may[@]}"; do
+    say "   MAY EXIST: $i (its create got no clear answer and the lookup could not tell; delete it by hand)"
+    maylist+="; MAY EXIST: $i (delete it by hand)"
+  done
   if rate_refused; then
     say ""; say "# STOPPED BY A RATE REFUSAL: nothing more is sent; remove by hand once the refusal has ended:"
-    for ((i = 0; i < ${#ids[@]}; i++)); do byhand+=("${names[$i]} id ${ids[$i]}"); done
+    for ((i = 0; i < ${#ids[@]}; i++)); do
+      if [ "${ids[$i]}" = "?" ]; then byhand+=("MAY EXIST ${names[$i]} (its create got no clear answer)"); else byhand+=("${names[$i]} id ${ids[$i]}"); fi
+    done
     for i in "${byhand[@]}"; do say "   LEFT: $i"; done
     list="nothing listed"
     [ "${#byhand[@]}" = 0 ] || { list="$(printf '%s, ' "${byhand[@]}")"; list="${list%, }"; }
-    say "summary: $mode: created $created, refused $refused; stopped by a rate refusal; left for removal by hand: $list"
+    say "summary: $mode: created $created, refused $refused, $lost without a clear answer$maylist; stopped by a rate refusal; left for removal by hand: $list"
   else
-    say "summary: $mode: created $created, refused $refused, left under the label: ${left:-none}"
+    say "summary: $mode: created $created, refused $refused, $lost without a clear answer, left under the label: $left$maylist"
   fi
   rm -rf "$ratedir"
 }
@@ -229,7 +281,8 @@ if [ "$mode" = cleanup ]; then
   # The prefix is one label of [a-z0-9-] (checked above): it holds no regex metacharacter, and `-`
   # is literal outside brackets. A name matches only with the exact label of a probe run.
   say ""; say "# cleanup mode: every rrset whose name holds the label $prefix-p050-<8 hex digits>"
-  found="$(matching "^$prefix-p050-[0-9a-f]{8}\$")"
+  found="$(matching "^$prefix-p050-[0-9a-f]{8}\$")" \
+    || { rate_refused && exit 3; say "   THE RRSET LISTING FAILED: no rrset deleted"; found=""; }
   rate_refused && exit 3
   n=0
   while read -r id name type; do
@@ -237,9 +290,13 @@ if [ "$mode" = cleanup ]; then
     say "   deleting $name $type"
     del_id "$id"; n=$((n + 1))
   done <<<"$found"
-  left="$(matching "^$prefix-p050-[0-9a-f]{8}\$" | cut -d' ' -f2- | tr '\n' ',')"
+  if left="$(matching "^$prefix-p050-[0-9a-f]{8}\$")"; then
+    left="$(cut -d' ' -f2- <<<"$left" | sed '/^$/d' | tr '\n' ',')"; left="${left:-nothing}"
+  else
+    rate_refused && exit 3; left="CANNOT TELL, the listing failed"
+  fi
   rate_refused && exit 3
-  say "summary: cleanup: $n rrsets deleted; left: ${left:-nothing}"
+  say "summary: cleanup: $n rrsets deleted; left: $left"
   exit 0
 fi
 
@@ -247,17 +304,25 @@ mk() { # <relative name> <content>...: one TXT rrset, TTL 60; its ID kept for th
   local n="$1"; shift
   local recs; recs="$(jq -cn '$ARGS.positional | map({content:., disabled:false})' --args "$@")"
   local fqdn="$n.$L.$zone."
+  # The name and type are recorded before the request: a create whose answer is lost (none, a
+  # timeout, a 5xx, or the run interrupted) goes to `ids` as `?` for the cleanup's lookup. A 4xx
+  # created nothing.
+  rate_refused && exit 3
+  inflight="$fqdn TXT"; status=""
   req POST "/zones/$zid/rrset" "$(jq -cn --arg n "$fqdn" --argjson r "$recs" '{name:$n,type:"TXT",ttl:60,records:$r}')"
   local id; id="$(jq -r '.id // empty' <<<"$body" 2>/dev/null)"
   if [ -n "$id" ]; then
-    ids+=("$id"); names+=("$fqdn TXT"); created=$((created + 1))
+    ids+=("$id"); names+=("$fqdn TXT"); created=$((created + 1)); inflight=""
     say "   CREATED $n: stored records $(jq -c '[.records[].content]' <<<"$body" | cut -c1-900)"
     req GET "/zones/$zid/rrset/$id"
     say "   READ BY ID $n: $(jq -c '[.records[].content]' <<<"$body" | cut -c1-900)"
     made+=("$n")
-  else
-    refused=$((refused + 1))
+  elif [[ "$status" == 4[0-9][0-9] ]]; then
+    refused=$((refused + 1)); inflight=""
     say "   REFUSED $n: $status $(jq -c '.' <<<"$body" 2>/dev/null | cut -c1-500)"
+  else
+    ids+=("?"); names+=("$fqdn TXT"); lost=$((lost + 1)); inflight=""
+    say "   NO CLEAR ANSWER $n: $status $(jq -c '.' <<<"$body" 2>/dev/null | cut -c1-500); looked up by its exact name and type at exit"
   fi
 }
 

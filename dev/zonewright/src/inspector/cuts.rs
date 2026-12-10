@@ -100,6 +100,7 @@ struct Stored {
     id: u64,
     basis: Instant,
     source: IpAddr,
+    learned: Instant,
     /// The first instant at which the cut is no longer used.
     expires: Instant,
 }
@@ -113,6 +114,7 @@ impl Stored {
         id: u64,
         basis: Instant,
         source: IpAddr,
+        learned: Instant,
         expires: Instant,
     ) -> Option<Stored> {
         let Delegation {
@@ -134,6 +136,7 @@ impl Stored {
             id,
             basis,
             source,
+            learned,
             expires,
         })
     }
@@ -194,6 +197,8 @@ struct Table {
     limit: usize,
     /// The identity of the next cut stored.
     next: u64,
+    /// Advances when an unusable root answer invalidates a top-level domain.
+    invalidations: u64,
 }
 
 impl Default for CutMemory {
@@ -210,6 +215,7 @@ impl CutMemory {
                 cuts: HashMap::new(),
                 limit,
                 next: 0,
+                invalidations: 0,
             }),
             #[cfg(test)]
             audit: Mutex::new(Audit::default()),
@@ -228,12 +234,32 @@ impl CutMemory {
     ///
     /// When the table is full, expired cuts are dropped first, and then the cut that expires
     /// first, unless the new one would expire even sooner: then it is not stored.
+    #[cfg(test)]
     pub(crate) fn remember(
         &self,
         zone: &[u8],
         delegation: Delegation,
         source: IpAddr,
         lifetime: Lifetime,
+    ) -> Option<u64> {
+        self.remember_if_current(zone, delegation, source, lifetime, self.generation())
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .invalidations
+    }
+
+    /// Publishes a referral if no root invalidation intervened after the discovery learned it.
+    pub(crate) fn remember_if_current(
+        &self,
+        zone: &[u8],
+        delegation: Delegation,
+        source: IpAddr,
+        lifetime: Lifetime,
+        generation: u64,
     ) -> Option<u64> {
         let Lifetime {
             learned,
@@ -255,7 +281,15 @@ impl CutMemory {
             return None;
         }
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-        if table.limit == 0 {
+        if table.limit == 0 || table.invalidations != generation {
+            return None;
+        }
+        // A slower discovery can publish an earlier referral after a faster discovery.
+        if table
+            .cuts
+            .get(zone)
+            .is_some_and(|cut| cut.learned > learned)
+        {
             return None;
         }
         if !table.cuts.contains_key(zone) && table.cuts.len() >= table.limit {
@@ -277,7 +311,7 @@ impl CutMemory {
         }
         let id = table.next;
         table.next = table.next.wrapping_add(1);
-        let stored = Stored::pack(delegation, id, basis.min(learned), source, expires)?;
+        let stored = Stored::pack(delegation, id, basis.min(learned), source, learned, expires)?;
         table.cuts.insert(zone.to_vec(), stored);
         Some(id)
     }
@@ -340,6 +374,7 @@ impl CutMemory {
     /// root address unlike a root server in a discovery that had `tld` from the root.
     pub(crate) fn forget_under(&self, tld: &[u8]) {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        table.invalidations = table.invalidations.wrapping_add(1);
         table
             .cuts
             .retain(|zone, _| !super::iterative::is_within(zone, tld));

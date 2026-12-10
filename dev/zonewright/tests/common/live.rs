@@ -81,7 +81,9 @@ pub fn note(e: &Error) {
 /// Whether the provider refused a request of this live run for its rate: a `429` in the request
 /// log, or a refusal noted by [`note`] (the `settle` helpers note every error of a write). From
 /// then on the run sends nothing more, not even its cleanup (`TESTING_PROVIDERS.md`, section 4,
-/// rule 5). Always false in a mock-backed run.
+/// rule 5). A `429` the transport repeated until the request succeeded counts as well: the log
+/// holds the refused attempt, and the run stops before its next write all the same. Always false
+/// in a mock-backed run.
 pub fn rate_refused() -> bool {
     let Some(log) = LOG.get() else {
         return false;
@@ -965,12 +967,14 @@ pub async fn probes(id: ProviderId) {
             for set in &typed {
                 let rtype = set.rtype();
                 let mark = log.mark();
+                stop_if_rate_refused("probes");
                 let outcome = create_probe(&client, &zone, set).await;
                 eprintln!("live: probes: a create of {rtype} gave {outcome:?}");
                 for sent in log.since(mark) {
                     eprintln!("live: probes: {rtype} sent {sent:?}");
                 }
                 assert_eq!(outcome.unwrap(), SetOutcome::Created);
+                stop_if_rate_refused("probes");
                 let read = client.get_rrset(&zone, set.name(), rtype).await.unwrap();
                 eprintln!("live: probes: {rtype} reads back as {read:?}");
                 let read = read.unwrap();
@@ -986,6 +990,7 @@ pub async fn probes(id: ProviderId) {
                 )
                 .unwrap();
                 let mark = log.mark();
+                stop_if_rate_refused("probes");
                 let outcome = create_probe(&client, &zone, &set).await;
                 eprintln!("live: probes: a create with TTL {secs} gave {outcome:?}");
                 for sent in log.since(mark) {
@@ -993,6 +998,7 @@ pub async fn probes(id: ProviderId) {
                 }
                 match outcome {
                     Ok(SetOutcome::Created) => {
+                        stop_if_rate_refused("probes");
                         let read = client.get_rrset(&zone, name, RecordType::A).await.unwrap();
                         eprintln!(
                             "live: probes: written with TTL {secs}, read back with TTL {:?}",
@@ -1322,6 +1328,7 @@ pub async fn kept_txt(
     ) {
         return failed;
     }
+    stop_if_rate_refused(test);
     let read = kept_read().await.inspect_err(note);
     eprintln!("live: {test}: kept TXT: read {name}: {read:?}");
     let Ok(Some(read)) = read else {

@@ -4887,6 +4887,7 @@ async fn assumptions_steps(
     }
     for (what, refused, expect) in refusals {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, &refused, expect).await;
         eprintln!(
             "live: {TEST}: refuse {what}: {:?}, sent {}",
@@ -4925,6 +4926,7 @@ async fn assumptions_steps(
             continue;
         }
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.delete_rrset(&zone, name, rtype, expect).await;
         eprintln!(
             "live: {TEST}: refuse {what}: {:?}, sent {}",
@@ -4998,6 +5000,7 @@ async fn assumptions_steps(
         ),
     ] {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.add_txt_value(&zone, name, &value, value_ttl).await;
         eprintln!(
             "live: {TEST}: refuse through add_txt_value {what}: {:?}, sent {}",

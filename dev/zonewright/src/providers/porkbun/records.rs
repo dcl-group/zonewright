@@ -211,19 +211,21 @@
 //! content created, read by identifier, listed, and asked at every name server of the zone):
 //! `"a" "" "b"` was taken, listed as sent and served as the strings `a`, ``, `b`; three quoted
 //! strings of 255 octets were taken, listed as sent and served as three; `"a""b"` was taken and
-//! listed verbatim and served as the strings `a`, `b`. So an empty quoted string between two
-//! others is a string, written and read; two quoted strings with nothing between them are two
-//! strings (the client writes one space between strings, so it never sends that spelling). Read
-//! as non-canonical data: a bare word over 255 octets in quoted content, whose serving was not
-//! observed, and an empty quoted string first or last (not tried).
+//! listed verbatim and served as the strings `a`, `b`. So the empty quoted string of
+//! `"a" "" "b"` is a string, written and read; two quoted strings with nothing between them are
+//! two strings (the client writes one space between strings, so it never sends that spelling).
+//! Read as non-canonical data: a bare word over 255 octets in quoted content, whose serving was
+//! not observed, and an empty quoted string in any other form (first, last, two in a row, beside
+//! a bare word, or with more strings around it after splitting), which the client does not
+//! write and no probe tried (decision 149 (7)).
 //!
 //! Refused with `Error::InvalidInput` after the read and before any write ([`sendable_txt_data`]):
 //! a record with an empty string in any form but `"a" "" "b"` (decision 149 (7)): first or last,
-//! alone or beside others, two in a row, or more strings around it. Empty content and `""` were refused (observed on 2026-12-07); an empty string first
-//! or last beside others was not tried. Refused after the read and before any write as well
-//! ([`two_cuts_of_one_value`]): a set in which a record to be created or changed holds the joined
-//! value of another record of the set in other strings (`"ab"` and `"a" "b"`), since whether the
-//! provider takes such a pair was not observed.
+//! alone or beside others, two in a row, or more strings around it. Empty content and `""` were
+//! refused (observed on 2026-12-07); an empty string first or last beside others was not tried.
+//! Refused after the read and before any write as well ([`two_cuts_of_one_value`]): a set in which
+//! a record to be created or changed holds the joined value of another record of the set in other
+//! strings (`"ab"` and `"a" "b"`), since whether the provider takes such a pair was not observed.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -310,8 +312,8 @@ fn tokens(mut rest: &[u8]) -> Option<Vec<(Vec<u8>, bool)>> {
 
 /// The strings of TXT `content` as the provider's name servers serve them (module
 /// documentation, "TXT strings kept"); `None` for a form whose serving was not observed (an
-/// empty quoted string first or last, a bare word over 255 octets in quoted content) and for
-/// data longer than a TXT record holds.
+/// empty quoted string in any form but `"a" "" "b"`, the one the client writes; a bare word over
+/// 255 octets in quoted content) and for data longer than a TXT record holds.
 // Observed against the live API of Porkbun on 2026-12-07 (module documentation, "TXT content"):
 // `"part one" "part two"` served as two strings, `"a" b "c"` as three, a quoted string of 256
 // octets as 255 and 1, 300 octets unquoted as 255 and 45, 255 unquoted as one. On 2026-12-09:
@@ -322,18 +324,18 @@ pub(super) fn read_txt_strings(content: &str) -> Option<CharacterStrings> {
     let mut strings: Vec<Vec<u8>> = Vec::new();
     match tokens(content.as_bytes()).filter(|_| content.trim_start().starts_with('"')) {
         Some(tokens) => {
-            let last = tokens.len().saturating_sub(1);
-            for (index, (data, quoted)) in tokens.into_iter().enumerate() {
+            let all_quoted = tokens.iter().all(|(_, quoted)| *quoted);
+            for (data, quoted) in tokens {
                 if !quoted && data.len() > 255 {
                     return None;
                 }
                 if data.is_empty() {
-                    // An empty quoted string between two others is a string (observed); first
-                    // or last its serving was not observed.
-                    if index == 0 || index == last {
+                    // The observed form has only quoted strings. Its shape is checked after
+                    // any overlong strings have been split.
+                    if !all_quoted {
                         return None;
                     }
-                    strings.push(Vec::new());
+                    strings.push(data);
                     continue;
                 }
                 strings.extend(cut(&data));
@@ -343,6 +345,9 @@ pub(super) fn read_txt_strings(content: &str) -> Option<CharacterStrings> {
             let (data, _) = unescape(content.trim_matches(' ').as_bytes(), None);
             strings.extend(cut(&data));
         }
+    }
+    if !sendable_txt_strings(&strings) {
+        return None;
     }
     CharacterStrings::new(strings).ok()
 }
@@ -401,10 +406,15 @@ pub(super) fn sendable_txt(value: &Txt) -> bool {
 // "b"` was taken, listed as sent and served as three strings; an empty string first or last was
 // not tried, and empty content and `""` were refused (2026-12-07).
 fn sendable_txt_data(data: &RecordData) -> bool {
-    CharacterStrings::from_data(data).is_ok_and(|strings| match strings.strings() {
+    CharacterStrings::from_data(data).is_ok_and(|strings| sendable_txt_strings(strings.strings()))
+}
+
+/// The supported shapes after quoted strings have been split into DNS character-strings.
+fn sendable_txt_strings(strings: &[Vec<u8>]) -> bool {
+    match strings {
         [a, empty, b] if empty.is_empty() => !a.is_empty() && !b.is_empty(),
         strings => !strings.is_empty() && strings.iter().all(|s| !s.is_empty()),
-    })
+    }
 }
 
 /// The refusal of a TXT value the client does not send.
@@ -806,11 +816,11 @@ fn identifier(record: &Stored<Handle>) -> Result<u64, Error> {
         .ok_or_else(|| protocol("the provider lists the record without an identifier"))
 }
 
-/// Whether TXT content created or changed (`created`, `changed`) holds the joined value of
-/// another record of the set (`kept`, the others created or changed) in other strings (module
+/// Whether TXT content created or changed (`created`, `changed`) holds the joined value of another
+/// record of the set (`kept`, the others created or changed) in other strings (module
 /// documentation, "TXT strings kept"). The provider refuses a second record of the same content
-/// ([`same_content_twice`]); whether it takes two records of one joined value in different strings was not
-/// observed, and a plan it refused after its first create would be left half-applied.
+/// ([`same_content_twice`]); whether it takes two records of one joined value in different strings
+/// was not observed, and a plan it refused after its first create would be left half-applied.
 fn two_cuts_of_one_value(kept: &[String], created: &[String], changed: &[String]) -> bool {
     let staying: Vec<Option<Txt>> = kept.iter().map(|content| read_txt(content)).collect();
     let new: Vec<Option<Txt>> = created
@@ -1247,10 +1257,10 @@ mod tests {
     use crate::record::{RecordData, RecordType, TxtDialect};
 
     /// The kept reading of TXT content: where the content is zone-file text the core's provider
-    /// reading takes (`RecordData::from_provider_kept`), the client reads the same strings;
-    /// where the provider serves otherwise (bare words between quoted strings, cuts of 255,
-    /// `\999`, unquoted text, a quote that never closes), the client reads what it serves; forms whose serving was not observed read
-    /// as nothing.
+    /// reading takes (`RecordData::from_provider_kept`), the client reads the same strings; where
+    /// the provider serves otherwise (bare words between quoted strings, cuts of 255, `\999`,
+    /// unquoted text, a quote that never closes), the client reads what it serves; forms whose
+    /// serving was not observed read as nothing.
     #[test]
     fn kept_strings_follow_the_provider() {
         for content in [
@@ -1283,14 +1293,18 @@ mod tests {
         );
         assert_eq!(strings(r#""a\999b""#), Some(vec![vec![b'a', 231, b'b']]));
         assert_eq!(strings(r#""abc"#), Some(vec![b"\"abc".to_vec()]));
-        // An empty quoted string between two others is a string (observed on 2026-12-09);
-        // first or last it was not observed served.
+        // The empty quoted string of `"a" "" "b"` is a string (observed on 2026-12-09); in any
+        // other form it was not observed served.
         assert_eq!(
             strings(r#""a" "" "b""#),
             Some(vec![b"a".to_vec(), Vec::new(), b"b".to_vec()])
         );
         assert_eq!(strings(r#""" "x""#), None);
         assert_eq!(strings(r#""x" """#), None);
+        assert_eq!(strings(r#""a" "" "" "b""#), None);
+        assert_eq!(strings(r#""a" "" "b" "" "c""#), None);
+        assert_eq!(strings(r#""a" "b" "" "c""#), None);
+        assert_eq!(strings(r#""a" "" b"#), None);
         assert_eq!(strings(r#""""#), None);
         assert_eq!(
             strings(r#""a""b""#),

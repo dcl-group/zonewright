@@ -1612,6 +1612,7 @@ async fn live_acme_dns_record_round_trip() {
                     .map(drop),
             );
             unsupported("listing", client.list_rrsets(&zone).await.map(drop));
+            common::live::stop_if_rate_refused(TEST);
             unsupported(
                 "change of the TTL alone",
                 client
@@ -1627,6 +1628,7 @@ async fn live_acme_dns_record_round_trip() {
                     .await
                     .map(drop),
             );
+            common::live::stop_if_rate_refused(TEST);
             let outcome = client.add_txt_value(&zone, &name, &value, ttl).await;
             eprintln!("live: {TEST}: add with an explicit TTL: {outcome:?}");
             assert!(
@@ -2683,12 +2685,12 @@ mod over_dns {
     }
 }
 
-// ---- What is not offered -------------------------------------------------------------------------
+// ---- What is not offered ------------------------------------------------------------------------
 
-/// What acme-dns does not offer is `Unsupported` before any request (the API has `/update` only): the kept reading of
-/// TXT (with the part `TxtBoundariesKept` where the operation itself is offered), `get_soa`,
-/// `update_soa`, and a write of the NS rrset at the zone apex (with the part `ApexNs` where NS
-/// can be written, `UnsupportedRecordType` where it cannot).
+/// What acme-dns does not offer is `Unsupported` before any request (the API has `/update` only):
+/// the kept reading of TXT (with the part `TxtBoundariesKept` where the operation itself is
+/// offered), `get_soa`, `update_soa`, and a write of the NS rrset at the zone apex (with the part
+/// `ApexNs` where NS can be written, `UnsupportedRecordType` where it cannot).
 #[tokio::test]
 async fn acme_dns_extras_not_offered_send_nothing() {
     use zonewright::{Operation, OperationPart, TxtBoundaries};

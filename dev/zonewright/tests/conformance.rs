@@ -3302,13 +3302,13 @@ fn provider_test_files_define_the_required_tests() {
                 ));
             }
         }
-        // The shared checks these tests run, so that a test of the required name cannot check
-        // less: the kept reading tells `"a" "b"` from `"ab"` against the mock, and joined writes
-        // keep the strings of a record of several strings (`common/kept.rs`),
-        // and the apex steps are the one function of `common/apex.rs`, which the live test of
-        // the provider runs too (`common::live::apex`; reg.ru runs it in its delegated test
-        // zone through `common::live::apex_at`, the one exception of `TESTING_PROVIDERS.md`, section 14).
-        // RFC 2136 has no account to run a live apex test in: the local servers of
+        // The shared checks these tests run, so that a test of the required name cannot check less:
+        // the kept reading tells `"a" "b"` from `"ab"` against the mock, and joined writes keep the
+        // strings of a record of several strings (`common/kept.rs`), and the apex steps are the one
+        // function of `common/apex.rs`, which the live test of the provider runs too
+        // (`common::live::apex`; reg.ru runs it in its delegated test zone through
+        // `common::live::apex_at`, the one exception of `TESTING_PROVIDERS.md`, section 14). RFC
+        // 2136 has no account to run a live apex test in: the local servers of
         // `tests/rfc2136_servers.rs` run the same steps.
         let mut calls = Vec::new();
         if caps.keeps_txt_boundaries() {
@@ -3676,45 +3676,242 @@ const READ_CALLS: [&str; 7] = [
 ];
 
 /// What stops a body, or keeps a cleanup from sending, after a rate refusal: the check before a
-/// request, the cleanup's guard, and a file's own check of an answer (beget).
-const BODY_GUARDS: [&str; 3] = [
+/// request, the cleanup's guard, a file's own check of an answer (beget), and `body_ended`, which
+/// panics after a refusal before the cleanup sends.
+const BODY_GUARDS: [&str; 4] = [
     "stop_if_rate_refused(",
     "cleanup_may_send(",
     "stop_at_rate_refusal(",
+    "body_ended(",
 ];
 
-/// What follows a write that is expected to send nothing (a refusal before any request): a check
-/// of the requests it sent, or a helper that checks the refusal.
-const SENT_NOTHING: [&str; 11] = [
-    "is_empty()",
-    "requests()",
-    "== before",
-    "before any request",
-    "refused before",
-    ", before",
-    ", sent",
-    "(mark), 0",
-    "writes(mark)",
-    "refused(",
-    "unsupported(",
-];
+/// Whether `text` calls the function or closure `name`: `name(` with no character of an
+/// identifier and no `.` before it (a method of the same name is another function).
+fn calls_fn(text: &str, name: &str) -> bool {
+    let call = format!("{name}(");
+    text.match_indices(&call).any(|(at, _)| {
+        !text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+    })
+}
+
+/// The name a line binds with `let` (or `let mut`), and what it binds it to.
+fn binding(line: &str) -> Option<(&str, &str)> {
+    let rest = line.trim_start().strip_prefix("let ")?;
+    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+    let (name, value) = rest.split_once(" = ")?;
+    name.chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        .then_some((name, value))
+}
+
+/// How much a line opens parentheses and brackets: `(` and `[` count one up, `)` and `]` one
+/// down, outside the string literals that begin on the line.
+fn nesting(line: &str) -> isize {
+    let mut depth = 0;
+    let mut chars = line.chars();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (true, '\\') => {
+                chars.next();
+            }
+            (_, '"') => quoted = !quoted,
+            (false, '(' | '[') => depth += 1,
+            (false, ')' | ']') => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// How the first request of a call goes out after a rate refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sends {
+    /// A guard comes before it, or it goes through a `settle` helper, which guards itself before
+    /// it writes.
+    Guarded,
+    /// A write of a client method, with no guard of its own.
+    Writes,
+    /// A read, with no guard of its own.
+    Reads,
+}
+
+/// One request of a function: the line that awaits it, how it goes out, whether it (or anything
+/// the call sends) writes, and whether a guard ([`BODY_GUARDS`]) stands between the request
+/// before it and it.
+struct Request {
+    at: usize,
+    sends: Sends,
+    writes: bool,
+    guarded: bool,
+}
+
+/// The requests of the function at `at..=end`, in order. A request is a line with `.await` whose
+/// statement calls a client method ([`WRITE_CALLS`], [`READ_CALLS`]), a `settle` helper, a
+/// closure of the function whose body does one of these, or a function of the file in `callees`
+/// (with how its first request goes out and whether it writes). The first request of a function
+/// counts as guarded: its caller guards the call.
+fn requests_in(
+    lines: &[&str],
+    at: usize,
+    end: usize,
+    callees: &BTreeMap<&str, (Sends, bool)>,
+) -> Vec<Request> {
+    let calls = |text: &str, set: &[&str]| set.iter().any(|call| text.contains(call));
+    // The closures of the function that send: a body on the `let` line, or up to the line that
+    // closes it at the same indentation.
+    let mut closures: BTreeMap<&str, (Sends, bool)> = BTreeMap::new();
+    for i in at..=end {
+        let Some((name, value)) = binding(lines[i]) else {
+            continue;
+        };
+        let head = ["move ", "async ", "move "]
+            .iter()
+            .fold(value, |v, p| v.strip_prefix(p).unwrap_or(v));
+        if !head.starts_with('|') {
+            continue;
+        }
+        let indent = lines[i].len() - lines[i].trim_start().len();
+        let last = if lines[i].trim_end().ends_with(';') {
+            i
+        } else {
+            (i + 1..=end)
+                .find(|&k| {
+                    let l = lines[k];
+                    !l.trim().is_empty() && l.len() - l.trim_start().len() == indent
+                })
+                .unwrap_or(end)
+        };
+        let body = lines[i..=last].join(" ");
+        let kind = if body.contains("settle") {
+            Some((Sends::Guarded, true))
+        } else if calls(&body, &WRITE_CALLS) {
+            Some((Sends::Writes, true))
+        } else if calls(&body, &READ_CALLS) {
+            Some((Sends::Reads, false))
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            closures.insert(name, kind);
+        }
+    }
+    let mut found: Vec<Request> = Vec::new();
+    let mut statement = String::new();
+    let mut depth = 0_isize;
+    let mut guarded = true;
+    for (i, &line) in lines.iter().enumerate().take(end + 1).skip(at + 1) {
+        statement.push_str(line);
+        statement.push(' ');
+        if BODY_GUARDS.iter().any(|g| line.contains(g)) {
+            guarded = true;
+        }
+        depth = (depth + nesting(line)).max(0);
+        if !line.contains(".await") {
+            // A statement ends at a `;`, `{` or `}` outside any parentheses or brackets: a
+            // closure block passed as an argument stays in the call's statement.
+            let t = line.trim_end();
+            if depth == 0 && (t.ends_with(';') || t.ends_with('{') || t.ends_with('}')) {
+                statement.clear();
+            }
+            continue;
+        }
+        depth = 0;
+        // A closure shadows a function of the file of the same name.
+        let called: Vec<(Sends, bool)> = callees
+            .iter()
+            .filter(|(name, _)| !closures.contains_key(*name))
+            .chain(closures.iter())
+            .filter(|(name, _)| calls_fn(&statement, name))
+            .map(|(_, &kind)| kind)
+            .collect();
+        let writes_called = called.iter().any(|&(_, w)| w);
+        let kind = if statement.contains("settle") {
+            Some((Sends::Guarded, true))
+        } else if calls(&statement, &WRITE_CALLS) || called.iter().any(|k| k.0 == Sends::Writes) {
+            Some((Sends::Writes, true))
+        } else if called.iter().any(|k| k.0 == Sends::Guarded) {
+            Some((Sends::Guarded, writes_called))
+        } else if calls(&statement, &READ_CALLS) || !called.is_empty() {
+            Some((Sends::Reads, writes_called))
+        } else {
+            None
+        };
+        statement.clear();
+        let Some((sends, writes)) = kind else {
+            continue;
+        };
+        found.push(Request {
+            at: i,
+            sends,
+            writes,
+            guarded,
+        });
+        guarded = false;
+    }
+    found
+}
+
+/// Whether what follows a write that has no guard checks that this write sent nothing: a mark
+/// taken since the request before it (`let mark = log.mark();`, or `let before = requests();`
+/// where a closure counts the requests) and, after it, a check of that mark that counts every
+/// request, not only the writes: `since(mark).is_empty()`, a value bound to `since(mark)` and
+/// then `.is_empty()`, `.none(mark)`, or `requests()` compared with `before`. A check that only
+/// nothing was written (`wrote(mark)`, `writes(mark)`) does not count: the client's own read
+/// may still have been sent.
+fn checks_it_sent_nothing(since_before: &[&str], after: &[&str]) -> bool {
+    let Some(mark) = since_before.iter().rev().find_map(|line| {
+        binding(line)
+            .filter(|(_, value)| value.ends_with(".mark();") || *value == "requests();")
+            .map(|(name, _)| name)
+    }) else {
+        return false;
+    };
+    let after = after.join(" ");
+    let bound_since = after.split(';').any(|statement| {
+        binding(statement)
+            .filter(|(_, value)| value.contains(&format!("since({mark})")))
+            .is_some_and(|(name, _)| after.contains(&format!("{name}.is_empty()")))
+    });
+    bound_since
+        || after.contains(&format!("since({mark}).is_empty()"))
+        || after.contains(&format!(".none({mark})"))
+        || after.contains(&format!("requests(), {mark}"))
+        || after.contains(&format!("requests() == {mark}"))
+}
 
 /// Where the body of a live test, or a helper of `common/live.rs` and `common/apex.rs`, can send a
-/// request after a rate refusal inside the body, the shape the second review of 0.5.0 found
-/// (`TESTING_PROVIDERS.md`, section 4, rule 5; [`sends_after_a_rate_refusal`] reads what follows
-/// the body).
+/// request after a rate refusal inside the body (`TESTING_PROVIDERS.md`, section 4, rule 5;
+/// [`sends_after_a_rate_refusal`] reads what follows the body).
 ///
-/// - In the shared helpers (`shared`): every request that follows a write, through a `settle`
-///   helper or directly, has a guard ([`BODY_GUARDS`]) between the write and it, unless the
-///   direct write's result ends the body on an error (`.unwrap()`, `.unwrap_err()`, `.expect(`,
-///   `?`); a `settle` helper guards itself before it writes.
-/// - In the live tests of a file, and the functions of the file they call: a direct write has a
-///   guard since the request before it, unless its result ends the body on an error
-///   (`.unwrap()`, `.unwrap_err()`, `.expect(`, `?`) or what follows it checks that it sent
-///   nothing ([`SENT_NOTHING`]: a refusal before any request).
+/// A rate refusal is what `common::live::rate_refused` says: a `429` in the request log or a
+/// noted `RateLimited`. The transport repeats a request refused with `429` by itself
+/// (`src/http/retry.rs`), so an operation can succeed after a refusal that the log holds, and
+/// the run must stop all the same. A write whose error ends the body (`.unwrap()`, `?`)
+/// therefore needs its guard like any other.
 ///
-/// A request is a line with `.await` whose statement calls a client method ([`WRITE_CALLS`],
-/// [`READ_CALLS`]) or a `settle` helper.
+/// - Every direct write (a client method that writes, or a closure or function of the file whose
+///   first request is one) has a guard ([`BODY_GUARDS`]) since the request before it, unless a
+///   check of its own mark shows that it sent nothing ([`checks_it_sent_nothing`]: a refusal
+///   before any request). A `settle` helper guards itself before it writes.
+/// - In the shared helpers (`shared`), also every request that follows a write has a guard since
+///   that write, unless it goes through a `settle` helper. The mock twin of the apex test
+///   (documented as "The mock twin") never runs live and is not read.
+/// - In a test file, the live tests are read, the functions of the file they call, and the
+///   functions those call: two calls deep. A call of a function of the file is a request when the
+///   function sends, directly or through one more function of the file, and it goes out as that
+///   function's first request does ([`requests_in`]).
+///
+/// What a text scan cannot see, and the scan does not claim: a request through a function of
+/// another file (the shared helpers are read on their own), through a closure passed in as an
+/// argument, or deeper than two calls; a function's later requests at a call site (they are read
+/// in the function's own body when it is in reach); a statement whose parentheses a character
+/// literal or a string continued over lines unbalances; and whether a check of its own (the
+/// `go_on` of the reg.ru, VK Cloud and Yandex 360 steps, which sees a `RateLimited` error only)
+/// stops a body: only the guards count. A request repeated in a loop is seen once.
 fn requests_without_a_guard(text: &str, shared: bool) -> Vec<String> {
     let raw: Vec<&str> = text.lines().collect();
     let lines: Vec<&str> = raw
@@ -3722,8 +3919,11 @@ fn requests_without_a_guard(text: &str, shared: bool) -> Vec<String> {
         .map(|line| line.split("//").next().unwrap_or_default())
         .collect();
     let functions = functions(&raw, &lines);
-    let calls = |text: &str, set: &[&str]| set.iter().any(|call| text.contains(call));
-    let guard = |line: &str| BODY_GUARDS.iter().any(|g| line.contains(g));
+    let is_test = |attributes: &[&str]| {
+        attributes
+            .iter()
+            .any(|a| a.starts_with("#[test]") || a.starts_with("#[tokio::test"))
+    };
     let live: Vec<&str> = functions
         .iter()
         .filter(|(_, _, _, attributes)| {
@@ -3733,90 +3933,95 @@ fn requests_without_a_guard(text: &str, shared: bool) -> Vec<String> {
         })
         .map(|(_, name, _, _)| *name)
         .collect();
-    let is_test = |attributes: &[&str]| {
-        attributes
+    // How the functions of the file send, as seen from a call: two passes, so that a call
+    // through one more function of the file is seen.
+    let mut callees: BTreeMap<&str, (Sends, bool)> = BTreeMap::new();
+    for _ in 0..2 {
+        let mut next = BTreeMap::new();
+        for (at, name, end, attributes) in &functions {
+            if is_test(attributes) {
+                continue;
+            }
+            let mut others = callees.clone();
+            others.remove(name);
+            let requests = requests_in(&lines, *at, *end, &others);
+            if let Some(first) = requests.first() {
+                let explicit = lines[*at + 1..=first.at]
+                    .iter()
+                    .any(|l| BODY_GUARDS.iter().any(|g| l.contains(g)));
+                let sends = if explicit {
+                    Sends::Guarded
+                } else {
+                    first.sends
+                };
+                next.insert(*name, (sends, requests.iter().any(|r| r.writes)));
+            }
+        }
+        callees = next;
+    }
+    // The functions of the file that the live tests call, and those that these call.
+    let callers_of = |targets: &[&str]| -> Vec<&str> {
+        functions
             .iter()
-            .any(|a| a.starts_with("#[test]") || a.starts_with("#[tokio::test"))
+            .filter(|(_, name, _, attributes)| {
+                !is_test(attributes)
+                    && functions.iter().any(|(at, other, end, _)| {
+                        targets.contains(other)
+                            && other != name
+                            && lines[*at + 1..=*end].iter().any(|l| calls_fn(l, name))
+                    })
+            })
+            .map(|(_, name, _, _)| *name)
+            .collect()
     };
-    // The functions of the file a live test calls.
-    let called: Vec<&str> = functions
+    let called = callers_of(&live);
+    let reached: Vec<&str> = live
         .iter()
-        .filter(|(_, name, _, attributes)| {
-            !is_test(attributes)
-                && functions.iter().any(|(at, other, end, _)| {
-                    live.contains(other)
-                        && other != name
-                        && lines[*at..=*end]
-                            .iter()
-                            .any(|l| l.contains(&format!("{name}(")))
-                })
-        })
-        .map(|(_, name, _, _)| *name)
+        .chain(&called)
+        .copied()
+        .chain(callers_of(&called))
         .collect();
     let mut found = Vec::new();
-    for (at, name, end, _) in &functions {
-        if !shared && !live.contains(name) && !called.contains(name) {
+    for (at, name, end, attributes) in &functions {
+        if shared
+            && attributes
+                .iter()
+                .any(|a| a.starts_with("/// The mock twin"))
+        {
             continue;
         }
-        let mut statement = String::new();
-        let mut guarded = true;
-        for i in *at..=*end {
-            let line = lines[i];
-            statement.push_str(line);
-            statement.push(' ');
-            if guard(line) {
-                guarded = true;
+        if !shared && !reached.contains(name) {
+            continue;
+        }
+        let mut others = callees.clone();
+        others.remove(name);
+        let requests = requests_in(&lines, *at, *end, &others);
+        let mut previous: Option<&Request> = None;
+        for (n, request) in requests.iter().enumerate() {
+            let from = previous.map_or(*at, |p| p.at + 1);
+            let to = requests
+                .get(n + 1)
+                .map_or(*end, |r| r.at - 1)
+                .min(request.at + 40);
+            if request.sends == Sends::Writes
+                && !request.guarded
+                && !checks_it_sent_nothing(&lines[from..=request.at], &lines[request.at + 1..=to])
+            {
+                found.push(format!(
+                    "fn {name}, line {}: a write without a guard since the request before it",
+                    request.at + 1
+                ));
+            } else if shared
+                && previous.is_some_and(|p| p.writes)
+                && !request.guarded
+                && request.sends != Sends::Guarded
+            {
+                found.push(format!(
+                    "fn {name}, line {}: a request after a write without a guard",
+                    request.at + 1
+                ));
             }
-            if !line.contains(".await") {
-                let t = line.trim_end();
-                if t.ends_with(';') || t.ends_with('{') || t.ends_with('}') {
-                    statement.clear();
-                }
-                continue;
-            }
-            let settle = statement.contains("settle");
-            let write = settle || calls(&statement, &WRITE_CALLS);
-            let request = write || calls(&statement, &READ_CALLS);
-            statement.clear();
-            if !request {
-                continue;
-            }
-            let direct = write && !settle;
-            let next = lines.get(i + 1).copied().unwrap_or_default();
-            let ends_on_error = [".unwrap()", ".unwrap_err()", ".expect("]
-                .iter()
-                .any(|u| line.contains(u) || next.contains(u))
-                || line.contains(".await?");
-            if shared {
-                if !guarded && !settle {
-                    found.push(format!(
-                        "fn {name}, line {}: a request after a write without a guard",
-                        i + 1
-                    ));
-                }
-                guarded = !write || (direct && ends_on_error);
-                continue;
-            }
-            if direct && !guarded && !ends_on_error {
-                // What follows it, up to the next request.
-                let after: String = (i + 1..=*end)
-                    .take(40)
-                    .take_while(|&j| {
-                        !(lines[j].contains(".await")
-                            && (j.saturating_sub(2)..=j).any(|k| {
-                                calls(lines[k], &WRITE_CALLS) || calls(lines[k], &READ_CALLS)
-                            }))
-                    })
-                    .map(|j| lines[j])
-                    .collect();
-                if !calls(&after, &SENT_NOTHING) {
-                    found.push(format!(
-                        "fn {name}, line {}: a write that may send, without a guard",
-                        i + 1
-                    ));
-                }
-            }
-            guarded = false;
+            previous = Some(request);
         }
     }
     found
@@ -3850,7 +4055,10 @@ fn live_bodies_send_nothing_after_a_rate_refusal() {
 }
 
 /// The two shapes the second review of 0.5.0 found are reported, and their guarded forms are
-/// not: a read after a write in a shared helper, and a write that sends in a live body.
+/// not: a read after a write in a shared helper, and a write that sends in a live body. A write
+/// whose error ends the body needs its guard too (a `429` the transport repeated can end in a
+/// success), a check that nothing was sent counts only for the write's own mark, and calls
+/// through a closure or through two functions of the file are seen.
 #[test]
 fn the_body_scan_reads_writes_and_the_requests_after_them() {
     let helper = "pub async fn kept(test: &str) -> Vec<String> {\n    \
@@ -3867,6 +4075,18 @@ fn the_body_scan_reads_writes_and_the_requests_after_them() {
     let settled = "pub async fn kept(test: &str) {\n    let x = settle_in(test, || w()).await;\n    \
                    let read = client.get_rrset(zone, name, T).await;\n}\n";
     assert_eq!(requests_without_a_guard(settled, true).len(), 1);
+    // A read through a closure after a write.
+    let closure = "pub async fn kept(test: &str) {\n    \
+                   let read_it = || client.get_rrset(zone, name, T);\n    \
+                   let x = settle_in(test, || w()).await;\n    \
+                   let read = read_it().await;\n}\n";
+    assert_eq!(requests_without_a_guard(closure, true).len(), 1);
+    // A write whose error ends the helper, then a read.
+    let unwrapped = fixed.replace(
+        "Expect::Any).await;\n    stop_if_rate_refused(test);",
+        "Expect::Any).await.unwrap();",
+    );
+    assert_eq!(requests_without_a_guard(&unwrapped, true).len(), 1);
 
     let live = "#[tokio::test]\n#[ignore = \"live API: run only by the maintainer\"]\n";
     let body = format!(
@@ -3880,14 +4100,60 @@ fn the_body_scan_reads_writes_and_the_requests_after_them() {
         "    common::live::stop_if_rate_refused(TEST);\n    let outcome",
     );
     assert!(requests_without_a_guard(&guarded, false).is_empty());
-    // A refusal before any request, checked so, and a write whose error ends the body.
-    let refusal = body.replace(
-        "    note(outcome.is_err());",
-        "    note(outcome.is_err() && live_writes(mark).is_empty());",
-    );
+    // A refusal before any request, checked on the write's own mark.
+    let refusal = body
+        .replace(
+            "    let outcome",
+            "    let mark = log.mark();\n    let outcome",
+        )
+        .replace(
+            "    note(outcome.is_err());",
+            "    note(outcome.is_err() && log.since(mark).is_empty());",
+        );
     assert!(requests_without_a_guard(&refusal, false).is_empty());
+    // Not a check that nothing was sent: only the writes are counted, or the mark is older than
+    // the request before the write.
+    let writes_only = refusal.replace("log.since(mark)", "live_writes(mark)");
+    assert_eq!(requests_without_a_guard(&writes_only, false).len(), 1);
+    let older = body
+        .replace("    let read", "    let mark = log.mark();\n    let read")
+        .replace(
+            "    note(outcome.is_err());",
+            "    note(outcome.is_err() && log.since(mark).is_empty());",
+        );
+    assert_eq!(requests_without_a_guard(&older, false).len(), 1);
+    // Loose text after the write is no check.
+    let loose = body.replace(
+        "    note(outcome.is_err());",
+        "    eprintln!(\"{outcome:?}, sent before any request\");",
+    );
+    assert_eq!(requests_without_a_guard(&loose, false).len(), 1);
+    // A write whose error ends the body still needs its guard.
     let unwrapped = body.replace(".await;", ".await.unwrap();");
-    assert!(requests_without_a_guard(&unwrapped, false).is_empty());
+    assert_eq!(requests_without_a_guard(&unwrapped, false).len(), 1);
+    // A write through a closure, and through two functions of the file.
+    let through_closure = body.replace(
+        "    let outcome = client.set_rrset(&zone, &ds, Expect::Any).await;",
+        "    let write = || client.set_rrset(&zone, &ds, Expect::Any);\n    \
+         let outcome = write().await;",
+    );
+    assert_eq!(requests_without_a_guard(&through_closure, false).len(), 1);
+    let two_deep = body.replace(
+        "    let outcome = client.set_rrset(&zone, &ds, Expect::Any).await;",
+        "    let outcome = outer(&client).await;",
+    ) + "async fn outer(client: &C) -> R {\n    inner(client).await\n}\n\
+         async fn inner(client: &C) -> R {\n    \
+         client.set_rrset(&zone, &ds, Expect::Any).await\n}\n";
+    assert_eq!(requests_without_a_guard(&two_deep, false).len(), 1);
+    let guarded_inside = two_deep.replace(
+        "    client.set_rrset",
+        "    common::live::stop_if_rate_refused(TEST);\n    client.set_rrset",
+    );
+    assert!(
+        requests_without_a_guard(&guarded_inside, false).is_empty(),
+        "{:?}",
+        requests_without_a_guard(&guarded_inside, false)
+    );
     // A test that is not live is not read.
     let mock = body.replace(live.lines().nth(1).unwrap(), "");
     assert!(requests_without_a_guard(&mock, false).is_empty());

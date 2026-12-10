@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use super::answer::Mode;
 use super::cuts::CutMemory;
 use super::exchange::{Ask, Reply, Transport};
-use super::iterative::{Descent, is_within};
+use super::iterative::{Descent, DiscoveryUpdates, is_within};
 use super::{
     AddressRefusal, Answer, Engine, InspectorError, NameServer, NotAsked, NsDiscovery, NsSource,
     Question, TARGET, Until, at, authority_name,
@@ -146,12 +146,19 @@ pub(crate) struct NsCache {
     /// [`Engine::discovery_of`] learned, so that a second look at the same name within the
     /// lifetime of the cache asks nothing.
     zones: Mutex<HashMap<DomainName, (Instant, DomainName)>>,
-    /// When a discovery from the root last found the root unreachable, what it said, and
-    /// whether a root address answered unlike a root server.
-    root_unreachable: Mutex<Option<(Instant, String, bool)>>,
+    /// The latest result of a question to the root, ordered by when it was observed.
+    root: Mutex<Option<RootObservation>>,
     /// The zone cuts discoveries from the root learned (design section 8.12, "Delegations
     /// remembered between discoveries"). Not a failure: only referrals that were followed.
     pub(crate) cuts: CutMemory,
+}
+
+#[derive(Debug)]
+pub(super) struct RootObservation {
+    pub(super) at: Instant,
+    /// A failed root walk's detail and whether any reply was unlike a root server's.
+    /// A usable reply clears the failure.
+    pub(super) failure: Option<(String, bool)>,
 }
 
 impl NsCache {
@@ -224,42 +231,22 @@ impl NsCache {
         zones.insert(name.clone(), (listed, zone.clone()));
     }
 
-    /// Notes that a discovery from the root found the root unreachable just now, and whether a
-    /// root address answered unlike a root server.
-    pub(crate) fn note_root_unreachable(&self, detail: &str, answered_unlike_a_root: bool) {
-        let mut noted = self
-            .root_unreachable
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *noted = Some((Instant::now(), detail.to_owned(), answered_unlike_a_root));
-    }
-
-    /// Forgets that the root was found unreachable: a root server has answered since.
-    pub(crate) fn forget_root_unreachable(&self) {
-        let mut noted = self
-            .root_unreachable
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *noted = None;
+    /// Applies a finished discovery's latest root observation unless a newer one is cached.
+    pub(super) fn note_root(&self, observation: RootObservation) {
+        let mut noted = self.root.lock().unwrap_or_else(PoisonError::into_inner);
+        if noted.as_ref().is_none_or(|old| old.at <= observation.at) {
+            *noted = Some(observation);
+        }
     }
 
     /// How long ago the root was found unreachable, what was said then and whether a root
     /// address answered unlike a root server, while that is younger than `ttl`.
     fn root_unreachable(&self, ttl: Duration) -> Option<(Duration, String, bool)> {
-        let mut noted = self
-            .root_unreachable
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match noted.as_ref() {
-            Some((at, detail, unlike)) if at.elapsed() < ttl => {
-                Some((at.elapsed(), detail.clone(), *unlike))
-            }
-            Some(_) => {
-                *noted = None;
-                None
-            }
-            None => None,
-        }
+        let noted = self.root.lock().unwrap_or_else(PoisonError::into_inner);
+        let noted = noted.as_ref()?;
+        let age = noted.at.elapsed();
+        let (detail, unlike) = noted.failure.as_ref()?;
+        (age < ttl).then(|| (age, detail.clone(), *unlike))
     }
 
     #[cfg(test)]
@@ -649,9 +636,12 @@ impl<T: Transport> Engine<T> {
             });
         }
         self.remembered_root_failure(name)?;
-        let (zone, servers, origin, basis) = self
-            .within_bounds(name, until, self.locate(name, until))
-            .await?;
+        let mut updates = DiscoveryUpdates::default();
+        let found = self
+            .within_bounds(name, until, self.locate(name, until, &mut updates))
+            .await;
+        updates.publish(&self.cache, &found);
+        let (zone, servers, origin, basis) = found?;
         // A list that came from the cache keeps the age it has there, and the zone of the
         // name is remembered no longer than that list: stamping either anew would let a flow
         // of new names keep one list alive past `ns_cache_ttl`. Neither is younger than the
@@ -697,6 +687,7 @@ impl<T: Transport> Engine<T> {
         &self,
         name: &DomainName,
         until: Until,
+        updates: &mut DiscoveryUpdates,
     ) -> Result<(DomainName, Vec<NameServer>, Origin, Option<Instant>), InspectorError> {
         let ttl = self.config.ns_cache_ttl;
         let cached = |zone: &DomainName| {
@@ -708,7 +699,7 @@ impl<T: Transport> Engine<T> {
         };
         match &self.config.discovery {
             NsDiscovery::Iterative(roots) => {
-                let mut descent = Descent::new(self, roots, until);
+                let mut descent = Descent::new(self, roots, until, updates);
                 let (zone, unanswered) = descent.enclosing(name).await?;
                 if unanswered.is_none()
                     && let Some((listed, servers)) = cached(&zone)
@@ -850,33 +841,31 @@ impl<T: Transport> Engine<T> {
         // The discovery timeout, or the deadline of the call when that comes first. An instant
         // that cannot be represented is one the other bound ends first.
         let own = Instant::now().checked_add(self.config.discovery_timeout);
-        let by_deadline = matches!((own, until), (Some(own), Some(at)) if at < own);
+        let by_deadline = until.is_some_and(|at| own.is_none_or(|own| at <= own));
         let limit = if by_deadline { until } else { own.or(until) };
         // Under a stop the whole discovery is raced against it and abandoned when it fires, as
-        // the bounds abandon it: nothing of it is cached (design section 8.15).
+        // the bounds abandon it (design section 8.15). The stop wins ties with the deadline.
         let discover = async {
-            stop::interruptible(at::DISCOVERY, discover)
-                .await
-                .unwrap_or_else(|stopped| Err(InspectorError::stopped_by(&stopped)))
+            let mut discover = std::pin::pin!(discover);
+            match limit {
+                Some(at) => super::within::before(at, discover.as_mut()).await,
+                None => Some(discover.await),
+            }
+            .unwrap_or_else(|| {
+                Err(InspectorError::no_servers_because(
+                    name,
+                    DiscoveryFailure::TimedOut,
+                    if by_deadline {
+                        CUT_BY_DEADLINE
+                    } else {
+                        "discovery did not finish within the discovery timeout"
+                    },
+                ))
+            })
         };
-        let found = match limit {
-            Some(at) => tokio::time::timeout_at(at, discover).await,
-            None => tokio::time::timeout(self.config.discovery_timeout, discover).await,
-        }
-        .unwrap_or_else(|_| {
-            Err(InspectorError::no_servers_because(
-                name,
-                DiscoveryFailure::TimedOut,
-                if by_deadline {
-                    CUT_BY_DEADLINE
-                } else {
-                    "discovery did not finish within the discovery timeout"
-                },
-            ))
-        });
-        // At the deadline the question under way ends first, as one without an answer, and
-        // discovery then fails for want of that answer in the same instant. What ended the
-        // discovery is the deadline all the same, and the error says so.
+        let found = stop::interruptible(at::DISCOVERY, discover)
+            .await
+            .unwrap_or_else(|stopped| Err(InspectorError::stopped_by(&stopped)));
         match found {
             // A stop fired inside the poll of a step: the questions after it were not sent, and
             // the discovery failed for want of their answers. What ended it is the stop.
@@ -912,9 +901,12 @@ impl<T: Transport> Engine<T> {
             return Ok((servers, false));
         }
         self.remembered_root_failure(zone)?;
-        let (servers, cacheable, basis) = self
-            .within_bounds(zone, until, self.discover(zone, until))
-            .await?;
+        let mut updates = DiscoveryUpdates::default();
+        let found = self
+            .within_bounds(zone, until, self.discover(zone, until, &mut updates))
+            .await;
+        updates.publish(&self.cache, &found);
+        let (servers, cacheable, basis) = found?;
         if !ttl.is_zero() && cacheable {
             self.cache.put(zone, servers.clone(), basis);
         }
@@ -931,9 +923,12 @@ impl<T: Transport> Engine<T> {
         &self,
         zone: &DomainName,
         until: Until,
+        updates: &mut DiscoveryUpdates,
     ) -> Result<(Vec<NameServer>, bool, Option<Instant>), InspectorError> {
         let (found, cacheable, basis) = match &self.config.discovery {
-            NsDiscovery::Iterative(roots) => Descent::new(self, roots, until).run(zone).await?,
+            NsDiscovery::Iterative(roots) => {
+                Descent::new(self, roots, until, updates).run(zone).await?
+            }
             NsDiscovery::Recursive | NsDiscovery::Static(_) => {
                 (self.through_resolvers(zone, until).await?, true, None)
             }

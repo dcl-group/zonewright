@@ -155,7 +155,8 @@ impl Shared {
 /// cap of `N` calls those are at most `N − 1`, which the bound counts (`N × I` at the pacing per
 /// attempt, `I` the interval); without a cap, the bound after a stop is
 /// [`Unbounded::NoConcurrencyCap`](crate::Unbounded::NoConcurrencyCap) wherever such a wait can
-/// occur (a client that paces or exchanges tokens and has a settling section).
+/// occur (a client that paces or exchanges tokens and has a settling section). These bounds
+/// assume the executor polls the admitted calls ahead of such a wait when they wake.
 ///
 /// # Example
 ///
@@ -636,6 +637,8 @@ struct Scope {
     signals: Vec<Arc<Shared>>,
     /// The earliest deadline of those views.
     deadline: Option<Instant>,
+    /// An independent inspector deadline. Later stops have no effect on the call.
+    stop_by: Option<Instant>,
     /// The shortest grace period of those views.
     grace: Option<Duration>,
     /// Inside a settling section.
@@ -670,6 +673,7 @@ impl Scope {
         Scope {
             signals,
             deadline: earlier(outer.and_then(|o| o.deadline), stop.deadline),
+            stop_by: outer.and_then(|o| o.stop_by),
             grace: shorter(outer.and_then(|o| o.grace), stop.grace),
             settling: outer.is_some_and(|o| o.settling),
             record: Arc::new(Record::default()),
@@ -681,6 +685,7 @@ impl Scope {
         Scope {
             signals: self.signals.clone(),
             deadline: self.deadline,
+            stop_by: self.stop_by,
             grace: if to_the_end { None } else { self.grace },
             settling: true,
             record: Arc::clone(&self.record),
@@ -694,10 +699,11 @@ impl Scope {
 
     /// The fire instant: the earlier of the deadline and the first stop, if either is known.
     fn fire_at(&self) -> Option<Instant> {
-        match (self.signal_at(), self.deadline) {
+        let fire = match (self.signal_at(), self.deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
-        }
+        };
+        fire.filter(|at| self.stop_by.is_none_or(|deadline| *at <= deadline))
     }
 
     /// The instant `limit` is reached at, as far as it is known now.
@@ -801,7 +807,7 @@ where
     M: FnOnce() -> F,
     F: Future<Output = Result<T, Error>>,
 {
-    run_all(std::slice::from_ref(stop), make)
+    run_all(std::slice::from_ref(stop), None, make)
         .await
         .and_then(|result| result)
 }
@@ -809,9 +815,14 @@ where
 /// Runs the future `make` builds under every signal of `stops`, as [`run`] runs a call of a
 /// [`Stoppable`] under one, for a call whose output is not `Result<_, Error>`: the inspector's
 /// (design section 8.15). The call observes each signal, the earliest deadline and the shortest
-/// grace period, as nested views would (rule 11). `Err` is the stop found fired at the first
-/// poll (rule 10); nothing of the work was polled. Without signals the work runs as it is.
-pub(crate) async fn run_all<M, F>(stops: &[StopSignal], make: M) -> Result<F::Output, Error>
+/// grace period, as nested views would (rule 11). A stop later than `stop_by` has no effect.
+/// `Err` is the stop found fired at the first poll (rule 10); nothing of the work was polled.
+/// Without signals the work runs as it is.
+pub(crate) async fn run_all<M, F>(
+    stops: &[StopSignal],
+    stop_by: Option<Instant>,
+    make: M,
+) -> Result<F::Output, Error>
 where
     M: FnOnce() -> F,
     F: Future,
@@ -830,9 +841,12 @@ where
                 for stop in stops {
                     nested = Some(Scope::for_call(stop, nested.as_ref().or(outer.as_deref())));
                 }
-                let Some(nested) = nested else {
+                let Some(mut nested) = nested else {
                     return work.as_mut().poll(cx).map(Ok);
                 };
+                if let Some(deadline) = stop_by {
+                    nested.stop_by = Some(nested.stop_by.map_or(deadline, |at| at.min(deadline)));
+                }
                 let created = Arc::new(nested);
                 if created.fired() {
                     return Poll::Ready(Err(created.stopped(at::START)));
@@ -1532,11 +1546,11 @@ mod tests {
         assert_eq!(client.0.lock().unwrap().len(), 14);
     }
 
-    /// The explicit safe points of the crate, file by file. Each file's points are stopped at
-    /// one by one by its matrix test (`values.rs`, `rrsets.rs`, `soa.rs`, and the `stop_tests` modules of
-    /// nic.ru, Timeweb Cloud, acme-dns and the inspector), which fails for a point no scenario reaches; this
-    /// list fails when a point is removed or added anywhere, so that the matrices and the
-    /// documented list of safe points (design section 3.9) are looked at again.
+    /// The explicit safe points of the crate, file by file. Each file's points are stopped at one
+    /// by one by its matrix test (`values.rs`, `rrsets.rs`, `soa.rs`, and the `stop_tests` modules
+    /// of nic.ru, Timeweb Cloud, acme-dns and the inspector), which fails for a point no scenario
+    /// reaches; this list fails when a point is removed or added anywhere, so that the matrices and
+    /// the documented list of safe points (design section 3.9) are looked at again.
     #[test]
     fn every_explicit_point_is_on_the_list() {
         const LISTED: &[(&str, usize)] = &[

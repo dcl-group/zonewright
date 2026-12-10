@@ -162,6 +162,7 @@ pub async fn apex_steps(
     } else {
         eprintln!("{label}: NOT APPLICABLE: get_soa is not offered");
         let before = requests();
+        super::live::stop_if_rate_refused(label);
         let refused = client.get_soa(zone).await;
         assert_eq!(kind(&refused), ErrorKind::Unsupported, "{label}");
         assert_eq!(
@@ -171,6 +172,7 @@ pub async fn apex_steps(
         );
     }
     if caps.apex_ns.is_writable() {
+        super::live::stop_if_rate_refused(label);
         apex_ns_steps(
             client,
             zone,
@@ -191,6 +193,7 @@ pub async fn apex_steps(
         )
         .unwrap();
         let before = requests();
+        super::live::stop_if_rate_refused(label);
         let refused = client
             .set_rrset(zone, &ns, Expect::Matches(&ns))
             .await
@@ -230,6 +233,7 @@ async fn soa_steps(
         if !caps.can_update_soa(field) {
             eprintln!("{label}: NOT APPLICABLE: {field} is not offered");
             let sent = requests();
+            super::live::stop_if_rate_refused(label);
             let refused = client
                 .update_soa(zone, &naming(field, zone))
                 .await
@@ -252,10 +256,12 @@ async fn soa_steps(
             eprintln!("{label}: {field} is not reported, so it is not changed");
             continue;
         };
+        super::live::stop_if_rate_refused(label);
         let (update, result) = update_or_pair(client, zone, update, label, requests).await;
         match result {
             Ok(outcome) => {
                 assert_eq!(outcome, SetOutcome::Replaced, "{label}: {field}");
+                super::live::stop_if_rate_refused(label);
                 let after = client.get_soa(zone).await.unwrap();
                 assert_eq!(
                     after.updated_by_named(&update),
@@ -277,6 +283,7 @@ async fn soa_steps(
                     "{label}: update_soa {field}: taken; serial {:?} -> {:?}",
                     current.serial, after.serial
                 );
+                super::live::stop_if_rate_refused(label);
                 let again = client.update_soa(zone, &update).await.unwrap();
                 assert_eq!(again, SetOutcome::Unchanged, "{label}: {field} repeated");
                 report.taken.extend(update.named());
@@ -388,16 +395,19 @@ async fn apex_ns_steps(
                 .unwrap()
                 .unwrap();
             assert!(read.same_records(&wider), "{label}: {read:?}");
+            super::live::stop_if_rate_refused(label);
             let again = client
                 .set_rrset(zone, &wider, Expect::Matches(&read))
                 .await
                 .unwrap();
             assert_eq!(again, SetOutcome::Unchanged, "{label}: repeated");
+            super::live::stop_if_rate_refused(label);
             let back = client
                 .set_rrset(zone, &original, Expect::Matches(&read))
                 .await
                 .unwrap();
             assert_eq!(back, SetOutcome::Replaced, "{label}");
+            super::live::stop_if_rate_refused(label);
             let read = client
                 .get_rrset(zone, zone, RecordType::NS)
                 .await

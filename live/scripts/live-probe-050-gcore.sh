@@ -30,12 +30,14 @@
 #
 # Variables come from $ZW_LIVE_ENV (default ~/.env, mode 600): ZONEWRIGHT_LIVE_GCORE_CREDENTIALS,
 # _ZONE, _PREFIX, and optionally _APEX_ZONE. Every rrset of the test zone is written below one label
-# `<prefix>-p050-<8 hex digits>`, never at the zone itself, and deleted by name and type at exit; a
-# throwaway zone this run created is deleted at exit whatever happened, and one whose create got
-# no answer is read by its exact name and deleted when found (`MAY EXIST` in the log when the read
-# cannot tell). After a rate refusal (429) nothing more is sent, not even the cleanup: the log
-# lists what is left for removal by hand. The token goes to curl on stdin. PROBE_DNS_TIMEOUT
-# (seconds, default 120) bounds each wait for a name server.
+# `<prefix>-p050-<8 hex digits>`, never at the zone itself, and deleted by name and type at exit;
+# one whose create got no clear answer is read by its exact name and type at exit and deleted when
+# found. A throwaway zone this run created is deleted at exit whatever happened, and one whose
+# create got no answer is read by its exact name and deleted when found. `MAY EXIST` in the log
+# names what a read could not tell about, and a failed listing of the label reads as `CANNOT
+# TELL`, never as nothing. After a rate refusal (429) nothing more is sent, not even the cleanup:
+# the log lists what is left for removal by hand. The token goes to curl on stdin.
+# PROBE_DNS_TIMEOUT (seconds, default 120) bounds each wait for a name server.
 #
 # Never add `set -x` here: it would print the token.
 set -uo pipefail
@@ -45,7 +47,7 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 envfile="${ZW_LIVE_ENV:-$HOME/.env}"
 logdir="${ZW_LIVE_LOGS:-$repo/live-logs}"
 mode="${1:-}"
-case "$mode" in ds | apex | cleanup) ;; *) sed -n '2,39p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
+case "$mode" in ds | apex | cleanup) ;; *) sed -n '2,41p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
 die() { echo "probe: $*" >&2; exit 2; }
 [ "$(stat -c %a "$envfile")" = 600 ] || die "env file must be mode 600"
 eval "$(grep -E "^ZONEWRIGHT_LIVE_GCORE_[A-Z_]+='.*'\$" "$envfile" | sed 's/^/export /')"
@@ -97,26 +99,32 @@ req() {
   if [ "$status" = 429 ]; then refuse; [ "$exiting" = 1 ] || exit 3; return 1; fi
 }
 
-created=()   # "name type" of the rrsets this run created in the test zone
+created=()   # "name type" of the rrsets this run created in the test zone; "name type ?" for a
+             # create that got no clear answer, read by its name and type at exit
+inflight=""  # "name type" of a create sent and not yet settled (its answer may never come)
+may=()       # "name type" of each create whose answer was lost and whose read could not tell
 newzone=""   # the name of a throwaway zone this run created, until it is deleted
 newname=""   # the name of the throwaway zone, set before the create
 zone_pending=0  # 1 while a create of $newname may have been applied and nothing says whether
 summary="$mode: did not finish"
 
 # rrsets: the test zone's rrset listing on stdout, not logged (a plain request like `req`'s, and
-# like it never sent after a rate refusal).
+# like it never sent after a rate refusal). Returns 1, with nothing on stdout, after a rate refusal
+# and when the listing is not a 200 with an `rrsets` array.
 rrsets() {
   local out
-  rate_refused && return 0
+  rate_refused && return 1
   out="$(h | curl -sS --max-time 40 -H @- -w '\n%{http_code}' "$api/zones/$zone/rrsets?limit=1000" 2>/dev/null)"
-  if [ "${out##*$'\n'}" = 429 ]; then refuse; return 0; fi
+  if [ "${out##*$'\n'}" = 429 ]; then refuse; return 1; fi
+  [ "${out##*$'\n'}" = 200 ] && [ "$(jq -r '.rrsets | type' <<<"${out%$'\n'*}" 2>/dev/null)" = array ] || return 1
   printf '%s' "${out%$'\n'*}"
 }
 # The rrsets of the test zone whose name holds a label below the zone that matches the regex $1 as
-# a whole (`^...$`), as `name type`, DS first.
+# a whole (`^...$`), as `name type`, DS first. Returns 1, with nothing on stdout, when the listing
+# cannot be read: a failed listing never reads as "nothing".
 matching() {
   local out
-  out="$(rrsets)"
+  out="$(rrsets)" || return 1
   jq -r --arg re "$1" --arg z "${zone,,}" '
     def labels: ascii_downcase | rtrimstr(".") | if . == $z then [] else rtrimstr("." + $z) | split(".") end;
     .rrsets[]? | select(.name | labels | any(test($re))) | "\(if .type == "DS" then 0 else 1 end) \(.name) \(.type)"' <<<"$out" 2>/dev/null | sort -n | cut -d' ' -f2-
@@ -141,34 +149,72 @@ lookup_zone() {
   esac
 }
 
+# find_lost <name> <type>: after a create that got no clear answer, the rrset read by exactly that
+# name and type (the path says both; the answer may leave them out, see `WireRrset` in the crate's
+# `gcore_shared/api.rs`). 200: the rrset is below this run's own label, so it is this run's, and it
+# is deleted by name and type. 404: nothing was created. Returns 1 when the read cannot tell (any
+# other answer, or a rate refusal).
+find_lost() {
+  say "   the create of $1 $2 got no clear answer: read by its exact name and type"
+  req GET "/zones/$zone/$1/$2" || return 1
+  case "$status" in
+    404) say "   no rrset of that name and type: the create was not applied"; return 0 ;;
+    200) req DELETE "/zones/$zone/$1/$2" || return 1 ;;
+    *) return 1 ;;
+  esac
+}
+
 cleanup() {
   exiting=1
   local i left=() leftover="" list
+  # A create sent and not settled: interrupted before its answer, or after it but before it was
+  # recorded. A 429 created nothing.
+  if [ -n "$inflight" ] && [ "$status" != 429 ]; then created+=("$inflight ?"); fi
+  inflight=""
   if [ "${#created[@]}" -gt 0 ] && ! rate_refused; then
-    say ""; say "# cleanup: delete what this run created, the last first"
+    say ""; say "# cleanup: delete what this run created, the last first (a create without an answer: when its read finds it)"
     for ((i = ${#created[@]} - 1; i >= 0; i--)); do
       set -- ${created[$i]}
-      req DELETE "/zones/$zone/$1/$2" || break
+      if [ "${3:-}" = "?" ]; then
+        if ! find_lost "$1" "$2"; then
+          rate_refused && break
+          may+=("$1 $2")
+        fi
+      else
+        req DELETE "/zones/$zone/$1/$2" || break
+      fi
       created=("${created[@]:0:i}")
     done
     if ! rate_refused; then
-      list="$(matching "^$label\$" | tr '\n' ',')"
-      rate_refused || say "# left under $label: $list"
+      if list="$(matching "^$label\$")"; then
+        list="$(sed '/^$/d' <<<"$list" | tr '\n' ',')"
+        say "# left under $label: ${list:-nothing}"
+      elif ! rate_refused; then
+        say "# left under $label: CANNOT TELL, the listing failed"
+        leftover+="; what is left under the label $label cannot be told (the listing failed)"
+      fi
     fi
   fi
   if ! rate_refused && [ -z "$newzone" ] && [ "$zone_pending" = 1 ]; then lookup_zone; fi
   if ! rate_refused && [ -n "$newzone" ]; then delete_zone; fi
+  for i in "${may[@]}"; do
+    say "   MAY EXIST: rrset $i (its create got no clear answer and the read could not tell; delete it by hand)"
+    leftover+="; MAY EXIST: rrset $i (delete it by hand)"
+  done
   if rate_refused; then
     say ""; say "# STOPPED BY A RATE REFUSAL: nothing more is sent; remove by hand once the refusal has ended:"
-    for ((i = ${#created[@]} - 1; i >= 0; i--)); do left+=("rrset ${created[$i]}"); done
+    for ((i = ${#created[@]} - 1; i >= 0; i--)); do
+      set -- ${created[$i]}
+      if [ "${3:-}" = "?" ]; then left+=("MAY EXIST rrset $1 $2 (its create got no clear answer)"); else left+=("rrset $1 $2"); fi
+    done
     [ -z "$newzone" ] || left+=("the throwaway zone $newzone (its rrsets go with it)")
     for i in "${left[@]}"; do say "   LEFT: $i"; done
     [ "$mode" != cleanup ] || summary="cleanup: stopped after ${n:-0} rrsets and ${z:-0} zones deleted; run it again once the refusal has ended"
     list="nothing listed"
     [ "${#left[@]}" = 0 ] || { list="$(printf '%s, ' "${left[@]}")"; list="${list%, }"; }
-    leftover="; stopped by a rate refusal; left for removal by hand: $list"
+    leftover+="; stopped by a rate refusal; left for removal by hand: $list"
   elif [ -n "$newzone" ]; then
-    leftover="; THE THROWAWAY ZONE $newzone WAS NOT DELETED"
+    leftover+="; THE THROWAWAY ZONE $newzone WAS NOT DELETED"
   fi
   if [ -z "$newzone" ] && [ "$zone_pending" = 1 ]; then
     say "   MAY EXIST: $newname (delete it by hand)"
@@ -186,7 +232,8 @@ cleanup)
   # is literal outside brackets. A name matches only with the exact label of a probe run.
   say "# cleanup mode: rrsets whose name holds the label $prefix-p050-<8 hex digits> (DS first), and zones named exactly $prefix-p050-<8 hex digits>.com"
   n=0
-  found="$(matching "^$prefix-p050-[0-9a-f]{8}\$")"
+  found="$(matching "^$prefix-p050-[0-9a-f]{8}\$")" \
+    || { rate_refused && exit 3; say "   THE RRSET LISTING FAILED: no rrset deleted"; found=""; }
   while read -r name type; do
     [ -n "$name" ] || continue
     req DELETE "/zones/$zone/$name/$type"; n=$((n + 1))
@@ -198,18 +245,31 @@ cleanup)
     [[ "$name" =~ ^$prefix-p050-[0-9a-f]{8}\.com$ ]] || continue
     req DELETE "/zones/$name"; z=$((z + 1))
   done < <(jq -r '.zones[]?.name' <<<"$body")
-  remaining="$(matching "^$prefix-p050-[0-9a-f]{8}\$" | tr '\n' ',')"
+  if remaining="$(matching "^$prefix-p050-[0-9a-f]{8}\$")"; then
+    remaining="$(sed '/^$/d' <<<"$remaining" | tr '\n' ',')"; remaining="${remaining:-nothing}"
+  else
+    rate_refused && exit 3; remaining="CANNOT TELL, the listing failed"
+  fi
   summary="cleanup: $n rrsets and $z zones deleted; left: $remaining"
   ;;
 
 ds)
   digest="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   ds="$(jq -cn --arg d "$digest" '{ttl:120, resource_records:[{content:[12345, 13, 2, $d]}]}')"
-  # wr <relative name> <type> <body>: a create; remembered for the cleanup when taken
+  # wr <relative name> <type> <body>: a create; remembered for the cleanup when taken, and, when
+  # it got no clear answer (none, a timeout, a 5xx, or the run interrupted), as one to read by its
+  # name and type at exit. The name and type are recorded before the request; a 4xx created nothing.
   wr() {
     local n="$1.$label.$zone"
+    rate_refused && exit 3
+    inflight="$n $2"; status=""
     req POST "/zones/$zone/$n/$2" "$3"
-    case "$status" in 200 | 201) created+=("$n $2") ;; esac
+    case "$status" in
+      200 | 201) created+=("$n $2") ;;
+      4[0-9][0-9]) ;;
+      *) created+=("$n $2 ?"); say "   NO CLEAR ANSWER ($status): read by its name and type at exit" ;;
+    esac
+    inflight=""
   }
   served() { # <fqdn> <type> [sections]: every name server until it answers, or the timeout
     local ns start ans now

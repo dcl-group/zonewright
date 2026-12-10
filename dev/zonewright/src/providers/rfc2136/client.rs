@@ -44,20 +44,20 @@ use super::wire::{Builder, TYPE_SOA, rcode};
 /// part of a write (`ValueGuarantee::PerValue`). The protocol has no listing of zones.
 ///
 /// `list_rrsets` transfers the zone (AXFR, RFC 5936) with the same key, so the key needs the
-/// server's permission to transfer the zone. The listing holds every rrset in the form
-/// `get_rrset` reads it. Sets at or below a delegation other than its NS and DS sets (glue,
-/// occluded records) are listed too, but the record-level operations cannot address them
-/// (`Error::Rejected`); the SOA is listed and written by `update_soa` only. The records a DNSSEC signer keeps
-/// (DNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM) are reported in `ZoneListing::skipped`; CDS,
-/// CDNSKEY, ZONEMD and private types are listed as plain sets, even where a signer maintains
-/// them. One attempt of a transfer is bounded at the setting
-/// [`max_transfer_mib`](Rfc2136Config::max_transfer_mib) on the wire (64 MiB by default),
-/// 100 000 messages, four times that setting of records held once decoded (256 MiB by
-/// default), `request_timeout` per message and 20 times `request_timeout` as a whole; up to 3 attempts are made for a transient failure, and an
-/// attempt that runs out of time is such a failure. One `list_rrsets` can therefore take up to
-/// 3 × (`connect_timeout` + 20 × `request_timeout`) plus less than 2 seconds of back-off
-/// between the attempts: 30 minutes 30 seconds, plus that back-off, with the default timeouts
-/// of [`ContextOptions`](crate::ContextOptions) (10 s and 30 s).
+/// server's permission to transfer the zone. The listing holds every rrset in the form `get_rrset`
+/// reads it. Sets at or below a delegation other than its NS and DS sets (glue, occluded records)
+/// are listed too, but the record-level operations cannot address them (`Error::Rejected`); the SOA
+/// is listed and written by `update_soa` only. The records a DNSSEC signer keeps (DNSKEY, RRSIG,
+/// NSEC, NSEC3, NSEC3PARAM) are reported in `ZoneListing::skipped`; CDS, CDNSKEY, ZONEMD and
+/// private types are listed as plain sets, even where a signer maintains them. One attempt of a
+/// transfer is bounded at the setting [`max_transfer_mib`](Rfc2136Config::max_transfer_mib) on the
+/// wire (64 MiB by default), 100 000 messages, four times that setting of records held once decoded
+/// (256 MiB by default), `request_timeout` per message and 20 times `request_timeout` as a whole;
+/// up to 3 attempts are made for a transient failure, and an attempt that runs out of time is such
+/// a failure. One `list_rrsets` can therefore take up to 3 × (`connect_timeout` + 20 ×
+/// `request_timeout`) plus less than 2 seconds of back-off between the attempts: 30 minutes 30
+/// seconds, plus that back-off, with the default timeouts of
+/// [`ContextOptions`](crate::ContextOptions) (10 s and 30 s).
 ///
 /// When the server lets the key update but refuses its queries, the TXT value operations send
 /// their change without reading first and report `AddOutcome::Accepted` or

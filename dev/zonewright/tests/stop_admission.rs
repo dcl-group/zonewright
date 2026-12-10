@@ -21,6 +21,39 @@ use zonewright::{
 use common::stop::OPERATIONS;
 use common::{capped_context, context, dn};
 
+#[cfg(feature = "nicru")]
+#[tokio::test(start_paused = true)]
+async fn nicru_clients_sharing_a_context_wait_on_the_same_zone_lock() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let ctx = capped_context(1);
+    let first = common::sample_client(ProviderId::Nicru, &ctx).unwrap();
+    let second = common::sample_client(ProviderId::Nicru, &ctx).unwrap();
+    let zone = dn("example.org");
+    let first_owner = dn("first.example.org");
+    let second_owner = dn("second.example.org");
+    let value = Txt::new("admission-value").unwrap();
+
+    let mut holding = std::pin::pin!(first.add_txt_value(&zone, &first_owner, &value, None));
+    assert!(
+        holding
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(
+        second.time_bound(Operation::AddTxtValue, None).whole_call,
+        Bound::Unbounded(Unbounded::BehindOtherCalls)
+    );
+    let stopped = Stoppable::new(&second, StopSignal::after(Duration::from_secs(1)))
+        .add_txt_value(&zone, &second_owner, &value, None)
+        .await
+        .unwrap_err();
+    assert_eq!(stopped.kind(), zonewright::ErrorKind::Stopped);
+    assert!(stopped.detail().unwrap().as_str().contains("lock"));
+}
+
 /// Calls `operation` of `client` with arguments that pass the checks made before a request.
 async fn call(client: &impl Provider, operation: Operation) -> Result<(), Error> {
     let zone = dn("example.org");
@@ -367,7 +400,11 @@ fn the_figures_of_the_general_formula() {
         let client = common::sample_client(ProviderId::Nicru, &ctx).unwrap();
         assert_eq!(
             client.time_bound(Operation::AddTxtValue, None).whole_call,
-            Bound::Within(ms(4_245_800))
+            Bound::Unbounded(Unbounded::BehindOtherCalls)
+        );
+        assert_eq!(
+            client.time_bound(Operation::ListZones, None).whole_call,
+            Bound::Within(ms(606_000))
         );
         assert_eq!(
             client.time_bound(Operation::SetRrset, None).whole_call,

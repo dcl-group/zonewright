@@ -413,6 +413,11 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../docs/design/03-semantics.md"
         );
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        if manifest_dir.join(".cargo_vcs_info.json").exists() {
+            // The published archive does not contain the repository design document.
+            return;
+        }
         let document = std::fs::read_to_string(path).unwrap();
         let start = document.find(BEGIN).expect("the begin marker") + BEGIN.len();
         let end = document.find(END).expect("the end marker");

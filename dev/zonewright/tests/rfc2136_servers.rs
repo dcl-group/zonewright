@@ -1968,9 +1968,9 @@ async fn soa_and_apex_ns(kind: Kind) {
 /// client's update is taken.
 ///
 /// Observed on 2026-12-09 with PowerDNS 4.9.20: the zone as loaded (serial 1) served with
-/// `2026120301`, the update refused; after the record change served with `2026120901`, the
-/// update taken (so the prerequisite matched what the server stores). The review's runs of the same day saw the overwrite also on a signed zone and
-/// with `INCEPTION-EPOCH`.
+/// `2026120301`, the update refused; after the record change served with `2026120901`, the update
+/// taken (so the prerequisite matched what the server stores). The review's runs of the same day
+/// saw the overwrite also on a signed zone and with `INCEPTION-EPOCH`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "starts a DNS server implementation on 127.0.0.1; run with --ignored"]
 async fn pdns_soa_edit() {
@@ -2207,7 +2207,8 @@ per_server!(server_observations:
 /// - the TTL of an added SOA RR with a greater serial: BIND and Knot DNS take it, PowerDNS keeps
 ///   the SOA's TTL (so `SoaField::Ttl` is not offered);
 /// - a value prerequisite naming an SOA the zone no longer holds fails NXRRSET and nothing is
-///   applied (all three);
+///   applied (all three; at PowerDNS checked after a record change, so that the refusal below of
+///   any SOA prerequisite right after an SOA replacement is not what answers);
 /// - a value prerequisite naming the SOA as served holds after an SOA replacement at BIND and
 ///   Knot DNS. PowerDNS answers it NXRRSET (its log: "Failed PreRequisites check (RRs differ)")
 ///   until another change advances the serial, then it holds again;
@@ -2337,20 +2338,25 @@ async fn server_observations(kind: Kind) {
     eprintln!("{kind:?} SOA prerequisite after a record change: {rcode}");
     assert_eq!(rcode, "NOERROR", "{kind:?}");
     assert_eq!(soa().await.serial, Some(next), "{kind:?}");
-    // A stale prerequisite: the SOA as it was two updates ago. Refused, nothing applied.
+    // A stale prerequisite: the SOA as it was before the last SOA replacement. Refused, nothing
+    // applied. PowerDNS refuses any SOA prerequisite right after an SOA replacement (above), so a
+    // record change comes first there: the NXRRSET can then only come from the stale SOA.
+    if kind == Kind::Pdns {
+        let rcode = server.nsupdate("update add probe-b.zw.test. 300 IN A 192.0.2.10");
+        eprintln!("{kind:?} record change before the stale prerequisite: {rcode}");
+        assert_eq!(rcode, "NOERROR", "{kind:?}");
+    }
+    let held = soa().await;
+    assert_eq!(held.refresh, Some(5432), "{kind:?}");
     let stale_rcode = server.nsupdate(&format!(
         "{}\n{}",
         prereq(&after),
-        replace(&after, next.wrapping_add(1), 6543)
+        replace(&after, held.serial.unwrap().wrapping_add(1), 6543)
     ));
     let held_now = soa().await;
     eprintln!("{kind:?} stale SOA prerequisite: {stale_rcode}; SOA {held_now:?}");
     assert_eq!(stale_rcode, "NXRRSET", "{kind:?}");
-    assert_eq!(
-        (held_now.serial, held_now.refresh),
-        (Some(next), Some(5432)),
-        "{kind:?}"
-    );
+    assert_eq!(held_now, held, "{kind:?}");
 
     // The apex: a class-ANY delete, the last NS RR, the NS and SOA rrsets, the SOA RR.
     let apex_ns = || async {

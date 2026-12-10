@@ -36,21 +36,21 @@
 //! - the zone's settings, as observed against the live API of Gcore on 2026-12-09 in a throwaway
 //!   zone on the Free plan (`POST /dns/v2/zones`, then a `PUT` of the zone per change, each read
 //!   back and asked of both assigned name servers): a new zone was answered with `nx_ttl` 300,
-//!   `refresh` 5400, `retry` 3600, `expiry` 1209600, `contact` an e-mail address of the
-//!   provider's (the mock answers `hostmaster@example.net` in its place) and the primary server
-//!   `ns1.gcorelabs.net`, and served as
-//!   `<zone>. 300 IN SOA ns1.gcorelabs.net. <contact with "@" as "."> <serial> 5400 3600 1209600 300`;
-//!   `nx_ttl` 600 and 3600 were served as MINIMUM and as the SOA's TTL, 0 and 3900 refused with
-//!   `400` `{"exception":"validation_error","message":"validation error","error":"ttl of zone
-//!   must be in range 1 to 3600 seconds","validation":[{"field":"nx_ttl",…}]}`; a `refresh` of 0
-//!   was answered `200` and became 5400; a changed `contact` was refused with "contact editing is
-//!   prohibited by the tariff", a `contact` ending with a dot with "contact must be either fqdn
-//!   or valid email address, got: …", a changed `primary_server` with "primary NS editing is
-//!   prohibited by the tariff" (its `field` says `contact`); unchanged, both were taken; a `PUT`
-//!   with `name` and `refresh` alone reset `retry` and `expiry` to the values above; the serial
-//!   became the Unix time of every `PUT`, a named serial ignored, and of every rrset write; a
-//!   `PUT` answers `200` with `{}`; a `PUT` of the apex NS rrset was taken with a third name
-//!   server, with that one alone and with the two again, and served as written;
+//!   `refresh` 5400, `retry` 3600, `expiry` 1209600, `contact` an e-mail address of the provider's
+//!   (the mock answers `hostmaster@example.net` in its place) and the primary server
+//!   `ns1.gcorelabs.net`, and served as `<zone>. 300 IN SOA ns1.gcorelabs.net. <contact with "@" as
+//!   "."> <serial> 5400 3600 1209600 300`; `nx_ttl` 600 and 3600 were served as MINIMUM and as the
+//!   SOA's TTL, 0 and 3900 refused with `400`
+//!   `{"exception":"validation_error","message":"validation error","error":"ttl of zone must be in
+//!   range 1 to 3600 seconds","validation":[{"field":"nx_ttl",…}]}`; a `refresh` of 0 was answered
+//!   `200` and became 5400; a changed `contact` was refused with "contact editing is prohibited by
+//!   the tariff", a `contact` ending with a dot with "contact must be either fqdn or valid email
+//!   address, got: …", a changed `primary_server` with "primary NS editing is prohibited by the
+//!   tariff" (its `field` says `contact`); unchanged, both were taken; a `PUT` with `name` and
+//!   `refresh` alone reset `retry` and `expiry` to the values above; the serial became the Unix
+//!   time of every `PUT`, a named serial ignored, and of every rrset write; a `PUT` answers `200`
+//!   with `{}`; a `PUT` of the apex NS rrset was taken with a third name server, with that one
+//!   alone and with the two again, and served as written;
 //!
 //! Sources: <https://docs.gcore.com/api-reference/dns>, <https://api.gcore.com/dns/docs/swagger.yaml>,
 //! lego `providers/dns/internal/gcore` and dns-update `src/providers/gcore.rs`.

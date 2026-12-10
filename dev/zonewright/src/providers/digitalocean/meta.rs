@@ -188,9 +188,10 @@ const CAPABILITIES: Capabilities = Capabilities {
     // SOA with serial 0 throughout, and `get_soa` reports no serial (`soa.rs`).
     soa_serial: SoaSerial::Provider,
     // Observed on 2026-12-09 in the same domain (`records.rs`, "The zone apex"): an NS record
-    // created at the apex was taken, listed and served (by 2 of 3 servers within 15 s); the
-    // delete of the provider's own `ns3` record was answered 204, the listing held two and the
-    // servers converged on them; the delete of the added record (204) and `ns3` created again
-    // (201) were checked by their answer and the listing only. Written per record under `Expect::Matches`, creates before deletes.
+    // created at the apex was taken, listed and served (by 2 of 3 servers within 15 s); the delete
+    // of the provider's own `ns3` record was answered 204, the listing held two and the servers
+    // converged on them; the delete of the added record (204) and `ns3` created again (201) were
+    // checked by their answer and the listing only. Written per record under `Expect::Matches`,
+    // creates before deletes.
     apex_ns: ApexNs::Writable,
 };

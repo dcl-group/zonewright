@@ -1,12 +1,12 @@
 //! `get_soa` and `update_soa`: the SOA layer (`crate::soa`) over a query and DNS UPDATE.
 //!
 //! - read: a signed QUERY for `zone SOA IN`. The answer must come from an authority for the zone
-//!   (the AA bit) and hold exactly one SOA RR owned by the zone's name; its RDATA, compressed
-//!   names expanded (RFC 3597 section 4), is the SOA record (RFC 1035 section 3.3.13) and its TTL
-//!   the TTL of the SOA rrset (a TTL with the most significant bit set reads as zero, RFC 2181
-//!   section 8, as at the record level). No SOA at the name (a name that is not the apex of a zone the
-//!   server serves) is `Error::Protocol`; REFUSED is `Error::Forbidden`, NOTAUTH and an answer
-//!   without the AA bit `Error::ZoneNotFound`, as at the record level (`records.rs`).
+//!   (the AA bit) and hold exactly one SOA RR owned by the zone's name; its RDATA, compressed names
+//!   expanded (RFC 3597 section 4), is the SOA record (RFC 1035 section 3.3.13) and its TTL the TTL
+//!   of the SOA rrset (a TTL with the most significant bit set reads as zero, RFC 2181 section 8,
+//!   as at the record level). No SOA at the name (a name that is not the apex of a zone the server
+//!   serves) is `Error::Protocol`; REFUSED is `Error::Forbidden`, NOTAUTH and an answer without the
+//!   AA bit `Error::ZoneNotFound`, as at the record level (`records.rs`).
 //! - write (every field of the RR; the TTL of the SOA rrset is not offered, `meta.rs`): one
 //!   UPDATE with the prerequisite "RRset exists (value dependent)" naming the SOA RR
 //!   as read (RFC 2136 section 2.4.2), then "add to an RRset" of the new SOA RR (2.5.1). A server

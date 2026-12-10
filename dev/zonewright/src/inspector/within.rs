@@ -1,7 +1,9 @@
 //! One deadline and one stop for several calls (design sections 8.11 and 8.15).
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
+use std::pin::{Pin, pin};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -14,6 +16,19 @@ use super::{
 use crate::dns01::{CnameLookup, LookupError};
 use crate::name::DomainName;
 use crate::stop::{self, StopSignal};
+
+/// Polls work only while the deadline has time left. A ready reply and an elapsed deadline
+/// can be observed on the same poll after the task has been suspended.
+pub(crate) async fn before<F: Future>(at: Instant, mut work: Pin<&mut F>) -> Option<F::Output> {
+    let mut timer = pin!(tokio::time::sleep_until(at));
+    poll_fn(|cx| {
+        if Instant::now() >= at || timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
 
 /// An [`Inspector`] with a deadline, a stop, or both: the result of [`Inspector::within`] and
 /// [`Inspector::with_stop`].
@@ -76,8 +91,9 @@ use crate::stop::{self, StopSignal};
 /// the view and the stop compose: the earlier of the view's deadline and the signal's
 /// deadline, or the signal fired before either, ends the call, and the result says which
 /// ([`Report::deadline_reached`] for the view's deadline, [`InspectorError::Stopped`] with its
-/// `cause` for the signal). At the same instant, the stop. [`Within::remaining`] counts the
-/// view's own deadline only; [`StopSignal::remaining`] counts the signal's.
+/// `cause` for the signal). At the same instant, the stop. A reply still pending when the
+/// deadline is observed times out, even if the same poll could read the packet.
+/// [`Within::remaining`] counts the view's own deadline only.
 #[derive(Clone, Debug)]
 pub struct Within<'a> {
     inspector: &'a Inspector,
@@ -131,9 +147,9 @@ impl<'a> Within<'a> {
         self
     }
 
-    /// True once a signal of the view has fired or its deadline has passed: every call made
-    /// through the view then stops at its start. The view's own deadline is not counted
-    /// ([`Within::remaining`]).
+    /// True once a signal of the view has fired or its deadline has passed. A call reports the
+    /// view's own deadline if it passed before the stop. See [`Within::remaining`] for the
+    /// view's deadline.
     #[must_use]
     pub fn is_stopped(&self) -> bool {
         self.stops.iter().any(StopSignal::is_stopped)
@@ -291,7 +307,7 @@ fn lookup_stopped(cause: crate::StopCause, at: &str) -> LookupError {
 impl<T: Transport> Guard<'_, T> {
     /// Runs the future `make` builds under the signals; `Err` is a stop found at the start.
     async fn under<F: Future>(&self, make: impl FnOnce() -> F) -> Result<F::Output, crate::Error> {
-        stop::run_all(self.stops, make).await
+        stop::run_all(self.stops, self.until, make).await
     }
 
     pub(crate) async fn discover(&self, zone: &DomainName) -> Result<Discovery, InspectorError> {
@@ -451,7 +467,9 @@ impl<T: Transport> Guard<'_, T> {
 /// public types above only pass the deadline on.
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::net::SocketAddr;
+    use std::task::{Context, Waker};
     use std::time::Duration;
 
     use tokio::time::Instant;
@@ -465,6 +483,9 @@ mod tests {
     };
     use crate::name::DomainName;
     use crate::record::RecordType;
+    use crate::{StopCause, StopSignal};
+
+    use super::Guard;
 
     const NAME: &str = "_acme-challenge.example.org";
 
@@ -482,6 +503,68 @@ mod tests {
 
     fn after(budget: Duration) -> Until {
         Some(Instant::now() + budget)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_earlier_event_ends_the_question_even_when_both_are_ready() {
+        let server = addr(1);
+        let second = Duration::from_secs(1);
+        for in_flight in [false, true] {
+            for (stop_after, expected) in [
+                (second, Answer::Stopped),
+                (second * 2, Answer::Stopped),
+                (second * 3, Answer::Timeout),
+            ] {
+                let e = static_engine(&[server]);
+                *e.transport.delay.lock().unwrap() = second * 3;
+                e.transport.reply(server, NAME, RecordType::A, nodata());
+                let signal = StopSignal::new();
+                let stops = [signal.clone()];
+                let guard = Guard {
+                    engine: &e,
+                    until: after(second * 2),
+                    stops: &stops,
+                };
+                let ask = question(RecordType::A);
+                let mut querying = std::pin::pin!(guard.query_server(server, &ask));
+                if in_flight {
+                    assert!(
+                        querying
+                            .as_mut()
+                            .poll(&mut Context::from_waker(Waker::noop()))
+                            .is_pending()
+                    );
+                }
+                tokio::time::advance(stop_after).await;
+                signal.stop();
+                tokio::time::advance(second * 3).await;
+                assert_eq!(querying.await, expected, "{in_flight} {stop_after:?}");
+                assert_eq!(e.transport.total_calls(), usize::from(in_flight));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_equal_signal_deadline_wins_during_discovery() {
+        let resolver = addr(9);
+        let e = Engine::new(config_with(vec![resolver]), Fake::default()).unwrap();
+        e.transport
+            .on(resolver, "example.org", RecordType::NS, Behavior::Hang);
+        let budget = Duration::from_secs(1);
+        let stops = [StopSignal::after(budget)];
+        let guard = Guard {
+            engine: &e,
+            until: after(budget),
+            stops: &stops,
+        };
+        assert!(matches!(
+            guard.discover(&zone()).await,
+            Err(InspectorError::Stopped {
+                cause: StopCause::Deadline,
+                ..
+            })
+        ));
+        assert_eq!(e.transport.total_calls(), 1);
     }
 
     fn static_engine(servers: &[SocketAddr]) -> Engine<Fake> {

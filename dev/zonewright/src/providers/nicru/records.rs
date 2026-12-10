@@ -286,9 +286,9 @@
 //! characters, refused as above). A kept read ([`read_record_with`]) takes the `string`
 //! elements of a record of a form seen as its strings; one element of more than 255 octets of
 //! ASCII without a quote or a backslash as its cuts of 255, as served (300, 510 and 1000 octets,
-//! observed); every other record, an empty element included, as non-canonical data (its text
-//! joined), since what the name servers serve for it is cut otherwise than listed or was not
-//! seen.
+//! observed); every other record, an empty element included, as non-canonical data preserving
+//! the listed elements, since what the name servers serve for it is cut otherwise than listed
+//! or was not seen.
 //!
 //! (4) The crate has no canonical text for these types (design section 4.7); a listing carries
 //! them as non-canonical data and they are not among `record_types`. Observed against the live API
@@ -528,29 +528,32 @@ pub(super) fn read_record_with(
 /// TXT in the kept reading (module documentation, note 3, "TXT strings kept"): the `string`
 /// elements as listed where they are a form seen served so ([`kept_form_seen`]); one element of
 /// more than 255 octets of ASCII without a quote or a backslash as its cuts of 255, as served;
-/// non-canonical (the strings joined) for every other record, an empty element included, since
-/// the name servers serve it cut otherwise than listed or in a way not observed.
+/// non-canonical for every other record, an empty element included, since the name servers serve
+/// it cut otherwise than listed or in a way not observed. Keep the listed elements distinct for
+/// comparisons with a stored rrset.
 // Observed against the live API of nic.ru on 2026-12-07, 2026-12-08 and 2026-12-09 (module
 // documentation, note 3): `part one`, `part two` served as listed; one element of 300, 510 and
 // 1000 octets served in cuts of 255; 255 followed by ` second`, 255, 255 and `x`, 254 and `x`,
 // and `x` and 255 each served cut otherwise than listed.
 fn read_txt_kept(rr: &Rr) -> RecordData {
-    let joined = || RecordData::non_canonical(rr.txt.as_deref().unwrap_or_default());
+    let opaque = || {
+        // XML 1.0 cannot contain U+001E, so a previously stored opaque value using joined
+        // XML text cannot match this representation even if its text looks like a JSON array.
+        // When the listing has no string elements, both `rr.strings` and `rr.txt` are absent.
+        let listed = serde_json::Value::from(rr.strings.clone());
+        RecordData::non_canonical(&format!("\u{1e}{listed}"))
+    };
     let Some(strings) = rr.strings.as_deref() else {
-        return joined();
+        return opaque();
     };
     if strings.is_empty() || strings.iter().any(String::is_empty) {
-        return joined();
+        return opaque();
     }
     if kept_form_seen(strings.iter().map(String::as_bytes)) {
-        return match strings {
-            // One string: the text itself, the `Raw` rule.
-            [one] => RecordData::from_provider_kept(RecordType::TXT, one, None, TXT_READ),
-            _ => CharacterStrings::new(strings.iter().map(|s| s.as_bytes().to_vec()))
-                .ok()
-                .and_then(|kept| kept.to_data().ok())
-                .unwrap_or_else(joined),
-        };
+        return CharacterStrings::new(strings.iter().map(|s| s.as_bytes().to_vec()))
+            .ok()
+            .and_then(|kept| kept.to_data().ok())
+            .unwrap_or_else(opaque);
     }
     match strings {
         [one]
@@ -560,9 +563,9 @@ fn read_txt_kept(rr: &Rr) -> RecordData {
             CharacterStrings::new(one.as_bytes().chunks(STRING_MAX).map(<[u8]>::to_vec))
                 .ok()
                 .and_then(|kept| kept.to_data().ok())
-                .unwrap_or_else(joined)
+                .unwrap_or_else(opaque)
         }
-        _ => joined(),
+        _ => opaque(),
     }
 }
 

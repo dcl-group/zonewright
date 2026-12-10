@@ -1833,6 +1833,7 @@ async fn nicru_recovery(run: RecoveryRun<'_>) {
     let state = restarted.staged_state(zone).await.unwrap();
     eprintln!("live: recovery: after the stopped add: {state:?}");
     assert!(state.staged && state.mark.is_none(), "{state:?}");
+    common::live::stop_if_rate_refused("recovery");
     let e = restarted
         .add_txt_value(zone, name, &txt(&format!("zw-live-{}-b", run.tag)), None)
         .await
@@ -1898,6 +1899,7 @@ async fn nicru_recovery(run: RecoveryRun<'_>) {
         published.contains(&value.to_data().unwrap()),
         "{published:?}"
     );
+    common::live::stop_if_rate_refused("recovery");
     assert_eq!(
         restarted
             .remove_txt_value(zone, name, &value)
@@ -5293,6 +5295,7 @@ async fn live_nicru_add_and_remove() {
                 .unwrap(),
                 AddOutcome::Appended
             );
+            common::live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.add_txt_value(&zone, &name, b, ttl).await.unwrap(),
                 AddOutcome::AlreadyPresent
@@ -5315,6 +5318,7 @@ async fn live_nicru_add_and_remove() {
                 RemoveOutcome::Removed
             );
             served(&[b]).await;
+            common::live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::NotPresent
@@ -5547,6 +5551,7 @@ async fn live_nicru_record_round_trip() {
             );
             let log = common::live::log();
             let mark = log.mark();
+            common::live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
                 SetOutcome::Unchanged
@@ -6426,6 +6431,7 @@ async fn nicru_assumptions(run: NicruRun) {
                     continue;
                 }
                 let mark = requests.mark();
+                common::live::stop_if_rate_refused(TEST);
                 let repeat = client.set_rrset(&zone, set, Expect::Any).await;
                 eprintln!(
                     "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -6674,6 +6680,7 @@ async fn nicru_assumptions(run: NicruRun) {
             ] {
                 let refused_set = live_txt_set(&refused_txt, ttl, std::slice::from_ref(&value));
                 let mark = requests.mark();
+                common::live::stop_if_rate_refused(TEST);
                 let outcome = client.set_rrset(&zone, &refused_set, Expect::Any).await;
                 eprintln!(
                     "live: {TEST}: {what} through set_rrset: {:?}, sent {}",
@@ -6686,6 +6693,7 @@ async fn nicru_assumptions(run: NicruRun) {
                     format!("{what} was not refused by set_rrset before a write"),
                 );
                 let mark = requests.mark();
+                common::live::stop_if_rate_refused(TEST);
                 let outcome = client.add_txt_value(&zone, &refused_txt, &value, ttl).await;
                 eprintln!(
                     "live: {TEST}: {what} through add_txt_value: {:?}, sent {}",
@@ -6719,6 +6727,7 @@ async fn nicru_assumptions(run: NicruRun) {
                 ),
             ] {
                 let mark = requests.mark();
+                common::live::stop_if_rate_refused(TEST);
                 let outcome = client.set_rrset(&zone, &refused_set, Expect::Any).await;
                 eprintln!(
                     "live: {TEST}: {what} through set_rrset: {:?}, sent {}",
@@ -7496,7 +7505,7 @@ mod served_over_dns {
     }
 }
 
-// ---- TXT strings kept, and what is not offered ---------------------------------------------------
+// ---- TXT strings kept, and what is not offered --------------------------------------------------
 
 /// The owner name of the kept-reading tests, relative and absolute.
 const KEPT_REL: &str = "kept";
@@ -7719,11 +7728,11 @@ async fn nicru_kept_txt_refuses_unseen_forms() {
 /// Records another writer stored, read in the kept reading as the name servers serve them: the
 /// elements of a record of a form seen served as listed (two strings of at most 19 octets of
 /// record text) one string each, one element over 255 octets as its cuts of 255 (300, 510 and
-/// 1000 octets were served so); a record whose text is longer reads as non-canonical data, its
-/// text joined, since the name servers serve it cut otherwise than listed (observed on
-/// 2026-12-08 and 2026-12-09), and so do two strings of more than 19 octets and three strings,
-/// not seen served (decision 149 (8)); the joined reading of each is its joined value. A joined
-/// value added next to them keeps them.
+/// 1000 octets were served so); a record whose text is longer reads as non-canonical data with
+/// its listed elements preserved, since the name servers serve it cut otherwise than listed
+/// (observed on 2026-12-08 and 2026-12-09), and so do two strings of more than 19 octets and
+/// three strings, not seen served (decision 149 (8)). The joined reading of each is its joined
+/// value. A joined value added next to them keeps them.
 #[tokio::test]
 async fn nicru_kept_read_of_foreign_forms() {
     let (mock, client) = setup().await;
@@ -7786,13 +7795,14 @@ async fn nicru_kept_read_of_foreign_forms() {
         .map(|r| r.as_str().to_owned())
         .collect();
     raw.sort();
-    let mut expected_raw = vec![
-        format!("{y255}after"),
-        format!("before{z510}"),
-        format!("{v254}x"),
-        "txtvers=1rp=printers/1".to_owned(),
-        "abc".to_owned(),
-    ];
+    let mut expected_raw = [
+        &[y255.as_str(), "after"][..],
+        &["before", &z510],
+        &[&v254, "x"],
+        &["txtvers=1", "rp=printers/1"],
+        &["a", "b", "c"],
+    ]
+    .map(|strings| format!("\u{1e}{}", serde_json::to_string(strings).unwrap()));
     expected_raw.sort();
     assert_eq!(raw, expected_raw);
 
@@ -7819,6 +7829,81 @@ async fn nicru_kept_read_of_foreign_forms() {
             .count(),
         8
     );
+}
+
+/// Distinct unsupported cuts remain distinct in a kept read. Matching against the previous
+/// cuts, including a stored snapshot using the former joined format, refuses the write.
+#[tokio::test]
+async fn nicru_kept_txt_matches_distinguish_opaque_cuts() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    let before = "<txt><string>a</string><string>b</string><string>cd</string></txt>";
+    let after = "<txt><string>a</string><string>bc</string><string>d</string></txt>";
+    let read = || async {
+        client
+            .get_rrset_with(
+                &zone(),
+                &dn(KEPT),
+                RecordType::TXT,
+                zonewright::TxtBoundaries::Kept,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    let first = control.insert_raw("example.org", KEPT_REL, "TXT", before, None);
+    let stale = read().await;
+    control.insert_raw("example.org", KEPT_REL, "TXT", after, None);
+    let both = read().await;
+    assert_eq!(both.records().len(), 2);
+    assert!(both.records().iter().all(|record| !record.is_canonical()));
+    assert!(both.records().contains(&stale.records()[0]));
+
+    control.unstage(first);
+    control.commit("example.org");
+    let current = read().await;
+    assert_ne!(stale, current);
+    let wanted = kept_set(KEPT, &[&[b"new"]]);
+    let legacy = |raw| -> RrSet {
+        serde_json::from_value(serde_json::json!({
+            "name": KEPT,
+            "type": "TXT",
+            "txt_boundaries": "kept",
+            "records": [{"raw": raw}],
+        }))
+        .unwrap()
+    };
+    for expected in [stale, legacy("abcd"), legacy(r#"["a","bc","d"]"#)] {
+        let error = client
+            .delete_rrset(
+                &zone(),
+                &dn(KEPT),
+                RecordType::TXT,
+                Expect::Matches(&expected),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PreconditionFailed);
+        let error = client
+            .set_rrset(&zone(), &wanted, Expect::Matches(&expected))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PreconditionFailed);
+    }
+
+    let stored: RrSet = serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
+    assert_eq!(
+        client
+            .set_rrset(&zone(), &stored, Expect::Matches(&stored))
+            .await
+            .unwrap(),
+        SetOutcome::Unchanged
+    );
+    assert_eq!(read().await, current);
+    let published = control.published(KEPT_REL, "TXT");
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].raw.as_deref(), Some(after));
 }
 
 /// The kept reading tells `"a" "b"` from `"ab"`, and a change of the cuts alone is a write

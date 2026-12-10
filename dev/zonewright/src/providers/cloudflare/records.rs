@@ -168,7 +168,8 @@
 //! strings of 255 octets and the rest (observed on 2026-12-07 and 2026-12-08). Quoted content
 //! in a shape not seen listed is non-canonical data ([`kept_shape_seen`]): two strings with
 //! nothing between them (`"a""b"` is stored as `"a" "b"`, so it is never listed so), and an
-//! empty string first or last.
+//! empty string in any form but `"a" "" "b"`, the one form the client writes with an empty
+//! string beside others (first, last, two in a row, or with more strings around it).
 //!
 //! Observed against the live API of Cloudflare on 2026-12-09 (a probe of plain requests: each
 //! content created, read by identifier, listed, and asked at both of the zone's name servers):
@@ -177,8 +178,8 @@
 //! strings, so this is a spelling only); UTF-8 text in two strings of 254 and 46 octets was
 //! listed with every octet outside ASCII as a `\DDD` escape, the cuts kept, and served as 254
 //! and 46 octets; unquoted content of 300 octets was listed as sent and served as strings of 255
-//! and 45 octets. So an empty string between two others is written and read in the kept
-//! reading, and listed unquoted content over 255 octets reads as its cuts of 255.
+//! and 45 octets. So `"a" "" "b"`, an empty string between two others, is written and read in
+//! the kept reading, and listed unquoted content over 255 octets reads as its cuts of 255.
 //!
 //! Refused with `Error::InvalidInput` after the read and before any write ([`sendable_txt_data`]):
 //! a record with an empty string in any form but `"a" "" "b"` (decision 149 (7)): first or last,
@@ -380,13 +381,14 @@ fn text_field<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// Whether quoted `content` has a shape the API was seen to list and its name servers to serve
-/// string by string: quoted strings separated by white space, an empty string only between two
-/// others.
+/// string by string: quoted strings separated by white space, none of them empty, or the three
+/// strings of `"a" "" "b"` (the one form with an empty string that the client writes,
+/// [`sendable_txt_data`]; decision 149 (7)).
 // Observed against the live API of Cloudflare on 2026-12-09 (a probe of plain requests: the
 // content created, read back, listed and asked at the zone's name servers): `"a" "" "b"` was
 // stored, listed and served as the strings `a`, ``, `b`; `"a""b"` was stored and listed as
-// `"a" "b"`, so content with nothing between two strings was not seen listed; an empty string
-// first or last was not tried.
+// `"a" "b"`, so content with nothing between two strings was not seen listed; no other form with
+// an empty string was tried.
 fn kept_shape_seen(content: &str) -> bool {
     let mut empty = Vec::new();
     let mut rest = content.trim().as_bytes();
@@ -411,7 +413,11 @@ fn kept_shape_seen(content: &str) -> bool {
             return false;
         }
     }
-    rest.is_empty() && empty.first() == Some(&false) && empty.last() == Some(&false)
+    rest.is_empty()
+        && match empty.as_slice() {
+            [false, true, false] => true,
+            shape => !shape.is_empty() && shape.iter().all(|empty| !empty),
+        }
 }
 
 /// The value of one record in the TXT reading `txt` (module documentation, "TXT strings kept"):

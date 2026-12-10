@@ -4204,6 +4204,7 @@ async fn live_cloudflare_record_round_trip() {
                 .unwrap();
             assert_eq!(read, a1);
             served(RecordType::A, a1.records()).await;
+            common::live::stop_if_rate_refused("record_round_trip");
             assert_eq!(
                 client.set_rrset(&zone, &a1, Expect::Any).await.unwrap(),
                 SetOutcome::Unchanged
@@ -4921,6 +4922,7 @@ async fn assumptions_steps(
             continue;
         }
         let mark = log.mark();
+        common::live::stop_if_rate_refused(TEST);
         let repeat = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -5078,6 +5080,7 @@ async fn assumptions_steps(
         }
         if ok && ttl == automatic {
             let mark = log.mark();
+            common::live::stop_if_rate_refused(TEST);
             let repeat = client.set_rrset(&zone, &retuned, Expect::Any).await;
             eprintln!(
                 "live: {TEST}: repeat of the provider's default TTL on {name} {rtype}: \
@@ -5325,6 +5328,7 @@ async fn assumptions_steps(
         )
         .unwrap();
         let mark = log.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: a TXT value with {what} through set_rrset: {:?}, sent {}",
@@ -5367,6 +5371,7 @@ async fn assumptions_steps(
     ] {
         let set = RrSet::new(name.clone(), rtype, short, [data(rtype, text)]).unwrap();
         let mark = log.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: {rtype} {text:?} through set_rrset: {:?}, sent {}",
@@ -5515,6 +5520,7 @@ async fn assumptions_steps(
         format!("one value added by two clients at once: {a:?} and {b:?}"),
     );
     let mark = log.mark();
+    common::live::stop_if_rate_refused(TEST);
     let removed = client
         .remove_txt_value(&zone, &race_name, &race_value)
         .await;
@@ -5951,6 +5957,7 @@ async fn live_cloudflare_foreign_attributes() {
         RrSet::new(px.clone(), RecordType::A, ttl, texts.iter().map(|t| a(t))).unwrap()
     };
     let mark = requests.mark();
+    common::live::stop_if_rate_refused(TEST);
     let outcome = client
         .set_rrset(
             &zone,
@@ -6011,6 +6018,7 @@ async fn live_cloudflare_foreign_attributes() {
     )
     .unwrap();
     let mark = requests.mark();
+    common::live::stop_if_rate_refused(TEST);
     let outcome = client.set_rrset(&zone, &grown, Expect::Any).await;
     eprintln!(
         "live: {TEST}: a member added to {mix} A: {:?}, sent {}",
@@ -6376,7 +6384,7 @@ async fn cloudflare_provider_default_ttl() {
     }
 }
 
-// ---- TXT strings kept, and what is not offered ---------------------------------------------------
+// ---- TXT strings kept, and what is not offered --------------------------------------------------
 
 /// A TXT record of the kept reading from its strings.
 fn kept(strings: &[&[u8]]) -> zonewright::CharacterStrings {
@@ -6826,8 +6834,10 @@ async fn cloudflare_kept_txt_joined_writes_keep_cuts() {
 }
 
 /// Quoted content in a shape not seen listed (two strings with nothing between them, an empty
-/// string first or last) is non-canonical data in the kept reading; an empty string between two
-/// others, seen listed and served on 2026-12-09, is read string by string.
+/// string in any form but `"a" "" "b"`: first, last, two in a row, or with more strings around
+/// it) is non-canonical data in the kept reading; `"a" "" "b"`, seen listed and served on
+/// 2026-12-09 and the one such form the client writes, is read string by string (decision 149
+/// (7)).
 #[tokio::test]
 async fn cloudflare_kept_read_of_unseen_shapes() {
     let (mock, client) = setup().await;
@@ -6840,6 +6850,9 @@ async fn cloudflare_kept_read_of_unseen_shapes() {
         (r#""a""b""#, None),
         (r#""" "x""#, None),
         (r#""x" """#, None),
+        (r#""a" "" "" "b""#, None),
+        (r#""a" "" "b" "" "c""#, None),
+        (r#""a" "b" "" "c""#, None),
     ]
     .into_iter()
     .enumerate()

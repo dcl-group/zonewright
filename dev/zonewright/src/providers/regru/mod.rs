@@ -15,7 +15,7 @@
 //! several requests, creates before removals. Every add and every removal is followed by a read
 //! of the zone that confirms it. `get_soa` reads the two SOA times the API has, the TTL of the
 //! whole zone and MINIMUM; `update_soa` changes MINIMUM and resends the TTL of the zone as read,
-//! without a condition (see [`Regru`]).
+//! without a condition.
 
 pub(crate) mod meta;
 

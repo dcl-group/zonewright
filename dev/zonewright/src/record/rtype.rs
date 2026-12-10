@@ -92,7 +92,7 @@ impl RecordType {
 
 /// Mnemonics of the IANA "Resource Record (RR) TYPEs" registry, sorted by code.
 ///
-/// Registry state of 2026-11-09 (the registry's "last updated" date), taken from
+/// Registry state of 2026-12-07 (the registry's "last updated" date), taken from
 /// <https://www.iana.org/assignments/dns-parameters/dns-parameters-4.csv>. One departure: the
 /// registry's mnemonic for 255 is `*`; it is printed as `ANY`, the spelling of zone files and
 /// tools, and `*` is accepted on input.
@@ -113,7 +113,8 @@ const MNEMONICS: &[(u16, &str)] = &[
     (105, "L32"), (106, "L64"), (107, "LP"), (108, "EUI48"), (109, "EUI64"), (128, "NXNAME"),
     (249, "TKEY"), (250, "TSIG"), (251, "IXFR"), (252, "AXFR"), (253, "MAILB"), (254, "MAILA"),
     (255, "ANY"), (256, "URI"), (257, "CAA"), (258, "AVC"), (259, "DOA"), (260, "AMTRELAY"),
-    (261, "RESINFO"), (262, "WALLET"), (263, "CLA"), (264, "IPN"), (32768, "TA"), (32769, "DLV"),
+    (261, "RESINFO"), (262, "WALLET"), (263, "CLA"), (264, "IPN"), (265, "AIDISCA"), (266, "AIINDEX"),
+    (32768, "TA"), (32769, "DLV"),
     (61440, "DELEG"),
 ];
 

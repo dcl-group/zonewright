@@ -17,13 +17,14 @@
 #                                            the served SOA compared with what was read first. The
 #                                            times are set back at exit whatever happened, unless a
 #                                            rate refusal stopped the run (then the log says what to
-#                                            set back)
+#                                            set back; the summary is printed in either case)
 #   live/scripts/live-probe-050-regru.sh cleanup   removes every record whose name holds, as one whole
 #                                            label, exactly `<prefix>-p050-<8 hex digits>` (the
 #                                            mode `soa` writes none)
 #
 # Variables: the ZONEWRIGHT_LIVE_REGRU_* lines of $ZW_LIVE_ENV (default ~/.env, mode 600), loaded with
-# eval and never printed (SETTINGS, CREDENTIALS, ZONE, PREFIX). One call every 3.2 s. The password
+# eval and never printed (SETTINGS, CREDENTIALS, ZONE, PREFIX). One call every 3.2 s. A rate refusal
+# (HTTP 429 or `EXCEEDED_ALLOWED_CONNECTION_RATE`) ends the run without another call. The password
 # is replaced by <redacted> in everything printed.
 #
 # Never add `set -x` here: it would print the password.
@@ -33,7 +34,7 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 envfile="${ZW_LIVE_ENV:-$HOME/.env}"
 logdir="${ZW_LIVE_LOGS:-$repo/live-logs}"
 mode="${1:-}"
-case "$mode" in soa | cleanup) ;; *) sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
+case "$mode" in soa | cleanup) ;; *) sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
 die() { echo "probe: $*" >&2; exit 2; }
 [ -f "$envfile" ] || die "$envfile does not exist"
 [ "$(stat -c %a "$envfile")" = 600 ] || die "$envfile must be mode 600"
@@ -58,24 +59,32 @@ form() { # [input JSON]: curl configuration with the form fields
 }
 redact() { jq -Rrs '($ENV.ZONEWRIGHT_LIVE_REGRU_CREDENTIALS|fromjson).password as $p | split($p) | join("<redacted>")'; }
 
-# call <function> <jq filter on the input>: one zone call, logged, then the pause; sets $body and
-# $code (ok or the error code). A rate refusal ends the probe at once, without any further call.
+# call <function> <jq filter on the input>: one zone call, logged, then the pause; sets $body,
+# $status (the HTTP status) and $code (ok or the error code). A rate refusal (HTTP 429, or the
+# code `EXCEEDED_ALLOWED_CONNECTION_RATE`; the crate's `regru/api.rs` treats both as one) ends the
+# probe at once, without any further call: in the body of the script the call exits; inside the
+# exit trap `finish` it returns 1 instead, so that `finish` still prints what to set back by hand
+# and the summary. After a rate refusal `call` sends nothing.
 rate_stop=0
+exiting=0
 call() {
   local fn="$1" extra="${2:-.}" input out
+  if [ "$rate_stop" = 1 ]; then status=""; body=""; code=""; [ "$exiting" = 1 ] || exit 3; return 1; fi
   input="$(jq -cn --arg z "$zone" "{domains:[{dname:\$z}]} | $extra")"
   say ""; say "## $fn $(jq -c 'del(.domains)' <<<"$input")"
-  out="$(form "$input" | curl -sS --max-time 40 -K - -X POST "$api/$fn" 2>&1 | tr -d '\r' | redact)"
-  body="$out"
+  out="$(form "$input" | curl -sS --max-time 40 -K - -X POST -w '\n%{http_code}' "$api/$fn" 2>&1)"
+  status="${out##*$'\n'}"
+  body="$(printf '%s' "${out%$'\n'*}" | tr -d '\r' | redact)"
+  [ "$status" = "$out" ] && body=""
   code="$(jq -r 'if .result=="success" then ((.answer.domains // [{result:"success"}])[0] | if .result=="success" then "ok" else (.error_code // "?") end) else (.error_code // "?") end' <<<"$body" 2>/dev/null || echo "?")"
-  say "   -> $code"
+  say "   -> $status $code"
   { jq -c . <<<"$body" 2>/dev/null || echo "$body"; } | cut -c1-3000 | sed 's/^/   /' | tee -a "$log"
-  case "$code" in
-    *EXCEEDED_ALLOWED_CONNECTION_RATE*)
-      rate_stop=1
-      say "   RATE REFUSAL: the probe stops without another call."
-      exit 3 ;;
-  esac
+  if [ "$status" = 429 ] || [[ "$code" == *EXCEEDED_ALLOWED_CONNECTION_RATE* ]]; then
+    rate_stop=1
+    say "   RATE REFUSAL: the probe stops without another call."
+    [ "$exiting" = 1 ] || exit 3
+    return 1
+  fi
   sleep 3.2
 }
 j() { jq -cn --arg v "$1" '$v'; }
@@ -89,15 +98,17 @@ summary="$mode: did not finish"
 changed=0
 old_ttl=""; old_min=""
 finish() {
+  exiting=1
   if [ "$changed" = 1 ] && [ "$rate_stop" = 0 ]; then
     say ""; say "# set the times back as read: ttl $old_ttl, minimum_ttl $old_min"
-    call zone/update_soa ".ttl=$(j "$old_ttl") | .minimum_ttl=$(j "$old_min")"
-    call zone/get_resource_records
-    say "   soa now: $(jq -c '.answer.domains[0].soa' <<<"$body")"
-    [ "$(jq -c '.answer.domains[0].soa | {ttl, minimum_ttl}' <<<"$body")" = "$(jq -cn --arg t "$old_ttl" --arg m "$old_min" '{ttl:$t, minimum_ttl:$m}')" ] && changed=0
+    if call zone/update_soa ".ttl=$(j "$old_ttl") | .minimum_ttl=$(j "$old_min")" && call zone/get_resource_records; then
+      say "   soa now: $(jq -c '.answer.domains[0].soa' <<<"$body")"
+      [ "$(jq -c '.answer.domains[0].soa | {ttl, minimum_ttl}' <<<"$body")" = "$(jq -cn --arg t "$old_ttl" --arg m "$old_min" '{ttl:$t, minimum_ttl:$m}')" ] && changed=0
+    fi
   fi
   [ "$rate_stop" = 1 ] && [ "$changed" = 1 ] && say "   SET BACK BY HAND once the refusal has ended: zone/update_soa ttl $old_ttl, minimum_ttl $old_min"
-  say "summary: $summary$([ "$changed" = 1 ] && echo "; THE SOA TIMES WERE NOT SET BACK (ttl $old_ttl, minimum_ttl $old_min)")"
+  [ "$rate_stop" = 1 ] && [ "$mode" = cleanup ] && summary="cleanup: stopped by a rate refusal after ${n:-0} records removed; run it again once the refusal has ended"
+  say "summary: $summary$([ "$changed" = 1 ] && echo "; THE SOA TIMES WERE NOT SET BACK (ttl $old_ttl, minimum_ttl $old_min)")$([ "$rate_stop" = 1 ] && echo "; stopped by a rate refusal")"
 }
 trap finish EXIT
 

@@ -31,7 +31,8 @@ use std::time::Duration;
 /// application's settings: `ContextOptions::request_timeout` (and `connect_timeout` for RFC
 /// 2136), the client's pacing interval, [`ContextOptions::max_concurrent_calls`] and the grace
 /// period of the [`StopSignal`](crate::StopSignal). How fast the provider answers does not enter:
-/// every attempt is bounded by the timeout and every wait by a constant or a setting.
+/// every attempt is bounded by the timeout. The bounds assume the executor polls the call
+/// and any other admitted calls ahead of it in an uninterruptible wait when they wake.
 ///
 /// [`ContextOptions::max_concurrent_calls`]: crate::ContextOptions::max_concurrent_calls
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,8 +84,7 @@ impl TimeBound {
     /// The bound of the whole call, from its start (the queue of the cap included), under a
     /// signal whose deadline is at most `budget` after the call starts
     /// ([`StopSignal::within`](crate::StopSignal::within)): `budget` plus
-    /// [`after_stop`](TimeBound::after_stop), or [`whole_call`](TimeBound::whole_call) when that
-    /// is shorter and the queue is empty.
+    /// [`after_stop`](TimeBound::after_stop). An unbounded `after_stop` is returned unchanged.
     #[must_use]
     pub fn under_deadline(&self, budget: Duration) -> Bound {
         match self.after_stop {
@@ -125,9 +125,9 @@ pub enum Unbounded {
     /// calls: at its request pacing, or for a token another call is exchanging. Setting a cap
     /// makes it bounded.
     NoConcurrencyCap,
-    /// The call can wait for the lock of its name or zone behind the client's other calls (at
-    /// most `N − 1` of them under a cap of `N`), and how long those take depends on what they
-    /// are. A cap of one removes the wait.
+    /// The call can wait for the lock of its name or zone behind another call whose length
+    /// depends on its operation and records. Clients sharing a context also share these
+    /// locks, so the per-client cap leaves this wait possible even at one.
     BehindOtherCalls,
     /// The number of requests of the operation depends on the zone and the records (the pages
     /// of a listing, the records a value or a set touches, the looks at a provider-side
@@ -376,17 +376,6 @@ mod computed {
                 .repeated(),
             )
         }
-
-        /// The cap that bounds the waits of a whole call behind other calls: `Err` with the
-        /// reason when there is none, or more than one call can run.
-        #[cfg(feature = "nicru")]
-        fn alone(&self) -> Result<(), Unbounded> {
-            match self.cap.map(NonZeroUsize::get) {
-                None => Err(Unbounded::NoConcurrencyCap),
-                Some(1) => Ok(()),
-                Some(_) => Err(Unbounded::BehindOtherCalls),
-            }
-        }
     }
 
     /// A write: the operations that settling sections and single-record replacements are part
@@ -488,15 +477,15 @@ mod computed {
                 let Some(chain) = chains::whole(operation) else {
                     return Bound::Unbounded(Unbounded::StepsNotCounted);
                 };
-                // `list_zones` and `check` take no lock: only the pacing and the token cache
-                // stand between them and the other calls, and the cap bounds those.
-                let locks = !matches!(operation, Operation::ListZones | Operation::Check);
-                if locks && let Err(reason) = timing.alone() {
-                    return Bound::Unbounded(reason);
-                }
-                match timing.settings() {
-                    Some(settings) => Bound::Within(chains::worst(settings, &[chain])),
-                    None => Bound::Unbounded(Unbounded::NoConcurrencyCap),
+                let Some(settings) = timing.settings() else {
+                    return Bound::Unbounded(Unbounded::NoConcurrencyCap);
+                };
+                // Only `list_zones` and `check` avoid the context's zone and name locks.
+                // The per-client cap bounds their own pacing and token waits.
+                if matches!(operation, Operation::ListZones | Operation::Check) {
+                    Bound::Within(chains::worst(settings, &[chain]))
+                } else {
+                    Bound::Unbounded(Unbounded::BehindOtherCalls)
                 }
             }
         }

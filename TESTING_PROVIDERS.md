@@ -427,7 +427,12 @@ gates run first.
    provider's implicit apex record.
 2. **Everything written is deleted** by identifier, or by name and type, also on failure, and only
    what the run wrote. Nothing is listed and deleted by pattern; after a killed run the names the
-   log announced (`live: <test>: writes at ...`) are deleted by hand, and the test is run again.
+   log announced (`live: <test>: writes at ...`) are deleted by hand, and the test is run again. The
+   one exception is the `cleanup` mode of the `live/scripts/live-probe-050-<id>.sh` scripts, which
+   removes only names of the script's own exact form `<prefix>-p050-<8 hex digits>` (as one whole
+   label, and a throwaway zone named exactly `<prefix>-p050-<8 hex digits>.com` where a mode of the
+   script creates zones) left by a crashed run, and is run only when no other run of that script is
+   live.
 3. **Leftovers** are the names with a label that begins with `zw` or `_zw`. Where a listing can hide
    names (underscore names at one provider), the announced names are read one by one.
 4. **No request during a rate refusal.** No test of that provider starts until the stated wait has

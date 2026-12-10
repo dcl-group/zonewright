@@ -3450,6 +3450,7 @@ async fn live_digitalocean_add_and_remove() {
                 add(1, AddOutcome::Appended).await.unwrap(),
                 AddOutcome::Appended
             );
+            common::live::stop_if_rate_refused("add_and_remove");
             assert_eq!(
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
@@ -3467,6 +3468,7 @@ async fn live_digitalocean_add_and_remove() {
                 remove(0, RemoveOutcome::Removed).await.unwrap(),
                 RemoveOutcome::Removed
             );
+            common::live::stop_if_rate_refused("add_and_remove");
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::NotPresent
@@ -3596,6 +3598,7 @@ async fn live_digitalocean_record_round_trip() {
                 .unwrap(),
                 SetOutcome::Replaced
             );
+            common::live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
                 SetOutcome::Unchanged
@@ -4285,6 +4288,7 @@ async fn assumptions_steps(
             continue;
         }
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let repeat = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -4614,6 +4618,7 @@ async fn assumptions_steps(
             )
             .unwrap();
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
             eprintln!(
                 "live: {TEST}: a TXT value with {what} through set_rrset: {:?}, sent {}",
@@ -4655,6 +4660,7 @@ async fn assumptions_steps(
         ] {
             let set = RrSet::new(name.clone(), rtype, None, [rdata(rtype, text)]).unwrap();
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
             eprintln!(
                 "live: {TEST}: {rtype} {text:?} through set_rrset: {:?}, sent {}",

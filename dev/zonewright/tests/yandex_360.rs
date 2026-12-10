@@ -3673,6 +3673,7 @@ async fn live_yandex_360_add_and_remove() {
                 .unwrap(),
                 AddOutcome::Appended
             );
+            common::live::stop_if_rate_refused("add_and_remove");
             assert_eq!(
                 client.add_txt_value(&zone, &name, b, ttl).await.unwrap(),
                 AddOutcome::AlreadyPresent
@@ -3703,6 +3704,7 @@ async fn live_yandex_360_add_and_remove() {
                 .unwrap(),
                 RemoveOutcome::Removed
             );
+            common::live::stop_if_rate_refused("add_and_remove");
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::NotPresent
@@ -3874,6 +3876,7 @@ async fn live_yandex_360_record_round_trip() {
                 .unwrap(),
                 SetOutcome::Replaced
             );
+            common::live::stop_if_rate_refused("record_round_trip");
             assert_eq!(
                 client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
                 SetOutcome::Unchanged
@@ -4806,6 +4809,7 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
             continue;
         }
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let repeat = client.set_rrset(zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -5098,6 +5102,7 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
                 matches!(added, Ok(AddOutcome::Appended)),
                 format!("add value {} at {values_name}: {added:?}", index + 1),
             );
+            common::live::stop_if_rate_refused(TEST);
             let again = client.add_txt_value(zone, &values_name, value, None).await;
             notes.go_on("add again", &again)?;
             notes.note(
@@ -5203,8 +5208,10 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
         for through in ["set_rrset", "add_txt_value"] {
             let mark = requests.mark();
             let outcome = if through == "set_rrset" {
+                common::live::stop_if_rate_refused(TEST);
                 client.set_rrset(zone, &set, Expect::Any).await.map(|_| ())
             } else {
+                common::live::stop_if_rate_refused(TEST);
                 client
                     .add_txt_value(zone, &refused_at, &value, None)
                     .await
@@ -5225,6 +5232,7 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
     }
     for (what, set) in run.refused_sets() {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(zone, &set, Expect::Any).await;
         notes.go_on("refusal", &outcome)?;
         eprintln!(
@@ -5247,6 +5255,7 @@ async fn assumptions_steps(run: &Run, notes: &mut Notes) -> Result<(), Stopped> 
         )
         .unwrap();
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(zone, &outside, Expect::Any).await;
         notes.go_on("refusal", &outcome)?;
         eprintln!(
@@ -6902,12 +6911,13 @@ mod dns_link {
     }
 }
 
-// ---- What is not offered -------------------------------------------------------------------------
+// ---- What is not offered ------------------------------------------------------------------------
 
-/// What Yandex 360 does not offer is `Unsupported` before any request (a TXT record is the value itself, one string, and the SOA is not a type of its API): the kept reading of
-/// TXT (with the part `TxtBoundariesKept` where the operation itself is offered), `get_soa`,
-/// `update_soa`, and a write of the NS rrset at the zone apex (with the part `ApexNs` where NS
-/// can be written, `UnsupportedRecordType` where it cannot).
+/// What Yandex 360 does not offer is `Unsupported` before any request (a TXT record is the value
+/// itself, one string, and the SOA is not a type of its API): the kept reading of TXT (with the
+/// part `TxtBoundariesKept` where the operation itself is offered), `get_soa`, `update_soa`, and a
+/// write of the NS rrset at the zone apex (with the part `ApexNs` where NS can be written,
+/// `UnsupportedRecordType` where it cannot).
 #[tokio::test]
 async fn yandex_360_extras_not_offered_send_nothing() {
     use zonewright::{Operation, OperationPart, TxtBoundaries};

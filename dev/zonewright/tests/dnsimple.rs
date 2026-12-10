@@ -3787,6 +3787,7 @@ async fn assumptions_steps(
         }
         for (what, set, kinds) in &inputs {
             let mark = log.mark();
+            common::live::stop_if_rate_refused(TEST);
             let outcome = client.set_rrset(&zone, set, Expect::Any).await;
             eprintln!(
                 "live: {TEST}: {what} through set_rrset: {:?}, sent {}",
@@ -3843,6 +3844,7 @@ async fn assumptions_steps(
         }
         for (what, name, value, ttl, kinds) in &values {
             let mark = log.mark();
+            common::live::stop_if_rate_refused(TEST);
             let outcome = client.add_txt_value(&zone, name, value, *ttl).await;
             eprintln!(
                 "live: {TEST}: {what} through add_txt_value: {:?}, sent {}",

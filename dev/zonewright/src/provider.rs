@@ -20,8 +20,8 @@ use crate::staged::{Resolution, Settled, StagedState};
 /// other method has a default that returns [`Error::Unsupported`] for its operation, so a client
 /// implements exactly what its [`Capabilities`] announce; the defaults of
 /// [`Provider::get_rrset_with`] and [`Provider::list_rrsets_with`] call `get_rrset` and
-/// `list_rrsets` for the joined reading and refuse the kept one. Implementations write `async fn`; the
-/// declared futures are `Send` by contract. There is no `dyn Provider`: the set of providers is
+/// `list_rrsets` for the joined reading and refuse the kept one. Implementations write `async fn`;
+/// the declared futures are `Send` by contract. There is no `dyn Provider`: the set of providers is
 /// dispatched through [`AnyProvider`](crate::AnyProvider).
 ///
 /// A call through `AnyProvider` or through [`Stoppable`](crate::Stoppable) ends the type of its
@@ -86,16 +86,18 @@ pub trait Provider: Send + Sync {
     ///
     /// The figures follow from the crate's own algorithm and the application's settings: the
     /// context's `request_timeout` (and `connect_timeout` for RFC 2136), the client's pacing
-    /// interval, [`ContextOptions::max_concurrent_calls`](crate::ContextOptions::max_concurrent_calls)
-    /// and `grace`; not from how fast the provider answers. nic.ru's are its exact chains (the
-    /// table of design section 3.7, counted strictly: a token exchange inside every request and
-    /// the longest stated waits); every other client's follow the general formula. A bound that
-    /// does not follow from the settings is [`Bound::Unbounded`] with the reason, for example
-    /// [`Unbounded::NoConcurrencyCap`] after a stop at a client that paces or exchanges tokens
-    /// and settles, while no cap is set.
+    /// interval,
+    /// [`ContextOptions::max_concurrent_calls`](crate::ContextOptions::max_concurrent_calls) and
+    /// `grace`; not from how fast the provider answers. nic.ru's are its exact chains (the table of
+    /// design section 3.7, counted strictly: a token exchange inside every request and the longest
+    /// stated waits); every other client's follow the general formula. A bound that does not follow
+    /// from the settings is [`Bound::Unbounded`] with the reason, for example
+    /// [`Unbounded::NoConcurrencyCap`] after a stop at a client that paces or exchanges tokens and
+    /// settles, while no cap is set.
     ///
-    /// The bound holds for a call made through [`Stoppable`](crate::Stoppable) (the stop is not
-    /// observed otherwise) whose future is polled until it returns. The default, for an
+    /// The stop-related bounds apply to calls made through [`Stoppable`](crate::Stoppable).
+    /// All bounds assume the executor polls the call and any other admitted calls ahead of
+    /// it in an uninterruptible wait when they wake. The default, for an
     /// implementation outside the crate, is [`TimeBound::NOT_STATED`]; every client of the crate,
     /// [`AnyProvider`](crate::AnyProvider) and `Stoppable` give their own.
     fn time_bound(&self, operation: Operation, grace: Option<Duration>) -> TimeBound {

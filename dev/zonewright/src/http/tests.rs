@@ -1580,19 +1580,18 @@ async fn a_rejected_token_with_an_oversized_answer_is_not_kept() {
 
 // --- unsent requests, rate-limit classifier, finisher, rejected tokens ---
 
-/// A loopback port nothing listens on.
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
+/// Reserves a loopback port without listening, so every connection attempt is refused.
+fn refused_endpoint() -> tokio::net::TcpSocket {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    socket
 }
 
 #[tokio::test]
 async fn a_refused_connection_is_certainly_unsent() {
     let http = default_http();
-    let port = closed_port();
-    let target = url(&format!("http://127.0.0.1:{port}/x"));
+    let socket = refused_endpoint();
+    let target = url(&format!("http://{}/x", socket.local_addr().unwrap()));
     let e = http
         .try_send(&Request::new(Method::POST, target.clone()))
         .await
@@ -1778,7 +1777,8 @@ async fn tracked(http: &Http, request: &Request) -> (Result<super::Response, Err
 async fn a_write_that_was_certainly_not_sent_was_not_applied() {
     // A refused connection.
     let http = default_http();
-    let target = url(&format!("http://127.0.0.1:{}/x", closed_port()));
+    let socket = refused_endpoint();
+    let target = url(&format!("http://{}/x", socket.local_addr().unwrap()));
     let (result, reported) = tracked(&http, &Request::new(Method::POST, target)).await;
     let e = result.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");

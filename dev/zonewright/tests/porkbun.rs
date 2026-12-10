@@ -2995,14 +2995,17 @@ async fn live_porkbun_add_and_remove() {
             assert!(report.credentials_verified);
             assert!(report.zones[0].found, "{report:?}");
             let [a, b] = &values;
+            common::live::stop_if_rate_refused("add_and_remove");
             assert_eq!(
                 client.add_txt_value(&zone, &name, a, None).await.unwrap(),
                 AddOutcome::Created
             );
+            common::live::stop_if_rate_refused("add_and_remove");
             assert_eq!(
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::Appended
             );
+            common::live::stop_if_rate_refused("add_and_remove");
             assert_eq!(
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
@@ -3016,14 +3019,17 @@ async fn live_porkbun_add_and_remove() {
                 common::live::Dns::Exact(values.iter().map(|v| v.to_data().unwrap()).collect()),
             )
             .await;
+            common::live::stop_if_rate_refused("add_and_remove");
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::Removed
             );
+            common::live::stop_if_rate_refused("add_and_remove");
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::NotPresent
             );
+            common::live::stop_if_rate_refused("add_and_remove");
             assert_eq!(
                 client.remove_txt_value(&zone, &name, b).await.unwrap(),
                 RemoveOutcome::RrsetDeleted
@@ -3117,6 +3123,7 @@ async fn live_porkbun_record_round_trip() {
             let listing = client.list_rrsets(&zone).await.unwrap();
             assert!(listing.rrsets.contains(&first), "{listing:?}");
             served(first.records()).await;
+            common::live::stop_if_rate_refused("record_round_trip");
             assert_eq!(
                 client
                     .set_rrset(&zone, &second, Expect::Matches(&first))
@@ -3128,11 +3135,13 @@ async fn live_porkbun_record_round_trip() {
                 client.get_rrset(&zone, &name, RecordType::A).await.unwrap(),
                 Some(second_as_read.clone())
             );
+            common::live::stop_if_rate_refused("record_round_trip");
             assert_eq!(
                 client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
                 SetOutcome::Unchanged
             );
             served(second.records()).await;
+            common::live::stop_if_rate_refused("record_round_trip");
             assert_eq!(
                 client.set_rrset(&zone, &third, Expect::Any).await.unwrap(),
                 SetOutcome::Replaced
@@ -3142,6 +3151,7 @@ async fn live_porkbun_record_round_trip() {
                 Some(third.clone())
             );
             served(third.records()).await;
+            common::live::stop_if_rate_refused("record_round_trip");
             assert_eq!(
                 client
                     .delete_rrset(&zone, &name, RecordType::A, Expect::Matches(&third))
@@ -3836,6 +3846,7 @@ async fn assumptions_steps(
             continue;
         }
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let repeat = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -4321,6 +4332,7 @@ async fn assumptions_steps(
             )
             .unwrap();
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let outcome = client.set_rrset(&zone, &as_set, Expect::Any).await;
             refused(
                 &format!("{what} through set_rrset"),
@@ -4328,6 +4340,7 @@ async fn assumptions_steps(
                 mark,
             );
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let outcome = client
                 .add_txt_value(&zone, refused_name, &value, None)
                 .await;
@@ -4377,6 +4390,7 @@ async fn assumptions_steps(
             ),
         ] {
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
             refused(what, outcome.map(|_| ()), mark);
         }
@@ -4996,7 +5010,7 @@ async fn porkbun_assumptions_steps_hold_against_the_mock() {
     assert!(left.is_empty(), "{left:?}");
 }
 
-// ---- TXT strings kept, and what is not offered ---------------------------------------------------
+// ---- TXT strings kept, and what is not offered --------------------------------------------------
 
 /// The owner name of the kept-reading tests.
 const KEPT: &str = "kept.example.org";
@@ -5146,10 +5160,10 @@ async fn porkbun_kept_txt_round_trip() {
 }
 
 /// A kept record with an empty string in any form but `"a" "" "b"` (decision 149 (7)) is refused
-/// after the read and before any write (the API refuses empty content, observed on 2026-12-07;
-/// an empty string first or last beside others, two in a row, or with more strings around it was
-/// not tried; `"a" "" "b"` is written, `porkbun_kept_txt_round_trip`). A kept `Expect::Matches` against a joined write is
-/// `InvalidInput` before any request.
+/// after the read and before any write (the API refuses empty content, observed on 2026-12-07; an
+/// empty string first or last beside others, two in a row, or with more strings around it was not
+/// tried; `"a" "" "b"` is written, `porkbun_kept_txt_round_trip`). A kept `Expect::Matches` against
+/// a joined write is `InvalidInput` before any request.
 #[tokio::test]
 async fn porkbun_kept_txt_refuses_unseen_forms() {
     let (mock, client) = setup().await;
@@ -5186,9 +5200,11 @@ async fn porkbun_kept_txt_refuses_unseen_forms() {
 /// Records another writer stored, read in the kept reading as the name servers serve them
 /// (each read agrees with what the mock publishes): quoted strings and bare words one by one, a
 /// quoted string of 256 octets as 255 and 1, unquoted content as one string without its end
-/// spaces and with its escapes read, cut at 255; an empty quoted string between two others as an
-/// empty string (observed on 2026-12-09), first or last, whose serving was not observed, as
-/// non-canonical data. A joined value added next to them keeps them.
+/// spaces and with its escapes read, cut at 255; the empty quoted string of `"a" "" "b"` as an
+/// empty string (observed on 2026-12-09), and an empty quoted string in any other form (first,
+/// last, two in a row, with more strings around it after splitting), whose serving was not
+/// observed and which the client does not write, as non-canonical data (decision 149 (7)). A
+/// joined value added next to them keeps them.
 #[tokio::test]
 async fn porkbun_kept_read_of_foreign_forms() {
     let (mock, client) = setup().await;
@@ -5238,8 +5254,10 @@ async fn porkbun_kept_read_of_foreign_forms() {
     // What the mock publishes for the same records.
     assert_eq!(published_values(&mock, KEPT, "TXT"), expected);
 
-    // An empty quoted string between two others: a string (observed); first or last: not
+    // The empty quoted string of `"a" "" "b"`: a string (observed); in any other form: not
     // observed served, read as the content itself.
+    let long_first = format!(r#""{}" "" "b""#, "a".repeat(256));
+    let long_last = format!(r#""a" "" "{}""#, "b".repeat(256));
     for (at, content, strings) in [
         (
             "empty.example.org",
@@ -5248,6 +5266,11 @@ async fn porkbun_kept_read_of_foreign_forms() {
         ),
         ("first.example.org", r#""" "x""#, None),
         ("last.example.org", r#""x" """#, None),
+        ("two.example.org", r#""a" "" "" "b""#, None),
+        ("five.example.org", r#""a" "" "b" "" "c""#, None),
+        ("four.example.org", r#""a" "b" "" "c""#, None),
+        ("long-first.example.org", &long_first, None),
+        ("long-last.example.org", &long_last, None),
     ] {
         control.insert_record("example.org", at, "TXT", content, 600);
         let read = client

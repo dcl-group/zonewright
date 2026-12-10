@@ -38,8 +38,8 @@ Each change, and what an application or a test edits for it:
   stored text) before comparing them; write a DS rrset into the parent zone, at the child's name.
 - `RrSet`'s `==` also compares the reading of TXT data (`RrSet::txt_boundaries`); `same_records`
   does not. Nothing changes for sets built and read in the default, joined reading. Edit: none,
-  unless an application compares a set of the kept reading with a joined one, where it uses
-  `same_records` or converts with `RrSet::with_txt_boundaries`.
+  unless an application compares a set of the kept reading with a joined one, where it converts the
+  kept set to `TxtBoundaries::Joined` with `RrSet::with_txt_boundaries` to compare joined values.
 - `inspector::Within` is `Clone` and no longer `Copy`: it can hold the `StopSignal` of
   `Within::with_stop`, a handle of an `Arc`. Edit: code that uses a `Within` after moving it clones
   it or passes it by reference.
@@ -96,6 +96,9 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
 
 ### Added
 
+- `RecordType` recognizes the IANA mnemonics `AIDISCA` (265) and `AIINDEX` (266). The numeric
+  spellings `TYPE265` and `TYPE266` still parse and now display using their registered names.
+
 - A cap on the calls of one client that run at a time: `ContextOptions::max_concurrent_calls`
   (`Option<NonZeroUsize>`, default `None`: no cap, as before). With `Some(n)` every client of the
   context admits at most `n` of its calls at a time and queues the rest in the order they were made;
@@ -110,10 +113,12 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
   or `Unbounded` with the reason: `NoConcurrencyCap`, `BehindOtherCalls`, `StepsNotCounted`,
   `NotStated`). They follow from the crate's algorithm and the settings (`request_timeout`,
   `connect_timeout` for RFC 2136, the client's pacing, the cap, the grace period), not from the
-  provider's speed; nic.ru's are its exact chains, counted strictly; the other clients' the general
-  formula. The bounds cover every operation, `get_soa` and `update_soa` included. The trait's
-  default, for an implementation outside the crate, is `TimeBound::NOT_STATED`; `AnyProvider` and
-  `Stoppable` forward (design section 3.7, decision 145).
+  provider's speed. Calls ahead at the pacing gate or token cache must be polled when woken. At
+  nic.ru, lock-taking operations have no finite whole-call bound even with a cap of one: another
+  client on the same context can hold a zone or name lock. The bounds cover every operation,
+  `get_soa` and `update_soa` included. The trait's default, for an implementation outside the crate,
+  is `TimeBound::NOT_STATED`; `AnyProvider` and `Stoppable` forward (design section 3.7, decision
+  145).
 - The inspector observes the crate's cooperative stop (design section 8.15).
   `Inspector::with_stop(StopSignal)` and `Within::with_stop(StopSignal)` give a view whose calls end
   at their next safe point once the signal fires or its deadline passes: at the start of a call,
@@ -194,9 +199,9 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
   record sets the provider creates with a zone (`yandex_cloud::APEX_SOA`, `APEX_NS`, in the form
   observed on 2026-12-09 with the host names replaced); the standard seed holds neither.
 
-Per provider (design sections 2.6, 3.6 and 11.3). None of the SOA and apex NS writes below has been
-run through the client against the provider's live API, except reg.ru's MINIMUM (`live_regru_apex`);
-where a bullet says observed, plain requests of a probe saw it:
+Per provider (design sections 2.6, 3.6 and 11.3). The apex client tests passed at Gcore,
+DigitalOcean, Yandex Cloud and reg.ru on commit `0c361f704e40`. At reg.ru the write covers MINIMUM.
+Plain API probes are identified separately below.
 
 - The kept reading of TXT at Cloudflare, Porkbun and nic.ru, in the forms observed there (live runs
   and probes of 2026-12-06 to 2026-12-09). Written as given at Cloudflare and Porkbun: `"a" "" "b"`,
@@ -210,13 +215,15 @@ where a bullet says observed, plain requests of a probe saw it:
   spaces in a row: nic.ru lists the strings as sent, but its name servers serve a longer record cut
   again (observed on 2026-12-09 for 254 and `x`, `x` and 255, and 255, 255 and `x`; on 2026-12-08
   for 255 and another), and records of several strings between 20 and 254 octets were not tried
-  (decision 149). A record another writer stored reads as the name servers serve it (Porkbun: quoted
-  strings and bare words one string each, an empty quoted string between two others one string,
-  `"a""b"` as two, longer ones in cuts of 255; nic.ru: the `string` elements of a record of a form
-  it writes one string each, one element over 255 octets of ASCII without a quote or backslash in
-  cuts of 255, every other record as non-canonical data; Cloudflare: unquoted content in cuts of 255
+  (decision 149). A record another writer stored reads as the name servers were seen to serve it,
+  and in a form not seen served as non-canonical data, as listed (Porkbun: quoted strings and bare
+  words one string each, the empty string of `"a" "" "b"` one string, `"a""b"` as two, longer ones
+  in cuts of 255, an empty quoted string in any other form as non-canonical data; nic.ru: the
+  `string` elements of a record of a form it writes one string each, one element over 255 octets of
+  ASCII without a quote or backslash in cuts of 255, every other record as non-canonical data
+  preserving its listed elements for `Expect::Matches`; Cloudflare: unquoted content in cuts of 255
   (300 octets were served as 255 and 45), quoted content with nothing between two strings or with an
-  empty string first or last as non-canonical data).
+  empty string in any form but `"a" "" "b"` as non-canonical data).
 - DS at Cloudflare and Porkbun (`record_types` lists `DS`), written at a name with an NS rrset, a
   delegation, as both were observed to take and serve it on 2026-12-09. Cloudflare: written from its
   fields (`data`), read with the digest the API lists in upper case; at a name without an NS rrset
@@ -233,10 +240,11 @@ where a bullet says observed, plain requests of a probe saw it:
   Yandex Cloud also two records of one joined value in other cuts in one set (the API compares the
   strings of its records, not their joined values). Refused after the read and before any write:
   every other form with an empty string beside others (not observed; decision 149). A record another
-  writer stored reads as the name servers serve it (Selectel v2: quoted strings, a longer one in
-  cuts of 255, a record with an empty string in a form not seen as non-canonical data; Yandex Cloud:
-  the strings of the master-file reading, a quoted string over 255 octets as the API stores it,
-  already cut, data it leaves undecided as non-canonical data).
+  writer stored reads as the name servers were seen to serve it, and in a form not seen served as
+  non-canonical data, as listed (Selectel v2: quoted strings, a longer one in cuts of 255; Yandex
+  Cloud: the strings of the master-file reading, a quoted string over 255 octets as the API stores
+  it, already cut, data it leaves undecided as non-canonical data; at both, a record with an empty
+  string beside others in a form the client does not write as non-canonical data).
 - Yandex Cloud: `get_soa` and `update_soa` of every field of the SOA record set, MNAME and its TTL
   included, as one strict `updateRecordSets` that deletes the set as read and adds the new one (the
   serial sent as read where the update names none); `soa_serial` is `Application`: the provider
@@ -388,6 +396,10 @@ where a bullet says observed, plain requests of a probe saw it:
 
 ### Changed
 
+- The Yandex Cloud apex probe checks the folder for an existing zone before creation. Before
+  changing records or deleting the zone, it reads the zone back and verifies its ID, folder, DNS
+  name, resource name, public visibility, and a random marker in its description. Cleanup after a
+  lost response uses the same checks.
 - `zonewright` requires `jiff` 1.1.1, the latest release (a private dependency; no type of it is
   public).
 - The bound of design section 3.7 is a function of the settings: the term `(c − 1) × I` for an

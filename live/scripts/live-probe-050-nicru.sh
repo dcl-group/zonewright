@@ -103,9 +103,12 @@ put() { # <xml of one rr>: one PUT of it
   if [ "$status" = 429 ]; then refuse; [ "$exiting" = 1 ] || exit 3; return 1; fi
   sleep 1
 }
+# has_changes: `has-changes` of the test zone, selected by its name (as the service is above), in
+# the `/zones` listing in $body; `?` when the zone is not in it.
 has_changes() {
   python3 -I -c 'import sys,xml.etree.ElementTree as E
-print(next((n.get("has-changes") for n in E.fromstring(sys.stdin.read()).iter("zone")), "?"))' <<<"$body"
+z = sys.argv[1]
+print(next((n.get("has-changes") for n in E.fromstring(sys.stdin.read()).iter("zone") if n.get("name") == z), "?"))' "$zone" <<<"$body" 2>/dev/null || echo "?"
 }
 listed() { # the records under the label in the listing in $body: name, ttl, strings with lengths
   python3 -I -c '
@@ -168,15 +171,14 @@ cleanup() {
   local ids id i list left
   if ! rate_refused; then
     say ""; say "# cleanup: roll back what is staged, delete the records whose name holds the label $match_what, commit"
-    if xreq POST "$recs/rollback" && xreq GET "$recs/records"; then
-      ids="$(python3 -I -c '
+    if xreq POST "$recs/rollback" && xreq GET "$recs/records" && [ "$status" = 200 ] && ids="$(python3 -I -c '
 import re, sys, xml.etree.ElementTree as E
 H, Z = re.compile(sys.argv[1]), sys.argv[2].lower()
 for n in E.fromstring(sys.stdin.read()).iter("rr"):
     name = (n.findtext("name") or "").lower().rstrip(".")
     if name == Z or name == "@": continue
     if name.endswith("." + Z): name = name[:-len(Z) - 1]
-    if any(H.fullmatch(l) for l in name.split(".")): print(n.get("id"))' "$match" "$zone" <<<"$body")"
+    if any(H.fullmatch(l) for l in name.split(".")): print(n.get("id"))' "$match" "$zone" <<<"$body")"; then
       for id in $ids; do xreq DELETE "$recs/records/$id" || break; done
       if [ -n "$ids" ] && ! rate_refused; then xreq POST "$recs/commit"; fi
       if ! rate_refused && xreq GET "/zones"; then
@@ -184,6 +186,14 @@ for n in E.fromstring(sys.stdin.read()).iter("rr"):
         say "# deleted $(wc -w <<<"$ids") records; has-changes after the cleanup: $left"
         say "summary: $cmd: ${summary:-see above}; has-changes after the cleanup: $left"
       fi
+    elif ! rate_refused; then
+      # A failed rollback answer is no failure here (the records are read next); a failed or
+      # malformed listing is: it never reads as "nothing".
+      say "# the record listing failed ($status): what is left under the label $match_what cannot be told"
+      for i in "${tried[@]}"; do say "   MAY EXIST: $i (if it was committed; delete it by hand)"; done
+      list="the records of the label $match_what cannot be told"
+      [ "${#tried[@]}" = 0 ] || list="MAY EXIST: $(printf '%s, ' "${tried[@]}")"; list="${list%, }"
+      say "summary: $cmd: ${summary:-did not finish}; THE RECORD LISTING FAILED; $list"
     fi
   fi
   if rate_refused; then

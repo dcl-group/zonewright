@@ -4767,6 +4767,7 @@ async fn assumptions_steps(
     for (what, value) in &txt_refusals {
         let set = live_txt_set(&refused_name, ttl, std::slice::from_ref(value));
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: {what} through set_rrset: {:?}, sent {}",
@@ -4780,6 +4781,7 @@ async fn assumptions_steps(
     }
     for (what, value) in txt_refusals.iter().chain(&value_refusals) {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client
             .add_txt_value(&zone, &refused_name, value, secs(LIVE_TTL))
             .await;
@@ -4817,6 +4819,7 @@ async fn assumptions_steps(
     ];
     for (what, name, value_ttl) in &value_operation_refusals {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client
             .add_txt_value(&zone, name, &txt("zw-live-refused"), *value_ttl)
             .await;
@@ -4956,6 +4959,7 @@ async fn assumptions_steps(
     ];
     for (what, set) in &refusals {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: {what} through set_rrset: {:?}, sent {}",
@@ -5877,12 +5881,13 @@ mod dns_link {
     }
 }
 
-// ---- What is not offered -------------------------------------------------------------------------
+// ---- What is not offered ------------------------------------------------------------------------
 
-/// What Cloud.ru does not offer is `Unsupported` before any request (the kept reading was never observed there, and the SOA and the apex NS records "cannot be edited"): the kept reading of
-/// TXT (with the part `TxtBoundariesKept` where the operation itself is offered), `get_soa`,
-/// `update_soa`, and a write of the NS rrset at the zone apex (with the part `ApexNs` where NS
-/// can be written, `UnsupportedRecordType` where it cannot).
+/// What Cloud.ru does not offer is `Unsupported` before any request (the kept reading was never
+/// observed there, and the SOA and the apex NS records "cannot be edited"): the kept reading of TXT
+/// (with the part `TxtBoundariesKept` where the operation itself is offered), `get_soa`,
+/// `update_soa`, and a write of the NS rrset at the zone apex (with the part `ApexNs` where NS can
+/// be written, `UnsupportedRecordType` where it cannot).
 #[tokio::test]
 async fn cloud_ru_extras_not_offered_send_nothing() {
     use zonewright::{Operation, OperationPart, TxtBoundaries};

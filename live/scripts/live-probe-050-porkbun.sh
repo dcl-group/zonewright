@@ -21,11 +21,13 @@
 #
 # Variables come from $ZW_LIVE_ENV (default ~/.env, mode 600): ZONEWRIGHT_LIVE_PORKBUN_CREDENTIALS,
 # _ZONE and _PREFIX. Every write is below one label `<prefix>-p050-<8 hex digits>`, never at the
-# zone itself, and is deleted by id (also when the script is interrupted). One request a second at
-# most. After a rate refusal nothing more is sent, not even the cleanup: the log lists what is
-# left for removal by hand. The keys go into the JSON body through `jq` and stdin only, and every
-# line written passes `mask`. PROBE_DNS_TIMEOUT (seconds, default 300) bounds each wait for a name
-# server.
+# zone itself, and is deleted by id (also when the script is interrupted); a record whose create
+# got no clear answer is looked up at the end by its exact name and type and deleted by the id
+# found (`MAY EXIST` in the log when the lookup cannot tell; a failed listing of the label reads as
+# `CANNOT TELL`, never as nothing). One request a second at most. After a rate refusal nothing
+# more is sent, not even the cleanup: the log lists what is left for removal by hand. The keys go
+# into the JSON body through `jq` and stdin only, and every line written passes `mask`.
+# PROBE_DNS_TIMEOUT (seconds, default 300) bounds each wait for a name server.
 #
 # Never add `set -x` here: it would print the keys.
 set -uo pipefail
@@ -154,20 +156,31 @@ served() {
 
 ids=()
 what=()   # "name type" of each record in `ids`, for a list of what is left by hand
+inflight=""   # "name type" of a create sent and not yet settled (its answer may never come)
+may=()    # "name type" of each create whose answer was lost and whose lookup could not tell
 # mk <relative name> <type> <content> [ttl]: one create, TTL 600 (the smallest the API takes);
-# on success its id is in $id and in `ids`.
+# on success its id is in $id and in `ids`. The name and type are recorded before the request: a
+# create whose answer is lost (none, a timeout, a 5xx, a malformed body, or the run interrupted)
+# goes to `ids` as `?`, and the cleanup looks it up by its exact name and type. An answer with a
+# 4xx status and `"status": "ERROR"` created nothing.
 mk() {
-  local extra
+  local extra nt="$1.$zone $2"
   extra="$(jq -cn --arg n "$1" --arg t "$2" --arg c "$3" --arg l "${4:-600}" '{name:$n, type:$t, content:$c, ttl:$l}')"
+  rate_refused && exit 3
+  inflight="$nt"; status=""
   post "/dns/create/$zone" "$extra"
   id="$(jq -r '.id // empty' <<<"$body" 2>/dev/null)"
   say ""
   if [ -n "$id" ]; then
-    ids+=("$id"); what+=("$1.$zone $2")
+    ids+=("$id"); what+=("$nt")
     say "CREATE $(jq -c . <<<"$extra" | cut -c1-300): accepted, id $id"
-  else
+  elif [[ "$status" == 4[0-9][0-9] ]] && [ "$(jq -r '.status // empty' <<<"$body" 2>/dev/null)" = ERROR ]; then
     say "CREATE $(jq -c . <<<"$extra" | cut -c1-300): REFUSED $status $(cut -c1-500 <<<"$body")"
+  else
+    ids+=("?"); what+=("$nt")
+    say "CREATE $(jq -c . <<<"$extra" | cut -c1-300): NO CLEAR ANSWER $status $(cut -c1-500 <<<"$body"); looked up by its exact name and type at exit"
   fi
+  inflight=""
 }
 show() { # <id>: the record as `/dns/retrieve/<zone>/<id>` states it
   post "/dns/retrieve/$zone/$1"
@@ -180,36 +193,77 @@ listed() { # every record under the label as the listing states it
     | cut -c1-1200 | while IFS= read -r r; do say "   LISTED $r"; done
 }
 # The ids of the records whose name holds a label below the zone that matches the regex $1 as a
-# whole (`^...$`), as `id name type`, DS first.
+# whole (`^...$`), as `id name type`, DS first. Returns 1, with nothing on stdout, when the listing
+# cannot be read: a failed listing never reads as "nothing".
 matching() {
-  post "/dns/retrieve/$zone"
+  post "/dns/retrieve/$zone" || return 1
+  [ "$status" = 200 ] && [ "$(jq -r '.status // empty' <<<"$body" 2>/dev/null)" = SUCCESS ] \
+    && [ "$(jq -r '.records | type' <<<"$body" 2>/dev/null)" = array ] || return 1
   jq -r --arg re "$1" --arg z "${zone,,}" '
     def labels: ascii_downcase | rtrimstr(".") | if . == $z then [] else rtrimstr("." + $z) | split(".") end;
     .records[]? | select(.name | labels | any(test($re))) | "\(if .type == "DS" then 0 else 1 end) \(.id) \(.name) \(.type)"' <<<"$body" 2>/dev/null | sort -n | cut -d' ' -f2-
 }
+# find_lost <name> <type>: after a create that got no clear answer, the records of exactly that
+# name and type (`/dns/retrieveByNameType`, then exact equality). They are below this run's own
+# label, so every one is this run's: each is deleted by its id. Returns 1 when the lookup cannot
+# tell (a failed or malformed answer, or a rate refusal).
+find_lost() {
+  local n="${1,,}" t="$2" found fid
+  say "   the create of $n $t got no clear answer: looked up by its exact name and type"
+  post "/dns/retrieveByNameType/$zone/$t/${n%.${zone,,}}" || return 1
+  found="$(jq -r --arg n "$n" --arg t "$t" 'if .status == "SUCCESS" and (.records | type) == "array"
+    then [.records[] | select((.name | ascii_downcase) == $n and .type == $t) | .id] | if length == 0 then "none" else join(" ") end
+    else empty end' <<<"$body" 2>/dev/null)"
+  if [ "$status" != 200 ] || [ -z "$found" ]; then say "   lookup: $status $(cut -c1-200 <<<"$body"): cannot tell"; return 1; fi
+  if [ "$found" = none ]; then say "   none of that name and type: the create was not applied"; return 0; fi
+  for fid in $found; do
+    post "/dns/delete/$zone/$fid" || return 1
+    say "   found $fid, deleted: $(jq -r '.status // empty' <<<"$body" 2>/dev/null) $status"
+  done
+}
 summary="$mode: did not finish"
 cleanup() {
   exiting=1
-  local i gone=0 total="${#ids[@]}" left=() list leftover=""
+  local i gone=0 total left=() list leftover=""
+  # A create sent and not settled: interrupted before its answer, or after it but before it was
+  # recorded. A rate refusal created nothing.
+  if [ -n "$inflight" ] && ! rate_refused; then ids+=("?"); what+=("$inflight"); fi
+  inflight=""
+  total="${#ids[@]}"
   if [ "${#ids[@]}" -gt 0 ] && ! rate_refused; then
     for ((i = ${#ids[@]} - 1; i >= 0; i--)); do
-      post "/dns/delete/$zone/${ids[$i]}" || break
-      if [ "$(jq -r '.status // empty' <<<"$body" 2>/dev/null)" = SUCCESS ]; then gone=$((gone + 1)); else say "   delete ${ids[$i]}: $status $(cut -c1-200 <<<"$body")"; fi
+      if [ "${ids[$i]}" = "?" ]; then
+        if find_lost ${what[$i]}; then gone=$((gone + 1)); else rate_refused && break; may+=("${what[$i]}"); fi
+      else
+        post "/dns/delete/$zone/${ids[$i]}" || break
+        if [ "$(jq -r '.status // empty' <<<"$body" 2>/dev/null)" = SUCCESS ]; then gone=$((gone + 1)); else say "   delete ${ids[$i]}: $status $(cut -c1-200 <<<"$body")"; fi
+      fi
       ids=("${ids[@]:0:i}"); what=("${what[@]:0:i}")
     done
     if ! rate_refused; then
-      list="$(matching "^$label\$" | cut -d' ' -f2- | tr '\n' ',')"
-      rate_refused || say "# deleted $gone of $total; left under the label: $list"
+      if list="$(matching "^$label\$")"; then
+        list="$(cut -d' ' -f2- <<<"$list" | sed '/^$/d' | tr '\n' ',')"
+        say "# deleted or settled $gone of $total; left under the label: ${list:-nothing}"
+      elif ! rate_refused; then
+        say "# deleted or settled $gone of $total; left under the label: CANNOT TELL, the listing failed"
+        leftover+="; what is left under the label $label cannot be told (the listing failed)"
+      fi
     fi
   fi
+  for i in "${may[@]}"; do
+    say "   MAY EXIST: $i (its create got no clear answer and the lookup could not tell; delete it by hand)"
+    leftover+="; MAY EXIST: $i (delete it by hand)"
+  done
   if rate_refused; then
     say ""; say "# STOPPED BY A RATE REFUSAL: nothing more is sent; remove by hand once the refusal has ended:"
-    for ((i = ${#ids[@]} - 1; i >= 0; i--)); do left+=("${what[$i]} id ${ids[$i]}"); done
+    for ((i = ${#ids[@]} - 1; i >= 0; i--)); do
+      if [ "${ids[$i]}" = "?" ]; then left+=("MAY EXIST ${what[$i]} (its create got no clear answer)"); else left+=("${what[$i]} id ${ids[$i]}"); fi
+    done
     for i in "${left[@]}"; do say "   LEFT: $i"; done
     [ "$mode" != cleanup ] || summary="cleanup: stopped after ${n:-0} records deleted; run it again once the refusal has ended"
     list="nothing listed"
     [ "${#left[@]}" = 0 ] || { list="$(printf '%s, ' "${left[@]}")"; list="${list%, }"; }
-    leftover="; stopped by a rate refusal; left for removal by hand: $list"
+    leftover+="; stopped by a rate refusal; left for removal by hand: $list"
   fi
   say "summary: $summary$leftover"
   rm -rf "$ratedir"
@@ -223,24 +277,30 @@ cleanup)
   # is literal outside brackets. A name matches only with the exact label of a probe run.
   say "# cleanup mode: records whose name holds the label $prefix-p050-<8 hex digits>"
   n=0
-  found="$(matching "^$prefix-p050-[0-9a-f]{8}\$")"
+  found="$(matching "^$prefix-p050-[0-9a-f]{8}\$")" \
+    || { rate_refused && exit 3; say "   THE RECORD LISTING FAILED: no record deleted"; found=""; }
   while read -r id name type; do
     [ -n "$id" ] || continue
     post "/dns/delete/$zone/$id"
     say "   deleted $name $type: $(jq -r '.status // empty' <<<"$body")"; n=$((n + 1))
   done <<<"$found"
-  remaining="$(matching "^$prefix-p050-[0-9a-f]{8}\$" | cut -d' ' -f2- | tr '\n' ',')"
+  if remaining="$(matching "^$prefix-p050-[0-9a-f]{8}\$")"; then
+    remaining="$(cut -d' ' -f2- <<<"$remaining" | sed '/^$/d' | tr '\n' ',')"; remaining="${remaining:-nothing}"
+  else
+    rate_refused && exit 3; remaining="CANNOT TELL, the listing failed"
+  fi
   summary="cleanup: $n records deleted; left: $remaining"
   ;;
 kept)
   x255="$(printf 'a%.0s' $(seq 1 255))"
   made=()
   i=0
-  while IFS='|' read -r what content; do
-    [ -n "$what" ] || continue
+  # `form` and `content`, never `what`: that array pairs each id with its name for the cleanup.
+  while IFS='|' read -r form content; do
+    [ -n "$form" ] || continue
     i=$((i + 1))
     content="${content//@X255@/$x255}"
-    say ""; say "# k$i: $what"
+    say ""; say "# k$i: $form"
     mk "k$i.$label" TXT "$content"
     [ -n "$id" ] && { show "$id"; made+=("k$i"); }
   done <<'FORMS'

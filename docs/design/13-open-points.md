@@ -1439,21 +1439,16 @@ refuses a DS create at a name where its read finds no NS record before any write
 `sub`, delete it before the NS set, and Cloudflare's also the refusal without NS.
 
 **56.** **New paths of the verified clients, through the client** (the review of 0.5.0, M2;
-`TESTING_PROVIDERS.md`, sections 6 and 12). The kept reading of TXT at Selectel v2, Yandex Cloud,
-Cloudflare, Porkbun and nic.ru rests on raw probes; the client's own kept encoder and reader have
-not sent a request to a live API. `live_<id>_assumptions` item 12 runs them: a kept set in each form
-the client writes, read back string for string, `Unchanged` when repeated, listed, asked at the name
-servers, a change of the cuts alone, and joined writes next to a record of several strings (a
-TTL-only change, a value added, the TXT value operations), which at nic.ru re-create each record of
-the set and since the review's M1 send its listed `string` elements unchanged. DS at Cloudflare and
-Porkbun was probed by plain requests; `live_<id>_assumptions` writes it through the client at the
-delegation `sub` (and, at Cloudflare, the refusal without NS). `get_soa` at Selectel v2, nic.ru,
-Gcore, DigitalOcean and Yandex Cloud (verified) and Hetzner (not verified) has never run through the
-client (reg.ru's ran in `live_regru_apex` on 2026-12-09): the step of `common::live::read_only`
-prints the fields read and the TTL. The SOA and apex NS writes of Gcore, DigitalOcean and Yandex
-Cloud were probed by plain requests; `live_<id>_apex` runs them through the client in a throwaway
-zone. Until these runs pass on the release commit, these clients changed without the reruns of
-section 12 of `TESTING_PROVIDERS.md`.
+`TESTING_PROVIDERS.md`, sections 6 and 12). On 2026-12-09, at commit `0c361f704e40`, the assumptions
+tests passed for Selectel v2, Yandex Cloud, Cloudflare, Porkbun and nic.ru. They exercise the kept
+reading of TXT through the client, including the read-back and the response to a repeated write. At
+Cloudflare and Porkbun the assumptions also cover DS. The read-only tests passed for Selectel v2,
+nic.ru, Gcore, DigitalOcean, Yandex Cloud and reg.ru. The apex tests passed for Gcore, DigitalOcean,
+Yandex Cloud and reg.ru (MINIMUM). The corresponding provider observations and the forms outside
+their scope are recorded in items 45, 47, 54, 55 and 58 to 60. These runs precede the later changes
+to the kept readers and writers and the shared client and test code. Section 12 specifies the
+targeted rechecks; the final series under section 8 is still due on the release commit. Hetzner's
+SOA read remains unverified against the live API.
 
 **57.** **Google Cloud DNS serial.** `soa_serial` is `Unknown`: no source says whether the service
 moves the SOA serial when records change, and whether a serial an update names reads back unchanged
@@ -1492,21 +1487,20 @@ Cloudflare: any SOA field taken (the account is Free; every change within the bo
 whether a paid plan takes each field and whether `soa.ttl` then becomes the served SOA TTL, so
 `get_soa` and `update_soa` stay not offered; whether the apex NS record would be served later than
 15 s after its create. At Cloudflare and Porkbun: an empty string first or last in a kept record
-(`"" "x"`, `"x" ""`), refused before any write and read as non-canonical data, and two in a row or
-with more strings around one, refused before any write; two records of one joined value in other
-strings in one set, refused before any write. At nic.ru: kept records of two strings whose text
-(joined by `" "`) is between 20 and 254 octets, and of three strings or more, served as listed by
-the rule that gives every observation but not tried, so refused (decision 149 (8)); a string with a
-quote or a backslash near the limit, and one string over 255 octets outside ASCII (whether the cut
-counts octets or characters); and, by the same rule, the joined reading: a value the client writes
-in strings that are not all of 255 octets (a cut moved back for a space or a character of several
-octets) gives a record text in which a cut can fall inside a `" "`, which the name servers would
-serve with a space added or the strings broken (as 254 + `x` was served with a string of one space);
-the joined writes of 2026-12-08 that were served in full used cuts of exactly 255, where the rule
-keeps every `" "` whole. A live run of such a value decides whether the joined writer must cut at
-exactly 255 octets. At reg.ru: which values of `minimum_ttl` the API applies beyond `1h`, `2h` and
-`3h` (and `1d` for `ttl`), `4h` answered `success` and dropped; whether a change of a record moves
-the serial.
+(`"" "x"`, `"x" ""`), two in a row or with more strings around one, each refused before any write
+and read as non-canonical data; two records of one joined value in other strings in one set, refused
+before any write. At nic.ru: kept records of two strings whose text (joined by `" "`) is between 20
+and 254 octets, and of three strings or more, served as listed by the rule that gives every
+observation but not tried, so refused (decision 149 (8)); a string with a quote or a backslash near
+the limit, and one string over 255 octets outside ASCII (whether the cut counts octets or
+characters); and, by the same rule, the joined reading: a value the client writes in strings that
+are not all of 255 octets (a cut moved back for a space or a character of several octets) gives a
+record text in which a cut can fall inside a `" "`, which the name servers would serve with a space
+added or the strings broken (as 254 + `x` was served with a string of one space); the joined writes
+of 2026-12-08 that were served in full used cuts of exactly 255, where the rule keeps every `" "`
+whole. A live run of such a value decides whether the joined writer must cut at exactly 255 octets.
+At reg.ru: which values of `minimum_ttl` the API applies beyond `1h`, `2h` and `3h` (and `1d` for
+`ttl`), `4h` answered `success` and dropped; whether a change of a record moves the serial.
 
 #### Open: needs the maintainer's decision
 

@@ -689,8 +689,10 @@ the call and without naming the provider. `after_stop` is the time from the stop
 return; `under_deadline(budget)` bounds a whole call under a deadline. The figures follow from the
 crate's own algorithm and the application's settings (`request_timeout`, `connect_timeout` for RFC
 2136, the client's pacing interval, `ContextOptions::max_concurrent_calls`, the grace period), never
-from how fast the provider answers; a bound that does not follow from them is `Bound::Unbounded`
-with the reason.
+from how fast the provider answers. The application must poll the call and any other admitted call
+ahead of it at an uninterruptible wait when woken. A bound that does not follow from the settings is
+`Bound::Unbounded` with the reason. For example, two nic.ru clients on one context can wait for the
+same zone lock even with a per-client cap of one.
 
 ```rust,no_run
 use std::time::Duration;

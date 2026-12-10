@@ -2873,6 +2873,7 @@ async fn live_desec_record_round_trip() {
             assert!(read.same_records(&second), "{read:?}");
             assert_eq!(read.ttl(), first.ttl(), "{read:?}");
             let mark = Requests::Live.mark();
+            common::live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
                 SetOutcome::Unchanged
@@ -2934,6 +2935,7 @@ async fn live_desec_record_round_trip() {
         }
         panic!("a request was refused for the rate; the cleanup was not sent");
     }
+    common::live::stop_if_rate_refused(TEST);
     let left = live_cleanup(start, &client, &zone, &pairs).await;
     common::live::report_cleanup(TEST, &left);
     if let Err(e) = body {
@@ -3488,6 +3490,7 @@ async fn assumptions_steps(
             continue;
         }
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let repeat = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -3855,6 +3858,7 @@ async fn assumptions_steps(
     ];
     for (what, set) in &set_refusals {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, set, Expect::Any).await.map(|_| ());
         eprintln!(
             "live: {TEST}: {what} through set_rrset: {:?}, sent {}",
@@ -3886,6 +3890,7 @@ async fn assumptions_steps(
     ];
     for (what, name, value, ttl) in value_refusals {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client
             .add_txt_value(&zone, name, value, ttl)
             .await
@@ -4090,6 +4095,7 @@ async fn assumptions_steps(
             );
             let value = txt("zw-live-scoped");
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let added = scoped
                 .add_txt_value(&zone, &scoped_name, &value, secs(ttl))
                 .await;
@@ -4492,12 +4498,13 @@ async fn desec_assumptions_steps_hold_against_the_mock() {
     assert!(left.is_empty(), "{left:?}");
 }
 
-// ---- What is not offered -------------------------------------------------------------------------
+// ---- What is not offered ------------------------------------------------------------------------
 
-/// What deSEC does not offer is `Unsupported` before any request (the kept reading was never observed there, and the SOA "cannot be read or written through this interface"): the kept reading of
-/// TXT (with the part `TxtBoundariesKept` where the operation itself is offered), `get_soa`,
-/// `update_soa`, and a write of the NS rrset at the zone apex (with the part `ApexNs` where NS
-/// can be written, `UnsupportedRecordType` where it cannot).
+/// What deSEC does not offer is `Unsupported` before any request (the kept reading was never
+/// observed there, and the SOA "cannot be read or written through this interface"): the kept
+/// reading of TXT (with the part `TxtBoundariesKept` where the operation itself is offered),
+/// `get_soa`, `update_soa`, and a write of the NS rrset at the zone apex (with the part `ApexNs`
+/// where NS can be written, `UnsupportedRecordType` where it cannot).
 #[tokio::test]
 async fn desec_extras_not_offered_send_nothing() {
     use zonewright::{Operation, OperationPart, TxtBoundaries};

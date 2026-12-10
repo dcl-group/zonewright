@@ -945,12 +945,12 @@ impl Inspector {
     /// follows CNAME records, also into other zones, until a name answers the question itself
     /// (design section 8.14, `docs/design/08-inspector.md` in the repository).
     ///
-    /// For each name, starting with the name of the question: the zone of the name and its
-    /// servers are found as by [`Inspector::discover_zone_for`] (for DS, the zone of the name's
-    /// parent), every server is asked the question at that name, and when a server answers with a CNAME the walk goes on at the
-    /// target. The [`Resolution`] holds one [`ChainLink`] per name asked, with the zone, the
-    /// source of the server list and the answer of every server, and says how the walk ended
-    /// ([`ChainEnd`]); [`Resolution::answers`] are the rows of the name it ended at.
+    /// For each name, starting with the name of the question: the zone of the name and its servers
+    /// are found as by [`Inspector::discover_zone_for`] (for DS, the zone of the name's parent),
+    /// every server is asked the question at that name, and when a server answers with a CNAME the
+    /// walk goes on at the target. The [`Resolution`] holds one [`ChainLink`] per name asked, with
+    /// the zone, the source of the server list and the answer of every server, and says how the
+    /// walk ended ([`ChainEnd`]); [`Resolution::answers`] are the rows of the name it ended at.
     ///
     /// The rules of the chain are those of [`follow_cname`](crate::dns01::follow_cname),
     /// which this call runs: at most [`InspectorConfig::max_cname_links`] links (default 8),
@@ -1048,7 +1048,8 @@ impl Inspector {
     /// ```no_run
     /// use std::time::Duration;
     /// use zonewright::inspector::{
-    ///     Condition, Expectation, Inspector, InspectorConfig, InspectorError, Question, WaitOptions,
+    ///     Condition, Expectation, Inspector, InspectorConfig, InspectorError, Question,
+    ///     WaitOptions,
     /// };
     /// use zonewright::{DomainName, RecordData, RecordType, StopSignal};
     ///
@@ -1263,13 +1264,13 @@ impl<T: Transport> Engine<T> {
         until: Until,
         descent: bool,
     ) -> (Classified, Option<Reply>) {
-        let now = Instant::now();
-        if until.is_some_and(|at| at <= now) {
-            return (Classified::of(Answer::Timeout), None);
-        }
         // Under a fired stop the question is not sent, and emits no event (design section 8.15).
         if stop::point(at::QUESTION).is_err() {
             return (Classified::of(Answer::Stopped), None);
+        }
+        let now = Instant::now();
+        if until.is_some_and(|at| at <= now) {
+            return (Classified::of(Answer::Timeout), None);
         }
         // An instant that cannot be represented is one the other bound ends first.
         let limit = match (now.checked_add(self.config.query_timeout), until) {
@@ -1284,10 +1285,10 @@ impl<T: Transport> Engine<T> {
             armed: true,
         };
         let exchange = async {
-            let exchange = self.transport.exchange(server, ask);
+            let mut exchange = std::pin::pin!(self.transport.exchange(server, ask));
             match limit {
-                Some(at) => tokio::time::timeout_at(at, exchange).await,
-                None => tokio::time::timeout(self.config.query_timeout, exchange).await,
+                Some(at) => within::before(at, exchange.as_mut()).await,
+                None => Some(exchange.await),
             }
             .unwrap_or(Err(exchange::Failure::Timeout))
         };

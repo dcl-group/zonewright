@@ -4001,6 +4001,7 @@ async fn live_vk_cloud_record_round_trip() {
                 Some(kept.clone())
             );
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
                 SetOutcome::Unchanged
@@ -4016,6 +4017,7 @@ async fn live_vk_cloud_record_round_trip() {
                  the TTL of an existing record; its refusal before any write is checked"
             );
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let refused = client.set_rrset(&zone, &retuned, Expect::Any).await;
             eprintln!(
                 "live: {TEST}: a change of the TTL alone: {:?}, sent {}",
@@ -4838,6 +4840,7 @@ async fn items(
             continue;
         }
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let repeat = client.set_rrset(zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -5059,6 +5062,7 @@ async fn items(
     ] {
         let shown_value = shown(&value);
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let added = client.add_txt_value(zone, &refused, &value, None).await;
         notes.go_on("a refused value", &added)?;
         let set = RrSet::new(
@@ -5068,6 +5072,7 @@ async fn items(
             [value.to_data().unwrap()],
         )
         .unwrap();
+        common::live::stop_if_rate_refused(TEST);
         let written = client.set_rrset(zone, &set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: a TXT value {what} ({shown_value:?}): add_txt_value {:?}, \
@@ -5191,6 +5196,7 @@ async fn items(
     );
     for (what, set) in &refusals {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: set_rrset of {what}: {:?}, sent {}",

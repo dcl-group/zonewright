@@ -48,7 +48,8 @@ use tokio::time::Instant;
 use super::answer::{MAX_ANSWER_CNAME_LINKS, Mode};
 use super::cuts::{CutMemory, Delegation, LeftOut, Lifetime};
 use super::discovery::{
-    MAX_ADDRESSES_PER_NAME, MAX_NS_NAMES, MAX_ZONE_CLIMB, ZoneHint, owner_name, refusal, soa_zone,
+    MAX_ADDRESSES_PER_NAME, MAX_NS_NAMES, MAX_ZONE_CLIMB, NsCache, RootObservation, ZoneHint,
+    owner_name, refusal, soa_zone,
 };
 use super::exchange::{Ask, Reply, Transport};
 use super::{Answer, DiscoveryFailure, Engine, InspectorError, IpFamilies, Until};
@@ -195,8 +196,8 @@ pub(crate) struct Descent<'a, T> {
     /// Something answered at a root address with a message a root server does not send: this
     /// discovery takes nothing from the memory and leaves nothing in it.
     tainted: bool,
-    /// The cuts this discovery stored in the memory, with their identities.
-    stored: Vec<(Vec<u8>, u64)>,
+    /// What to publish once the discovery finishes.
+    updates: &'a mut DiscoveryUpdates,
     /// Name servers whose address lookup the nesting limit put off in the current outermost
     /// walk, not yet looked up from its level.
     deferred: Vec<TargetName>,
@@ -217,6 +218,68 @@ pub(crate) struct Descent<'a, T> {
     from_root: Vec<Vec<u8>>,
     /// The addresses of the root hints this discovery was created with.
     hints: Vec<IpAddr>,
+}
+
+/// What a discovery learned about the root and cuts. Shared caches see it once discovery finishes.
+#[derive(Default)]
+pub(super) struct DiscoveryUpdates {
+    cuts: Vec<LearnedCut>,
+    root_answered: Option<Instant>,
+    root_failed: Option<RootObservation>,
+}
+
+struct LearnedCut {
+    zone: Vec<u8>,
+    delegation: Delegation,
+    source: IpAddr,
+    lifetime: Lifetime,
+    generation: u64,
+    #[cfg(test)]
+    from: Vec<u8>,
+}
+
+impl DiscoveryUpdates {
+    /// Applies observations after a finished discovery. Interrupted discovery leaves no entries.
+    pub(super) fn publish<R>(self, cache: &NsCache, result: &Result<R, InspectorError>) {
+        if matches!(
+            result,
+            Err(InspectorError::Stopped { .. }
+                | InspectorError::NoNameServers {
+                    cause: DiscoveryFailure::TimedOut,
+                    ..
+                })
+        ) {
+            return;
+        }
+        if let Some(at) = self.root_answered {
+            cache.note_root(RootObservation { at, failure: None });
+        }
+        if matches!(
+            result,
+            Err(InspectorError::NoNameServers {
+                cause: DiscoveryFailure::RootUnreachable,
+                ..
+            })
+        ) && let Some(root) = self.root_failed
+        {
+            cache.note_root(root);
+        }
+        for cut in self.cuts {
+            let stored = cache.cuts.remember_if_current(
+                &cut.zone,
+                cut.delegation,
+                cut.source,
+                cut.lifetime,
+                cut.generation,
+            );
+            #[cfg(test)]
+            if stored.is_some() {
+                cache.cuts.note_stored(&cut.zone, &cut.from);
+            }
+            #[cfg(not(test))]
+            let _ = stored;
+        }
+    }
 }
 
 /// A delegation in a fixed order, to tell whether a parent gave the same one again.
@@ -241,7 +304,12 @@ impl Fingerprint {
 impl<'a, T: Transport> Descent<'a, T> {
     /// A discovery that starts at `roots`, of which the addresses of the configured families
     /// are asked. The roots are the application's choice: no address policy applies to them.
-    pub(crate) fn new(engine: &'a Engine<T>, roots: &[SocketAddr], until: Until) -> Self {
+    pub(super) fn new(
+        engine: &'a Engine<T>,
+        roots: &[SocketAddr],
+        until: Until,
+        updates: &'a mut DiscoveryUpdates,
+    ) -> Self {
         let families = engine.config.ip_families;
         let hops = roots
             .iter()
@@ -271,7 +339,7 @@ impl<'a, T: Transport> Descent<'a, T> {
             rooted: false,
             basis: None,
             tainted: false,
-            stored: Vec::new(),
+            updates,
             deferred: Vec::new(),
             cutoffs: 0,
             guarded: 0,
@@ -770,7 +838,7 @@ impl<'a, T: Transport> Descent<'a, T> {
                                 // past, and the network answers at the root's addresses as a
                                 // root server.
                                 Step::Found(..) | Step::Referral(..) => {
-                                    self.engine.cache.forget_root_unreachable();
+                                    self.updates.root_answered = Some(Instant::now());
                                     self.rooted = true;
                                 }
                                 Step::Nothing(_, true) => self.taint(),
@@ -860,9 +928,10 @@ impl<'a, T: Transport> Descent<'a, T> {
                     // or, for the root zone's own names, with authority (design section 8.12).
                     let unlike_a_root = at_root && answered;
                     if at_root && !self.expired() {
-                        self.engine
-                            .cache
-                            .note_root_unreachable(&detail, unlike_a_root);
+                        self.updates.root_failed = Some(RootObservation {
+                            at: Instant::now(),
+                            failure: Some((detail.clone(), unlike_a_root)),
+                        });
                     }
                     let failed = Failed {
                         cause: if at_root {
@@ -1176,9 +1245,7 @@ impl<'a, T: Transport> Descent<'a, T> {
             return;
         }
         self.tainted = true;
-        for (zone, id) in std::mem::take(&mut self.stored) {
-            self.engine.cache.cuts.forget(&zone, id);
-        }
+        self.updates.cuts.clear();
         // And what any discovery stored under a top-level domain this one had from the root.
         for tld in &self.from_root {
             self.engine.cache.cuts.forget_under(tld);
@@ -1209,8 +1276,6 @@ impl<'a, T: Transport> Descent<'a, T> {
         let Some(source) = cut.source else {
             return;
         };
-        #[cfg(test)]
-        self.memory().note_stored(zone, from);
         #[cfg(not(test))]
         let _ = from;
         let delegation = Delegation {
@@ -1218,19 +1283,21 @@ impl<'a, T: Transport> Descent<'a, T> {
             glue: cut.glue.clone(),
             left_out: cut.left_out,
         };
-        if let Some(id) = self.memory().remember(
-            zone,
+        let generation = self.memory().generation();
+        self.updates.cuts.push(LearnedCut {
+            zone: zone.to_vec(),
             delegation,
             source,
-            Lifetime {
+            lifetime: Lifetime {
                 learned,
                 basis,
                 ttl,
                 limit,
             },
-        ) {
-            self.stored.push((zone.to_vec(), id));
-        }
+            generation,
+            #[cfg(test)]
+            from: from.to_vec(),
+        });
     }
 
     /// The deepest cut seen in this discovery that `name` is at or below; the root when no
@@ -1561,6 +1628,130 @@ mod tests {
 
     fn engine(roots: &[&str]) -> Engine<Fake> {
         Engine::new(config(roots), Fake::default()).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_discovery_does_not_publish_partial_referrals() {
+        use crate::inspector::within::Guard;
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        for enclosing in [false, true] {
+            let (asked, rtype) = if enclosing {
+                ("www.example.org", RecordType::SOA)
+            } else {
+                ("example.org", RecordType::NS)
+            };
+            for (stopped, view_deadline) in [(true, false), (false, true), (false, false)] {
+                let budget = Duration::from_secs(1);
+                let mut config = config(&[ROOT]);
+                if !stopped && !view_deadline {
+                    config.discovery_timeout = budget;
+                }
+                let e = Engine::new(config, Fake::default()).unwrap();
+                in_zone(&e);
+                if enclosing {
+                    soa_path(&e, asked, &ok(vec![soa("example.org")]));
+                }
+                for z in [Z1, Z2] {
+                    e.transport.on(server(z), asked, rtype, Behavior::Hang);
+                }
+                let signal = crate::StopSignal::new();
+                let stops = [signal.clone()];
+                let guard = Guard {
+                    engine: &e,
+                    until: view_deadline.then(|| Instant::now() + budget),
+                    stops: &stops,
+                };
+                let name = name(asked);
+                let mut discovering = std::pin::pin!(async {
+                    if enclosing {
+                        guard.discover_zone_of(&name).await
+                    } else {
+                        guard.discover(&name).await
+                    }
+                });
+                assert!(
+                    discovering
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                assert!(asked_at(&e, Z1) + asked_at(&e, Z2) > 0);
+                assert!(!e.cache.cuts.holds("example.org"));
+                if stopped {
+                    signal.stop();
+                }
+                let error = discovering.await.unwrap_err();
+                if stopped {
+                    assert!(matches!(error, InspectorError::Stopped { .. }), "{error:?}");
+                } else {
+                    assert_eq!(cause(&error), DiscoveryFailure::TimedOut);
+                }
+                assert_eq!(e.cache.len(), 0);
+                assert!(!e.cache.cuts.holds("example.org"));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_discovery_does_not_remember_a_glueless_lookup_failure_at_the_root() {
+        use crate::inspector::within::Guard;
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let mut remembering = config(&[ROOT]);
+        remembering.root_unreachable_ttl = Duration::from_secs(60);
+        let e = Engine::new(remembering, Fake::default()).unwrap();
+        root_refers_to_org(&e, "example.org", RecordType::NS);
+        e.transport.reply(
+            server(ORG),
+            "example.org",
+            RecordType::NS,
+            referral_to(
+                "example.org",
+                &[("first.example.net", &[]), ("second.example.net", &[])],
+            ),
+        );
+        e.transport.reply(
+            server(ROOT),
+            "first.example.net",
+            RecordType::A,
+            Err(Failure::Timeout),
+        );
+        e.transport.on(
+            server(ROOT),
+            "second.example.net",
+            RecordType::A,
+            Behavior::Hang,
+        );
+        let signal = crate::StopSignal::new();
+        let stops = [signal.clone()];
+        let guard = Guard {
+            engine: &e,
+            until: None,
+            stops: &stops,
+        };
+        let zone = zone();
+        let mut discovering = std::pin::pin!(guard.discover(&zone));
+        assert!(
+            discovering
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(asked_about(&e, ROOT, "first.example.net", RecordType::A), 1);
+        assert_eq!(
+            asked_about(&e, ROOT, "second.example.net", RecordType::A),
+            1
+        );
+        assert_eq!(e.remembered_root(), None);
+        signal.stop();
+        assert!(matches!(
+            discovering.await,
+            Err(InspectorError::Stopped { .. })
+        ));
+        assert_eq!(e.remembered_root(), None);
     }
 
     fn zone() -> DomainName {
@@ -2169,7 +2360,8 @@ mod tests {
     async fn the_number_of_questions_is_bounded() {
         let e = engine(&[ROOT]);
         in_zone(&e);
-        let mut descent = Descent::new(&e, &[server(ROOT)], None);
+        let mut updates = DiscoveryUpdates::default();
+        let mut descent = Descent::new(&e, &[server(ROOT)], None, &mut updates);
         descent.budget = 3;
         let err = descent.run(&zone()).await.unwrap_err();
         assert_eq!(cause(&err), DiscoveryFailure::Other);
@@ -2178,7 +2370,8 @@ mod tests {
         // With exactly the five it needs, it succeeds.
         let e = engine(&[ROOT]);
         in_zone(&e);
-        let mut descent = Descent::new(&e, &[server(ROOT)], None);
+        let mut updates = DiscoveryUpdates::default();
+        let mut descent = Descent::new(&e, &[server(ROOT)], None, &mut updates);
         descent.budget = 5;
         let (found, authoritative, _) = descent.run(&zone()).await.unwrap();
         assert_eq!(found.len(), 2);

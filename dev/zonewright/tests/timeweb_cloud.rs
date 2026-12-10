@@ -4421,6 +4421,7 @@ async fn live_timeweb_cloud_record_round_trip() {
             );
             // An unchanged repeat sends no write.
             let mark = Requests::Live.mark();
+            common::live::stop_if_rate_refused("record_round_trip");
             assert_eq!(
                 client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
                 SetOutcome::Unchanged
@@ -4981,6 +4982,7 @@ async fn assumptions_steps(
     }
     for (what, rrset) in &refusals {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, rrset, Expect::Any).await;
         eprintln!(
             "live: {TEST}: refusal of {what}: {:?}, sent {}",
@@ -4997,6 +4999,7 @@ async fn assumptions_steps(
     }
     for (what, value) in &refused_values {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.add_txt_value(&zone, &base, &txt(value), None).await;
         eprintln!(
             "live: {TEST}: add_txt_value with {what}: {:?}, sent {}",
@@ -5156,6 +5159,7 @@ async fn assumptions_steps(
             continue;
         }
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let repeat = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -5514,6 +5518,7 @@ async fn assumptions_steps(
             );
             let after = set(&new_cname, RecordType::CNAME, &[base.to_string()]);
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let refused = client.set_rrset(&zone, &after, Expect::Any).await;
             // An observation: the client's refusal (RFC 1034 section 3.6.2), with no write.
             eprintln!(
@@ -5565,6 +5570,7 @@ async fn assumptions_steps(
     {
         let cname = set(&base, RecordType::CNAME, &[s("target.example.net.")]);
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, &cname, Expect::Any).await;
         eprintln!(
             "live: {TEST}: a CNAME next to other data: {:?}, sent {}",
@@ -8260,12 +8266,13 @@ mod over_dns {
     }
 }
 
-// ---- What is not offered -------------------------------------------------------------------------
+// ---- What is not offered ------------------------------------------------------------------------
 
-/// What Timeweb Cloud does not offer is `Unsupported` before any request (a TXT record is the value itself, one string, its API has no SOA, and an NS record is not written): the kept reading of
+/// What Timeweb Cloud does not offer is `Unsupported` before any request (a TXT record is the value
+/// itself, one string, its API has no SOA, and an NS record is not written): the kept reading of
 /// TXT (with the part `TxtBoundariesKept` where the operation itself is offered), `get_soa`,
-/// `update_soa`, and a write of the NS rrset at the zone apex (with the part `ApexNs` where NS
-/// can be written, `UnsupportedRecordType` where it cannot).
+/// `update_soa`, and a write of the NS rrset at the zone apex (with the part `ApexNs` where NS can
+/// be written, `UnsupportedRecordType` where it cannot).
 #[tokio::test]
 async fn timeweb_cloud_extras_not_offered_send_nothing() {
     use zonewright::{Operation, OperationPart, TxtBoundaries};

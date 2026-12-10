@@ -3609,6 +3609,7 @@ async fn live_ovh_record_round_trip() {
                 "the replacement keeps the TTL of the set"
             );
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client.set_rrset(&zone, &second, Expect::Any).await.unwrap(),
                 SetOutcome::Unchanged
@@ -4331,6 +4332,7 @@ async fn assumptions_steps(
         // The repeat writes no record; its closing refresh finds nothing staged and must
         // succeed (an assumption of `api.rs`, `refresh`).
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let repeat = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -4716,6 +4718,7 @@ async fn assumptions_steps(
             )
             .unwrap();
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
             eprintln!(
                 "live: {TEST}: a TXT value with {what} through set_rrset: {:?}, sent {}",
@@ -4800,6 +4803,7 @@ async fn assumptions_steps(
         ));
         for (what, set) in &cases {
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let outcome = client.set_rrset(&zone, set, Expect::Any).await;
             eprintln!(
                 "live: {TEST}: {what} through set_rrset: {:?}, sent {}",
@@ -4866,6 +4870,7 @@ async fn assumptions_steps(
         }
         if let Some(first) = txt_values.first() {
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let again = client
                 .add_txt_value(&zone, &value_name, first, secs(TTL))
                 .await;

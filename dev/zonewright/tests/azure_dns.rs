@@ -3854,6 +3854,7 @@ async fn assumptions_steps(
         )
         .unwrap();
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, &set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: {what} through set_rrset: {:?}, sent {}",
@@ -3865,6 +3866,7 @@ async fn assumptions_steps(
             format!("{what} was not refused by set_rrset before a write: {outcome:?}"),
         );
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client
             .add_txt_value(&zone, &name, &value, secs(LIVE_TTL))
             .await;
@@ -3953,6 +3955,7 @@ async fn assumptions_steps(
     ];
     for (what, set) in &refusals {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.set_rrset(&zone, set, Expect::Any).await;
         eprintln!(
             "live: {TEST}: {what} through set_rrset: {:?}, sent {}",

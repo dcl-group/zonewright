@@ -153,13 +153,14 @@ const CAPABILITIES: Capabilities = Capabilities {
     // every field read back as the assigned name servers served it.
     get_soa: true,
     update_soa: true,
-    // REFRESH, RETRY and EXPIRE (`refresh`, `retry`, `expiry`) were taken, read back and served
-    // one at a time; `nx_ttl` 600 and 3600 were taken and served as MINIMUM and as the SOA's TTL
-    // at once, 0 and 3900 refused with the provider's text "must be in range 1 to 3600 seconds", so `Minimum` and `Ttl` are changed only together, with one value (the
-    // client refuses an update naming one alone before any request). Not offered: MNAME and
-    // RNAME (`primary_server` and `contact`), refused on the Free plan with `400` ("… editing is
-    // prohibited by the tariff"), with the form a plan that allows them stores and serves not
-    // observed; the serial, which every write sets to the current Unix time whatever is sent.
+    // REFRESH, RETRY and EXPIRE (`refresh`, `retry`, `expiry`) were taken, read back and served one
+    // at a time; `nx_ttl` 600 and 3600 were taken and served as MINIMUM and as the SOA's TTL at
+    // once, 0 and 3900 refused with the provider's text "must be in range 1 to 3600 seconds", so
+    // `Minimum` and `Ttl` are changed only together, with one value (the client refuses an update
+    // naming one alone before any request). Not offered: MNAME and RNAME (`primary_server` and
+    // `contact`), refused on the Free plan with `400` ("… editing is prohibited by the tariff"),
+    // with the form a plan that allows them stores and serves not observed; the serial, which every
+    // write sets to the current Unix time whatever is sent.
     soa_fields: &[
         SoaField::Refresh,
         SoaField::Retry,

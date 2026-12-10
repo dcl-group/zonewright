@@ -38,7 +38,7 @@ fn is_syntax<T>(result: Result<T, RecordError>) -> bool {
 
 // ---- RecordType -----------------------------------------------------------------------------
 
-/// The IANA "Resource Record (RR) TYPEs" registry, last updated 2026-11-09; 255 is printed `ANY`.
+/// The IANA "Resource Record (RR) TYPEs" registry, last updated 2026-12-07; 255 is printed `ANY`.
 #[rustfmt::skip]
 const IANA: &[(u16, &str)] = &[
     (1, "A"), (2, "NS"), (3, "MD"), (4, "MF"), (5, "CNAME"), (6, "SOA"), (7, "MB"), (8, "MG"),
@@ -56,7 +56,8 @@ const IANA: &[(u16, &str)] = &[
     (105, "L32"), (106, "L64"), (107, "LP"), (108, "EUI48"), (109, "EUI64"), (128, "NXNAME"),
     (249, "TKEY"), (250, "TSIG"), (251, "IXFR"), (252, "AXFR"), (253, "MAILB"), (254, "MAILA"),
     (255, "ANY"), (256, "URI"), (257, "CAA"), (258, "AVC"), (259, "DOA"), (260, "AMTRELAY"),
-    (261, "RESINFO"), (262, "WALLET"), (263, "CLA"), (264, "IPN"), (32768, "TA"), (32769, "DLV"),
+    (261, "RESINFO"), (262, "WALLET"), (263, "CLA"), (264, "IPN"), (265, "AIDISCA"), (266, "AIINDEX"),
+    (32768, "TA"), (32769, "DLV"),
     (61440, "DELEG"),
 ];
 

@@ -1023,17 +1023,17 @@ twenty times in both. The design, by the lead agent (decision 135):
 
 - A discovery that meets an answer unlike a root's leaves nothing. When any root address answers a
   question of a discovery with a message the root rule does not take (the messages that set
-  `answered_unlike_a_root`), the discovery takes out of the memory every cut it stored (it keeps
-  their identities) and every cut stored by any discovery below a top-level domain its root gave it,
-  and for the rest of it stores none and takes none (F4, N7). This is not needed for the argument
-  above; it narrows what a detected interceptor that also answers plausibly elsewhere leaves behind.
-  Silence at the root does not count: it says nothing about who answers there. What can remain: a
-  discovery running at the same moment that already took such a cut keeps using it until it ends,
-  and may cache a list found through it, stamped with the cut's basis. One such answer empties the
-  memory under the top-level domains of that discovery for every discovery, so a network that
-  answers unlike a root again and again keeps it empty there: each discovery then costs what it
-  costs without the memory, and its result is the same. A flaky network loses the saving, never
-  correctness.
+  `answered_unlike_a_root`), the discovery discards the referrals it has yet to publish and removes
+  remembered cuts below the top-level domains its root gave it. For the rest of the walk it learns
+  and recalls no shared cuts (F4, N7). The invalidation also prevents other discoveries from
+  publishing referrals learned before it. This is not needed for the argument above; it narrows what
+  a detected interceptor that also answers plausibly elsewhere leaves behind. Silence at the root
+  does not count: it says nothing about who answers there. What can remain: a discovery running at
+  the same moment that already took such a cut keeps using it until it ends, and may cache a list
+  found through it, stamped with the cut's basis. One such answer empties the memory under the
+  top-level domains of that discovery for every discovery, so a network that answers unlike a root
+  again and again keeps it empty there: each discovery then costs what it costs without the memory,
+  and its result is the same. A flaky network loses the saving, never correctness.
 - How long. A remembered cut is used while it is younger than 30 s, than the smallest TTL of the
   records of its referral (the NS records of the authority section and the address records of the
   additional section) and than `ns_cache_ttl`, all counted from the arrival of the referral, and
@@ -1653,8 +1653,10 @@ and nothing is left half done:
 3. each question in flight, raced against the signal (`stop::interruptible`): it is abandoned, its
    socket closed, and its query event says `canceled`, as for a dropped question;
 4. each discovery (`Engine::within_bounds`), raced against the signal like the discovery timeout: it
-   is abandoned and nothing of it is cached. A stop that fires inside the poll of a step makes the
-   walk's own test of the end (`Descent::expired`) true, so the walk remembers neither an
+   is abandoned and nothing of it is cached. The walk publishes referrals to shared cut memory only
+   when discovery finishes without a stop or timeout. Later discoveries use the original referral
+   timestamps to determine how long the cuts live. A stop that fires inside the poll of a step makes
+   the walk's own test of the end (`Descent::expired`) true, so the walk remembers neither an
    unreachable root nor the failure of a remembered cut on the strength of questions it did not
    send;
 5. before each round of a wait (an explicit point) and the pause between two rounds, which ends at
@@ -1697,7 +1699,10 @@ target of the last link. `Error::Stopped` is not reused: the inspector's calls r
 The view's deadline ends it as section 8.11 describes (`Timeout` rows, `deadline_reached`, a
 discovery `TimedOut`); the signal ends it as above, with the cause `Deadline` for its deadline. At
 the same instant the stop wins, as it wins a tie at a wait of a client. `Within::remaining` counts
-the view's own deadline only.
+the view's own deadline only. The comparison uses the actual fire instant and deadlines, even when
+the future is first polled or resumes after both events. On a poll that observes an elapsed
+deadline, a pending exchange or discovery times out before it is polled again. Answers returned by
+preceding polls stay in the results.
 
 **A dropped future** stays what it was: every inspector future is cancel-safe, a stop only ends the
 call earlier and in the same state, and a signal that fires after the drop reaches nothing.

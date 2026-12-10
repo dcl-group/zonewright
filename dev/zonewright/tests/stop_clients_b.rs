@@ -5,12 +5,12 @@
 //! in flight, the zone is in a state a repeat converges from (`common::stop::judge`), and a
 //! repeat without the stop converges with nothing of another writer lost.
 //!
-//! The operations: adding and removing a TXT value next to another writer's, replacing a
-//! two-member A set by another that shares one member, and at the per-record clients replacing a
-//! CNAME (a singleton type: its delete and create are one settling section, so the name is never
-//! left without its CNAME), and where the client offers it an update of the SOA. The clients with polling (Google Cloud DNS, Hetzner, Yandex Cloud)
-//! are set to answer each change as pending twice, so that the looks and the waits between them
-//! are stopped too.
+//! The operations: adding and removing a TXT value next to another writer's, replacing a two-member
+//! A set by another that shares one member, and at the per-record clients replacing a CNAME (a
+//! singleton type: its delete and create are one settling section, so the name is never left
+//! without its CNAME), and where the client offers it an update of the SOA. The clients with
+//! polling (Google Cloud DNS, Hetzner, Yandex Cloud) are set to answer each change as pending
+//! twice, so that the looks and the waits between them are stopped too.
 // Test code: a failed assumption is a failed test.
 #![allow(
     clippy::unwrap_used,

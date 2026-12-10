@@ -385,10 +385,11 @@ pub struct Capabilities {
     /// [`Provider::get_rrset_with`](crate::Provider::get_rrset_with),
     /// [`Provider::list_rrsets_with`](crate::Provider::list_rrsets_with), and
     /// [`Provider::set_rrset`](crate::Provider::set_rrset) or
-    /// [`Provider::delete_rrset`](crate::Provider::delete_rrset) of a set of that reading. Where
-    /// it is [`TxtBoundarySupport::NotKept`], each of them is
+    /// [`Provider::delete_rrset`](crate::Provider::delete_rrset) of a set of that reading. Where it
+    /// is [`TxtBoundarySupport::NotKept`], each of them is
     /// [`Error::Unsupported`](crate::Error::Unsupported) with the part
-    /// [`OperationPart::TxtBoundariesKept`](crate::OperationPart::TxtBoundariesKept) before any request.
+    /// [`OperationPart::TxtBoundariesKept`](crate::OperationPart::TxtBoundariesKept) before any
+    /// request.
     pub txt_boundaries: TxtBoundarySupport,
     /// [`Provider::get_soa`](crate::Provider::get_soa) is offered.
     pub get_soa: bool,

@@ -2307,6 +2307,7 @@ async fn live_beget_record_round_trip() {
             let set_result = client.set_rrset(&zone, &set, Expect::Absent).await;
             let get_result = client.get_rrset(&zone, &name, RecordType::TXT).await;
             let list_result = client.list_rrsets(&zone).await;
+            common::live::stop_if_rate_refused(TEST);
             let delete_result = client
                 .delete_rrset(&zone, &name, RecordType::TXT, Expect::Any)
                 .await;
@@ -2631,6 +2632,7 @@ async fn remove_all(
     }
     if let (true, Some(last)) = (ok, held.last()) {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(test);
         let again = client.remove_txt_value(zone, name, last).await;
         stop_at_rate_refusal(test, &again);
         run.note(
@@ -2691,6 +2693,7 @@ async fn add_forms(
         }
         held.push(value.clone());
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(test);
         let again = client.add_txt_value(zone, name, value, None).await;
         stop_at_rate_refusal(test, &again);
         run.note(
@@ -2870,6 +2873,7 @@ async fn assumptions_steps(
     run.say("item 7: what the client refuses before any write");
     let mark = requests.mark();
     for (class, value) in &plan.refused {
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.add_txt_value(zone, &plan.base, value, None).await;
         run.note(
             refused(&outcome),
@@ -2877,6 +2881,7 @@ async fn assumptions_steps(
         );
     }
     for (class, value) in plan.refused.iter().take(3) {
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client.remove_txt_value(zone, &plan.base, value).await;
         run.note(
             refused(&outcome),
@@ -2906,6 +2911,7 @@ async fn assumptions_steps(
             RrsetTtl::ProviderDefault,
         ),
     ] {
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client
             .add_txt_value(zone, &plan.base, &plan.join, Some(requested))
             .await;
@@ -2925,6 +2931,7 @@ async fn assumptions_steps(
         matches!(&outcome, Err(e) if e.kind() == ErrorKind::Unsupported),
         format!("item 7: set_rrset, which the client does not offer: {outcome:?}"),
     );
+    common::live::stop_if_rate_refused(TEST);
     let outcome = client
         .delete_rrset(zone, &plan.base, RecordType::TXT, Expect::Any)
         .await;
@@ -2979,6 +2986,7 @@ async fn assumptions_steps(
     }
     if limit_held.len() == plan.limit_values.len() {
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client
             .add_txt_value(zone, &plan.limit, &plan.extra, None)
             .await;
@@ -3577,12 +3585,12 @@ mod over_dns {
     }
 }
 
-// ---- What is not offered -------------------------------------------------------------------------
+// ---- What is not offered ------------------------------------------------------------------------
 
-/// What Beget does not offer is `Unsupported` before any request (the client has no record-level operations): the kept reading of
-/// TXT (with the part `TxtBoundariesKept` where the operation itself is offered), `get_soa`,
-/// `update_soa`, and a write of the NS rrset at the zone apex (with the part `ApexNs` where NS
-/// can be written, `UnsupportedRecordType` where it cannot).
+/// What Beget does not offer is `Unsupported` before any request (the client has no record-level
+/// operations): the kept reading of TXT (with the part `TxtBoundariesKept` where the operation
+/// itself is offered), `get_soa`, `update_soa`, and a write of the NS rrset at the zone apex (with
+/// the part `ApexNs` where NS can be written, `UnsupportedRecordType` where it cannot).
 #[tokio::test]
 async fn beget_extras_not_offered_send_nothing() {
     use zonewright::{Operation, OperationPart, TxtBoundaries};

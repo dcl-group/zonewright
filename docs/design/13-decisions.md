@@ -1412,17 +1412,19 @@ Added later:
       values at once would see them serialized behind its pacing and lock waits), and the bound is
       needed only at the clients that pace or exchange tokens and settle, where `time_bound` says
       `NoConcurrencyCap` until a cap is set; the whole call is counted from the admission, since the
-      queue in front of it grows with what the application starts; a nested observed call takes no
-      second place because no public call of a client makes one, which a test at a cap of one over
-      every operation of every client holds (`tests/stop_admission.rs`, with the stop matrices run
-      at a cap of one). nic.ru's record-level tail counts the two edits of a single-record
-      replacement, which run in one settling section (the table of section 3.7 had one). Rejected: a
-      cap per client configuration (24 settings, metadata and tests for what one context option
-      does; an application that needs different caps builds a second context, at the price of
-      separate name locks); a cap per context shared by its clients (unrelated providers would queue
-      behind each other); skipping the admission of a nested call by a scoped flag (no client nests,
-      and the flag would hide one that started to); starting the event's clock after the admission
-      (the event reports the call as the application saw it).
+      queue in front of it grows with what the application starts. At nic.ru, the context shares its
+      name and zone locks between clients, so the per-client cap cannot bound a whole call that
+      takes either lock. A nested observed call takes no second place because no public call of a
+      client makes one, which a test at a cap of one over every operation of every client holds
+      (`tests/stop_admission.rs`, with the stop matrices run at a cap of one). nic.ru's record-level
+      tail counts the two edits of a single-record replacement, which run in one settling section
+      (the table of section 3.7 had one). Rejected: a cap per client configuration (24 settings,
+      metadata and tests for what one context option does; an application that needs different caps
+      builds a second context, at the price of separate name locks); a cap per context shared by its
+      clients (unrelated providers would queue behind each other); skipping the admission of a
+      nested call by a scoped flag (no client nests, and the flag would hide one that started to);
+      starting the event's clock after the admission (the event reports the call as the application
+      saw it).
 
 146.  **DS records: a typed view, a refusal at the zone apex, and the inspector asks the parent.**
       2026-12-09, the lead's design for the DS task of 0.5.0. Sections 3.4, 4.10, 7 and 8.13. (1)
@@ -1584,31 +1586,33 @@ Added later:
       Cloud, Cloudflare and Porkbun write, besides strings that are not empty, only `"a" "" "b"`
       (three strings, the middle one empty); Selectel v2 only that and `"" "x"` (two strings, the
       first empty). Every other form with an empty string beside others is refused after the read
-      and before any write, and Selectel v2 reads a listed record of such a form as non-canonical
-      data, since how its name servers serve it was not seen (the readers of the other three are
-      unchanged: they read an empty string between two others as one string, which their writers no
-      longer send beyond `"a" "" "b"`). A wider reading (an empty string anywhere between two
-      non-empty strings, or first before any number of them) waits for the maintainer's approval or
-      for a probe that sees it. (8) **nic.ru's kept forms are the forms seen served as listed.**
-      First decided (2026-12-09): any record whose text (the strings joined by `" "`, a quote or
-      backslash counted twice) is at most 254 octets, by the rule derived from the probes, though
-      records of 20 to 254 octets with several strings were not tried. Narrowed after the second
-      review of 0.5.0 (S2): one string of at most 254 octets of record text (the limit the client
-      had for one string; a 255-octet string alone was never seen served), and two strings of at
-      most 19 octets of record text (`part one`, `part two`, 2026-12-07, the longest record of
-      several strings seen served as listed). Two strings of 20 to 254 octets and three strings or
-      more are refused before any write and read as non-canonical data; the live step of item 12
-      writes the two forms offered. A wider reading (up to the 254 octets the rule predicts, or more
-      than two strings) waits for the maintainer's approval or for a probe of plain requests that
-      sees it. The joined writer is not changed: the rule derived from the probes predicts that a
-      value cut below 255 octets (a cut moved back for a space or a character of several octets) can
-      be served with a space added, which no joined write has shown (item 60); a live run decides
-      before the client of a verified provider changes. (9) **reg.ru's MINIMUM is not restricted to
-      the values seen applied** (`1h`, `2h`, `3h`): which values the API drops is not established,
-      and the read after the write reports a drop as `Rejected` with `maybe_applied` true. (10)
-      **Route 53 reads the SOA and writes neither it nor the apex NS rrset** until a live run shows
-      which request the service takes (the review of 0.5.0, M3; item 48). (11) **Observations of the
-      probes go to a provider's notes**, never into the "Verified" column of `PROVIDERS.md`, which
-      records the maintainer's final series.
+      and before any write, and each of the four reads a listed record of such a form as
+      non-canonical data, as listed, since how its name servers serve it was not seen: Selectel v2
+      since the second review, Yandex Cloud, Cloudflare and Porkbun since the third (S3), whose
+      readers had taken any empty string between two others (Yandex Cloud's also one first or last)
+      as one string. A wider reading (an empty string anywhere between two non-empty strings, or
+      first before any number of them) waits for the maintainer's approval or for a probe that sees
+      it. (8) **nic.ru's kept forms are the forms seen served as listed.** First decided
+      (2026-12-09): any record whose text (the strings joined by `" "`, a quote or backslash counted
+      twice) is at most 254 octets, by the rule derived from the probes, though records of 20 to 254
+      octets with several strings were not tried. Narrowed after the second review of 0.5.0 (S2):
+      one string of at most 254 octets of record text (the limit the client had for one string; a
+      255-octet string alone was never seen served), and two strings of at most 19 octets of record
+      text (`part one`, `part two`, 2026-12-07, the longest record of several strings seen served as
+      listed). Two strings of 20 to 254 octets and three strings or more are refused before any
+      write and read as non-canonical data. Their opaque representation preserves each listed
+      element so distinct boundaries remain distinct in a stored expectation; the live step of item
+      12 writes the two forms offered. A wider reading (up to the 254 octets the rule predicts, or
+      more than two strings) waits for the maintainer's approval or for a probe of plain requests
+      that sees it. The joined writer is not changed: the rule derived from the probes predicts that
+      a value cut below 255 octets (a cut moved back for a space or a character of several octets)
+      can be served with a space added, which no joined write has shown (item 60); a live run
+      decides before the client of a verified provider changes. (9) **reg.ru's MINIMUM is not
+      restricted to the values seen applied** (`1h`, `2h`, `3h`): which values the API drops is not
+      established, and the read after the write reports a drop as `Rejected` with `maybe_applied`
+      true. (10) **Route 53 reads the SOA and writes neither it nor the apex NS rrset** until a live
+      run shows which request the service takes (the review of 0.5.0, M3; item 48). (11)
+      **Observations of the probes go to a provider's notes**, never into the "Verified" column of
+      `PROVIDERS.md`, which records the maintainer's final series.
 
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

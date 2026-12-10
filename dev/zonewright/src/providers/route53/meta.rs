@@ -6,7 +6,7 @@
 //!
 //! Capabilities describe what this version of the crate implements: `check`, `list_zones`, the
 //! record-level operations on the types the provider's documentation gives a value format for
-//! (`content.rs`), `get_soa` and `update_soa` (`soa.rs`), writes of the apex NS rrset, and the TXT
+//! (`content.rs`), SOA reads (`soa.rs`), and the TXT
 //! value operations on plain values.
 
 use std::time::Duration;

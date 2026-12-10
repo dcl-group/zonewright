@@ -489,14 +489,19 @@ function of the settings: `T`, the client's pacing interval `I`, the cap `N`
 (`ContextOptions::max_concurrent_calls`) and `g`. The figures follow from the crate's own algorithm
 (attempts, waits, settling sections) and those settings, never from how fast a provider answers.
 `TimeBound::after_stop` is the time from the fire instant to the return; `TimeBound::whole_call` the
-time of a call from its admission to its return without a stop, a figure only where the number of
-requests does not depend on the zone (nic.ru's `add_txt_value`, reads, `list_zones` and `check`, at
-a cap of one where the call takes a lock); `TimeBound::under_deadline(budget)` the whole call under
-a deadline, `budget` plus `after_stop`. A bound that does not follow from the settings is
-`Bound::Unbounded` with the reason (`NoConcurrencyCap`, `BehindOtherCalls`, `StepsNotCounted`;
-`NotStated` for an implementation outside the crate). Every figure counts the worst case: a token
-exchange inside every request where the client exchanges tokens, the longest stated wait before
-every repeat, every other call the cap admits queued ahead at the pacing gate and the token cache.
+time of a call from its admission to its return without a stop. A finite figure follows for nic.ru's
+`list_zones` and `check` when a cap bounds the pacing and token waits. Other nic.ru operations whose
+requests can be counted take a zone lock. Clients sharing a context share its zone and name locks,
+so a call can wait behind other clients even at a per-client cap of one (`BehindOtherCalls`).
+`TimeBound::under_deadline(budget)` covers the whole call, including the admission queue, under a
+deadline. It adds `budget` to `after_stop` when that bound is finite. A bound that does not follow
+from the settings is `Bound::Unbounded` with the reason (`NoConcurrencyCap`, `BehindOtherCalls`,
+`StepsNotCounted`; `NotStated` for an implementation outside the crate). Every figure counts the
+worst case: a token exchange inside every request where the client exchanges tokens, the longest
+stated wait before every repeat, every other call the cap admits queued ahead at the pacing gate and
+the token cache. These bounds assume the executor polls the call and any other admitted calls ahead
+of it in an uninterruptible wait when they wake. Parking such a future can hold the slot or pacing
+gate and delay the call indefinitely.
 
 The bounds in isolation and the tails after a stop without a grace period are computed by the
 calculator behind `Provider::time_bound` from the constants the code uses (`src/bounds.rs`, nic.ru's
@@ -509,9 +514,10 @@ when the provider states waits, 30 s each; `A = 3a + w`, a request the transport
 token exchange. nic.ru: `G` a listing and `N` a request sent once (an edit, a commit, a rollback);
 with the cached token valid `G = A` and `N = a`; strictly a token exchange can happen inside every
 send and a listing answered with error 4097 is sent once more with a new token, so `G = 2(F + A)`
-and `N = F + a`. Lock queues and pacing contention are excluded: the figures are those of a call
-alone, which `Provider::time_bound` gives at a cap of one. Figures at the defaults (`T` 30 s, `P`
-500 ms):
+and `N = F + a`. The table gives isolated request-chain costs at the defaults (`T` 30 s, `P` 500
+ms). It excludes waits for zone and name locks and for other calls at the pacing gate or token
+cache. At a cap of one, the strict, stated-waits column gives the whole-call bounds for `list_zones`
+and `check`, and the request-chain bounds for settling tails.
 
 <!-- bounds:nicru:begin -->
 

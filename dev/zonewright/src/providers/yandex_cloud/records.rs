@@ -177,8 +177,10 @@
 //! stored already cut (`"<255>" "<rest>"`) and served so.
 //!
 //! - Reading ([`read_content_with`]): `txt::read_txt_strings`, the strings of the rule the
-//!   joined reading joins; data that rule leaves undecided, and a listed string of more than 255
-//!   octets (not seen), are non-canonical data.
+//!   joined reading joins; data that rule leaves undecided, a listed string of more than 255
+//!   octets (not seen), and strings of a form the client does not write ([`kept_form_seen`]: an
+//!   empty string beside others in any form but `"a" "" "b"`), whose serving was not seen, are
+//!   non-canonical data, as listed.
 //! - Writing: the canonical text of the kept reading, quoted strings of at most 255 octets
 //!   separated by one space with the escapes the API takes (`txt.rs`), is sent as the element,
 //!   each string as written. Observed against the live API of Yandex Cloud on 2026-12-09 (a
@@ -330,26 +332,35 @@ pub(super) fn read_content_with(
     if rtype == RecordType::TXT && txt == TxtBoundaries::Kept {
         // The master-file reading of the element gives its strings; written as quoted
         // presentation text, every string quoted, they are read by the crate's kept reader.
-        // Data that reading leaves undecided are kept as the provider's text.
+        // Data that reading leaves undecided are kept as the provider's text, and so are
+        // strings of a form the client does not write, whose serving was not seen
+        // ([`kept_form_seen`]; decision 149 (7)).
         return match read_txt_strings(content).and_then(|strings| strings.to_data().ok()) {
-            Some(quoted) => RecordData::from_provider_kept(
-                RecordType::TXT,
-                quoted.as_str(),
-                None,
-                TxtDialect::Presentation,
-            ),
+            Some(quoted) => {
+                let read = RecordData::from_provider_kept(
+                    RecordType::TXT,
+                    quoted.as_str(),
+                    None,
+                    TxtDialect::Presentation,
+                );
+                if read.is_canonical() && !kept_form_seen(RecordType::TXT, &read) {
+                    RecordData::non_canonical(content)
+                } else {
+                    read
+                }
+            }
             None => RecordData::non_canonical(content),
         };
     }
     read_content(zone, rtype, content)
 }
 
-/// A TXT value of the kept reading is sent only in a form seen at the API (module
-/// documentation, "TXT records in the kept reading"; decision 149 (7)): strings that are not
-/// empty, or the one form seen with an empty string beside others, three strings with the empty
-/// one in the middle (`"a" "" "b"`). One empty string alone is the joined reading's form of the
-/// empty value and passes, and so does every other type and the joined reading (whose canonical
-/// form never has an empty string beside others).
+/// A TXT value of the kept reading is sent, and read as canonical, only in a form seen at the API
+/// (module documentation, "TXT records in the kept reading"; decision 149 (7)): strings that are
+/// not empty, or the one form seen with an empty string beside others, three strings with the
+/// empty one in the middle (`"a" "" "b"`). One empty string alone is the joined reading's form of
+/// the empty value and passes, and so does every other type and the joined reading (whose
+/// canonical form never has an empty string beside others).
 fn kept_form_seen(rtype: RecordType, data: &RecordData) -> bool {
     if rtype != RecordType::TXT {
         return true;

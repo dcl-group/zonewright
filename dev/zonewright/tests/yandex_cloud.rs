@@ -4292,7 +4292,8 @@ async fn yandex_cloud_kept_txt_round_trip() {
 /// with an empty string beside others but `"a" "" "b"` (decision 149 (7)): an empty string first
 /// or last among several, two empty strings in a row, two empty strings each between others, and
 /// one empty string with more than one string on a side. A record of such a form another writer
-/// stored is kept as it is when the set is written.
+/// stored reads as non-canonical data, as listed (its serving was not seen), and is kept as it is
+/// when the set is written.
 #[tokio::test]
 async fn yandex_cloud_kept_txt_refuses_unseen_forms() {
     let (mock, client) = setup().await;
@@ -4314,7 +4315,29 @@ async fn yandex_cloud_kept_txt_refuses_unseen_forms() {
     }
     assert_eq!(writes(&mock), 0);
 
-    // Another writer's `"" "x"`: read, and written back as it was next to a new record.
+    // Other writers' forms not seen served read as non-canonical data, as listed.
+    for (at, content) in [
+        ("first.example.org", "\"\" \"x\""),
+        ("last.example.org", "\"x\" \"\""),
+        ("two.example.org", "\"a\" \"\" \"\" \"b\""),
+        ("five.example.org", "\"a\" \"\" \"b\" \"\" \"c\""),
+        ("four.example.org", "\"a\" \"b\" \"\" \"c\""),
+    ] {
+        mock.control()
+            .insert_rrset(ZONE, at, "TXT", "60", &[content]);
+        let read = client
+            .get_rrset_with(&zone(), &dn(at), RecordType::TXT, TxtBoundaries::Kept)
+            .await
+            .unwrap()
+            .unwrap();
+        let [record] = read.records() else {
+            panic!("{content}: {read:?}");
+        };
+        assert!(!record.is_canonical(), "{content}: {record:?}");
+        assert_eq!(record.as_str(), content);
+    }
+
+    // Another writer's `"" "x"`: written back as it was next to a new record.
     mock.control()
         .insert_rrset(ZONE, REC, "TXT", "60", &["\"\" \"x\""]);
     let read = client
@@ -4322,11 +4345,19 @@ async fn yandex_cloud_kept_txt_refuses_unseen_forms() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        read.same_records(&kept_set(REC, &[&[b"", b"x"]])),
-        "{read:?}"
-    );
-    let wider = kept_set(REC, &[&[b"", b"x"], &[b"c", b"d"]]);
+    assert!(read.records().iter().all(|r| !r.is_canonical()), "{read:?}");
+    let wider = RrSet::new(
+        dn(REC),
+        RecordType::TXT,
+        read.ttl(),
+        read.records()
+            .iter()
+            .cloned()
+            .chain([Txt::new("cd").unwrap().to_data().unwrap()]),
+    )
+    .unwrap()
+    .with_txt_boundaries(TxtBoundaries::Kept)
+    .unwrap();
     assert_eq!(
         client
             .set_rrset(&zone(), &wider, Expect::Matches(&read))
@@ -4334,7 +4365,7 @@ async fn yandex_cloud_kept_txt_refuses_unseen_forms() {
             .unwrap(),
         SetOutcome::Replaced
     );
-    assert_eq!(stored(&mock, REC, "TXT"), ["\"\" \"x\"", "\"c\" \"d\""]);
+    assert_eq!(stored(&mock, REC, "TXT"), ["\"\" \"x\"", "\"cd\""]);
 }
 
 /// The kept forms the probe of 2026-12-09 saw taken, listed as sent and served as written are
@@ -5057,6 +5088,7 @@ async fn live_yandex_cloud_add_and_remove() {
                 add(b, AddOutcome::Appended).await.unwrap(),
                 AddOutcome::Appended
             );
+            common::live::stop_if_rate_refused("add_and_remove");
             assert_eq!(
                 client.add_txt_value(&zone, &name, b, None).await.unwrap(),
                 AddOutcome::AlreadyPresent
@@ -5075,6 +5107,7 @@ async fn live_yandex_cloud_add_and_remove() {
                 remove(a, RemoveOutcome::Removed).await.unwrap(),
                 RemoveOutcome::Removed
             );
+            common::live::stop_if_rate_refused("add_and_remove");
             assert_eq!(
                 client.remove_txt_value(&zone, &name, a).await.unwrap(),
                 RemoveOutcome::NotPresent
@@ -5113,6 +5146,7 @@ async fn live_yandex_cloud_add_and_remove() {
                     .unwrap();
             }
             for value in &probe_values {
+                common::live::stop_if_rate_refused("add_and_remove");
                 assert_eq!(
                     client
                         .add_txt_value(&zone, &probe, value, None)
@@ -5289,6 +5323,7 @@ async fn live_yandex_cloud_record_round_trip() {
                         .unwrap();
                     eprintln!("record-level probe: {} read back as {read:?}", set.rtype());
                     assert!(read.same_records(set), "{read:?}");
+                    common::live::stop_if_rate_refused("record_round_trip");
                     assert_eq!(
                         client.set_rrset(&zone, set, Expect::Any).await.unwrap(),
                         SetOutcome::Unchanged
@@ -5363,11 +5398,13 @@ async fn live_yandex_cloud_record_round_trip() {
                     Dns::Exact(a_next.records().to_vec()),
                 )
                 .await;
+                common::live::stop_if_rate_refused("record_round_trip");
                 let e = client
                     .set_rrset(&zone, &a_set, Expect::Matches(&a_set))
                     .await
                     .unwrap_err();
                 assert_eq!(e.kind(), ErrorKind::PreconditionFailed, "{e:?}");
+                common::live::stop_if_rate_refused("record_round_trip");
                 let e = client
                     .set_rrset(&zone, &a_set, Expect::Absent)
                     .await
@@ -5384,6 +5421,7 @@ async fn live_yandex_cloud_record_round_trip() {
                     .unwrap();
                 eprintln!("record-level probe: CNAME read back as {read:?}");
                 assert!(read.same_records(&cname_set), "{read:?}");
+                common::live::stop_if_rate_refused("record_round_trip");
                 assert_eq!(
                     client
                         .set_rrset(&zone, &cname_set, Expect::Any)
@@ -6307,6 +6345,7 @@ async fn assumptions_steps(
                 continue;
             }
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let repeat = client.set_rrset(&zone, set, Expect::Any).await;
             eprintln!(
                 "live: {TEST}: repeat {name} {rtype}: {repeat:?}, sent {}",
@@ -6713,6 +6752,7 @@ async fn assumptions_steps(
             ),
         ] {
             let mark = requests.mark();
+            common::live::stop_if_rate_refused(TEST);
             let outcome = client.set_rrset(&zone, &refused, Expect::Any).await;
             eprintln!(
                 "live: {TEST}: refuse {what}: {:?}, sent {}",
@@ -6728,6 +6768,7 @@ async fn assumptions_steps(
             );
         }
         let mark = requests.mark();
+        common::live::stop_if_rate_refused(TEST);
         let outcome = client
             .add_txt_value(&zone, &refused_name, &long, None)
             .await;
@@ -7573,6 +7614,7 @@ async fn live_yandex_cloud_zone_ids() {
                 report.credentials_verified && report.zones[0].found,
                 "{report:?}"
             );
+            common::live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client
                     .add_txt_value(&zone, &value_name, &value, None)
@@ -7589,6 +7631,7 @@ async fn live_yandex_cloud_zone_ids() {
                 Dns::Exact(data),
             )
             .await;
+            common::live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client
                     .remove_txt_value(&zone, &value_name, &value)
@@ -7604,6 +7647,7 @@ async fn live_yandex_cloud_zone_ids() {
                 Dns::Exact(vec![]),
             )
             .await;
+            common::live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client
                     .set_rrset(&zone, &a_set, Expect::Absent)
@@ -7628,6 +7672,7 @@ async fn live_yandex_cloud_zone_ids() {
                 Dns::Exact(a_set.records().to_vec()),
             )
             .await;
+            common::live::stop_if_rate_refused(TEST);
             assert_eq!(
                 client
                     .delete_rrset(&zone, &a_name, RecordType::A, Expect::Matches(&a_set))

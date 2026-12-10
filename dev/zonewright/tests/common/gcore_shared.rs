@@ -2141,7 +2141,8 @@ pub async fn escapes_and_non_canonical_data<F: Family>() {
 }
 
 /// The provider's own rrsets: SOA is not writable and the apex NS set is refused, before any
-/// request (at Gcore, which writes it, only under another expectation than `Matches`); types outside the capabilities are `UnsupportedRecordType`, and nothing is sent.
+/// request (at Gcore, which writes it, only under another expectation than `Matches`); types
+/// outside the capabilities are `UnsupportedRecordType`, and nothing is sent.
 pub async fn protected_sets_send_nothing<F: Family>() {
     let (mock, client) = setup::<F>().await;
     let soa = rrset(

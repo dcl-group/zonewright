@@ -430,7 +430,7 @@ fn naptr_replacement(wire: &[u8]) -> Option<String> {
     })
 }
 
-// ---- Numbers -------------------------------------------------------------------------------------
+// ---- Numbers ------------------------------------------------------------------------------------
 
 /// A decimal number of type `T`, digits only.
 fn decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
