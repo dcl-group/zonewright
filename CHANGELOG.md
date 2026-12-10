@@ -400,6 +400,10 @@ Plain API probes are identified separately below.
 
 ### Changed
 
+- Timeweb Cloud raises its default propagation timeout from 1800 s to 1860 s. The largest completed
+  wait in the archived 2026-12-09 final series was 928.1 s.
+- DigitalOcean raises its default propagation timeout from 180 s to 300 s. The largest completed
+  wait in the 2026-12-10 final-series tests was 132.4 s.
 - Cloudflare treats HTTP 400 with error code 81044 from a record delete as a missing record. It
   rereads the rrset before reporting success, so concurrent deletes converge and a recreated value
   is detected. This response occurred during the live series on 2026-12-10. The mock can reproduce

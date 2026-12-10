@@ -4146,7 +4146,7 @@ fn random_u64() -> u64 {
 /// when the body failed. The first add is what shows that the `v2` create accepts a name with an
 /// underscore label that is not a subdomain yet: no subdomain is added, so the test leaves
 /// none. The name servers are asked twice, after the adds and after the removals: two waits of
-/// up to 1800 s each; the run of 2026-12-07 took 1281 s (21 minutes), expected 15 to 30. About
+/// up to 1860 s each; the run of 2026-12-07 took 1281 s (21 minutes), expected 15 to 30. About
 /// 30 requests. After a rate refusal nothing more is sent and the name is printed.
 #[tokio::test]
 #[ignore = "live API: run only by the maintainer"]
@@ -4325,7 +4325,7 @@ async fn live_timeweb_cloud_add_and_remove() {
 /// maintainer names: create, read, list, replace, change the TTL, delete. The name servers are
 /// asked after the create, after the replacement and the change of the TTL (one wait for both:
 /// the change reaches them for the whole zone at once), and after the delete: three waits of up
-/// to 1800 s each; the run of 2026-12-07 took 1507 s (25 minutes), expected 20 to 40. About 250
+/// to 1860 s each; the run of 2026-12-07 took 1507 s (25 minutes), expected 20 to 40. About 250
 /// requests. The set is written with TTL 60, since a changed or deleted set can be served for
 /// the TTL it had. Afterwards it deletes the A rrset at that name, which only this test wrote,
 /// also when the body failed, and the TXT record the provider puts at the subdomain the create
@@ -6027,7 +6027,7 @@ async fn assumptions_steps(
 ///
 /// About 4200 requests (every read lists the zone and each of its subdomains), spaced by the
 /// client's pacing (60 ms by default, about four minutes in all). Three waits at the name servers
-/// of up to 1800 s each; on 2026-12-07 the run took 2405 s (40 minutes): expected 40 to 55
+/// of up to 1860 s each; on 2026-12-07 the run took 2405 s (40 minutes): expected 40 to 55
 /// minutes, at most about 100 when every wait runs out. Writes whose answer leaves the outcome
 /// open are settled by a read (`common::live::settle`).
 /// Everything it created is deleted afterwards by name and type, also when an item failed; after

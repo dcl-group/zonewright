@@ -74,9 +74,12 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     // Observed against the live API of DigitalOcean on 2026-12-07 (the five live tests on a
     // zone delegated to the provider): the longest wait for the name servers was 63.9 s, for the
     // absence of an A rrset deleted after it had been served with a TTL of 60; every other wait
-    // ended within 34 s, a write to a new name within 0.2 s. The default is at least twice the
-    // longest wait, in whole minutes (it was 120 s, less than twice 63.9 s).
-    default_propagation_timeout: Some(Duration::from_secs(180)),
+    // ended within 34 s, a write to a new name within 0.2 s. That series raised
+    // the default from 120 to 180 s.
+    // Observed against the live API of DigitalOcean on 2026-12-10 (live_digitalocean_assumptions).
+    // Every authoritative server agreed after 132.4 s in the longest completed wait. The default
+    // is twice that wait rounded up to whole minutes (step 13 of `TESTING_PROVIDERS.md`).
+    default_propagation_timeout: Some(Duration::from_secs(300)),
     fields: FIELDS,
     constraints: &[],
     capabilities: CAPABILITIES,

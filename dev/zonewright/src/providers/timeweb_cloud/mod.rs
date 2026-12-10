@@ -63,9 +63,8 @@
 //! - Every record has a TTL of its own: the provider gives 600 to one written without a TTL, so
 //!   there is no "provider's default" to ask for, and the `ttl` setting defaults to 600
 //!   (`records.rs`).
-//! - A change took up to fifteen minutes to reach the slowest of the zone's name servers (871 s
-//!   in the longest wait observed), hence the default propagation timeout of 1800 s, twice that
-//!   (`meta.rs`).
+//! - A change took 928.1 s to reach every authoritative server in the final series of 2026-12-09.
+//!   The default propagation timeout is 1860 s, twice that wait rounded up to a whole minute.
 
 pub(crate) mod meta;
 

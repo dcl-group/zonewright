@@ -40,8 +40,11 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     // probes of that night): waits of 636 to 818 s for every name server, and 871 s for the
     // experiment of `live_timeweb_cloud_assumptions` (a name asked for before it existed). The
     // largest wait seen, 871 s, is above half of 1200 s, so the default is at least twice it, in
-    // whole minutes (`TESTING_PROVIDERS.md`, step 13): 1800 s.
-    default_propagation_timeout: Some(Duration::from_secs(1800)),
+    // whole minutes (`TESTING_PROVIDERS.md`, step 13), giving the previous default of 1800 s.
+    // Observed against the live API of Timeweb Cloud on 2026-12-09 (live_timeweb_cloud_assumptions).
+    // Every authoritative server agreed after 928.1 s in the longest completed wait. The default
+    // is twice that wait rounded up to whole minutes (step 13 of `TESTING_PROVIDERS.md`).
+    default_propagation_timeout: Some(Duration::from_secs(1860)),
     fields: FIELDS,
     constraints: &[],
     capabilities: CAPABILITIES,
