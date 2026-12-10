@@ -1446,8 +1446,12 @@ Cloudflare and Porkbun the assumptions also cover DS. The read-only tests passed
 nic.ru, Gcore, DigitalOcean, Yandex Cloud and reg.ru. The apex tests passed for Gcore, DigitalOcean,
 Yandex Cloud and reg.ru (MINIMUM). The corresponding provider observations and the forms outside
 their scope are recorded in items 45, 47, 54, 55 and 58 to 60. These runs precede the later changes
-to the kept readers and writers and the shared client and test code. Section 12 specifies the
-targeted rechecks; the final series under section 8 is still due on the release commit. Hetzner's
+to the kept readers and writers and the shared client and test code. The final series passed on
+2026-12-10 on commit `4bc63c8f9316` for nine providers and on `0cfb78e113e8` for Cloudflare after
+its missing-record DELETE fix. The kept TXT probes at Cloudflare, Porkbun, nic.ru and Yandex Cloud,
+and the apex tests at Gcore, DigitalOcean, Yandex Cloud and reg.ru, were also checked. The three
+temporary zones were verified absent after cleanup. The Timeweb Cloud probe cleanup was corrected
+and rerun on commit `91541371adc7`; both its initial and final listing held 29 records. Hetzner's
 SOA read remains unverified against the live API.
 
 **57.** **Google Cloud DNS serial.** `soa_serial` is `Unknown`: no source says whether the service

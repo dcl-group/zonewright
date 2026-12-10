@@ -1,0 +1,60 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T01:06:28Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: regru
+# private-log SHA-256: 99fd0090d5041da05f07441784702431bd737f750d77e47980318c2b2e262170
+# private-log bytes: 7773
+# Trace indices refer to lines in the private log.
+# test: live_regru_probes
+# phase: probes
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=17 cleanup_checks=1
+dns_checks=0 dns_rounds=0 dns_skipped=0 dns_satisfied_rows=0 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-11 omitted_private_or_unrecognized_lines=11
+12 test_source_confirmed=true
+13-14 omitted_private_or_unrecognized_lines=2
+15 http utc=2026-12-10T01:06:33.277945Z method=POST status=200 attempt=1 elapsed_ms=186
+16 http utc=2026-12-10T01:06:36.217779Z method=POST status=200 attempt=1 elapsed_ms=124
+17 operation utc=2026-12-10T01:06:36.217889Z name=check outcome=ok elapsed_ms=3126
+18-20 omitted_private_or_unrecognized_lines=3
+21 http utc=2026-12-10T01:06:39.175754Z method=POST status=200 attempt=1 elapsed_ms=81
+22 operation utc=2026-12-10T01:06:39.175886Z name=get_rrset outcome=zone_not_found elapsed_ms=2957
+23 test_action step=probes outcomes=ZoneNotFound
+24-24 omitted_private_or_unrecognized_lines=1
+25 http utc=2026-12-10T01:06:42.178446Z method=POST status=200 attempt=1 elapsed_ms=83
+26 http utc=2026-12-10T01:06:45.349165Z method=POST status=200 attempt=1 elapsed_ms=252
+27 http utc=2026-12-10T01:06:48.193020Z method=POST status=200 attempt=1 elapsed_ms=92
+28 operation utc=2026-12-10T01:06:48.193290Z name=set_rrset outcome=ok elapsed_ms=9017
+29 test_action step=probes outcomes=Created
+30-32 omitted_private_or_unrecognized_lines=3
+33 http utc=2026-12-10T01:06:51.245532Z method=POST status=200 attempt=1 elapsed_ms=144
+34 operation utc=2026-12-10T01:06:51.245801Z name=get_rrset outcome=ok elapsed_ms=3052
+35-35 omitted_private_or_unrecognized_lines=1
+36 http utc=2026-12-10T01:06:54.218390Z method=POST status=200 attempt=1 elapsed_ms=116
+37 http utc=2026-12-10T01:06:57.854173Z method=POST status=200 attempt=1 elapsed_ms=750
+38 http utc=2026-12-10T01:07:00.234544Z method=POST status=200 attempt=1 elapsed_ms=130
+39 operation utc=2026-12-10T01:07:00.234778Z name=set_rrset outcome=ok elapsed_ms=8988
+40 test_action step=probes outcomes=Created
+41-43 omitted_private_or_unrecognized_lines=3
+44 http utc=2026-12-10T01:07:03.336735Z method=POST status=200 attempt=1 elapsed_ms=231
+45 operation utc=2026-12-10T01:07:03.337067Z name=get_rrset outcome=ok elapsed_ms=3102
+46-46 omitted_private_or_unrecognized_lines=1
+47 http utc=2026-12-10T01:07:06.179452Z method=POST status=200 attempt=1 elapsed_ms=72
+48 http utc=2026-12-10T01:07:09.544960Z method=POST status=200 attempt=1 elapsed_ms=437
+49 http utc=2026-12-10T01:07:12.223572Z method=POST status=200 attempt=1 elapsed_ms=114
+50 operation utc=2026-12-10T01:07:12.223756Z name=delete_rrset outcome=ok elapsed_ms=8886
+51 http utc=2026-12-10T01:07:15.192987Z method=POST status=200 attempt=1 elapsed_ms=82
+52 http utc=2026-12-10T01:07:18.364131Z method=POST status=200 attempt=1 elapsed_ms=252
+53 http utc=2026-12-10T01:07:21.218548Z method=POST status=200 attempt=1 elapsed_ms=103
+54 operation utc=2026-12-10T01:07:21.218797Z name=delete_rrset outcome=ok elapsed_ms=8995
+55 cleanup completed=true
+56-57 omitted_private_or_unrecognized_lines=2
+58 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=87 elapsed_ns=48130000000
+59-59 omitted_private_or_unrecognized_lines=1
+60 process exit=0
+
+# exit:     0

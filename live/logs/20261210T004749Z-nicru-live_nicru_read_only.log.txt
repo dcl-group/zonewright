@@ -1,0 +1,40 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T00:47:49Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: nicru
+# private-log SHA-256: 977e7a8596aabb77056b6515ff9c7d010da97716754a831922af58a413839aaf
+# private-log bytes: 3111
+# Trace indices refer to lines in the private log.
+# test: live_nicru_read_only
+# phase: post_read_only
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=7 cleanup_checks=0
+dns_checks=0 dns_rounds=0 dns_skipped=0 dns_satisfied_rows=0 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-9 omitted_private_or_unrecognized_lines=9
+10 test_source_confirmed=true
+11 http utc=2026-12-10T00:47:50.403629Z method=POST status=200 attempt=1 elapsed_ms=169
+12 http utc=2026-12-10T00:47:50.843048Z method=GET status=200 attempt=1 elapsed_ms=107
+13 operation utc=2026-12-10T00:47:50.843248Z name=check outcome=ok elapsed_ms=608
+14-14 omitted_private_or_unrecognized_lines=1
+15 read_only credentials_verified=true target_found=true
+16 http utc=2026-12-10T00:47:51.330110Z method=GET status=200 attempt=1 elapsed_ms=93
+17 operation utc=2026-12-10T00:47:51.330280Z name=list_zones outcome=ok elapsed_ms=486
+18-18 omitted_private_or_unrecognized_lines=1
+19 http utc=2026-12-10T00:47:51.822530Z method=GET status=200 attempt=1 elapsed_ms=84
+20 http utc=2026-12-10T00:47:52.369819Z method=GET status=200 attempt=1 elapsed_ms=130
+21 operation utc=2026-12-10T00:47:52.370743Z name=list_rrsets outcome=ok elapsed_ms=1040
+22 listing rrsets=5 records=15 skipped=0 requests=2
+23 listing_types MX=1 NS=1 SOA=1 TXT=2
+24 http utc=2026-12-10T00:47:52.821413Z method=GET status=200 attempt=1 elapsed_ms=80
+25 http utc=2026-12-10T00:47:53.329067Z method=GET status=200 attempt=1 elapsed_ms=86
+26 operation utc=2026-12-10T00:47:53.329758Z name=get_soa outcome=ok elapsed_ms=958
+27-30 omitted_private_or_unrecognized_lines=4
+31 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=110 elapsed_ns=3100000000
+32-32 omitted_private_or_unrecognized_lines=1
+33 process exit=0
+
+# exit:     0

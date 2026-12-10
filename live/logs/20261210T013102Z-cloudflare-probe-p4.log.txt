@@ -1,0 +1,15 @@
+# date:     2026-12-10T01:31:02Z
+# commit:   0cfb78e113e874267f4802bba29c200a07b0c999
+# provider: cloudflare
+# probe:    P4
+# private-report SHA-256: 1028be037a45021db6b94945afd98a16cfcacac6b1d758de20673ed6bf800c09
+
+Only GET requests were sent.
+configured_name GET 200 error_codes=[]
+malformed_id GET 404 error_codes=[7003]
+random_id GET 403 error_codes=[10000]
+missing_name GET 200 error_codes=[]
+deleted_name GET 200 error_codes=[]
+The previously deleted zone was absent in the lookup by name.
+NOT COVERED: lookup by its old zone ID; the archived record of deletion omitted the zone ID.
+# exit:     0

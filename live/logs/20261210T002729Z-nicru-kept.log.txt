@@ -1,0 +1,96 @@
+# Zonewright release evidence
+# kind: kept TXT P1 probe
+# date: 2026-12-10T00:27:29Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: nicru
+# private-log SHA-256: cb3dfa60a4e977f6a298f5eb23ee49fffd4144911cf0c1d43a72189f9d0a6816
+# private-log bytes: 5961
+# Trace indices refer to lines in the private log.
+# probe: kept
+probe_completed=true process_exit=0 source_attested_by_runner=true
+accepted_forms=4 listed_forms=4 responding_authorities_per_form=5
+listing_shapes_match=true served_shapes_match=true checked_authority_sets_consistent=true
+probe_mutation_activity_confirmed=true probe_cleanup_confirmed=true
+form=1 listed_character_string_octets=255,255,1 served_character_string_octets=255,0,252,3,1 responding_authorities=5
+form=2 listed_character_string_octets=510 served_character_string_octets=255,255 responding_authorities=5
+form=3 listed_character_string_octets=254,1 served_character_string_octets=254,1,1 responding_authorities=5
+form=4 listed_character_string_octets=1,255 served_character_string_octets=1,251,4 responding_authorities=5
+
+# Ordered trace
+1-5 omitted_private_or_unrecognized_lines=5
+6 probe_api method=GET cleanup=false
+7 probe_api status=200
+8-14 omitted_private_or_unrecognized_lines=7
+15 probe_api method=PUT cleanup=false
+16-16 omitted_private_or_unrecognized_lines=1
+17 probe_api status=200
+18-18 omitted_private_or_unrecognized_lines=1
+19 probe_api method=PUT cleanup=false
+20-20 omitted_private_or_unrecognized_lines=1
+21 probe_api status=200
+22-22 omitted_private_or_unrecognized_lines=1
+23 probe_api method=PUT cleanup=false
+24-24 omitted_private_or_unrecognized_lines=1
+25 probe_api status=200
+26-26 omitted_private_or_unrecognized_lines=1
+27 probe_api method=PUT cleanup=false
+28-28 omitted_private_or_unrecognized_lines=1
+29 probe_api status=200
+30-32 omitted_private_or_unrecognized_lines=3
+33 probe_api method=POST cleanup=false
+34 probe_api status=200
+35-38 omitted_private_or_unrecognized_lines=4
+39 probe_api method=GET cleanup=false
+40 probe_api status=200
+41-53 omitted_private_or_unrecognized_lines=13
+54 probe_authority form=1 character_string_octets=255,0,252,3,1
+55 probe_authority form=1 character_string_octets=255,0,252,3,1
+56 probe_authority form=1 character_string_octets=255,0,252,3,1
+57 probe_authority form=1 character_string_octets=255,0,252,3,1
+58 probe_authority form=1 character_string_octets=255,0,252,3,1
+59 probe_authority form=2 character_string_octets=255,255
+60 probe_authority form=2 character_string_octets=255,255
+61 probe_authority form=2 character_string_octets=255,255
+62 probe_authority form=2 character_string_octets=255,255
+63 probe_authority form=2 character_string_octets=255,255
+64 probe_authority form=3 character_string_octets=254,1,1
+65 probe_authority form=3 character_string_octets=254,1,1
+66 probe_authority form=3 character_string_octets=254,1,1
+67 probe_authority form=3 character_string_octets=254,1,1
+68 probe_authority form=3 character_string_octets=254,1,1
+69 probe_authority form=4 character_string_octets=1,251,4
+70 probe_authority form=4 character_string_octets=1,251,4
+71 probe_authority form=4 character_string_octets=1,251,4
+72 probe_authority form=4 character_string_octets=1,251,4
+73 probe_authority form=4 character_string_octets=1,251,4
+74-74 omitted_private_or_unrecognized_lines=1
+75 probe_cleanup started=true
+76-76 omitted_private_or_unrecognized_lines=1
+77 probe_api method=POST cleanup=true
+78 probe_api status=200
+79-81 omitted_private_or_unrecognized_lines=3
+82 probe_api method=GET cleanup=true
+83 probe_api status=200
+84-88 omitted_private_or_unrecognized_lines=5
+89 probe_api method=DELETE cleanup=true
+90 probe_api status=200
+91-93 omitted_private_or_unrecognized_lines=3
+94 probe_api method=DELETE cleanup=true
+95 probe_api status=200
+96-98 omitted_private_or_unrecognized_lines=3
+99 probe_api method=DELETE cleanup=true
+100 probe_api status=200
+101-103 omitted_private_or_unrecognized_lines=3
+104 probe_api method=DELETE cleanup=true
+105 probe_api status=200
+106-108 omitted_private_or_unrecognized_lines=3
+109 probe_api method=POST cleanup=true
+110 probe_api status=200
+111-113 omitted_private_or_unrecognized_lines=3
+114 probe_api method=GET cleanup=true
+115 probe_api status=200
+116-120 omitted_private_or_unrecognized_lines=5
+121 probe_completion confirmed=true
+
+# exit:     0

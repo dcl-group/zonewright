@@ -1,0 +1,36 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T00:15:45Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: yandex_360
+# private-log SHA-256: ef6fb4b22df4e51c5ad86caf5e43b347fc746512f9ef5140d66b0da10a077898
+# private-log bytes: 2514
+# Trace indices refer to lines in the private log.
+# test: live_yandex_360_read_only
+# phase: read_only
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=4 cleanup_checks=0
+dns_checks=0 dns_rounds=0 dns_skipped=0 dns_satisfied_rows=0 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-11 omitted_private_or_unrecognized_lines=11
+12 test_source_confirmed=true
+13 http utc=2026-12-10T00:16:22.695071Z method=GET status=200 attempt=1 elapsed_ms=275
+14 http utc=2026-12-10T00:16:23.092447Z method=GET status=200 attempt=1 elapsed_ms=397
+15 operation utc=2026-12-10T00:16:23.092545Z name=check outcome=ok elapsed_ms=673
+16-16 omitted_private_or_unrecognized_lines=1
+17 read_only credentials_verified=true target_found=true
+18 http utc=2026-12-10T00:16:23.262437Z method=GET status=200 attempt=1 elapsed_ms=169
+19 operation utc=2026-12-10T00:16:23.262572Z name=list_zones outcome=ok elapsed_ms=169
+20-20 omitted_private_or_unrecognized_lines=1
+21 http utc=2026-12-10T00:16:23.894150Z method=GET status=200 attempt=1 elapsed_ms=631
+22 operation utc=2026-12-10T00:16:23.894651Z name=list_rrsets outcome=ok elapsed_ms=632
+23 listing rrsets=8 records=8 skipped=0 requests=1
+24 listing_types CNAME=1 MX=1 SRV=4 TXT=2
+25-28 omitted_private_or_unrecognized_lines=4
+29 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=87 elapsed_ns=1480000000
+30-30 omitted_private_or_unrecognized_lines=1
+31 process exit=0
+
+# exit:     0

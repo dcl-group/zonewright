@@ -203,6 +203,15 @@ the bound of the whole call as `Unbounded::StepsNotCounted` except for nic.ru's 
   record sets the provider creates with a zone (`yandex_cloud::APEX_SOA`, `APEX_NS`, in the form
   observed on 2026-12-09 with the host names replaced); the standard seed holds neither.
 
+All ten previously verified providers passed their five-test live series on delegated zones for
+0.5.0. Nine series ran on commit `4bc63c8f9316`. Cloudflare ran on `0cfb78e113e8` after the
+concurrent delete fix. Final record counts matched the counts before the tests. The original Timeweb
+Cloud probe left three provider-added SPF records; conditional removal restored the count from 32
+to 29. The corrected probe was rerun on commit `91541371adc7` and left all 29 records intact. The
+kept TXT probes passed at Cloudflare, Porkbun, nic.ru and Yandex Cloud. The apex tests passed at
+Gcore, DigitalOcean, Yandex Cloud and reg.ru. The three temporary zones were deleted and their
+absence confirmed. The provider rows record the source commits and completed DNS waits.
+
 Per provider (design sections 2.6, 3.6 and 11.3). The apex client tests passed at Gcore,
 DigitalOcean, Yandex Cloud and reg.ru on commit `0c361f704e40`. At reg.ru the write covers MINIMUM.
 Plain API probes are identified separately below.

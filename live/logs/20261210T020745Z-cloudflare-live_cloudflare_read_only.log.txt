@@ -1,0 +1,36 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T02:07:45Z
+# commit: 0cfb78e113e874267f4802bba29c200a07b0c999
+# tree: clean
+# provider: cloudflare
+# private-log SHA-256: c936ca75e49b25fecf64664e2b96cb253d9bb8c0a97e632ae9733fdca93023db
+# private-log bytes: 2301
+# Trace indices refer to lines in the private log.
+# test: live_cloudflare_read_only
+# phase: post_read_only
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=4 cleanup_checks=0
+dns_checks=0 dns_rounds=0 dns_skipped=0 dns_satisfied_rows=0 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-9 omitted_private_or_unrecognized_lines=9
+10 test_source_confirmed=true
+11 http utc=2026-12-10T02:07:46.501546Z method=GET status=200 attempt=1 elapsed_ms=762
+12 http utc=2026-12-10T02:07:46.810674Z method=GET status=200 attempt=1 elapsed_ms=308
+13 operation utc=2026-12-10T02:07:46.810876Z name=check outcome=ok elapsed_ms=1071
+14-14 omitted_private_or_unrecognized_lines=1
+15 read_only credentials_verified=true target_found=true
+16 http utc=2026-12-10T02:07:47.114764Z method=GET status=200 attempt=1 elapsed_ms=303
+17 operation utc=2026-12-10T02:07:47.114913Z name=list_zones outcome=ok elapsed_ms=304
+18-18 omitted_private_or_unrecognized_lines=1
+19 http utc=2026-12-10T02:07:47.379512Z method=GET status=200 attempt=1 elapsed_ms=264
+20 operation utc=2026-12-10T02:07:47.379832Z name=list_rrsets outcome=ok elapsed_ms=264
+21 listing rrsets=3 records=4 skipped=0 requests=1
+22 listing_types MX=1 TXT=2
+23-26 omitted_private_or_unrecognized_lines=4
+27 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=93 elapsed_ns=1640000000
+28-28 omitted_private_or_unrecognized_lines=1
+29 process exit=0
+
+# exit:     0

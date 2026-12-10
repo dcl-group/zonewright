@@ -1,0 +1,77 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T00:17:13Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: digitalocean
+# private-log SHA-256: 31051171b5fae57d5f35dee831a9afab8cda9593e35d223d3d78dc15e607e248
+# private-log bytes: 10443
+# Trace indices refer to lines in the private log.
+# test: live_digitalocean_add_and_remove
+# phase: add_and_remove
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=14 cleanup_checks=1
+dns_checks=2 dns_rounds=4 dns_skipped=0 dns_satisfied_rows=6 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-10 omitted_private_or_unrecognized_lines=10
+11 test_source_confirmed=true
+12-12 omitted_private_or_unrecognized_lines=1
+13 http utc=2026-12-10T00:17:19.700425Z method=GET status=200 attempt=1 elapsed_ms=616
+14 http utc=2026-12-10T00:17:20.021274Z method=GET status=200 attempt=1 elapsed_ms=320
+15 operation utc=2026-12-10T00:17:20.021393Z name=check outcome=ok elapsed_ms=937
+16 http utc=2026-12-10T00:17:20.293413Z method=GET status=200 attempt=1 elapsed_ms=271
+17 http utc=2026-12-10T00:17:20.640062Z method=POST status=201 attempt=1 elapsed_ms=346
+18 operation utc=2026-12-10T00:17:20.640142Z name=add_txt_value outcome=ok elapsed_ms=618
+19 http utc=2026-12-10T00:17:20.875899Z method=GET status=200 attempt=1 elapsed_ms=235
+20 http utc=2026-12-10T00:17:21.210293Z method=POST status=201 attempt=1 elapsed_ms=334
+21 operation utc=2026-12-10T00:17:21.210381Z name=add_txt_value outcome=ok elapsed_ms=570
+22 http utc=2026-12-10T00:17:21.437628Z method=GET status=200 attempt=1 elapsed_ms=227
+23 operation utc=2026-12-10T00:17:21.437796Z name=add_txt_value outcome=ok elapsed_ms=227
+24 dns_query utc=2026-12-10T00:17:21.504620Z type=NS recursion=true answer_kind=records elapsed_ms=66
+25 dns_query utc=2026-12-10T00:17:21.561639Z type=A recursion=true answer_kind=records elapsed_ms=56
+26 dns_query utc=2026-12-10T00:17:21.562002Z type=A recursion=true answer_kind=records elapsed_ms=57
+27 dns_query utc=2026-12-10T00:17:21.563154Z type=A recursion=true answer_kind=records elapsed_ms=58
+28 dns_query utc=2026-12-10T00:17:21.627513Z type=TXT recursion=false answer_kind=records elapsed_ms=64
+29 dns_query utc=2026-12-10T00:17:21.627613Z type=TXT recursion=false answer_kind=records elapsed_ms=64
+30 dns_query utc=2026-12-10T00:17:21.630491Z type=TXT recursion=false answer_kind=records elapsed_ms=67
+31 dns_check elapsed_ns=67262878 rounds=1
+32 dns_authority satisfied=true first_satisfied_ns=67262878
+33 dns_authority satisfied=true first_satisfied_ns=67262878
+34 dns_authority satisfied=true first_satisfied_ns=67262878
+35 http utc=2026-12-10T00:17:21.849128Z method=GET status=200 attempt=1 elapsed_ms=218
+36 http utc=2026-12-10T00:17:22.092009Z method=DELETE status=204 attempt=1 elapsed_ms=242
+37 operation utc=2026-12-10T00:17:22.092091Z name=remove_txt_value outcome=ok elapsed_ms=461
+38 http utc=2026-12-10T00:17:22.322649Z method=GET status=200 attempt=1 elapsed_ms=230
+39 operation utc=2026-12-10T00:17:22.322803Z name=remove_txt_value outcome=ok elapsed_ms=230
+40 http utc=2026-12-10T00:17:22.536282Z method=GET status=200 attempt=1 elapsed_ms=213
+41 http utc=2026-12-10T00:17:22.855887Z method=DELETE status=204 attempt=1 elapsed_ms=319
+42 operation utc=2026-12-10T00:17:22.855957Z name=remove_txt_value outcome=ok elapsed_ms=533
+43 dns_query utc=2026-12-10T00:17:22.935009Z type=NS recursion=true answer_kind=records elapsed_ms=78
+44 dns_query utc=2026-12-10T00:17:22.992074Z type=A recursion=true answer_kind=records elapsed_ms=56
+45 dns_query utc=2026-12-10T00:17:22.992249Z type=A recursion=true answer_kind=records elapsed_ms=57
+46 dns_query utc=2026-12-10T00:17:22.992898Z type=A recursion=true answer_kind=records elapsed_ms=57
+47 dns_query utc=2026-12-10T00:17:23.049094Z type=TXT recursion=false answer_kind=records elapsed_ms=56
+48 dns_query utc=2026-12-10T00:17:23.049183Z type=TXT recursion=false answer_kind=records elapsed_ms=56
+49 dns_query utc=2026-12-10T00:17:23.054211Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=61
+50 dns_query utc=2026-12-10T00:17:28.517798Z type=TXT recursion=false answer_kind=records elapsed_ms=56
+51 dns_query utc=2026-12-10T00:17:28.522007Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=60
+52 dns_query utc=2026-12-10T00:17:28.524514Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=62
+53 dns_query utc=2026-12-10T00:17:32.961053Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=54
+54 dns_query utc=2026-12-10T00:17:32.965263Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=58
+55 dns_query utc=2026-12-10T00:17:32.976796Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=70
+56 dns_check elapsed_ns=9983853828 rounds=3
+57 dns_authority satisfied=true first_satisfied_ns=9983853828
+58 dns_authority satisfied=true first_satisfied_ns=5531569762
+59 dns_authority satisfied=true first_satisfied_ns=61265006
+60 http utc=2026-12-10T00:17:33.222459Z method=GET status=200 attempt=1 elapsed_ms=245
+61 operation utc=2026-12-10T00:17:33.222560Z name=remove_txt_value outcome=ok elapsed_ms=245
+62 http utc=2026-12-10T00:17:33.446990Z method=GET status=200 attempt=1 elapsed_ms=224
+63 operation utc=2026-12-10T00:17:33.447091Z name=remove_txt_value outcome=ok elapsed_ms=224
+64 cleanup completed=true
+65-66 omitted_private_or_unrecognized_lines=2
+67 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=77 elapsed_ns=14360000000
+68-68 omitted_private_or_unrecognized_lines=1
+69 process exit=0
+
+# exit:     0

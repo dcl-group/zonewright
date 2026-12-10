@@ -1,0 +1,105 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T00:20:49Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: digitalocean
+# private-log SHA-256: e6e4fd66de562c1f8604661be91d95a38754f93166d006103f77084850627fc0
+# private-log bytes: 14309
+# Trace indices refer to lines in the private log.
+# test: live_digitalocean_record_round_trip
+# phase: record_round_trip
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=18 cleanup_checks=1
+dns_checks=3 dns_rounds=9 dns_skipped=0 dns_satisfied_rows=9 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-9 omitted_private_or_unrecognized_lines=9
+10 test_source_confirmed=true
+11-11 omitted_private_or_unrecognized_lines=1
+12 http utc=2026-12-10T00:20:50.358738Z method=GET status=200 attempt=1 elapsed_ms=708
+13 http utc=2026-12-10T00:20:50.632625Z method=POST status=201 attempt=1 elapsed_ms=273
+14 http utc=2026-12-10T00:20:50.872812Z method=POST status=201 attempt=1 elapsed_ms=240
+15 operation utc=2026-12-10T00:20:50.872914Z name=set_rrset outcome=ok elapsed_ms=1222
+16 http utc=2026-12-10T00:20:51.097321Z method=GET status=200 attempt=1 elapsed_ms=224
+17 operation utc=2026-12-10T00:20:51.097520Z name=get_rrset outcome=ok elapsed_ms=224
+18 http utc=2026-12-10T00:20:51.351127Z method=GET status=200 attempt=1 elapsed_ms=253
+19 operation utc=2026-12-10T00:20:51.351419Z name=list_rrsets outcome=ok elapsed_ms=253
+20 dns_query utc=2026-12-10T00:20:51.425422Z type=NS recursion=true answer_kind=records elapsed_ms=73
+21 dns_query utc=2026-12-10T00:20:51.483381Z type=A recursion=true answer_kind=records elapsed_ms=57
+22 dns_query utc=2026-12-10T00:20:51.483526Z type=A recursion=true answer_kind=records elapsed_ms=57
+23 dns_query utc=2026-12-10T00:20:51.483598Z type=A recursion=true answer_kind=records elapsed_ms=58
+24 dns_query utc=2026-12-10T00:20:51.545941Z type=A recursion=false answer_kind=records elapsed_ms=62
+25 dns_query utc=2026-12-10T00:20:51.548291Z type=A recursion=false answer_kind=records elapsed_ms=64
+26 dns_query utc=2026-12-10T00:20:51.556814Z type=A recursion=false answer_kind=records elapsed_ms=73
+27 dns_check elapsed_ns=73161997 rounds=1
+28 dns_authority satisfied=true first_satisfied_ns=73161997
+29 dns_authority satisfied=true first_satisfied_ns=73161997
+30 dns_authority satisfied=true first_satisfied_ns=73161997
+31 http utc=2026-12-10T00:20:51.865735Z method=GET status=200 attempt=1 elapsed_ms=308
+32 http utc=2026-12-10T00:20:52.112590Z method=POST status=201 attempt=1 elapsed_ms=246
+33 http utc=2026-12-10T00:20:52.350638Z method=DELETE status=204 attempt=1 elapsed_ms=237
+34 operation utc=2026-12-10T00:20:52.350699Z name=set_rrset outcome=ok elapsed_ms=793
+35 http utc=2026-12-10T00:20:52.569697Z method=GET status=200 attempt=1 elapsed_ms=218
+36 operation utc=2026-12-10T00:20:52.569891Z name=set_rrset outcome=ok elapsed_ms=219
+37 http utc=2026-12-10T00:20:52.994014Z method=GET status=200 attempt=1 elapsed_ms=424
+38 http utc=2026-12-10T00:20:53.238189Z method=PATCH status=200 attempt=1 elapsed_ms=243
+39 http utc=2026-12-10T00:20:53.579897Z method=PATCH status=200 attempt=1 elapsed_ms=341
+40 operation utc=2026-12-10T00:20:53.579980Z name=set_rrset outcome=ok elapsed_ms=1010
+41 http utc=2026-12-10T00:20:53.939302Z method=GET status=200 attempt=1 elapsed_ms=359
+42 operation utc=2026-12-10T00:20:53.939518Z name=get_rrset outcome=ok elapsed_ms=359
+43 dns_query utc=2026-12-10T00:20:54.010111Z type=NS recursion=true answer_kind=records elapsed_ms=70
+44 dns_query utc=2026-12-10T00:20:54.067628Z type=A recursion=true answer_kind=records elapsed_ms=57
+45 dns_query utc=2026-12-10T00:20:54.067724Z type=A recursion=true answer_kind=records elapsed_ms=57
+46 dns_query utc=2026-12-10T00:20:54.068217Z type=A recursion=true answer_kind=records elapsed_ms=58
+47 dns_query utc=2026-12-10T00:20:54.124034Z type=A recursion=false answer_kind=records elapsed_ms=55
+48 dns_query utc=2026-12-10T00:20:54.126897Z type=A recursion=false answer_kind=records elapsed_ms=58
+49 dns_query utc=2026-12-10T00:20:54.143607Z type=A recursion=false answer_kind=records elapsed_ms=75
+50 dns_query utc=2026-12-10T00:20:58.284138Z type=A recursion=false answer_kind=records elapsed_ms=55
+51 dns_query utc=2026-12-10T00:20:58.303062Z type=A recursion=false answer_kind=records elapsed_ms=74
+52 dns_query utc=2026-12-10T00:20:58.370207Z type=A recursion=false answer_kind=records elapsed_ms=141
+53 dns_query utc=2026-12-10T00:21:04.237249Z type=A recursion=false answer_kind=records elapsed_ms=55
+54 dns_query utc=2026-12-10T00:21:04.237445Z type=A recursion=false answer_kind=records elapsed_ms=55
+55 dns_query utc=2026-12-10T00:21:04.240284Z type=A recursion=false answer_kind=records elapsed_ms=58
+56 dns_query utc=2026-12-10T00:21:08.906612Z type=A recursion=false answer_kind=records elapsed_ms=55
+57 dns_query utc=2026-12-10T00:21:08.906734Z type=A recursion=false answer_kind=records elapsed_ms=55
+58 dns_query utc=2026-12-10T00:21:08.921465Z type=A recursion=false answer_kind=records elapsed_ms=70
+59 dns_check elapsed_ns=14853186364 rounds=4
+60 dns_authority satisfied=true first_satisfied_ns=75331167
+61 dns_authority satisfied=true first_satisfied_ns=10172006994
+62 dns_authority satisfied=true first_satisfied_ns=4301945532
+63 http utc=2026-12-10T00:21:09.257848Z method=GET status=200 attempt=1 elapsed_ms=336
+64 http utc=2026-12-10T00:21:09.609691Z method=DELETE status=204 attempt=1 elapsed_ms=351
+65 http utc=2026-12-10T00:21:09.971912Z method=DELETE status=204 attempt=1 elapsed_ms=362
+66 operation utc=2026-12-10T00:21:09.971972Z name=delete_rrset outcome=ok elapsed_ms=1050
+67 http utc=2026-12-10T00:21:10.292807Z method=GET status=200 attempt=1 elapsed_ms=320
+68 operation utc=2026-12-10T00:21:10.292902Z name=get_rrset outcome=ok elapsed_ms=320
+69 dns_query utc=2026-12-10T00:21:10.357081Z type=NS recursion=true answer_kind=records elapsed_ms=64
+70 dns_query utc=2026-12-10T00:21:10.415575Z type=A recursion=true answer_kind=records elapsed_ms=58
+71 dns_query utc=2026-12-10T00:21:10.416141Z type=A recursion=true answer_kind=records elapsed_ms=58
+72 dns_query utc=2026-12-10T00:21:10.416550Z type=A recursion=true answer_kind=records elapsed_ms=59
+73 dns_query utc=2026-12-10T00:21:10.471477Z type=A recursion=false answer_kind=records elapsed_ms=54
+74 dns_query utc=2026-12-10T00:21:10.472613Z type=A recursion=false answer_kind=records elapsed_ms=55
+75 dns_query utc=2026-12-10T00:21:10.474603Z type=A recursion=false answer_kind=records elapsed_ms=57
+76 dns_query utc=2026-12-10T00:21:15.412679Z type=A recursion=false answer_kind=records elapsed_ms=55
+77 dns_query utc=2026-12-10T00:21:15.412807Z type=A recursion=false answer_kind=records elapsed_ms=55
+78 dns_query utc=2026-12-10T00:21:15.416285Z type=A recursion=false answer_kind=records elapsed_ms=59
+79 dns_query utc=2026-12-10T00:21:20.265756Z type=A recursion=false answer_kind=records elapsed_ms=55
+80 dns_query utc=2026-12-10T00:21:20.266468Z type=A recursion=false answer_kind=records elapsed_ms=55
+81 dns_query utc=2026-12-10T00:21:20.268157Z type=A recursion=false answer_kind=records elapsed_ms=57
+82 dns_query utc=2026-12-10T00:21:24.760681Z type=A recursion=false answer_kind=nxdomain elapsed_ms=60
+83 dns_query utc=2026-12-10T00:21:24.763308Z type=A recursion=false answer_kind=nxdomain elapsed_ms=63
+84 dns_query utc=2026-12-10T00:21:24.901336Z type=A recursion=false answer_kind=nxdomain elapsed_ms=201
+85 dns_check elapsed_ns=14484761727 rounds=4
+86 dns_authority satisfied=true first_satisfied_ns=14484761727
+87 dns_authority satisfied=true first_satisfied_ns=14484761727
+88 dns_authority satisfied=true first_satisfied_ns=14484761727
+89 http utc=2026-12-10T00:21:25.173053Z method=GET status=200 attempt=1 elapsed_ms=271
+90 operation utc=2026-12-10T00:21:25.173157Z name=delete_rrset outcome=ok elapsed_ms=271
+91 cleanup completed=true
+92-93 omitted_private_or_unrecognized_lines=2
+94 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=77 elapsed_ns=35520000000
+95-95 omitted_private_or_unrecognized_lines=1
+96 process exit=0
+
+# exit:     0

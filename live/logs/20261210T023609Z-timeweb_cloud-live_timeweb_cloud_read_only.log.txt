@@ -1,0 +1,67 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T02:36:09Z
+# commit: 91541371adc79f97376bced8e20c925b64e97b85
+# tree: clean
+# provider: timeweb_cloud
+# private-log SHA-256: b87269cc2a1c5bae57f8397ae47dd087bc71537e11c59d5bb1188e57755c5b9b
+# private-log bytes: 8643
+# Trace indices refer to lines in the private log.
+# test: live_timeweb_cloud_read_only
+# phase: post_read_only
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=35 cleanup_checks=0
+dns_checks=0 dns_rounds=0 dns_skipped=0 dns_satisfied_rows=0 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-9 omitted_private_or_unrecognized_lines=9
+10 test_source_confirmed=true
+11 http utc=2026-12-10T02:36:09.877254Z method=GET status=200 attempt=1 elapsed_ms=186
+12 http utc=2026-12-10T02:36:09.912116Z method=GET status=200 attempt=1 elapsed_ms=34
+13 operation utc=2026-12-10T02:36:09.912203Z name=check outcome=ok elapsed_ms=221
+14-14 omitted_private_or_unrecognized_lines=1
+15 read_only credentials_verified=true target_found=true
+16 http utc=2026-12-10T02:36:10.027641Z method=GET status=200 attempt=1 elapsed_ms=89
+17 operation utc=2026-12-10T02:36:10.027957Z name=list_zones outcome=ok elapsed_ms=115
+18-18 omitted_private_or_unrecognized_lines=1
+19 http utc=2026-12-10T02:36:10.082662Z method=GET status=200 attempt=1 elapsed_ms=54
+20 http utc=2026-12-10T02:36:10.209986Z method=GET status=200 attempt=1 elapsed_ms=120
+21 http utc=2026-12-10T02:36:10.253506Z method=GET status=200 attempt=1 elapsed_ms=43
+22 http utc=2026-12-10T02:36:10.309867Z method=GET status=200 attempt=1 elapsed_ms=37
+23 http utc=2026-12-10T02:36:10.418572Z method=GET status=200 attempt=1 elapsed_ms=85
+24 http utc=2026-12-10T02:36:10.458864Z method=GET status=200 attempt=1 elapsed_ms=40
+25 http utc=2026-12-10T02:36:10.517539Z method=GET status=200 attempt=1 elapsed_ms=38
+26 http utc=2026-12-10T02:36:10.621624Z method=GET status=200 attempt=1 elapsed_ms=81
+27 http utc=2026-12-10T02:36:10.672499Z method=GET status=200 attempt=1 elapsed_ms=50
+28 http utc=2026-12-10T02:36:10.727059Z method=GET status=200 attempt=1 elapsed_ms=43
+29 http utc=2026-12-10T02:36:10.783184Z method=GET status=200 attempt=1 elapsed_ms=37
+30 http utc=2026-12-10T02:36:11.062634Z method=GET status=200 attempt=1 elapsed_ms=256
+31 http utc=2026-12-10T02:36:11.101541Z method=GET status=200 attempt=1 elapsed_ms=38
+32 http utc=2026-12-10T02:36:11.165462Z method=GET status=200 attempt=1 elapsed_ms=40
+33 http utc=2026-12-10T02:36:11.259597Z method=GET status=200 attempt=1 elapsed_ms=72
+34 http utc=2026-12-10T02:36:11.289458Z method=GET status=200 attempt=1 elapsed_ms=29
+35 http utc=2026-12-10T02:36:11.433284Z method=GET status=200 attempt=1 elapsed_ms=111
+36 http utc=2026-12-10T02:36:11.499811Z method=GET status=200 attempt=1 elapsed_ms=66
+37 http utc=2026-12-10T02:36:11.534385Z method=GET status=200 attempt=1 elapsed_ms=34
+38 http utc=2026-12-10T02:36:11.651519Z method=GET status=200 attempt=1 elapsed_ms=89
+39 http utc=2026-12-10T02:36:11.688753Z method=GET status=200 attempt=1 elapsed_ms=37
+40 http utc=2026-12-10T02:36:11.904890Z method=GET status=200 attempt=1 elapsed_ms=192
+41 http utc=2026-12-10T02:36:12.022555Z method=GET status=200 attempt=1 elapsed_ms=117
+42 http utc=2026-12-10T02:36:12.068288Z method=GET status=200 attempt=1 elapsed_ms=45
+43 http utc=2026-12-10T02:36:12.121218Z method=GET status=200 attempt=1 elapsed_ms=37
+44 http utc=2026-12-10T02:36:12.204716Z method=GET status=200 attempt=1 elapsed_ms=60
+45 http utc=2026-12-10T02:36:12.243037Z method=GET status=200 attempt=1 elapsed_ms=38
+46 http utc=2026-12-10T02:36:12.307359Z method=GET status=200 attempt=1 elapsed_ms=40
+47 http utc=2026-12-10T02:36:12.387884Z method=GET status=200 attempt=1 elapsed_ms=60
+48 http utc=2026-12-10T02:36:12.449043Z method=GET status=200 attempt=1 elapsed_ms=60
+49 http utc=2026-12-10T02:36:12.507124Z method=GET status=200 attempt=1 elapsed_ms=57
+50 http utc=2026-12-10T02:36:12.569283Z method=GET status=200 attempt=1 elapsed_ms=58
+51 operation utc=2026-12-10T02:36:12.570517Z name=list_rrsets outcome=ok elapsed_ms=2542
+52 listing rrsets=29 records=29 skipped=0 requests=32
+53 listing_types A=15 AAAA=13 TXT=1
+54-57 omitted_private_or_unrecognized_lines=4
+58 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=105 elapsed_ns=2880000000
+59-59 omitted_private_or_unrecognized_lines=1
+60 process exit=0
+
+# exit:     0

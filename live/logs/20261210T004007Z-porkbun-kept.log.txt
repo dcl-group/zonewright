@@ -1,0 +1,51 @@
+# Zonewright release evidence
+# kind: kept TXT P1 probe
+# date: 2026-12-10T00:40:07Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: porkbun
+# private-log SHA-256: 2c6e24951fd38e57b8e0b31414b27abca39e536edc59c1a1e64763f376123b80
+# private-log bytes: 4577
+# Trace indices refer to lines in the private log.
+# probe: kept
+probe_completed=true process_exit=0 source_attested_by_runner=true
+accepted_forms=3 listed_forms=3 responding_authorities_per_form=4
+listing_shapes_match=true served_shapes_match=true checked_authority_sets_consistent=true
+probe_mutation_activity_confirmed=true probe_cleanup_confirmed=true
+form=1 listed_character_string_octets=1,0,1 served_character_string_octets=1,0,1 responding_authorities=4
+form=2 listed_character_string_octets=1,1 served_character_string_octets=1,1 responding_authorities=4
+form=3 listed_character_string_octets=255,255,255 served_character_string_octets=255,255,255 responding_authorities=4
+
+# Ordered trace
+1-2 omitted_private_or_unrecognized_lines=2
+3 probe_form selected=1
+4-4 omitted_private_or_unrecognized_lines=1
+5 probe_api action=create accepted=true
+6-8 omitted_private_or_unrecognized_lines=3
+9 probe_form selected=2
+10-10 omitted_private_or_unrecognized_lines=1
+11 probe_api action=create accepted=true
+12-14 omitted_private_or_unrecognized_lines=3
+15 probe_form selected=3
+16-16 omitted_private_or_unrecognized_lines=1
+17 probe_api action=create accepted=true
+18-26 omitted_private_or_unrecognized_lines=9
+27 probe_form selected=1
+28 probe_authority form=1 character_string_octets=1,0,1 wait_secs=0
+29 probe_authority form=1 character_string_octets=1,0,1 wait_secs=0
+30 probe_authority form=1 character_string_octets=1,0,1 wait_secs=0
+31 probe_authority form=1 character_string_octets=1,0,1 wait_secs=1
+32 probe_form selected=2
+33 probe_authority form=2 character_string_octets=1,1 wait_secs=0
+34 probe_authority form=2 character_string_octets=1,1 wait_secs=0
+35 probe_authority form=2 character_string_octets=1,1 wait_secs=0
+36 probe_authority form=2 character_string_octets=1,1 wait_secs=0
+37 probe_form selected=3
+38 probe_authority form=3 character_string_octets=255,255,255 wait_secs=0
+39 probe_authority form=3 character_string_octets=255,255,255 wait_secs=0
+40 probe_authority form=3 character_string_octets=255,255,255 wait_secs=0
+41 probe_authority form=3 character_string_octets=255,255,255 wait_secs=0
+42-42 omitted_private_or_unrecognized_lines=1
+43 probe_completion confirmed=true
+
+# exit:     0

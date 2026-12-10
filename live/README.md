@@ -125,5 +125,11 @@ writes carries a label that begins with `zw` (`zwlive-`, `zw-live-`, `zwprobe-`,
 The test labels (`zwlive-<hex>`, `zw-live-<hex>`, `zwprobe-<hex>`) are random and are kept. Numbers
 that are plain values (TTLs, counts, serial numbers, timings) are kept.
 
-To add a log here, sanitize it the same way and scan the result before it is staged. A log that
+For the 0.5.0 series, each public log retains only recognized fields. The trace indices refer to
+lines in the private original. The public file records a SHA-256 digest so the operator can match
+the original during an audit. Unrecognized or account-specific text is omitted. Separate read-only
+receipts record the counts after cleanup; apex receipts also record the status of the temporary zone
+after deletion where a temporary zone was used.
+
+To add a log here, remove identifying data and scan the result before it is staged. A log that
 cannot be sanitized with confidence stays private.

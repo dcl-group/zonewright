@@ -1,0 +1,38 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T00:33:49Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: selectel_v2
+# private-log SHA-256: 2a9293a9d95647662f3f106f7f3b2a5ffe6b678d0118cd77886cb450b33cba5a
+# private-log bytes: 3012
+# Trace indices refer to lines in the private log.
+# test: live_selectel_v2_read_only
+# phase: post_read_only
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=5 cleanup_checks=0
+dns_checks=0 dns_rounds=0 dns_skipped=0 dns_satisfied_rows=0 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-10 omitted_private_or_unrecognized_lines=10
+11 test_source_confirmed=true
+12 http utc=2026-12-10T00:33:50.303643Z method=POST status=201 attempt=1 elapsed_ms=707
+13 http utc=2026-12-10T00:33:50.703216Z method=GET status=200 attempt=1 elapsed_ms=394
+14 operation utc=2026-12-10T00:33:50.703354Z name=check outcome=ok elapsed_ms=1107
+15-15 omitted_private_or_unrecognized_lines=1
+16 read_only credentials_verified=true target_found=true
+17 http utc=2026-12-10T00:33:50.818792Z method=GET status=200 attempt=1 elapsed_ms=115
+18 operation utc=2026-12-10T00:33:50.819098Z name=list_zones outcome=ok elapsed_ms=115
+19-19 omitted_private_or_unrecognized_lines=1
+20 http utc=2026-12-10T00:33:51.003980Z method=GET status=200 attempt=1 elapsed_ms=184
+21 operation utc=2026-12-10T00:33:51.004505Z name=list_rrsets outcome=ok elapsed_ms=185
+22 listing rrsets=7 records=11 skipped=0 requests=1
+23 listing_types A=1 MX=1 NS=1 SOA=1 TXT=3
+24 http utc=2026-12-10T00:33:51.178194Z method=GET status=200 attempt=1 elapsed_ms=173
+25 operation utc=2026-12-10T00:33:51.178434Z name=get_soa outcome=ok elapsed_ms=173
+26-29 omitted_private_or_unrecognized_lines=4
+30 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=102 elapsed_ns=1580000000
+31-31 omitted_private_or_unrecognized_lines=1
+32 process exit=0
+
+# exit:     0

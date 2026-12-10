@@ -1,0 +1,285 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T00:17:33Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: yandex_360
+# private-log SHA-256: 1c5517278eac51dbdd3a2e150b4c6c05580fbbc4c3510643577eea0050da34ea
+# private-log bytes: 41554
+# Trace indices refer to lines in the private log.
+# test: live_yandex_360_add_and_remove
+# phase: add_and_remove
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=14 cleanup_checks=1
+dns_checks=2 dns_rounds=112 dns_skipped=0 dns_satisfied_rows=4 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-9 omitted_private_or_unrecognized_lines=9
+10 test_source_confirmed=true
+11-11 omitted_private_or_unrecognized_lines=1
+12 http utc=2026-12-10T00:17:34.077658Z method=GET status=200 attempt=1 elapsed_ms=449
+13 http utc=2026-12-10T00:17:34.930674Z method=GET status=200 attempt=1 elapsed_ms=852
+14 operation utc=2026-12-10T00:17:34.930764Z name=check outcome=ok elapsed_ms=1302
+15 http utc=2026-12-10T00:17:35.346143Z method=GET status=200 attempt=1 elapsed_ms=415
+16 http utc=2026-12-10T00:17:36.038369Z method=POST status=200 attempt=1 elapsed_ms=691
+17 operation utc=2026-12-10T00:17:36.038475Z name=add_txt_value outcome=ok elapsed_ms=1107
+18 http utc=2026-12-10T00:17:36.415500Z method=GET status=200 attempt=1 elapsed_ms=376
+19 http utc=2026-12-10T00:17:37.205529Z method=POST status=200 attempt=1 elapsed_ms=789
+20 operation utc=2026-12-10T00:17:37.205612Z name=add_txt_value outcome=ok elapsed_ms=1167
+21 http utc=2026-12-10T00:17:37.822980Z method=GET status=200 attempt=1 elapsed_ms=617
+22 operation utc=2026-12-10T00:17:37.823277Z name=add_txt_value outcome=ok elapsed_ms=617
+23 dns_query utc=2026-12-10T00:17:38.013832Z type=NS recursion=true answer_kind=records elapsed_ms=190
+24 dns_query utc=2026-12-10T00:17:38.072891Z type=A recursion=true answer_kind=records elapsed_ms=58
+25 dns_query utc=2026-12-10T00:17:38.073249Z type=A recursion=true answer_kind=records elapsed_ms=59
+26 dns_query utc=2026-12-10T00:17:38.075360Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+27 dns_query utc=2026-12-10T00:17:38.075527Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+28 dns_query utc=2026-12-10T00:17:44.053436Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+29 dns_query utc=2026-12-10T00:17:44.053893Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+30 dns_query utc=2026-12-10T00:17:48.408885Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+31 dns_query utc=2026-12-10T00:17:48.408990Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+32 dns_query utc=2026-12-10T00:17:54.185526Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+33 dns_query utc=2026-12-10T00:17:54.185631Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+34 dns_query utc=2026-12-10T00:17:59.798994Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+35 dns_query utc=2026-12-10T00:17:59.801727Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+36 dns_query utc=2026-12-10T00:18:04.707833Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+37 dns_query utc=2026-12-10T00:18:04.707940Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+38 dns_query utc=2026-12-10T00:18:09.216393Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+39 dns_query utc=2026-12-10T00:18:09.216649Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+40 dns_query utc=2026-12-10T00:18:14.459400Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+41 dns_query utc=2026-12-10T00:18:14.459562Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+42 dns_query utc=2026-12-10T00:18:18.556395Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+43 dns_query utc=2026-12-10T00:18:18.557641Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+44 dns_query utc=2026-12-10T00:18:23.498192Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+45 dns_query utc=2026-12-10T00:18:23.501302Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=5
+46 dns_query utc=2026-12-10T00:18:27.588417Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+47 dns_query utc=2026-12-10T00:18:27.588889Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+48 dns_query utc=2026-12-10T00:18:33.183841Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+49 dns_query utc=2026-12-10T00:18:33.186334Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+50 dns_query utc=2026-12-10T00:18:38.157174Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+51 dns_query utc=2026-12-10T00:18:38.159144Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+52 dns_query utc=2026-12-10T00:18:42.260716Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+53 dns_query utc=2026-12-10T00:18:42.260821Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+54 dns_query utc=2026-12-10T00:18:47.968073Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+55 dns_query utc=2026-12-10T00:18:47.968181Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+56 dns_query utc=2026-12-10T00:18:53.340742Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+57 dns_query utc=2026-12-10T00:18:53.342085Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+58 dns_query utc=2026-12-10T00:18:58.080440Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+59 dns_query utc=2026-12-10T00:18:58.082011Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+60 dns_query utc=2026-12-10T00:19:03.243426Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+61 dns_query utc=2026-12-10T00:19:03.244990Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+62 dns_query utc=2026-12-10T00:19:08.275552Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+63 dns_query utc=2026-12-10T00:19:08.277503Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+64 dns_query utc=2026-12-10T00:19:13.026794Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+65 dns_query utc=2026-12-10T00:19:13.026901Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+66 dns_query utc=2026-12-10T00:19:18.118691Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+67 dns_query utc=2026-12-10T00:19:18.120782Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+68 dns_query utc=2026-12-10T00:19:22.545673Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+69 dns_query utc=2026-12-10T00:19:22.545840Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+70 dns_query utc=2026-12-10T00:19:28.099616Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+71 dns_query utc=2026-12-10T00:19:28.101092Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+72 dns_query utc=2026-12-10T00:19:34.094822Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+73 dns_query utc=2026-12-10T00:19:34.094928Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+74 dns_query utc=2026-12-10T00:19:38.983636Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+75 dns_query utc=2026-12-10T00:19:38.983748Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+76 dns_query utc=2026-12-10T00:19:44.613989Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+77 dns_query utc=2026-12-10T00:19:44.615121Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+78 dns_query utc=2026-12-10T00:19:48.727723Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+79 dns_query utc=2026-12-10T00:19:48.729036Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+80 dns_query utc=2026-12-10T00:19:53.807415Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+81 dns_query utc=2026-12-10T00:19:53.809298Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+82 dns_query utc=2026-12-10T00:19:57.906422Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+83 dns_query utc=2026-12-10T00:19:57.908074Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+84 dns_query utc=2026-12-10T00:20:02.146082Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+85 dns_query utc=2026-12-10T00:20:02.146565Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+86 dns_query utc=2026-12-10T00:20:08.068033Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+87 dns_query utc=2026-12-10T00:20:08.068207Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+88 dns_query utc=2026-12-10T00:20:13.342455Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+89 dns_query utc=2026-12-10T00:20:13.344219Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+90 dns_query utc=2026-12-10T00:20:18.067483Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+91 dns_query utc=2026-12-10T00:20:18.067677Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+92 dns_query utc=2026-12-10T00:20:24.019750Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+93 dns_query utc=2026-12-10T00:20:24.021006Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+94 dns_query utc=2026-12-10T00:20:29.048247Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+95 dns_query utc=2026-12-10T00:20:29.050526Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+96 dns_query utc=2026-12-10T00:20:33.274459Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+97 dns_query utc=2026-12-10T00:20:33.274601Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+98 dns_query utc=2026-12-10T00:20:37.995982Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+99 dns_query utc=2026-12-10T00:20:37.996102Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+100 dns_query utc=2026-12-10T00:20:42.324223Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+101 dns_query utc=2026-12-10T00:20:42.325484Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+102 dns_query utc=2026-12-10T00:20:46.556165Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+103 dns_query utc=2026-12-10T00:20:46.556274Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+104 dns_query utc=2026-12-10T00:20:52.491862Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+105 dns_query utc=2026-12-10T00:20:52.493260Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+106 dns_query utc=2026-12-10T00:20:56.550499Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+107 dns_query utc=2026-12-10T00:20:56.552310Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+108 dns_query utc=2026-12-10T00:21:02.102933Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+109 dns_query utc=2026-12-10T00:21:02.103128Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+110 dns_query utc=2026-12-10T00:21:07.006096Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+111 dns_query utc=2026-12-10T00:21:07.007564Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+112 dns_query utc=2026-12-10T00:21:12.352666Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+113 dns_query utc=2026-12-10T00:21:12.354075Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+114 dns_query utc=2026-12-10T00:21:16.983699Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+115 dns_query utc=2026-12-10T00:21:16.985014Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+116 dns_query utc=2026-12-10T00:21:22.762249Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+117 dns_query utc=2026-12-10T00:21:22.762375Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+118 dns_query utc=2026-12-10T00:21:28.690241Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+119 dns_query utc=2026-12-10T00:21:28.690616Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+120 dns_query utc=2026-12-10T00:21:33.278723Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+121 dns_query utc=2026-12-10T00:21:33.280462Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+122 dns_query utc=2026-12-10T00:21:37.481917Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+123 dns_query utc=2026-12-10T00:21:37.482644Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+124 dns_query utc=2026-12-10T00:21:42.456245Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+125 dns_query utc=2026-12-10T00:21:42.457334Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+126 dns_query utc=2026-12-10T00:21:46.957919Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+127 dns_query utc=2026-12-10T00:21:46.959152Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+128 dns_query utc=2026-12-10T00:21:52.857823Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+129 dns_query utc=2026-12-10T00:21:52.859234Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+130 dns_query utc=2026-12-10T00:21:57.683301Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+131 dns_query utc=2026-12-10T00:21:57.684375Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+132 dns_query utc=2026-12-10T00:22:03.206993Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+133 dns_query utc=2026-12-10T00:22:03.207141Z type=TXT recursion=false answer_kind=records elapsed_ms=3
+134 dns_query utc=2026-12-10T00:22:07.772876Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+135 dns_query utc=2026-12-10T00:22:07.773352Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+136 dns_query utc=2026-12-10T00:22:13.658050Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+137 dns_query utc=2026-12-10T00:22:13.659237Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+138 dns_query utc=2026-12-10T00:22:18.517405Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+139 dns_query utc=2026-12-10T00:22:18.518639Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+140 dns_query utc=2026-12-10T00:22:22.980026Z type=TXT recursion=false answer_kind=records elapsed_ms=3
+141 dns_query utc=2026-12-10T00:22:22.981036Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+142 dns_query utc=2026-12-10T00:22:28.429948Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+143 dns_query utc=2026-12-10T00:22:28.430067Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+144 dns_query utc=2026-12-10T00:22:33.818404Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+145 dns_query utc=2026-12-10T00:22:33.818496Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+146 dns_query utc=2026-12-10T00:22:38.098628Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+147 dns_query utc=2026-12-10T00:22:38.098778Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+148 dns_query utc=2026-12-10T00:22:43.364200Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+149 dns_query utc=2026-12-10T00:22:43.364581Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+150 dns_query utc=2026-12-10T00:22:48.020747Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+151 dns_query utc=2026-12-10T00:22:48.022200Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+152 dns_query utc=2026-12-10T00:22:53.486481Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+153 dns_query utc=2026-12-10T00:22:53.486586Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+154 dns_query utc=2026-12-10T00:22:59.455336Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+155 dns_query utc=2026-12-10T00:22:59.456921Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+156 dns_query utc=2026-12-10T00:23:05.271723Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+157 dns_query utc=2026-12-10T00:23:05.273013Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+158 dns_query utc=2026-12-10T00:23:10.733339Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+159 dns_query utc=2026-12-10T00:23:10.733467Z type=TXT recursion=false answer_kind=records elapsed_ms=3
+160 dns_query utc=2026-12-10T00:23:16.528706Z type=TXT recursion=false answer_kind=servfail elapsed_ms=2
+161 dns_query utc=2026-12-10T00:23:16.530073Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+162 dns_query utc=2026-12-10T00:23:21.673171Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+163 dns_query utc=2026-12-10T00:23:21.673267Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+164 dns_query utc=2026-12-10T00:23:26.757443Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+165 dns_query utc=2026-12-10T00:23:26.758969Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+166 dns_query utc=2026-12-10T00:23:31.623993Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+167 dns_query utc=2026-12-10T00:23:31.626913Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+168 dns_query utc=2026-12-10T00:23:36.294194Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+169 dns_query utc=2026-12-10T00:23:36.294343Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+170 dns_query utc=2026-12-10T00:23:41.549625Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+171 dns_query utc=2026-12-10T00:23:41.549735Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+172 dns_query utc=2026-12-10T00:23:47.127580Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+173 dns_query utc=2026-12-10T00:23:47.129126Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+174 dns_query utc=2026-12-10T00:23:51.166646Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+175 dns_query utc=2026-12-10T00:23:51.167935Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+176 dns_query utc=2026-12-10T00:23:55.983236Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+177 dns_query utc=2026-12-10T00:23:55.984721Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+178 dns_query utc=2026-12-10T00:24:01.523047Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+179 dns_query utc=2026-12-10T00:24:01.524174Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+180 dns_query utc=2026-12-10T00:24:06.378062Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+181 dns_query utc=2026-12-10T00:24:06.379013Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+182 dns_query utc=2026-12-10T00:24:10.487430Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+183 dns_query utc=2026-12-10T00:24:10.487675Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+184 dns_query utc=2026-12-10T00:24:16.120416Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+185 dns_query utc=2026-12-10T00:24:16.120536Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+186 dns_query utc=2026-12-10T00:24:20.465641Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+187 dns_query utc=2026-12-10T00:24:20.467012Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+188 dns_query utc=2026-12-10T00:24:25.265605Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+189 dns_query utc=2026-12-10T00:24:25.267126Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+190 dns_query utc=2026-12-10T00:24:30.048779Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+191 dns_query utc=2026-12-10T00:24:30.050148Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+192 dns_query utc=2026-12-10T00:24:34.900210Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+193 dns_query utc=2026-12-10T00:24:34.900723Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+194 dns_query utc=2026-12-10T00:24:39.641710Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+195 dns_query utc=2026-12-10T00:24:39.641950Z type=TXT recursion=false answer_kind=servfail elapsed_ms=2
+196 dns_query utc=2026-12-10T00:24:45.595691Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+197 dns_query utc=2026-12-10T00:24:45.595798Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+198 dns_query utc=2026-12-10T00:24:50.725268Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+199 dns_query utc=2026-12-10T00:24:50.725387Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+200 dns_query utc=2026-12-10T00:24:55.797488Z type=TXT recursion=false answer_kind=servfail elapsed_ms=2
+201 dns_query utc=2026-12-10T00:24:55.799382Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=4
+202 dns_query utc=2026-12-10T00:25:00.902677Z type=TXT recursion=false answer_kind=servfail elapsed_ms=2
+203 dns_query utc=2026-12-10T00:25:00.902753Z type=TXT recursion=false answer_kind=servfail elapsed_ms=2
+204 dns_query utc=2026-12-10T00:25:05.784175Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+205 dns_query utc=2026-12-10T00:25:05.784296Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+206 dns_query utc=2026-12-10T00:25:09.857075Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+207 dns_query utc=2026-12-10T00:25:09.857181Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+208 dns_query utc=2026-12-10T00:25:14.652006Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+209 dns_query utc=2026-12-10T00:25:14.653625Z type=TXT recursion=false answer_kind=records elapsed_ms=3
+210 dns_query utc=2026-12-10T00:25:19.553016Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+211 dns_query utc=2026-12-10T00:25:19.554520Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+212 dns_query utc=2026-12-10T00:25:24.239148Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+213 dns_query utc=2026-12-10T00:25:24.240395Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+214 dns_query utc=2026-12-10T00:25:29.252233Z type=TXT recursion=false answer_kind=servfail elapsed_ms=2
+215 dns_query utc=2026-12-10T00:25:29.253549Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+216 dns_query utc=2026-12-10T00:25:34.596176Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+217 dns_query utc=2026-12-10T00:25:34.597677Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+218 dns_query utc=2026-12-10T00:25:40.249888Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=2
+219 dns_query utc=2026-12-10T00:25:40.251120Z type=TXT recursion=false answer_kind=records elapsed_ms=3
+220 dns_query utc=2026-12-10T00:25:44.652863Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+221 dns_query utc=2026-12-10T00:25:44.652980Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+222 dns_query utc=2026-12-10T00:25:49.898363Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+223 dns_query utc=2026-12-10T00:25:49.900613Z type=TXT recursion=false answer_kind=records elapsed_ms=3
+224 dns_query utc=2026-12-10T00:25:55.081627Z type=TXT recursion=false answer_kind=servfail elapsed_ms=2
+225 dns_query utc=2026-12-10T00:25:55.083114Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+226 dns_query utc=2026-12-10T00:25:59.427021Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+227 dns_query utc=2026-12-10T00:25:59.427164Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+228 dns_query utc=2026-12-10T00:26:04.704340Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+229 dns_query utc=2026-12-10T00:26:04.704447Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+230 dns_query utc=2026-12-10T00:26:09.443113Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+231 dns_query utc=2026-12-10T00:26:09.444235Z type=TXT recursion=false answer_kind=records elapsed_ms=4
+232 dns_query utc=2026-12-10T00:26:15.207598Z type=TXT recursion=false answer_kind=refused elapsed_ms=3
+233 dns_query utc=2026-12-10T00:26:15.207708Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+234 dns_query utc=2026-12-10T00:26:19.641991Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+235 dns_query utc=2026-12-10T00:26:19.643134Z type=TXT recursion=false answer_kind=records elapsed_ms=4
+236 dns_query utc=2026-12-10T00:26:25.033537Z type=TXT recursion=false answer_kind=servfail elapsed_ms=1
+237 dns_query utc=2026-12-10T00:26:25.035033Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+238 dns_query utc=2026-12-10T00:26:29.366459Z type=TXT recursion=false answer_kind=servfail elapsed_ms=1
+239 dns_query utc=2026-12-10T00:26:29.368030Z type=TXT recursion=false answer_kind=servfail elapsed_ms=3
+240 dns_query utc=2026-12-10T00:26:33.783897Z type=TXT recursion=false answer_kind=records elapsed_ms=2
+241 dns_query utc=2026-12-10T00:26:33.785792Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+242 dns_query utc=2026-12-10T00:26:39.735716Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=1
+243 dns_query utc=2026-12-10T00:26:39.737332Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+244 dns_query utc=2026-12-10T00:26:45.470797Z type=TXT recursion=false answer_kind=records elapsed_ms=1
+245 dns_query utc=2026-12-10T00:26:45.472230Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+246 dns_query utc=2026-12-10T00:26:49.496893Z type=TXT recursion=false answer_kind=records elapsed_ms=2
+247 dns_query utc=2026-12-10T00:26:49.498103Z type=TXT recursion=false answer_kind=records elapsed_ms=3
+248 dns_check elapsed_ns=551424776199 rounds=111
+249 dns_authority satisfied=true first_satisfied_ns=284907721142
+250 dns_authority satisfied=true first_satisfied_ns=265133809289
+251 http utc=2026-12-10T00:26:50.017863Z method=GET status=200 attempt=1 elapsed_ms=519
+252 http utc=2026-12-10T00:26:50.399216Z method=DELETE status=200 attempt=1 elapsed_ms=381
+253 operation utc=2026-12-10T00:26:50.399280Z name=remove_txt_value outcome=ok elapsed_ms=901
+254 http utc=2026-12-10T00:26:50.739498Z method=GET status=200 attempt=1 elapsed_ms=340
+255 operation utc=2026-12-10T00:26:50.739801Z name=remove_txt_value outcome=ok elapsed_ms=340
+256 http utc=2026-12-10T00:26:51.136031Z method=GET status=200 attempt=1 elapsed_ms=396
+257 http utc=2026-12-10T00:26:51.473781Z method=DELETE status=200 attempt=1 elapsed_ms=337
+258 operation utc=2026-12-10T00:26:51.473843Z name=remove_txt_value outcome=ok elapsed_ms=734
+259 dns_query utc=2026-12-10T00:26:51.662310Z type=NS recursion=true answer_kind=records elapsed_ms=188
+260 dns_query utc=2026-12-10T00:26:51.720653Z type=A recursion=true answer_kind=records elapsed_ms=58
+261 dns_query utc=2026-12-10T00:26:51.720768Z type=A recursion=true answer_kind=records elapsed_ms=58
+262 dns_query utc=2026-12-10T00:26:51.724423Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+263 dns_query utc=2026-12-10T00:26:51.724579Z type=TXT recursion=false answer_kind=nxdomain elapsed_ms=3
+264 dns_check elapsed_ns=3763452 rounds=1
+265 dns_authority satisfied=true first_satisfied_ns=3763452
+266 dns_authority satisfied=true first_satisfied_ns=3763452
+267 http utc=2026-12-10T00:26:51.998349Z method=GET status=200 attempt=1 elapsed_ms=273
+268 operation utc=2026-12-10T00:26:51.998595Z name=remove_txt_value outcome=ok elapsed_ms=273
+269 http utc=2026-12-10T00:26:52.369808Z method=GET status=200 attempt=1 elapsed_ms=371
+270 operation utc=2026-12-10T00:26:52.370052Z name=remove_txt_value outcome=ok elapsed_ms=371
+271 cleanup completed=true
+272-273 omitted_private_or_unrecognized_lines=2
+274 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=87 elapsed_ns=558740000000
+275-275 omitted_private_or_unrecognized_lines=1
+276 process exit=0
+
+# exit:     0

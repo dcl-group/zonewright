@@ -1,0 +1,39 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T00:15:13Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: digitalocean
+# private-log SHA-256: b0203cfb726488fcd83e29ab16730bf8a14a21e25490164676e9bead7ea49402
+# private-log bytes: 3331
+# Trace indices refer to lines in the private log.
+# test: live_digitalocean_read_only
+# phase: read_only
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=6 cleanup_checks=0
+dns_checks=0 dns_rounds=0 dns_skipped=0 dns_satisfied_rows=0 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-14 omitted_private_or_unrecognized_lines=14
+15 test_source_confirmed=true
+16 http utc=2026-12-10T00:15:43.914279Z method=GET status=200 attempt=1 elapsed_ms=554
+17 http utc=2026-12-10T00:15:44.155523Z method=GET status=200 attempt=1 elapsed_ms=241
+18 operation utc=2026-12-10T00:15:44.155623Z name=check outcome=ok elapsed_ms=795
+19-19 omitted_private_or_unrecognized_lines=1
+20 read_only credentials_verified=true target_found=true
+21 http utc=2026-12-10T00:15:44.629914Z method=GET status=200 attempt=1 elapsed_ms=474
+22 operation utc=2026-12-10T00:15:44.630041Z name=list_zones outcome=ok elapsed_ms=474
+23-23 omitted_private_or_unrecognized_lines=1
+24 http utc=2026-12-10T00:15:44.975342Z method=GET status=200 attempt=1 elapsed_ms=345
+25 operation utc=2026-12-10T00:15:44.975586Z name=list_rrsets outcome=ok elapsed_ms=345
+26 listing rrsets=2 records=4 skipped=0 requests=1
+27 listing_types NS=1 SOA=1
+28 http utc=2026-12-10T00:15:45.248879Z method=GET status=200 attempt=1 elapsed_ms=273
+29 http utc=2026-12-10T00:15:45.484027Z method=GET status=200 attempt=1 elapsed_ms=235
+30 operation utc=2026-12-10T00:15:45.484176Z name=get_soa outcome=ok elapsed_ms=508
+31-34 omitted_private_or_unrecognized_lines=4
+35 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=77 elapsed_ns=2130000000
+36-36 omitted_private_or_unrecognized_lines=1
+37 process exit=0
+
+# exit:     0

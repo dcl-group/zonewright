@@ -1,0 +1,40 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T00:30:36Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: gcore
+# private-log SHA-256: b14853430326c6bd117fcf37bd448bc172af4ed5c1f42b55c149831c7befebcd
+# private-log bytes: 3068
+# Trace indices refer to lines in the private log.
+# test: live_gcore_read_only
+# phase: post_apex_read_only
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=7 cleanup_checks=0
+dns_checks=0 dns_rounds=0 dns_skipped=0 dns_satisfied_rows=0 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-9 omitted_private_or_unrecognized_lines=9
+10 test_source_confirmed=true
+11 http utc=2026-12-10T00:30:37.045868Z method=GET status=200 attempt=1 elapsed_ms=581
+12 http utc=2026-12-10T00:30:37.149321Z method=GET status=200 attempt=1 elapsed_ms=103
+13 operation utc=2026-12-10T00:30:37.149460Z name=check outcome=ok elapsed_ms=684
+14-14 omitted_private_or_unrecognized_lines=1
+15 read_only credentials_verified=true target_found=true
+16 http utc=2026-12-10T00:30:37.261461Z method=GET status=200 attempt=1 elapsed_ms=111
+17 http utc=2026-12-10T00:30:37.375381Z method=GET status=200 attempt=1 elapsed_ms=113
+18 operation utc=2026-12-10T00:30:37.375562Z name=list_zones outcome=ok elapsed_ms=226
+19-19 omitted_private_or_unrecognized_lines=1
+20 http utc=2026-12-10T00:30:37.480721Z method=GET status=200 attempt=1 elapsed_ms=105
+21 http utc=2026-12-10T00:30:37.582626Z method=GET status=200 attempt=1 elapsed_ms=101
+22 operation utc=2026-12-10T00:30:37.582791Z name=list_rrsets outcome=ok elapsed_ms=207
+23 listing rrsets=1 records=2 skipped=0 requests=2
+24 listing_types NS=1
+25 http utc=2026-12-10T00:30:37.687085Z method=GET status=200 attempt=1 elapsed_ms=104
+26 operation utc=2026-12-10T00:30:37.687225Z name=get_soa outcome=ok elapsed_ms=104
+27-30 omitted_private_or_unrecognized_lines=4
+31 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=62 elapsed_ns=1220000000
+32-32 omitted_private_or_unrecognized_lines=1
+33 process exit=0
+
+# exit:     0

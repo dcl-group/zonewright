@@ -1,0 +1,36 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T00:16:23Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: porkbun
+# private-log SHA-256: 235b39d85d00124ec20742016711cb125d1f9053961f482a17882cf383ed32c2
+# private-log bytes: 2398
+# Trace indices refer to lines in the private log.
+# test: live_porkbun_read_only
+# phase: read_only
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=4 cleanup_checks=0
+dns_checks=0 dns_rounds=0 dns_skipped=0 dns_satisfied_rows=0 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-11 omitted_private_or_unrecognized_lines=11
+12 test_source_confirmed=true
+13 http utc=2026-12-10T00:16:56.291021Z method=GET status=200 attempt=1 elapsed_ms=1126
+14 http utc=2026-12-10T00:16:56.754039Z method=GET status=200 attempt=1 elapsed_ms=462
+15 operation utc=2026-12-10T00:16:56.754155Z name=check outcome=ok elapsed_ms=1589
+16-16 omitted_private_or_unrecognized_lines=1
+17 read_only credentials_verified=true target_found=true
+18 http utc=2026-12-10T00:16:57.757251Z method=GET status=200 attempt=1 elapsed_ms=464
+19 operation utc=2026-12-10T00:16:57.757439Z name=list_zones outcome=ok elapsed_ms=1003
+20-20 omitted_private_or_unrecognized_lines=1
+21 http utc=2026-12-10T00:16:58.771156Z method=GET status=200 attempt=1 elapsed_ms=476
+22 operation utc=2026-12-10T00:16:58.771395Z name=list_rrsets outcome=ok elapsed_ms=1013
+23 listing rrsets=1 records=4 skipped=0 requests=1
+24 listing_types NS=1
+25-28 omitted_private_or_unrecognized_lines=4
+29 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=68 elapsed_ns=3610000000
+30-30 omitted_private_or_unrecognized_lines=1
+31 process exit=0
+
+# exit:     0

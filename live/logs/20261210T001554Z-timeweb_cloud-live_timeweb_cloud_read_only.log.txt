@@ -1,0 +1,55 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T00:15:54Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: timeweb_cloud
+# private-log SHA-256: be6c3f5db345561fa20047d89337cb3d28117f7615e154e40f2de7c77892a116
+# private-log bytes: 6189
+# Trace indices refer to lines in the private log.
+# test: live_timeweb_cloud_read_only
+# phase: read_only
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=23 cleanup_checks=0
+dns_checks=0 dns_rounds=0 dns_skipped=0 dns_satisfied_rows=0 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-11 omitted_private_or_unrecognized_lines=11
+12 test_source_confirmed=true
+13 http utc=2026-12-10T00:16:32.088055Z method=GET status=200 attempt=1 elapsed_ms=212
+14 http utc=2026-12-10T00:16:32.125092Z method=GET status=200 attempt=1 elapsed_ms=36
+15 operation utc=2026-12-10T00:16:32.125180Z name=check outcome=ok elapsed_ms=249
+16-16 omitted_private_or_unrecognized_lines=1
+17 read_only credentials_verified=true target_found=true
+18 http utc=2026-12-10T00:16:32.231366Z method=GET status=200 attempt=1 elapsed_ms=82
+19 operation utc=2026-12-10T00:16:32.231725Z name=list_zones outcome=ok elapsed_ms=106
+20-20 omitted_private_or_unrecognized_lines=1
+21 http utc=2026-12-10T00:16:32.310057Z method=GET status=200 attempt=1 elapsed_ms=78
+22 http utc=2026-12-10T00:16:32.339495Z method=GET status=200 attempt=1 elapsed_ms=29
+23 http utc=2026-12-10T00:16:32.404959Z method=GET status=200 attempt=1 elapsed_ms=34
+24 http utc=2026-12-10T00:16:32.467564Z method=GET status=200 attempt=1 elapsed_ms=35
+25 http utc=2026-12-10T00:16:32.530685Z method=GET status=200 attempt=1 elapsed_ms=37
+26 http utc=2026-12-10T00:16:32.587562Z method=GET status=200 attempt=1 elapsed_ms=33
+27 http utc=2026-12-10T00:16:32.657420Z method=GET status=200 attempt=1 elapsed_ms=42
+28 http utc=2026-12-10T00:16:32.712625Z method=GET status=200 attempt=1 elapsed_ms=36
+29 http utc=2026-12-10T00:16:32.770281Z method=GET status=200 attempt=1 elapsed_ms=33
+30 http utc=2026-12-10T00:16:32.833883Z method=GET status=200 attempt=1 elapsed_ms=36
+31 http utc=2026-12-10T00:16:32.898509Z method=GET status=200 attempt=1 elapsed_ms=39
+32 http utc=2026-12-10T00:16:32.952059Z method=GET status=200 attempt=1 elapsed_ms=32
+33 http utc=2026-12-10T00:16:33.053337Z method=GET status=200 attempt=1 elapsed_ms=71
+34 http utc=2026-12-10T00:16:33.089764Z method=GET status=200 attempt=1 elapsed_ms=36
+35 http utc=2026-12-10T00:16:33.150078Z method=GET status=200 attempt=1 elapsed_ms=34
+36 http utc=2026-12-10T00:16:33.241682Z method=GET status=200 attempt=1 elapsed_ms=65
+37 http utc=2026-12-10T00:16:33.276725Z method=GET status=200 attempt=1 elapsed_ms=34
+38 http utc=2026-12-10T00:16:33.381637Z method=GET status=200 attempt=1 elapsed_ms=78
+39 http utc=2026-12-10T00:16:33.467433Z method=GET status=200 attempt=1 elapsed_ms=85
+40 http utc=2026-12-10T00:16:33.506491Z method=GET status=200 attempt=1 elapsed_ms=38
+41 operation utc=2026-12-10T00:16:33.508246Z name=list_rrsets outcome=ok elapsed_ms=1276
+42 listing rrsets=29 records=29 skipped=0 requests=20
+43 listing_types A=15 AAAA=13 TXT=1
+44-47 omitted_private_or_unrecognized_lines=4
+48 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=101 elapsed_ns=1640000000
+49-49 omitted_private_or_unrecognized_lines=1
+50 process exit=0
+
+# exit:     0

@@ -1,0 +1,40 @@
+# Zonewright release evidence
+# kind: native test
+# date: 2026-12-10T00:15:13Z
+# commit: 4bc63c8f931636303957b3e7af55be973322cb48
+# tree: clean
+# provider: gcore
+# private-log SHA-256: 918c9d8825babb45ae1e4d7d6f3b260a71e31e6b48b0d27958ab8a8d83acf29e
+# private-log bytes: 3370
+# Trace indices refer to lines in the private log.
+# test: live_gcore_read_only
+# phase: read_only
+test_passed=true runner_exit=0 source_confirmed=true
+http_requests=7 cleanup_checks=0
+dns_checks=0 dns_rounds=0 dns_skipped=0 dns_satisfied_rows=0 dns_unsatisfied_rows=0
+
+# Ordered trace
+1-14 omitted_private_or_unrecognized_lines=14
+15 test_source_confirmed=true
+16 http utc=2026-12-10T00:15:35.654108Z method=GET status=200 attempt=1 elapsed_ms=716
+17 http utc=2026-12-10T00:15:35.755288Z method=GET status=200 attempt=1 elapsed_ms=101
+18 operation utc=2026-12-10T00:15:35.755429Z name=check outcome=ok elapsed_ms=817
+19-19 omitted_private_or_unrecognized_lines=1
+20 read_only credentials_verified=true target_found=true
+21 http utc=2026-12-10T00:15:35.881364Z method=GET status=200 attempt=1 elapsed_ms=125
+22 http utc=2026-12-10T00:15:35.991139Z method=GET status=200 attempt=1 elapsed_ms=109
+23 operation utc=2026-12-10T00:15:35.991311Z name=list_zones outcome=ok elapsed_ms=235
+24-24 omitted_private_or_unrecognized_lines=1
+25 http utc=2026-12-10T00:15:36.093920Z method=GET status=200 attempt=1 elapsed_ms=102
+26 http utc=2026-12-10T00:15:36.196485Z method=GET status=200 attempt=1 elapsed_ms=102
+27 operation utc=2026-12-10T00:15:36.196664Z name=list_rrsets outcome=ok elapsed_ms=205
+28 listing rrsets=1 records=2 skipped=0 requests=2
+29 listing_types NS=1
+30 http utc=2026-12-10T00:15:36.295685Z method=GET status=200 attempt=1 elapsed_ms=98
+31 operation utc=2026-12-10T00:15:36.295824Z name=get_soa outcome=ok elapsed_ms=99
+32-35 omitted_private_or_unrecognized_lines=4
+36 harness status=ok passed=1 failed=0 ignored=0 measured=0 filtered=62 elapsed_ns=1360000000
+37-37 omitted_private_or_unrecognized_lines=1
+38 process exit=0
+
+# exit:     0
