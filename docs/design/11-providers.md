@@ -979,9 +979,12 @@ Behavior that the design fixes because the generic sections cannot:
   stands (`Forbidden`). A write answered `403` is followed by one lookup by name and is never
   repeated: the same identifier and the refusal stands, no zone or another identifier and the write
   ends as `Conflict` (a delete after a new read, as for `404`). A delete or a `PATCH` of a record
-  that is gone is answered `404` (code 81044). A wrong token on the read-only token check is
-  answered `401`, code 1000. Listings state their page count (`total_pages`, 0 for an empty one; 110
-  records came in two pages of 100). The provider states its rate limit as 1200 requests in 300 s
+  that is gone can be answered `404` (code 81044). On 2026-12-10, two clients deleting the same TXT
+  rrset concurrently also received `400` with code 81044 on a delete by record ID. The client
+  handles that delete through the same fresh read, so it can distinguish a vanished value from one
+  recreated under a different ID. A wrong token on the read-only token check is answered `401`,
+  code 1000. Listings state their page count (`total_pages`, 0 for an empty one; 110 records came in
+  two pages of 100). The provider states its rate limit as 1200 requests in 300 s
   (`ratelimit-policy`); 1375 listings within 42 s were answered before the first `429`, with
   `retry-after: 300` and an empty body, which ends the call at once with `RateLimited` and that
   wait. A record created without `proxied` is not proxied, and the name servers added no CAA record

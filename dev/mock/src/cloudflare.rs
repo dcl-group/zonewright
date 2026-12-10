@@ -82,7 +82,9 @@
 //!   7003. [`Control::set_unknown_zone_not_found`] makes every unknown identifier answer the
 //!   `404`, for the client's handling of it;
 //! - a delete and a `PATCH` of an unknown record answer `404`, code 81044, "Record does not
-//!   exist.";
+//!   exist."; on 2026-12-10 (`live_cloudflare_assumptions`), the losing delete of two
+//!   concurrent deletes of one TXT record answered `400` with the same code and message
+//!   ([`Control::set_missing_delete_bad_request`]);
 //! - a wrong token answers `401`, code 1000, "Invalid API Token" (observed on
 //!   `/user/tokens/verify`; the code on the record paths was not observed);
 //! - the page count of an empty listing is `0`, and a page past the end of a listing that has
@@ -307,6 +309,8 @@ struct Inner {
     ignore_filters: bool,
     /// When set, a record path under an unknown zone identifier answers `404`.
     unknown_zone_not_found: bool,
+    /// When set, deleting a missing record in a known zone answers `400`.
+    missing_delete_bad_request: bool,
 }
 
 impl Inner {
@@ -322,6 +326,7 @@ impl Inner {
             page_cap: None,
             ignore_filters: false,
             unknown_zone_not_found: false,
+            missing_delete_bad_request: false,
         };
         for name in &seed.zones {
             let id = inner.new_id();
@@ -587,6 +592,12 @@ impl Control {
     /// switch for the client's handling of a `404`, which the API was never seen to give.
     pub fn set_unknown_zone_not_found(&self, not_found: bool) {
         lock(&self.state).unknown_zone_not_found = not_found;
+    }
+
+    /// Makes a delete of a missing record in a known zone answer `400`, code `81044`, as in
+    /// the concurrent delete observed on 2026-12-10. By default the mock returns `404`.
+    pub fn set_missing_delete_bad_request(&self, bad_request: bool) {
+        lock(&self.state).missing_delete_bad_request = bad_request;
     }
 
     /// Every record.
@@ -1544,7 +1555,12 @@ async fn record_delete(
         .records
         .retain(|r| !(r.zone_id == zone && r.id == record));
     if inner.records.len() == before {
-        return failure(StatusCode::NOT_FOUND, 81044, "Record does not exist.");
+        let status = if inner.missing_delete_bad_request {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        return failure(status, 81044, "Record does not exist.");
     }
     inner.report(&published, Origin::Api);
     success(json!({"id": record}), None)

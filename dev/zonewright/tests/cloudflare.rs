@@ -792,6 +792,37 @@ async fn cloudflare_delete_not_found_reads_again() {
     assert!(control.records().is_empty());
 }
 
+/// TXT value deletes also settle the observed `400`. If the value reappears under another
+/// record identifier before the delete, the re-read reports a conflict and leaves it alone.
+#[tokio::test]
+async fn cloudflare_txt_delete_missing_code_in_400_reads_again() {
+    for recreated in [false, true] {
+        let (mock, client) = setup().await;
+        let control = mock.control();
+        control.set_missing_delete_bad_request(true);
+        add(&client, "AAA").await.unwrap();
+        let hook = control.clone();
+        mock.faults().push(Fault::on("DELETE", RECORD).run(move || {
+            hook.delete_records(NAME, "TXT");
+            if recreated {
+                hook.insert_record("example.org", NAME, "TXT", "\"AAA\"", 60);
+            }
+        }));
+
+        let result = remove(&client, "AAA").await;
+        if recreated {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Conflict);
+            assert!(error.is_retryable());
+            assert_eq!(control.txt_values(NAME), ["AAA"]);
+        } else {
+            assert_eq!(result.unwrap(), RemoveOutcome::RrsetDeleted);
+            assert!(control.records().is_empty());
+        }
+        assert_eq!(mock.log().count(Some("DELETE"), RECORD), 1);
+    }
+}
+
 /// The writes of a TXT value operation go to the zone identifier its read was made under, not
 /// to what the client's cache holds by the time of the write. While the read of an add and of
 /// a remove is being answered (with a listing of the zone as it was), the zone is deleted and
@@ -3836,6 +3867,138 @@ async fn cloudflare_record_delete_not_found_reads_again() {
         DeleteOutcome::Deleted
     );
     assert!(control.records().is_empty());
+}
+
+/// Two clients read the same TXT record and send deletes of that identifier. The mock holds
+/// the first request until the second succeeds, then refuses the first with the `400` seen in
+/// `live_cloudflare_assumptions` on 2026-12-10. A re-read settles the losing delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloudflare_concurrent_txt_rrset_deletes_accept_missing_code_in_400() {
+    let (mock, first) = setup().await;
+    let second = client_with(&mock, TOKEN, &context());
+    mock.control().set_missing_delete_bad_request(true);
+    mock.control()
+        .insert_record("example.org", NAME, "TXT", "\"ours\"", 60);
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (hold, resume) = (reached.clone(), release.clone());
+    mock.faults().push(Fault::on("DELETE", RECORD).run(move || {
+        hold.notify_one();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), resume.notified())
+                    .await
+                    .unwrap();
+            });
+        });
+    }));
+
+    let (zone, name) = (zone(), name());
+    let losing = first.delete_rrset(&zone, &name, RecordType::TXT, Expect::Any);
+    let winning = async {
+        reached.notified().await;
+        let result = second
+            .delete_rrset(&zone, &name, RecordType::TXT, Expect::Any)
+            .await;
+        release.notify_one();
+        result
+    };
+    let (loser, winner) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(losing, winning)
+    })
+    .await
+    .unwrap();
+    assert_eq!(winner.unwrap(), DeleteOutcome::Deleted);
+    assert_eq!(loser.unwrap(), DeleteOutcome::Deleted);
+    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 2);
+    assert_eq!(mock.log().count(Some("GET"), RECORDS), 3);
+    assert!(mock.control().records().is_empty());
+
+    let expected = rrset(NAME, RecordType::TXT, Some(60), &["\"ours\""]);
+    let error = first
+        .delete_rrset(&zone, &name, RecordType::TXT, Expect::Matches(&expected))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PreconditionFailed);
+    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 2);
+}
+
+/// A precondition that matched the read does not permit deleting a replacement record. The
+/// `400` prompts a re-read, which finds the same value again at a different identifier.
+#[tokio::test]
+async fn cloudflare_record_delete_missing_code_in_400_preserves_a_replacement() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    control.set_missing_delete_bad_request(true);
+    let id = control.insert_record("example.org", REC, "A", "192.0.2.1", 600);
+    let expected = rrset(REC, RecordType::A, Some(600), &["192.0.2.1"]);
+    let hook = control.clone();
+    mock.faults().push(Fault::on("DELETE", RECORD).run(move || {
+        hook.delete_records(REC, "A");
+        hook.insert_record("example.org", REC, "A", "192.0.2.1", 600);
+    }));
+
+    let error = client
+        .delete_rrset(&zone(), &dn(REC), RecordType::A, Expect::Matches(&expected))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Conflict);
+    assert!(error.is_retryable());
+    assert_eq!(contents(&mock, REC, "A"), ["192.0.2.1"]);
+    assert_ne!(control.records_of(REC, "A")[0].id, id);
+    assert_eq!(mock.log().count(Some("DELETE"), RECORD), 1);
+}
+
+/// The `400` exception is specific to the delete and the observed failure envelope. Unknown,
+/// missing or mixed error codes are still refusals, as is the same `400` on a `PATCH`.
+#[tokio::test]
+async fn cloudflare_missing_delete_400_does_not_change_other_refusals() {
+    let (mock, client) = setup().await;
+    let control = mock.control();
+    control.insert_record("example.org", REC, "A", "192.0.2.1", 600);
+    let missing = serde_json::json!({"code": 81044, "message": "Record does not exist."});
+    let unknown = serde_json::json!({"code": 12345, "message": "synthetic refusal"});
+    for errors in [
+        vec![],
+        vec![unknown.clone()],
+        vec![missing.clone(), unknown],
+    ] {
+        let body = serde_json::json!({"success": false, "errors": errors});
+        let reads = mock.log().count(Some("GET"), RECORDS);
+        mock.faults()
+            .push(Fault::on("DELETE", RECORD).respond(400, body.to_string()));
+        let error = client
+            .delete_rrset(&zone(), &dn(REC), RecordType::A, Expect::Any)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Rejected {
+                status: Some(400),
+                ..
+            }
+        ));
+        assert_eq!(mock.log().count(Some("GET"), RECORDS), reads + 1);
+    }
+
+    let body = serde_json::json!({"success": false, "errors": [missing]});
+    mock.faults()
+        .push(Fault::on("PATCH", RECORD).respond(400, body.to_string()));
+    let retuned = rrset(REC, RecordType::A, Some(900), &["192.0.2.1"]);
+    let error = client
+        .set_rrset(&zone(), &retuned, Expect::Any)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Rejected {
+            status: Some(400),
+            ..
+        }
+    ));
+    assert_eq!(error.provider_code().unwrap().as_str(), "81044");
+    assert_eq!(mock.log().count(Some("PATCH"), RECORD), 1);
+    assert_eq!(contents(&mock, REC, "A"), ["192.0.2.1"]);
 }
 
 /// The record-level requests (create, update, delete) against the echo, for every dialect: no

@@ -9,13 +9,12 @@
 //! - read: `GET …/dns_records?type=TXT&name=`, exact name match, under the zone-ID cache;
 //! - create: `POST …/dns_records`, sent once; a refusal is followed by a new read, and our
 //!   value found there is `Error::Conflict` (created by another writer meanwhile);
-//! - delete: `DELETE …/dns_records/{id}`, by the identifier just read. A `404` is success only
-//!   when a new read, under a freshly looked-up zone, no longer finds the value. Observed
-//!   against the live API of Cloudflare on 2026-12-06 (`live_cloudflare_assumptions`, two
-//!   clients deleting one TXT set at once): the delete of a record the other client had just
-//!   deleted was answered `404`, three times, one of them on the transport's second attempt
-//!   after a first that got no answer; each time the new read found the value gone and the
-//!   operation ended as deleted.
+//! - delete: `DELETE …/dns_records/{id}`, by the identifier just read. A `404` or a `400` with
+//!   code 81044 is success only when a new read, under a freshly looked-up zone, no longer
+//!   finds the value. Observed against the live API of Cloudflare in `live_cloudflare_assumptions`
+//!   (two clients deleting one TXT set at once): a delete of a record the other client had just
+//!   deleted was answered `404` on 2026-12-06 (three times, one on the transport's second
+//!   attempt after a first that got no answer) and `400` with code 81044 on 2026-12-10.
 //!
 //! Both writes go to the zone identifier the read of the same operation was made under
 //! ([`Op`]), not to whatever the cache holds by then: another operation of the client can evict

@@ -400,6 +400,10 @@ Plain API probes are identified separately below.
 
 ### Changed
 
+- Cloudflare treats HTTP 400 with error code 81044 from a record delete as a missing record. It
+  rereads the rrset before reporting success, so concurrent deletes converge and a recreated value
+  is detected. This response occurred during the live series on 2026-12-10. The mock can reproduce
+  this response with `cloudflare::Control::set_missing_delete_bad_request`.
 - The Yandex Cloud apex probe checks the folder for an existing zone before creation. Before
   changing records or deleting the zone, it reads the zone back and verifies its ID, folder, DNS
   name, resource name, public visibility, and a random marker in its description. Cleanup after a

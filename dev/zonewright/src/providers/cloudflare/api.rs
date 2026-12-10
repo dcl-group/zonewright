@@ -280,8 +280,9 @@ pub(super) enum Written {
     /// `404`: the record does not exist (any more), as observed for a delete (`txt.rs`) and for
     /// a `PATCH` of an unknown record (code 81044, "Record does not exist.", observed on
     /// 2026-12-08 with plain requests), or the zone does not (observed only for an identifier
-    /// that is not hex, see "Zone identifiers"); also a `403` under an identifier the zone no
-    /// longer has (`Cloudflare::settle`).
+    /// that is not hex, see "Zone identifiers"); also a `400` with code 81044 on a delete
+    /// ([`Api::delete_record`]) or a `403` under an identifier the zone no longer has
+    /// (`Cloudflare::settle`).
     NotFound,
     /// Another refusal, as the error it maps to.
     Refused(Error),
@@ -431,6 +432,10 @@ impl Api {
     /// Deletes one record by its identifier. Repeating it is safe, so the transport may.
     // Source: the schema, `DELETE /zones/{zone_id}/dns_records/{dns_record_id}`; the success
     // answer is `200` with `result.id`.
+    // Observed against the live API of Cloudflare on 2026-12-10
+    // (`live_cloudflare_assumptions`): two clients deleted one TXT record by identifier. The
+    // losing delete answered `400`, code 81044, "Record does not exist.", where an earlier
+    // delete of a missing record answered `404`. The caller verifies the absence with a read.
     pub(super) async fn delete_record(
         &self,
         zone_id: &str,
@@ -448,6 +453,22 @@ impl Api {
             .http
             .send(&Request::new(Method::DELETE, url).idempotent())
             .await?;
+        if response.status() == 400
+            && serde_json::from_slice::<Envelope<serde_json::Value>>(response.body()).is_ok_and(
+                |envelope| {
+                    envelope.success == Some(false)
+                        && matches!(
+                            envelope.errors.as_slice(),
+                            [ApiError {
+                                code: Some(81044),
+                                ..
+                            }]
+                        )
+                },
+            )
+        {
+            return Ok(Written::NotFound);
+        }
         self.written(&response)
     }
 
