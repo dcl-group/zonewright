@@ -69,8 +69,8 @@ credentials. The token needs DNS Management permission and the `domains.domain:r
 read and listing requests worked; an SOA-filtered listing returned an empty-data placeholder with
 only TTL, initially causing a parse failure. The client is not yet verified.
 
-The initial read-only test and P1–P4 observations, including the SOA placeholder, TXT forms, NS
-write refusals and TTL bounds, are recorded in [the 0.5.1 evidence](../docs/verification/0.5.1.md).
+The initial read-only test, P1–P6 and replacement-probe observations are recorded in
+[the 0.5.1 evidence](../docs/verification/0.5.1.md).
 
 Providers that take more than the four:
 

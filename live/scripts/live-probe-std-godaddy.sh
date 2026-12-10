@@ -2,6 +2,7 @@
 # Standard probes (TESTING_PROVIDERS.md, section 7). The maintainer runs these one at a time.
 #   txt | forms | ttl | zone       P1–P4; only zone is read-only
 #   soa-shape                     one read-only apex SOA request; only response shape is printed
+#   replace                       same-target MX/SRV POST vs. PUT at one fresh owner
 #   page make                     P5; keep 105 records for live_godaddy_read_only
 #   page drop <ledger>             P5; recheck and remove the exact IDs in the printed ledger
 #   rate [burst|sustain|resume]    P6, reads only; run last, respect Retry-After or RateLimit-Reset
@@ -17,8 +18,8 @@ mode="${1:-}"
 submode="${2:-}"
 die() { printf 'godaddy probe: %s\n' "$*" >&2; exit 2; }
 case "$mode:$submode:$#" in
-  txt::1|forms::1|ttl::1|zone::1|soa-shape::1|page:make:2|page:drop:3|rate::1|rate:burst:2|rate:sustain:2|rate:resume:2) ;;
-  *) die 'usage: txt|forms|ttl|zone|soa-shape|page make|page drop <ledger>|rate [burst|sustain|resume]' ;;
+  txt::1|forms::1|ttl::1|zone::1|soa-shape::1|replace::1|page:make:2|page:drop:3|rate::1|rate:burst:2|rate:sustain:2|rate:resume:2) ;;
+  *) die 'usage: txt|forms|ttl|zone|soa-shape|replace|page make|page drop <ledger>|rate [burst|sustain|resume]' ;;
 esac
 [ -f "$envfile" ] && [ "$(stat -c %a "$envfile")" = 600 ] || die 'live environment file must exist and be mode 600'
 
@@ -92,6 +93,7 @@ log="$(mktemp "$logdir/$(date -u +%Y%m%dT%H%M%SZ)-godaddy-$mode.XXXXXX.log")"
 ledger="${log%.log}.ids"
 status=000 body='' rate_refused=0 keep=0 attempted=0
 page_sent=0
+replace_unverified=0
 ids=() owners=() types=()
 
 # Even a response that echoes the Authorization header must not reach logs unredacted.
@@ -205,17 +207,28 @@ cleanup() {
       fi
     done
   fi
+  if [ "$mode" = replace ] && [ "$rate_refused" = 0 ] && [ "$attempted" -gt 0 ]; then
+    req GET "$collection?name=$label&page=1&pageSize=4"
+    if items && jq -e '.items == []' <<<"$body" >/dev/null; then
+      replace_unverified=0
+      say 'replace cleanup verified: generated owner empty'
+    else
+      say "CLEANUP NOT VERIFIED: inspect the generated owner in $ledger"
+    fi
+  fi
   rm -rf "$work"
   if [ "$keep" = validating ]; then
     say "No deletions authorized; original ledger retained: $source_ledger"
   fi
-  if [ "$keep" = 1 ] || [ "$remaining" -gt 0 ]; then
+  if [ "$replace_unverified" = 1 ]; then
+    say "Keep this ledger for manual verification: $ledger"
+  elif [ "$keep" = 1 ] || [ "$remaining" -gt 0 ]; then
     say "Drop exact IDs later: $0 page drop $ledger"
   else
     rm -f -- "$ledger"
   fi
   say "summary: $mode ${submode:-}: $attempted create attempts, ${#ids[@]} IDs tracked, $remaining cleanup failures; log $log"
-  if [ "$remaining" -gt 0 ] || [ "$rate_refused" = 1 ]; then exit 1; fi
+  if [ "$remaining" -gt 0 ] || [ "$rate_refused" = 1 ] || [ "$replace_unverified" = 1 ]; then exit 1; fi
   exit "$exit_code"
 }
 trap cleanup EXIT
@@ -257,7 +270,63 @@ try_record() {
   fi
 }
 
+try_replace() {
+  local type="$1" data="$2" before="$3" after="$4" count="${#ids[@]}" id added payload
+  create "$label" "$type" "$data" "$before"
+  [ "${#ids[@]}" -eq "$((count + 1))" ] || die "$type initial POST did not return a stable ID"
+  id="${ids[count]}"
+  payload="$(jq -cn --arg name "$label" --arg type "$type" --arg data "$data" --argjson fields "$after" \
+    '{name:$name,type:$type,data:$data} + $fields')"
+  attempted=$((attempted + 1))
+  req POST "$collection" "$payload"
+  say "replace $type: same-target POST HTTP $status"
+  case "$status" in
+    429) return 1 ;;
+    422) ;;
+    4??) die "$type same-target POST had an unexpected refusal" ;;
+    *)
+      # Never replay a POST. Verify any second ID before authorizing its deletion.
+      added="$(record_id "$label" "$type" <<<"$body" || true)"
+      if [ "$status" = 201 ] && valid_id "$added" && remember "$added" "$label" "$type"; then
+        return
+      fi
+      filtered "$label" "$type"
+      items || die "$type same-target POST outcome uncertain"
+      added="$(jq -er --arg old "$id" --argjson sent "$payload" '
+        [.items[] | select(.recordId != $old)
+          | select(. as $row | $sent | to_entries | all(.[]; . as $field | $row[$field.key] == $field.value))]
+        | select(length == 1) | .[0].recordId | strings
+      ' <<<"$body" 2>/dev/null || true)"
+      remember "$added" "$label" "$type" || die "$type same-target POST outcome uncertain"
+      die "$type same-target POST required reconciliation; not testing PUT"
+      ;;
+  esac
+
+  req PUT "$collection/$id" "$payload"
+  say "replace $type: same-target PUT HTTP $status"
+  case "$status" in
+    429) return 1 ;;
+    200) [ "$(record_id "$label" "$type" <<<"$body" || true)" = "$id" ] || die "$type PUT returned a different ID" ;;
+    *) die "$type PUT was not accepted; not replaying it" ;;
+  esac
+  filtered "$label" "$type"
+  items && jq -e --arg id "$id" --argjson sent "$payload" '
+    .items | length == 1 and (.[0] | .recordId == $id
+      and (. as $row | $sent | to_entries | all(.[]; . as $field | $row[$field.key] == $field.value)))
+  ' <<<"$body" >/dev/null || die "$type replacement did not read back by its original ID"
+  say "replace $type: requested fields verified under original ID"
+}
+
 case "$mode" in
+  replace)
+    req GET "$collection?name=$label&page=1&pageSize=4"
+    items && jq -e '.items == []' <<<"$body" >/dev/null || die 'cannot confirm the generated owner is empty'
+    replace_unverified=1
+    try_replace MX 'mx.example.net.' '{"ttl":600,"priority":10}' '{"ttl":600,"priority":15}'
+    try_replace SRV 'svc.example.net.' \
+      '{"ttl":600,"priority":10,"weight":5,"port":8443,"service":"_svc","protocol":"_tcp"}' \
+      '{"ttl":600,"priority":10,"weight":5,"port":9443,"service":"_svc","protocol":"_tcp"}'
+    ;;
   txt)
     long="$(printf '%0255d' 0)"
     texts=('plain' 'has space' 'two  spaces' ' leading' 'trailing ' 'a;b' 'a"b' 'a"' '"a"' 'a\b' 'a\065' 'café' $'a\tb' "$long" "${long}z" '"a" "b"' '')

@@ -609,6 +609,26 @@ async fn create(
         Ok(record) => record,
         Err(response) => return response,
     };
+    // The replace probe found that GoDaddy rejects a second MX/SRV row with the
+    // same DNS owner and target, even when the priority or port is different.
+    if matches!(record.rtype.as_str(), "MX" | "SRV")
+        && inner.records.iter().any(|old| {
+            old.zone == record.zone
+                && old.rtype == record.rtype
+                && old.name.eq_ignore_ascii_case(&record.name)
+                && old.data.eq_ignore_ascii_case(&record.data)
+                && (record.rtype == "MX"
+                    || (old.fields.service == record.fields.service
+                        && old.fields.protocol == record.fields.protocol))
+        })
+    {
+        return error_with_message(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "VALIDATION_ERROR",
+            "Request failed validation",
+            Some(json!([{"issue": "DUPLICATE_RECORD", "description": "Duplicate DNS record"}])),
+        );
+    }
     inner.change(Origin::Api, |inner| {
         record.id = inner.allocate_id();
         inner.records.push(record.clone());

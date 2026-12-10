@@ -526,6 +526,17 @@ pub(crate) trait PerRecord: RrsetBase {
         None
     }
 
+    /// Adapts the write steps to an API that requires a missing value to replace
+    /// a surplus record in place. The default keeps the original steps.
+    fn prepare_plan(
+        &self,
+        rtype: RecordType,
+        steps: &mut Vec<Step<'_, Self::Handle>>,
+    ) -> Result<(), Error> {
+        let _ = (rtype, steps);
+        Ok(())
+    }
+
     /// Called with every request of a `set_rrset` or a `delete_rrset`, in the order they will
     /// be sent, after the read and the layer's own checks and before the first write. An error
     /// ends the operation with nothing written, so a request the API is known to refuse (a TTL
@@ -1472,13 +1483,14 @@ async fn set_per_record_once<B: PerRecord>(
         None if seen.exists() => SetTtl::Existing(current_ttl),
         None => SetTtl::Default,
     };
-    let steps = plan.steps(
+    let mut steps = plan.steps(
         rtype,
         wanted.ttl(),
         ttl,
         backend.ttl_setting(),
         backend.updates_in_place(),
     );
+    backend.prepare_plan(rtype, &mut steps)?;
     for step in &steps {
         if let Step::Update { record, update } = step {
             check_replace_explicit(backend.capabilities(), update.ttl, record.ttl)?;

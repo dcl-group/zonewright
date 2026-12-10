@@ -745,6 +745,68 @@ async fn godaddy_put_keeps_record_id_and_replaces_the_full_record() {
 }
 
 #[tokio::test]
+async fn godaddy_replaces_mx_and_srv_parameters_without_recreating_the_target() {
+    let (mock, client) = setup().await;
+    for (rtype, owner, initial, changed, added, kept, gone) in [
+        (
+            RecordType::MX,
+            "mail.example.org",
+            "10 changing.example.net.",
+            "15 changing.example.net.",
+            "5 added.example.net.",
+            "20 kept.example.net.",
+            "30 gone.example.net.",
+        ),
+        (
+            RecordType::SRV,
+            "_sip._tcp.host.example.org",
+            "10 5 8443 changing.example.net.",
+            "10 5 9443 changing.example.net.",
+            "5 5 443 added.example.net.",
+            "20 5 443 kept.example.net.",
+            "30 5 443 gone.example.net.",
+        ),
+    ] {
+        let current = rr(owner, rtype, 900, &[initial, kept, gone]);
+        let desired = rr(owner, rtype, 1200, &[changed, added, kept]);
+        assert_eq!(
+            client
+                .set_rrset(&zone(), &current, Expect::Absent)
+                .await
+                .unwrap(),
+            SetOutcome::Created
+        );
+        let id_for = |target: &str| {
+            mock.control()
+                .records()
+                .into_iter()
+                .find(|record| record.rtype == rtype.to_string() && record.data == target)
+                .unwrap()
+                .id
+        };
+        let changed_id = id_for("changing.example.net.");
+        let kept_id = id_for("kept.example.net.");
+
+        assert_eq!(
+            client
+                .set_rrset(&zone(), &desired, Expect::Matches(&current))
+                .await
+                .unwrap(),
+            SetOutcome::Replaced
+        );
+        assert_eq!(id_for("changing.example.net."), changed_id);
+        assert_eq!(id_for("kept.example.net."), kept_id);
+        assert_eq!(
+            client
+                .get_rrset(&zone(), desired.name(), rtype)
+                .await
+                .unwrap(),
+            Some(desired)
+        );
+    }
+}
+
+#[tokio::test]
 async fn godaddy_pagination_joins_rrsets_and_preserves_filters() {
     let (mock, client) = setup().await;
     let control = mock.control();

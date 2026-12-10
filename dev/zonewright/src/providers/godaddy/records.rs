@@ -401,6 +401,57 @@ impl rrsets::PerRecord for GoDaddy {
         .await
     }
 
+    fn prepare_plan(
+        &self,
+        rtype: RecordType,
+        steps: &mut Vec<Step<'_, Record>>,
+    ) -> Result<(), Error> {
+        if !matches!(rtype, RecordType::MX | RecordType::SRV) {
+            return Ok(());
+        }
+        // A same-target POST is refused as DUPLICATE_RECORD even with a new MX
+        // priority or SRV port. Replace the old record by ID instead of removing
+        // it first; distinct targets still follow the ordinary create/delete plan.
+        for i in 0..steps.len() {
+            let Some((step, rest)) = steps.get_mut(i..).and_then(<[_]>::split_first_mut) else {
+                break;
+            };
+            let Step::Create { data, ttl } = *step else {
+                continue;
+            };
+            // Canonical MX and SRV text ends with the target name.
+            let Some((_, target)) = data.as_str().rsplit_once(' ') else {
+                continue;
+            };
+            let target = target.trim_end_matches('.');
+            let Some((offset, old)) = rest.iter().enumerate().find_map(|(offset, step)| {
+                let Step::Delete(old) = *step else {
+                    return None;
+                };
+                old.handle
+                    .fields
+                    .data
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(target)
+                    .then_some((offset, old))
+            }) else {
+                continue;
+            };
+            let ttl = ttl.resolve(self.ttl).unwrap_or(self.ttl);
+            writable_ttl(ttl)?;
+            *step = Step::Update {
+                record: old,
+                update: RecordUpdate {
+                    enable: false,
+                    ttl: Some(ttl),
+                    data: Some(data),
+                },
+            };
+            steps.remove(i + 1 + offset);
+        }
+        Ok(())
+    }
+
     fn check_plan(
         &self,
         zone: &DomainName,

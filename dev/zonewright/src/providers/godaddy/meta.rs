@@ -1,5 +1,7 @@
 //! GoDaddy settings, credentials and capabilities, available with or without the feature.
 
+use std::time::Duration;
+
 use crate::id::ProviderId;
 use crate::meta::{
     ApexNs, Capabilities, ConfigField, FieldKind, Preconditions, ProviderDefaultTtl, ProviderMeta,
@@ -17,7 +19,10 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     id: ProviderId::GoDaddy,
     name: "GoDaddy",
     verified: false,
-    default_propagation_timeout: None,
+    // In the first live GoDaddy series, the longest completed wait for every authoritative
+    // server was 20.39 s, including the assumptions steps before the MX failure. Allow two
+    // minutes to leave margin for slower propagation.
+    default_propagation_timeout: Some(Duration::from_secs(120)),
     fields: FIELDS,
     constraints: &[],
     capabilities: CAPABILITIES,
