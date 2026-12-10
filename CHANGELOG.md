@@ -210,7 +210,8 @@ Cloud probe left three provider-added SPF records; conditional removal restored 
 to 29. The corrected probe was rerun on commit `91541371adc7` and left all 29 records intact. The
 kept TXT probes passed at Cloudflare, Porkbun, nic.ru and Yandex Cloud. The apex tests passed at
 Gcore, DigitalOcean, Yandex Cloud and reg.ru. The three temporary zones were deleted and their
-absence confirmed. The provider rows record the source commits and completed DNS waits.
+absence confirmed. The provider rows record the source commits and completed DNS waits. The
+[verification record](docs/verification/0.5.0.md) gives the local gate results.
 
 Per provider (design sections 2.6, 3.6 and 11.3). The apex client tests passed at Gcore,
 DigitalOcean, Yandex Cloud and reg.ru on commit `0c361f704e40`. At reg.ru the write covers MINIMUM.
@@ -418,9 +419,9 @@ Plain API probes are identified separately below.
   A failed lookup sends no write.
 - The live-test helpers stop before the next operation after a rate refusal, including a 429 that an
   idempotent read retried successfully. The mock tests cover the Gcore read and apex paths.
-- The 0.5.0 cleanup probes report failed listings and unconfirmed deletions. Gcore reads every page
-  before using a listing for deletion. Cloudflare verifies that the temporary zone is gone before
-  clearing its identifier.
+- The 0.5.0 cleanup probes report failed listings and unconfirmed deletions. Cloudflare,
+  DigitalOcean, Gcore and Yandex Cloud read every page of the zone inventory before deleting any
+  matching zone. Cloudflare verifies that the temporary zone is gone before clearing its identifier.
 - The Timeweb Cloud live probe removes the SPF value that the provider adds when the probe creates a
   subdomain. It verifies ownership from the successful subdomain creation and preserves other TXT
   values. The client continues to leave provider-added records in place.

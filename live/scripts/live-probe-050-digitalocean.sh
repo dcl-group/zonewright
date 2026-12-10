@@ -138,24 +138,73 @@ cleanup)
   # is literal outside brackets. A name matches only with the exact form of a probe run.
   say "# cleanup mode: domains named exactly $prefix-p050-<8 hex digits>.com"
   listing_note="; domain listing failed; no domains deleted"
-  req GET "/domains?per_page=200"
-  if [ "$status" != 200 ] || ! names="$(jq -ce --arg re "\\A$prefix-p050-[0-9a-f]{8}\\.com\\z" '
-    .domains | arrays | select(all(.[]; (.name | type) == "string"))
-    | map(.name | select(test($re)))
-  ' <<<"$body" 2>/dev/null)"; then
+  # DigitalOcean's client follows the presence of links.pages.next, fetches numbered pages
+  # from its own endpoint, and stops at 1000 pages. Validate the entire inventory before any
+  # delete. A stated meta.total must agree across pages and with the number of unique domains.
+  list_cleanup_domains() {
+    local page=1 path="/domains?per_page=200" total="" received=0 reply page_total next name key
+    local -a domains
+    local -A seen=()
+    names=()
+    while :; do
+      req GET "$path" || return 1
+      [ "$status" = 200 ] || return 1
+      reply="$(jq -cse '
+        def valid_label: length <= 63 and test("\\A[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?\\z");
+        def valid_name: type == "object" and (.name | type == "string" and
+          (rtrimstr(".") | length > 0 and length <= 253 and (split(".") | all(.[]; valid_label))));
+        def valid_total: type == "number" and . >= 0 and . <= 200000 and . == floor;
+        select(length == 1) | .[0] | objects
+        | select(.domains | type == "array" and length <= 200 and all(.[]; valid_name))
+        | select(if has("links") then .links | type == "object" else true end)
+        | select(if (.links // {} | has("pages")) then .links.pages | type == "object" else true end)
+        | select(.links.pages.next | . == null or (type == "string" and length > 0))
+        | select(if has("meta") then .meta | type == "object" else true end)
+        | select(if (.meta // {} | has("total")) then .meta.total | valid_total else true end)
+        | {names: [.domains[].name], total: .meta.total, next: (.links.pages.next != null)}
+      ' <<<"$body" 2>/dev/null)" || return 1
+      page_total="$(jq -r '.total' <<<"$reply")" || return 1
+      next="$(jq -r '.next' <<<"$reply")" || return 1
+      mapfile -t domains < <(jq -r '.names[]' <<<"$reply")
+      if [ "$page_total" != null ]; then
+        [ -z "$total" ] || [ "$total" = "$page_total" ] || return 1
+        total="$page_total"
+      fi
+      if [ "$page" -gt 1 ] || [ "$next" = true ]; then
+        [ "${#domains[@]}" -gt 0 ] || return 1
+      fi
+      for name in "${domains[@]}"; do
+        key="${name%.}"
+        key="${key,,}"
+        if [ -n "${seen[$key]+found}" ]; then return 1; fi
+        seen["$key"]=1
+        if [[ "$name" =~ ^$prefix-p050-[0-9a-f]{8}\.com$ ]]; then names+=("$name"); fi
+      done
+      received=$((received + ${#domains[@]}))
+      if [ "$next" = false ]; then
+        [ -z "$total" ] || [ "$received" -eq "$total" ] || return 1
+        return 0
+      fi
+      [ -z "$total" ] || [ "$received" -lt "$total" ] || return 1
+      [ "$page" -lt 1000 ] || return 1
+      page=$((page + 1))
+      path="/domains?per_page=200&page=$page"
+    done
+  }
+  if ! list_cleanup_domains; then
     summary="cleanup: domain listing failed; no domains deleted"
     exit 1
   fi
   listing_note=""
   z=0; unconfirmed=0
-  while IFS= read -r name; do
+  for name in "${names[@]}"; do
     req DELETE "/domains/$name"
     case "$status" in
       204) z=$((z + 1)) ;;
       404) ;; # Already absent.
       *) unconfirmed=$((unconfirmed + 1)) ;;
     esac
-  done < <(jq -r '.[]' <<<"$names")
+  done
   summary="cleanup: $z domains deleted"
   if [ "$unconfirmed" -gt 0 ]; then
     summary+="; $unconfirmed domain deletions unconfirmed"

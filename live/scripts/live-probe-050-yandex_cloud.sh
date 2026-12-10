@@ -138,14 +138,14 @@ quota() { jq -e '[.details[]?["@type"]] | index("type.googleapis.com/yandex.clou
 # header goes to curl on stdin. After a rate refusal it sends nothing: the run ends there, or,
 # inside the exit cleanup, the call returns 1 with $status empty.
 req() {
-  local method="$1" path="$2" data="${3:-}" out
+  local method="$1" path="$2" data="${3:-}" out transport=0
   if rate_refused; then status=""; body=""; [ "$exiting" = 1 ] || exit 3; return 1; fi
   say ""
   say "## $method ${path//$folder/<folder>}"
   [ -z "$data" ] || say "   body: $(cut -c1-3000 <<<"${data//$folder/<folder>}")"
   local args=(-sS --max-time 40 -K - -X "$method" -w '\n%{http_code}')
   [ -z "$data" ] || args+=(-H 'Content-Type: application/json' --data-binary "$data")
-  out="$(printf 'header = "Authorization: Bearer %s"\n' "$token" | curl "${args[@]}" "${host:-$dnsbase}$path" 2>&1)"
+  out="$(printf 'header = "Authorization: Bearer %s"\n' "$token" | curl "${args[@]}" "${host:-$dnsbase}$path" 2>&1)" || transport=$?
   status="${out##*$'\n'}"
   body="${out%$'\n'*}"
   [ "$status" = "$out" ] && body=""
@@ -154,6 +154,7 @@ req() {
     { scrub <<<"$body" || echo "$body"; } | cut -c1-4000 | sed 's/^/   /' | tee -a "$log"
   fi
   if [ "$status" = 429 ] && ! quota; then refuse; [ "$exiting" = 1 ] || exit 3; return 1; fi
+  if [ "$transport" != 0 ]; then status=000; body=""; return 1; fi
   sleep 0.4
 }
 
@@ -221,35 +222,54 @@ served_txt() { # <fqdn>: waits up to 180 s for every name server, then each one'
   done
 }
 
-req GET "/zones?folderId=$folder&pageSize=1000"
-zid="$(jq -r --arg z "$zone." '.dnsZones[]? | select(.zone==$z and has("publicVisibility")) | .id' <<<"$body" 2>/dev/null | head -1)"
-[ -n "$zid" ] || die "the public zone $zone is not in the folder's zone listing"
-
-# Proto3 omits an empty repeated field. An empty object (or just the page token) is a
-# valid empty page; an error object, null field, or malformed array is an unreadable page.
-list_page() {
-  jq -ce --arg k "$1" '
-    select(type == "object" and (has($k) or del(.nextPageToken) == {}))
-    | select((has("nextPageToken") | not) or (.nextPageToken | type) == "string")
-    | (if has($k) then .[$k] else [] end) | select(type == "array")' <<<"$body" 2>/dev/null
+# DnsZone.list and listRecordSets use an opaque nextPageToken. Buffer every page until the
+# last so a bad later page cannot authorize a deletion or make a partial lookup look complete.
+list_pages() {
+  local path="$1" field="$2" token="" page rows
+  local -a pages=()
+  local -A seen=()
+  for ((page=0; page<10; page++)); do
+    req GET "$path${token:+&pageToken=$token}" >/dev/null || return 1
+    [ "$status" = 200 ] || return 1
+    rows="$(jq -ces --arg k "$field" --arg f "$folder" '
+      def dns_label: length <= 63 and test("\\A[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?\\z");
+      def zone_name:
+        type == "string" and (. == "." or
+          (rtrimstr(".") | length > 0 and length <= 253 and (split(".") | all(.[]; dns_label))));
+      # Proto3 omits an empty repeated field and an empty token.
+      select(length == 1) | .[0] | select(type == "object" and (has("error")|not)
+        and (has("code")|not) and (has($k) or del(.nextPageToken) == {}))
+      | select((has("nextPageToken")|not) or (.nextPageToken | type == "string" and
+          (explode | all(.[]; . >= 32 and . != 127))))
+      | (if has($k) then .[$k] else [] end) | select(type == "array")
+      | select(if $k == "dnsZones" then all(.[];
+          (.id | type == "string" and test("\\A[A-Za-z0-9_-]+\\z")) and (.zone | zone_name)
+          and ((has("folderId")|not) or .folderId == $f)
+          and ((has("name")|not) or (.name | type) == "string")
+          and ((has("publicVisibility")|not) or (.publicVisibility | type) == "object"))
+        else all(.[]; (.name | type == "string" and length > 0) and (.type | type == "string" and length > 0))
+        end)' <<<"$body" 2>/dev/null)" || return 1
+    pages+=("$rows")
+    token="$(jq -r '.nextPageToken // "" | @uri' <<<"$body")" || return 1
+    if [ -z "$token" ]; then
+      printf '%s\n' "${pages[@]}" | jq -ces --arg k "$field" 'add
+        | select(length == (if $k == "dnsZones" then unique_by(.id)
+          else unique_by((.name | ascii_downcase | rtrimstr(".")), (.type | ascii_upcase)) end | length))'
+      return $?
+    fi
+    [ -z "${seen[$token]:-}" ] || return 1
+    seen[$token]=1
+  done
+  return 1
 }
 
-# The record sets of zone $1 whose name matches $2 (a regex), all pages, as a JSON array. Returns
-# 1, with nothing on stdout, when a page cannot be read (a failed or malformed listing, a rate
-# refusal, or more pages than it reads): a failed listing never reads as "nothing".
+folder_zones() { list_pages "/zones?folderId=$folder&pageSize=1000" dnsZones; }
+
+# Only return matches from a complete, validated listing.
 sets_matching() {
-  local tok="" _page rows all="[]"
-  for _page in 1 2 3 4 5 6 7 8 9 10 11; do
-    [ "$_page" -le 10 ] || return 1
-    req GET "/zones/$1:listRecordSets?pageSize=1000${tok:+&pageToken=$tok}" >/dev/null || return 1
-    [ "$status" = 200 ] && rows="$(list_page recordSets)" || return 1
-    all="$(jq -ce --argjson a "$all" --arg r "$2" '
-      select(all(.[]; (.name | type == "string" and length > 0) and (.type | type == "string" and length > 0)))
-      | $a + [.[] | select(.name|test($r))]' <<<"$rows" 2>/dev/null)" || return 1
-    tok="$(jq -rj '.nextPageToken // empty' <<<"$body" 2>/dev/null | jq -sRr @uri)"
-    [ -n "$tok" ] || break
-  done
-  printf '%s' "$all"
+  local all
+  all="$(list_pages "/zones/$1:listRecordSets?pageSize=1000" recordSets)" || return 1
+  jq -c --arg r "$2" 'map(select(.name | test($r)))' <<<"$all"
 }
 zre="$(sed 's/\./\\./g' <<<"$zone")"
 
@@ -259,21 +279,11 @@ zone_pending=0  # 1 while a create of $newname may have been applied and its ide
 tried=()      # "name type" of every record set the mode `kept` tried to add to the test zone
 summary=""
 
-# All zones in the folder with the requested DNS name, including private zones. Return a result
-# only after the last page. Proto3 omits an empty dnsZones array and an empty nextPageToken.
+# Include private zones when checking whether the throwaway DNS name already exists.
 apex_zones() {
-  local tok="" page rows matches="[]"
-  for ((page=0; page<10; page++)); do
-    req GET "/zones?folderId=$folder&pageSize=1000${tok:+&pageToken=$tok}" >/dev/null || return 1
-    [ "$status" = 200 ] && rows="$(list_page dnsZones)" || return 1
-    matches="$(jq -ce --argjson prev "$matches" --arg z "$newname" '
-      select(all(.[]; (.zone | type) == "string" and (.zone | length) > 0))
-      | $prev + [.[] | select((.zone | ascii_downcase | rtrimstr(".")) == ($z | rtrimstr(".")))]' \
-      <<<"$rows" 2>/dev/null)" || return 1
-    tok="$(jq -r '.nextPageToken // "" | @uri' <<<"$body")" || return 1
-    if [ -z "$tok" ]; then printf '%s' "$matches"; return 0; fi
-  done
-  return 1
+  local all
+  all="$(folder_zones)" || return 1
+  jq -c --arg z "$newname" 'map(select((.zone | ascii_downcase | rtrimstr(".")) == ($z | rtrimstr("."))))' <<<"$all"
 }
 
 # Only a successful read of this run's public zone can arm the record writes and both deletes.
@@ -304,7 +314,7 @@ cleanup() {
   # polls through a local `host` of its own, which a request of this function must not inherit).
   local host="$dnsbase"
   local leftover="" i left=() list
-  if [ "$mode" = kept ] && ! rate_refused; then
+  if [ "$mode" = kept ] && [ -n "$zid" ] && ! rate_refused; then
     say ""; say "# cleanup: every record set below $L"
     local mine ok=1
     mine="$(sets_matching "$zid" "\\.$L\\.$zre\\.\$")" || ok=0
@@ -359,7 +369,19 @@ cleanup() {
   say "summary: $mode: ${summary:-did not finish}$leftover"
   rm -rf "$ratedir"
 }
+zid=""
 trap cleanup EXIT
+
+listing_note="; zone listing failed; no record sets or zones deleted"
+if ! initial_zones="$(folder_zones)"; then
+  summary="zone listing failed; no record sets or zones deleted"
+  rate_refused && exit 3
+  exit 1
+fi
+zid="$(jq -er --arg z "${zone,,}" 'map(select((.zone | ascii_downcase | rtrimstr(".")) == $z and has("publicVisibility")))
+  | select(length == 1) | .[0].id' <<<"$initial_zones")" || die "the folder listing has no unique public zone named $zone"
+unset initial_zones
+listing_note=""
 
 if [ "$mode" = cleanup ]; then
   # The prefix is one label of [a-z0-9-] (checked above): it holds no regex metacharacter, and `-`
@@ -382,12 +404,10 @@ if [ "$mode" = cleanup ]; then
   fi
   say ""; say "# cleanup mode: zones of the folder named exactly $prefix-p050-<8 hex digits>.com. with the resource name zw-p050-<the same digits>"
   listing_note="; zone listing failed; no zones deleted"
-  req GET "/zones?folderId=$folder&pageSize=1000"
-  if [ "$status" != 200 ] || ! rows="$(list_page dnsZones)" ||
-      ! zones="$(jq -ce --arg r "^$prefix-p050-(?<h>[0-9a-f]{8})\\.com\\.\$" '
-      select(all(.[]; (.id | type == "string" and length > 0) and (.zone | type == "string" and length > 0)))
-      | [.[] | select((.zone | test($r)) and .name == "zw-p050-" + (.zone | capture($r).h))]' <<<"$rows" 2>/dev/null)"; then
-    summary="cleanup: zone listing failed ($status); no record sets or zones deleted"
+  if ! rows="$(folder_zones)" || ! zones="$(jq -ce --arg r "^$prefix-p050-(?<h>[0-9a-f]{8})\\.com\\.\\z" '
+      [.[] | select(has("publicVisibility") and (.zone | test($r)) and .name == "zw-p050-" + (.zone | capture($r).h))]' <<<"$rows" 2>/dev/null)"; then
+    rate_refused && exit 3
+    summary="cleanup: zone listing failed; no record sets or zones deleted"
     exit 1
   fi
   listing_note=""

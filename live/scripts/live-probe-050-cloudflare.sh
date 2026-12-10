@@ -246,6 +246,50 @@ records_matching() {
   sed '/^$/d' <<<"$out"
 }
 
+# The cleanup's filtered zone listing. Cloudflare numbers pages from one and states
+# `result_info.total_pages` (zero for an empty listing). Stop at that page count and return
+# the rows only once every page has been verified, with the crate's limit of 1000 pages.
+cleanup_zones_listing() {
+  local page=1 pages=0 total chunk count filter
+  local -a listing=()
+  filter="$(jq -rn --arg name "contains:$prefix-p050-" '$name | @uri')" || return 1
+  while :; do
+    req GET "/zones?per_page=50&name=$filter&page=$page" || return 1
+    say "   zone listing page $page: $status" >&2
+    [ "$status" = 200 ] || return 1
+    chunk="$(jq -ces --argjson page "$page" '
+      select(length == 1) | .[0]
+      | select(type == "object" and .success == true and (.result_info | type == "object"))
+      | select((.result_info.page == null or .result_info.page == $page) and (.result_info.total_pages |
+          type == "number" and . == floor and . >= 0 and . <= 1000))
+      | select(.result | type == "array" and length <= 50 and all(.[];
+          (.id | type == "string" and test("\\A[A-Za-z0-9_-]+\\z")) and
+          (.name | type == "string" and test("\\A[A-Za-z0-9_.-]+\\z"))))
+      | select(.result_info.count == null or .result_info.count == (.result | length))
+      | {total: .result_info.total_pages, rows: [.result[] | {id, name}]}
+    ' <<<"$body" 2>/dev/null)" || return 1
+    total="$(jq -er '.total' <<<"$chunk")" || return 1
+    count="$(jq -er '.rows | length' <<<"$chunk")" || return 1
+    if [ "$page" = 1 ]; then
+      pages="$total"
+    elif [ "$total" != "$pages" ]; then
+      return 1
+    fi
+    if [ "$pages" = 0 ]; then
+      [ "$count" = 0 ] || return 1
+    elif [ "$pages" -gt 1 ] && [ "$count" = 0 ]; then
+      return 1
+    fi
+    listing+=("$chunk")
+    [ "$page" -lt "$pages" ] || break
+    page=$((page + 1))
+  done
+  # A repeated ID may indicate an overlapping page that omitted another zone.
+  printf '%s\n' "${listing[@]}" | jq -ces '
+    [.[].rows[]] | select(length == (unique_by(.id | ascii_downcase) | length))
+  '
+}
+
 delete_zone() {
   say ""; say "# P7b: delete the throwaway zone $newname"
   req DELETE "/zones/$newzone" || return 0
@@ -337,6 +381,7 @@ cleanup() {
     for i in "${left[@]}"; do say "   LEFT: $i"; done
     [ "$mode" != cleanup ] || summary="cleanup: stopped after ${n:-0} records and ${z:-0} zones deleted; run it again once the refusal has ended${listing_note:-}"
     local list="nothing listed"
+    if [ "$mode" = cleanup ] && [ -n "${listing_note:-}" ]; then list="remaining resources unknown"; fi
     [ "${#left[@]}" = 0 ] || { list="$(printf '%s, ' "${left[@]}")"; list="${list%, }"; }
     leftover+="; stopped by a rate refusal; left for removal by hand: $list"
   elif [ -n "$newzone" ]; then
@@ -358,18 +403,16 @@ cleanup)
   # is literal outside brackets. A name matches only with the exact label of a probe run.
   say "# cleanup mode: records whose name holds the label $prefix-p050-<8 hex digits> (DS first), and zones named exactly $prefix-p050-<8 hex digits>.com"
   n=0; z=0; unknown=0
-  listing_note="; record listing failed; no records deleted"
+  listing_note="; record listing failed; no records or zones deleted"
   if ! found="$(records_matching "^$prefix-p050-[0-9a-f]{8}\$")"; then
     rate_refused && exit 3
     summary="cleanup: record listing failed; no records or zones deleted"
     exit 1
   fi
-  listing_note="; zone listing failed; no zones deleted"
-  req GET "/zones?per_page=50&name=$(jq -rn --arg n "contains:$prefix-p050-" '$n|@uri')"
-  if [ "$status" != 200 ] || ! zones="$(jq -ce 'select(.success == true) | .result
-    | select(type == "array" and all(.[]; (.id | type == "string" and length > 0)
-    and (.name | type == "string" and length > 0)))' <<<"$body" 2>/dev/null)"; then
-    summary="cleanup: zone listing failed ($status); no records or zones deleted"
+  listing_note="; zone listing failed; no records or zones deleted"
+  if ! zones="$(cleanup_zones_listing)"; then
+    rate_refused && exit 3
+    summary="cleanup: zone listing failed; no records or zones deleted"
     exit 1
   fi
   listing_note=""

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -26,7 +26,16 @@ def fake_curl():
     method = "POST" if "--data-binary" in args else "GET"
     if "-X" in args:
         method = args[args.index("-X") + 1]
-    target = url.path + ("?" + url.query if url.query.startswith("offset=") else "")
+    trusted = {"api.cloudflare.com", "api.digitalocean.com", "api.gcore.com", "api.reg.ru",
+               "dns.api.cloud.yandex.net", "iam.api.cloud.yandex.net", "operation.api.cloud.yandex.net"}
+    target = url.path if url.scheme == "https" and url.netloc in trusted else "UNTRUSTED_ORIGIN"
+    query = parse_qs(url.query)
+    if "offset" in query:
+        target += "?" + url.query
+    elif "pageToken" in query:
+        target += "?" + urlencode({"pageToken": query["pageToken"][0]})
+    elif (url.path == CF and query.get("name", [""])[0].startswith("contains:")) or url.path == "/v2/domains":
+        target += "?" + urlencode({"page": query.get("page", ["1"])[0]})
     sys.stdin.buffer.read()
     log = Path(os.environ["TMPDIR"]) / "requests"
     index = len(log.read_text().splitlines())
@@ -98,12 +107,12 @@ class ProbeCleanupTests(unittest.TestCase):
         cases = {
             "cloudflare": ([CF_START, (f"GET {CF}/series-id/dns_records", 200, cf_success([
                                 {"id": "test-record", "name": f"a.zw-p050-12345678.{ZONE}", "type": "TXT"}])),
-                            (f"GET {CF}", 500, cf_success([bad_zone]))], "zone listing failed"),
+                            (f"GET {CF}?page=1", 500, cf_success([bad_zone]))], "zone listing failed"),
             "yandex_cloud": ([*YC_START, (f"GET {YC}/series-id:listRecordSets", 200, {"recordSets": [
                                 {"name": f"a.zw-p050-12345678.{ZONE}.", "type": "TXT", "ttl": "60", "data": ["fixture"]}]}),
                               (f"GET {YC}", 500, {"dnsZones": [{"id": "untrusted", "zone": PROBE_ZONE + ".",
                                                                  "name": "zw-p050-12345678"}]})], "zone listing failed"),
-            "digitalocean": ([("GET /v2/domains", 500, {"domains": [bad_zone]})], "domain listing failed"),
+            "digitalocean": ([("GET /v2/domains?page=1", 500, {"domains": [bad_zone]})], "domain listing failed"),
             "gcore": ([(rrsets, 200, {"rrsets": []}),
                        (f"GET {GC}?offset=0&limit=1000", 500, {"zones": [bad_zone]})], "zone listing not verified"),
             # reg.ru's read is a POST; the operation name distinguishes it from a mutation.
@@ -120,12 +129,12 @@ class ProbeCleanupTests(unittest.TestCase):
         rrsets = f"GET {GC}/{ZONE}/rrsets?offset=0&limit=1000"
         cases = {
             "cloudflare": ([CF_START, (f"GET {CF}/series-id/dns_records", 200, cf_success([])),
-                            (f"GET {CF}", 429, {"success": False})], "zone listing failed"),
+                            (f"GET {CF}?page=1", 429, {"success": False})], "zone listing failed"),
             "yandex_cloud": ([*YC_START, (f"GET {YC}/series-id:listRecordSets", 200, {}),
                               (f"GET {YC}", 429, {"error": "throttled"})], "zone listing failed"),
             "gcore": ([(rrsets, 200, {"rrsets": []}),
                        (f"GET {GC}?offset=0&limit=1000", 429, {})], "zone listing not verified"),
-            "digitalocean": ([("GET /v2/domains", 429, {})], "domain listing failed"),
+            "digitalocean": ([("GET /v2/domains?page=1", 429, {})], "domain listing failed"),
             "regru": ([("POST /api/regru2/zone/get_resource_records", 200,
                         {"result": "error", "error_code": "EXCEEDED_ALLOWED_CONNECTION_RATE"})],
                       "record listing failed"),
@@ -168,7 +177,7 @@ class ProbeCleanupTests(unittest.TestCase):
             cases = (
                 ("regru", [(get_records, 200, {"result": "success", "answer": {"domains": [reg_domain]}})]
                  + [(remove, 200, {"result": "success"})] * n, f"{n} records removed"),
-                ("digitalocean", [("GET /v2/domains", 200, domain_list)]
+                ("digitalocean", [("GET /v2/domains?page=1", 200, domain_list)]
                  + [(f"DELETE /v2/domains/{PROBE_ZONE}", 204, {})] * n, f"{n} domains deleted"),
             )
             for provider, plan, outcome in cases:
@@ -176,6 +185,81 @@ class ProbeCleanupTests(unittest.TestCase):
                     code, summary = self.run_probe(provider, "cleanup", plan)
                     self.assertEqual(code, 0)
                     self.assertIn(outcome, summary)
+
+    def test_zone_cleanup_reads_the_last_page_before_deleting(self):
+        target_id = "0123456789abcdef0123456789abcdef"
+        target = {"id": target_id, "name": PROBE_ZONE}
+        other = {"id": "other-id", "name": "_acme-challenge.other.example"}
+        yc_target = {"id": target_id, "zone": PROBE_ZONE + ".", "name": "zw-p050-12345678",
+                     "publicVisibility": {}}
+        token = "next+/=&"
+        token_page = f"GET {YC}?" + urlencode({"pageToken": token})
+        do_next = {"pages": {"next": "https://untrusted.invalid/v2/domains?page=2"}}
+
+        def cf_page(rows):
+            return dict(cf_success(rows), result_info={"total_pages": 2})
+
+        for late_failure in (False, True):
+            first, final = (target, other) if late_failure else (other, target)
+            second_status = 500 if late_failure else 200
+            cf_list = [
+                CF_START, (f"GET {CF}/series-id/dns_records", 200, cf_success([])),
+                (f"GET {CF}?page=1", 200, cf_page([first])),
+                (f"GET {CF}?page=2", second_status, cf_page([final])),
+            ]
+            # Even the configured series zone can occur after the first page.
+            yc_other = {"id": other["id"], "zone": other["name"] + "."}
+            yc_first, yc_final = (yc_target, yc_other) if late_failure else (yc_other, yc_target)
+            private = {"id": "private-id", "zone": PROBE_ZONE + ".", "name": yc_target["name"],
+                       "privateVisibility": {}}
+            yc_list = [
+                YC_START[0], (f"GET {YC}", 200, {"dnsZones": [yc_other], "nextPageToken": token}),
+                (token_page, 200, YC_START[1][2]),
+                (f"GET {YC}/series-id:listRecordSets", 200, {}),
+                (f"GET {YC}", 200, {"dnsZones": [yc_first, private], "nextPageToken": token}),
+                (token_page, second_status, {"dnsZones": [yc_final]}),
+            ]
+            do_list = [
+                ("GET /v2/domains?page=1", 200,
+                 {"domains": [first], "links": do_next, "meta": {"total": 2}}),
+                ("GET /v2/domains?page=2", second_status,
+                 {"domains": [final], "meta": {"total": 2}}),
+            ]
+            for provider, pages, delete, noun in [
+                ("cloudflare", cf_list, (f"DELETE {CF}/{target_id}", 200, cf_success({"id": target_id})), "zones"),
+                ("yandex_cloud", yc_list, (f"DELETE {YC}/{target_id}", 200, {"done": True}), "zones"),
+                ("digitalocean", do_list, (f"DELETE /v2/domains/{PROBE_ZONE}", 204, {}), "domains"),
+            ]:
+                with self.subTest(provider=provider, late_failure=late_failure):
+                    code, summary = self.run_probe(provider, "cleanup", pages if late_failure else [*pages, delete])
+                    if late_failure:
+                        self.assertNotEqual(code, 0)
+                        self.assertIn("listing failed", summary)
+                    else:
+                        self.assertEqual(code, 0, summary)
+                        self.assertIn(f"1 {noun} deleted", summary)
+
+    def test_inconsistent_zone_pages_never_authorize_cleanup(self):
+        target = {"id": "test-id", "name": PROBE_ZONE}
+        cf_first = dict(cf_success([target]), result_info={"total_pages": 2})
+        cf_second = dict(cf_success([]), result_info={"total_pages": 3})
+        yc_page = {"dnsZones": [{"id": "test-id", "zone": PROBE_ZONE + ".",
+                                 "publicVisibility": {}, "name": "zw-p050-12345678"}],
+                   "nextPageToken": "same"}
+        plans = {
+            "cloudflare": [CF_START, (f"GET {CF}/series-id/dns_records", 200, cf_success([])),
+                           (f"GET {CF}?page=1", 200, cf_first), (f"GET {CF}?page=2", 200, cf_second)],
+            "yandex_cloud": [*YC_START, (f"GET {YC}/series-id:listRecordSets", 200, {}),
+                             (f"GET {YC}", 200, yc_page), (f"GET {YC}?pageToken=same", 200, yc_page)],
+            "digitalocean": [("GET /v2/domains?page=1", 200, {"domains": [target], "meta": {"total": 2},
+                              "links": {"pages": {"next": "https://api.digitalocean.com/v2/domains?page=2"}}}),
+                             ("GET /v2/domains?page=2", 200, {"domains": [target], "meta": {"total": 2}})],
+        }
+        for provider, plan in plans.items():
+            with self.subTest(provider=provider):
+                code, summary = self.run_probe(provider, "cleanup", plan)
+                self.assertNotEqual(code, 0)
+                self.assertIn("listing failed", summary)
 
     def test_cloudflare_does_not_forget_a_zone_after_failed_verification(self):
         # A nonzero price takes the real probe straight from creation to its EXIT cleanup.
