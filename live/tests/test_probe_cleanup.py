@@ -109,8 +109,15 @@ class ProbeCleanupTests(unittest.TestCase):
             (root / "plan.json").write_text(json.dumps(plan))
             log = root / "requests"
             log.touch()
+            path = f"{binaries}:/usr/bin:/bin"
+            if sys.platform == "darwin":
+                # The probes use Bash 4+ and GNU stat syntax. Keep the fixture commands first.
+                path = f"{binaries}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+                stat = binaries / "stat"
+                stat.write_text('#!/bin/sh\n[ "$1 $2" = "-c %a" ] || exit 2\nexec /usr/bin/stat -f %Lp "$3"\n')
+                stat.chmod(0o700)
             env = {"HOME": temp, "TMPDIR": temp, "XDG_RUNTIME_DIR": temp,
-                   "PATH": f"{binaries}:/usr/bin:/bin", "ZW_LIVE_ENV": str(envfile),
+                   "PATH": path, "ZW_LIVE_ENV": str(envfile),
                    "ZW_LIVE_LOGS": temp}
             if provider == "godaddy":
                 args = ["bash", SCRIPTS / "live-probe-std-godaddy.sh", *mode.split()]

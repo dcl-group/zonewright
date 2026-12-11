@@ -1498,6 +1498,21 @@ fn refused_socket() -> tokio::net::TcpSocket {
     socket
 }
 
+fn unreachable_client(socket: &tokio::net::TcpSocket) -> Rfc2136 {
+    // A bound, non-listening socket can silently drop SYNs on macOS. Leave room for
+    // all three attempts inside SLOW even when the kernel sends no immediate refusal.
+    let mut options = ContextOptions::default();
+    options.loopback_only = true;
+    options.connect_timeout = Duration::from_secs(1);
+    let config = Rfc2136Config::new(socket.local_addr().unwrap().to_string(), KEY.to_owned());
+    Rfc2136::new(
+        config,
+        credentials(STANDARD_SECRET),
+        &Context::new(options).unwrap(),
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn rfc2136_connection_failures_are_retried_and_bounded() {
     let (mock, client) = setup().await;
@@ -1517,8 +1532,7 @@ async fn rfc2136_connection_failures_are_retried_and_bounded() {
     assert_eq!(updates(&mock), 3);
     // A server that does not listen.
     let closed = refused_socket();
-    let config = Rfc2136Config::new(closed.local_addr().unwrap().to_string(), KEY.to_owned());
-    let nowhere = Rfc2136::new(config, credentials(STANDARD_SECRET), &context()).unwrap();
+    let nowhere = unreachable_client(&closed);
     let err = add(&nowhere, "AAA").await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Transient, "{err:?}");
 }
@@ -1542,8 +1556,7 @@ async fn rfc2136_failed_call_says_whether_the_update_may_have_been_applied() {
 
     // A server that does not listen: nothing can have reached it.
     let closed = refused_socket();
-    let config = Rfc2136Config::new(closed.local_addr().unwrap().to_string(), KEY.to_owned());
-    let nowhere = Rfc2136::new(config, credentials(STANDARD_SECRET), &context()).unwrap();
+    let nowhere = unreachable_client(&closed);
     let e = add(&nowhere, "AAA").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Transient, "{e:?}");
     assert!(!e.maybe_applied(), "{e:?}");
