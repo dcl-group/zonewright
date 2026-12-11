@@ -248,7 +248,7 @@ served() {
       answer="$(dig +norecurse +noall +answer +authority +time=2 +tries=1 "$type" "$name.$zone." "@$ns")"
       now="$(date +%s)"
       # An authority section with only SOA is a negative answer, not the created record.
-      if grep -Eq "[[:space:]]IN[[:space:]]+$type[[:space:]]" <<<"$answer"; then
+      if grep -Eq "[[:space:]]IN[[:space:]]+${type}[[:space:]]" <<<"$answer"; then
         say "served by $ns after $((now - start))s: $answer"
         break
       fi

@@ -1156,6 +1156,7 @@ async fn godaddy_assumptions_steps_hold_against_the_mock() {
 )]
 mod godaddy_live {
     use std::future::Future;
+    use std::pin::Pin;
     use std::sync::{Arc, Mutex};
 
     use crate::common::live::{self, Dns};
@@ -1373,7 +1374,15 @@ mod godaddy_live {
                 } else {
                     name
                 };
-                live::dns(ID, &self.zone, name, rtype, Dns::Exact(records.to_vec())).await;
+                // Erase the inspector future so Rust 1.99 can lay out the scenario.
+                let wait: Pin<Box<dyn Future<Output = ()> + Send + '_>> = Box::pin(live::dns(
+                    ID,
+                    &self.zone,
+                    name,
+                    rtype,
+                    Dns::Exact(records.to_vec()),
+                ));
+                wait.await;
             }
         }
 

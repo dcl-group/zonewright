@@ -26,7 +26,8 @@ envfile="${ZW_LIVE_ENV:-$HOME/.env}"
 logdir="${ZW_LIVE_LOGS:-$repo/live-logs}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/zonewright-targets/live}"
 # The first line of every live test names the commit and whether the tree is clean.
-export ZONEWRIGHT_LIVE_COMMIT="$(git -C "$repo" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+ZONEWRIGHT_LIVE_COMMIT="$(git -C "$repo" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+export ZONEWRIGHT_LIVE_COMMIT
 if [ -z "$(git -C "$repo" status --porcelain 2>/dev/null)" ]; then export ZONEWRIGHT_LIVE_TREE=clean; else export ZONEWRIGHT_LIVE_TREE=modified; fi
 
 die() { echo "live: $*" >&2; exit 2; }
