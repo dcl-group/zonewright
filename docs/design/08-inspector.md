@@ -47,9 +47,9 @@ source file under `dev/zonewright/src/inspector/`:
 - `src/inspector/mod.rs`:
   - `Inspector` with `new`, `name_servers`, `discover`, `discover_zone_of`, `discover_zone_for`,
     `resolve`, `query_server`, `query_recursive`, `observe`, `observe_at`, `wait`, `wait_at`,
-    `within` and `with_stop` (section 8.11 for `discover`, the two `_at` calls and `within`; section
-    8.13 for `discover_zone_of` and `discover_zone_for`; section 8.14 for `resolve`; section 8.15
-    for `with_stop`).
+    `wait_ready`, `wait_ready_at`, `within` and `with_stop` (section 8.11 for `discover`, the two
+    `_at` calls and `within`; section 8.13 for `discover_zone_of` and `discover_zone_for`; section
+    8.14 for `resolve`; section 8.15 for `with_stop`).
   - `Question` (`new`), `Answer` (`records`), `Condition`, `Expectation` (`new`,
     `with_txt_boundaries`; field `txt_boundaries`, section 8.6). `Question` and `Expectation` are
     `#[non_exhaustive]` structs with public fields: an application builds them with `new` and reads
@@ -87,7 +87,7 @@ source file under `dev/zonewright/src/inspector/`:
 - `src/inspector/within.rs`:
   - `Within` (`Clone`) with `with_stop`, `is_stopped`, `remaining`, `name_servers`, `discover`,
     `discover_zone_of`, `discover_zone_for`, `resolve`, `query_server`, `query_recursive`,
-    `observe`, `observe_at`, `wait` and `wait_at`, and
+    `observe`, `observe_at`, `wait`, `wait_at`, `wait_ready` and `wait_ready_at`, and
     `impl crate::dns01::CnameLookup for Within<'_>`.
 - `src/inspector/chain.rs`:
   - `Resolution` (`name`, `answers`, `servers_agree`), `ChainLink` (`zone`, `source`,
@@ -1706,3 +1706,34 @@ preceding polls stay in the results.
 
 **A dropped future** stays what it was: every inspector future is cancel-safe, a stop only ends the
 call earlier and in the same state, and a signal that fires after the drop reaches nothing.
+
+### 8.16 Readiness
+
+`Inspector::wait_ready(zone, expectation, original_name, policy, options)` and `wait_ready_at` with
+a `Discovery` in place of `zone`, also on `Within`, combine an authoritative wait with an optional
+recursive and stability check for a single expectation of any record type. For DNS-01 the
+expectation names the TXT owner in the actual provider's zone; `original_name` is the challenge name
+before CNAME following. One `Condition::Present` holding all required values permits unrelated TXT
+values while requiring the values together.
+
+For a nonzero policy, the first `required_resolvers` configured resolvers are selected before the
+rounds. Each round asks them for the expectation's record type at the original name only after the
+authoritative stage succeeds. The caller is responsible for selecting resolvers with suitable
+operator diversity. Full agreement starts one stability window at completion of the round; a
+successful poll must start at or after its end to complete the wait. With zero `stable_for`, the
+first full agreement succeeds. Any failed round resets the window; losing a previously counted name
+server fails the authority stage and skips the recursive stage. These sampled answers do not
+guarantee continuous agreement or the answer seen by another resolver or a CA.
+
+The nonzero policy's strict timeout includes discovery and is limited by an earlier `Within`
+deadline, and can expire before the first round. `Report::elapsed` includes discovery for a nonzero
+policy. `max_questions` counts one authority question and one recursive question if resolvers are
+required; `max_questions_per_round` counts sendable name servers plus required resolvers. The
+bounded diagnostics in `Report::readiness` are also carried by wait timeout or stop reports;
+discovery errors retain their existing result without a wait report. `ResolverReport::answer` is
+`None` for a skipped recursive stage, not a timed-out query. `ReadinessReport` records the
+resolvers, the first agreement, the active window, confirmed duration, reset count and last reset.
+Its times are offsets from operation start; confirmed duration ends at the start of the latest
+successful round. A zero-duration, zero-resolver policy delegates to legacy behavior without extra
+TXT queries. Existing `wait` and `wait_at` do not change. The provider recommendation is separate
+from the propagation timeout (section 2.5), not a sleep to add after it.

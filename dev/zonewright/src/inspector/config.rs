@@ -405,6 +405,8 @@ pub struct InspectorConfig {
     /// at once and counts their answers in this order, whatever order they arrive in: a resolver
     /// is counted only once every resolver before it has answered, failed or timed out, and the
     /// first two votes so counted decide (design section 8.7).
+    /// [`Inspector::wait_ready`](super::Inspector::wait_ready) checks the first endpoints
+    /// required by its policy, in this order, without substituting other resolvers.
     ///
     /// The addresses are the application's choice and no address policy applies to them:
     /// loopback and private addresses are accepted. An address no query can be sent to is
@@ -509,13 +511,16 @@ pub struct InspectorConfig {
     /// at most [`InspectorConfig::QUESTIONS_CEILING`] (256), and not more than
     /// `max_questions_per_round`. A call with more is
     /// [`InspectorError::InvalidInput`](super::InspectorError::InvalidInput) before anything is
-    /// sent.
+    /// sent. A readiness wait counts one name-server question and, when its policy requires
+    /// resolvers, one recursive question.
     pub max_questions: usize,
     /// Most questions in one round: the servers that are asked times the distinct questions of
     /// the call. Default 1024; at least `max_questions` and at most
     /// [`InspectorConfig::QUESTIONS_PER_ROUND_CEILING`] (8192). A call whose round would hold
     /// more is [`InspectorError::InvalidInput`](super::InspectorError::InvalidInput) after
-    /// discovery and before any question is sent to a name server.
+    /// discovery and before any question is sent to a name server. A readiness wait also counts
+    /// one question per required resolver against this limit, and asks them in a separate stage
+    /// that can take up to one more `query_timeout`.
     ///
     /// This is the load one round puts on name servers the application usually does not run,
     /// and it bounds the duration of a round. A round sends at most `max_questions_per_round`

@@ -1616,4 +1616,10 @@ Added later:
       **Observations of the probes go to a provider's notes**, never into the "Verified" column of
       `PROVIDERS.md`, which records the maintainer's final series.
 
+150.  **Readiness is an opt-in sampled stability check.** Section 8.16. One policy combines
+      authoritative agreement with a fixed selection of recursive resolvers and one stability
+      window; a failed round resets it. This avoids treating one successful sample as sustained
+      agreement without claiming continuous visibility. The provider recommendation is separate from
+      the propagation timeout, and zero/zero preserves the legacy wait.
+
 Section 13.4, the open points, is in [`13-open-points.md`](./13-open-points.md).

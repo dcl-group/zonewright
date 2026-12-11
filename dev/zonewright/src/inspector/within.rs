@@ -9,10 +9,12 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::exchange::Transport;
+use super::wait::{WaitTarget, WaitTiming};
 use super::{
     Answer, ChainEnd, Discovery, Engine, Expectation, Inspector, InspectorError, NameServer,
     Question, Report, Resolution, Until, WaitOptions,
 };
+use crate::ReadinessPolicy;
 use crate::dns01::{CnameLookup, LookupError};
 use crate::name::DomainName;
 use crate::stop::{self, StopSignal};
@@ -60,6 +62,8 @@ pub(crate) async fn before<F: Future>(at: Instant, mut work: Pin<&mut F>) -> Opt
 /// A wait keeps its own timeout and gets the deadline as a second bound: [`Within::wait`] and
 /// [`Within::wait_at`] end at whichever comes first, and the report says when it was the
 /// deadline ([`Report::deadline_reached`]).
+/// With a non-default readiness policy, [`Within::wait_ready`] and [`Within::wait_ready_at`]
+/// count their own timeout from the start of the operation, before any discovery.
 ///
 /// # A stop
 ///
@@ -250,6 +254,36 @@ impl<'a> Within<'a> {
         self.guard().wait_at(servers, expectations, options).await
     }
 
+    /// [`Inspector::wait_ready`] with this view's deadline and stop signals. A non-default
+    /// policy uses the earlier of the view deadline and [`WaitOptions::timeout`] from the start
+    /// of the operation. A default policy is equivalent to [`Self::wait`] for one expectation.
+    pub async fn wait_ready(
+        &self,
+        zone: &DomainName,
+        expectation: &Expectation,
+        original_name: &DomainName,
+        policy: &ReadinessPolicy,
+        options: &WaitOptions,
+    ) -> Result<Report, InspectorError> {
+        self.guard()
+            .wait_ready(zone, expectation, original_name, policy, options)
+            .await
+    }
+
+    /// [`Self::wait_ready`] for a previously discovered list, without discovery.
+    pub async fn wait_ready_at(
+        &self,
+        discovery: &Discovery,
+        expectation: &Expectation,
+        original_name: &DomainName,
+        policy: &ReadinessPolicy,
+        options: &WaitOptions,
+    ) -> Result<Report, InspectorError> {
+        self.guard()
+            .wait_ready_at(discovery, expectation, original_name, policy, options)
+            .await
+    }
+
     /// [`Inspector::query_server`], ended by the deadline, or by the stop with
     /// [`Answer::Stopped`].
     pub async fn query_server(&self, server: SocketAddr, question: &Question) -> Answer {
@@ -386,6 +420,69 @@ impl<T: Transport> Guard<'_, T> {
         self.under(|| async {
             self.engine
                 .wait_at(servers, expectations, options, self.until)
+                .await
+                .map_err(InspectorError::or_stopped)
+        })
+        .await
+        .unwrap_or_else(|stopped| Err(InspectorError::stopped_by(&stopped)))
+    }
+
+    pub(crate) async fn wait_ready(
+        &self,
+        zone: &DomainName,
+        expectation: &Expectation,
+        original_name: &DomainName,
+        policy: &ReadinessPolicy,
+        options: &WaitOptions,
+    ) -> Result<Report, InspectorError> {
+        self.ready(
+            WaitTarget::Zone(zone),
+            expectation,
+            original_name,
+            policy,
+            options,
+        )
+        .await
+    }
+
+    pub(crate) async fn wait_ready_at(
+        &self,
+        discovery: &Discovery,
+        expectation: &Expectation,
+        original_name: &DomainName,
+        policy: &ReadinessPolicy,
+        options: &WaitOptions,
+    ) -> Result<Report, InspectorError> {
+        self.ready(
+            WaitTarget::Discovered(discovery),
+            expectation,
+            original_name,
+            policy,
+            options,
+        )
+        .await
+    }
+
+    async fn ready(
+        &self,
+        target: WaitTarget<'_>,
+        expectation: &Expectation,
+        original_name: &DomainName,
+        policy: &ReadinessPolicy,
+        options: &WaitOptions,
+    ) -> Result<Report, InspectorError> {
+        let expectations = std::slice::from_ref(expectation);
+        let (timing, readiness) = if *policy == ReadinessPolicy::DISABLED {
+            (WaitTiming::legacy(self.until), None)
+        } else {
+            (
+                WaitTiming::ready(options, self.until),
+                Some((original_name, policy)),
+            )
+        };
+        stop::run_all(self.stops, timing.until, || async {
+            self.engine
+                .wait_for(target, expectations, options, timing, readiness)
                 .await
                 .map_err(InspectorError::or_stopped)
         })

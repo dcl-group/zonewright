@@ -11,6 +11,33 @@ use crate::error::Operation;
 use crate::id::ProviderId;
 use crate::record::{RecordType, RrsetTtl, SoaField};
 
+/// Extra checks an application can opt into when waiting for a DNS change.
+///
+/// The default is zero for both fields: no stability window or recursive check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReadinessPolicy {
+    /// Minimum time from the completion of the first agreeing round in a window to the
+    /// start of a later agreeing round. Zero needs only one agreeing round.
+    pub stable_for: Duration,
+    /// Number of configured recursive resolver endpoints that must all agree. The first
+    /// endpoints in configuration order are used throughout the wait; zero skips the check.
+    pub required_resolvers: usize,
+}
+
+impl ReadinessPolicy {
+    pub(crate) const DISABLED: Self = Self::new(Duration::ZERO, 0);
+
+    /// A policy with this stability window and number of required resolvers.
+    #[must_use]
+    pub const fn new(stable_for: Duration, required_resolvers: usize) -> Self {
+        Self {
+            stable_for,
+            required_resolvers,
+        }
+    }
+}
+
 /// Static description of a provider.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -38,6 +65,19 @@ pub struct ProviderMeta {
 }
 
 impl ProviderMeta {
+    /// Extra DNS checks recommended after publishing a record at this provider. This does
+    /// not change ordinary waits or set their timeout. For a CNAME, use the provider of
+    /// the target where the record was written.
+    #[must_use]
+    pub const fn recommended_readiness(&self) -> ReadinessPolicy {
+        // Yandex 360 returned negative answers after serving both TXT values (see its
+        // propagation timeout observations). The window is a precaution, not a TTL.
+        match self.id {
+            ProviderId::Yandex360 => ReadinessPolicy::new(Duration::from_secs(60), 2),
+            _ => ReadinessPolicy::DISABLED,
+        }
+    }
+
     /// The field with this key, if any.
     #[must_use]
     pub fn field(&self, key: &str) -> Option<&'static ConfigField> {

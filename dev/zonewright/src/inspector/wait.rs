@@ -9,10 +9,12 @@ use tokio::time::Instant;
 use super::answer::Mode;
 use super::exchange::bounded;
 use super::exchange::{Ask, Transport};
+use super::readiness::{Readiness, ReadinessReport};
 use super::{
     Answer, Condition, Discovery, Engine, Expectation, InspectorConfig, InspectorError, NameServer,
     NotAsked, NsSource, Question, Until, ask_for, at,
 };
+use crate::ReadinessPolicy;
 use crate::name::DomainName;
 use crate::record::{RecordData, RecordType, TxtBoundaries, is_joined_text};
 use crate::stop;
@@ -27,7 +29,8 @@ const MAX_JITTER_PERCENT: u8 = 50;
 #[non_exhaustive]
 pub struct WaitOptions {
     /// Total time to wait, counted from the start of the first round. At least one round always
-    /// runs.
+    /// runs. With a non-default policy in [`Inspector::wait_ready`](super::Inspector::wait_ready),
+    /// this is instead a strict budget from the start of the operation, including discovery.
     pub timeout: Duration,
     /// Pause between rounds. Default 5 s; at least [`WaitOptions::MIN_INTERVAL`].
     pub interval: Duration,
@@ -64,7 +67,8 @@ pub struct WaitOptions {
     /// before the round, so this is a second opt-in: with `report_no_route` off, the default,
     /// the question is [`Answer::Failed`] and keeps the wait from being satisfied, as before.
     /// This applies to a static list too. A server with one address that can be asked and
-    /// another that cannot is waited for at the first.
+    /// another that cannot is waited for at the first. A readiness window resets if a server
+    /// that counted in it can no longer be asked.
     ///
     /// What "has no address" rests on: discovery takes the addresses of an NS name from the
     /// first resolver that answers, and an answer that there is none counts. The discovered
@@ -129,11 +133,13 @@ pub struct ServerReport {
 #[non_exhaustive]
 pub struct Report {
     /// One entry per name server, in the order discovery returned them, those that are not
-    /// asked included.
+    /// asked included. Empty if a readiness wait ended before its first round.
     pub servers: Vec<ServerReport>,
     /// Rounds run.
     pub rounds: u32,
-    /// Time from the start of the first round to the end of the last.
+    /// Time from the start of the first round to the end of the last. With a non-default
+    /// readiness policy, measured from the start of the operation, including discovery;
+    /// if no round ran, the time until the report was made.
     pub elapsed: Duration,
     /// How many servers that cannot be asked were left out of the condition because
     /// [`WaitOptions::ignore_unaskable_name_servers`] was on: the number of rows with
@@ -156,9 +162,9 @@ pub struct Report {
     pub source: NsSource,
     /// True when the deadline of a call made through
     /// [`Inspector::within`](super::Inspector::within) ended the wait, and not its own
-    /// [`WaitOptions::timeout`] ([`Within::wait`](super::Within::wait),
-    /// [`Within::wait_at`](super::Within::wait_at)): the deadline had passed when the last
-    /// round ended, or it left no time for another round after the pause. Only in the report
+    /// [`WaitOptions::timeout`]: the deadline had passed when the last round ended, or it left
+    /// no time for another round after the pause. For a non-default readiness policy it can
+    /// also have passed before the first round started. Only in the report
     /// of an [`InspectorError::Timeout`]; always false for a wait without such a deadline, for
     /// a satisfied one and in the report of an [`InspectorError::Stopped`].
     ///
@@ -173,6 +179,9 @@ pub struct Report {
     /// says that the servers the parent names agree, without the zone having confirmed that
     /// they are all of its servers.
     pub from_delegation: bool,
+    /// Diagnostics for a non-default readiness policy. `None` for legacy waits, including
+    /// readiness waits with a zero window and no required resolvers.
+    pub readiness: Option<Box<ReadinessReport>>,
 }
 
 /// True when `answer` satisfies `condition` (the table of design section 8.6). Only an answer
@@ -392,6 +401,51 @@ fn stopped_wait(stopped: &crate::Error, report: Option<super::Report>) -> Inspec
     }
 }
 
+pub(super) enum WaitTarget<'a> {
+    Zone(&'a DomainName),
+    Discovered(&'a Discovery),
+}
+
+/// A legacy wait has a soft timeout starting at its first round. Readiness folds the timeout
+/// into one deadline before entering the stop scope, so a later stop cannot win against it.
+#[derive(Clone, Copy)]
+pub(super) struct WaitTiming {
+    start: Option<Instant>,
+    pub(super) until: Until,
+    view_ends_first: bool,
+}
+
+impl WaitTiming {
+    pub(super) fn legacy(until: Until) -> Self {
+        Self {
+            start: None,
+            until,
+            view_ends_first: until.is_some(),
+        }
+    }
+
+    pub(super) fn ready(options: &WaitOptions, view: Until) -> Self {
+        let start = Instant::now();
+        let own = start.checked_add(options.timeout);
+        let view_ends_first = view.is_some_and(|view| own.is_none_or(|own| view <= own));
+        Self {
+            start: Some(start),
+            until: if view_ends_first { view } else { own },
+            view_ends_first,
+        }
+    }
+
+    fn timeout(self, mut report: Report) -> InspectorError {
+        report.deadline_reached = self.view_ends_first;
+        InspectorError::Timeout { report }
+    }
+}
+
+fn finish(mut report: Report, readiness: Option<Readiness<'_>>) -> Report {
+    report.readiness = readiness.map(|ready| ready.report);
+    report
+}
+
 impl<T: Transport> Engine<T> {
     /// Every question at every server that is asked, at most [`QUESTIONS_AT_ONCE`] in flight.
     /// The answers of a server are in the order of `asks`; a server that is not asked gets
@@ -512,6 +566,7 @@ impl<T: Transport> Engine<T> {
         &self,
         servers: &[NameServer],
         questions: usize,
+        resolvers: usize,
     ) -> Result<(), InspectorError> {
         let limit = self.config.max_questions_per_round;
         let asked = servers
@@ -523,6 +578,12 @@ impl<T: Transport> Engine<T> {
             return Err(InspectorError::invalid(&format!(
                 "{asked} servers times {questions} questions is {total}, more than the \
                  configured max_questions_per_round of {limit}"
+            )));
+        }
+        if total.saturating_add(resolvers) > limit {
+            return Err(InspectorError::invalid(&format!(
+                "{total} name-server questions plus {resolvers} recursive questions exceed \
+                 the configured max_questions_per_round of {limit}"
             )));
         }
         Ok(())
@@ -562,7 +623,7 @@ impl<T: Transport> Engine<T> {
             self.config.max_questions,
         )?;
         let servers = discovery.servers();
-        self.check_round_size(servers, asks.len())?;
+        self.check_round_size(servers, asks.len(), 0)?;
         let answers = self.round(servers, discovery.source(), &asks, until).await;
         let rows: Vec<(NameServer, Vec<Answer>)> = servers
             .iter()
@@ -581,46 +642,114 @@ impl<T: Transport> Engine<T> {
         Ok(rows)
     }
 
-    pub(crate) async fn wait(
+    // Return the polling future directly. Extra async frames here can push callers over
+    // the compiler's default query depth when computing task layouts on the MSRV.
+    pub(crate) fn wait(
         &self,
         zone: &DomainName,
         expectations: &[Expectation],
         options: &WaitOptions,
-    ) -> Result<super::Report, InspectorError> {
-        // Validated before discovery, so that an invalid request sends nothing.
-        self.wait_until(zone, expectations, options, None).await
+    ) -> impl Future<Output = Result<Report, InspectorError>> {
+        self.wait_until(zone, expectations, options, None)
     }
 
     /// [`Engine::wait`] with discovery and every round ended by `until`.
-    pub(crate) async fn wait_until(
+    pub(crate) fn wait_until(
         &self,
         zone: &DomainName,
         expectations: &[Expectation],
         options: &WaitOptions,
         until: Until,
-    ) -> Result<super::Report, InspectorError> {
-        // Validated before discovery, so that an invalid request sends nothing.
-        validate_wait(zone, expectations, options, self.config.max_questions)?;
-        let discovery = self.discovery(zone, until).await?;
-        self.wait_at(&discovery, expectations, options, until).await
+    ) -> impl Future<Output = Result<Report, InspectorError>> {
+        self.wait_for(
+            WaitTarget::Zone(zone),
+            expectations,
+            options,
+            WaitTiming::legacy(until),
+            None,
+        )
     }
 
     /// The wait at the servers of `discovery`. With `until`, no round and no pause runs past
     /// that instant: the wait ends at the earlier of its own timeout and `until`, and the
     /// report says which it was.
-    pub(crate) async fn wait_at(
+    pub(crate) fn wait_at(
         &self,
         discovery: &Discovery,
         expectations: &[Expectation],
         options: &WaitOptions,
         until: Until,
-    ) -> Result<super::Report, InspectorError> {
-        let zone = discovery.zone();
+    ) -> impl Future<Output = Result<Report, InspectorError>> {
+        self.wait_for(
+            WaitTarget::Discovered(discovery),
+            expectations,
+            options,
+            WaitTiming::legacy(until),
+            None,
+        )
+    }
+
+    pub(super) async fn wait_for(
+        &self,
+        target: WaitTarget<'_>,
+        expectations: &[Expectation],
+        options: &WaitOptions,
+        timing: WaitTiming,
+        readiness: Option<(&DomainName, &ReadinessPolicy)>,
+    ) -> Result<Report, InspectorError> {
+        let zone = match target {
+            WaitTarget::Zone(zone) => zone,
+            WaitTarget::Discovered(discovery) => discovery.zone(),
+        };
+        // Validate the request before discovery can send anything. Engine configuration
+        // already guarantees distinct resolver endpoints, including mapped IPv4 addresses.
         let asks = validate_wait(zone, expectations, options, self.config.max_questions)?;
+        let mut readiness = match readiness {
+            Some((original_name, policy)) => {
+                let count = policy.required_resolvers;
+                let endpoints = self.config.resolvers.get(..count).ok_or_else(|| {
+                    InspectorError::invalid(&format!(
+                        "readiness requires {count} resolvers, but only {} are configured",
+                        self.config.resolvers.len()
+                    ))
+                })?;
+                if count > 0 && self.config.max_questions < 2 {
+                    return Err(InspectorError::invalid(
+                        "readiness uses two questions, more than the configured max_questions",
+                    ));
+                }
+                if count > self.config.max_questions_per_round {
+                    return Err(InspectorError::invalid(
+                        "readiness resolver count exceeds the configured max_questions_per_round",
+                    ));
+                }
+                let Some(expectation) = expectations.first() else {
+                    return Err(InspectorError::invalid("readiness needs one expectation"));
+                };
+                Some(
+                    Readiness::new(endpoints, expectation, original_name, policy)
+                        .map_err(|detail| InspectorError::invalid(&detail))?,
+                )
+            }
+            None => None,
+        };
+        let found;
+        let until = timing.until;
+        let discovery = match target {
+            WaitTarget::Zone(zone) => {
+                found = self.discovery(zone, until).await?;
+                &found
+            }
+            WaitTarget::Discovered(discovery) => discovery,
+        };
         let (asks, index) = dedup(asks);
         let servers = discovery.servers();
         let source = discovery.source();
-        self.check_round_size(servers, asks.len())?;
+        self.check_round_size(
+            servers,
+            asks.len(),
+            readiness.as_ref().map_or(0, |ready| ready.endpoints.len()),
+        )?;
 
         // Servers that cannot be asked, left out of the condition when the option is on. The
         // list is fixed for the whole wait, so the count is too.
@@ -634,33 +763,54 @@ impl<T: Transport> Engine<T> {
             0
         };
 
-        let start = Instant::now();
+        let strict = timing.start.is_some();
+        let start = timing.start.unwrap_or_else(Instant::now);
         let mut first: Vec<Option<Duration>> = vec![None; servers.len()];
-        let mut rounds: u32 = 0;
-        let mut last: Option<super::Report> = None;
+        let mut report = Report {
+            servers: Vec::new(),
+            rounds: 0,
+            elapsed: start.elapsed(),
+            unaskable_ignored: 0,
+            no_route_ignored: 0,
+            source,
+            deadline_reached: false,
+            from_delegation: discovery.from_delegation(),
+            readiness: None,
+        };
         loop {
             // A safe point before each round (design section 8.15); the stop of a pause is
             // seen there.
             if let Err(stopped) = stop::point(at::ROUND) {
+                if strict && report.rounds == 0 {
+                    report.elapsed = start.elapsed();
+                }
+                let last = (strict || report.rounds > 0).then(|| finish(report, readiness));
                 return Err(stopped_wait(&stopped, last));
             }
-            if until.is_some_and(|at| at <= Instant::now())
-                && let Some(mut report) = last
-            {
-                report.deadline_reached = true;
-                return Err(InspectorError::Timeout { report });
+            let round_started = Instant::now();
+            if (strict || report.rounds > 0) && until.is_some_and(|at| at <= round_started) {
+                if report.rounds == 0 {
+                    report.elapsed = round_started.saturating_duration_since(start);
+                }
+                return Err(timing.timeout(finish(report, readiness)));
             }
-            rounds = rounds.saturating_add(1);
+            report.rounds = report.rounds.saturating_add(1);
             let answers = self.round(servers, source, &asks, until).await;
             let elapsed = start.elapsed();
             let mut reports = Vec::with_capacity(servers.len());
             for ((server, (server_answers, servfail_retries)), first) in
                 servers.iter().zip(answers).zip(first.iter_mut())
             {
-                let answers: Vec<Answer> = index
-                    .iter()
-                    .map(|&at| server_answers.get(at).cloned().unwrap_or(Answer::Timeout))
-                    .collect();
+                // Deduplication preserves input order. Without duplicates, move rather
+                // than clone the whole rrset for each server on every poll.
+                let answers = if server_answers.len() == index.len() {
+                    server_answers
+                } else {
+                    index
+                        .iter()
+                        .map(|&at| server_answers.get(at).cloned().unwrap_or(Answer::Timeout))
+                        .collect()
+                };
                 let satisfied = expectations
                     .iter()
                     .zip(&answers)
@@ -697,20 +847,45 @@ impl<T: Transport> Engine<T> {
             };
             // With every server left out nothing was asked: never satisfied, never vacuously.
             let any_counted = !ignore || reports.iter().any(|report| !left_out(report));
-            let done = any_counted
-                && reports
-                    .iter()
-                    .all(|report| report.satisfied || left_out(report));
-            let mut report = Report {
-                servers: reports,
-                rounds,
-                elapsed,
-                unaskable_ignored,
-                no_route_ignored,
-                source,
-                deadline_reached: false,
-                from_delegation: discovery.from_delegation(),
-            };
+            let failed_server = reports
+                .iter()
+                .enumerate()
+                .find(|(index, row)| {
+                    !row.satisfied
+                        && (!left_out(row)
+                            || readiness
+                                .as_ref()
+                                .is_some_and(|ready| ready.was_counted(*index)))
+                })
+                .map(|(_, row)| row)
+                .or_else(|| if any_counted { None } else { reports.first() });
+            let mut done = any_counted && failed_server.is_none();
+            report.elapsed = elapsed;
+            if let Some(ready) = &mut readiness
+                && let Some(expectation) = expectations.first()
+            {
+                if done {
+                    ready.check_resolvers(self, expectation, until).await;
+                } else {
+                    ready.skip_resolvers();
+                }
+                let completed = Instant::now();
+                report.elapsed = completed.saturating_duration_since(start);
+                if let Some(row) = failed_server {
+                    ready.reset_at_server(row, report.elapsed);
+                }
+                done = done
+                    && ready.resolvers_agree(report.elapsed)
+                    && until.is_none_or(|at| completed < at)
+                    && ready.confirm(
+                        &reports,
+                        round_started.saturating_duration_since(start),
+                        report.elapsed,
+                    );
+            }
+            report.servers = reports;
+            report.unaskable_ignored = unaskable_ignored;
+            report.no_route_ignored = no_route_ignored;
             if done {
                 if unaskable_ignored > 0 || no_route_ignored > 0 {
                     tracing::warn!(
@@ -718,12 +893,12 @@ impl<T: Transport> Engine<T> {
                         zone = %zone,
                         unaskable_ignored,
                         no_route_ignored,
-                        rounds,
-                        elapsed_ms = super::duration_ms(elapsed),
+                        rounds = report.rounds,
+                        elapsed_ms = super::duration_ms(report.elapsed),
                         "expectations met with name servers that cannot be asked left out"
                     );
                 }
-                return Ok(report);
+                return Ok(finish(report, readiness));
             }
             // A round the stop cut ends the wait with its rows; a stop that fired after the
             // round ended is seen in the pause, at once.
@@ -731,32 +906,43 @@ impl<T: Transport> Engine<T> {
                 return Err(InspectorError::Stopped {
                     cause,
                     detail: bounded(at),
-                    report: Some(report),
+                    report: Some(finish(report, readiness)),
                     rows: Vec::new(),
                 });
             }
             // What the deadline of the call leaves. Once it has passed, this round was cut by
             // it or sent nothing, and no other can run.
-            let budget = until.map(|at| at.saturating_duration_since(Instant::now()));
+            let now = Instant::now();
+            let budget = until.map(|at| at.saturating_duration_since(now));
             if budget.is_some_and(|left| left.is_zero()) {
-                report.deadline_reached = true;
+                return Err(timing.timeout(finish(report, readiness)));
+            }
+            if !strict && elapsed >= options.timeout {
                 return Err(InspectorError::Timeout { report });
             }
-            if elapsed >= options.timeout {
-                return Err(InspectorError::Timeout { report });
-            }
-            let remaining = options.timeout.saturating_sub(elapsed);
+            let remaining = if strict {
+                budget.unwrap_or(Duration::MAX)
+            } else {
+                options.timeout.saturating_sub(elapsed)
+            };
             match pause(options.interval, options.jitter_percent, remaining) {
                 // A round that would start at the deadline or after it could ask nothing: the
                 // wait ends with the rows it has.
                 Some(pause) if budget.is_some_and(|left| pause >= left) => {
-                    report.deadline_reached = true;
-                    return Err(InspectorError::Timeout { report });
+                    return Err(timing.timeout(finish(report, readiness)));
                 }
-                Some(pause) => match stop::pause(at::PAUSE, pause).await {
-                    Ok(()) => last = Some(report),
-                    Err(stopped) => return Err(stopped_wait(&stopped, Some(report))),
-                },
+                Some(pause) => {
+                    // For a strict budget, setup of the pause must not delay its wake time.
+                    let paused = if strict && let Some(wake) = now.checked_add(pause) {
+                        stop::interruptible(at::PAUSE, tokio::time::sleep_until(wake)).await
+                    } else {
+                        stop::pause(at::PAUSE, pause).await
+                    };
+                    if let Err(stopped) = paused {
+                        return Err(stopped_wait(&stopped, Some(finish(report, readiness))));
+                    }
+                }
+                None if strict => return Err(timing.timeout(finish(report, readiness))),
                 None => return Err(InspectorError::Timeout { report }),
             }
         }

@@ -4,6 +4,21 @@ All notable changes to this crate are recorded in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as Cargo applies it.
 
+## 0.5.2 - 2026-12-12
+
+### Added
+
+- Readiness checks: `Inspector::wait_ready` and `wait_ready_at`, and their `Within` forms, accept
+  one expectation of any record type, use a `ReadinessPolicy` and report readiness diagnostics in
+  `Report::readiness`. After authority agreement, the first configured resolvers selected by the
+  policy query the original name. A single stability window starts at full agreement; a failed round
+  resets it, and zero stability duration succeeds on the first full agreement. The timeout includes
+  discovery for a nonzero policy. Zero duration and zero resolvers retain the legacy wait without
+  additional TXT queries; `wait` itself is unchanged.
+- `ProviderMeta::recommended_readiness()`: Yandex 360 recommends a 60-second stability window and
+  two resolvers; other providers recommend zero and zero. This policy is distinct from the existing
+  propagation timeout, which remains 1680 seconds for Yandex 360.
+
 ## 0.5.1 - 2026-12-10
 
 Release 0.5.1 of `zonewright` and `zonewright-mock`.

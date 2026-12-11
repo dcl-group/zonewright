@@ -1167,7 +1167,9 @@ Behavior that the design fixes because the generic sections cannot:
   `total` they state. The name servers served a new rrset after two to more than thirteen minutes,
   and a deleted one for up to about thirteen minutes after its delete (2026-12-07), each name
   standing for several machines that are not updated together; the default propagation timeout is
-  1680 s, twice the longest wait seen to end (828 s), in whole minutes.
+  1680 s, twice the longest wait seen to end (828 s), in whole minutes. Separately, the readiness
+  recommendation is a 60-second stability window with two configured resolvers (section 8.16); it
+  does not add a sleep to the propagation timeout.
 - `yandex_cloud`. The strict write must repeat the existing set exactly, including fields this crate
   does not model, so the client keeps the JSON object it read and sends that object as the deletion.
   TTL travels as a JSON string. What follows was observed against the live API on 2026-12-06 (a

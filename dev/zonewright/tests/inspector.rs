@@ -2693,22 +2693,22 @@ fn question_limits_are_settings_with_ceilings() {
         c.discovery = NsDiscovery::Static(vec![server.clone()]);
         c.max_questions = questions;
         c.max_questions_per_round = per_round;
-        Inspector::new(c)
+        c
     };
     for (questions, per_round) in [(0, 1024), (257, 8192), (32, 8193), (100, 99), (32, 0)] {
-        let result = with(questions, per_round);
+        let result = Inspector::new(with(questions, per_round));
         assert!(
             matches!(&result, Err(InspectorError::Config { .. })),
             "{questions} {per_round} {result:?}"
         );
     }
-    let Err(InspectorError::Config { detail, .. }) = with(257, 8192) else {
+    let Err(InspectorError::Config { detail, .. }) = Inspector::new(with(257, 8192)) else {
         panic!("expected a configuration error");
     };
     assert!(detail.contains("256"), "{detail}");
     for (questions, per_round) in [(1, 1), (100, 1024), (256, 8192), (32, 32)] {
         assert!(
-            with(questions, per_round).is_ok(),
+            Inspector::new(with(questions, per_round)).is_ok(),
             "{questions} {per_round}"
         );
     }
@@ -2731,12 +2731,12 @@ fn servfail_retries_are_a_setting_with_a_ceiling() {
     let with = |retries: u8| {
         let mut config = static_config(&[server], Duration::from_secs(1));
         config.servfail_retries = retries;
-        Inspector::new(config)
+        config
     };
     for retries in 0..=3 {
-        assert!(with(retries).is_ok(), "{retries}");
+        assert!(Inspector::new(with(retries)).is_ok(), "{retries}");
     }
-    let Err(InspectorError::Config { detail, .. }) = with(4) else {
+    let Err(InspectorError::Config { detail, .. }) = Inspector::new(with(4)) else {
         panic!("expected a configuration error");
     };
     assert!(detail.contains("servfail_retries"), "{detail}");

@@ -3598,12 +3598,72 @@ fn random_u64() -> u64 {
     hasher.finish()
 }
 
+/// Check both values in one answer at every required source. This test owns the whole name,
+/// so also keep the exact-set check on the authoritative answers.
+#[cfg(feature = "inspector")]
+#[allow(clippy::print_stderr)]
+async fn live_txt_ready(zone: &DomainName, name: &DomainName, values: Vec<RecordData>) {
+    use zonewright::inspector::{Answer, Condition, Expectation, Inspector, Question, WaitOptions};
+
+    if std::env::var("ZONEWRIGHT_LIVE_DNS").is_ok_and(|v| v == "off") {
+        eprintln!("live: dns: SKIPPED TXT readiness (ZONEWRIGHT_LIVE_DNS=off)");
+        return;
+    }
+    let meta = ProviderId::Yandex360.meta();
+    let timeout = std::env::var("ZONEWRIGHT_LIVE_DNS_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| meta.default_propagation_timeout.unwrap());
+    let expectation = Expectation::new(
+        Question::new(name.clone(), RecordType::TXT),
+        Condition::Present(values.clone()),
+    );
+    let policy = meta.recommended_readiness();
+    let report = Inspector::new(live_inspector_config())
+        .unwrap()
+        .wait_ready(
+            zone,
+            &expectation,
+            name,
+            &policy,
+            &WaitOptions::new(timeout),
+        )
+        .await
+        .unwrap();
+    let readiness = report.readiness.as_ref().unwrap();
+    eprintln!(
+        "live: readiness: elapsed={:?} rounds={} first={:?} confirmed={:?} resets={} resolvers={}",
+        report.elapsed,
+        report.rounds,
+        readiness.first_agreement_after,
+        readiness.confirmed_for,
+        readiness.resets,
+        readiness.resolvers.len()
+    );
+    assert!(readiness.confirmed_for >= policy.stable_for);
+    assert_eq!(readiness.resolvers.len(), policy.required_resolvers);
+    assert!(readiness.resolvers.iter().all(|row| row.satisfied));
+    for row in &report.servers {
+        eprintln!(
+            "live: dns: {:?} first satisfied after {:?}",
+            row.server.name, row.first_satisfied_after
+        );
+        assert!(row.satisfied);
+        assert!(
+            matches!(row.answers.as_slice(), [Answer::Records { records, .. }]
+            if records.len() == values.len() && values.iter().all(|v| records.contains(v)))
+        );
+    }
+}
+
 /// Adds and removes two values under a generated label in the zone the maintainer names, and
 /// removes exactly the values it added afterwards, also when the body failed. The zone must be
 /// delegated to Yandex. The values are written with TTL 0, the smallest the API takes, since
 /// they are removed again. About 20 requests and two waits for the name servers (after the
-/// adds, after the removals), each up to the provider's propagation timeout of 1680 s: 181 s
-/// and 349 s on 2026-12-07. Leaves nothing behind by design. NOT APPLICABLE: nothing; NOT COVERED: nothing.
+/// adds, after the removals), each up to the provider's propagation timeout of 1680 s. The first
+/// wait also asks the two recommended recursive witnesses and checks the stability window.
+/// Leaves nothing behind by design. NOT APPLICABLE: nothing; NOT COVERED: nothing.
 ///
 /// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
 /// printed for removal by hand (`TESTING_PROVIDERS.md`, section 4, rule 5).
@@ -3680,6 +3740,9 @@ async fn live_yandex_360_add_and_remove() {
             );
             // What the API accepted is what the name servers serve.
             let served = values.iter().map(|v| v.to_data().unwrap()).collect();
+            #[cfg(feature = "inspector")]
+            live_txt_ready(&zone, &name, served).await;
+            #[cfg(not(feature = "inspector"))]
             common::live::dns(
                 ProviderId::Yandex360,
                 &zone,

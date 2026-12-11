@@ -13,7 +13,7 @@ desired-state diffing, no scheduling, no audit and no metrics.
 
 ## Status
 
-Version 0.5.1. The provider clients are implemented and tested against mocks. Eleven clients are
+Version 0.5.2. The provider clients are implemented and tested against mocks. Eleven clients are
 verified against the live API: Selectel v2, Gcore, Yandex Cloud, Yandex 360, nic.ru, reg.ru, Timeweb
 Cloud, Porkbun, Cloudflare, DigitalOcean and GoDaddy; the other clients are not yet.
 
@@ -365,6 +365,64 @@ truncated; all of it stays within `query_timeout`. The resolvers and the name se
 list are the application's choice, loopback and private addresses included; `Inspector::new` refuses
 only an address no query can be sent to (port 0, the unspecified address, a multicast address), with
 `InspectorError::Config`.
+
+#### Readiness And DNS-01
+
+`wait_ready` adds an optional readiness policy to an authoritative wait for one expectation of any
+record type. For a delegated DNS-01 challenge, use the zone and TXT owner at the provider that
+actually holds the TXT records, its `ProviderId::meta().recommended_readiness()`, and the original
+challenge name before CNAME following. For example, after adding both values at `owner` in `zone`:
+
+```rust,no_run
+use std::time::Duration;
+use zonewright::inspector::{Condition, Expectation, Inspector, Question, WaitOptions};
+use zonewright::{DomainName, ProviderId, RecordType, Txt};
+
+async fn ready(
+    inspector: &Inspector,
+    txt_provider: ProviderId,
+    zone: &DomainName,
+    owner: &DomainName,
+    original_name: &DomainName,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let expectation = Expectation::new(
+        Question::new(owner.clone(), RecordType::TXT),
+        Condition::Present(vec![
+            Txt::new("placeholder-digest-one")?.to_data()?,
+            Txt::new("placeholder-digest-two")?.to_data()?,
+        ]),
+    );
+    let policy = txt_provider.meta().recommended_readiness();
+    let options = WaitOptions::new(Duration::from_secs(1800));
+    let report = inspector.wait_ready(zone, &expectation, original_name, &policy, &options).await?;
+    println!("ready after {:?}", report.elapsed);
+    Ok(())
+}
+```
+
+One `Present` requires both values in the same answer and allows extra TXT values. With a nonzero
+policy, each round first checks the authoritative servers; only after that stage succeeds does it
+query the original name for the expectation's record type through the first `required_resolvers`
+configured resolvers, selected in advance. The caller chooses resolvers with the desired operator
+diversity. Full agreement starts one `stable_for` window when the round completes; success requires
+another successful poll started no earlier than the window's end. With zero `stable_for`, the first
+full agreement succeeds. A failed round resets the window rather than extending it; losing a
+previously counted name server fails the authority stage and skips the resolver stage. This is a
+check of sampled answers, not a guarantee of what other servers or a CA will see.
+
+The recommendation is 60 seconds and two resolvers for Yandex 360, zero and zero for other
+providers. It is separate from `default_propagation_timeout` (1680 seconds for Yandex 360), not an
+extra sleep to add to that timeout. `ReadinessPolicy::new` lets the caller choose another policy;
+zero and zero preserves the legacy wait without additional TXT queries. A nonzero policy uses a
+strict timeout including discovery, also bounded by an earlier `Within` deadline; it can expire
+before the first round. `wait_ready_at` uses a previously discovered server list; both methods are
+also available on `Within`. On timeout or stop during the wait, a bounded diagnostic report
+distinguishes skipped work from a query that timed out: `ResolverReport::answer` is `None` when the
+recursive stage was skipped. `Report::readiness` contains readiness details when present; a
+discovery failure or stop retains its existing error without a wait report. For readiness,
+`max_questions` counts one authority question plus one recursive question if resolvers are required;
+`max_questions_per_round` counts sendable name servers plus the required resolvers. Ordinary `wait`
+is unchanged.
 
 #### Finding the name servers
 

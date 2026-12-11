@@ -61,6 +61,9 @@ mod exchange;
 #[cfg(test)]
 mod harness;
 mod iterative;
+mod readiness;
+#[cfg(test)]
+mod readiness_tests;
 #[cfg(test)]
 mod stop_tests;
 #[cfg(test)]
@@ -81,6 +84,7 @@ pub use config::{
     PUBLIC_RESOLVERS, ROOT_SERVERS,
 };
 pub use discovery::{Discovery, DiscoveryFailure};
+pub use readiness::{ReadinessReport, ReadinessReset, ReadinessResetSource, ResolverReport};
 pub use wait::{Report, ServerReport, WaitOptions};
 pub use within::Within;
 
@@ -88,6 +92,7 @@ use answer::{Classified, Mode, classify};
 use discovery::NsCache;
 use exchange::{Ask, NetTransport, Reply, Transport, bounded};
 
+use crate::ReadinessPolicy;
 use crate::error::StopCause;
 use crate::name::{DomainName, TargetName};
 use crate::record::{CharacterStrings, RecordData, RecordType, Ttl, Txt, TxtBoundaries};
@@ -567,11 +572,11 @@ pub enum InspectorError {
         /// not asked included (more than `max_servers`).
         count: usize,
     },
-    /// The expectations were not met within the timeout.
+    /// The wait did not satisfy its expectations or readiness policy within the timeout.
     #[error("expectations not met within the timeout")]
     #[non_exhaustive]
     Timeout {
-        /// The report of the last round.
+        /// The report of the last round, or of a readiness wait that ran no rounds.
         report: Report,
     },
     /// The [`StopSignal`] the call ran under ([`Inspector::with_stop`], [`Within::with_stop`])
@@ -587,12 +592,12 @@ pub enum InspectorError {
         cause: StopCause,
         /// Where the call stopped, for a person.
         detail: String,
-        /// From [`Inspector::wait`] and [`Inspector::wait_at`] once a round has run: the report
-        /// of the last round, as [`InspectorError::Timeout`] carries it. When the stop cut that
-        /// round, the questions without an answer by then are [`Answer::Stopped`] and the
-        /// answers that arrived are kept. [`Report::deadline_reached`] is false. `None` when
-        /// the wait stopped before its first round ended (in discovery, or at its start), and
-        /// from every other call.
+        /// From a wait once a round has run: the report of the last round, as
+        /// [`InspectorError::Timeout`] carries it. When the stop cut that round, the questions
+        /// without an answer by then are [`Answer::Stopped`] and the answers that arrived are
+        /// kept. [`Report::deadline_reached`] is false. A non-default readiness wait stopped
+        /// after discovery but before its first round has an empty round report. Otherwise,
+        /// `None` when no round ran and from every other call.
         report: Option<Report>,
         /// From [`Inspector::observe`] and [`Inspector::observe_at`] when the stop cut the
         /// round: one row per name server, as the call returns them, with the answers that
@@ -1194,6 +1199,64 @@ impl Inspector {
             .wait_at(servers, expectations, options, None)
             .await
     }
+
+    /// Waits for a single expectation at its effective owner, with optional recursive and
+    /// stability checks. `zone` serves the effective owner; `original_name` may be outside it.
+    ///
+    /// Each round first checks the zone's name servers, using the same validation, retry and
+    /// ignore rules as [`Self::wait`]. Only if they agree are the first `required_resolvers`
+    /// configured resolver endpoints queried concurrently for the same record type at
+    /// `original_name`. CNAMEs are followed within each recursive reply. Each selected endpoint
+    /// must satisfy the same condition and TXT boundaries. No resolver failure is ignored.
+    /// An insufficient number of configured resolvers is [`InspectorError::InvalidInput`]
+    /// before discovery.
+    ///
+    /// The stability window begins when the first fully successful round completes. A failed
+    /// round resets it, including when a previously counted name server can no longer be asked.
+    /// A positive window is confirmed only by a successful round that starts at or after its
+    /// end. With a zero window the first fully successful round suffices.
+    ///
+    /// With a non-default policy, discovery and both stages of every round share one strict
+    /// [`WaitOptions::timeout`] from the start of the operation. Reports include readiness
+    /// diagnostics. Discovery failures retain their usual error without a report. With the
+    /// default policy (zero for both fields), this is exactly [`Self::wait`] for one expectation:
+    /// no recursive readiness checks, no readiness diagnostics, and unchanged timeout rules.
+    pub async fn wait_ready(
+        &self,
+        zone: &DomainName,
+        expectation: &Expectation,
+        original_name: &DomainName,
+        policy: &ReadinessPolicy,
+        options: &WaitOptions,
+    ) -> Result<Report, InspectorError> {
+        if *policy == ReadinessPolicy::DISABLED {
+            return self
+                .wait(zone, std::slice::from_ref(expectation), options)
+                .await;
+        }
+        Within::unbounded(self)
+            .wait_ready(zone, expectation, original_name, policy, options)
+            .await
+    }
+
+    /// [`Self::wait_ready`] at the servers of an earlier [`Self::discover`], without discovery.
+    pub async fn wait_ready_at(
+        &self,
+        discovery: &Discovery,
+        expectation: &Expectation,
+        original_name: &DomainName,
+        policy: &ReadinessPolicy,
+        options: &WaitOptions,
+    ) -> Result<Report, InspectorError> {
+        if *policy == ReadinessPolicy::DISABLED {
+            return self
+                .wait_at(discovery, std::slice::from_ref(expectation), options)
+                .await;
+        }
+        Within::unbounded(self)
+            .wait_ready_at(discovery, expectation, original_name, policy, options)
+            .await
+    }
 }
 
 /// The inspector's logic over any [`Transport`].
@@ -1326,12 +1389,21 @@ impl<T: Transport> Engine<T> {
                     .collect();
             }
         };
-        let ask = &ask;
-        join_all(self.config.resolvers.iter().map(|resolver| async move {
+        self.ask_resolvers(&self.config.resolvers, &ask, until)
+            .await
+    }
+
+    async fn ask_resolvers(
+        &self,
+        resolvers: &[SocketAddr],
+        ask: &Ask,
+        until: Until,
+    ) -> Vec<(SocketAddr, Answer)> {
+        join_all(resolvers.iter().map(|&resolver| async move {
             let answer = self
-                .ask(*resolver, ask, Mode::Resolver { follow: true }, until)
+                .ask(resolver, ask, Mode::Resolver { follow: true }, until)
                 .await;
-            (*resolver, answer)
+            (resolver, answer)
         }))
         .await
     }

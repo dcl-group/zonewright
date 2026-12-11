@@ -160,8 +160,8 @@ pub use error::{Error, ErrorKind, Operation, OperationPart, ProviderCode, StopCa
 pub use id::{ProviderId, UnknownProviderId};
 pub use meta::{
     AddedWhen, ApexNs, Capabilities, ConfigField, FieldConstraint, FieldKind, JsonShape,
-    Preconditions, ProviderAddedRecord, ProviderDefaultTtl, ProviderMeta, SoaSerial, TtlSupport,
-    TxtBoundarySupport, TypeSet, ValueGuarantee,
+    Preconditions, ProviderAddedRecord, ProviderDefaultTtl, ProviderMeta, ReadinessPolicy,
+    SoaSerial, TtlSupport, TxtBoundarySupport, TypeSet, ValueGuarantee,
 };
 pub use name::{DomainName, NameError, TargetName};
 pub use provider::{
