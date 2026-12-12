@@ -83,8 +83,9 @@ The Yandex 360 row's 1680 s timeout references are historical, superseded by the
 current recommended propagation timeout is 3360 s: on 2026-12-12 a readiness wait on clean commit
 `7fec3ac31545` completed in 1659.6211935 s. The timeout is at least twice that wait, rounded up to
 whole minutes (testing procedure section 8, step 13). Its separate readiness policy recommends 60 s
-and two resolvers. The partial release checks are in
-[the verification record](docs/verification/0.5.2.md).
+and two resolvers. All eleven verified providers passed their five live tests on `7fec3ac31545`;
+Yandex 360 also passed on `034897130eda` with the revised budget. See the
+[0.5.2 verification record](docs/verification/0.5.2.md).
 
 ## Implemented, not yet verified
 
