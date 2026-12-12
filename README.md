@@ -393,7 +393,9 @@ async fn ready(
         ]),
     );
     let policy = txt_provider.meta().recommended_readiness();
-    let options = WaitOptions::new(Duration::from_secs(1800));
+    let timeout = txt_provider.meta().default_propagation_timeout
+        .unwrap_or(Duration::from_secs(300));
+    let options = WaitOptions::new(timeout);
     let report = inspector.wait_ready(zone, &expectation, original_name, &policy, &options).await?;
     println!("ready after {:?}", report.elapsed);
     Ok(())
@@ -411,7 +413,7 @@ previously counted name server fails the authority stage and skips the resolver 
 check of sampled answers, not a guarantee of what other servers or a CA will see.
 
 The recommendation is 60 seconds and two resolvers for Yandex 360, zero and zero for other
-providers. It is separate from `default_propagation_timeout` (1680 seconds for Yandex 360), not an
+providers. It is separate from `default_propagation_timeout` (3360 seconds for Yandex 360), not an
 extra sleep to add to that timeout. `ReadinessPolicy::new` lets the caller choose another policy;
 zero and zero preserves the legacy wait without additional TXT queries. A nonzero policy uses a
 strict timeout including discovery, also bounded by an earlier `Within` deadline; it can expire

@@ -34,7 +34,7 @@
 //!   its records, their fields restated; its values are replaced by creates and deletes.
 //! - A TTL is 0 to 2147483647 seconds; the API has no default of its own.
 //! - The domain's name servers take minutes to serve a change, hence the default propagation
-//!   timeout of 1680 seconds in the metadata.
+//!   timeout of 3360 seconds in the metadata.
 //!
 //! The record level writes the zone's own name as `@`, as the API lists it; the TXT value
 //! operations refuse to add a value there.

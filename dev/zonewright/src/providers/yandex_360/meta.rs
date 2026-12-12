@@ -52,7 +52,10 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
     // and 666 s (the final series of 2026-12-07). The largest wait seen to end, 828 s, is more
     // than half of 1200 s; by the rule of `TESTING_PROVIDERS.md` (step 13) the default is at
     // least twice it in whole minutes: 1680 s.
-    default_propagation_timeout: Some(Duration::from_secs(1680)),
+    // On 2026-12-12 the two-value TXT readiness check first agreed after 632 s, reset
+    // 34 times and passed after 1659.62 s. Twice that wait rounded up to whole minutes
+    // is 56 minutes. This is the total budget, not the required stability window.
+    default_propagation_timeout: Some(Duration::from_secs(3360)),
     fields: FIELDS,
     constraints: &[],
     capabilities: CAPABILITIES,

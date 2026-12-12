@@ -1915,7 +1915,7 @@ fn yandex_360_config_keys_match_metadata() {
     assert!(!caps.can_read(RecordType::TLSA));
     assert_eq!(
         meta.default_propagation_timeout,
-        Some(Duration::from_secs(1680))
+        Some(Duration::from_secs(3360))
     );
     assert!(meta.verified);
     // The ends of the TTL range are accepted as the configured TTL too.
@@ -3661,7 +3661,7 @@ async fn live_txt_ready(zone: &DomainName, name: &DomainName, values: Vec<Record
 /// removes exactly the values it added afterwards, also when the body failed. The zone must be
 /// delegated to Yandex. The values are written with TTL 0, the smallest the API takes, since
 /// they are removed again. About 20 requests and two waits for the name servers (after the
-/// adds, after the removals), each up to the provider's propagation timeout of 1680 s. The first
+/// adds, after the removals), each up to the provider's propagation timeout of 3360 s. The first
 /// wait also asks the two recommended recursive witnesses and checks the stability window.
 /// Leaves nothing behind by design. NOT APPLICABLE: nothing; NOT COVERED: nothing.
 ///
@@ -3829,7 +3829,7 @@ async fn live_yandex_360_add_and_remove() {
 /// The sets are written with TTL 0, the smallest the API takes, since they change; the change of
 /// the TTL alone raises it to 60. About 40 requests and five questions to the name servers,
 /// three of which wait for a change to reach them, each up to the provider's propagation
-/// timeout of 1680 s: 302 s and 887 s on 2026-12-07. Leaves nothing behind by design. NOT APPLICABLE:
+/// timeout of 3360 s: 302 s and 887 s on 2026-12-07. Leaves nothing behind by design. NOT APPLICABLE:
 /// nothing; NOT COVERED: nothing.
 ///
 /// After a rate refusal nothing more is sent, the cleanup included, and the test's names are
@@ -5693,7 +5693,7 @@ async fn assumptions(run: Run) {
 ///
 /// About 330 requests. Three waits for the name servers (as written, as changed, as deleted,
 /// the experiment observed during the last), each up to the provider's propagation timeout of
-/// 1680 s. On 2026-12-07 the first run (four waits then, the experiment on its own) took 1512 s;
+/// 3360 s. On 2026-12-07 the first run (four waits then, the experiment on its own) took 1512 s;
 /// the second took 1767 s and failed when the wait for the deleted sets reached the timeout of
 /// 600 s then (434 s and 562 s for the waits before it); the third took 2808 s and failed when
 /// the same wait reached 1200 s (585 s and 828 s for the waits before it), the deleted sets gone

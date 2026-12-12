@@ -17,7 +17,13 @@ All notable changes to this crate are recorded in this file. The format follows
   additional TXT queries; `wait` itself is unchanged.
 - `ProviderMeta::recommended_readiness()`: Yandex 360 recommends a 60-second stability window and
   two resolvers; other providers recommend zero and zero. This policy is distinct from the existing
-  propagation timeout, which remains 1680 seconds for Yandex 360.
+  propagation timeout, which is 3360 seconds for Yandex 360.
+
+### Changed
+
+- Yandex 360 raises `default_propagation_timeout` from 1680 to 3360 seconds. A readiness wait on
+  2026-12-12 completed in 1659.6211935 seconds; the new default is at least twice that time, rounded
+  up to whole minutes ([verification record](docs/verification/0.5.2.md)).
 
 ## 0.5.1 - 2026-12-10
 

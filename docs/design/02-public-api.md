@@ -238,7 +238,7 @@ configuration form or decide what to offer for a provider whose client is not co
 `ProviderMeta::recommended_readiness()` returns a crate-root `ReadinessPolicy`, available without
 the inspector feature. Yandex 360 recommends `ReadinessPolicy::new(Duration::from_secs(60), 2)`; all
 other providers recommend zero duration and zero resolvers. It is independent of
-`default_propagation_timeout`, which remains 1680 seconds for Yandex 360 (section 8.16).
+`default_propagation_timeout`, which is 3360 seconds for Yandex 360 (section 8.16).
 
 - `ProviderMeta`, `ConfigField`, `FieldKind`, `JsonShape`, `FieldConstraint`, `Capabilities`,
   `TypeSet`, `Preconditions`, `TtlSupport`, `ProviderDefaultTtl`, `ValueGuarantee`,
